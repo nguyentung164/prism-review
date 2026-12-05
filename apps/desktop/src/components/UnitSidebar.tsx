@@ -312,6 +312,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
 
     return (
       <aside
+        data-tour="cockpit-sidebar"
         style={{ width }}
         className="flex shrink-0 flex-col bg-[var(--bg-elevated)]"
       >

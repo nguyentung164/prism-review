@@ -76,6 +76,10 @@ interface WelcomeSetupProps {
   onDeleteRun: (runId: string) => void;
   onNotify: (kind: 'success' | 'error' | 'info', title: string, description?: string) => void;
   starting: boolean;
+  showOnboardingBanner?: boolean;
+  onStartTour?: () => void;
+  onOpenGuideHub?: () => void;
+  onDismissOnboarding?: () => void;
 }
 
 const CLI_SETUP_COMMANDS: Record<
@@ -183,7 +187,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   onResumeRun,
   onDeleteRun,
   onNotify,
-  starting
+  starting,
+  showOnboardingBanner = false,
+  onStartTour,
+  onOpenGuideHub,
+  onDismissOnboarding
 }) => {
   const [pathInput, setPathInput] = useState(repoPath);
   const [selectedPr, setSelectedPr] = useState<PrSummary | null>(null);
@@ -523,6 +531,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
             <button
               type="button"
+              data-tour="launchpad-demo"
               disabled={starting || engineOffline}
               onClick={() => onStartDemo(provider)}
               title="Mở nhanh PR mẫu Angular 120+ file để trải nghiệm Cockpit"
@@ -575,10 +584,62 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           </div>
         </header>
 
+        {/* Subtle First-Run Onboarding Strip (dismissible, ~42px tall, zero modal takeover) */}
+        {showOnboardingBanner && onStartTour && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-surface)] px-4 py-2.5 shadow-[var(--shadow-card)]">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/20 via-indigo-500/18 to-cyan-500/20 text-violet-700 dark:text-violet-300">
+                <Sparkles className="h-3.5 w-3.5" />
+              </div>
+              <div className="min-w-0 text-xs">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  Mới dùng PrismReview?
+                </span>{' '}
+                <span className="text-[var(--text-secondary)]">
+                  Khám phá trọn vẹn quy trình review PR 129 file, Archify &amp; TestSprite trong 60 giây.
+                </span>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onStartTour}
+                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-violet-500/16 px-3 text-[11.5px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-200"
+              >
+                <Play className="h-3 w-3 fill-current" />
+                <span>Bắt đầu Tour 6 bước</span>
+              </button>
+              {onOpenGuideHub && (
+                <button
+                  type="button"
+                  onClick={onOpenGuideHub}
+                  className="inline-flex h-7 items-center gap-1 rounded-full bg-[var(--bg-surface-2)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <span>Xem Cẩm nang</span>
+                </button>
+              )}
+              {onDismissOnboarding && (
+                <button
+                  type="button"
+                  onClick={onDismissOnboarding}
+                  aria-label="Ẩn gợi ý hướng dẫn"
+                  title="Ẩn gợi ý này (luôn mở lại được từ nút ?)"
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Primary 2-Column Workspace (fills ~82% of viewport height) */}
         <div className="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-12">
           {/* Left Column (7 cols): Mở Git Repository */}
-          <section className="prism-card flex min-h-[480px] flex-col rounded-2xl p-5 lg:col-span-7">
+          <section
+            data-tour="launchpad-repo"
+            className="prism-card flex min-h-[480px] flex-col rounded-2xl p-5 lg:col-span-7"
+          >
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <h2 className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">

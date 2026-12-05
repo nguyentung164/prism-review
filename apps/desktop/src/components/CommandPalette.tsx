@@ -55,6 +55,7 @@ interface CommandPaletteProps {
   onAcceptAllAstHigh: () => void;
   onOpenBriefing: () => void;
   onOpenShortcutsHelp: () => void;
+  onStartTour?: () => void;
   onOpenRuleStudio: () => void;
   onOpenExport: (tab: 'github' | 'prompt') => void;
   onToggleTheme: () => void;
@@ -103,6 +104,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onAcceptAllAstHigh,
   onOpenBriefing,
   onOpenShortcutsHelp,
+  onStartTour,
   onOpenRuleStudio,
   onOpenExport,
   onToggleTheme,
@@ -182,11 +184,23 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'act-help',
         group: 'Hành động nhanh',
-        label: 'Xem Phím tắt & Giải thích thuật ngữ',
+        label: 'Mở Trung tâm Hướng dẫn, Lộ trình 5 phút & Phím tắt',
         hint: 'Phím ?',
         icon: <HelpCircle className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />,
         run: onOpenShortcutsHelp
       },
+      ...(onStartTour
+        ? [
+            {
+              id: 'act-tour',
+              group: 'Hành động nhanh',
+              label: 'Chạy Tour hướng dẫn tương tác (6 bước trên app)',
+              hint: '60 giây',
+              icon: <Sparkles className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
+              run: onStartTour
+            }
+          ]
+        : []),
       {
         id: 'act-theme',
         group: 'Hành động nhanh',

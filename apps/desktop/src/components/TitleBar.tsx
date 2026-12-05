@@ -55,6 +55,7 @@ interface TitleBarProps {
   onOpenRuleStudio: () => void;
   onOpenCommandPalette: () => void;
   onOpenShortcutsHelp: () => void;
+  onStartTour?: () => void;
   onOpenExportModal: () => void;
   onOpenArchitectureGraph?: () => void;
   graphAlertCount?: number;
@@ -142,6 +143,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenRuleStudio,
     onOpenCommandPalette,
     onOpenShortcutsHelp,
+    onStartTour,
     onOpenExportModal,
     onOpenArchitectureGraph,
     graphAlertCount = 0,
@@ -212,6 +214,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
         <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
+            data-tour="titlebar-home"
             onClick={onGoHome}
             title="Về trang chủ Launchpad"
             className="group flex h-7 shrink-0 items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
@@ -267,6 +270,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 {onOpenArchitectureGraph && (
                   <button
                     type="button"
+                    data-tour="btn-archify"
                     onClick={onOpenArchitectureGraph}
                     title="Sơ đồ Kiến trúc & Blast Radius (phím G)"
                     className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
@@ -284,6 +288,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 {onOpenVerificationStudio && (
                   <button
                     type="button"
+                    data-tour="btn-verification"
                     onClick={() => onOpenVerificationStudio('e2e')}
                     title="Trung tâm Xác minh E2E, Tự chữa Selector, Visual Diff & MCP (phím T)"
                     className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-cyan-500/12 px-2.5 text-[11.5px] font-medium text-cyan-800 transition-colors hover:bg-cyan-500/20 dark:bg-cyan-500/15 dark:text-cyan-200 dark:hover:bg-cyan-500/24"
@@ -418,7 +423,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </>
           )}
 
-          {/* 1. Compact Command Palette Trigger */}
+          {/* 1. Compact Command Palette & Direct Guide Hub Triggers */}
           <button
             type="button"
             onClick={onOpenCommandPalette}
@@ -427,6 +432,17 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           >
             <Command className="h-3 w-3" />
             <span className="font-mono">K</span>
+          </button>
+
+          <button
+            type="button"
+            data-tour="btn-guide"
+            onClick={onOpenShortcutsHelp}
+            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-violet-700 dark:hover:text-violet-300"
+            title="Trung tâm Hướng dẫn, Lộ trình 5 phút & Phím tắt (?)"
+            aria-label="Mở Trung tâm Hướng dẫn và Phím tắt"
+          >
+            <HelpCircle className="h-3.5 w-3.5" />
           </button>
 
           {/* 2. Unified Environment & Settings Popover */}
@@ -651,13 +667,34 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       <span className="flex min-w-0 items-center gap-2">
                         <HelpCircle className="h-3.5 w-3.5 shrink-0 text-sky-700 dark:text-sky-300" />
                         <span className="truncate font-medium text-[var(--text-primary)]">
-                          Bảng phím tắt
+                          Hướng dẫn &amp; Phím tắt
                         </span>
                       </span>
                       <kbd className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                         ?
                       </kbd>
                     </button>
+
+                    {onStartTour && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onStartTour();
+                          setSettingsOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Network className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            Tour tương tác 6 bước
+                          </span>
+                        </span>
+                        <span className="shrink-0 rounded-md bg-violet-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                          60s
+                        </span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -714,6 +751,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           {activeRun && (
             <button
               type="button"
+              data-tour="btn-export"
               onClick={onOpenExportModal}
               className="prism-btn-glow ml-0.5 flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold"
             >

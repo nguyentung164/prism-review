@@ -264,7 +264,10 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
           </div>
 
           {/* Right: 5 Crisp Filter Tabs + Unified Bulk Accept + Subtle Zen Toggle */}
-          <div className="flex shrink-0 flex-nowrap items-center gap-1">
+          <div
+            data-tour="summary-tabs"
+            className="flex shrink-0 flex-nowrap items-center gap-1"
+          >
             {REVIEW_TABS.map((tab) => {
               const visuals = TAB_VISUALS[tab.id];
               const isActive = activeTab === tab.id;

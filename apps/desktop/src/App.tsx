@@ -56,6 +56,7 @@ import { DiffWorkspace } from './components/DiffWorkspace';
 import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
 import { ToastHost, type ToastAction, type ToastItem } from './components/ToastHost';
 import type { CommandPaletteMode } from './components/CommandPalette';
+import type { GuideHubTab } from './components/ShortcutsHelpModal';
 import type { VerificationStudioTab } from './components/VerificationStudioModal';
 
 // Code-split modals with zero-Suspense-throttle idle preloading:
@@ -104,6 +105,11 @@ const prBriefingLazy = createPrefetchableLazy(() =>
 const shortcutsHelpLazy = createPrefetchableLazy(() =>
   import('./components/ShortcutsHelpModal').then((m) => ({ default: m.ShortcutsHelpModal }))
 );
+const interactiveTourLazy = createPrefetchableLazy(() =>
+  import('./components/InteractiveTourOverlay').then((m) => ({
+    default: m.InteractiveTourOverlay
+  }))
+);
 const verificationStudioLazy = createPrefetchableLazy(() =>
   import('./components/VerificationStudioModal').then((m) => ({
     default: m.VerificationStudioModal
@@ -116,6 +122,7 @@ const CommandPalette = commandPaletteLazy.Component;
 const CodePeekModal = codePeekLazy.Component;
 const PrBriefingModal = prBriefingLazy.Component;
 const ShortcutsHelpModal = shortcutsHelpLazy.Component;
+const InteractiveTourOverlay = interactiveTourLazy.Component;
 const VerificationStudioModal = verificationStudioLazy.Component;
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
@@ -123,6 +130,7 @@ const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
 const SIDEBAR_WIDTH_KEY = 'prism-sidebar-width';
 const INSPECTOR_WIDTH_KEY = 'prism-inspector-width';
 const EDITOR_PREF_KEY = 'prism.editor';
+const ONBOARDING_STATUS_KEY = 'prism-onboarding-v1';
 
 interface PersistedRunState {
   selectedUnitId: string | null;
@@ -369,6 +377,16 @@ export const App: React.FC = () => {
   const prevVerificationOpenRef = useRef(false);
   const lastSelfHealingRunIdRef = useRef<string | null>(null);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
+  const [guideHubTab, setGuideHubTab] = useState<GuideHubTab>('quickstart');
+  const [tourOpen, setTourOpen] = useState(false);
+  const [tourStepIndex, setTourStepIndex] = useState(0);
+  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
+    try {
+      return Boolean(localStorage.getItem(ONBOARDING_STATUS_KEY));
+    } catch {
+      return false;
+    }
+  });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // WOW #1: Apply Local Fix & Safe Undo state
@@ -815,6 +833,7 @@ export const App: React.FC = () => {
       void exportActionLazy.preload().catch(() => {});
       void codePeekLazy.preload().catch(() => {});
       void shortcutsHelpLazy.preload().catch(() => {});
+      void interactiveTourLazy.preload().catch(() => {});
       void apiClient.getArchifyBundle(activeRunId).catch(() => {});
       void apiClient.generateTestPlan(activeRunId).catch(() => {});
       void apiClient.getMcpConfig().catch(() => {});
@@ -2443,6 +2462,64 @@ export const App: React.FC = () => {
     setVerificationOpen(true);
   }, []);
 
+  const handleOpenGuideHub = useCallback((tab: GuideHubTab = 'quickstart') => {
+    setGuideHubTab(tab);
+    setShortcutsHelpOpen(true);
+  }, []);
+
+  const handleDismissOnboarding = useCallback(() => {
+    setOnboardingDismissed(true);
+    try {
+      localStorage.setItem(ONBOARDING_STATUS_KEY, 'dismissed');
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleStartTour = useCallback((startStep = 0) => {
+    // Close any open modal so the spotlight tour has a clean stage
+    setShortcutsHelpOpen(false);
+    setCommandState((prev) => (prev.open ? { ...prev, open: false } : prev));
+    setBriefingOpen(false);
+    setVerificationOpen(false);
+    setRuleStudioOpen(false);
+    setExportModal((prev) => (prev.open ? { ...prev, open: false } : prev));
+    setCodePeek((prev) => (prev.open ? { ...prev, open: false } : prev));
+    void interactiveTourLazy.preload().catch(() => {});
+    setTourStepIndex(startStep);
+    setTourOpen(true);
+  }, []);
+
+  const handleCloseTour = useCallback(
+    (completed: boolean) => {
+      setTourOpen(false);
+      setOnboardingDismissed(true);
+      try {
+        localStorage.setItem(ONBOARDING_STATUS_KEY, completed ? 'completed' : 'dismissed');
+      } catch {
+        // ignore storage errors
+      }
+      if (completed) {
+        notify(
+          'success',
+          'Đã hoàn tất Tour hướng dẫn 6 bước',
+          'Bạn luôn có thể mở lại Trung tâm Hướng dẫn hoặc Tour từ nút ? trên thanh tiêu đề.'
+        );
+      }
+    },
+    [notify]
+  );
+
+  const handleStartDemoForTour = useCallback(() => {
+    setTourStepIndex(1);
+    void handleStartDemo('ast-only');
+  }, [handleStartDemo]);
+
+  const handleEnsureCockpitPanesVisible = useCallback(() => {
+    setZenMode(false);
+    setShowSidebar(true);
+  }, []);
+
   const handleVerificationNotify = useCallback(
     (toast: {
       kind: 'success' | 'error' | 'info';
@@ -2841,7 +2918,8 @@ export const App: React.FC = () => {
       }
 
       if (e.key === 'Escape') {
-        if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
+        if (tourOpen) handleCloseTour(false);
+        else if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
         else if (shortcutsHelpOpen) setShortcutsHelpOpen(false);
         else if (commandState.open) setCommandState((prev) => ({ ...prev, open: false }));
         else if (verificationOpen) setVerificationOpen(false);
@@ -2850,6 +2928,8 @@ export const App: React.FC = () => {
         else if (exportModal.open) setExportModal((prev) => ({ ...prev, open: false }));
         return;
       }
+
+      if (tourOpen) return;
 
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -2860,7 +2940,7 @@ export const App: React.FC = () => {
         (e.target as HTMLElement | null)?.isContentEditable;
       if (isTyping) return;
 
-      // `?` opens Shortcuts & Glossary modal anywhere (when no other modal is open)
+      // `?` opens Guide Hub anywhere (when no other modal is open)
       if (
         e.key === '?' &&
         !commandState.open &&
@@ -2871,7 +2951,11 @@ export const App: React.FC = () => {
         !verificationOpen
       ) {
         e.preventDefault();
-        setShortcutsHelpOpen((v) => !v);
+        if (shortcutsHelpOpen) {
+          setShortcutsHelpOpen(false);
+        } else {
+          handleOpenGuideHub(activeRun ? 'shortcuts' : 'quickstart');
+        }
         return;
       }
 
@@ -2996,8 +3080,10 @@ export const App: React.FC = () => {
     exportModal.open,
     focusedFindingId,
     handleChangeTab,
+    handleCloseTour,
     handleOpenArchitectureGraph,
     handleOpenCurrentInEditor,
+    handleOpenGuideHub,
     handleOpenVerificationStudio,
     handleStepFinding,
     handleStepUnit,
@@ -3007,6 +3093,7 @@ export const App: React.FC = () => {
     ruleStudioOpen,
     selectedUnitId,
     shortcutsHelpOpen,
+    tourOpen,
     verificationOpen
   ]);
 
@@ -3041,7 +3128,8 @@ export const App: React.FC = () => {
           setRuleStudioOpen(true);
         }}
         onOpenCommandPalette={() => setCommandState({ open: true, mode: 'all' })}
-        onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
+        onOpenShortcutsHelp={() => handleOpenGuideHub('quickstart')}
+        onStartTour={() => handleStartTour(0)}
         onOpenExportModal={() => setExportModal({ open: true, tab: 'github' })}
         onOpenArchitectureGraph={handleOpenArchitectureGraph}
         graphAlertCount={graphAlertCount}
@@ -3100,6 +3188,10 @@ export const App: React.FC = () => {
           onDeleteRun={(id) => void handleDeleteRun(id)}
           onNotify={notify}
           starting={startingRun}
+          showOnboardingBanner={!onboardingDismissed}
+          onStartTour={() => handleStartTour(0)}
+          onOpenGuideHub={() => handleOpenGuideHub('quickstart')}
+          onDismissOnboarding={handleDismissOnboarding}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -3325,7 +3417,8 @@ export const App: React.FC = () => {
             liveWatchActive={liveWatchActive}
             onOpenCurrentInEditor={handleOpenCurrentInEditor}
             editorLabel={editorLabel}
-            onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
+            onOpenShortcutsHelp={() => handleOpenGuideHub('quickstart')}
+            onStartTour={() => handleStartTour(0)}
             onOpenRuleStudio={() => {
               setRuleStudioDraft({});
               setRuleStudioOpen(true);
@@ -3360,7 +3453,40 @@ export const App: React.FC = () => {
         {shortcutsHelpOpen && (
           <ShortcutsHelpModal
             open={shortcutsHelpOpen}
+            initialTab={guideHubTab}
+            hasActiveRun={Boolean(activeRun)}
             onClose={() => setShortcutsHelpOpen(false)}
+            onStartTour={() => handleStartTour(0)}
+            onStartDemo={() => void handleStartDemo(provider)}
+            onGoHome={handleGoHome}
+            onOpenCommandPalette={() => setCommandState({ open: true, mode: 'all' })}
+            onOpenArchitectureGraph={handleOpenArchitectureGraph}
+            onOpenVerificationStudio={handleOpenVerificationStudio}
+            onOpenRuleStudio={() => {
+              setRuleStudioDraft({});
+              setRuleStudioOpen(true);
+            }}
+            onOpenExportModal={() => setExportModal({ open: true, tab: 'github' })}
+          />
+        )}
+
+        {tourOpen && !showScanOverlay && (
+          <InteractiveTourOverlay
+            open={tourOpen}
+            stepIndex={tourStepIndex}
+            onChangeStep={setTourStepIndex}
+            onClose={handleCloseTour}
+            hasActiveRun={Boolean(activeRun)}
+            startingDemo={startingRun}
+            onStartDemoForTour={handleStartDemoForTour}
+            onEnsureCockpitPanesVisible={handleEnsureCockpitPanesVisible}
+            onOpenGuideHub={handleOpenGuideHub}
+            onOpenArchitectureGraph={handleOpenArchitectureGraph}
+            onOpenVerificationStudio={handleOpenVerificationStudio}
+            onOpenRuleStudio={() => {
+              setRuleStudioDraft({});
+              setRuleStudioOpen(true);
+            }}
           />
         )}
 

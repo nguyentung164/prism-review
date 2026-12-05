@@ -1033,7 +1033,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     let cumulativeLinesRendered = 0;
 
     return (
-      <main className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+      <main
+        data-tour="diff-workspace"
+        className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]"
+      >
         {/* Unit Header Bar — Strictly 2 Sleek Lines Max */}
         <div className="shrink-0 bg-[var(--bg-elevated)] px-3.5 pb-2 pt-2">
           {/* Line 1: Unit Identity + Risk Popover + External Callers + Prev/Next + Soi AI + Reviewed & Next */}

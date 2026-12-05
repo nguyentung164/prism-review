@@ -765,6 +765,20 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     ? selfHealingReport.proposals.filter((p) => Boolean(appliedPatches[p.id])).length
     : 0;
 
+  const visualViewportW =
+    activeVisualEntry && activeVisualEntry.viewport.width > 0
+      ? activeVisualEntry.viewport.width
+      : 1120;
+  const visualViewportH =
+    activeVisualEntry && activeVisualEntry.viewport.height > 0
+      ? activeVisualEntry.viewport.height
+      : 680;
+  const visualSliderMaxH = 400;
+  const visualSliderMaxW = Math.round((visualSliderMaxH * visualViewportW) / visualViewportH);
+  const visualDiffMaxH =
+    activeVisualEntry && activeVisualEntry.changedRegions.length > 0 ? 360 : 400;
+  const visualDiffMaxW = Math.round((visualDiffMaxH * visualViewportW) / visualViewportH);
+
   return (
     <div
       className="fixed inset-0 z-[48] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
@@ -893,23 +907,23 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                * TAB 1: LOCAL TESTSPRITE (PR E2E PLAYWRIGHT)
                * ================================================================= */}
               {activeTab === 'e2e' && (
-                <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-hidden p-4 sm:p-5">
+                <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden p-3 sm:px-4 sm:py-3">
                   {/* Top Control Strip */}
-                  <div className="flex flex-col gap-2.5 rounded-2xl bg-[var(--bg-surface)]/90 p-3.5 shadow-xs">
-                    <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="flex flex-col gap-2 rounded-2xl bg-[var(--bg-surface)]/90 p-3 shadow-xs">
+                    <div className="flex flex-wrap items-center gap-2">
                       {/* Framework & Route Chips */}
                       {testPlan ? (
                         <div className="flex items-center gap-1.5">
-                          <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 py-1 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
                             <Zap className="h-3 w-3" />
                             {FRAMEWORK_LABEL[testPlan.detectedFramework]}
                           </span>
-                          <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/14 px-2.5 py-1 font-mono text-[10.5px] font-semibold text-sky-700 dark:text-sky-300">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/14 px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-sky-700 dark:text-sky-300">
                             {testPlan.detectedRoutes.length} routes
                           </span>
                         </div>
                       ) : loadingPlan ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] text-[var(--text-muted)]">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 text-[11px] text-[var(--text-muted)]">
                           <Loader2 className="h-3 w-3 animate-spin" />
                           Đang phân tích route &amp; kịch bản PR...
                         </span>
@@ -924,7 +938,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           onChange={(e) => setDevServerUrl(e.target.value)}
                           placeholder="http://localhost:4200 — để trống để chạy PR Chromium Sandbox"
                           aria-label="Dev Server URL (tùy chọn)"
-                          className="w-full rounded-xl bg-[var(--bg-surface-2)]/85 py-2 pr-3 pl-8.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                          className="w-full rounded-xl bg-[var(--bg-surface-2)]/85 py-1.5 pr-3 pl-8.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
                         />
                       </div>
 
@@ -932,7 +946,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       <button
                         type="button"
                         onClick={() => setEnableSelfHealing((v) => !v)}
-                        className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-3 py-2 text-[11.5px] font-semibold transition-all ${
+                        className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-3 py-1.5 text-[11.5px] font-semibold transition-all ${
                           enableSelfHealing
                             ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
                             : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
@@ -961,7 +975,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         type="button"
                         disabled={runningE2e || loadingPlan || !runId}
                         onClick={() => void handleRunE2e()}
-                        className="prism-btn-glow inline-flex shrink-0 items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
+                        className="prism-btn-glow inline-flex shrink-0 items-center gap-2 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
                       >
                         {runningE2e ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -973,14 +987,14 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                     </div>
 
                     {/* Clear 1-line mode explanation: PR Sandbox vs Live Dev Server */}
-                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-snug text-[var(--text-muted)]">
                       <span
                         className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                           devServerUrl.trim() ? 'bg-emerald-500' : 'bg-sky-400'
                         }`}
                       />
                       {devServerUrl.trim() ? (
-                        <span>
+                        <span className="truncate">
                           <strong className="font-semibold text-[var(--text-secondary)]">
                             Live Server:
                           </strong>{' '}
@@ -991,7 +1005,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           để chạy E2E, bắt lỗi console &amp; HTTP 5xx thực tế.
                         </span>
                       ) : (
-                        <span>
+                        <span className="truncate">
                           <strong className="font-semibold text-[var(--text-secondary)]">
                             PR Sandbox:
                           </strong>{' '}
@@ -1005,21 +1019,21 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       )}
                     </div>
 
-                    {/* Detected Route Chips & Secondary Spec Actions */}
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {testPlan?.detectedRoutes.slice(0, 6).map((route) => (
+                    {/* Single-Row Detected Route Chips (max 4 + overflow) & Right-Aligned Spec Actions */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto">
+                        {testPlan?.detectedRoutes.slice(0, 4).map((route) => (
                           <span
                             key={`${route.path}:${route.filePath}`}
                             title={route.filePath}
-                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10.5px] ${
+                            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 font-mono text-[10.5px] ${
                               route.changedInPr
                                 ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
                                 : 'bg-[var(--bg-surface-2)]/80 text-[var(--text-secondary)]'
                             }`}
                           >
                             {route.changedInPr && (
-                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
                             )}
                             <span>{route.path}</span>
                             {route.componentName && (
@@ -1029,15 +1043,15 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                             )}
                           </span>
                         ))}
-                        {testPlan && testPlan.detectedRoutes.length > 6 && (
-                          <span className="rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
-                            +{testPlan.detectedRoutes.length - 6} routes
+                        {testPlan && testPlan.detectedRoutes.length > 4 && (
+                          <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+                            +{testPlan.detectedRoutes.length - 4} routes
                           </span>
                         )}
                       </div>
 
                       {testPlan && (
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex shrink-0 items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() =>
@@ -1048,7 +1062,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 `${testPlan.testCases.length} kịch bản kiểm thử PR`
                               )
                             }
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface-2)]/85 px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--bg-surface-2)]/85 px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
                           >
                             {copiedKey === 'full-spec' ? (
                               <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />
@@ -1063,7 +1077,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           <button
                             type="button"
                             onClick={() => setShowFullSpec((v) => !v)}
-                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
                               showFullSpec
                                 ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
                                 : 'bg-[var(--bg-surface-2)]/85 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
@@ -1117,10 +1131,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
 
                   {/* KPI Summary Strip after Runtime Verification */}
                   {verification && (
-                    <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-surface)]/85 px-4 py-2.5 shadow-xs">
-                      <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--bg-surface)]/85 px-3.5 py-1.5 shadow-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span
-                          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                             verification.browserInfo.mode === 'chromium-live'
                               ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
                               : 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
@@ -1169,7 +1183,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
                           }
                         />
-                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-1 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]">
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]">
                           <Clock className="h-3 w-3 opacity-70" />
                           {formatDuration(verification.durationMs)}
                         </span>
@@ -1186,7 +1200,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               'Dán trực tiếp vào Claude Code / Cursor / Codex để tự sửa lỗi'
                             )
                           }
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-violet-500/16 px-3 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-violet-500/16 px-3 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
                         >
                           {copiedKey === 'ai-autofix-report' ? (
                             <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />
@@ -1267,7 +1281,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       </p>
                     </div>
                   ) : (
-                    <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden lg:grid-cols-12">
+                    <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden lg:grid-cols-12">
                       {/* Left Column: Test Cases List */}
                       <div className="flex min-h-0 flex-col gap-2 overflow-y-auto pr-1 lg:col-span-4">
                         {testPlan?.testCases.map((tc) => {
@@ -1333,13 +1347,13 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       </div>
 
                       {/* Right Column: Detailed Inspector */}
-                      <div className="flex min-h-0 flex-col gap-3.5 overflow-y-auto rounded-2xl bg-[var(--bg-surface)]/85 p-4 shadow-xs lg:col-span-8">
+                      <div className="flex min-h-0 flex-col gap-3 overflow-y-auto rounded-2xl bg-[var(--bg-surface)]/85 p-3.5 shadow-xs lg:col-span-8">
                         {selectedTestCase ? (
                           <>
                             {/* Test Case Title Header */}
-                            <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl bg-[var(--bg-surface-2)]/55 p-3.5">
+                            <div className="flex flex-wrap items-start justify-between gap-2.5 rounded-xl bg-[var(--bg-surface-2)]/55 p-3">
                               <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <span
                                     className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${PRIORITY_META[selectedTestCase.priority].badgeClass}`}
                                   >
@@ -1358,10 +1372,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                   )}
                                 </div>
 
-                                <h3 className="mt-2 text-sm font-semibold text-[var(--text-primary)]">
+                                <h3 className="mt-1.5 text-sm font-semibold text-[var(--text-primary)]">
                                   {selectedTestCase.title}
                                 </h3>
-                                <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+                                <p className="mt-0.5 text-xs leading-relaxed text-[var(--text-secondary)]">
                                   {selectedTestCase.description}
                                 </p>
                               </div>
@@ -1402,8 +1416,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                   className={
                                     selectedResult.finalScreenshotDataUrl &&
                                     selectedResult.rootCause
-                                      ? 'grid shrink-0 grid-cols-1 items-stretch gap-3.5 md:grid-cols-12'
-                                      : 'flex shrink-0 flex-col gap-3.5'
+                                      ? 'grid shrink-0 grid-cols-1 items-stretch gap-3 md:grid-cols-12'
+                                      : 'flex shrink-0 flex-col gap-3'
                                   }
                                 >
                                   {/* Real Chromium Screenshot Preview Card */}
@@ -1448,7 +1462,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                         <img
                                           src={selectedResult.finalScreenshotDataUrl}
                                           alt={`Chromium screenshot: ${selectedTestCase.title}`}
-                                          className="max-h-56 w-full cursor-zoom-in rounded-xl object-cover object-top"
+                                          className="max-h-48 w-full cursor-zoom-in rounded-xl object-cover object-top"
                                         />
                                         <div className="pointer-events-none absolute right-2.5 bottom-2.5 left-2.5 flex items-center">
                                           <span className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-slate-950/72 px-2.5 py-1 text-[10.5px] font-semibold text-white shadow-sm backdrop-blur-md transition-colors group-hover:bg-slate-950/88">
@@ -1465,13 +1479,13 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                   {/* Root-Cause Analysis Card */}
                                   {selectedResult.rootCause && (
                                     <div
-                                      className={`flex flex-col justify-between gap-2.5 rounded-2xl bg-rose-500/12 p-3.5 ${
+                                      className={`flex flex-col justify-between gap-2 rounded-2xl bg-rose-500/12 p-3 ${
                                         selectedResult.finalScreenshotDataUrl
                                           ? 'md:col-span-6'
                                           : ''
                                       }`}
                                     >
-                                      <div className="flex flex-col gap-2.5">
+                                      <div className="flex flex-col gap-2">
                                         <div className="flex flex-wrap items-center justify-between gap-2">
                                           <div className="flex flex-wrap items-center gap-1.5">
                                             <Bug className="h-4 w-4 shrink-0 text-rose-700 dark:text-rose-300" />
@@ -2049,15 +2063,15 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                * TAB 3: VISUAL REGRESSION BEFORE/AFTER SPLIT SLIDER
                * ================================================================= */}
               {activeTab === 'visual-diff' && (
-                <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-4 sm:p-5">
+                <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3 sm:px-4 sm:py-3">
                   {/* Top Capture Control Bar */}
-                  <div className="flex flex-col gap-2.5 rounded-2xl bg-[var(--bg-surface)]/90 p-3.5 shadow-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-col gap-2 rounded-2xl bg-[var(--bg-surface)]/90 px-3 py-2 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() => setShowVisualUrls((v) => !v)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)]/85 px-3 py-2 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)]/85 px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
                         >
                           {showVisualUrls ? (
                             <ChevronDown className="h-3.5 w-3.5" />
@@ -2073,7 +2087,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           <button
                             type="button"
                             onClick={() => setVisualTheme('dark')}
-                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
                               visualTheme === 'dark'
                                 ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                                 : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
@@ -2085,7 +2099,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           <button
                             type="button"
                             onClick={() => setVisualTheme('light')}
-                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
                               visualTheme === 'light'
                                 ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                                 : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
@@ -2101,7 +2115,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         type="button"
                         disabled={loadingVisual || !runId}
                         onClick={() => void handleRunVisualRegression()}
-                        className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
+                        className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
                       >
                         {loadingVisual ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2220,9 +2234,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       </div>
 
                       {/* Main Visual Stage */}
-                      <div className="rounded-2xl bg-[var(--bg-surface)] p-3.5 shadow-sm">
+                      <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-sm">
                         {visualMode === 'slider' && (
-                          <div className="flex flex-col gap-2.5">
+                          <div className="flex flex-col gap-2">
                             {/* Always-Visible Orientation Header — above the fold & zero overlap with screenshot */}
                             <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
                               <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/14 px-2.5 py-0.5 font-semibold text-amber-700 dark:text-amber-300">
@@ -2245,15 +2259,20 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               onPointerMove={handleSliderPointerMove}
                               onPointerUp={handleSliderPointerUp}
                               onPointerCancel={handleSliderPointerUp}
-                              className="relative w-full cursor-ew-resize select-none overflow-hidden rounded-xl bg-[var(--bg-code)] shadow-xs"
-                              style={{ touchAction: 'none' }}
+                              className="relative mx-auto w-full shrink-0 cursor-ew-resize select-none overflow-hidden rounded-xl bg-[var(--bg-code)] shadow-xs"
+                              style={{
+                                touchAction: 'none',
+                                aspectRatio: `${visualViewportW} / ${visualViewportH}`,
+                                maxWidth: `${visualSliderMaxW}px`,
+                                maxHeight: `${visualSliderMaxH}px`
+                              }}
                             >
                               {/* Base layer: Sau PR (After) */}
                               <img
                                 src={activeVisualEntry.afterDataUrl}
                                 alt="Sau PR"
                                 draggable={false}
-                                className="block h-auto w-full"
+                                className="pointer-events-none absolute inset-0 block h-full w-full object-contain"
                               />
 
                               {/* Clipped overlay: Trước PR (Before) */}
@@ -2267,7 +2286,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                   src={activeVisualEntry.beforeDataUrl}
                                   alt="Trước PR"
                                   draggable={false}
-                                  className="block h-full w-full object-fill"
+                                  className="block h-full w-full object-contain"
                                 />
                               </div>
 
@@ -2288,7 +2307,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                             </div>
 
                             {/* Accessible Range Control + Quick Snap Pills */}
-                            <div className="flex flex-wrap items-center gap-3 rounded-xl bg-[var(--bg-surface-2)]/65 px-3.5 py-2">
+                            <div className="flex flex-wrap items-center gap-3 rounded-xl bg-[var(--bg-surface-2)]/65 px-3 py-1.5">
                               <span className="text-[11px] font-medium text-[var(--text-secondary)]">
                                 Trước PR
                               </span>
@@ -2326,7 +2345,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         )}
 
                         {visualMode === 'diff' && (
-                          <div className="flex flex-col gap-3">
+                          <div className="flex flex-col gap-2.5">
                             <button
                               type="button"
                               onClick={() =>
@@ -2336,12 +2355,17 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                   subtitle: `${activeVisualEntry.diffPercent.toFixed(2)}% lệch (${activeVisualEntry.diffPixels.toLocaleString()} px)`
                                 })
                               }
-                              className="group relative overflow-hidden rounded-xl bg-[var(--bg-code)] text-left"
+                              className="group relative mx-auto block w-full shrink-0 overflow-hidden rounded-xl bg-[var(--bg-code)] text-left shadow-xs"
+                              style={{
+                                aspectRatio: `${visualViewportW} / ${visualViewportH}`,
+                                maxWidth: `${visualDiffMaxW}px`,
+                                maxHeight: `${visualDiffMaxH}px`
+                              }}
                             >
                               <img
                                 src={activeVisualEntry.diffDataUrl}
                                 alt={`Pixelmatch diff: ${activeVisualEntry.label}`}
-                                className="block h-auto w-full"
+                                className="absolute inset-0 block h-full w-full object-contain"
                               />
                               <div className="pointer-events-none absolute bottom-3 left-3 inline-flex items-center gap-1.5 rounded-full bg-slate-950/72 px-3 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur-md">
                                 <Layers className="h-3 w-3 text-rose-400" />
@@ -2355,7 +2379,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
 
                             {/* Changed Regions Bounding-Box Legend */}
                             {activeVisualEntry.changedRegions.length > 0 && (
-                              <div className="flex flex-col gap-2 rounded-xl bg-[var(--bg-surface-2)]/60 p-3">
+                              <div className="flex flex-col gap-1.5 rounded-xl bg-[var(--bg-surface-2)]/60 p-2.5">
                                 <span className="text-[11px] font-semibold text-[var(--text-primary)]">
                                   Các vùng thay đổi phát hiện bởi Pixelmatch (
                                   {activeVisualEntry.changedRegions.length})
@@ -2364,7 +2388,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                   {activeVisualEntry.changedRegions.map((reg, idx) => (
                                     <span
                                       key={`${idx}-${reg.label}`}
-                                      className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/14 px-2.5 py-1 text-[11px] text-rose-700 dark:text-rose-300"
+                                      className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/14 px-2.5 py-0.5 text-[11px] text-rose-700 dark:text-rose-300"
                                     >
                                       <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
                                       <span className="font-medium">{reg.label}</span>
@@ -2380,8 +2404,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         )}
 
                         {visualMode === 'side-by-side' && (
-                          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-                            <div className="flex flex-col gap-2">
+                          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                            <div className="flex flex-col gap-1.5">
                               <div className="flex items-center justify-between">
                                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                                   <span className="h-2 w-2 rounded-full bg-amber-500" />
@@ -2404,12 +2428,12 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 <img
                                   src={activeVisualEntry.beforeDataUrl}
                                   alt="Trước PR"
-                                  className="block h-auto w-full"
+                                  className="mx-auto block max-h-[380px] w-full object-contain"
                                 />
                               </button>
                             </div>
 
-                            <div className="flex flex-col gap-2">
+                            <div className="flex flex-col gap-1.5">
                               <div className="flex items-center justify-between">
                                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                                   <span className="h-2 w-2 rounded-full bg-violet-500" />
@@ -2432,7 +2456,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 <img
                                   src={activeVisualEntry.afterDataUrl}
                                   alt="Sau PR"
-                                  className="block h-auto w-full"
+                                  className="mx-auto block max-h-[380px] w-full object-contain"
                                 />
                               </button>
                             </div>
@@ -2441,7 +2465,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       </div>
 
                       {/* Bottom Metrics Strip */}
-                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-[var(--bg-surface)]/90 px-4 py-3 shadow-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-surface)]/90 px-3.5 py-2 shadow-xs">
                         <div className="flex flex-wrap items-center gap-2.5 text-xs">
                           <span
                             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${VISUAL_STATUS_META[activeVisualEntry.status].badgeClass}`}
@@ -2761,7 +2785,7 @@ const KpiPill: React.FC<{
   toneClass: string;
 }> = ({ label, value, toneClass }) => (
   <span
-    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${toneClass}`}
+    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${toneClass}`}
   >
     <span className="opacity-85">{label}</span>
     <span className="font-mono tabular-nums">{value}</span>

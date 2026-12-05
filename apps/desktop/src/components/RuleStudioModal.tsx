@@ -127,6 +127,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const [loading, setLoading] = useState(false);
 
   // Compiler & Rule Testbench state
+  const [authorMode, setAuthorMode] = useState<'nl' | 'ast-grep'>('nl');
   const [naturalText, setNaturalText] = useState(initialPrompt ?? '');
   const [sampleCode, setSampleCode] = useState(initialSampleCode ?? '');
   const [compiler, setCompiler] = useState<'heuristic' | 'claude-cli' | 'codex-cli'>('heuristic');
@@ -280,6 +281,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       setNaturalText(initialPrompt);
       setSampleCode(initialSampleCode ?? '');
       setTab('compile');
+      setAuthorMode('nl');
       setDraftRule(null);
       setDraftExplanation('');
       setIsEditingExisting(false);
@@ -409,6 +411,13 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   };
 
   const handleStartManualAstGrep = () => {
+    setAuthorMode('ast-grep');
+    if (draftRule) {
+      if (draftRule.engine !== 'ast-grep') {
+        handleSelectDraftEngine('ast-grep');
+      }
+      return;
+    }
     const desc = naturalText.trim() || 'Quy tắc AST Structural bằng ast-grep';
     const shortName = desc.length > 68 ? `${desc.slice(0, 65).trim()}...` : desc;
     const slug = `custom-ast-grep-${Date.now().toString(36).slice(-5)}`;
@@ -497,6 +506,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       setDraftRule(null);
       setDraftExplanation('');
       setIsEditingExisting(false);
+      setAuthorMode('nl');
       setDryRunResult(null);
       setNaturalText('');
       setSampleCode('');
@@ -751,6 +761,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                     onClick={() => {
                       setDraftRule(null);
                       setIsEditingExisting(false);
+                      setAuthorMode('nl');
                       setDryRunResult(null);
                     }}
                     className="rounded-md bg-violet-500/12 px-2 py-0.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
@@ -760,104 +771,151 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                 </div>
               ) : (
                 <>
-                  <div>
-                    <label className="block text-xs font-semibold text-[var(--text-primary)]">
-                      Mô tả quy tắc bằng ngôn ngữ tự nhiên (Tiếng Việt hoặc Tiếng Anh)
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={naturalText}
-                      onChange={(e) => setNaturalText(e.target.value)}
-                      placeholder='Ví dụ: "Mọi service gọi API phải kế thừa BaseApiService và không inject HttpClient trực tiếp"'
-                      className="mt-2 w-full rounded-xl bg-[var(--bg-surface-2)]/75 p-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
-                    />
-
-                    {/* Quick example chips */}
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      <span className="text-[10px] text-[var(--text-muted)]">Gợi ý nhanh:</span>
-                      {EXAMPLE_PROMPTS.map((ex) => (
-                        <button
-                          key={ex}
-                          type="button"
-                          onClick={() => setNaturalText(ex)}
-                          className="max-w-xs truncate rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
-                        >
-                          {ex}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                      Đoạn code ví dụ sai / cần kiểm tra (tùy chọn)
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={sampleCode}
-                      onChange={(e) => setSampleCode(e.target.value)}
-                      placeholder="Dán 1 đoạn code mẫu để compiler sinh regex/AST chính xác hơn..."
-                      className="mt-1.5 w-full rounded-xl bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                    />
-                  </div>
-
-                  {/* Compiler Selector + Action */}
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs text-[var(--text-muted)]">Trình biên dịch:</span>
-                      {(
-                        [
-                          ['heuristic', 'Heuristic / Nhanh'],
-                          ['claude-cli', 'Claude Sub'],
-                          ['codex-cli', 'Codex Sub']
-                        ] as const
-                      ).map(([id, label]) => (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => setCompiler(id)}
-                          className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
-                            compiler === id
-                              ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-                              : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="flex items-center gap-2">
+                  {/* 2-Mode Authoring Pill Toggle */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      role="tablist"
+                      aria-label="Chế độ tạo Rule"
+                      className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/75 p-1"
+                    >
                       <button
                         type="button"
+                        role="tab"
+                        aria-selected={authorMode === 'nl'}
+                        onClick={() => setAuthorMode('nl')}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                          authorMode === 'nl'
+                            ? 'bg-[var(--bg-surface)] text-violet-700 shadow-sm dark:text-violet-300'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <Wand2 className="h-3.5 w-3.5" />
+                        <span>Biên dịch từ Tiếng Việt</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={authorMode === 'ast-grep'}
                         onClick={handleStartManualAstGrep}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500/14 px-3 py-2 text-xs font-semibold text-cyan-700 transition-colors hover:bg-cyan-500/22 dark:text-cyan-300"
-                        title="Mở nhanh trình soạn thảo AST Structural Pattern (ast-grep) + Auto-Fix"
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                          authorMode === 'ast-grep'
+                            ? 'bg-[var(--bg-surface)] text-cyan-700 shadow-sm dark:text-cyan-300'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
                       >
                         <Cpu className="h-3.5 w-3.5" />
-                        Soạn ast-grep
-                      </button>
-                      <button
-                        type="button"
-                        disabled={compiling || !naturalText.trim()}
-                        onClick={() => void handleCompile()}
-                        className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
-                      >
-                        {compiling ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Sparkles className="h-3.5 w-3.5" />
-                        )}
-                        Biên dịch Rule
+                        <span>Soạn ast-grep (Rust)</span>
                       </button>
                     </div>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {authorMode === 'nl'
+                        ? 'Mô tả bằng ngôn ngữ tự nhiên để tự sinh Rule'
+                        : 'Soạn trực tiếp AST Structural Pattern & Auto-Fix (Rust)'}
+                    </span>
                   </div>
+
+                  {authorMode === 'nl' && (
+                    <>
+                      <div>
+                        <label className="block text-xs font-semibold text-[var(--text-primary)]">
+                          Mô tả quy tắc bằng ngôn ngữ tự nhiên (Tiếng Việt hoặc Tiếng Anh)
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={naturalText}
+                          onChange={(e) => setNaturalText(e.target.value)}
+                          placeholder='Ví dụ: "Mọi service gọi API phải kế thừa BaseApiService và không inject HttpClient trực tiếp"'
+                          className="mt-2 w-full rounded-xl bg-[var(--bg-surface-2)]/75 p-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                        />
+
+                        {/* Quick example chips */}
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] text-[var(--text-muted)]">Gợi ý nhanh:</span>
+                          {EXAMPLE_PROMPTS.map((ex) => (
+                            <button
+                              key={ex}
+                              type="button"
+                              onClick={() => setNaturalText(ex)}
+                              className="max-w-xs truncate rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
+                            >
+                              {ex}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                          Đoạn code ví dụ sai / cần kiểm tra (tùy chọn)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={sampleCode}
+                          onChange={(e) => setSampleCode(e.target.value)}
+                          placeholder="Dán 1 đoạn code mẫu để compiler sinh regex/AST chính xác hơn..."
+                          className="mt-1.5 w-full rounded-xl bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                        />
+                      </div>
+
+                      {/* Compiler Selector + Action */}
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs text-[var(--text-muted)]">Trình biên dịch:</span>
+                          {(
+                            [
+                              ['heuristic', 'Heuristic / Nhanh'],
+                              ['claude-cli', 'Claude Sub'],
+                              ['codex-cli', 'Codex Sub']
+                            ] as const
+                          ).map(([id, label]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => setCompiler(id)}
+                              className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                                compiler === id
+                                  ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                                  : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleStartManualAstGrep}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500/14 px-3 py-2 text-xs font-semibold text-cyan-700 transition-colors hover:bg-cyan-500/22 dark:text-cyan-300"
+                            title="Mở nhanh trình soạn thảo AST Structural Pattern (ast-grep) + Auto-Fix"
+                          >
+                            <Cpu className="h-3.5 w-3.5" />
+                            Soạn ast-grep
+                          </button>
+                          <button
+                            type="button"
+                            disabled={compiling || !naturalText.trim()}
+                            onClick={() => void handleCompile()}
+                            className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                          >
+                            {compiling ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3.5 w-3.5" />
+                            )}
+                            Biên dịch Rule
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </>
               )}
 
               {/* Compiled / Edited Rule Preview + Testbench + Dry-Run */}
               {draftRule && effectivePreviewRule && (
-                <div className="prism-card animate-fade-slide-up flex flex-col gap-3.5 rounded-xl p-4">
+                <div className="prism-card animate-fade-slide-up flex flex-col gap-3 rounded-xl p-3.5">
                   {/* Rule Header + Primary Actions */}
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">

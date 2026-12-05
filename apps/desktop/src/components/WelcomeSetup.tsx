@@ -20,10 +20,8 @@ import {
   RotateCcw,
   Search,
   Sparkles,
-  Terminal,
   Trash2,
-  X,
-  Zap
+  X
 } from 'lucide-react';
 import type {
   EnvironmentStatus,
@@ -80,8 +78,6 @@ interface WelcomeSetupProps {
   starting: boolean;
 }
 
-const LAUNCHPAD_PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
-
 const CLI_SETUP_COMMANDS: Record<
   'gh' | 'claude' | 'codex' | 'prism-cli',
   { title: string; command: string; note: string }
@@ -123,12 +119,53 @@ function sumRecordValues(obj?: Record<string, number>): number {
   return total;
 }
 
+function getRunModeBadge(run: ReviewRun): { label: string; cls: string; title: string } {
+  const isWorkingTree =
+    run.pr.source === 'working-tree' ||
+    run.pr.headRef === 'WORKING_TREE' ||
+    run.pr.title.includes('Working Tree');
+
+  if (isWorkingTree) {
+    return {
+      label: 'Working Tree',
+      cls: 'bg-amber-500/14 text-amber-700 dark:text-amber-300',
+      title: `Working Tree · ${PROVIDER_META[run.provider].label}`
+    };
+  }
+
+  switch (run.provider) {
+    case 'ast-only':
+      return {
+        label: 'AST',
+        cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+        title: PROVIDER_META['ast-only'].label
+      };
+    case 'claude-cli':
+      return {
+        label: 'Claude',
+        cls: 'bg-orange-500/12 text-orange-700 dark:text-orange-300',
+        title: PROVIDER_META['claude-cli'].label
+      };
+    case 'codex-cli':
+      return {
+        label: 'Codex',
+        cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300',
+        title: PROVIDER_META['codex-cli'].label
+      };
+    case 'both':
+      return {
+        label: 'Both',
+        cls: 'bg-violet-500/14 text-violet-700 dark:text-violet-300',
+        title: PROVIDER_META.both.label
+      };
+  }
+}
+
 export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   envStatus,
   engineOffline,
   onRetryHealth,
   provider,
-  onChangeProvider,
   repoPath,
   recentRepos,
   repoInfo,
@@ -181,8 +218,17 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
         setSetupPopover(null);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSetupPopover(null);
+      }
+    };
     window.addEventListener('mousedown', onDocClick);
-    return () => window.removeEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [setupPopover]);
 
   useEffect(() => {
@@ -267,9 +313,9 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
       onLoadRepo(picked);
       return;
     }
-    // Outside Tauri (browser preview) or cancelled dialog
     pathInputRef.current?.focus();
-    const hint = 'Trình duyệt web không hỗ trợ chọn thư mục hệ thống — hãy dán đường dẫn repo trực tiếp vào ô bên cạnh rồi bấm Nạp.';
+    const hint =
+      'Trình duyệt web không hỗ trợ chọn thư mục hệ thống — hãy dán đường dẫn repo trực tiếp vào ô bên cạnh rồi bấm Nạp.';
     setBrowseHint(hint);
     onNotify('info', 'Dán đường dẫn Git Repository', hint);
   };
@@ -283,20 +329,16 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     }
   };
 
-  const isProviderReady = (p: ReviewProvider): boolean => {
-    if (p === 'ast-only') return true;
-    if (!envStatus) return false;
-    if (p === 'claude-cli') return envStatus.claude.installed;
-    if (p === 'codex-cli') return envStatus.codex.installed;
-    return envStatus.claude.installed && envStatus.codex.installed;
-  };
-
   const hardwareLabel = useMemo(() => {
     if (!envStatus) return null;
     const isArm = envStatus.arch === 'arm64' || envStatus.cpuModel?.includes('Apple');
-    const cpu = isArm ? 'Apple Silicon' : envStatus.arch.toUpperCase();
-    return envStatus.memoryGb ? `${cpu} · ${envStatus.memoryGb}GB` : cpu;
+    return isArm ? 'Apple Silicon' : envStatus.arch.toUpperCase();
   }, [envStatus]);
+
+  const hardwareTooltip = useMemo(() => {
+    if (!hardwareLabel) return undefined;
+    return envStatus?.memoryGb ? `${hardwareLabel} · ${envStatus.memoryGb}GB RAM` : hardwareLabel;
+  }, [envStatus?.memoryGb, hardwareLabel]);
 
   const filteredPrs = useMemo(() => {
     if (!repoInfo) return [];
@@ -357,6 +399,13 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     return workingTree.totalFiles;
   }, [workingTree, workingTreeMode]);
 
+  const readyPathToLoad = pathInput.trim() || repoPath.trim();
+  const hasPendingRepoPath = repoPath.trim().length > 0 || pathInput.trim().length > 0;
+
+  const ghReady = Boolean(envStatus?.gh.installed && envStatus?.gh.authenticated);
+  const claudeReady = Boolean(envStatus?.claude.installed);
+  const codexReady = Boolean(envStatus?.codex.installed);
+
   const handleCopyCliCmd = async (cmd: string) => {
     try {
       await navigator.clipboard.writeText(cmd);
@@ -369,11 +418,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   };
 
   return (
-    <div className="prism-aura relative flex-1 overflow-y-auto px-6 py-8">
-      <div className="mx-auto flex max-w-5xl flex-col gap-6 pb-10">
+    <div className="prism-aura relative flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-5">
+      <div className="mx-auto flex min-h-full w-full max-w-6xl flex-1 flex-col gap-5 pb-3">
         {/* Offline Engine Warning */}
         {engineOffline && (
-          <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-500/12 px-4 py-3">
+          <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-500/12 px-4 py-2.5">
             <div className="flex items-center gap-3">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
               <div className="text-xs">
@@ -396,65 +445,99 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           </div>
         )}
 
-        {/* Hero Header */}
-        <section className="flex flex-col items-center pt-2 text-center">
-          <div className="mb-4 flex items-center justify-center rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[0_6px_32px_-8px_rgba(139,92,246,0.38)]">
-            <PrismLogoMark size={34} />
+        {/* Compact macOS Native Workspace Header (~60px) */}
+        <header className="flex min-h-[58px] flex-wrap items-center justify-between gap-3 py-0.5">
+          {/* Left: Subtle Prism Logo Tile + Workspace Title & Technical Subtitle */}
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+              <PrismLogoMark size={28} />
+            </div>
+            <div className="min-w-0">
+              <h1 className="truncate text-[17px] font-semibold leading-tight tracking-tight text-[var(--text-primary)]">
+                Không gian làm việc
+              </h1>
+              <p className="mt-0.5 truncate text-[11.5px] leading-tight text-[var(--text-muted)]">
+                Code Review · Archify · E2E Runtime · Local-first
+              </p>
+            </div>
           </div>
-          <h1 className="text-3xl font-bold tracking-tight text-[var(--text-primary)] dark:bg-gradient-to-b dark:from-[var(--text-primary)] dark:to-[var(--text-secondary)] dark:bg-clip-text dark:text-transparent sm:text-4xl">
-            Review PR 300+ file Angular trong vài phút
-          </h1>
-          <p className="mt-2.5 max-w-2xl text-sm leading-relaxed text-[var(--text-secondary)]">
-            Tự động lọc nhiễu, gom cụm <span className="font-mono text-xs text-[var(--text-primary)]">.ts / .html / .scss</span>, bắt trùng lặp constant & lệch chuẩn bằng{' '}
-            <span className="font-medium text-[var(--text-primary)]">Repo DNA + AST 100%</span> rồi dùng chính gói Claude / Codex của bạn để soi sâu logic nghiệp vụ.
-          </p>
 
-          {/* Clickable Environment Readiness Pills + Setup Popover */}
-          <div className="relative mt-5 flex flex-wrap items-center justify-center gap-2" ref={setupPopoverRef}>
+          {/* Right: Compact Telemetry Status Pills + CLI Install Pill + Understated Demo Pill */}
+          <div
+            className="relative flex flex-wrap items-center justify-end gap-1.5"
+            ref={setupPopoverRef}
+          >
             <EnvPill
-              icon={<Terminal className="h-3 w-3" />}
-              label="gh CLI"
-              ready={Boolean(envStatus?.gh.installed && envStatus?.gh.authenticated)}
-              sub={envStatus?.gh.authenticated ? 'Đã đăng nhập' : envStatus?.gh.installed ? 'Chưa login' : 'Chưa cài'}
+              label="gh"
+              ready={ghReady}
+              active={setupPopover === 'gh'}
+              title={`gh CLI — ${
+                envStatus?.gh.authenticated
+                  ? 'Đã đăng nhập (bấm xem lệnh)'
+                  : envStatus?.gh.installed
+                    ? 'Chưa đăng nhập (bấm xem lệnh)'
+                    : 'Chưa cài đặt (bấm xem lệnh)'
+              }`}
               onClick={() => setSetupPopover((v) => (v === 'gh' ? null : 'gh'))}
             />
             <EnvPill
-              icon={<Sparkles className="h-3 w-3" />}
-              label="Claude Sub"
-              ready={Boolean(envStatus?.claude.installed)}
-              sub={envStatus?.claude.installed ? 'Sẵn sàng' : 'Chưa cài'}
+              label="Claude"
+              ready={claudeReady}
+              active={setupPopover === 'claude'}
+              title={`Claude Code CLI — ${
+                claudeReady ? 'Sẵn sàng (bấm xem lệnh)' : 'Chưa cài đặt (bấm xem lệnh)'
+              }`}
               onClick={() => setSetupPopover((v) => (v === 'claude' ? null : 'claude'))}
             />
             <EnvPill
-              icon={<Zap className="h-3 w-3" />}
-              label="Codex Sub"
-              ready={Boolean(envStatus?.codex.installed)}
-              sub={envStatus?.codex.installed ? 'Sẵn sàng' : 'Chưa cài'}
+              label="Codex"
+              ready={codexReady}
+              active={setupPopover === 'codex'}
+              title={`OpenAI Codex CLI — ${
+                codexReady ? 'Sẵn sàng (bấm xem lệnh)' : 'Chưa cài đặt (bấm xem lệnh)'
+              }`}
               onClick={() => setSetupPopover((v) => (v === 'codex' ? null : 'codex'))}
             />
             {hardwareLabel && (
-              <EnvPill
-                icon={<Cpu className="h-3 w-3" />}
-                label={hardwareLabel}
-                ready={true}
-              />
+              <div
+                title={hardwareTooltip}
+                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-card)]"
+              >
+                <Cpu className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                <span className="whitespace-nowrap">{hardwareLabel}</span>
+              </div>
             )}
             <button
               type="button"
               onClick={() => setSetupPopover((v) => (v === 'prism-cli' ? null : 'prism-cli'))}
               title="Cài đặt Terminal CLI (prism .) & Skill Claude Code /prism-review"
-              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 font-mono text-[11px] font-medium transition-colors ${
                 setupPopover === 'prism-cli'
-                  ? 'bg-violet-500/20 text-violet-700 dark:text-violet-200'
-                  : 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300'
+                  ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
+                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <span className="font-bold opacity-80">&gt;_</span>
-              <span>CLI: prism .</span>
+              <span className="font-bold opacity-75">&gt;_</span>
+              <span className="whitespace-nowrap">prism .</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={starting || engineOffline}
+              onClick={() => onStartDemo(provider)}
+              title="Mở nhanh PR mẫu Angular 120+ file để trải nghiệm Cockpit"
+              className="ml-1 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-violet-500/14 px-3 text-[11.5px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 disabled:cursor-not-allowed disabled:opacity-45 dark:text-violet-300"
+            >
+              {starting ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Play className="h-3 w-3 fill-current" />
+              )}
+              <span className="whitespace-nowrap">Mở PR mẫu</span>
             </button>
 
             {setupPopover && (
-              <div className="prism-modal animate-fade-slide-up absolute top-10 z-40 w-[380px] max-w-[92vw] rounded-xl p-3.5 text-left">
+              <div className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-40 w-[380px] max-w-[92vw] rounded-xl p-3.5 text-left">
                 <div className="flex items-start justify-between gap-2">
                   <div className="text-xs font-semibold text-[var(--text-primary)]">
                     {CLI_SETUP_COMMANDS[setupPopover].title}
@@ -476,7 +559,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     onClick={() => void handleCopyCliCmd(CLI_SETUP_COMMANDS[setupPopover].command)}
                     className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
                   >
-                    {copiedCmd ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                    {copiedCmd ? (
+                      <Check className="h-3 w-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
                     Copy
                   </button>
                 </div>
@@ -486,88 +573,19 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               </div>
             )}
           </div>
+        </header>
 
-          {/* Inline Provider Segmented Selector */}
-          <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-1 rounded-xl bg-[var(--bg-surface)] p-1 shadow-[var(--shadow-card)]">
-            {LAUNCHPAD_PROVIDERS.map((p) => {
-              const meta = PROVIDER_META[p];
-              const ready = isProviderReady(p);
-              const selected = provider === p;
-              return (
-                <button
-                  key={p}
-                  type="button"
-                  disabled={!ready}
-                  onClick={() => onChangeProvider(p)}
-                  title={!ready ? 'Chưa cài CLI — bấm vào badge trạng thái phía trên để xem lệnh cài' : meta.description}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
-                    !ready
-                      ? 'cursor-not-allowed text-[var(--text-muted)]/60'
-                      : selected
-                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-sm'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <span className={`h-2 w-2 rounded-full ${ready ? meta.dotClass : 'bg-slate-400/50'}`} />
-                  <span>{meta.shortLabel}</span>
-                  {!ready && (
-                    <span className="rounded bg-[var(--bg-surface-2)] px-1 py-0 text-[9px] text-[var(--text-muted)]">
-                      Chưa cài
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* Big Prominent Demo CTA Card */}
-        <section className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-violet-500/[0.12] via-[var(--bg-surface)] to-cyan-500/[0.09] p-5 shadow-[0_16px_48px_-18px_rgba(124,58,237,0.32)]">
-          <div className="pointer-events-none absolute -right-12 -top-12 h-44 w-44 rounded-full bg-violet-500/15 blur-3xl" />
-          <div className="relative flex flex-col justify-between gap-5 lg:flex-row lg:items-center">
-            <div className="max-w-xl">
-              <div className="inline-flex items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
-                <Sparkles className="h-3 w-3" />
-                Trải nghiệm ngay trong 3 giây · Không cần cấu hình
-              </div>
-              <h2 className="mt-2.5 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
-                Chạy thử ngay: Demo PR Angular 120+ file
-              </h2>
-              <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-                Mô phỏng 1 PR thực tế nhiều phiên AI code: chứa file constant đẻ thừa trùng repo chung, lệch chuẩn <code className="font-mono">inject()</code> vs <code className="font-mono">constructor</code>, RxJS memory leak, và 50+ file nhiễu tự động thu gọn.
-              </p>
-            </div>
-
-            <div className="flex flex-col items-stretch gap-2 sm:items-end">
-              <button
-                type="button"
-                disabled={starting || engineOffline}
-                onClick={() => onStartDemo(provider)}
-                className="prism-btn-glow inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold"
-              >
-                {starting ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Play className="h-4 w-4 fill-current" />
-                )}
-                <span>Khởi chạy Demo PR 120+ file</span>
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        </section>
-
-        {/* Bottom 2-column grid: Real Repo Picker & Recent Runs */}
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          {/* Real Repo Picker (7 cols) */}
-          <section className="prism-card flex flex-col rounded-2xl p-5 lg:col-span-7">
+        {/* Primary 2-Column Workspace (fills ~82% of viewport height) */}
+        <div className="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-12">
+          {/* Left Column (7 cols): Mở Git Repository */}
+          <section className="prism-card flex min-h-[480px] flex-col rounded-2xl p-5 lg:col-span-7">
             <div className="flex items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                  Mở Git Repository thực tế
-                </h3>
+              <div className="min-w-0">
+                <h2 className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
+                  Mở Git Repository
+                </h2>
                 <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                  Chọn thư mục project trên máy để tự động nạp danh sách GitHub PR hoặc so sánh nhánh local.
+                  Chọn thư mục project trên máy để tự động nạp GitHub PR, nhánh local hoặc thay đổi Working Tree.
                 </p>
               </div>
               {repoInfo && (
@@ -722,9 +740,30 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   )}
                 </div>
 
+                {/* Subtle Working Tree quick-jump banner when uncommitted changes exist on another tab */}
+                {workingTreeTotal > 0 && sourceTab !== 'working-tree' && (
+                  <div className="mb-2.5 flex items-center justify-between gap-2 rounded-xl bg-amber-500/10 px-3 py-2 text-[11.5px]">
+                    <div className="flex min-w-0 items-center gap-2 text-amber-800 dark:text-amber-200">
+                      <FileDiff className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
+                      <span className="truncate">
+                        Đang có <strong className="font-semibold tabular-nums">{workingTreeTotal}</strong> file chưa commit trên nhánh{' '}
+                        <code className="font-mono text-[11px]">{repoInfo.currentBranch}</code>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSourceTab('working-tree')}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/16 px-2.5 py-1 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-200"
+                    >
+                      <span>Review ngay</span>
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+
                 {sourceTab === 'prs' ? (
                   repoInfo.prs.length > 0 ? (
-                    <div className="mt-2 flex flex-col gap-2">
+                    <div className="mt-1 flex flex-1 flex-col gap-2">
                       {/* PR Search Input */}
                       <div className="relative">
                         <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -746,9 +785,9 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         )}
                       </div>
 
-                      <div className="flex max-h-52 flex-col gap-1.5 overflow-y-auto pr-1">
+                      <div className="flex max-h-[340px] flex-1 flex-col gap-1.5 overflow-y-auto pr-1 lg:max-h-[calc(100vh-390px)] lg:min-h-[180px]">
                         {filteredPrs.length === 0 ? (
-                          <div className="py-6 text-center text-xs text-[var(--text-muted)]">
+                          <div className="py-8 text-center text-xs text-[var(--text-muted)]">
                             Không có PR nào khớp “{prSearch}”.
                           </div>
                         ) : (
@@ -808,60 +847,71 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <div className="mt-4 rounded-xl bg-[var(--bg-surface-2)]/55 p-5 text-center text-xs text-[var(--text-muted)]">
-                      Không tìm thấy GitHub PR đang mở. Bạn có thể chuyển sang tab{' '}
-                      <button
-                        type="button"
-                        onClick={() => setSourceTab('branches')}
-                        className="font-medium text-violet-700 underline-offset-2 hover:underline dark:text-violet-300"
-                      >
-                        So sánh nhánh Local
-                      </button>{' '}
-                      để review trực tiếp từ Git!
+                    <div className="mt-2 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center text-xs text-[var(--text-muted)]">
+                      <p>
+                        Không tìm thấy GitHub PR đang mở. Bạn có thể chuyển sang tab{' '}
+                        <button
+                          type="button"
+                          onClick={() => setSourceTab('branches')}
+                          className="font-medium text-violet-700 underline-offset-2 hover:underline dark:text-violet-300"
+                        >
+                          So sánh nhánh Local
+                        </button>{' '}
+                        để review trực tiếp từ Git.
+                      </p>
                     </div>
                   )
                 ) : sourceTab === 'branches' ? (
-                  <div className="mt-3 grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[11px] font-medium text-[var(--text-muted)]">
-                        Nhánh gốc (Base)
-                      </label>
-                      <select
-                        value={baseBranch}
-                        onChange={(e) => setBaseBranch(e.target.value)}
-                        className="mt-1 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:brightness-105 focus:outline-none"
-                      >
-                        {repoInfo.branches.map((b) => (
-                          <option key={b} value={b}>
-                            {b}
-                          </option>
-                        ))}
-                      </select>
+                  <div className="mt-2 flex flex-1 flex-col gap-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-[11px] font-medium text-[var(--text-muted)]">
+                          Nhánh gốc (Base)
+                        </label>
+                        <select
+                          value={baseBranch}
+                          onChange={(e) => setBaseBranch(e.target.value)}
+                          className="mt-1 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:brightness-105 focus:outline-none"
+                        >
+                          {repoInfo.branches.map((b) => (
+                            <option key={b} value={b}>
+                              {b}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-[var(--text-muted)]">
+                          Nhánh cần review (Head)
+                        </label>
+                        <select
+                          value={headBranch}
+                          onChange={(e) => setHeadBranch(e.target.value)}
+                          className="mt-1 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:brightness-105 focus:outline-none"
+                        >
+                          {repoInfo.branches.map((b) => (
+                            <option key={b} value={b}>
+                              {b}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-[var(--text-muted)]">
-                        Nhánh cần review (Head)
-                      </label>
-                      <select
-                        value={headBranch}
-                        onChange={(e) => setHeadBranch(e.target.value)}
-                        className="mt-1 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:brightness-105 focus:outline-none"
-                      >
-                        {repoInfo.branches.map((b) => (
-                          <option key={b} value={b}>
-                            {b}
-                          </option>
-                        ))}
-                      </select>
+                    <div className="rounded-xl bg-[var(--bg-surface-2)]/45 px-3.5 py-3 text-[11.5px] text-[var(--text-muted)]">
+                      So sánh trực tiếp diff cục bộ giữa{' '}
+                      <code className="font-mono text-[var(--text-primary)]">{baseBranch || 'main'}</code>{' '}
+                      →{' '}
+                      <code className="font-mono text-[var(--text-primary)]">{headBranch || 'HEAD'}</code>{' '}
+                      không cần đẩy nhánh lên GitHub.
                     </div>
                   </div>
                 ) : workingTreeTotal === 0 || !workingTree ? (
-                  <div className="mt-3 flex flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 px-4 py-7 text-center">
+                  <div className="mt-2 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 px-4 py-8 text-center">
                     <CheckCircle2 className="h-6 w-6 text-emerald-600/80 dark:text-emerald-400/80" />
                     <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
                       Working tree sạch — chưa có thay đổi local nào.
                     </p>
-                    <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                    <p className="mt-1 max-w-sm text-[11px] text-[var(--text-muted)]">
                       Mọi chỉnh sửa chưa commit trên nhánh{' '}
                       <code className="font-mono text-[var(--text-secondary)]">
                         {repoInfo.currentBranch}
@@ -870,7 +920,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </p>
                   </div>
                 ) : (
-                  <div className="mt-2 flex flex-col gap-3">
+                  <div className="mt-1 flex flex-1 flex-col gap-3">
                     {/* Breakdown chips */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -909,7 +959,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
                     {/* Sample changed files list */}
                     {workingTree.sampleFiles.length > 0 && (
-                      <div className="max-h-36 overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/55 p-2.5">
+                      <div className="max-h-52 flex-1 overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/55 p-2.5">
                         <div className="flex flex-col gap-1">
                           {workingTree.sampleFiles.map((fp) => (
                             <div
@@ -974,10 +1024,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
 
                 {/* Start Review Action Bar */}
-                <div className="mt-4 flex items-center justify-between gap-3 pt-2">
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    Động cơ:{' '}
-                    <span className="font-medium text-[var(--text-primary)]">
+                <div className="mt-auto flex items-center justify-between gap-3 pt-4">
+                  <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${PROVIDER_META[provider].dotClass}`} />
+                    <span className="shrink-0">Động cơ:</span>
+                    <span className="truncate font-medium text-[var(--text-primary)]">
                       {PROVIDER_META[provider].label}
                     </span>
                   </div>
@@ -988,7 +1039,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       onClick={() => {
                         onStartWorkingTreeReview?.(repoPath, workingTreeMode);
                       }}
-                      className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                      className="prism-btn-glow inline-flex shrink-0 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
                     >
                       {starting ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1024,7 +1075,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                           });
                         }
                       }}
-                      className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                      className="prism-btn-glow inline-flex shrink-0 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
                     >
                       {starting ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1036,21 +1087,71 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   )}
                 </div>
               </div>
+            ) : loadingRepo ? (
+              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
+                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+                  <Loader2 className="h-5 w-5 animate-spin text-violet-600 dark:text-violet-400" />
+                </div>
+                <p className="mt-3 text-xs font-semibold text-[var(--text-primary)]">
+                  Đang nạp repository...
+                </p>
+                {readyPathToLoad && (
+                  <p
+                    className="mt-1.5 max-w-md truncate rounded-md bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-muted)]"
+                    title={readyPathToLoad}
+                  >
+                    {readyPathToLoad}
+                  </p>
+                )}
+              </div>
+            ) : hasPendingRepoPath ? (
+              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
+                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-violet-500/12 text-violet-700 dark:text-violet-300">
+                  <GitBranch className="h-5 w-5" />
+                </div>
+                <p className="mt-3 text-[13px] font-semibold text-[var(--text-primary)]">
+                  Sẵn sàng nạp repository
+                </p>
+                <p className="mt-1 max-w-sm text-xs leading-relaxed text-[var(--text-muted)]">
+                  Bấm &apos;Nạp&apos; để tự động quét GitHub PR, nhánh local và thay đổi Working Tree
+                </p>
+                <div
+                  className="mt-2.5 max-w-full truncate rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]"
+                  title={readyPathToLoad}
+                >
+                  {readyPathToLoad}
+                </div>
+                <button
+                  type="button"
+                  disabled={engineOffline}
+                  onClick={() => {
+                    setBrowseHint(null);
+                    setPathInput(readyPathToLoad);
+                    onLoadRepo(readyPathToLoad);
+                  }}
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-violet-500/16 px-4 py-2 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 disabled:cursor-not-allowed disabled:opacity-45 dark:text-violet-300"
+                >
+                  <span>Nạp ngay</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
             ) : (
-              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 px-4 py-8 text-center">
-                <FolderOpen className="h-7 w-7 text-[var(--text-muted)]/60" />
-                <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
+              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
+                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--bg-surface)] text-[var(--text-muted)] shadow-[var(--shadow-card)]">
+                  <FolderOpen className="h-5 w-5" />
+                </div>
+                <p className="mt-3 text-[13px] font-semibold text-[var(--text-secondary)]">
                   Chưa chọn thư mục repository
                 </p>
-                <p className="mt-1 max-w-xs text-[11px] text-[var(--text-muted)]">
+                <p className="mt-1 max-w-xs text-xs leading-relaxed text-[var(--text-muted)]">
                   Dán đường dẫn dự án Angular/TypeScript hoặc bấm “Chọn thư mục” để tự động phát hiện PR đang mở.
                 </p>
               </div>
             )}
           </section>
 
-          {/* Recent Runs History & Multi-PR Inbox (5 cols) */}
-          <section className="prism-card flex flex-col rounded-2xl p-5 lg:col-span-5">
+          {/* Right Column (5 cols): Phiên gần đây & Inbox PR */}
+          <section className="prism-card flex min-h-[480px] flex-col rounded-2xl p-5 lg:col-span-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
                 <button
@@ -1158,17 +1259,17 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
 
                 {recentRuns.length === 0 ? (
-                  <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
+                  <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 p-6 text-center">
                     <Sparkles className="h-6 w-6 text-[var(--text-muted)]/60" />
                     <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
                       Chưa có lịch sử review
                     </p>
-                    <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                      Bấm nút chạy Demo ở trên để xem toàn bộ Cockpit hoạt động ngay lập tức.
+                    <p className="mt-1 max-w-xs text-[11px] text-[var(--text-muted)]">
+                      Nạp một Git Repository bên trái hoặc bấm “Mở PR mẫu” ở góc trên để trải nghiệm Cockpit.
                     </p>
                   </div>
                 ) : filteredRuns.length === 0 ? (
-                  <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
+                  <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 p-6 text-center">
                     <p className="text-xs font-medium text-[var(--text-secondary)]">
                       Không có phiên review khớp bộ lọc
                     </p>
@@ -1183,18 +1284,20 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     )}
                   </div>
                 ) : (
-                  <div className="mt-3 flex max-h-[340px] flex-col gap-2 overflow-y-auto pr-1">
+                  <div className="mt-3 flex max-h-[460px] flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-280px)] lg:min-h-[260px]">
                     {filteredRuns.map((run) => {
                       const score = run.summary?.healthScore ?? 0;
                       const scoreMeta = healthScoreColor(score);
                       const isPaused = run.status === 'paused-rate-limit';
+                      const modeBadge = getRunModeBadge(run);
                       const totalFindings =
                         run.findings.length ||
                         sumRecordValues(run.summary?.countsBySeverity) ||
                         sumRecordValues(run.summary?.countsByCategory) ||
                         sumRecordValues(run.summary?.countsByDecision);
                       const circumference = 2 * Math.PI * 14;
-                      const dashOffset = circumference * (1 - Math.max(0, Math.min(100, score)) / 100);
+                      const dashOffset =
+                        circumference * (1 - Math.max(0, Math.min(100, score)) / 100);
 
                       return (
                         <div
@@ -1241,9 +1344,15 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5">
-                              <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                              <span className="min-w-0 truncate text-xs font-semibold text-[var(--text-primary)]">
                                 {run.pr.number ? `#${run.pr.number} ` : ''}
                                 {run.pr.title}
+                              </span>
+                              <span
+                                title={modeBadge.title}
+                                className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[9.5px] font-semibold leading-none ${modeBadge.cls}`}
+                              >
+                                {modeBadge.label}
                               </span>
                             </div>
                             {/* Single-line metadata — zero orphan dot wrapping */}
@@ -1370,14 +1479,14 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
 
                 {loadingInbox && !inboxData ? (
-                  <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
+                  <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 p-6 text-center">
                     <Loader2 className="h-5 w-5 animate-spin text-violet-600 dark:text-violet-400" />
                     <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
                       Đang gom Inbox PR từ GitHub &amp; các repo gần đây...
                     </p>
                   </div>
                 ) : filteredInboxItems.length === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
+                  <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 p-6 text-center">
                     <Inbox className="h-6 w-6 text-[var(--text-muted)]/60" />
                     <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
                       {inboxSearch.trim()
@@ -1391,7 +1500,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </p>
                   </div>
                 ) : (
-                  <div className="flex max-h-[340px] flex-col gap-2 overflow-y-auto pr-1">
+                  <div className="flex max-h-[460px] flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-280px)] lg:min-h-[260px]">
                     {filteredInboxItems.map((item) => {
                       const ciMeta =
                         item.ciStatus === 'passing'
@@ -1519,49 +1628,31 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 };
 
 const EnvPill: React.FC<{
-  icon: React.ReactNode;
   label: string;
   ready: boolean;
-  sub?: string;
-  onClick?: () => void;
-}> = ({ icon, label, ready, sub, onClick }) => {
-  const cls = `inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
-    ready
-      ? 'bg-emerald-500/12 text-[var(--text-primary)]'
-      : 'bg-[var(--bg-surface)] text-[var(--text-muted)]'
-  } ${onClick ? 'cursor-pointer hover:bg-[var(--bg-surface-2)]' : ''}`;
-
-  const content = (
-    <>
-      <span className={ready ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-muted)]'}>
-        {icon}
-      </span>
-      <span>{label}</span>
-      {sub ? (
-        <span
-          className={`text-[10px] ${
-            ready ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-muted)]'
-          }`}
-        >
-          {ready ? '✓' : '·'} {sub}
-        </span>
-      ) : (
-        <span className="text-[10px] text-emerald-700 dark:text-emerald-400">✓</span>
-      )}
-    </>
-  );
-
-  if (onClick) {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        title="Bấm để xem hướng dẫn cài đặt CLI"
-        className={cls}
-      >
-        {content}
-      </button>
-    );
-  }
-  return <div className={cls}>{content}</div>;
-};
+  active?: boolean;
+  title?: string;
+  onClick: () => void;
+}> = ({ label, ready, active = false, title, onClick }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    title={title ?? 'Bấm để xem hướng dẫn cài đặt CLI'}
+    className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
+      active
+        ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
+        : ready
+          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)]'
+          : 'bg-[var(--bg-surface)]/80 text-[var(--text-muted)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-secondary)]'
+    }`}
+  >
+    <span className="whitespace-nowrap">{label}</span>
+    <span
+      className={`text-[10.5px] font-semibold ${
+        ready ? 'text-emerald-600 dark:text-emerald-400' : 'text-[var(--text-muted)]'
+      }`}
+    >
+      {ready ? '✓' : '·'}
+    </span>
+  </button>
+);

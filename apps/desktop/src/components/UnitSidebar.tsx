@@ -86,16 +86,35 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     const [collapsedChapters, setCollapsedChapters] = useState<Record<string, boolean>>({});
     const listContainerRef = useRef<HTMLDivElement | null>(null);
 
-    // Keep selected unit visible when navigating with j/k
+    // Keep selected unit visible when navigating with j/k or switching groupMode
     useEffect(() => {
-      if (!selectedUnitId || !listContainerRef.current) return;
-      const el = listContainerRef.current.querySelector<HTMLElement>(
-        `[data-unit-id="${CSS.escape(selectedUnitId)}"]`
-      );
-      if (el) {
-        el.scrollIntoView({ block: 'nearest' });
+      const container = listContainerRef.current;
+      if (!selectedUnitId || !container) return;
+
+      let target: HTMLElement | null = null;
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        try {
+          target = container.querySelector<HTMLElement>(
+            `[data-unit-id="${CSS.escape(selectedUnitId)}"]`
+          );
+        } catch {
+          target = null;
+        }
       }
-    }, [selectedUnitId]);
+      if (!target) {
+        const candidates = container.querySelectorAll<HTMLElement>('[data-unit-id]');
+        for (const el of candidates) {
+          if (el.getAttribute('data-unit-id') === selectedUnitId) {
+            target = el;
+            break;
+          }
+        }
+      }
+
+      if (target) {
+        target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
+    }, [selectedUnitId, groupMode]);
 
     const findingsByUnit = useMemo(() => {
       const map = new Map<string, Finding[]>();

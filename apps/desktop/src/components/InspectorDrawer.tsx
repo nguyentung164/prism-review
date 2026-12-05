@@ -668,7 +668,7 @@ const BlastRadiusPanel: React.FC<{
               >
                 {c.compilerBroken && (
                   <div className="mb-1.5 flex flex-col gap-1">
-                    <span className="inline-flex w-fit items-center gap-1 rounded-md bg-rose-500/18 px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wide text-rose-700 dark:text-rose-200">
+                    <span className="inline-flex w-fit items-center gap-1 rounded-md bg-rose-500/18 px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wide text-rose-700 dark:text-rose-300">
                       <AlertTriangle className="h-2.5 w-2.5" />
                       LỖI COMPILE{c.compilerCode ? ` · ${c.compilerCode}` : ''}
                     </span>
@@ -718,9 +718,12 @@ const BlastRadiusPanel: React.FC<{
                 <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
                   {c.filePath}
                 </div>
-                <pre className="mt-1.5 overflow-x-auto rounded-md bg-[var(--bg-code)] px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]">
-                  {c.snippet}
-                </pre>
+                <code
+                  title={c.snippet}
+                  className="mt-1.5 block w-full truncate overflow-hidden text-ellipsis whitespace-nowrap rounded-md bg-[var(--bg-code)] px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]"
+                >
+                  {c.snippet.trim()}
+                </code>
               </div>
             ))}
           </div>

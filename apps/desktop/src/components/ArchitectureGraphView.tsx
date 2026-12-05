@@ -1116,6 +1116,7 @@ interface ComputedEdgeGeom {
   labelY: number;
   pillText: string | null;
   isBrokenBlast: boolean;
+  isGutterPlaced: boolean;
 }
 
 function edgePriority(kind: ArchitectureGraphEdgeKind): number {
@@ -1849,18 +1850,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       (a, b) => edgePriority(a.kind) - edgePriority(b.kind)
     );
 
-    // Count multi-lane blast-radius edges per target so gutter pills stagger cleanly without stacking
-    const gutterTargetTotals = new Map<string, number>();
-    const gutterTargetSeen = new Map<string, number>();
-    for (const edge of sortedEdges) {
-      const src = nodePosMap.get(edge.source);
-      const tgt = nodePosMap.get(edge.target);
-      if (!src || !tgt) continue;
-      if (edge.kind === 'blast-radius' && Math.abs(tgt.laneIndex - src.laneIndex) > 1) {
-        gutterTargetTotals.set(edge.target, (gutterTargetTotals.get(edge.target) ?? 0) + 1);
-      }
-    }
-
     for (const edge of sortedEdges) {
       const src = nodePosMap.get(edge.source);
       const tgt = nodePosMap.get(edge.target);
@@ -1919,27 +1908,17 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       }
 
       const path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-      // Place long cross-lane blast-radius pills cleanly inside the open gutter before target node
-      // with vertical staggering so they NEVER overlap intermediate swimlane cards or sibling pills!
-      const spansMultipleLanes = Math.abs(tgt.laneIndex - src.laneIndex) > 1;
-      const isGutterPlaced = edge.kind === 'blast-radius' && spansMultipleLanes;
+      // Place incoming blast-radius pills cleanly inside the open left gutter before the target node;
+      // Layer 4 deduplicates multi-source pills per (target, effectiveText) and positions them cleanly.
+      const isGutterPlaced = edge.kind === 'blast-radius' && src.laneIndex < tgt.laneIndex;
       const t = isGutterPlaced ? 0.91 : 0.5;
       const mt = 1 - t;
       const bezierX =
         mt * mt * mt * x1 + 3 * mt * mt * t * cx1 + 3 * mt * t * t * cx2 + t * t * t * x2;
       const bezierY =
         mt * mt * mt * y1 + 3 * mt * mt * t * cy1 + 3 * mt * t * t * cy2 + t * t * t * y2;
-      let gutterStaggerY = 0;
-      if (isGutterPlaced) {
-        const totalInGutter = gutterTargetTotals.get(edge.target) ?? 1;
-        const idxInGutter = gutterTargetSeen.get(edge.target) ?? 0;
-        gutterTargetSeen.set(edge.target, idxInGutter + 1);
-        if (totalInGutter > 1) {
-          gutterStaggerY = (idxInGutter - (totalInGutter - 1) / 2) * 22;
-        }
-      }
       const labelX = isGutterPlaced ? x2 - 34 : bezierX;
-      const labelY = isGutterPlaced ? tgt.y + NODE_H / 2 + gutterStaggerY : bezierY;
+      const labelY = isGutterPlaced ? tgt.y + NODE_H / 2 : bezierY;
 
       const isBrokenBlast = edge.kind === 'blast-radius' && Boolean(edge.diagnosticCode);
       let pillText: string | null = null;
@@ -1961,7 +1940,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         labelX,
         labelY,
         pillText,
-        isBrokenBlast
+        isBrokenBlast,
+        isGutterPlaced
       });
     }
 
@@ -2594,21 +2574,24 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const filterButtons: Array<{
     id: GraphFilterMode;
     label: string;
+    title?: string;
     count?: number;
     accentPill?: string;
   }> = [
     { id: 'all', label: 'Tất cả', count: stats?.totalNodes ?? 0 },
-    { id: 'risk-focus', label: 'Chỉ lỗi & Ảnh hưởng' },
+    { id: 'risk-focus', label: 'Chỉ lỗi', title: 'Chỉ lỗi & Ảnh hưởng' },
     {
       id: 'circular',
-      label: 'Vòng lặp Circular',
+      label: 'Circular',
+      title: 'Vòng lặp Circular',
       count: circularCount,
       accentPill:
         circularCount > 0 ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300' : undefined
     },
     {
       id: 'blast-radius',
-      label: 'Blast Radius ngoài PR',
+      label: 'Blast Radius',
+      title: 'Blast Radius ngoài PR',
       count: blastCount,
       accentPill:
         blastCount > 0 ? 'bg-amber-500/18 text-amber-700 dark:text-amber-300' : undefined
@@ -2616,6 +2599,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     {
       id: 'cross-feature',
       label: 'Import chéo',
+      title: 'Import chéo giữa các feature',
       count: crossCount,
       accentPill:
         crossCount > 0 ? 'bg-violet-500/18 text-violet-700 dark:text-violet-300' : undefined
@@ -2644,11 +2628,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   };
 
   return (
-    <div className="flex flex-col gap-3">
-      {/* Archify Pro Studio Top Bar: 3-Mode Diagram Switcher + Quality Badge + Export Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-elevated)]/80 p-2">
+    <div className="flex flex-col gap-2">
+      {/* Row 1 (Studio Header): 3-Mode Diagram Switcher + Quality Badge + Export Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--bg-elevated)]/80 px-2 py-1.5">
         {/* 3-Mode Segmented Pills */}
-        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-0.5">
           {modeButtons.map((m) => {
             const active = activeMode === m.id;
             return (
@@ -2656,7 +2640,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                 key={m.id}
                 type="button"
                 onClick={() => setActiveMode(m.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11.5px] font-semibold transition-all ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-all ${
                   active
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -2693,7 +2677,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setValidationOpen((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-mono text-[11px] font-bold transition-all tabular-nums ${
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 font-mono text-[11px] font-bold transition-all tabular-nums ${
                     validation.score >= 80
                       ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
                       : 'bg-amber-500/16 text-amber-700 hover:bg-amber-500/24 dark:text-amber-300'
@@ -2848,7 +2832,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             type="button"
             onClick={() => void handleExportHtml()}
             disabled={!effectiveBundle || exportingHtml}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-all ${
+            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
               exportedHtml
                 ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
                 : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
@@ -2870,7 +2854,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             type="button"
             onClick={() => void handleExportPng()}
             disabled={!effectiveBundle || exportingPng}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-all ${
+            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
               exportedPng
                 ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
                 : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
@@ -2892,7 +2876,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             type="button"
             onClick={() => void handleCopyMermaid()}
             disabled={!activeMermaid}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-all ${
+            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
               copiedMermaid
                 ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
                 : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
@@ -2919,17 +2903,18 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       {/* ===================================================================== */}
       {activeMode === 'architecture' && (
         <>
-          {/* Row 1: Filter Pills + Search + Path Tracer + Zoom */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+          {/* Row 2 (Unified Controls Bar): Compact Filters + Search + Path Tracer + Zoom */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/75 px-2 py-1.5">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-canvas)]/60 p-0.5">
               {filterButtons.map((btn) => {
                 const active = filterMode === btn.id;
                 return (
                   <button
                     key={btn.id}
                     type="button"
+                    title={btn.title}
                     onClick={() => setFilterMode(btn.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-all ${
                       active
                         ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -2953,9 +2938,9 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               })}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {/* Live Node Search Input */}
-              <div className="flex items-center gap-1.5 rounded-xl bg-[var(--bg-elevated)]/90 px-2.5 py-1.5 transition-colors focus-within:bg-[var(--bg-surface)] focus-within:shadow-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Compact Live Node Search Input */}
+              <div className="flex items-center gap-1.5 rounded-lg bg-[var(--bg-canvas)]/65 px-2 py-1 transition-colors focus-within:bg-[var(--bg-surface)] focus-within:shadow-xs">
                 <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                 <input
                   type="text"
@@ -2964,7 +2949,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   onKeyDown={handleSearchKeyDown}
                   placeholder="Tìm node / file..."
                   aria-label="Tìm node hoặc file trong sơ đồ"
-                  className="w-36 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:w-44"
+                  className="w-44 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                 />
                 {normalizedSearch && (
                   <>
@@ -2987,15 +2972,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               <button
                 type="button"
                 onClick={() => setPathTracerEnabled((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-all ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-all ${
                   pathTracerEnabled
                     ? 'bg-violet-500/18 text-violet-700 shadow-xs dark:text-violet-300'
-                    : 'bg-[var(--bg-elevated)]/85 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    : 'bg-[var(--bg-canvas)]/65 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
                 title="Bật để dò toàn bộ chuỗi phụ thuộc Upstream → Downstream xuyên suốt các tầng"
               >
                 <Route className="h-3.5 w-3.5" />
-                <span>Dò chuỗi đầy đủ</span>
+                <span>Dò chuỗi</span>
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
                     pathTracerEnabled ? 'bg-violet-500' : 'bg-[var(--text-muted)]/40'
@@ -3004,7 +2989,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               </button>
 
               {/* Zoom segmented control */}
-              <div className="inline-flex items-center gap-0.5 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+              <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--bg-canvas)]/65 p-0.5">
                 {zoomButtons.map((zb) => {
                   const active = zoomMode === zb.id;
                   return (
@@ -3012,7 +2997,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       key={zb.id}
                       type="button"
                       onClick={() => setZoomMode(zb.id)}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[10.5px] font-semibold transition-all tabular-nums ${
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold transition-all tabular-nums ${
                         active
                           ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                           : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -3027,98 +3012,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Summary Stat Strip + Edge Legend */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/75 px-3 py-2 text-[11px]">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)] tabular-nums">
-                <Network className="h-3 w-3 text-violet-600 dark:text-violet-300" />
-                {stats?.prNodeCount ?? 0} PR node
-              </span>
-              {(stats?.externalImpactCount ?? 0) > 0 && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/14 px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
-                  <Radio className="h-3 w-3 animate-pulse" />
-                  {stats?.externalImpactCount} ngoài PR
-                </span>
-              )}
-              {circularCount > 0 && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/14 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
-                  <RefreshCw className="h-2.5 w-2.5" />
-                  {circularCount} vòng lặp
-                </span>
-              )}
-              {pathTracerEnabled && focusNodeId && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-violet-500/16 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
-                  <Route className="h-2.5 w-2.5" />
-                  Chuỗi BFS: {tracedUpstreamCount} đầu vào · {tracedDownstreamCount} đầu ra
-                </span>
-              )}
-              {(stats?.omittedPrUnits ?? 0) > 0 && (
-                <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-                  +{stats?.omittedPrUnits} unit nhỏ được thu gọn
-                </span>
-              )}
-              {loading && (
-                <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  Đang đồng bộ Archify Pro...
-                </span>
-              )}
-            </div>
-
-            {/* Compact SVG edge legend */}
-            <div className="flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--text-secondary)]">
-              <span className="inline-flex items-center gap-1.5">
-                <svg width="20" height="8" aria-hidden="true">
-                  <line
-                    x1="1"
-                    y1="4"
-                    x2="19"
-                    y2="4"
-                    stroke="currentColor"
-                    strokeOpacity="0.45"
-                    strokeWidth="1.6"
-                  />
-                </svg>
-                <span>Import ({stats?.importEdgeCount ?? 0})</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <svg width="20" height="8" aria-hidden="true">
-                  <line x1="1" y1="4" x2="19" y2="4" stroke="#fb7185" strokeWidth="2.2" />
-                </svg>
-                <span className="text-rose-700 dark:text-rose-300">Circular</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <svg width="20" height="8" aria-hidden="true">
-                  <line
-                    x1="1"
-                    y1="4"
-                    x2="19"
-                    y2="4"
-                    stroke="#f59e0b"
-                    strokeWidth="2"
-                    strokeDasharray="4 3"
-                  />
-                </svg>
-                <span className="text-amber-700 dark:text-amber-300">Blast Radius</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <svg width="20" height="8" aria-hidden="true">
-                  <line
-                    x1="1"
-                    y1="4"
-                    x2="19"
-                    y2="4"
-                    stroke="#c084fc"
-                    strokeWidth="1.8"
-                    strokeDasharray="3 3"
-                  />
-                </svg>
-                <span className="text-violet-700 dark:text-violet-300">Import chéo</span>
-              </span>
-            </div>
-          </div>
-
-          {/* Row 3: Interactive Pan/Zoom SVG 6-Swimlane Canvas */}
+          {/* Interactive Pan/Zoom SVG 6-Swimlane Canvas */}
           {layout.lanes.length === 0 ? (
             <div className="flex min-h-[300px] flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-canvas)]/70 p-8 text-center">
               <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--bg-surface)] text-[var(--text-muted)] shadow-xs">
@@ -3160,7 +3054,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   setSelectedNodeId(null);
                 }
               }}
-              className={`relative max-h-[54vh] min-h-[340px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
+              className={`relative max-h-[64vh] min-h-[410px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
                 isPanning ? 'cursor-grabbing' : 'cursor-grab'
               }`}
             >
@@ -3168,7 +3062,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                 className="relative"
                 style={{
                   width: `${Math.max(scaledW, viewportWidth - 2)}px`,
-                  height: `${Math.max(scaledH, 340)}px`,
+                  height: `${Math.max(scaledH, 410)}px`,
                   display: 'flex',
                   justifyContent: scaledW < viewportWidth - 2 ? 'center' : 'flex-start',
                   alignItems: 'flex-start'
@@ -3669,83 +3563,325 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     )}
                   </g>
 
-                  {/* Layer 4: Floating Edge Pills (Circular, Diagnostic TS Error in Gutter, Blast Labels) */}
+                  {/* Layer 4: Floating Edge Pills (Circular, Deduplicated Gutter TS Error Pills, Blast Labels) */}
                   <g pointerEvents="none">
-                    {layout.routedEdges.map(({ edge, labelX, labelY, pillText, isBrokenBlast }) => {
-                      const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
-                      const touchesSearchMatch = searchMatchedNodeIds
-                        ? searchMatchedNodeIds.has(edge.source) ||
-                          searchMatchedNodeIds.has(edge.target)
-                        : false;
-                      const isDimmed = focusedEdgeIds
-                        ? !isFocused
-                        : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
+                    {(() => {
+                      interface RenderedEdgePill {
+                        key: string;
+                        text: string;
+                        labelX: number;
+                        labelY: number;
+                        pillW: number;
+                        pillH: number;
+                        bgFill: string;
+                        solidFill: boolean;
+                        isDimmed: boolean;
+                      }
 
-                      const alwaysShow = edge.kind === 'circular' || isBrokenBlast;
-                      const showOnCleanCanvas =
-                        isFocused || alwaysShow || layout.routedEdges.length <= 12;
-                      const effectiveText = showOnCleanCanvas
-                        ? (pillText ??
-                          (isFocused && edge.label ? truncateText(edge.label, 16) : null))
-                        : null;
-                      if (!effectiveText) return null;
+                      interface GutterBucket {
+                        targetId: string;
+                        effectiveText: string;
+                        count: number;
+                        isBrokenBlast: boolean;
+                        anyFocused: boolean;
+                        anySearchMatch: boolean;
+                      }
 
-                      const pillW = Math.max(46, effectiveText.length * 5.8 + 14);
+                      const pills: RenderedEdgePill[] = [];
                       const pillH = 18;
-                      const bgFill =
-                        edge.kind === 'circular' || isBrokenBlast
-                          ? '#f43f5e'
-                          : edge.kind === 'blast-radius'
-                            ? '#f59e0b'
-                            : '#8b5cf6';
+                      const focusedGutterBuckets = new Map<string, GutterBucket>();
+                      const unfocusedGutterBuckets = new Map<string, GutterBucket>();
 
-                      return (
+                      for (const {
+                        edge,
+                        labelX,
+                        labelY,
+                        pillText,
+                        isBrokenBlast,
+                        isGutterPlaced
+                      } of layout.routedEdges) {
+                        const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
+                        const touchesSearchMatch = searchMatchedNodeIds
+                          ? searchMatchedNodeIds.has(edge.source) ||
+                            searchMatchedNodeIds.has(edge.target)
+                          : false;
+                        const isDimmed = focusedEdgeIds
+                          ? !isFocused
+                          : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
+
+                        const alwaysShow = edge.kind === 'circular' || isBrokenBlast;
+                        const showOnCleanCanvas =
+                          isFocused || alwaysShow || layout.routedEdges.length <= 12;
+                        const effectiveText = showOnCleanCanvas
+                          ? (pillText ??
+                            (isFocused && edge.label ? truncateText(edge.label, 16) : null))
+                          : null;
+                        if (!effectiveText) continue;
+
+                        if (isGutterPlaced && layout.nodePosMap.has(edge.target)) {
+                          const groupKey = `${edge.target}::${effectiveText}`;
+                          const bucketMap =
+                            focusedEdgeIds && isFocused
+                              ? focusedGutterBuckets
+                              : unfocusedGutterBuckets;
+                          const existing = bucketMap.get(groupKey);
+                          if (existing) {
+                            existing.count += 1;
+                            existing.isBrokenBlast = existing.isBrokenBlast || isBrokenBlast;
+                            existing.anyFocused = existing.anyFocused || isFocused;
+                            existing.anySearchMatch = existing.anySearchMatch || touchesSearchMatch;
+                          } else {
+                            bucketMap.set(groupKey, {
+                              targetId: edge.target,
+                              effectiveText,
+                              count: 1,
+                              isBrokenBlast,
+                              anyFocused: isFocused,
+                              anySearchMatch: touchesSearchMatch
+                            });
+                          }
+                          continue;
+                        }
+
+                        const pillW = Math.max(46, effectiveText.length * 5.8 + 14);
+                        const solidFill = isBrokenBlast || edge.kind === 'circular';
+                        const bgFill =
+                          edge.kind === 'circular' || isBrokenBlast
+                            ? '#f43f5e'
+                            : edge.kind === 'blast-radius'
+                              ? '#f59e0b'
+                              : '#8b5cf6';
+
+                        pills.push({
+                          key: `lbl-${edge.id}`,
+                          text: effectiveText,
+                          labelX,
+                          labelY,
+                          pillW,
+                          pillH,
+                          bgFill,
+                          solidFill,
+                          isDimmed
+                        });
+                      }
+
+                      // Deduplicate multi-source gutter pills per (target, effectiveText).
+                      // When a node is hovered/selected, focused buckets supersede unfocused siblings.
+                      const mergedGutterByTarget = new Map<
+                        string,
+                        Array<GutterBucket & { isDimmed: boolean }>
+                      >();
+
+                      const pushBucket = (bucket: GutterBucket, isDimmed: boolean) => {
+                        const list = mergedGutterByTarget.get(bucket.targetId) ?? [];
+                        list.push({ ...bucket, isDimmed });
+                        mergedGutterByTarget.set(bucket.targetId, list);
+                      };
+
+                      for (const [key, bucket] of unfocusedGutterBuckets.entries()) {
+                        if (focusedEdgeIds && focusedGutterBuckets.has(key)) continue;
+                        const isDimmed = focusedEdgeIds
+                          ? true
+                          : Boolean(searchMatchedNodeIds) && !bucket.anySearchMatch;
+                        pushBucket(bucket, isDimmed);
+                      }
+
+                      for (const bucket of focusedGutterBuckets.values()) {
+                        pushBucket(bucket, false);
+                      }
+
+                      for (const [targetId, buckets] of mergedGutterByTarget.entries()) {
+                        const tgtPos = layout.nodePosMap.get(targetId);
+                        if (!tgtPos) continue;
+                        buckets.sort(
+                          (a, b) =>
+                            Number(b.anyFocused) - Number(a.anyFocused) ||
+                            Number(b.isBrokenBlast) - Number(a.isBrokenBlast) ||
+                            a.effectiveText.localeCompare(b.effectiveText)
+                        );
+                        const baseCenterY = tgtPos.y + NODE_H / 2;
+
+                        buckets.forEach((bucket, idx) => {
+                          const displayText =
+                            bucket.count > 1
+                              ? `${bucket.effectiveText} ×${bucket.count}`
+                              : bucket.effectiveText;
+                          const pillW = Math.max(46, displayText.length * 5.8 + 14);
+                          // Right edge stays strictly 10px before target card so it never clips/overlaps
+                          const labelX = tgtPos.x - pillW / 2 - 10;
+                          const staggerY =
+                            buckets.length > 1 ? (idx - (buckets.length - 1) / 2) * 22 : 0;
+                          const labelY = baseCenterY + staggerY;
+                          const solidFill = bucket.isBrokenBlast;
+                          const bgFill = bucket.isBrokenBlast ? '#f43f5e' : '#f59e0b';
+
+                          pills.push({
+                            key: `lbl-gutter-${targetId}-${bucket.effectiveText}-${bucket.anyFocused ? 'f' : 'u'}`,
+                            text: displayText,
+                            labelX,
+                            labelY,
+                            pillW,
+                            pillH,
+                            bgFill,
+                            solidFill,
+                            isDimmed: bucket.isDimmed
+                          });
+                        });
+                      }
+
+                      return pills.map((p) => (
                         <g
-                          key={`lbl-${edge.id}`}
-                          opacity={isDimmed ? 0.14 : 1}
+                          key={p.key}
+                          opacity={p.isDimmed ? 0.14 : 1}
                           style={{ transition: 'opacity 150ms ease' }}
                         >
                           <rect
-                            x={labelX - pillW / 2}
-                            y={labelY - pillH / 2}
-                            width={pillW}
-                            height={pillH}
+                            x={p.labelX - p.pillW / 2}
+                            y={p.labelY - p.pillH / 2}
+                            width={p.pillW}
+                            height={p.pillH}
                             rx="9"
                             fill="var(--bg-surface)"
                           />
                           <rect
-                            x={labelX - pillW / 2}
-                            y={labelY - pillH / 2}
-                            width={pillW}
-                            height={pillH}
+                            x={p.labelX - p.pillW / 2}
+                            y={p.labelY - p.pillH / 2}
+                            width={p.pillW}
+                            height={p.pillH}
                             rx="9"
-                            fill={bgFill}
-                            fillOpacity={isBrokenBlast || edge.kind === 'circular' ? 0.92 : 0.2}
+                            fill={p.bgFill}
+                            fillOpacity={p.solidFill ? 0.92 : 0.2}
                           />
                           <text
-                            x={labelX}
-                            y={labelY + 3.2}
+                            x={p.labelX}
+                            y={p.labelY + 3.2}
                             textAnchor="middle"
                             fontSize="9.2"
                             fontWeight="700"
                             fontFamily="JetBrains Mono, ui-monospace, monospace"
-                            fill={
-                              isBrokenBlast || edge.kind === 'circular' ? '#ffffff' : bgFill
-                            }
+                            fill={p.solidFill ? '#ffffff' : p.bgFill}
                           >
-                            {effectiveText}
+                            {p.text}
                           </text>
                         </g>
-                      );
-                    })}
+                      ));
+                    })()}
                   </g>
                 </svg>
               </div>
             </div>
           )}
 
-          {/* Row 4: Interactive Hint or Selected Node Detail Bar */}
-          {selectedNodeDetails ? (
+          {/* Sleek Compact Footer Bar: Summary Chips + Edge Legend (+ Interactive Hint when idle) */}
+          <div className="flex flex-col gap-1.5 rounded-xl bg-[var(--bg-surface)]/75 px-3 py-2 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)] tabular-nums">
+                  <Network className="h-3 w-3 text-violet-600 dark:text-violet-300" />
+                  {stats?.prNodeCount ?? 0} PR node
+                </span>
+                {(stats?.externalImpactCount ?? 0) > 0 && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/14 px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
+                    <Radio className="h-3 w-3 animate-pulse" />
+                    {stats?.externalImpactCount} ngoài PR
+                  </span>
+                )}
+                {circularCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/14 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
+                    <RefreshCw className="h-2.5 w-2.5" />
+                    {circularCount} vòng lặp
+                  </span>
+                )}
+                {pathTracerEnabled && focusNodeId && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-violet-500/16 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
+                    <Route className="h-2.5 w-2.5" />
+                    Chuỗi BFS: {tracedUpstreamCount} đầu vào · {tracedDownstreamCount} đầu ra
+                  </span>
+                )}
+                {(stats?.omittedPrUnits ?? 0) > 0 && (
+                  <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                    +{stats?.omittedPrUnits} unit nhỏ được thu gọn
+                  </span>
+                )}
+                {loading && (
+                  <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Đang đồng bộ Archify Pro...
+                  </span>
+                )}
+              </div>
+
+              {/* Compact SVG edge color legend */}
+              <div className="flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--text-secondary)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <svg width="18" height="8" aria-hidden="true">
+                    <line
+                      x1="1"
+                      y1="4"
+                      x2="17"
+                      y2="4"
+                      stroke="currentColor"
+                      strokeOpacity="0.45"
+                      strokeWidth="1.6"
+                    />
+                  </svg>
+                  <span>Import ({stats?.importEdgeCount ?? 0})</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <svg width="18" height="8" aria-hidden="true">
+                    <line x1="1" y1="4" x2="17" y2="4" stroke="#fb7185" strokeWidth="2.2" />
+                  </svg>
+                  <span className="text-rose-700 dark:text-rose-300">Circular</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <svg width="18" height="8" aria-hidden="true">
+                    <line
+                      x1="1"
+                      y1="4"
+                      x2="17"
+                      y2="4"
+                      stroke="#f59e0b"
+                      strokeWidth="2"
+                      strokeDasharray="4 3"
+                    />
+                  </svg>
+                  <span className="text-amber-700 dark:text-amber-300">Blast Radius</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <svg width="18" height="8" aria-hidden="true">
+                    <line
+                      x1="1"
+                      y1="4"
+                      x2="17"
+                      y2="4"
+                      stroke="#c084fc"
+                      strokeWidth="1.8"
+                      strokeDasharray="3 3"
+                    />
+                  </svg>
+                  <span className="text-violet-700 dark:text-violet-300">Import chéo</span>
+                </span>
+              </div>
+            </div>
+
+            {!selectedNodeDetails && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[var(--text-muted)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <Layers className="h-3 w-3 shrink-0 text-violet-600 dark:text-violet-300" />
+                  {pathTracerEnabled
+                    ? 'Đang bật Dò chuỗi (BFS) · Hover hoặc Click bất kỳ node nào để soi toàn tuyến Upstream → Downstream'
+                    : 'Hover node để soi phụ thuộc trực tiếp · Bật Dò chuỗi để lần toàn tuyến · Gõ tìm kiếm + Enter để chọn nhanh'}
+                </span>
+                <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                  <GitBranch className="h-3 w-3" />
+                  Kéo nền để di chuyển
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Selected Node Detail Bar (only when a node is selected) */}
+          {selectedNodeDetails && (
             <div className="prism-card animate-fade-slide-up flex flex-col gap-3 rounded-2xl p-3.5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
@@ -3975,19 +4111,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   </div>
                 </div>
               )}
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/65 px-3 py-2 text-[11px] text-[var(--text-muted)]">
-              <span className="inline-flex items-center gap-1.5">
-                <Layers className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                {pathTracerEnabled
-                  ? 'Đang bật Dò chuỗi đầy đủ (BFS) · Hover hoặc Click bất kỳ node nào để soi toàn bộ tuyến Upstream → Downstream'
-                  : 'Hover node để soi phụ thuộc trực tiếp · Bật Dò chuỗi đầy đủ để lần toàn tuyến · Gõ tìm kiếm + Enter để chọn nhanh'}
-              </span>
-              <span className="inline-flex items-center gap-1 font-mono text-[10px]">
-                <GitBranch className="h-3 w-3" />
-                Kéo nền để di chuyển
-              </span>
             </div>
           )}
         </>

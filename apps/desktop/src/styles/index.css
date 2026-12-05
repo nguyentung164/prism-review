@@ -1,0 +1,326 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * PrismReview Design System — macOS Obsidian Dark × Apple Daylight Light
+ * Linear × Raycast × Zed × Native macOS Specular Chrome
+ * ============================================================================ */
+
+:root,
+html.dark {
+  color-scheme: dark;
+
+  --bg-canvas: #090a0e;
+  --bg-elevated: #101218;
+  --bg-surface: #161922;
+  --bg-surface-2: #1c202c;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(139, 92, 246, 0.13);
+  --bg-glass: rgba(16, 18, 24, 0.78);
+  --bg-glass-strong: rgba(12, 14, 20, 0.88);
+  --bg-code: #0b0d12;
+
+  --border-hairline: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --border-specular: rgba(255, 255, 255, 0.14);
+
+  --text-primary: #f1f3f9;
+  --text-secondary: #a1a8be;
+  --text-muted: #6c748b;
+
+  --accent-prism: #8b5cf6;
+  --accent-prism-soft: rgba(139, 92, 246, 0.16);
+  --accent-cyan: #22d3ee;
+
+  --diff-add-bg: rgba(16, 185, 129, 0.11);
+  --diff-add-gutter: rgba(16, 185, 129, 0.19);
+  --diff-add-text: #6ee7b7;
+  --diff-del-bg: rgba(244, 63, 94, 0.11);
+  --diff-del-gutter: rgba(244, 63, 94, 0.19);
+  --diff-del-text: #fda4af;
+  --diff-hunk-bg: rgba(56, 189, 248, 0.07);
+  --diff-hunk-text: #7dd3fc;
+
+  --tok-keyword: #c084fc;
+  --tok-string: #86efac;
+  --tok-number: #fdba74;
+  --tok-comment: #64748b;
+  --tok-decorator: #f472b6;
+  --tok-type: #67e8f9;
+  --tok-tag: #f87171;
+  --tok-attr: #fbbf24;
+  --tok-angular: #a78bfa;
+
+  --shadow-card: 0 1px 0 0 rgba(255, 255, 255, 0.05) inset, 0 8px 24px -12px rgba(0, 0, 0, 0.65);
+  --shadow-modal: 0 1px 0 0 rgba(255, 255, 255, 0.08) inset, 0 28px 70px -15px rgba(0, 0, 0, 0.82);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.13);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+}
+
+html.light {
+  color-scheme: light;
+
+  --bg-canvas: #f5f6fa;
+  --bg-elevated: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f0f2f7;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(124, 58, 237, 0.09);
+  --bg-glass: rgba(255, 255, 255, 0.82);
+  --bg-glass-strong: rgba(255, 255, 255, 0.94);
+  --bg-code: #f8fafc;
+
+  --border-hairline: rgba(15, 23, 42, 0.085);
+  --border-strong: rgba(15, 23, 42, 0.15);
+  --border-specular: rgba(255, 255, 255, 0.85);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --accent-prism: #7c3aed;
+  --accent-prism-soft: rgba(124, 58, 237, 0.11);
+  --accent-cyan: #0891b2;
+
+  --diff-add-bg: rgba(16, 185, 129, 0.11);
+  --diff-add-gutter: rgba(16, 185, 129, 0.2);
+  --diff-add-text: #047857;
+  --diff-del-bg: rgba(244, 63, 94, 0.1);
+  --diff-del-gutter: rgba(244, 63, 94, 0.18);
+  --diff-del-text: #be123c;
+  --diff-hunk-bg: rgba(14, 165, 233, 0.08);
+  --diff-hunk-text: #0369a1;
+
+  --tok-keyword: #7c3aed;
+  --tok-string: #15803d;
+  --tok-number: #c2410c;
+  --tok-comment: #94a3b8;
+  --tok-decorator: #be185d;
+  --tok-type: #0369a1;
+  --tok-tag: #b91c1c;
+  --tok-attr: #b45309;
+  --tok-angular: #6d28d9;
+
+  --shadow-card: 0 1px 0 0 rgba(255, 255, 255, 0.9) inset, 0 6px 20px -10px rgba(15, 23, 42, 0.14);
+  --shadow-modal: 0 1px 0 0 rgba(255, 255, 255, 0.95) inset, 0 24px 64px -16px rgba(15, 23, 42, 0.28);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.15);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family:
+    'Inter',
+    -apple-system,
+    BlinkMacSystemFont,
+    'SF Pro Text',
+    'Segoe UI',
+    sans-serif;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native macOS thin custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+  border: 1.5px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  border: 1.5px solid transparent;
+  background-clip: padding-box;
+}
+
+/* Specular surface helpers */
+.prism-glass {
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+}
+
+.prism-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
+}
+
+.prism-modal {
+  background: var(--bg-glass-strong);
+  backdrop-filter: blur(26px) saturate(175%);
+  -webkit-backdrop-filter: blur(26px) saturate(175%);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-modal);
+}
+
+.prism-btn-glow {
+  background: linear-gradient(135deg, #7c3aed 0%, #6366f1 55%, #06b6d4 100%);
+  color: #ffffff;
+  box-shadow:
+    0 1px 0 0 rgba(255, 255, 255, 0.28) inset,
+    0 6px 20px -6px rgba(124, 58, 237, 0.65);
+  transition:
+    transform 140ms ease,
+    box-shadow 180ms ease,
+    filter 160ms ease;
+}
+
+.prism-btn-glow:hover:not(:disabled) {
+  filter: brightness(1.07);
+  box-shadow:
+    0 1px 0 0 rgba(255, 255, 255, 0.36) inset,
+    0 10px 26px -6px rgba(124, 58, 237, 0.78);
+}
+
+.prism-btn-glow:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.99);
+}
+
+.prism-btn-glow:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Subtle radial prism hero aura */
+.prism-aura {
+  background:
+    radial-gradient(640px 280px at 50% 0%, rgba(139, 92, 246, 0.19), transparent 72%),
+    radial-gradient(420px 220px at 22% 10%, rgba(34, 211, 238, 0.11), transparent 70%),
+    radial-gradient(420px 220px at 78% 12%, rgba(244, 114, 182, 0.1), transparent 70%);
+}
+
+html.light .prism-aura {
+  background:
+    radial-gradient(640px 280px at 50% 0%, rgba(124, 58, 237, 0.13), transparent 72%),
+    radial-gradient(420px 220px at 22% 10%, rgba(8, 145, 178, 0.09), transparent 70%),
+    radial-gradient(420px 220px at 78% 12%, rgba(236, 72, 153, 0.08), transparent 70%);
+}
+
+/* Diff line tokens */
+.diff-line-add {
+  background: var(--diff-add-bg);
+}
+.diff-line-del {
+  background: var(--diff-del-bg);
+}
+.diff-gutter-add {
+  background: var(--diff-add-gutter);
+  color: var(--diff-add-text);
+}
+.diff-gutter-del {
+  background: var(--diff-del-gutter);
+  color: var(--diff-del-text);
+}
+.diff-hunk-row {
+  background: var(--diff-hunk-bg);
+  color: var(--diff-hunk-text);
+}
+
+/* Syntax highlighter classes */
+.tok-kw {
+  color: var(--tok-keyword);
+}
+.tok-str {
+  color: var(--tok-string);
+}
+.tok-num {
+  color: var(--tok-number);
+}
+.tok-cmt {
+  color: var(--tok-comment);
+  font-style: italic;
+}
+.tok-dec {
+  color: var(--tok-decorator);
+}
+.tok-typ {
+  color: var(--tok-type);
+}
+.tok-tag {
+  color: var(--tok-tag);
+}
+.tok-attr {
+  color: var(--tok-attr);
+}
+.tok-ng {
+  color: var(--tok-angular);
+  font-weight: 500;
+}
+
+/* Subtle animations */
+@keyframes prismPulse {
+  0%,
+  100% {
+    opacity: 0.65;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-slide-up {
+  animation: fadeSlideUp 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-prism-pulse {
+  animation: prismPulse 2.6s ease-in-out infinite;
+}
+
+/* macOS drag region helper */
+[data-tauri-drag-region] {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+[data-tauri-drag-region] button,
+[data-tauri-drag-region] input,
+[data-tauri-drag-region] select,
+[data-tauri-drag-region] a,
+[data-no-drag] {
+  -webkit-app-region: no-drag;
+}

@@ -1,0 +1,597 @@
+import { execFile as execFileCb, spawn } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type {
+  CliToolStatus,
+  EnvironmentStatus,
+  GitHubPublishResult,
+  PrSummary,
+} from '@prism/shared';
+
+const execFile = promisify(execFileCb);
+
+const DEFAULT_TIMEOUT_MS = 10_000;
+const DIFF_MAX_BUFFER = 50 * 1024 * 1024; // 50 MB for huge PR diffs
+
+interface ExecResult {
+  stdout: string;
+  stderr: string;
+  ok: boolean;
+}
+
+async function safeExec(
+  cmd: string,
+  args: string[],
+  opts: { cwd?: string; timeoutMs?: number; maxBuffer?: number } = {},
+): Promise<ExecResult> {
+  try {
+    const { stdout, stderr } = await execFile(cmd, args, {
+      cwd: opts.cwd,
+      timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      maxBuffer: opts.maxBuffer ?? 10 * 1024 * 1024,
+      env: process.env,
+    });
+    return { stdout: stdout ?? '', stderr: stderr ?? '', ok: true };
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string };
+    return {
+      stdout: typeof e?.stdout === 'string' ? e.stdout : '',
+      stderr: typeof e?.stderr === 'string' ? e.stderr : '',
+      ok: false,
+    };
+  }
+}
+
+async function resolveBinaryPath(cmd: string): Promise<string | undefined> {
+  const lookup = process.platform === 'win32' ? 'where' : 'which';
+  const res = await safeExec(lookup, [cmd], { timeoutMs: 4000 });
+  if (!res.ok) return undefined;
+  const firstLine = res.stdout.trim().split(/\r?\n/)[0]?.trim();
+  return firstLine || undefined;
+}
+
+function extractFirstLine(text: string): string | undefined {
+  const line = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  return line;
+}
+
+async function detectCliTool(
+  cmd: string,
+  versionArgs: string[] = ['--version'],
+): Promise<CliToolStatus> {
+  const binPath = await resolveBinaryPath(cmd);
+  const ver = await safeExec(cmd, versionArgs, { timeoutMs: 5000 });
+  if (!ver.ok && !binPath) {
+    return { installed: false };
+  }
+  const versionText = extractFirstLine(ver.stdout) ?? extractFirstLine(ver.stderr);
+  return {
+    installed: Boolean(binPath || ver.ok),
+    path: binPath,
+    version: versionText,
+  };
+}
+
+export async function detectEnvironment(): Promise<EnvironmentStatus> {
+  const [ghBase, claude, codex, ollama] = await Promise.all([
+    detectCliTool('gh'),
+    detectCliTool('claude'),
+    detectCliTool('codex'),
+    detectCliTool('ollama'),
+  ]);
+
+  const gh: CliToolStatus = { ...ghBase };
+  if (gh.installed) {
+    const authRes = await safeExec('gh', ['auth', 'status'], { timeoutMs: 6000 });
+    const combined = `${authRes.stdout}\n${authRes.stderr}`;
+    gh.authenticated = authRes.ok;
+    const accountMatch =
+      combined.match(/Logged in to [^\s]+ account ([^\s(]+)/i) ??
+      combined.match(/Logged in to [^\s]+ as ([^\s(]+)/i);
+    if (accountMatch?.[1]) {
+      gh.account = accountMatch[1].trim();
+    }
+  }
+
+  return {
+    gh,
+    claude,
+    codex,
+    ollama,
+    platform: os.platform(),
+    arch: os.arch(),
+    cpuModel: os.cpus()[0]?.model,
+    memoryGb: Math.round(os.totalmem() / 1024 ** 3),
+  };
+}
+
+interface GhPrRaw {
+  number: number;
+  title: string;
+  author?: { login?: string; name?: string };
+  baseRefName: string;
+  headRefName: string;
+  url?: string;
+  state?: 'OPEN' | 'CLOSED' | 'MERGED';
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  updatedAt?: string;
+  labels?: Array<{ name: string }>;
+}
+
+function mapGhPrToSummary(raw: GhPrRaw): PrSummary {
+  return {
+    id: `pr-${raw.number}`,
+    source: 'github-pr',
+    number: raw.number,
+    title: raw.title || `PR #${raw.number}`,
+    author: raw.author?.login ?? raw.author?.name ?? 'unknown',
+    baseRef: raw.baseRefName,
+    headRef: raw.headRefName,
+    url: raw.url,
+    state: raw.state ?? 'OPEN',
+    additions: raw.additions ?? 0,
+    deletions: raw.deletions ?? 0,
+    changedFiles: raw.changedFiles ?? 0,
+    updatedAt: raw.updatedAt ?? new Date().toISOString(),
+    labels: (raw.labels ?? []).map((l) => l.name).filter(Boolean),
+  };
+}
+
+function parseRepoNameFromRemote(remoteUrl: string): string | undefined {
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) return undefined;
+  // Matches git@github.com:owner/repo.git or https://github.com/owner/repo.git
+  const sshMatch = trimmed.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?$/);
+  if (sshMatch?.[1]) return sshMatch[1];
+  return undefined;
+}
+
+async function detectDefaultBaseBranch(
+  repoPath: string,
+  branches: string[],
+): Promise<string> {
+  // Try origin/HEAD first
+  const sym = await safeExec('git', ['symbolic-ref', 'refs/remotes/origin/HEAD'], {
+    cwd: repoPath,
+  });
+  if (sym.ok) {
+    const ref = sym.stdout.trim().replace(/^refs\/remotes\/origin\//, '');
+    if (ref && branches.includes(ref)) return ref;
+  }
+  if (branches.includes('main')) return 'main';
+  if (branches.includes('master')) return 'master';
+  if (branches.includes('develop')) return 'develop';
+  return branches[0] ?? 'main';
+}
+
+function parseShortStat(shortStat: string): {
+  changedFiles: number;
+  additions: number;
+  deletions: number;
+} {
+  const filesMatch = shortStat.match(/(\d+)\s+files?\s+changed/);
+  const insMatch = shortStat.match(/(\d+)\s+insertions?\(\+\)/);
+  const delMatch = shortStat.match(/(\d+)\s+deletions?\(-\)/);
+  return {
+    changedFiles: filesMatch ? Number.parseInt(filesMatch[1], 10) : 0,
+    additions: insMatch ? Number.parseInt(insMatch[1], 10) : 0,
+    deletions: delMatch ? Number.parseInt(delMatch[1], 10) : 0,
+  };
+}
+
+async function getCommitMeta(
+  repoPath: string,
+  ref: string,
+): Promise<{ title: string; author: string; updatedAt: string }> {
+  const res = await safeExec('git', ['log', '-1', '--format=%s%x1f%an%x1f%aI', ref], {
+    cwd: repoPath,
+  });
+  if (!res.ok || !res.stdout.trim()) {
+    return {
+      title: ref,
+      author: 'local',
+      updatedAt: new Date().toISOString(),
+    };
+  }
+  const [title, author, updatedAt] = res.stdout.trim().split('\x1f');
+  return {
+    title: title || ref,
+    author: author || 'local',
+    updatedAt: updatedAt || new Date().toISOString(),
+  };
+}
+
+export async function getRepoInfo(repoPath: string): Promise<{
+  repoName: string;
+  currentBranch: string;
+  prs: PrSummary[];
+  branches: string[];
+  remoteUrl?: string;
+}> {
+  const [branchRes, remoteRes, allBranchesRes] = await Promise.all([
+    safeExec('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoPath }),
+    safeExec('git', ['config', '--get', 'remote.origin.url'], { cwd: repoPath }),
+    safeExec('git', ['branch', '--format=%(refname:short)'], { cwd: repoPath }),
+  ]);
+
+  const currentBranch = branchRes.ok ? branchRes.stdout.trim() || 'HEAD' : 'HEAD';
+  const remoteUrl = remoteRes.ok ? remoteRes.stdout.trim() || undefined : undefined;
+  const branches = allBranchesRes.ok
+    ? allBranchesRes.stdout
+        .split(/\r?\n/)
+        .map((b) => b.trim())
+        .filter(Boolean)
+    : currentBranch && currentBranch !== 'HEAD'
+      ? [currentBranch]
+      : [];
+
+  const repoName =
+    (remoteUrl ? parseRepoNameFromRemote(remoteUrl) : undefined) ??
+    path.basename(path.resolve(repoPath));
+
+  const prs: PrSummary[] = [];
+  const ghHeadBranches = new Set<string>();
+
+  // Fetch GitHub PRs gracefully if gh is available and remote is configured
+  const ghRes = await safeExec(
+    'gh',
+    [
+      'pr',
+      'list',
+      '--json',
+      'number,title,author,baseRefName,headRefName,url,state,additions,deletions,changedFiles,updatedAt,labels',
+      '--limit',
+      '30',
+    ],
+    { cwd: repoPath, timeoutMs: 12_000 },
+  );
+
+  if (ghRes.ok && ghRes.stdout.trim()) {
+    try {
+      const parsed = JSON.parse(ghRes.stdout) as GhPrRaw[];
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const summary = mapGhPrToSummary(item);
+          prs.push(summary);
+          ghHeadBranches.add(summary.headRef);
+        }
+      }
+    } catch {
+      // Ignore malformed JSON gracefully
+    }
+  }
+
+  // Also include local non-default branches as PrSummary items with source: 'local-branch'
+  const defaultBranch = await detectDefaultBaseBranch(repoPath, branches);
+  const protectedDefaults = new Set([defaultBranch, 'main', 'master', 'HEAD']);
+
+  const localFeatureBranches = branches.filter(
+    (b) => !protectedDefaults.has(b) && !ghHeadBranches.has(b),
+  );
+
+  for (const branch of localFeatureBranches) {
+    const [statRes, meta] = await Promise.all([
+      safeExec('git', ['diff', '--shortstat', `${defaultBranch}...${branch}`], {
+        cwd: repoPath,
+      }),
+      getCommitMeta(repoPath, branch),
+    ]);
+    const stats = statRes.ok
+      ? parseShortStat(statRes.stdout)
+      : { changedFiles: 0, additions: 0, deletions: 0 };
+
+    prs.push({
+      id: `local-${branch}`,
+      source: 'local-branch',
+      title: meta.title || branch,
+      author: meta.author,
+      baseRef: defaultBranch,
+      headRef: branch,
+      state: 'LOCAL',
+      additions: stats.additions,
+      deletions: stats.deletions,
+      changedFiles: stats.changedFiles,
+      updatedAt: meta.updatedAt,
+      labels: ['local-branch'],
+    });
+  }
+
+  return {
+    repoName,
+    currentBranch,
+    prs,
+    branches,
+    remoteUrl,
+  };
+}
+
+function countDiffStatsFromRaw(rawDiff: string): {
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+} {
+  let additions = 0;
+  let deletions = 0;
+  let changedFiles = 0;
+
+  for (const line of rawDiff.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      changedFiles++;
+    } else if (line.startsWith('+') && !line.startsWith('+++ ')) {
+      additions++;
+    } else if (line.startsWith('-') && !line.startsWith('--- ')) {
+      deletions++;
+    }
+  }
+  return { additions, deletions, changedFiles };
+}
+
+export async function fetchPrDiff(
+  repoPath: string,
+  opts: { prNumber?: number; baseRef?: string; headRef?: string },
+): Promise<{ pr: PrSummary; rawDiff: string }> {
+  if (typeof opts.prNumber === 'number') {
+    const [viewRes, diffRes] = await Promise.all([
+      safeExec(
+        'gh',
+        [
+          'pr',
+          'view',
+          String(opts.prNumber),
+          '--json',
+          'number,title,author,baseRefName,headRefName,url,state,additions,deletions,changedFiles,updatedAt,labels',
+        ],
+        { cwd: repoPath, timeoutMs: 15_000 },
+      ),
+      safeExec('gh', ['pr', 'diff', String(opts.prNumber)], {
+        cwd: repoPath,
+        timeoutMs: 30_000,
+        maxBuffer: DIFF_MAX_BUFFER,
+      }),
+    ]);
+
+    if (!diffRes.ok) {
+      throw new Error(
+        `Failed to fetch diff for PR #${opts.prNumber}: ${diffRes.stderr.trim() || 'gh pr diff failed'}`,
+      );
+    }
+
+    let pr: PrSummary;
+    if (viewRes.ok && viewRes.stdout.trim()) {
+      const parsed = JSON.parse(viewRes.stdout) as GhPrRaw;
+      pr = mapGhPrToSummary(parsed);
+    } else {
+      const stats = countDiffStatsFromRaw(diffRes.stdout);
+      pr = {
+        id: `pr-${opts.prNumber}`,
+        source: 'github-pr',
+        number: opts.prNumber,
+        title: `PR #${opts.prNumber}`,
+        author: 'unknown',
+        baseRef: opts.baseRef ?? 'main',
+        headRef: opts.headRef ?? `pr-${opts.prNumber}`,
+        state: 'OPEN',
+        additions: stats.additions,
+        deletions: stats.deletions,
+        changedFiles: stats.changedFiles,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    return { pr, rawDiff: diffRes.stdout };
+  }
+
+  // Local git diff mode
+  const [branchRes, allBranchesRes] = await Promise.all([
+    safeExec('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoPath }),
+    safeExec('git', ['branch', '--format=%(refname:short)'], { cwd: repoPath }),
+  ]);
+
+  const currentBranch = branchRes.ok ? branchRes.stdout.trim() || 'HEAD' : 'HEAD';
+  const branches = allBranchesRes.ok
+    ? allBranchesRes.stdout
+        .split(/\r?\n/)
+        .map((b) => b.trim())
+        .filter(Boolean)
+    : [];
+  const defaultBranch = await detectDefaultBaseBranch(repoPath, branches);
+
+  const headRef = opts.headRef?.trim() || currentBranch || 'HEAD';
+  let baseRef = opts.baseRef?.trim();
+  let useCommitRange = false;
+
+  if (!baseRef) {
+    if (
+      headRef === defaultBranch ||
+      (headRef === 'HEAD' && (currentBranch === 'main' || currentBranch === 'master'))
+    ) {
+      // On main/master: diff HEAD~1..HEAD if HEAD~1 exists
+      const prevCheck = await safeExec('git', ['rev-parse', '--verify', 'HEAD~1'], {
+        cwd: repoPath,
+      });
+      if (prevCheck.ok) {
+        baseRef = 'HEAD~1';
+        useCommitRange = true;
+      } else {
+        // Initial commit: diff against git's empty tree
+        baseRef = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+        useCommitRange = true;
+      }
+    } else {
+      baseRef = defaultBranch;
+    }
+  }
+
+  // Try three-dot merge-base diff first for branches, fall back to two-dot diff
+  let diffRes = useCommitRange
+    ? await safeExec('git', ['diff', `${baseRef}..${headRef}`], {
+        cwd: repoPath,
+        timeoutMs: 30_000,
+        maxBuffer: DIFF_MAX_BUFFER,
+      })
+    : await safeExec('git', ['diff', `${baseRef}...${headRef}`], {
+        cwd: repoPath,
+        timeoutMs: 30_000,
+        maxBuffer: DIFF_MAX_BUFFER,
+      });
+
+  if (!diffRes.ok) {
+    diffRes = await safeExec('git', ['diff', baseRef, headRef], {
+      cwd: repoPath,
+      timeoutMs: 30_000,
+      maxBuffer: DIFF_MAX_BUFFER,
+    });
+  }
+
+  if (!diffRes.ok) {
+    throw new Error(
+      `Failed to compute git diff (${baseRef}..${headRef}): ${diffRes.stderr.trim() || 'git diff failed'}`,
+    );
+  }
+
+  const rawDiff = diffRes.stdout;
+  const stats = countDiffStatsFromRaw(rawDiff);
+  const meta = await getCommitMeta(repoPath, headRef);
+  const isLocalBranch = !useCommitRange && headRef !== 'HEAD' && branches.includes(headRef);
+
+  const pr: PrSummary = {
+    id: isLocalBranch ? `local-${headRef}` : `local-${baseRef}..${headRef}`,
+    source: isLocalBranch ? 'local-branch' : 'local-commit-range',
+    title: meta.title || `${baseRef}..${headRef}`,
+    author: meta.author,
+    baseRef,
+    headRef,
+    state: 'LOCAL',
+    additions: stats.additions,
+    deletions: stats.deletions,
+    changedFiles: stats.changedFiles,
+    updatedAt: meta.updatedAt,
+    labels: [isLocalBranch ? 'local-branch' : 'commit-range'],
+  };
+
+  return { pr, rawDiff };
+}
+
+async function resolveOwnerRepo(repoPath: string): Promise<string> {
+  const ghView = await safeExec(
+    'gh',
+    ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'],
+    { cwd: repoPath, timeoutMs: 8000 },
+  );
+  if (ghView.ok && ghView.stdout.trim().includes('/')) {
+    return ghView.stdout.trim();
+  }
+  const remoteRes = await safeExec('git', ['config', '--get', 'remote.origin.url'], {
+    cwd: repoPath,
+  });
+  const parsed = remoteRes.ok ? parseRepoNameFromRemote(remoteRes.stdout) : undefined;
+  if (parsed) return parsed;
+  throw new Error('Could not determine GitHub owner/repo from git remote or gh CLI.');
+}
+
+function runGhApiWithStdin(
+  repoPath: string,
+  endpoint: string,
+  payloadJson: string,
+): Promise<ExecResult> {
+  return new Promise((resolve) => {
+    const child = spawn('gh', ['api', endpoint, '--method', 'POST', '--input', '-'], {
+      cwd: repoPath,
+      env: process.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err) => {
+      resolve({ stdout, stderr: err.message, ok: false });
+    });
+    child.on('close', (code) => {
+      resolve({ stdout, stderr, ok: code === 0 });
+    });
+
+    child.stdin.write(payloadJson);
+    child.stdin.end();
+  });
+}
+
+export async function publishGitHubReview(
+  repoPath: string,
+  prNumber: number,
+  req: {
+    mode: 'pending-draft' | 'comment' | 'request-changes';
+    summaryBody: string;
+    comments: Array<{
+      path: string;
+      line: number;
+      side: 'RIGHT' | 'LEFT';
+      body: string;
+    }>;
+  },
+): Promise<GitHubPublishResult> {
+  try {
+    const ownerRepo = await resolveOwnerRepo(repoPath);
+    const endpoint = `repos/${ownerRepo}/pulls/${prNumber}/reviews`;
+
+    const payload: Record<string, unknown> = {
+      body: req.summaryBody,
+      comments: req.comments.map((c) => ({
+        path: c.path,
+        line: c.line,
+        side: c.side,
+        body: c.body,
+      })),
+    };
+
+    // GitHub creates a PENDING draft review when `event` is omitted!
+    if (req.mode === 'comment') {
+      payload.event = 'COMMENT';
+    } else if (req.mode === 'request-changes') {
+      payload.event = 'REQUEST_CHANGES';
+    }
+
+    const res = await runGhApiWithStdin(repoPath, endpoint, JSON.stringify(payload));
+    if (!res.ok) {
+      return {
+        success: false,
+        postedComments: 0,
+        skippedComments: req.comments.length,
+        error: res.stderr.trim() || res.stdout.trim() || 'GitHub API review submission failed',
+      };
+    }
+
+    let reviewUrl: string | undefined;
+    try {
+      const parsed = JSON.parse(res.stdout) as { html_url?: string };
+      reviewUrl = parsed.html_url;
+    } catch {
+      reviewUrl = `https://github.com/${ownerRepo}/pull/${prNumber}`;
+    }
+
+    return {
+      success: true,
+      reviewUrl,
+      postedComments: req.comments.length,
+      skippedComments: 0,
+    };
+  } catch (err: unknown) {
+    return {
+      success: false,
+      postedComments: 0,
+      skippedComments: req.comments.length,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

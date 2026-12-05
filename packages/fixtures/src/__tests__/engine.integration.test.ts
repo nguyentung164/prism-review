@@ -1,0 +1,210 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { ensureDemoAngularRepo } from '../index.js';
+import {
+  PrismDatabase,
+  ReviewPipelineManager,
+  compileNaturalLanguageRule,
+  generateFixPrompt,
+  startServer
+} from '@prism/engine';
+import type { ReviewRun } from '@prism/shared';
+
+async function waitForCompletion(
+  mgr: ReviewPipelineManager,
+  database: PrismDatabase,
+  runId: string
+): Promise<ReviewRun> {
+  const existing = database.getRun(runId);
+  if (existing && existing.status !== 'running') return existing;
+  return new Promise<ReviewRun>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      unsub();
+      reject(new Error(`Timed out waiting for run ${runId}`));
+    }, 25_000);
+    const unsub = mgr.subscribe(
+      runId,
+      () => {},
+      (updated) => {
+        if (updated.status !== 'running') {
+          clearTimeout(timer);
+          unsub();
+          resolve(updated);
+        }
+      }
+    );
+  });
+}
+
+describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR', () => {
+  let tmpDbPath: string;
+  let db: PrismDatabase;
+  let pipeline: ReviewPipelineManager;
+  let demoInfo: { repoPath: string; baseRef: string; headRef: string; fileCount: number };
+  let completedRun: ReviewRun;
+
+  beforeAll(async () => {
+    tmpDbPath = path.join(os.tmpdir(), `prism-test-${Date.now()}.db`);
+    db = new PrismDatabase(tmpDbPath);
+    pipeline = new ReviewPipelineManager(db);
+    demoInfo = await ensureDemoAngularRepo();
+  }, 30_000);
+
+  afterAll(() => {
+    db.close();
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        fs.unlinkSync(`${tmpDbPath}${suffix}`);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  });
+
+  it('runs the full deterministic pipeline on the 128-file Angular demo PR with zero false positives on clean components', async () => {
+    expect(demoInfo.fileCount).toBeGreaterThanOrEqual(120);
+
+    const { runId } = await pipeline.startReview({
+      repoPath: demoInfo.repoPath,
+      baseRef: demoInfo.baseRef,
+      headRef: demoInfo.headRef,
+      provider: 'ast-only',
+      smartScope: true
+    });
+
+    completedRun = await waitForCompletion(pipeline, db, runId);
+
+    expect(completedRun.status).toBe('completed');
+    expect(completedRun.summary.totalFiles).toBeGreaterThanOrEqual(120);
+    expect(completedRun.summary.noiseFilesCollapsed).toBeGreaterThanOrEqual(40);
+    expect(completedRun.summary.logicalUnits).toBeLessThan(completedRun.summary.totalFiles);
+    expect(completedRun.summary.healthScore).toBeGreaterThan(0);
+    expect(completedRun.summary.healthScore).toBeLessThan(80);
+
+    // 1. Clean Session 1 checkout components should have ZERO RxJS leak false positives
+    const cleanCheckoutRxjsLeaks = completedRun.findings.filter(
+      (f) =>
+        f.ruleId === 'ng-rxjs-subscribe-leak' &&
+        f.filePath.includes('features/checkout/components/billing-address-form/')
+    );
+    expect(cleanCheckoutRxjsLeaks).toHaveLength(0);
+
+    // 2. Duplicate Asset Detector catches renamed duplicate constants & helpers with 100% precision
+    const dupSymbols = new Set(completedRun.duplicates.map((d) => d.newSymbol));
+    expect(dupSymbols.has('CHECKOUT_ORDER_STATES')).toBe(true);
+    expect(dupSymbols.has('CHECKOUT_PAYMENT_TYPES')).toBe(true);
+    expect(dupSymbols.has('CRM_ASSIGNABLE_ROLES')).toBe(true);
+    expect(dupSymbols.has('PIPELINE_API_ERRORS')).toBe(true);
+    expect(dupSymbols.has('formatVndCurrency')).toBe(true);
+    expect(completedRun.duplicates.every((d) => d.existingAsset.isSharedLocation)).toBe(true);
+
+    // 3. Intra-PR Consistency Drift detects mixed AI coding sessions across all 5 axes
+    const metricIds = new Set(completedRun.consistencyMetrics.map((m) => m.id));
+    expect(metricIds.has('di-style')).toBe(true);
+    expect(metricIds.has('state-style')).toBe(true);
+    expect(metricIds.has('control-flow')).toBe(true);
+    expect(metricIds.has('change-detection')).toBe(true);
+    expect(metricIds.has('http-layer')).toBe(true);
+    expect(completedRun.consistencyMetrics.every((m) => m.driftScore > 0)).toBe(true);
+
+    // 4. Deterministic Angular/TS/Structure AST rules catch every planted defect
+    const ruleIds = new Set(completedRun.findings.map((f) => f.ruleId));
+    expect(ruleIds.has('struct-scattered-constants')).toBe(true);
+    expect(ruleIds.has('struct-cross-feature-import')).toBe(true);
+    expect(ruleIds.has('ng-rxjs-subscribe-leak')).toBe(true);
+    expect(ruleIds.has('ng-nested-subscribe')).toBe(true);
+    expect(ruleIds.has('ng-missing-onpush')).toBe(true);
+    expect(ruleIds.has('ng-component-direct-http')).toBe(true);
+    expect(ruleIds.has('ng-template-method-call')).toBe(true);
+    expect(ruleIds.has('ng-for-missing-track')).toBe(true);
+    expect(ruleIds.has('ng-xss-innerhtml')).toBe(true);
+    expect(ruleIds.has('ts-explicit-any-or-ignore')).toBe(true);
+    expect(ruleIds.has('scss-hardcoded-hex')).toBe(true);
+
+    // 5. Blast Radius catches external callers outside the PR for BaseApiService
+    const baseApiUnit = completedRun.units.find((u) =>
+      u.files.some((f) => f.path.endsWith('base-api.service.ts'))
+    );
+    expect(baseApiUnit).toBeDefined();
+    expect(baseApiUnit!.blastRadius.length).toBeGreaterThanOrEqual(4);
+    expect(baseApiUnit!.blastRadius.some((c) => !c.inPr)).toBe(true);
+  }, 30_000);
+
+  it('persists finding decisions in SQLite and generates a structured Vietnamese Fix Prompt', () => {
+    const firstDuplicate = completedRun.findings.find((f) => f.category === 'duplicate')!;
+    const firstCritical = completedRun.findings.find((f) => f.severity === 'critical')!;
+    expect(firstDuplicate).toBeDefined();
+    expect(firstCritical).toBeDefined();
+
+    const updated = db.updateFindingDecision(completedRun.id, firstDuplicate.id, {
+      decision: 'accepted'
+    });
+    expect(updated?.decision).toBe('accepted');
+
+    db.updateFindingDecision(completedRun.id, firstCritical.id, {
+      decision: 'accepted'
+    });
+
+    const reloaded = db.getRun(completedRun.id)!;
+    const fixPrompt = generateFixPrompt(reloaded, {
+      runId: reloaded.id,
+      language: 'vi',
+      includeRepoBlueprint: true
+    });
+
+    expect(fixPrompt.findingCount).toBe(2);
+    expect(fixPrompt.markdown).toContain('shared/constants');
+    expect(fixPrompt.markdown).toContain(firstCritical.filePath);
+  });
+
+  it('compiles a natural language Vietnamese rule heuristically into a valid ReviewRule', async () => {
+    const compiled = await compileNaturalLanguageRule({
+      repoPath: demoInfo.repoPath,
+      naturalLanguage: 'Cấm dùng localStorage.setItem trực tiếp trong service, phải đi qua TokenStorageService',
+      provider: 'heuristic'
+    });
+
+    expect(compiled.rule.id).toBeTruthy();
+    expect(compiled.rule.globs.length).toBeGreaterThan(0);
+    expect(['ast-regex', 'structure', 'ai-scoped']).toContain(compiled.rule.engine);
+  });
+
+  it('serves live HTTP health, repo info, run details, and demo endpoints', async () => {
+    const handle = await startServer(0, db);
+    try {
+      const healthRes = await fetch(`${handle.url}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as { platform: string; gh: { installed: boolean } };
+      expect(health.platform).toBe('darwin');
+      expect(health.gh.installed).toBe(true);
+
+      const repoRes = await fetch(
+        `${handle.url}/api/repo/info?repoPath=${encodeURIComponent(demoInfo.repoPath)}`
+      );
+      expect(repoRes.status).toBe(200);
+      const repoInfo = (await repoRes.json()) as { repoName: string; prs: unknown[] };
+      expect(repoInfo.repoName).toBe('demo-angular-repo');
+      expect(repoInfo.prs.length).toBeGreaterThan(0);
+
+      const runRes = await fetch(`${handle.url}/api/runs/${completedRun.id}`);
+      expect(runRes.status).toBe(200);
+      const fetchedRun = (await runRes.json()) as ReviewRun;
+      expect(fetchedRun.id).toBe(completedRun.id);
+
+      const demoRes = await fetch(`${handle.url}/api/runs/demo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'ast-only' })
+      });
+      expect(demoRes.status).toBe(200);
+      const demoStart = (await demoRes.json()) as { runId: string; repoPath: string };
+      expect(demoStart.runId).toBeTruthy();
+      const demoRun = await waitForCompletion(handle.pipeline, db, demoStart.runId);
+      expect(demoRun.status).toBe('completed');
+    } finally {
+      await handle.close();
+    }
+  }, 30_000);
+});

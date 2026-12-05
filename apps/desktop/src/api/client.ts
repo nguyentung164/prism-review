@@ -1,0 +1,410 @@
+import {
+  API_ROUTES,
+  DEFAULT_ENGINE_URL,
+  type CompileRuleRequest,
+  type CompileRuleResponse,
+  type EnvironmentStatus,
+  type FalsePositiveSuppression,
+  type Finding,
+  type FindingDecision,
+  type FixPromptOptions,
+  type FixPromptResult,
+  type GitHubPublishRequest,
+  type GitHubPublishResult,
+  type PrSummary,
+  type RepoDNA,
+  type ReviewProvider,
+  type ReviewRule,
+  type ReviewRun,
+  type ScanProgressEvent,
+  type StartReviewRequest
+} from '@prism/shared';
+
+export const ENGINE_URL: string =
+  (import.meta.env.VITE_ENGINE_URL as string | undefined)?.replace(/\/+$/, '') ||
+  DEFAULT_ENGINE_URL;
+
+export interface RepoInfoResponse {
+  repoName: string;
+  currentBranch: string;
+  prs: PrSummary[];
+  branches: string[];
+  hasDna: boolean;
+}
+
+export interface RulesListResponse {
+  rules: ReviewRule[];
+  suppressions: FalsePositiveSuppression[];
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly isNetworkError: boolean;
+
+  constructor(message: string, status = 0, isNetworkError = false) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.isNetworkError = isNetworkError;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${ENGINE_URL}${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {})
+      }
+    });
+  } catch (err) {
+    throw new ApiError(
+      err instanceof Error
+        ? `Không thể kết nối tới PrismReview Engine (${ENGINE_URL}): ${err.message}`
+        : `Không thể kết nối tới PrismReview Engine (${ENGINE_URL})`,
+      0,
+      true
+    );
+  }
+
+  if (!response.ok) {
+    let errorMsg = `Engine trả về lỗi HTTP ${response.status}`;
+    try {
+      const data = (await response.json()) as { error?: string; message?: string };
+      if (data.error || data.message) {
+        errorMsg = data.error ?? data.message ?? errorMsg;
+      }
+    } catch {
+      try {
+        const text = await response.text();
+        if (text) errorMsg = text;
+      } catch {
+        // ignore
+      }
+    }
+    throw new ApiError(errorMsg, response.status, false);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+function encodeQuery(params: Record<string, string | undefined>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '') {
+      sp.set(k, v);
+    }
+  }
+  const q = sp.toString();
+  return q ? `?${q}` : '';
+}
+
+export const apiClient = {
+  getHealth(): Promise<EnvironmentStatus> {
+    return request<EnvironmentStatus>(API_ROUTES.HEALTH);
+  },
+
+  getRepoInfo(repoPath: string): Promise<RepoInfoResponse> {
+    return request<RepoInfoResponse>(
+      `${API_ROUTES.REPO_INFO}${encodeQuery({ repoPath })}`
+    );
+  },
+
+  getRepoDna(repoPath: string): Promise<RepoDNA | null> {
+    return request<RepoDNA | null>(
+      `${API_ROUTES.REPO_DNA_GET}${encodeQuery({ repoPath })}`
+    );
+  },
+
+  scanRepoDna(repoPath: string, force = false): Promise<RepoDNA> {
+    return request<RepoDNA>(API_ROUTES.REPO_DNA_SCAN, {
+      method: 'POST',
+      body: JSON.stringify({ repoPath, force })
+    });
+  },
+
+  listRules(repoPath: string): Promise<RulesListResponse> {
+    return request<RulesListResponse>(
+      `${API_ROUTES.RULES_LIST}${encodeQuery({ repoPath })}`
+    );
+  },
+
+  saveRule(repoPath: string, rule: ReviewRule): Promise<{ rules: ReviewRule[] }> {
+    return request<{ rules: ReviewRule[] }>(API_ROUTES.RULES_SAVE, {
+      method: 'POST',
+      body: JSON.stringify({ repoPath, rule })
+    });
+  },
+
+  deleteRule(repoPath: string, ruleId: string): Promise<{ rules: ReviewRule[] }> {
+    return request<{ rules: ReviewRule[] }>(
+      `${API_ROUTES.RULES_DELETE}/${encodeURIComponent(ruleId)}${encodeQuery({ repoPath })}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  compileRule(payload: CompileRuleRequest): Promise<CompileRuleResponse> {
+    return request<CompileRuleResponse>(API_ROUTES.RULES_COMPILE, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  addSuppression(
+    repoPath: string,
+    suppression: Omit<FalsePositiveSuppression, 'id' | 'createdAt'> & {
+      id?: string;
+      createdAt?: string;
+    }
+  ): Promise<{ suppressions: FalsePositiveSuppression[] }> {
+    return request<{ suppressions: FalsePositiveSuppression[] }>(
+      API_ROUTES.SUPPRESSIONS_ADD,
+      {
+        method: 'POST',
+        body: JSON.stringify({ repoPath, suppression })
+      }
+    );
+  },
+
+  deleteSuppression(
+    repoPath: string,
+    id: string
+  ): Promise<{ suppressions: FalsePositiveSuppression[] }> {
+    return request<{ suppressions: FalsePositiveSuppression[] }>(
+      `${API_ROUTES.SUPPRESSIONS_DELETE}/${encodeURIComponent(id)}${encodeQuery({ repoPath })}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  listRuns(repoPath?: string): Promise<ReviewRun[]> {
+    return request<ReviewRun[]>(`${API_ROUTES.RUNS_LIST}${encodeQuery({ repoPath })}`);
+  },
+
+  startReview(payload: StartReviewRequest): Promise<{ runId: string }> {
+    return request<{ runId: string }>(API_ROUTES.RUNS_START, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  startDemoReview(options?: {
+    provider?: ReviewProvider;
+    forceRegenerate?: boolean;
+  }): Promise<{ runId: string; repoPath: string }> {
+    return request<{ runId: string; repoPath: string }>(API_ROUTES.RUNS_DEMO, {
+      method: 'POST',
+      body: JSON.stringify(options ?? {})
+    });
+  },
+
+  getRun(runId: string): Promise<ReviewRun> {
+    return request<ReviewRun>(`${API_ROUTES.RUN_DETAIL}/${encodeURIComponent(runId)}`);
+  },
+
+  cancelRun(runId: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(
+      `${API_ROUTES.RUN_CANCEL}/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' }
+    );
+  },
+
+  updateFinding(
+    runId: string,
+    findingId: string,
+    patch: {
+      decision?: FindingDecision;
+      editedMessage?: string;
+      falsePositiveReason?: string;
+    }
+  ): Promise<Finding> {
+    return request<Finding>(
+      `${API_ROUTES.FINDING_UPDATE}/${encodeURIComponent(runId)}/findings/${encodeURIComponent(findingId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch)
+      }
+    );
+  },
+
+  publishGitHub(
+    runId: string,
+    payload: Omit<GitHubPublishRequest, 'runId'>
+  ): Promise<GitHubPublishResult> {
+    return request<GitHubPublishResult>(
+      `${API_ROUTES.PUBLISH_GITHUB}/${encodeURIComponent(runId)}/publish-github`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, runId })
+      }
+    );
+  },
+
+  generateFixPrompt(
+    runId: string,
+    payload: Omit<FixPromptOptions, 'runId'>
+  ): Promise<FixPromptResult> {
+    return request<FixPromptResult>(
+      `${API_ROUTES.FIX_PROMPT}/${encodeURIComponent(runId)}/fix-prompt`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, runId })
+      }
+    );
+  }
+};
+
+export interface StreamHandlers {
+  onProgress: (event: ScanProgressEvent) => void;
+  onRunUpdated: (run: ReviewRun) => void;
+  onError?: (err: Error) => void;
+}
+
+/**
+ * Subscribe to SSE stream `/api/runs/:runId/stream` with graceful handling for
+ * both named events (`progress`, `run-updated`) and default `message` events.
+ */
+export function subscribeRunStream(runId: string, handlers: StreamHandlers): () => void {
+  const url = `${ENGINE_URL}${API_ROUTES.RUN_STREAM}/${encodeURIComponent(runId)}/stream`;
+  let closed = false;
+  let source: EventSource | null = null;
+  let pollTimer: number | null = null;
+
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const fetchLatestRun = async () => {
+    if (closed) return;
+    try {
+      const run = await apiClient.getRun(runId);
+      if (!closed) {
+        handlers.onRunUpdated(run);
+        if (run.status !== 'running') {
+          cleanup();
+        }
+      }
+    } catch {
+      // ignore transient errors during poll
+    }
+  };
+
+  const handlePayload = (raw: string, eventType?: string) => {
+    if (closed || !raw) return;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (eventType === 'run-updated' || ('units' in parsed && 'findings' in parsed)) {
+        const run = parsed as unknown as ReviewRun;
+        handlers.onRunUpdated(run);
+        if (run.status !== 'running') {
+          cleanup();
+        }
+        return;
+      }
+      if ('stage' in parsed && 'percent' in parsed) {
+        const ev = parsed as unknown as ScanProgressEvent;
+        handlers.onProgress(ev);
+        if (
+          ev.stage === 'completed' ||
+          ev.stage === 'paused-rate-limit' ||
+          ev.stage === 'error'
+        ) {
+          void fetchLatestRun();
+        }
+      }
+    } catch {
+      // ignore malformed keepalive payloads
+    }
+  };
+
+  const cleanup = () => {
+    closed = true;
+    stopPolling();
+    if (source) {
+      source.close();
+      source = null;
+    }
+  };
+
+  try {
+    source = new EventSource(url);
+
+    source.addEventListener('progress', (ev) => {
+      handlePayload((ev as MessageEvent<string>).data, 'progress');
+    });
+
+    source.addEventListener('run-updated', (ev) => {
+      handlePayload((ev as MessageEvent<string>).data, 'run-updated');
+    });
+
+    source.onmessage = (ev) => {
+      handlePayload(ev.data as string);
+    };
+
+    source.onerror = () => {
+      if (closed) return;
+      // Fallback lightweight poll while SSE reconnects or finishes
+      if (pollTimer === null) {
+        pollTimer = window.setInterval(() => {
+          void fetchLatestRun();
+        }, 1800);
+      }
+      handlers.onError?.(new Error('SSE stream tạm gián đoạn, đang đồng bộ lại...'));
+    };
+  } catch (err) {
+    handlers.onError?.(err instanceof Error ? err : new Error('Không mở được SSE stream'));
+    pollTimer = window.setInterval(() => {
+      void fetchLatestRun();
+    }, 1500);
+  }
+
+  return cleanup;
+}
+
+/**
+ * Native macOS directory picker via Tauri plugin-dialog, gracefully returning null in browser.
+ */
+export async function pickDirectoryNative(): Promise<string | null> {
+  const isTauri =
+    typeof window !== 'undefined' &&
+    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+  if (!isTauri) {
+    return null;
+  }
+  try {
+    const dialog = await import('@tauri-apps/plugin-dialog');
+    const selected = await dialog.open({
+      directory: true,
+      multiple: false,
+      title: 'Chọn thư mục Git repository để review'
+    });
+    if (typeof selected === 'string') return selected;
+    if (Array.isArray(selected) && typeof selected[0] === 'string') return selected[0];
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const isTauri =
+    typeof window !== 'undefined' &&
+    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+  if (isTauri) {
+    try {
+      const opener = await import('@tauri-apps/plugin-opener');
+      await opener.openUrl(url);
+      return;
+    } catch {
+      // fallback to window.open
+    }
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}

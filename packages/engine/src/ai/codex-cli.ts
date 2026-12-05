@@ -1,0 +1,216 @@
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  CliExecutionError,
+  RateLimitError,
+  extractJsonFromText,
+  isRateLimitText,
+  type AiStructuredCallOptions,
+  type AiStructuredCallResult
+} from './provider.js';
+
+const DEFAULT_TIMEOUT_MS = 180_000;
+
+function safeUnlink(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+export async function runCodexStructured<T>(
+  opts: AiStructuredCallOptions
+): Promise<AiStructuredCallResult<T>> {
+  const startedAt = Date.now();
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  if (opts.signal?.aborted) {
+    throw new Error('Codex CLI call aborted before start');
+  }
+
+  const runToken = crypto.randomUUID();
+  const schemaPath = path.join(os.tmpdir(), `prism-codex-schema-${runToken}.json`);
+  const outputPath = path.join(os.tmpdir(), `prism-codex-output-${runToken}.json`);
+
+  fs.writeFileSync(schemaPath, JSON.stringify(opts.schema, null, 2), 'utf8');
+
+  const cwd = fs.existsSync(opts.repoPath) ? opts.repoPath : process.cwd();
+  const args = [
+    'exec',
+    '--ephemeral',
+    '--sandbox',
+    'read-only',
+    '-C',
+    cwd,
+    '--skip-git-repo-check',
+    '--output-schema',
+    schemaPath,
+    '-o',
+    outputPath,
+    ...(opts.model ? ['-m', opts.model] : []),
+    '-'
+  ];
+
+  const fullPrompt = `${opts.systemPrompt}\n\n---\n\n${opts.userPrompt}`;
+
+  try {
+    const { stdout, stderr, exitCode } = await new Promise<{
+      stdout: string;
+      stderr: string;
+      exitCode: number | null;
+    }>((resolve, reject) => {
+      const child = spawn('codex', args, {
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: process.env
+      });
+
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      let settled = false;
+      let killTimer: NodeJS.Timeout | undefined;
+
+      const cleanup = () => {
+        clearTimeout(timeoutHandle);
+        if (killTimer) clearTimeout(killTimer);
+        opts.signal?.removeEventListener('abort', onAbort);
+      };
+
+      const terminateChild = () => {
+        if (!child.killed) {
+          child.kill('SIGTERM');
+          killTimer = setTimeout(() => {
+            if (!child.killed) {
+              child.kill('SIGKILL');
+            }
+          }, 2_000);
+        }
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        terminateChild();
+        cleanup();
+        reject(new Error('Codex CLI execution aborted'));
+      };
+
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const timeoutHandle = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        terminateChild();
+        cleanup();
+        reject(
+          new CliExecutionError(
+            'codex-cli',
+            `Codex CLI timed out after ${timeoutMs}ms`,
+            { exitCode: null, stderr: stderrBuf, stdout: stdoutBuf }
+          )
+        );
+      }, timeoutMs);
+
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        stdoutBuf += chunk;
+      });
+      child.stderr.on('data', (chunk: string) => {
+        stderrBuf += chunk;
+      });
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          new CliExecutionError('codex-cli', `Failed to spawn codex CLI: ${err.message}`, {
+            exitCode: null,
+            stderr: stderrBuf,
+            stdout: stdoutBuf
+          })
+        );
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ stdout: stdoutBuf, stderr: stderrBuf, exitCode: code });
+      });
+
+      child.stdin.on('error', () => {
+        // ignore EPIPE if child closed stdin early
+      });
+      child.stdin.write(fullPrompt);
+      child.stdin.end();
+    });
+
+    const combined = `${stderr}\n${stdout}`;
+    if (exitCode !== 0) {
+      if (isRateLimitText(combined)) {
+        throw new RateLimitError(
+          'codex-cli',
+          `Codex CLI rate limit / quota reached: ${(stderr || stdout).trim().slice(0, 300)}`,
+          { rawOutput: combined }
+        );
+      }
+      throw new CliExecutionError(
+        'codex-cli',
+        `Codex CLI exited with code ${exitCode}: ${(stderr || stdout).trim().slice(0, 300)}`,
+        { exitCode, stderr, stdout }
+      );
+    }
+
+    let rawText = '';
+    if (fs.existsSync(outputPath)) {
+      rawText = fs.readFileSync(outputPath, 'utf8').trim();
+    }
+    if (!rawText) {
+      rawText = stdout.trim();
+    }
+
+    if (!rawText) {
+      throw new CliExecutionError('codex-cli', 'Codex CLI returned empty output', {
+        exitCode,
+        stderr,
+        stdout
+      });
+    }
+
+    let data: T;
+    try {
+      data = extractJsonFromText(rawText) as T;
+    } catch (err) {
+      if (isRateLimitText(combined) || isRateLimitText(rawText)) {
+        throw new RateLimitError(
+          'codex-cli',
+          `Codex CLI rate limit detected: ${(stderr || rawText).trim().slice(0, 300)}`,
+          { rawOutput: combined }
+        );
+      }
+      throw new CliExecutionError(
+        'codex-cli',
+        `Failed to parse Codex CLI JSON output: ${(err as Error).message}`,
+        { exitCode, stderr, stdout }
+      );
+    }
+
+    return {
+      data,
+      rawText,
+      durationMs: Date.now() - startedAt,
+      provider: 'codex-cli'
+    };
+  } finally {
+    safeUnlink(schemaPath);
+    safeUnlink(outputPath);
+  }
+}

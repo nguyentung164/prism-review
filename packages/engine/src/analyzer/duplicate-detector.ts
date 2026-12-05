@@ -1,0 +1,390 @@
+import path from 'node:path';
+import type {
+  AssetKind,
+  DuplicateMatch,
+  Finding,
+  ParsedFileDiff,
+  RepoAsset,
+  RepoDNA,
+} from '@prism/shared';
+import { extractAssetsFromSource, splitIdentifierTokens } from './repo-dna.js';
+
+const TRIVIAL_LITERALS = new Set(['', '0', '1', '-1', 'true', 'false', 'null', 'undefined']);
+
+const NOISE_PREFIX_RE = /^(my|local|temp|tmp|new|custom|app|feature|comp)_?/i;
+
+function normalizeSymbolName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function stripNoisePrefix(name: string): string {
+  const stripped = name.replace(NOISE_PREFIX_RE, '');
+  return stripped.length >= 4 ? normalizeSymbolName(stripped) : normalizeSymbolName(name);
+}
+
+function areKindsCompatible(a: AssetKind, b: AssetKind): boolean {
+  if (a === b) return true;
+  const constGroup = new Set<AssetKind>(['constant', 'enum']);
+  const typeGroup = new Set<AssetKind>(['interface', 'type']);
+  const fnGroup = new Set<AssetKind>(['helper', 'pipe']);
+  if (constGroup.has(a) && constGroup.has(b)) return true;
+  if (typeGroup.has(a) && typeGroup.has(b)) return true;
+  if (fnGroup.has(a) && fnGroup.has(b)) return true;
+  return false;
+}
+
+function trigrams(str: string): Set<string> {
+  const clean = normalizeSymbolName(str);
+  const set = new Set<string>();
+  if (clean.length < 3) {
+    if (clean) set.add(clean);
+    return set;
+  }
+  for (let i = 0; i <= clean.length - 3; i++) {
+    set.add(clean.slice(i, i + 3));
+  }
+  return set;
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const item of a) {
+    if (b.has(item)) intersection++;
+  }
+  const union = a.size + b.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+function meaningfulLiterals(values: string[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const raw of values) {
+    const norm = raw.trim().toLowerCase();
+    if (!norm || TRIVIAL_LITERALS.has(norm)) continue;
+    map.set(norm, raw);
+  }
+  return map;
+}
+
+function computeImportPath(fromFile: string, targetFile: string): string {
+  const normTarget = targetFile.replace(/\\/g, '/').replace(/\.ts$/, '');
+  const sharedMatch = normTarget.match(/(?:^|\/)src\/app\/shared\/(.+)$/);
+  if (sharedMatch?.[1]) {
+    return `@shared/${sharedMatch[1]}`;
+  }
+  const coreMatch = normTarget.match(/(?:^|\/)src\/app\/core\/(.+)$/);
+  if (coreMatch?.[1]) {
+    return `@core/${coreMatch[1]}`;
+  }
+  const fromDir = path.posix.dirname(fromFile.replace(/\\/g, '/'));
+  let rel = path.posix.relative(fromDir, normTarget);
+  if (!rel.startsWith('.')) rel = `./${rel}`;
+  return rel;
+}
+
+function getAddedLineSet(file: ParsedFileDiff): Set<number> {
+  const set = new Set<number>();
+  for (const h of file.hunks) {
+    for (const l of h.lines) {
+      if (l.type === 'add' && l.newLineNumber !== null) {
+        set.add(l.newLineNumber);
+      }
+    }
+  }
+  return set;
+}
+
+function isAssetTouchedInDiff(asset: RepoAsset, file: ParsedFileDiff, addedLines: Set<number>): boolean {
+  if (file.status === 'added') return true;
+  // Check if asset's declaration line or the following few lines (body) were added
+  for (let ln = asset.line; ln <= asset.line + 6; ln++) {
+    if (addedLines.has(ln)) return true;
+  }
+  return false;
+}
+
+function matchPriority(matchType: DuplicateMatch['matchType']): number {
+  switch (matchType) {
+    case 'exact-name':
+      return 4;
+    case 'value-overlap':
+      return 3;
+    case 'structural':
+      return 2;
+    case 'semantic':
+      return 1;
+  }
+}
+
+function evaluateCandidate(
+  newAsset: RepoAsset,
+  existing: RepoAsset,
+): DuplicateMatch | null {
+  if (!areKindsCompatible(newAsset.kind, existing.kind)) return null;
+
+  // 1. Exact or normalized name match (prefer shared location, or exact match for constants/enums/helpers)
+  const normNew = normalizeSymbolName(newAsset.name);
+  const normExisting = normalizeSymbolName(existing.name);
+  const strippedNew = stripNoisePrefix(newAsset.name);
+  const strippedExisting = stripNoisePrefix(existing.name);
+
+  if (
+    normNew.length >= 3 &&
+    (normNew === normExisting || (strippedNew === strippedExisting && existing.isSharedLocation))
+  ) {
+    // Avoid trivial component/service collisions unless actually shared or identical
+    if (
+      existing.isSharedLocation ||
+      newAsset.kind === 'constant' ||
+      newAsset.kind === 'enum' ||
+      newAsset.kind === 'helper' ||
+      newAsset.kind === 'pipe'
+    ) {
+      return {
+        newSymbol: newAsset.name,
+        newKind: newAsset.kind,
+        newFilePath: newAsset.filePath,
+        newLine: newAsset.line,
+        matchType: 'exact-name',
+        similarity: normNew === normExisting ? 1.0 : 0.95,
+        overlappingValues: [],
+        existingAsset: existing,
+      };
+    }
+  }
+
+  // 2. Value overlap for constants / enums / string-union types (catches renamed duplicates!)
+  if (
+    newAsset.literalValues.length >= 2 &&
+    existing.literalValues.length >= 2 &&
+    (newAsset.kind === 'constant' || newAsset.kind === 'enum' || newAsset.kind === 'type')
+  ) {
+    const newVals = meaningfulLiterals(newAsset.literalValues);
+    const existingVals = meaningfulLiterals(existing.literalValues);
+    if (newVals.size >= 2 && existingVals.size >= 2) {
+      const overlap: string[] = [];
+      for (const [normVal, rawVal] of newVals.entries()) {
+        if (existingVals.has(normVal)) {
+          overlap.push(rawVal);
+        }
+      }
+      const coverageOfNew = overlap.length / newVals.size;
+      const minCoverage = overlap.length / Math.min(newVals.size, existingVals.size);
+      if (overlap.length >= 2 && (coverageOfNew >= 0.5 || minCoverage >= 0.5)) {
+        const similarity = Number(
+          Math.min(0.99, Math.max(coverageOfNew, minCoverage)).toFixed(2),
+        );
+        return {
+          newSymbol: newAsset.name,
+          newKind: newAsset.kind,
+          newFilePath: newAsset.filePath,
+          newLine: newAsset.line,
+          matchType: 'value-overlap',
+          similarity,
+          overlappingValues: overlap,
+          existingAsset: existing,
+        };
+      }
+    }
+  }
+
+  // 3. Structural field overlap for interfaces / object types (>= 70% field overlap against shared models)
+  if (
+    existing.isSharedLocation &&
+    (newAsset.kind === 'interface' || newAsset.kind === 'type') &&
+    (existing.kind === 'interface' || existing.kind === 'type') &&
+    newAsset.tokens.length >= 3 &&
+    existing.tokens.length >= 3
+  ) {
+    const newFields = new Set(newAsset.tokens.map((t) => t.toLowerCase()));
+    const existingFields = new Set(existing.tokens.map((t) => t.toLowerCase()));
+    const sharedFields = Array.from(newFields).filter((f) => existingFields.has(f));
+    const ratio = sharedFields.length / Math.max(newFields.size, existingFields.size);
+    const newCoverage = sharedFields.length / newFields.size;
+    if (sharedFields.length >= 3 && (ratio >= 0.7 || (newCoverage >= 0.7 && ratio >= 0.6))) {
+      return {
+        newSymbol: newAsset.name,
+        newKind: newAsset.kind,
+        newFilePath: newAsset.filePath,
+        newLine: newAsset.line,
+        matchType: 'structural',
+        similarity: Number(Math.max(ratio, newCoverage).toFixed(2)),
+        overlappingValues: sharedFields,
+        existingAsset: existing,
+      };
+    }
+  }
+
+  // 4. Semantic token / trigram similarity (>= 0.65) against shared helpers, pipes, constants, enums
+  if (
+    existing.isSharedLocation &&
+    (newAsset.kind === 'helper' ||
+      newAsset.kind === 'pipe' ||
+      newAsset.kind === 'constant' ||
+      newAsset.kind === 'enum')
+  ) {
+    const newNameTokens = new Set(splitIdentifierTokens(newAsset.name));
+    const existingNameTokens = new Set(splitIdentifierTokens(existing.name));
+    const nameTokenSim = jaccard(newNameTokens, existingNameTokens);
+
+    const allNewTokens = new Set(newAsset.tokens.map((t) => t.toLowerCase()));
+    const allExistingTokens = new Set(existing.tokens.map((t) => t.toLowerCase()));
+    const fullTokenSim = jaccard(allNewTokens, allExistingTokens);
+
+    const trigramSim = jaccard(trigrams(newAsset.name), trigrams(existing.name));
+    const bestSim = Math.max(nameTokenSim, fullTokenSim, trigramSim);
+
+    const sharedTokens = Array.from(allNewTokens).filter((t) => allExistingTokens.has(t));
+    if (bestSim >= 0.65 && (sharedTokens.length >= 2 || trigramSim >= 0.7)) {
+      return {
+        newSymbol: newAsset.name,
+        newKind: newAsset.kind,
+        newFilePath: newAsset.filePath,
+        newLine: newAsset.line,
+        matchType: 'semantic',
+        similarity: Number(bestSim.toFixed(2)),
+        overlappingValues: sharedTokens,
+        existingAsset: existing,
+      };
+    }
+  }
+
+  return null;
+}
+
+function buildDuplicateFinding(
+  match: DuplicateMatch,
+  runId: string,
+  unitId: string,
+  file: ParsedFileDiff,
+): Finding {
+  const isConstOrEnum = match.newKind === 'constant' || match.newKind === 'enum';
+  const ruleId = isConstOrEnum ? 'dna-duplicate-constant' : 'dna-duplicate-helper';
+  const ruleName = isConstOrEnum
+    ? 'Trùng file/biến Constant đã có trong repo chung'
+    : 'Tự viết lại Helper / Pipe / Model đã có sẵn';
+
+  const importPath = computeImportPath(match.newFilePath, match.existingAsset.filePath);
+  const pct = Math.round(match.similarity * 100);
+
+  let reasonVi: string;
+  switch (match.matchType) {
+    case 'exact-name':
+      reasonVi = `Trùng tên trực tiếp với \`${match.existingAsset.name}\` đã có tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`;
+      break;
+    case 'value-overlap':
+      reasonVi = `Trùng ${pct}% giá trị literal (${match.overlappingValues.slice(0, 6).map((v) => `'${v}'`).join(', ')}) với \`${match.existingAsset.name}\` tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\` (dù đã đổi tên).`;
+      break;
+    case 'structural':
+      reasonVi = `Trùng ${pct}% cấu trúc trường (${match.overlappingValues.slice(0, 6).join(', ')}) với \`${match.existingAsset.name}\` tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`;
+      break;
+    case 'semantic':
+      reasonVi = `Có độ tương đồng ngữ nghĩa ${pct}% (tokens: ${match.overlappingValues.slice(0, 5).join(', ')}) với \`${match.existingAsset.name}\` tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`;
+      break;
+  }
+
+  const lines = file.newContent?.split('\n') ?? [];
+  const snippet = lines[match.newLine - 1]?.trim();
+
+  return {
+    id: `dup-${runId}-${match.newFilePath}-${match.newLine}-${match.newSymbol}`,
+    runId,
+    unitId,
+    filePath: match.newFilePath,
+    line: match.newLine,
+    side: 'RIGHT',
+    category: 'duplicate',
+    severity: isConstOrEnum ? 'high' : 'medium',
+    source: 'repo-dna',
+    ruleId,
+    ruleName,
+    title: `Trùng lặp ${match.newKind} \`${match.newSymbol}\` với \`${match.existingAsset.name}\``,
+    message: `${reasonVi} Hãy tái sử dụng tài sản có sẵn thay vì khai báo trùng lặp.`,
+    suggestion: `Xóa khai báo \`${match.newSymbol}\` và import lại từ repo chung:\n\`\`\`ts\nimport { ${match.existingAsset.name} } from '${importPath}';\n\`\`\``,
+    codeSnippet: snippet,
+    duplicateMatch: match,
+    decision: 'pending',
+    verified: true,
+    confidence: 1.0,
+  };
+}
+
+export function detectDuplicateAssets(
+  files: ParsedFileDiff[],
+  dna: RepoDNA,
+  runId: string,
+  unitByFile: Map<string, string>,
+): { matches: DuplicateMatch[]; findings: Finding[] } {
+  const matches: DuplicateMatch[] = [];
+  const findings: Finding[] = [];
+
+  // Consider existing assets in RepoDNA (exclude files newly added in this same PR)
+  const addedPathsInPr = new Set(
+    files.filter((f) => f.status === 'added').map((f) => f.path),
+  );
+  const dnaAssets = dna.assets.filter((a) => !addedPathsInPr.has(a.filePath));
+  if (dnaAssets.length === 0) {
+    return { matches, findings };
+  }
+
+  for (const file of files) {
+    if (file.status === 'deleted' || file.isNoise || file.isBinary) continue;
+    if (!file.path.endsWith('.ts') || file.path.endsWith('.spec.ts') || file.path.endsWith('.test.ts')) {
+      continue;
+    }
+    if (!file.newContent) continue;
+
+    const addedLines = getAddedLineSet(file);
+    const prAssets = extractAssetsFromSource(file.path, file.newContent).filter((a) =>
+      isAssetTouchedInDiff(a, file, addedLines),
+    );
+
+    const unitId = unitByFile.get(file.path) ?? file.path;
+
+    for (const newAsset of prAssets) {
+      // Skip Angular components/services/directives unless exact duplicate in shared location
+      if (
+        newAsset.kind === 'component' ||
+        newAsset.kind === 'service' ||
+        newAsset.kind === 'directive'
+      ) {
+        continue;
+      }
+
+      let bestMatch: DuplicateMatch | null = null;
+
+      for (const existing of dnaAssets) {
+        if (existing.filePath === file.path) continue;
+        // Skip comparing shared-to-shared unless exact same symbol name in another file
+        const candidate = evaluateCandidate(newAsset, existing);
+        if (!candidate) continue;
+
+        if (!bestMatch) {
+          bestMatch = candidate;
+          continue;
+        }
+
+        const candShared = candidate.existingAsset.isSharedLocation ? 1 : 0;
+        const bestShared = bestMatch.existingAsset.isSharedLocation ? 1 : 0;
+        const candPrio = matchPriority(candidate.matchType);
+        const bestPrio = matchPriority(bestMatch.matchType);
+
+        if (
+          candShared > bestShared ||
+          (candShared === bestShared &&
+            (candPrio > bestPrio ||
+              (candPrio === bestPrio && candidate.similarity > bestMatch.similarity)))
+        ) {
+          bestMatch = candidate;
+        }
+      }
+
+      if (bestMatch) {
+        matches.push(bestMatch);
+        findings.push(buildDuplicateFinding(bestMatch, runId, unitId, file));
+      }
+    }
+  }
+
+  return { matches, findings };
+}

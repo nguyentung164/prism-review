@@ -1,0 +1,394 @@
+import path from 'node:path';
+import type {
+  AngularUnit,
+  FeatureCluster,
+  ParsedFileDiff,
+  RiskTier,
+} from '@prism/shared';
+
+const RISK_ORDER: Record<RiskTier, number> = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+  noise: 0,
+};
+
+function toPascalCase(str: string): string {
+  return str
+    .split(/[^a-zA-Z0-9]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join('');
+}
+
+function getComponentBasePath(filePath: string): string | null {
+  const match = filePath.match(/^(.+)\.component\.(ts|html|scss|css|sass|less|spec\.ts)$/i);
+  return match ? match[1] : null;
+}
+
+function inferFeatureCluster(filePath: string): string {
+  const norm = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+
+  const featMatch = norm.match(/(?:^|\/)features\/([^/]+)/i);
+  if (featMatch?.[1]) return `features/${featMatch[1]}`;
+
+  const pagesMatch = norm.match(/(?:^|\/)pages\/([^/]+)/i);
+  if (pagesMatch?.[1]) return `pages/${pagesMatch[1]}`;
+
+  const modulesMatch = norm.match(/(?:^|\/)modules\/([^/]+)/i);
+  if (modulesMatch?.[1]) return `modules/${modulesMatch[1]}`;
+
+  const sharedMatch = norm.match(/(?:^|\/)shared\/([^/]+)/i);
+  if (sharedMatch?.[1]) return `shared/${sharedMatch[1]}`;
+  if (/(^|\/)shared(\/|$)/i.test(norm)) return 'shared';
+
+  const coreMatch = norm.match(/(?:^|\/)core\/([^/]+)/i);
+  if (coreMatch?.[1]) return `core/${coreMatch[1]}`;
+  if (/(^|\/)core(\/|$)/i.test(norm)) return 'core';
+
+  if (/(^|\/)(i18n|locales)(\/|$)/i.test(norm)) return 'i18n';
+
+  const appSubMatch = norm.match(/(?:^|\/)src\/app\/([^/]+)/i);
+  if (appSubMatch?.[1] && !appSubMatch[1].includes('.')) {
+    return appSubMatch[1];
+  }
+
+  const dir = path.posix.dirname(norm);
+  if (dir === '.' || dir === '') return 'root';
+  return dir.split('/').slice(0, 2).join('/');
+}
+
+function extractClassNameFromTs(content?: string): string | undefined {
+  if (!content) return undefined;
+  const match = content.match(/export\s+class\s+([A-Za-z0-9_]+)/);
+  return match?.[1];
+}
+
+function mapFileToUnitKind(file: ParsedFileDiff): AngularUnit['kind'] {
+  switch (file.role) {
+    case 'service':
+    case 'state':
+      return 'service';
+    case 'constant':
+      return 'constant-file';
+    case 'model':
+      return 'model-file';
+    case 'route':
+    case 'guard':
+    case 'interceptor':
+      return 'routing-auth';
+    case 'i18n':
+      return 'i18n';
+    case 'config':
+      return 'config';
+    default:
+      return 'standalone';
+  }
+}
+
+function computeRisk(
+  kind: AngularUnit['kind'],
+  files: ParsedFileDiff[],
+  basePath: string,
+): { riskScore: number; riskTier: RiskTier; riskReasons: string[] } {
+  if (files.every((f) => f.isNoise)) {
+    const reasons = Array.from(
+      new Set(
+        files
+          .map((f) => f.noiseReason)
+          .filter(Boolean)
+          .map((r) => `File nhiễu (${r})`),
+      ),
+    );
+    return {
+      riskScore: 0,
+      riskTier: 'noise',
+      riskReasons: reasons.length > 0 ? reasons : ['File nhiễu không cần review sâu'],
+    };
+  }
+
+  let score = 10;
+  const reasons: string[] = [];
+  const lowerPath = basePath.toLowerCase();
+
+  const totalAdditions = files.reduce((s, f) => s + f.additions, 0);
+  const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
+  const totalChurn = totalAdditions + totalDeletions;
+
+  if (kind === 'routing-auth') {
+    score += 45;
+    reasons.push('Thay đổi Routing / Guard / Interceptor ảnh hưởng bảo mật & điều hướng');
+  } else if (/(auth|security|payment|checkout|billing|permission|token|role)/i.test(lowerPath)) {
+    score += 30;
+    reasons.push('Thuộc luồng nghiệp vụ nhạy cảm (auth / payment / checkout / security)');
+  }
+
+  if (kind === 'service') {
+    score += 28;
+    reasons.push('Thay đổi Service / State quản lý logic và dữ liệu dùng chung');
+  }
+
+  if (kind === 'component-triplet') {
+    const hasTs = files.some((f) => f.role === 'component-ts');
+    const hasHtml = files.some((f) => f.role === 'component-html');
+    if (hasTs && hasHtml) {
+      score += 22;
+      reasons.push('Thay đổi đồng thời logic (.ts) và giao diện (.html) của Component');
+    } else if (hasTs) {
+      score += 18;
+      reasons.push('Thay đổi logic Component (.ts)');
+    } else if (hasHtml) {
+      score += 14;
+      reasons.push('Thay đổi template HTML của Component');
+    }
+  }
+
+  if (kind === 'constant-file') {
+    const isSharedConst = /(^|\/)(shared|core|common)\/constants\//i.test(lowerPath);
+    if (!isSharedConst && files.some((f) => f.status === 'added')) {
+      score += 28;
+      reasons.push('Tạo file constant mới ngoài thư mục shared/constants chuẩn');
+    } else {
+      score += 15;
+      reasons.push('Thay đổi file constants dùng chung');
+    }
+  }
+
+  if (kind === 'model-file') {
+    score += 20;
+    reasons.push('Thay đổi Model / Interface / DTO có thể ảnh hưởng contract nhiều nơi');
+  }
+
+  if (/(^|\/)(shared|core)\//i.test(lowerPath)) {
+    score += 15;
+    reasons.push('Nằm trong thư mục dùng chung (shared / core), phạm vi ảnh hưởng rộng');
+  }
+
+  // Inspect added lines for risky patterns
+  const addedCode = files
+    .flatMap((f) => f.hunks)
+    .flatMap((h) => h.lines)
+    .filter((l) => l.type === 'add')
+    .map((l) => l.content)
+    .join('\n');
+
+  const riskySignals: string[] = [];
+  if (/\.subscribe\s*\(/.test(addedCode)) riskySignals.push('RxJS .subscribe()');
+  if (/\[innerHTML\]|bypassSecurityTrust/i.test(addedCode)) riskySignals.push('innerHTML / DOM');
+  if (/\bHttpClient\b/.test(addedCode)) riskySignals.push('HttpClient');
+  if (/\b(localStorage|sessionStorage)\b/.test(addedCode)) riskySignals.push('Web Storage');
+  if (/\bas\s+any\b|:\s*any\b|@ts-ignore/.test(addedCode)) riskySignals.push('any / @ts-ignore');
+
+  if (riskySignals.length > 0) {
+    score += Math.min(25, 10 + riskySignals.length * 5);
+    reasons.push(`Phát hiện mẫu nhạy cảm: ${riskySignals.join(', ')}`);
+  }
+
+  if (totalChurn >= 250) {
+    score += 22;
+    reasons.push(`Khối lượng thay đổi rất lớn (+${totalAdditions}/-${totalDeletions} dòng)`);
+  } else if (totalChurn >= 100) {
+    score += 12;
+    reasons.push(`Khối lượng thay đổi đáng kể (+${totalAdditions}/-${totalDeletions} dòng)`);
+  }
+
+  // Lower priority for pure i18n / config / spec / style-only units
+  const onlyLowRiskFiles = files.every(
+    (f) =>
+      f.role === 'spec' ||
+      f.role === 'i18n' ||
+      f.role === 'component-scss' ||
+      f.role === 'config',
+  );
+  if (onlyLowRiskFiles) {
+    score = Math.min(score, totalChurn >= 150 ? 35 : 22);
+    if (reasons.length === 0) {
+      reasons.push('Chỉ thay đổi test / style / i18n / cấu hình');
+    }
+  }
+
+  const riskScore = Math.max(1, Math.min(100, score));
+  let riskTier: RiskTier;
+  if (riskScore >= 75) riskTier = 'critical';
+  else if (riskScore >= 50) riskTier = 'high';
+  else if (riskScore >= 25) riskTier = 'medium';
+  else riskTier = 'low';
+
+  if (reasons.length === 0) {
+    reasons.push(`Thay đổi ${totalAdditions + totalDeletions} dòng`);
+  }
+
+  return { riskScore, riskTier, riskReasons: reasons };
+}
+
+function makeUnitId(kind: string, basePath: string): string {
+  const slug = basePath
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return `unit-${kind}-${slug || 'root'}`;
+}
+
+export function groupIntoAngularUnits(files: ParsedFileDiff[]): {
+  units: AngularUnit[];
+  clusters: FeatureCluster[];
+} {
+  const componentGroups = new Map<string, ParsedFileDiff[]>();
+  const standaloneFiles: ParsedFileDiff[] = [];
+
+  for (const file of files) {
+    const compBase = getComponentBasePath(file.path);
+    if (compBase) {
+      const existing = componentGroups.get(compBase) ?? [];
+      existing.push(file);
+      componentGroups.set(compBase, existing);
+    } else {
+      standaloneFiles.push(file);
+    }
+  }
+
+  const units: AngularUnit[] = [];
+  const usedIds = new Set<string>();
+
+  const uniqueId = (candidate: string): string => {
+    let id = candidate;
+    let n = 2;
+    while (usedIds.has(id)) {
+      id = `${candidate}-${n++}`;
+    }
+    usedIds.add(id);
+    return id;
+  };
+
+  // Build component-triplet units
+  for (const [basePath, groupFiles] of componentGroups.entries()) {
+    // Sort triplet files cleanly: .component.ts, .component.html, .component.scss, .component.spec.ts
+    const roleOrder: Record<string, number> = {
+      'component-ts': 0,
+      'component-html': 1,
+      'component-scss': 2,
+      spec: 3,
+    };
+    groupFiles.sort((a, b) => (roleOrder[a.role] ?? 9) - (roleOrder[b.role] ?? 9));
+
+    const tsFile = groupFiles.find((f) => f.role === 'component-ts');
+    const derivedName =
+      extractClassNameFromTs(tsFile?.newContent) ??
+      `${toPascalCase(path.posix.basename(basePath))}Component`;
+
+    const featureCluster = inferFeatureCluster(basePath);
+    const { riskScore, riskTier, riskReasons } = computeRisk(
+      'component-triplet',
+      groupFiles,
+      basePath,
+    );
+
+    units.push({
+      id: uniqueId(makeUnitId('comp', basePath)),
+      name: derivedName,
+      basePath,
+      featureCluster,
+      kind: 'component-triplet',
+      riskTier,
+      riskScore,
+      riskReasons,
+      files: groupFiles,
+      totalAdditions: groupFiles.reduce((s, f) => s + f.additions, 0),
+      totalDeletions: groupFiles.reduce((s, f) => s + f.deletions, 0),
+      blastRadius: [],
+      findingCounts: {
+        duplicate: 0,
+        structure: 0,
+        consistency: 0,
+        ast: 0,
+        ai: 0,
+        total: 0,
+      },
+    });
+  }
+
+  // Build non-triplet units
+  for (const file of standaloneFiles) {
+    const kind = mapFileToUnitKind(file);
+    const featureCluster = inferFeatureCluster(file.path);
+    const { riskScore, riskTier, riskReasons } = computeRisk(kind, [file], file.path);
+
+    const tsClass =
+      kind === 'service' || kind === 'routing-auth'
+        ? extractClassNameFromTs(file.newContent)
+        : undefined;
+    const displayName = tsClass ?? path.posix.basename(file.path);
+
+    units.push({
+      id: uniqueId(makeUnitId(kind, file.path)),
+      name: displayName,
+      basePath: file.path,
+      featureCluster,
+      kind,
+      riskTier,
+      riskScore,
+      riskReasons,
+      files: [file],
+      totalAdditions: file.additions,
+      totalDeletions: file.deletions,
+      blastRadius: [],
+      findingCounts: {
+        duplicate: 0,
+        structure: 0,
+        consistency: 0,
+        ast: 0,
+        ai: 0,
+        total: 0,
+      },
+    });
+  }
+
+  // Sort units by riskScore desc, then name asc
+  units.sort((a, b) => b.riskScore - a.riskScore || a.name.localeCompare(b.name));
+
+  // Build FeatureCluster summary
+  const clusterMap = new Map<string, AngularUnit[]>();
+  for (const unit of units) {
+    const list = clusterMap.get(unit.featureCluster) ?? [];
+    list.push(unit);
+    clusterMap.set(unit.featureCluster, list);
+  }
+
+  const clusters: FeatureCluster[] = [];
+  for (const [clusterName, clusterUnits] of clusterMap.entries()) {
+    let maxRiskTier: RiskTier = 'noise';
+    let fileCount = 0;
+    let additions = 0;
+    let deletions = 0;
+
+    for (const u of clusterUnits) {
+      fileCount += u.files.length;
+      additions += u.totalAdditions;
+      deletions += u.totalDeletions;
+      if (RISK_ORDER[u.riskTier] > RISK_ORDER[maxRiskTier]) {
+        maxRiskTier = u.riskTier;
+      }
+    }
+
+    clusters.push({
+      id: clusterName,
+      name: clusterName,
+      unitIds: clusterUnits.map((u) => u.id),
+      fileCount,
+      additions,
+      deletions,
+      maxRiskTier,
+      findingCount: 0,
+    });
+  }
+
+  clusters.sort(
+    (a, b) =>
+      RISK_ORDER[b.maxRiskTier] - RISK_ORDER[a.maxRiskTier] ||
+      b.fileCount - a.fileCount ||
+      a.name.localeCompare(b.name),
+  );
+
+  return { units, clusters };
+}

@@ -1,0 +1,714 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
+import type {
+  AngularUnit,
+  BatchCheckpoint,
+  ConsistencyMetric,
+  DuplicateMatch,
+  FeatureCluster,
+  Finding,
+  FindingCategory,
+  FindingDecision,
+  FindingSeverity,
+  ParsedFileDiff,
+  PrSummary,
+  RepoDNA,
+  ReviewRule,
+  ReviewRun,
+  ReviewRunSummary,
+  ScanProgressEvent,
+  StartReviewRequest
+} from '@prism/shared';
+import {
+  analyzeConsistencyDrift,
+  computeBlastRadius,
+  detectDuplicateAssets,
+  groupIntoAngularUnits,
+  runAngularAstRules,
+  scanRepoDNA
+} from './analyzer/index.js';
+import { deduplicateFindings, runAiBatches } from './ai/batch-reviewer.js';
+import { fetchPrDiff, getRepoInfo, parseUnifiedDiff } from './git/index.js';
+import { applySuppressions, loadEffectiveRules, loadSuppressions } from './rules/loader.js';
+import type { PrismDatabase } from './storage/db.js';
+
+const DNA_CACHE_TTL_MS = 30 * 60 * 1000;
+
+function emptySummary(): ReviewRunSummary {
+  return {
+    totalFiles: 0,
+    noiseFilesCollapsed: 0,
+    logicalUnits: 0,
+    highRiskUnits: 0,
+    totalAdditions: 0,
+    totalDeletions: 0,
+    healthScore: 100,
+    countsByCategory: {
+      duplicate: 0,
+      structure: 0,
+      consistency: 0,
+      ast: 0,
+      'ai-logic': 0,
+      security: 0
+    },
+    countsBySeverity: {
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+      info: 0
+    },
+    countsByDecision: {
+      pending: 0,
+      accepted: 0,
+      dismissed: 0,
+      'false-positive': 0
+    }
+  };
+}
+
+export function attachFindingCountsAndSummary(
+  files: ParsedFileDiff[],
+  units: AngularUnit[],
+  clusters: FeatureCluster[],
+  findings: Finding[],
+  consistencyMetrics: ConsistencyMetric[]
+): ReviewRunSummary {
+  // Reset and attach findingCounts onto every AngularUnit
+  const unitCounts = new Map<
+    string,
+    { duplicate: number; structure: number; consistency: number; ast: number; ai: number; total: number }
+  >();
+  for (const unit of units) {
+    unitCounts.set(unit.id, {
+      duplicate: 0,
+      structure: 0,
+      consistency: 0,
+      ast: 0,
+      ai: 0,
+      total: 0
+    });
+  }
+
+  const countsByCategory: Record<FindingCategory, number> = {
+    duplicate: 0,
+    structure: 0,
+    consistency: 0,
+    ast: 0,
+    'ai-logic': 0,
+    security: 0
+  };
+  const countsBySeverity: Record<FindingSeverity, number> = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    info: 0
+  };
+  const countsByDecision: Record<FindingDecision, number> = {
+    pending: 0,
+    accepted: 0,
+    dismissed: 0,
+    'false-positive': 0
+  };
+
+  for (const f of findings) {
+    countsByCategory[f.category] = (countsByCategory[f.category] ?? 0) + 1;
+    countsBySeverity[f.severity] = (countsBySeverity[f.severity] ?? 0) + 1;
+    countsByDecision[f.decision] = (countsByDecision[f.decision] ?? 0) + 1;
+
+    const uc = unitCounts.get(f.unitId);
+    if (uc) {
+      uc.total++;
+      if (f.category === 'duplicate') uc.duplicate++;
+      else if (f.category === 'structure') uc.structure++;
+      else if (f.category === 'consistency') uc.consistency++;
+      else if (f.category === 'ast') uc.ast++;
+      else uc.ai++;
+    }
+  }
+
+  for (const unit of units) {
+    unit.findingCounts = unitCounts.get(unit.id) ?? {
+      duplicate: 0,
+      structure: 0,
+      consistency: 0,
+      ast: 0,
+      ai: 0,
+      total: 0
+    };
+  }
+
+  for (const cluster of clusters) {
+    let clusterFindings = 0;
+    for (const uid of cluster.unitIds) {
+      clusterFindings += unitCounts.get(uid)?.total ?? 0;
+    }
+    cluster.findingCount = clusterFindings;
+  }
+
+  const activeFindings = findings.filter(
+    (f) => f.decision !== 'dismissed' && f.decision !== 'false-positive'
+  );
+  const activeCritical = activeFindings.filter((f) => f.severity === 'critical').length;
+  const activeHigh = activeFindings.filter((f) => f.severity === 'high').length;
+  const activeMedium = activeFindings.filter((f) => f.severity === 'medium').length;
+  const activeLow = activeFindings.filter((f) => f.severity === 'low').length;
+
+  const avgDrift =
+    consistencyMetrics.length > 0
+      ? consistencyMetrics.reduce((acc, m) => acc + m.driftScore, 0) / consistencyMetrics.length
+      : 0;
+
+  const activeUnits = Math.max(1, units.filter((u) => u.riskTier !== 'noise').length);
+  const weightedPenalty =
+    activeCritical * 6.5 +
+    activeHigh * 3.5 +
+    activeMedium * 1.4 +
+    activeLow * 0.4 +
+    avgDrift * 0.35;
+
+  const healthScore =
+    weightedPenalty <= 0
+      ? 100
+      : Math.round(
+          Math.max(5, Math.min(99, 100 * Math.exp(-weightedPenalty / Math.max(36, activeUnits * 2.4))))
+        );
+
+  const totalAdditions = files.reduce((sum, f) => sum + f.additions, 0);
+  const totalDeletions = files.reduce((sum, f) => sum + f.deletions, 0);
+
+  return {
+    totalFiles: files.length,
+    noiseFilesCollapsed: files.filter((f) => f.isNoise).length,
+    logicalUnits: units.length,
+    highRiskUnits: units.filter((u) => u.riskTier === 'critical' || u.riskTier === 'high').length,
+    totalAdditions,
+    totalDeletions,
+    healthScore,
+    countsByCategory,
+    countsBySeverity,
+    countsByDecision
+  };
+}
+
+function isRuleEnabled(ruleId: string, rules: ReviewRule[]): boolean {
+  const found = rules.find((r) => r.id === ruleId);
+  return found ? found.enabled : true;
+}
+
+export class ReviewPipelineManager extends EventEmitter {
+  private readonly db: PrismDatabase;
+  private readonly activeControllers = new Map<string, AbortController>();
+  private readonly progressHistory = new Map<string, ScanProgressEvent[]>();
+
+  constructor(db: PrismDatabase) {
+    super();
+    this.db = db;
+  }
+
+  public getProgressHistory(runId: string): ScanProgressEvent[] {
+    return this.progressHistory.get(runId) ?? [];
+  }
+
+  public isRunning(runId: string): boolean {
+    return this.activeControllers.has(runId);
+  }
+
+  public subscribe(
+    runId: string,
+    onProgress: (ev: ScanProgressEvent) => void,
+    onRunUpdated?: (run: ReviewRun) => void
+  ): () => void {
+    const progressEventName = `progress:${runId}`;
+    const updateEventName = `run-updated:${runId}`;
+
+    this.on(progressEventName, onProgress);
+    if (onRunUpdated) {
+      this.on(updateEventName, onRunUpdated);
+    }
+
+    return () => {
+      this.off(progressEventName, onProgress);
+      if (onRunUpdated) {
+        this.off(updateEventName, onRunUpdated);
+      }
+    };
+  }
+
+  private emitProgress(ev: ScanProgressEvent): void {
+    const list = this.progressHistory.get(ev.runId) ?? [];
+    list.push(ev);
+    if (list.length > 100) list.shift();
+    this.progressHistory.set(ev.runId, list);
+    this.emit(`progress:${ev.runId}`, ev);
+    this.emit('progress', ev);
+  }
+
+  private emitRunUpdated(run: ReviewRun): void {
+    this.emit(`run-updated:${run.id}`, run);
+    this.emit('run-updated', run);
+  }
+
+  public cancelRun(runId: string): boolean {
+    const controller = this.activeControllers.get(runId);
+    const run = this.db.getRun(runId);
+    if (!controller && (!run || run.status !== 'running')) {
+      return false;
+    }
+
+    if (controller) {
+      controller.abort();
+      this.activeControllers.delete(runId);
+    }
+
+    if (run) {
+      const updated: ReviewRun = {
+        ...run,
+        status: 'cancelled',
+        completedAt: new Date().toISOString(),
+        error: 'Cancelled by user'
+      };
+      this.db.saveRun(updated);
+      this.emitProgress({
+        runId,
+        stage: 'error',
+        percent: 100,
+        message: 'Review run cancelled',
+        timestamp: new Date().toISOString()
+      });
+      this.emitRunUpdated(updated);
+    }
+
+    return true;
+  }
+
+  public async startReview(req: StartReviewRequest): Promise<{ runId: string }> {
+    const resolvedRepoPath = path.resolve(req.repoPath);
+    let runId: string;
+    let resumeCheckpoints: BatchCheckpoint[] = [];
+    let priorAiFindings: Finding[] = [];
+    let initialRun: ReviewRun;
+
+    if (req.resumeRunId) {
+      const existing = this.db.getRun(req.resumeRunId);
+      if (!existing) {
+        throw new Error(`Cannot resume: run ${req.resumeRunId} not found`);
+      }
+      runId = existing.id;
+      resumeCheckpoints = this.db.getCheckpoints(runId);
+      if (resumeCheckpoints.length === 0 && existing.checkpoints.length > 0) {
+        resumeCheckpoints = existing.checkpoints;
+      }
+      priorAiFindings = existing.findings.filter(
+        (f) => f.source === 'claude-cli' || f.source === 'codex-cli'
+      );
+      initialRun = {
+        ...existing,
+        provider: req.provider ?? existing.provider,
+        claudeModel: req.claudeModel ?? existing.claudeModel,
+        codexModel: req.codexModel ?? existing.codexModel,
+        status: 'running',
+        error: undefined
+      };
+    } else {
+      runId = `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+      const placeholderPr: PrSummary = {
+        id: req.prNumber
+          ? `pr-${req.prNumber}`
+          : `local-${req.baseRef ?? 'main'}..${req.headRef ?? 'HEAD'}`,
+        source: req.prNumber ? 'github-pr' : 'local-branch',
+        number: req.prNumber,
+        title: req.prNumber
+          ? `PR #${req.prNumber}`
+          : `${req.baseRef ?? 'main'}..${req.headRef ?? 'HEAD'}`,
+        author: 'local',
+        baseRef: req.baseRef ?? 'main',
+        headRef: req.headRef ?? 'HEAD',
+        state: req.prNumber ? 'OPEN' : 'LOCAL',
+        additions: 0,
+        deletions: 0,
+        changedFiles: 0,
+        updatedAt: new Date().toISOString()
+      };
+
+      initialRun = {
+        id: runId,
+        repoPath: resolvedRepoPath,
+        repoName: path.basename(resolvedRepoPath),
+        pr: placeholderPr,
+        provider: req.provider,
+        claudeModel: req.claudeModel,
+        codexModel: req.codexModel,
+        status: 'running',
+        startedAt: new Date().toISOString(),
+        summary: emptySummary(),
+        units: [],
+        clusters: [],
+        findings: [],
+        consistencyMetrics: [],
+        duplicates: [],
+        checkpoints: []
+      };
+    }
+
+    this.db.saveRun(initialRun);
+    this.progressHistory.set(runId, []);
+
+    const controller = new AbortController();
+    this.activeControllers.set(runId, controller);
+
+    // Kick off pipeline asynchronously without blocking the HTTP response
+    void this.executePipeline(
+      { ...req, repoPath: resolvedRepoPath },
+      initialRun,
+      resumeCheckpoints,
+      priorAiFindings,
+      controller.signal
+    ).finally(() => {
+      this.activeControllers.delete(runId);
+    });
+
+    return { runId };
+  }
+
+  public async runReviewAndWait(
+    req: StartReviewRequest,
+    onProgress?: (ev: ScanProgressEvent) => void
+  ): Promise<ReviewRun> {
+    const { runId } = await this.startReview(req);
+
+    return new Promise<ReviewRun>((resolve, reject) => {
+      const unsubscribe = this.subscribe(
+        runId,
+        (ev) => {
+          onProgress?.(ev);
+        },
+        (finalRun) => {
+          if (finalRun.status !== 'running') {
+            unsubscribe();
+            resolve(finalRun);
+          }
+        }
+      );
+
+      // Guard in case run completed synchronously before subscribe attached
+      const current = this.db.getRun(runId);
+      if (current && current.status !== 'running') {
+        unsubscribe();
+        resolve(current);
+      }
+
+      if (!current) {
+        unsubscribe();
+        reject(new Error(`Run ${runId} disappeared from storage`));
+      }
+    });
+  }
+
+  private async getOrScanRepoDNA(repoPath: string): Promise<RepoDNA> {
+    const cached = this.db.getRepoDNA(repoPath);
+    if (cached) {
+      const ageMs = Date.now() - Date.parse(cached.scannedAt);
+      if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < DNA_CACHE_TTL_MS) {
+        return cached;
+      }
+    }
+    const fresh = await scanRepoDNA(repoPath);
+    this.db.saveRepoDNA(fresh);
+    return fresh;
+  }
+
+  private async executePipeline(
+    req: StartReviewRequest,
+    run: ReviewRun,
+    resumeCheckpoints: BatchCheckpoint[],
+    priorAiFindings: Finding[],
+    signal: AbortSignal
+  ): Promise<void> {
+    const runId = run.id;
+    const repoPath = run.repoPath;
+
+    const checkCancelled = () => {
+      if (signal.aborted) {
+        throw new Error('Review run cancelled');
+      }
+    };
+
+    try {
+      // ── Stage 1: Fetch PR / Local Diff ───────────────────────────────────
+      this.emitProgress({
+        runId,
+        stage: 'fetching-pr',
+        percent: 5,
+        message: req.prNumber
+          ? `Fetching GitHub PR #${req.prNumber} diff...`
+          : `Fetching git diff (${req.baseRef ?? 'base'}..${req.headRef ?? 'HEAD'})...`,
+        timestamp: new Date().toISOString()
+      });
+
+      const [{ pr, rawDiff }, repoInfo] = await Promise.all([
+        fetchPrDiff(repoPath, {
+          prNumber: req.prNumber ?? run.pr.number,
+          baseRef: req.baseRef ?? (run.pr.number ? undefined : run.pr.baseRef),
+          headRef: req.headRef ?? (run.pr.number ? undefined : run.pr.headRef)
+        }),
+        getRepoInfo(repoPath).catch(() => null)
+      ]);
+      checkCancelled();
+
+      run.pr = pr;
+      if (repoInfo?.repoName) {
+        run.repoName = repoInfo.repoName;
+      }
+
+      // ── Stage 2: Parse Unified Diff ──────────────────────────────────────
+      this.emitProgress({
+        runId,
+        stage: 'parsing-diff',
+        percent: 15,
+        message: 'Parsing unified diff and collapsing noise files...',
+        timestamp: new Date().toISOString()
+      });
+
+      const parsedFiles = parseUnifiedDiff(rawDiff, repoPath);
+      checkCancelled();
+
+      // ── Stage 3: Scan or Load Cached Repo DNA ────────────────────────────
+      this.emitProgress({
+        runId,
+        stage: 'scanning-dna',
+        percent: 25,
+        message: 'Loading Repo DNA (shared assets, folder blueprint & Golden Patterns)...',
+        timestamp: new Date().toISOString()
+      });
+
+      const dna = await this.getOrScanRepoDNA(repoPath);
+      checkCancelled();
+
+      run.repoDnaSummary = {
+        totalAssets: dna.assets.length,
+        sharedConstantsCount: dna.assets.filter(
+          (a) => a.isSharedLocation && (a.kind === 'constant' || a.kind === 'enum')
+        ).length,
+        goldenPatterns: dna.goldenPatterns
+      };
+
+      // Group into Angular Triplets + Blast Radius
+      const { units, clusters } = groupIntoAngularUnits(parsedFiles);
+      const blastMap = computeBlastRadius(repoPath, units);
+      const unitByFile = new Map<string, string>();
+      for (const unit of units) {
+        unit.blastRadius = blastMap.get(unit.id) ?? [];
+        for (const f of unit.files) {
+          unitByFile.set(f.path, unit.id);
+        }
+      }
+      run.units = units;
+      run.clusters = clusters;
+
+      const rules = loadEffectiveRules(repoPath);
+      const suppressions = loadSuppressions(repoPath);
+
+      // ── Stage 4: Deterministic Angular AST & Structure Rules ─────────────
+      this.emitProgress({
+        runId,
+        stage: 'running-ast',
+        percent: 42,
+        message: `Running 100%-precision Angular AST & structure rules on ${units.length} units...`,
+        timestamp: new Date().toISOString()
+      });
+
+      const astFindings = runAngularAstRules(parsedFiles, rules, dna, runId, unitByFile);
+      checkCancelled();
+
+      // ── Stage 5: Duplicate Asset Detection against Repo DNA ──────────────
+      this.emitProgress({
+        runId,
+        stage: 'checking-duplicates',
+        percent: 52,
+        message: `Checking PR symbols against ${dna.assets.length} Repo DNA assets...`,
+        findingsSoFar: astFindings.length,
+        timestamp: new Date().toISOString()
+      });
+
+      const dupResult = detectDuplicateAssets(parsedFiles, dna, runId, unitByFile);
+      const duplicateMatches: DuplicateMatch[] = dupResult.matches;
+      const duplicateFindings = dupResult.findings.filter((f) => isRuleEnabled(f.ruleId, rules));
+      checkCancelled();
+
+      // ── Stage 6: Intra-PR & Repo Consistency Drift ───────────────────────
+      this.emitProgress({
+        runId,
+        stage: 'checking-consistency',
+        percent: 62,
+        message: 'Analyzing Intra-PR & Repo Golden Pattern consistency drift...',
+        findingsSoFar: astFindings.length + duplicateFindings.length,
+        timestamp: new Date().toISOString()
+      });
+
+      const consistencyResult = analyzeConsistencyDrift(parsedFiles, dna, runId, unitByFile);
+      const consistencyMetrics = consistencyResult.metrics;
+      const consistencyFindings = consistencyResult.findings.filter((f) =>
+        isRuleEnabled(f.ruleId, rules)
+      );
+      checkCancelled();
+
+      const deterministicFindings = applySuppressions(
+        deduplicateFindings([...astFindings, ...duplicateFindings, ...consistencyFindings]),
+        suppressions
+      );
+
+      // Persist intermediate snapshot so UI can immediately inspect AST/DNA results
+      run.duplicates = duplicateMatches;
+      run.consistencyMetrics = consistencyMetrics;
+      run.findings = deterministicFindings;
+      run.summary = attachFindingCountsAndSummary(
+        parsedFiles,
+        units,
+        clusters,
+        run.findings,
+        consistencyMetrics
+      );
+      this.db.saveRun(run);
+
+      // ── Stage 7: Scoped AI Batches (Claude Code / Codex CLI) ─────────────
+      let finalFindings = [...deterministicFindings];
+
+      if (req.provider !== 'ast-only') {
+        this.emitProgress({
+          runId,
+          stage: 'running-ai-batches',
+          percent: 66,
+          message: `Starting scoped AI review batches (${req.provider})...`,
+          findingsSoFar: deterministicFindings.length,
+          timestamp: new Date().toISOString()
+        });
+
+        const aiResult = await runAiBatches({
+          runId,
+          repoPath,
+          units,
+          rules,
+          dna,
+          existingFindings: [...deterministicFindings, ...priorAiFindings],
+          provider: req.provider,
+          claudeModel: req.claudeModel,
+          codexModel: req.codexModel,
+          concurrency: req.concurrency ?? 2,
+          smartScope: req.smartScope ?? true,
+          existingCheckpoints: resumeCheckpoints,
+          db: this.db,
+          signal,
+          onProgress: (info) => {
+            const ratio = info.totalBatches > 0 ? info.completedBatches / info.totalBatches : 1;
+            const percent = Math.min(90, Math.round(66 + ratio * 24));
+            this.emitProgress({
+              runId,
+              stage: 'running-ai-batches',
+              percent,
+              message: `AI batch ${info.completedBatches}/${info.totalBatches}: ${info.auditorName}`,
+              detail: info.detail,
+              completedBatches: info.completedBatches,
+              totalBatches: info.totalBatches,
+              findingsSoFar: info.findingsSoFar,
+              timestamp: new Date().toISOString()
+            });
+          }
+        });
+
+        checkCancelled();
+        run.checkpoints = aiResult.checkpoints;
+
+        // ── Stage 8: Verifying & Merging ───────────────────────────────────
+        this.emitProgress({
+          runId,
+          stage: 'verifying',
+          percent: 93,
+          message: 'Verifying AI findings, filtering suppressions & computing health score...',
+          findingsSoFar: deterministicFindings.length + priorAiFindings.length + aiResult.findings.length,
+          timestamp: new Date().toISOString()
+        });
+
+        const mergedAi = applySuppressions(
+          deduplicateFindings([...priorAiFindings, ...aiResult.findings]),
+          suppressions
+        );
+        finalFindings = deduplicateFindings([...deterministicFindings, ...mergedAi]);
+
+        run.findings = finalFindings;
+        run.summary = attachFindingCountsAndSummary(
+          parsedFiles,
+          units,
+          clusters,
+          finalFindings,
+          consistencyMetrics
+        );
+
+        if (aiResult.pausedRateLimit) {
+          run.status = 'paused-rate-limit';
+          run.error =
+            aiResult.rateLimitError ??
+            'Subscription rate limit reached. Click Resume once quota resets.';
+          this.db.saveRun(run);
+          this.emitProgress({
+            runId,
+            stage: 'paused-rate-limit',
+            percent: 95,
+            message: 'Paused due to CLI rate limit. Checkpoints saved — resume anytime.',
+            detail: run.error,
+            completedBatches: aiResult.checkpoints.filter((c) => c.status === 'completed').length,
+            totalBatches: aiResult.checkpoints.length,
+            findingsSoFar: finalFindings.length,
+            timestamp: new Date().toISOString()
+          });
+          this.emitRunUpdated(run);
+          return;
+        }
+      }
+
+      // ── Stage 9: Completed ───────────────────────────────────────────────
+      run.findings = finalFindings;
+      run.summary = attachFindingCountsAndSummary(
+        parsedFiles,
+        units,
+        clusters,
+        finalFindings,
+        consistencyMetrics
+      );
+      run.status = 'completed';
+      run.completedAt = new Date().toISOString();
+      run.error = undefined;
+      this.db.saveRun(run);
+
+      this.emitProgress({
+        runId,
+        stage: 'completed',
+        percent: 100,
+        message: `Review complete — Health Score ${run.summary.healthScore}/100 (${finalFindings.length} findings across ${units.length} units)`,
+        findingsSoFar: finalFindings.length,
+        timestamp: new Date().toISOString()
+      });
+      this.emitRunUpdated(run);
+    } catch (err) {
+      if (signal.aborted) {
+        return; // cancelRun already updated status and emitted events
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      run.status = 'failed';
+      run.completedAt = new Date().toISOString();
+      run.error = message;
+      this.db.saveRun(run);
+
+      this.emitProgress({
+        runId,
+        stage: 'error',
+        percent: 100,
+        message: `Review failed: ${message}`,
+        timestamp: new Date().toISOString()
+      });
+      this.emitRunUpdated(run);
+    }
+  }
+}

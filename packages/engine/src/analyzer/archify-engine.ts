@@ -464,8 +464,6 @@ export function validateDiagramLayout(
       pillText = 'Circular ↻';
     } else if (edge.kind === 'blast-radius') {
       pillText = edge.diagnosticCode ?? (edge.label ? truncateText(edge.label, 14) : null);
-    } else if (edge.kind === 'cross-feature') {
-      pillText = 'Import chéo';
     }
 
     if (pillText) {
@@ -481,11 +479,11 @@ export function validateDiagramLayout(
         const idxInGutter = gutterTargetSeen.get(edge.target) ?? 0;
         gutterTargetSeen.set(edge.target, idxInGutter + 1);
         if (totalInGutter > 1) {
-          gutterStaggerY = (idxInGutter - (totalInGutter - 1) / 2) * 21;
+          gutterStaggerY = (idxInGutter - (totalInGutter - 1) / 2) * 22;
         }
       }
       const labelX = isGutterPlaced ? x2 - 34 : bezierX;
-      const labelY = bezierY + gutterStaggerY;
+      const labelY = isGutterPlaced ? tgt.centerY + gutterStaggerY : bezierY;
       const pillW = Math.max(46, pillText.length * 6.2 + 14);
       const pillH = 18;
 
@@ -653,10 +651,28 @@ export function validateDiagramLayout(
     });
   }
 
+  // 6. Compute deterministic 0..100 Diagram Layout Clarity score
+  // Architectural PR insights (CIRCULAR_DEPENDENCY, CROSS_FEATURE_COUPLING, HIGH_FANOUT_HUB)
+  // are preserved in `issues` for reviewer visibility, but do NOT penalize diagram layout clarity.
+  // Resolved-by-layout items (`resolvedByLayout: true`) also incur zero penalty.
+  const extremeCrossingExcess = Math.max(
+    0,
+    edgeCrossingsEstimate - Math.max(35, Math.round(edges.length * 1.4)),
+  );
+  const extremeCrossingPenalty =
+    extremeCrossingExcess > 0
+      ? Math.min(20, Math.round(Math.log2(1 + extremeCrossingExcess) * 2.8))
+      : 0;
+  const baseCrossingPenalty =
+    edgeCrossingsEstimate === 0
+      ? 0
+      : Math.min(6, Math.round(Math.log2(1 + edgeCrossingsEstimate) * 1.1));
+  const crossingPenalty = baseCrossingPenalty + extremeCrossingPenalty;
+
   if (edgeCrossingsEstimate >= 4) {
     issues.push({
       code: 'EDGE_CROSSINGS',
-      severity: edgeCrossingsEstimate >= 8 ? 'warning' : 'info',
+      severity: extremeCrossingPenalty > 0 ? 'warning' : 'info',
       message: `Ước tính ${edgeCrossingsEstimate} điểm giao cắt cạnh xuyên làn; nhấn vào bất kỳ node nào để kích hoạt Click-to-Trace cô lập luồng.`,
     });
   }
@@ -669,24 +685,14 @@ export function validateDiagramLayout(
     });
   }
 
-  // 6. Compute deterministic 0..100 clarity score (resolvedByLayout items do not penalize score)
-  const crossingPenalty =
-    edgeCrossingsEstimate === 0
-      ? 0
-      : Math.min(14, Math.round(Math.log2(1 + edgeCrossingsEstimate) * 1.5));
-  const rawScore =
-    100 -
-    crossingPenalty -
-    Math.min(18, labelOverlapCount * 4) -
-    Math.min(12, hubNodes.length * 4) -
-    Math.min(12, circularEdges.length * 4) -
-    Math.min(8, Math.round(graph.stats.crossFeatureEdgeCount * 1.5)) -
-    Math.min(6, Math.max(0, nodes.length - 38));
+  const overlapPenalty = Math.min(28, labelOverlapCount * 7);
+  const densityPenalty = Math.min(6, Math.max(0, Math.floor((nodes.length - 44) / 2)));
+  const rawScore = 100 - crossingPenalty - overlapPenalty - densityPenalty;
 
   const score = Math.max(0, Math.min(100, Math.round(rawScore)));
 
   return {
-    valid: score >= 60,
+    valid: score >= 70,
     score,
     edgeCrossingsEstimate,
     labelOverlapCount,

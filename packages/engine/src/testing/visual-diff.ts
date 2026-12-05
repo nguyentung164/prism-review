@@ -161,6 +161,58 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function stripEmptyBrackets(raw: string): string {
+  return raw
+    .replace(/\(\s*\)/g, '')
+    .replace(/\[\s*\]/g, '')
+    .replace(/\{\s*\}/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s·•—–|:/-]+|[\s·•—–|:/-]+$/g, '')
+    .trim();
+}
+
+function sanitizeExtractedText(raw: string): string {
+  return stripEmptyBrackets(raw.replace(/\{\{[^}]*\}\}/g, ''));
+}
+
+function isPlaceholderFragment(cls: string, text: string): boolean {
+  if (/\b(?:skeleton|loading|spinner|empty|placeholder|shimmer)\b/i.test(cls)) {
+    return true;
+  }
+  return /^(?:loading\b|no\s+(?:records|data|items|results)\b|empty\b)/i.test(text.trim());
+}
+
+function formatFieldLabel(rawCls: string): string {
+  const tokens = rawCls
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t && !/^(?:flex|grid|row|col|item|card|box|wrap|container|text|muted|bold)$/i.test(t));
+  const chosen = tokens[0] ?? rawCls.split(/\s+/)[0] ?? 'Field';
+  const afterBem = chosen.includes('__') ? chosen.split('__').pop() || chosen : chosen;
+  const stripped = afterBem.replace(/^(?:crm|app|ui|ng|checkout|order|user)[-_]+/i, '');
+  const words = (stripped || afterBem)
+    .replace(/[-_]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0) return 'Field';
+  return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+}
+
+function parseHexLuminance(hex: string): number | null {
+  const m = hex.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (!m) return null;
+  const raw = m[1];
+  const full =
+    raw.length === 3
+      ? `${raw[0]}${raw[0]}${raw[1]}${raw[1]}${raw[2]}${raw[2]}`
+      : raw;
+  const r = parseInt(full.slice(0, 2), 16) / 255;
+  const g = parseInt(full.slice(2, 4), 16) / 255;
+  const b = parseInt(full.slice(4, 6), 16) / 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
 // ============================================================================
 // Real Pixel Diff Pipeline (pngjs + pixelmatch + Tile Clustering)
 // ============================================================================
@@ -497,50 +549,59 @@ function extractSurfaceFromLines(
   const hRe = /<h[1-6]\b[^>]*>([^<]+)<\/h[1-6]>/gi;
   let m: RegExpExecArray | null;
   while ((m = hRe.exec(htmlJoined)) !== null) {
-    const text = m[1].replace(/\{\{[^}]+\}\}/g, '').trim();
+    const text = sanitizeExtractedText(m[1]);
     if (text && !headings.includes(text)) headings.push(text);
   }
 
   const buttons: string[] = [];
   const btnRe = /<(?:button|a)\b[^>]*>([^<]+)<\/(?:button|a)>/gi;
   while ((m = btnRe.exec(htmlJoined)) !== null) {
-    const text = m[1].replace(/\{\{[^}]+\}\}/g, '').trim();
+    const text = sanitizeExtractedText(m[1]);
     if (text && text.length <= 42 && !buttons.includes(text)) buttons.push(text);
   }
 
   const badges: string[] = [];
   const badgeRe = /<span\b[^>]*class="[^"]*(?:badge|pill|chip|tag|status)[^"]*"[^>]*>([^<]+)<\/span>/gi;
   while ((m = badgeRe.exec(htmlJoined)) !== null) {
-    const text = m[1].replace(/\{\{[^}]+\}\}/g, '12').trim();
+    const text = stripEmptyBrackets(
+      m[1].replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_all, expr: string) =>
+        /(?:count|length|total|paid|num)/i.test(expr) ? '12' : '',
+      ),
+    );
     if (text && !badges.includes(text)) badges.push(text);
   }
 
   const tableColumns: string[] = [];
   const thRe = /<th\b[^>]*>([^<]+)<\/th>/gi;
   while ((m = thRe.exec(htmlJoined)) !== null) {
-    const text = m[1].trim();
+    const text = sanitizeExtractedText(m[1]);
     if (text && !tableColumns.includes(text)) tableColumns.push(text);
   }
 
   const fields: Array<{ label: string; value: string }> = [];
+  const seenFieldLabels = new Set<string>();
   const fieldRe = /<(?:p|div|li|span|strong)\b[^>]*class="([^"]+)"[^>]*>([^<]+)<\/(?:p|div|li|span|strong)>/gi;
   while ((m = fieldRe.exec(htmlJoined)) !== null) {
     const cls = m[1].trim();
-    const rawText = m[2]
-      .replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_all, expr: string) => sampleValueForExpression(expr))
-      .trim();
-    if (rawText && fields.length < 6) {
+    const rawText = stripEmptyBrackets(
+      m[2].replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_all, expr: string) => sampleValueForExpression(expr)),
+    );
+    if (!rawText || isPlaceholderFragment(cls, rawText)) continue;
+    if (fields.length < 6) {
       const colonIdx = rawText.indexOf(':');
+      let label: string;
+      let value: string;
       if (colonIdx > 0 && colonIdx < 24) {
-        fields.push({
-          label: rawText.slice(0, colonIdx).trim(),
-          value: rawText.slice(colonIdx + 1).trim(),
-        });
+        label = stripEmptyBrackets(rawText.slice(0, colonIdx));
+        value = stripEmptyBrackets(rawText.slice(colonIdx + 1));
       } else {
-        fields.push({
-          label: cls.split(/\s+/)[0].replace(/[-_]+/g, ' '),
-          value: rawText,
-        });
+        label = formatFieldLabel(cls);
+        value = rawText;
+      }
+      const normKey = label.toLowerCase();
+      if (label && value && !seenFieldLabels.has(normKey)) {
+        seenFieldLabels.add(normKey);
+        fields.push({ label, value });
       }
     }
   }
@@ -589,8 +650,10 @@ function sampleValueForExpression(expr: string): string {
   }
   if (lower.includes('status') || lower.includes('state')) return 'PENDING_PAYMENT';
   if (lower.includes('payment') || lower.includes('method')) return 'VNPAY_QR';
-  if (lower.includes('count')) return '18';
+  if (lower.includes('count') || lower.includes('length')) return '18';
   if (lower.includes('name') || lower.includes('customer')) return 'Nguyễn Minh Anh';
+  if (lower.includes('role')) return 'Workspace Admin';
+  if (lower.includes('label') || lower.includes('title')) return 'Enterprise Plan';
   if (lower.includes('company')) return 'Prism Corp';
   if (lower.includes('tier')) return 'Enterprise';
   if (lower.includes('email')) return 'lead@prism.dev';
@@ -729,18 +792,56 @@ function buildSandboxHtml(params: {
         danger: '#e11d48',
       };
 
-  // Apply real hardcoded hex overrides extracted from the PR stylesheet in the matching variant
+  // Apply real hardcoded hex overrides extracted from the PR stylesheet in the matching variant,
+  // while keeping typography, muted labels, and sub-cards crisp and legible in both dark & light themes.
   const hasHardcodedHex = surface.hexColors.length > 0;
   const surfaceCardBg = hasHardcodedHex ? surface.hexColors[0] : palette.cardBg;
-  const surfaceCardText =
-    hasHardcodedHex && surface.hexColors.length > 1 ? surface.hexColors[1] : palette.text;
+  const bgLum = hasHardcodedHex ? parseHexLuminance(surfaceCardBg) : null;
+  const cardIsDark = bgLum !== null ? bgLum < 0.45 : isDark;
+  const candidateTextHex = hasHardcodedHex && surface.hexColors.length > 1 ? surface.hexColors[1] : null;
+  const candidateTextLum = candidateTextHex ? parseHexLuminance(candidateTextHex) : null;
+  const hasGoodTextContrast =
+    candidateTextHex !== null &&
+    bgLum !== null &&
+    candidateTextLum !== null &&
+    Math.abs(candidateTextLum - bgLum) >= 0.35;
+  const surfaceCardText = hasHardcodedHex
+    ? hasGoodTextContrast
+      ? candidateTextHex
+      : cardIsDark
+        ? '#f1f5f9'
+        : '#0f172a'
+    : palette.text;
+  const surfaceCardMuted = hasHardcodedHex
+    ? cardIsDark
+      ? '#94a3b8'
+      : '#475569'
+    : palette.muted;
   const surfaceCardBorder =
-    hasHardcodedHex && surface.hexColors.length > 2 ? surface.hexColors[2] : palette.border;
+    hasHardcodedHex &&
+    surface.hexColors.length > 2 &&
+    surface.hexColors[2].toLowerCase() !== surfaceCardBg.toLowerCase()
+      ? surface.hexColors[2]
+      : hasHardcodedHex
+        ? cardIsDark
+          ? '#334155'
+          : '#cbd5e1'
+        : palette.border;
+  const surfaceCardSubtleBg = cardIsDark ? 'rgba(255,255,255,0.045)' : 'rgba(15,23,42,0.03)';
+  const surfaceCardChipBg = cardIsDark ? 'rgba(255,255,255,0.07)' : 'rgba(15,23,42,0.05)';
 
-  const titleText =
+  const clusterLabel = (unit.featureCluster || 'workspace').trim();
+  const navActiveLabel =
+    stripEmptyBrackets(unit.name.replace(/Component$/i, '')) || 'Overview';
+
+  const rawTitle =
     surface.headings[0] ??
     otherSurface.headings[0] ??
     unit.name.replace(/Component$/i, '').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  const titleText =
+    stripEmptyBrackets(sanitizeExtractedText(rawTitle)) ||
+    stripEmptyBrackets(unit.name.replace(/Component$/i, '')) ||
+    'Component Preview';
 
   const isTable = surface.isTableView || otherSurface.isTableView;
   const isSummary = surface.isSummaryAside || otherSurface.isSummaryAside;
@@ -784,28 +885,52 @@ function buildSandboxHtml(params: {
           { label: 'Total', value: '4.850.000 ₫' },
         ];
 
+  const kvCols = fields.length <= 1 ? 1 : fields.length === 2 ? 2 : 3;
+
+  const renderFooterLeft = (): string => {
+    if (surface.testIds.length > 0) {
+      return surface.testIds
+        .slice(0, 3)
+        .map((tid) => `<code class="tid-chip">data-testid="${escapeHtml(tid)}"</code>`)
+        .join('');
+    }
+    const tokenLabel = surface.usesDesignTokens
+      ? 'CSS Design Tokens'
+      : hasHardcodedHex
+        ? `Custom Palette (${surface.hexColors[0]})`
+        : 'Theme Inherited';
+    return `<span class="meta-chip">${escapeHtml(tokenLabel)}</span><span class="meta-chip">${escapeHtml(routePath)}</span>`;
+  };
+
   const renderMainBody = (): string => {
-    // Brand-new component introduced in this PR: show clean baseline empty/legacy state in Before
+    // Brand-new component introduced in this PR: show clean baseline route surface in Before
     if (variant === 'before' && isBrandNewUnit) {
       return `
         <div class="component-shell baseline-shell">
           <div class="comp-header">
             <div>
-              <div class="eyebrow">${escapeHtml(unit.featureCluster.toUpperCase())} MODULE · BASELINE</div>
+              <div class="eyebrow">${escapeHtml(clusterLabel.toUpperCase())} MODULE · BASELINE</div>
               <h1 class="comp-title">${escapeHtml(titleText)}</h1>
             </div>
             <div class="pill-row">
-              <span class="pill muted-pill">Legacy View</span>
+              <span class="pill muted-pill">Not Mounted on Base</span>
             </div>
           </div>
-          <div class="baseline-placeholder">
-            <div class="placeholder-icon">◻</div>
+          <div class="baseline-surface">
+            <div class="baseline-icon" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+                <path d="M9 3v18"></path>
+                <path d="M14 9h4"></path>
+                <path d="M14 13h3"></path>
+              </svg>
+            </div>
             <div class="placeholder-title">Baseline route layout before PR changes</div>
-            <div class="placeholder-sub">Component <code>${escapeHtml(unit.name)}</code> has not yet been mounted on <code>${escapeHtml(routePath)}</code>.</div>
-            <div class="skeleton-bars">
-              <div class="sk-bar w-65"></div>
-              <div class="sk-bar w-90"></div>
-              <div class="sk-bar w-45"></div>
+            <div class="placeholder-sub">Component <code>${escapeHtml(stripEmptyBrackets(unit.name) || unit.name)}</code> is newly introduced in this PR and has not yet been mounted on <code>${escapeHtml(routePath)}</code>.</div>
+            <div class="baseline-meta-row">
+              <span class="meta-chip">Cluster: ${escapeHtml(clusterLabel)}</span>
+              <span class="meta-chip">Route: ${escapeHtml(routePath)}</span>
+              <span class="meta-chip">State: Base Branch</span>
             </div>
           </div>
         </div>
@@ -827,7 +952,7 @@ function buildSandboxHtml(params: {
         <div class="component-shell" style="background:${escapeHtml(surfaceCardBg)};color:${escapeHtml(surfaceCardText)};border-color:${escapeHtml(surfaceCardBorder)};">
           <div class="comp-header">
             <div>
-              <div class="eyebrow">${escapeHtml(unit.featureCluster.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
+              <div class="eyebrow" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(clusterLabel.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
               <h1 class="comp-title" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(titleText)}</h1>
             </div>
             <div class="pill-row">
@@ -843,7 +968,7 @@ function buildSandboxHtml(params: {
           </div>
           <div class="comp-footer">
             <div class="testid-strip">
-              ${surface.testIds.slice(0, 3).map((tid) => `<code class="tid-chip">data-testid="${escapeHtml(tid)}"</code>`).join('')}
+              ${renderFooterLeft()}
             </div>
             <div class="action-row">
               ${primaryButtons.slice(0, 2).map((label, idx) => `<button class="${idx === 0 ? 'btn-primary' : 'btn-ghost'}">${escapeHtml(label)}</button>`).join('')}
@@ -859,19 +984,19 @@ function buildSandboxHtml(params: {
           <div class="component-shell" style="background:${escapeHtml(surfaceCardBg)};color:${escapeHtml(surfaceCardText)};border-color:${escapeHtml(surfaceCardBorder)};">
             <div class="comp-header">
               <div>
-                <div class="eyebrow">${escapeHtml(unit.featureCluster.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
+                <div class="eyebrow" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(clusterLabel.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
                 <h1 class="comp-title" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(titleText)}</h1>
               </div>
               <div class="pill-row">
                 ${badges.map((b) => `<span class="pill accent-pill">${escapeHtml(b)}</span>`).join('')}
               </div>
             </div>
-            <div class="kv-grid">
+            <div class="kv-grid" style="grid-template-columns:repeat(${kvCols}, minmax(0, 1fr));">
               ${fields
                 .map(
                   (f) => `
-                <div class="kv-card" style="border-color:${escapeHtml(surfaceCardBorder)};">
-                  <div class="kv-label">${escapeHtml(f.label)}</div>
+                <div class="kv-card" style="background:${escapeHtml(surfaceCardSubtleBg)};border-color:${escapeHtml(surfaceCardBorder)};">
+                  <div class="kv-label" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(f.label)}</div>
                   <div class="kv-value" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(f.value)}</div>
                 </div>`,
                 )
@@ -879,7 +1004,7 @@ function buildSandboxHtml(params: {
             </div>
             <div class="comp-footer">
               <div class="testid-strip">
-                ${surface.testIds.slice(0, 3).map((tid) => `<code class="tid-chip">data-testid="${escapeHtml(tid)}"</code>`).join('')}
+                ${renderFooterLeft()}
               </div>
               <div class="action-row">
                 ${primaryButtons.slice(0, 2).map((label, idx) => `<button class="${idx === 0 ? 'btn-primary' : 'btn-ghost'}">${escapeHtml(label)}</button>`).join('')}
@@ -906,20 +1031,21 @@ function buildSandboxHtml(params: {
       <div class="component-shell" style="background:${escapeHtml(surfaceCardBg)};color:${escapeHtml(surfaceCardText)};border-color:${escapeHtml(surfaceCardBorder)};">
         <div class="comp-header">
           <div>
-            <div class="eyebrow">${escapeHtml(unit.featureCluster.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
+            <div class="eyebrow" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(clusterLabel.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
             <h1 class="comp-title" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(titleText)}</h1>
           </div>
           <div class="pill-row">
             ${badges.map((b) => `<span class="pill accent-pill">${escapeHtml(b)}</span>`).join('')}
+            ${hasHardcodedHex ? `<span class="pill warn-pill">Hardcoded ${escapeHtml(surface.hexColors[0])}</span>` : ''}
             ${surface.hasInnerHtml ? `<span class="pill danger-pill">[innerHTML]</span>` : ''}
           </div>
         </div>
-        <div class="kv-grid">
+        <div class="kv-grid" style="grid-template-columns:repeat(${kvCols}, minmax(0, 1fr));">
           ${fields
             .map(
               (f) => `
-            <div class="kv-card" style="border-color:${escapeHtml(surfaceCardBorder)};">
-              <div class="kv-label">${escapeHtml(f.label)}</div>
+            <div class="kv-card" style="background:${escapeHtml(surfaceCardSubtleBg)};border-color:${escapeHtml(surfaceCardBorder)};">
+              <div class="kv-label" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(f.label)}</div>
               <div class="kv-value" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(f.value)}</div>
             </div>`,
             )
@@ -927,7 +1053,7 @@ function buildSandboxHtml(params: {
         </div>
         <div class="comp-footer">
           <div class="testid-strip">
-            ${surface.testIds.slice(0, 3).map((tid) => `<code class="tid-chip">data-testid="${escapeHtml(tid)}"</code>`).join('')}
+            ${renderFooterLeft()}
           </div>
           <div class="action-row">
             ${primaryButtons.slice(0, 2).map((label, idx) => `<button class="${idx === 0 ? 'btn-primary' : 'btn-ghost'}">${escapeHtml(label)}</button>`).join('')}
@@ -961,11 +1087,12 @@ function buildSandboxHtml(params: {
     height: 100%;
   }
   .topbar {
-    height: 52px;
-    padding: 0 20px;
+    height: 58px;
+    padding: 0 148px;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 16px;
     background: ${palette.chromeBg};
     border-bottom: 1px solid ${palette.border};
     flex-shrink: 0;
@@ -973,18 +1100,23 @@ function buildSandboxHtml(params: {
   .topbar-left {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
+    min-width: 0;
   }
   .brand-dot {
-    width: 10px;
-    height: 10px;
+    width: 9px;
+    height: 9px;
     border-radius: 50%;
     background: ${palette.accent};
+    flex-shrink: 0;
   }
   .brand-name {
     font-size: 13px;
     font-weight: 600;
     letter-spacing: -0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .route-pill {
     font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
@@ -992,19 +1124,20 @@ function buildSandboxHtml(params: {
     color: ${palette.muted};
     background: ${palette.cardAltBg};
     border: 1px solid ${palette.border};
-    padding: 4px 10px;
+    padding: 5px 12px;
     border-radius: 999px;
+    white-space: nowrap;
   }
   .workspace {
     flex: 1;
     display: grid;
-    grid-template-columns: 204px 1fr;
+    grid-template-columns: 212px 1fr;
     min-height: 0;
   }
   .sidebar {
     background: ${palette.sidebarBg};
     border-right: 1px solid ${palette.border};
-    padding: 18px 14px;
+    padding: 22px 16px;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -1018,9 +1151,12 @@ function buildSandboxHtml(params: {
   }
   .nav-item {
     font-size: 13px;
-    padding: 8px 10px;
-    border-radius: 8px;
+    padding: 9px 11px;
+    border-radius: 9px;
     color: ${palette.muted};
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .nav-item.active {
     background: ${palette.accentSoft};
@@ -1028,7 +1164,7 @@ function buildSandboxHtml(params: {
     font-weight: 600;
   }
   .stage {
-    padding: 28px 30px;
+    padding: 32px 38px;
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -1036,16 +1172,16 @@ function buildSandboxHtml(params: {
   }
   .split-canvas {
     display: grid;
-    grid-template-columns: 1fr 228px;
-    gap: 20px;
+    grid-template-columns: 1fr 232px;
+    gap: 22px;
     align-items: start;
   }
   .component-shell {
     background: ${palette.cardBg};
     border: 1px solid ${palette.border};
-    border-radius: 14px;
-    padding: 24px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, ${isDark ? '0.28' : '0.06'});
+    border-radius: 16px;
+    padding: 26px 28px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, ${isDark ? '0.30' : '0.07'});
   }
   .comp-header {
     display: flex;
@@ -1162,15 +1298,25 @@ function buildSandboxHtml(params: {
   .tid-chip {
     font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
-    padding: 3px 8px;
-    border-radius: 6px;
-    background: ${palette.cardAltBg};
-    color: ${palette.muted};
-    border: 1px solid ${palette.border};
+    padding: 4px 9px;
+    border-radius: 7px;
+    background: ${surfaceCardChipBg};
+    color: ${surfaceCardMuted};
+    border: 1px solid ${surfaceCardBorder};
+  }
+  .meta-chip {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 7px;
+    background: ${surfaceCardChipBg};
+    color: ${surfaceCardMuted};
+    border: 1px solid ${surfaceCardBorder};
   }
   .action-row {
     display: flex;
     gap: 10px;
+    flex-shrink: 0;
   }
   .btn-primary {
     border: none;
@@ -1182,7 +1328,7 @@ function buildSandboxHtml(params: {
     border-radius: 8px;
   }
   .btn-ghost {
-    border: 1px solid ${palette.border};
+    border: 1px solid ${surfaceCardBorder};
     background: transparent;
     color: ${surfaceCardText};
     font-size: 13px;
@@ -1193,11 +1339,12 @@ function buildSandboxHtml(params: {
   .metric-aside {
     background: ${palette.cardBg};
     border: 1px solid ${palette.border};
-    border-radius: 14px;
-    padding: 18px;
+    border-radius: 16px;
+    padding: 20px;
     display: flex;
     flex-direction: column;
     gap: 12px;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, ${isDark ? '0.22' : '0.05'});
   }
   .aside-title {
     font-size: 12px;
@@ -1219,24 +1366,33 @@ function buildSandboxHtml(params: {
   .finding-callout {
     margin-top: 4px;
     padding: 10px 12px;
-    border-radius: 8px;
+    border-radius: 9px;
     font-size: 12px;
     font-weight: 600;
     background: rgba(244, 63, 94, 0.14);
     color: ${palette.danger};
     border: 1px solid rgba(244, 63, 94, 0.35);
   }
-  .baseline-placeholder {
-    padding: 36px 24px;
-    border: 1px dashed ${palette.border};
+  .baseline-surface {
+    padding: 36px 28px;
+    border: 1px solid ${palette.border};
     border-radius: 12px;
     text-align: center;
     background: ${palette.cardAltBg};
+    display: flex;
+    flex-direction: column;
+    align-items: center;
   }
-  .placeholder-icon {
-    font-size: 28px;
-    color: ${palette.muted};
-    margin-bottom: 10px;
+  .baseline-icon {
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    background: ${palette.accentSoft};
+    color: ${palette.accent};
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 14px;
   }
   .placeholder-title {
     font-size: 16px;
@@ -1246,24 +1402,16 @@ function buildSandboxHtml(params: {
   .placeholder-sub {
     font-size: 13px;
     color: ${palette.muted};
-    margin-bottom: 20px;
+    max-width: 520px;
+    line-height: 1.5;
+    margin-bottom: 18px;
   }
-  .skeleton-bars {
-    max-width: 420px;
-    margin: 0 auto;
+  .baseline-meta-row {
     display: flex;
-    flex-direction: column;
-    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
   }
-  .sk-bar {
-    height: 10px;
-    border-radius: 6px;
-    background: ${palette.border};
-    opacity: 0.6;
-  }
-  .w-65 { width: 65%; }
-  .w-90 { width: 90%; }
-  .w-45 { width: 45%; }
 </style>
 </head>
 <body>
@@ -1271,7 +1419,7 @@ function buildSandboxHtml(params: {
     <header class="topbar">
       <div class="topbar-left">
         <span class="brand-dot"></span>
-        <span class="brand-name">${escapeHtml(unit.featureCluster || 'PrismReview Sandbox')}</span>
+        <span class="brand-name">${escapeHtml(clusterLabel || 'PrismReview Sandbox')}</span>
       </div>
       <div class="route-pill">${escapeHtml(routePath)}</div>
     </header>
@@ -1279,7 +1427,7 @@ function buildSandboxHtml(params: {
       <nav class="sidebar">
         <div class="nav-heading">WORKSPACE</div>
         <div class="nav-item">Dashboard</div>
-        <div class="nav-item active">${escapeHtml(unit.name.replace(/Component$/i, ''))}</div>
+        <div class="nav-item active">${escapeHtml(navActiveLabel)}</div>
         <div class="nav-item">Analytics</div>
         <div class="nav-item">Settings</div>
       </nav>
@@ -1545,7 +1693,7 @@ export async function runVisualRegressionDiff(
         entries.push(
           computePixelDiffEntry({
             id: `vdiff-sandbox-${i + 1}-${crypto.randomUUID().slice(0, 8)}`,
-            label: unit.name,
+            label: stripEmptyBrackets(unit.name) || unit.name,
             routePath,
             theme,
             beforeBuf,

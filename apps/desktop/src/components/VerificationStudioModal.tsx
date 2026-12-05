@@ -289,7 +289,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [visualTheme, setVisualTheme] = useState<'dark' | 'light'>(theme);
   const [selectedVisualId, setSelectedVisualId] = useState<string | null>(null);
   const [visualMode, setVisualMode] = useState<VisualViewMode>('slider');
-  const [sliderPos, setSliderPos] = useState<number>(50);
+  const [sliderPos, setSliderPos] = useState<number>(42);
   const [isDraggingSlider, setIsDraggingSlider] = useState(false);
   const sliderContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -393,6 +393,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     const cachedVisual = visualReportCacheRef.current.get(runId) ?? null;
     setVisualReport(cachedVisual);
     setSelectedVisualId(cachedVisual?.entries[0]?.id ?? null);
+    setSliderPos(42);
     setVisualError(null);
 
     // Tab 1: Auto-fetch PR Test Plan (cached per runId)
@@ -482,7 +483,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         visualReportCacheRef.current.set(runId, report);
         setVisualReport(report);
         setSelectedVisualId(report.entries[0]?.id ?? null);
-        setSliderPos(50);
+        setSliderPos(42);
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : 'Không thể chụp và so sánh Visual Diff';
@@ -1360,127 +1361,155 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               </div>
                             </div>
 
-                            {/* AFTER RUN: Root-Cause Analysis Card */}
-                            {selectedResult?.rootCause && (
-                              <div className="flex flex-col gap-2.5 rounded-2xl bg-rose-500/12 p-4">
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex items-center gap-2">
-                                    <Bug className="h-4 w-4 text-rose-700 dark:text-rose-300" />
-                                    <span className="text-xs font-semibold text-rose-800 dark:text-rose-200">
-                                      Phân tích Nguyên nhân gốc (Root-Cause Analysis)
-                                    </span>
-                                    <span className="rounded-full bg-rose-500/18 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-800 dark:text-rose-200">
-                                      {ROOT_CAUSE_LAYER_LABEL[selectedResult.rootCause.layer]}
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5">
-                                    {onOpenInEditor &&
-                                      (selectedResult.rootCause.probableFilePath ||
-                                        selectedTestCase.sourceFilePath) && (
+                            {/* AFTER RUN: Above-the-Fold Real Chromium Screenshot & Root-Cause Analysis */}
+                            {selectedResult &&
+                              (selectedResult.finalScreenshotDataUrl ||
+                                selectedResult.rootCause) && (
+                                <div
+                                  className={
+                                    selectedResult.finalScreenshotDataUrl &&
+                                    selectedResult.rootCause
+                                      ? 'grid shrink-0 grid-cols-1 items-stretch gap-3.5 md:grid-cols-12'
+                                      : 'flex shrink-0 flex-col gap-3.5'
+                                  }
+                                >
+                                  {/* Real Chromium Screenshot Preview Card */}
+                                  {selectedResult.finalScreenshotDataUrl && (
+                                    <div
+                                      className={`flex flex-col gap-2 rounded-2xl bg-[var(--bg-surface-2)]/55 p-2.5 ${
+                                        selectedResult.rootCause ? 'md:col-span-6' : ''
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2 px-1">
+                                        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
+                                          <Camera className="h-3.5 w-3.5 text-sky-600 dark:text-sky-300" />
+                                          Ảnh chụp Chromium Thực tế
+                                        </span>
                                         <button
                                           type="button"
                                           onClick={() =>
-                                            onOpenInEditor(
-                                              selectedResult.rootCause?.probableFilePath ??
-                                                selectedTestCase.sourceFilePath
-                                            )
+                                            setLightbox({
+                                              src: selectedResult.finalScreenshotDataUrl!,
+                                              title: selectedTestCase.title,
+                                              subtitle: `${selectedTestCase.routePath} · ${formatDuration(selectedResult.durationMs)}`
+                                            })
                                           }
-                                          className="inline-flex items-center gap-1 rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold text-rose-800 transition-colors hover:bg-rose-500/28 dark:text-rose-200"
+                                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:text-[var(--text-primary)]"
                                         >
-                                          <ExternalLink className="h-3 w-3" />
-                                          <span>Mở file trong {editorLabel || 'Editor'}</span>
+                                          <Maximize2 className="h-3 w-3" />
+                                          <span>Phóng to</span>
                                         </button>
-                                      )}
-                                  </div>
-                                </div>
+                                      </div>
 
-                                <p className="text-xs leading-relaxed text-[var(--text-primary)]">
-                                  {selectedResult.rootCause.summary}
-                                </p>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setLightbox({
+                                            src: selectedResult.finalScreenshotDataUrl!,
+                                            title: selectedTestCase.title,
+                                            subtitle: `${selectedTestCase.routePath} · ${formatDuration(selectedResult.durationMs)}`
+                                          })
+                                        }
+                                        className="group relative flex-1 cursor-zoom-in overflow-hidden rounded-xl bg-[var(--bg-code)] text-left shadow-xs transition-transform hover:scale-[1.005]"
+                                      >
+                                        <img
+                                          src={selectedResult.finalScreenshotDataUrl}
+                                          alt={`Chromium screenshot: ${selectedTestCase.title}`}
+                                          className="max-h-56 w-full cursor-zoom-in rounded-xl object-cover object-top"
+                                        />
+                                        <div className="pointer-events-none absolute right-2.5 bottom-2.5 left-2.5 flex items-center">
+                                          <span className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-slate-950/72 px-2.5 py-1 text-[10.5px] font-semibold text-white shadow-sm backdrop-blur-md transition-colors group-hover:bg-slate-950/88">
+                                            <Maximize2 className="h-3 w-3 shrink-0 text-sky-300" />
+                                            <span className="truncate">
+                                              Ảnh chụp Chromium thật · Bấm để phóng to
+                                            </span>
+                                          </span>
+                                        </div>
+                                      </button>
+                                    </div>
+                                  )}
 
-                                <div className="rounded-xl bg-[var(--bg-surface)]/80 px-3 py-2 text-xs text-[var(--text-secondary)]">
-                                  <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-                                    Đề xuất sửa:{' '}
-                                  </span>
-                                  {selectedResult.rootCause.suggestedFix}
-                                </div>
-
-                                {verification?.agentFeedbackPrompt && (
-                                  <div className="flex items-center justify-end">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void handleCopy(
-                                          'root-cause-autofix',
-                                          verification.agentFeedbackPrompt,
-                                          'Đã copy Báo cáo AI Auto-Fix'
-                                        )
-                                      }
-                                      className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-xs transition-colors hover:bg-violet-500"
+                                  {/* Root-Cause Analysis Card */}
+                                  {selectedResult.rootCause && (
+                                    <div
+                                      className={`flex flex-col justify-between gap-2.5 rounded-2xl bg-rose-500/12 p-3.5 ${
+                                        selectedResult.finalScreenshotDataUrl
+                                          ? 'md:col-span-6'
+                                          : ''
+                                      }`}
                                     >
-                                      {copiedKey === 'root-cause-autofix' ? (
-                                        <Check className="h-3.5 w-3.5" />
-                                      ) : (
-                                        <Sparkles className="h-3.5 w-3.5" />
+                                      <div className="flex flex-col gap-2.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <Bug className="h-4 w-4 shrink-0 text-rose-700 dark:text-rose-300" />
+                                            <span className="text-xs font-semibold text-rose-800 dark:text-rose-200">
+                                              Phân tích Nguyên nhân gốc
+                                            </span>
+                                            <span className="rounded-full bg-rose-500/18 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-800 dark:text-rose-200">
+                                              {ROOT_CAUSE_LAYER_LABEL[selectedResult.rootCause.layer]}
+                                            </span>
+                                          </div>
+                                          {onOpenInEditor &&
+                                            (selectedResult.rootCause.probableFilePath ||
+                                              selectedTestCase.sourceFilePath) && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  onOpenInEditor(
+                                                    selectedResult.rootCause?.probableFilePath ??
+                                                      selectedTestCase.sourceFilePath
+                                                  )
+                                                }
+                                                className="inline-flex items-center gap-1 rounded-lg bg-rose-500/18 px-2.5 py-1 text-[10.5px] font-semibold text-rose-800 transition-colors hover:bg-rose-500/28 dark:text-rose-200"
+                                              >
+                                                <ExternalLink className="h-3 w-3" />
+                                                <span>Mở trong {editorLabel || 'Editor'}</span>
+                                              </button>
+                                            )}
+                                        </div>
+
+                                        <p className="text-xs leading-relaxed text-[var(--text-primary)]">
+                                          {selectedResult.rootCause.summary}
+                                        </p>
+
+                                        <div className="rounded-xl bg-[var(--bg-surface)]/80 px-3 py-2 text-xs text-[var(--text-secondary)]">
+                                          <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                                            Đề xuất sửa:{' '}
+                                          </span>
+                                          {selectedResult.rootCause.suggestedFix}
+                                        </div>
+                                      </div>
+
+                                      {verification?.agentFeedbackPrompt && (
+                                        <div className="flex items-center justify-end pt-0.5">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void handleCopy(
+                                                'root-cause-autofix',
+                                                verification.agentFeedbackPrompt,
+                                                'Đã copy Báo cáo AI Auto-Fix'
+                                              )
+                                            }
+                                            className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-xs transition-colors hover:bg-violet-500"
+                                          >
+                                            {copiedKey === 'root-cause-autofix' ? (
+                                              <Check className="h-3.5 w-3.5" />
+                                            ) : (
+                                              <Sparkles className="h-3.5 w-3.5" />
+                                            )}
+                                            <span>
+                                              {copiedKey === 'root-cause-autofix'
+                                                ? 'Đã copy Báo cáo AI Auto-Fix'
+                                                : 'Copy Báo cáo AI Auto-Fix'}
+                                            </span>
+                                          </button>
+                                        </div>
                                       )}
-                                      <span>
-                                        {copiedKey === 'root-cause-autofix'
-                                          ? 'Đã copy Báo cáo AI Auto-Fix'
-                                          : 'Copy Báo cáo AI Auto-Fix'}
-                                      </span>
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            )}
-
-                            {/* AFTER RUN: Real Chromium Screenshot */}
-                            {selectedResult?.finalScreenshotDataUrl && (
-                              <div className="flex flex-col gap-2">
-                                <div className="flex items-center justify-between">
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                                    <Camera className="h-3.5 w-3.5 text-sky-600 dark:text-sky-300" />
-                                    Ảnh chụp Chromium Thực tế
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setLightbox({
-                                        src: selectedResult.finalScreenshotDataUrl!,
-                                        title: selectedTestCase.title,
-                                        subtitle: `${selectedTestCase.routePath} · ${formatDuration(selectedResult.durationMs)}`
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)]/85 px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                                  >
-                                    <Maximize2 className="h-3 w-3" />
-                                    <span>Phóng to</span>
-                                  </button>
+                                    </div>
+                                  )}
                                 </div>
-
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLightbox({
-                                      src: selectedResult.finalScreenshotDataUrl!,
-                                      title: selectedTestCase.title,
-                                      subtitle: `${selectedTestCase.routePath} · ${formatDuration(selectedResult.durationMs)}`
-                                    })
-                                  }
-                                  className="group relative overflow-hidden rounded-2xl bg-[var(--bg-code)] p-2 text-left shadow-xs transition-transform hover:scale-[1.005]"
-                                >
-                                  <img
-                                    src={selectedResult.finalScreenshotDataUrl}
-                                    alt={`Chromium screenshot: ${selectedTestCase.title}`}
-                                    className="max-h-64 w-full rounded-xl object-contain"
-                                  />
-                                  <div className="pointer-events-none absolute right-4 bottom-4 inline-flex items-center gap-1.5 rounded-full bg-black/70 px-3 py-1 text-[10.5px] font-semibold text-white opacity-0 backdrop-blur-md transition-opacity group-hover:opacity-100">
-                                    <Maximize2 className="h-3 w-3" />
-                                    Bấm để xem toàn màn hình
-                                  </div>
-                                </button>
-                              </div>
-                            )}
+                              )}
 
                             {/* AFTER RUN: Step-by-step Execution Trace */}
                             {selectedResult ? (
@@ -2112,7 +2141,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               <button
                                 key={entry.id}
                                 type="button"
-                                onClick={() => setSelectedVisualId(entry.id)}
+                                onClick={() => {
+                                  setSelectedVisualId(entry.id);
+                                  setSliderPos(42);
+                                }}
                                 className={`inline-flex items-center gap-2 rounded-xl px-3 py-1.5 text-xs font-medium transition-all ${
                                   selected
                                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
@@ -2205,13 +2237,13 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 </div>
                               </div>
 
-                              {/* Corner Tonal Badges */}
-                              <div className="pointer-events-none absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-full bg-black/65 px-3 py-1 text-[11px] font-semibold text-white backdrop-blur-md">
+                              {/* Corner Tonal Badges — Bottom-anchored so they never overlap preview headers or URL bars */}
+                              <div className="pointer-events-none absolute bottom-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-full bg-slate-950/72 px-3 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur-md">
                                 <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
                                 Trước PR
                               </div>
-                              <div className="pointer-events-none absolute top-3 right-3 z-10 inline-flex items-center gap-1.5 rounded-full bg-violet-600/85 px-3 py-1 text-[11px] font-semibold text-white backdrop-blur-md">
-                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" />
+                              <div className="pointer-events-none absolute right-3 bottom-3 z-10 inline-flex items-center gap-1.5 rounded-full bg-slate-950/72 px-3 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur-md">
+                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                                 Sau PR
                               </div>
                             </div>
@@ -2272,11 +2304,11 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 alt={`Pixelmatch diff: ${activeVisualEntry.label}`}
                                 className="block h-auto w-full"
                               />
-                              <div className="pointer-events-none absolute top-3 left-3 inline-flex items-center gap-1.5 rounded-full bg-rose-600/85 px-3 py-1 text-[11px] font-semibold text-white backdrop-blur-md">
-                                <Layers className="h-3 w-3" />
+                              <div className="pointer-events-none absolute bottom-3 left-3 inline-flex items-center gap-1.5 rounded-full bg-slate-950/72 px-3 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur-md">
+                                <Layers className="h-3 w-3 text-rose-400" />
                                 Pixelmatch Heatmap ({activeVisualEntry.diffPercent.toFixed(2)}%)
                               </div>
-                              <div className="pointer-events-none absolute right-3 bottom-3 inline-flex items-center gap-1.5 rounded-full bg-black/70 px-3 py-1 text-[10.5px] font-semibold text-white opacity-0 backdrop-blur-md transition-opacity group-hover:opacity-100">
+                              <div className="pointer-events-none absolute right-3 bottom-3 inline-flex items-center gap-1.5 rounded-full bg-slate-950/72 px-3 py-1 text-[10.5px] font-semibold text-white opacity-0 shadow-sm backdrop-blur-md transition-opacity group-hover:opacity-100">
                                 <Maximize2 className="h-3 w-3" />
                                 Phóng to
                               </div>
@@ -2443,8 +2475,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               {activeTab === 'mcp' && (
                 <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 sm:p-5">
                   {/* Visual 4-Step Closed-Loop Pipeline Banner */}
-                  <div className="prism-aura rounded-2xl bg-[var(--bg-surface)]/95 p-4 shadow-xs">
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="prism-aura shrink-0 rounded-2xl bg-[var(--bg-surface)]/95 p-3.5 shadow-xs">
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Plug className="h-4 w-4 text-violet-700 dark:text-violet-300" />
                         <h3 className="text-xs font-semibold text-[var(--text-primary)]">
@@ -2487,14 +2519,14 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                   </div>
 
                   {mcpError && (
-                    <div className="flex items-center gap-2 rounded-xl bg-rose-500/14 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
+                    <div className="flex shrink-0 items-center gap-2 rounded-xl bg-rose-500/14 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
                       <AlertTriangle className="h-4 w-4 shrink-0" />
                       <span>{mcpError}</span>
                     </div>
                   )}
 
                   {loadingMcp && !mcpConfig ? (
-                    <div className="flex flex-col items-center justify-center gap-2 rounded-2xl bg-[var(--bg-surface)]/70 py-14 text-center">
+                    <div className="flex shrink-0 flex-col items-center justify-center gap-2 rounded-2xl bg-[var(--bg-surface)]/70 py-14 text-center">
                       <Loader2 className="h-6 w-6 animate-spin text-sky-600 dark:text-sky-300" />
                       <p className="text-xs text-[var(--text-muted)]">
                         Đang tải cấu hình PrismReview MCP Server...
@@ -2502,8 +2534,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                     </div>
                   ) : mcpConfig ? (
                     <>
-                      {/* Client Config Tabs + Code Preview */}
-                      <div className="flex flex-col overflow-hidden rounded-2xl bg-[var(--bg-surface)] shadow-xs">
+                      {/* 1-Click Copy Config Card — Action-First Above the Fold */}
+                      <div className="flex shrink-0 flex-col overflow-hidden rounded-2xl bg-[var(--bg-surface)] shadow-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-surface-2)]/60 px-4 py-2.5">
                           <div className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
                             <McpClientBtn
@@ -2551,13 +2583,13 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           </button>
                         </div>
 
-                        <pre className="overflow-x-auto bg-[var(--bg-code)] p-4 font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)]">
+                        <pre className="overflow-x-auto bg-[var(--bg-code)] p-3.5 font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)]">
                           <code>{activeMcpSnippet.content}</code>
                         </pre>
                       </div>
 
                       {/* 2-Column Grid of All 7 MCP Tools */}
-                      <div className="flex flex-col gap-2.5">
+                      <div className="flex shrink-0 flex-col gap-2.5">
                         <div className="flex items-center justify-between">
                           <h3 className="text-xs font-semibold text-[var(--text-primary)]">
                             Danh sách công cụ MCP ({mcpConfig.tools.length} tools)

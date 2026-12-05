@@ -9,12 +9,16 @@ import {
   GitPullRequest,
   HelpCircle,
   Loader2,
+  Maximize2,
+  Minimize2,
   Moon,
   Network,
   PanelLeft,
   PanelRight,
+  Radio,
   RefreshCw,
   Send,
+  SlidersHorizontal,
   Sun
 } from 'lucide-react';
 import type {
@@ -45,6 +49,8 @@ interface TitleBarProps {
   onToggleSidebar: () => void;
   showInspector: boolean;
   onToggleInspector: () => void;
+  zenMode?: boolean;
+  onToggleZenMode?: () => void;
   onGoHome: () => void;
   onOpenRuleStudio: () => void;
   onOpenCommandPalette: () => void;
@@ -130,6 +136,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onToggleSidebar,
     showInspector,
     onToggleInspector,
+    zenMode = false,
+    onToggleZenMode,
     onGoHome,
     onOpenRuleStudio,
     onOpenCommandPalette,
@@ -148,34 +156,35 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     selectedEditor,
     onSelectEditor
   }) => {
-    const [providerOpen, setProviderOpen] = useState(false);
-    const [editorOpen, setEditorOpen] = useState(false);
-    const dropdownRef = useRef<HTMLDivElement | null>(null);
-    const editorDropdownRef = useRef<HTMLDivElement | null>(null);
+    const [settingsOpen, setSettingsOpen] = useState(false);
+    const settingsRef = useRef<HTMLDivElement | null>(null);
     const inTauri = isTauri();
 
     useEffect(() => {
-      if (!providerOpen && !editorOpen) return;
+      if (!settingsOpen) return;
       const onDocClick = (e: MouseEvent) => {
         const target = e.target as Node;
-        if (providerOpen && dropdownRef.current && !dropdownRef.current.contains(target)) {
-          setProviderOpen(false);
+        if (settingsRef.current && !settingsRef.current.contains(target)) {
+          setSettingsOpen(false);
         }
-        if (editorOpen && editorDropdownRef.current && !editorDropdownRef.current.contains(target)) {
-          setEditorOpen(false);
+      };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          setSettingsOpen(false);
         }
       };
       window.addEventListener('mousedown', onDocClick);
-      return () => window.removeEventListener('mousedown', onDocClick);
-    }, [providerOpen, editorOpen]);
+      window.addEventListener('keydown', onKeyDown, true);
+      return () => {
+        window.removeEventListener('mousedown', onDocClick);
+        window.removeEventListener('keydown', onKeyDown, true);
+      };
+    }, [settingsOpen]);
 
     const installedEditors = editors ? editors.filter((e) => e.installed) : [];
-    const showEditorSelector = installedEditors.length > 1 && Boolean(onSelectEditor);
-    const currentEditorLabel =
-      installedEditors.find((e) => e.id === selectedEditor)?.label ??
-      installedEditors[0]?.label ??
-      'Editor';
-
+    const effectiveSelectedEditor = selectedEditor ?? installedEditors[0]?.id;
     const currentProviderMeta = PROVIDER_META[provider];
 
     const isProviderReady = (p: ReviewProvider): boolean => {
@@ -195,239 +204,221 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     return (
       <header
         data-tauri-drag-region
-        className={`prism-glass relative z-30 flex h-11 shrink-0 items-center justify-between pr-3 select-none ${
+        className={`prism-glass relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 pr-3 select-none ${
           inTauri ? 'pl-[82px]' : 'pl-3.5'
         }`}
       >
-        {/* Left: Brand & Clean Repo/PR Breadcrumb */}
-        <div className="flex min-w-0 items-center gap-2">
+        {/* Left & Center-Left: Brand, Clean PR Breadcrumb & Active Studio Pills */}
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={onGoHome}
             title="Về trang chủ Launchpad"
-            className="group flex shrink-0 items-center gap-2 rounded-lg px-2 py-1 transition-colors hover:bg-[var(--bg-hover)]"
+            className="group flex h-7 shrink-0 items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
           >
-            <PrismLogoMark size={19} className="transition-transform duration-200 group-hover:scale-105" />
-            <span className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
+            <PrismLogoMark
+              size={19}
+              className="transition-transform duration-200 group-hover:scale-105"
+            />
+            <span
+              className={
+                activeRun
+                  ? 'hidden text-[13px] font-semibold tracking-tight text-[var(--text-primary)] xl:inline'
+                  : 'text-[13px] font-semibold tracking-tight text-[var(--text-primary)]'
+              }
+            >
               PrismReview
             </span>
           </button>
 
           {activeRun && (
             <>
-              <span className="shrink-0 text-[var(--text-muted)]/60">/</span>
+              <span className="shrink-0 text-[var(--text-muted)]/55">/</span>
               <span
-                className="max-w-[130px] truncate text-xs font-medium text-[var(--text-secondary)]"
+                className="max-w-[115px] shrink-0 truncate text-xs font-medium text-[var(--text-secondary)] lg:max-w-[140px] xl:max-w-[165px]"
                 title={activeRun.repoPath || activeRun.repoName}
               >
                 {activeRun.repoName}
               </span>
-              <span className="shrink-0 text-[var(--text-muted)]/60">/</span>
-              <div className="flex min-w-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-xs shadow-xs">
+              <span className="shrink-0 text-[var(--text-muted)]/55">/</span>
+
+              {/* Clean PR Breadcrumb Pill with generous truncation */}
+              <div
+                className="flex h-7 min-w-0 max-w-[230px] items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs shadow-xs lg:max-w-[300px] xl:max-w-[380px] 2xl:max-w-[480px]"
+                title={
+                  activeRun.pr.number
+                    ? `#${activeRun.pr.number} ${activeRun.pr.title}`
+                    : activeRun.pr.title
+                }
+              >
                 <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
                 {activeRun.pr.number ? (
                   <span className="shrink-0 font-mono text-[11px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
                     #{activeRun.pr.number}
                   </span>
                 ) : null}
-                <span
-                  className="max-w-[165px] truncate font-medium text-[var(--text-primary)] xl:max-w-[210px]"
-                  title={activeRun.pr.title}
-                >
+                <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
                   {activeRun.pr.title}
                 </span>
               </div>
 
-              {onOpenArchitectureGraph && (
-                <button
-                  type="button"
-                  onClick={onOpenArchitectureGraph}
-                  title="Sơ đồ Kiến trúc & Blast Radius (phím G)"
-                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-                >
-                  <Network className="h-3 w-3 text-violet-700 dark:text-violet-300" />
-                  <span className="hidden md:inline">Sơ đồ</span>
-                  {graphAlertCount > 0 && (
-                    <span className="rounded-full bg-rose-500/16 px-1.5 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
-                      {graphAlertCount}
-                    </span>
-                  )}
-                </button>
-              )}
+              {/* Center-Left Active-Run Studio Pills */}
+              <div className="ml-0.5 flex shrink-0 items-center gap-1.5">
+                {onOpenArchitectureGraph && (
+                  <button
+                    type="button"
+                    onClick={onOpenArchitectureGraph}
+                    title="Sơ đồ Kiến trúc & Blast Radius (phím G)"
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                  >
+                    <Network className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                    <span className="hidden whitespace-nowrap md:inline">Sơ đồ</span>
+                    {graphAlertCount > 0 && (
+                      <span className="rounded-full bg-rose-500/16 px-1.5 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
+                        {graphAlertCount}
+                      </span>
+                    )}
+                  </button>
+                )}
 
-              {onOpenVerificationStudio && (
-                <button
-                  type="button"
-                  onClick={() => onOpenVerificationStudio('e2e')}
-                  title="Trung tâm Xác minh E2E, Tự chữa Selector, Visual Diff & MCP (phím T)"
-                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg bg-cyan-500/12 px-2 text-[11px] font-medium text-cyan-800 transition-colors hover:bg-cyan-500/20 dark:bg-cyan-500/15 dark:text-cyan-200 dark:hover:bg-cyan-500/24"
-                >
-                  <FlaskConical className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
-                  <span className="hidden whitespace-nowrap md:inline">
-                    Kiểm thử<span className="hidden xl:inline"> AI</span>
-                  </span>
-                  {brokenSelectorCount > 0 && (
+                {onOpenVerificationStudio && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenVerificationStudio('e2e')}
+                    title="Trung tâm Xác minh E2E, Tự chữa Selector, Visual Diff & MCP (phím T)"
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-cyan-500/12 px-2.5 text-[11.5px] font-medium text-cyan-800 transition-colors hover:bg-cyan-500/20 dark:bg-cyan-500/15 dark:text-cyan-200 dark:hover:bg-cyan-500/24"
+                  >
+                    <FlaskConical className="h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" />
+                    <span className="hidden whitespace-nowrap md:inline">
+                      Kiểm thử<span className="hidden lg:inline"> AI</span>
+                    </span>
+                    {brokenSelectorCount > 0 && (
+                      <span
+                        className="rounded-full bg-rose-500/18 px-1.5 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:bg-amber-500/22 dark:text-amber-300"
+                        aria-label={`${brokenSelectorCount} selector E2E bị gãy`}
+                        title={`${brokenSelectorCount} selector E2E bị gãy`}
+                      >
+                        {brokenSelectorCount}
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                {liveWatchAvailable && onToggleLiveWatch && (
+                  <button
+                    type="button"
+                    onClick={onToggleLiveWatch}
+                    title={
+                      liveWatchActive
+                        ? 'Live Watch đang bật — tự động quét lại Working Tree khi lưu file (bấm để tắt)'
+                        : 'Bật Live Watch — tự động quét lại Working Tree theo thời gian thực khi lưu file'
+                    }
+                    className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full text-[11.5px] font-medium transition-colors ${
+                      liveWatchActive
+                        ? 'bg-emerald-500/15 px-2.5 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
+                        : 'bg-[var(--bg-surface)] px-2 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] xl:px-2.5'
+                    }`}
+                  >
+                    {liveWatchActive && liveWatchRefreshing ? (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                    ) : liveWatchActive ? (
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                      </span>
+                    ) : (
+                      <span className="flex shrink-0 items-center gap-1">
+                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]/60" />
+                        <Radio className="h-3 w-3" />
+                      </span>
+                    )}
                     <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500 dark:bg-amber-400"
-                      aria-label={`${brokenSelectorCount} selector bị gãy`}
-                    />
-                  )}
-                </button>
-              )}
+                      className={
+                        liveWatchActive
+                          ? 'whitespace-nowrap'
+                          : 'hidden whitespace-nowrap xl:inline'
+                      }
+                    >
+                      Live Watch
+                    </span>
+                    {liveWatchActive && liveWatchResolvedDelta > 0 && (
+                      <span className="rounded-full bg-emerald-500/22 px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums text-emerald-800 dark:text-emerald-200">
+                        -{liveWatchResolvedDelta} lỗi
+                      </span>
+                    )}
+                  </button>
+                )}
 
-              {liveWatchAvailable && onToggleLiveWatch && (
-                <button
-                  type="button"
-                  onClick={onToggleLiveWatch}
-                  title={
-                    liveWatchActive
-                      ? 'Live Watch đang bật — tự động quét lại Working Tree khi lưu file (bấm để tắt)'
-                      : 'Bật Live Watch — tự động quét lại Working Tree theo thời gian thực khi lưu file'
-                  }
-                  className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
-                    liveWatchActive
-                      ? 'bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
-                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {liveWatchActive && liveWatchRefreshing ? (
+                {canRescan && (
+                  <button
+                    type="button"
+                    disabled={rescanning}
+                    onClick={onRescanRun}
+                    title="Quét lại PR (Incremental Re-Review)"
+                    aria-label="Quét lại PR (Incremental Re-Review)"
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+
+                {backgroundScanning && (
+                  <button
+                    type="button"
+                    onClick={onShowScanProgress}
+                    title="AI đang tiếp tục chạy nền và tự động đổ thêm kết quả vào Cockpit"
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 text-[11px] font-medium text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
+                  >
                     <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : liveWatchActive ? (
-                    <span className="relative flex h-2 w-2 shrink-0">
-                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                      <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                    <span className="whitespace-nowrap font-mono tabular-nums">
+                      AI đang quét...{' '}
+                      {typeof backgroundProgressPercent === 'number'
+                        ? `${Math.round(backgroundProgressPercent)}%`
+                        : ''}
                     </span>
-                  ) : (
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--text-muted)]/60" />
-                  )}
-                  <span className="whitespace-nowrap">Live Watch</span>
-                  {liveWatchActive && liveWatchResolvedDelta > 0 && (
-                    <span className="rounded-full bg-emerald-500/22 px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums text-emerald-800 dark:text-emerald-200">
-                      -{liveWatchResolvedDelta} lỗi
-                    </span>
-                  )}
-                </button>
-              )}
-
-              {canRescan && (
-                <button
-                  type="button"
-                  disabled={rescanning}
-                  onClick={onRescanRun}
-                  title="Quét lại PR (Incremental Re-Review — giữ nguyên trạng thái đã bỏ qua & so sánh delta)"
-                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 ${rescanning ? 'animate-spin' : ''}`} />
-                  <span className="hidden lg:inline">Quét lại</span>
-                </button>
-              )}
-
-              {backgroundScanning && (
-                <button
-                  type="button"
-                  onClick={onShowScanProgress}
-                  title="AI đang tiếp tục chạy nền và tự động đổ thêm kết quả vào Cockpit"
-                  className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 text-[11px] font-medium text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
-                >
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  <span className="whitespace-nowrap font-mono tabular-nums">
-                    AI đang quét...{' '}
-                    {typeof backgroundProgressPercent === 'number'
-                      ? `${Math.round(backgroundProgressPercent)}%`
-                      : ''}
-                  </span>
-                </button>
-              )}
+                  </button>
+                )}
+              </div>
             </>
           )}
         </div>
 
-        {/* Right: Provider Pill + Quick Actions + Help + Pane Toggles + Export CTA */}
+        {/* Right: Ultra-Clean Control Cluster */}
         <div className="flex shrink-0 items-center gap-1.5">
-          {/* Provider Selector Pill */}
-          <div className="relative" ref={dropdownRef} data-no-drag>
-            <button
-              type="button"
-              onClick={() => setProviderOpen((v) => !v)}
-              className="flex h-7 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-2)]"
-              title="Chọn động cơ phân tích mặc định"
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  isProviderReady(provider) ? currentProviderMeta.dotClass : 'bg-amber-500'
-                }`}
-              />
-              <span className="whitespace-nowrap">{currentProviderMeta.shortLabel}</span>
-              <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
-            </button>
+          {/* Launchpad-only quick access shortcuts (plenty of room when no PR loaded) */}
+          {!activeRun && (
+            <>
+              <button
+                type="button"
+                onClick={onOpenRuleStudio}
+                className="flex h-7 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                title="Quản lý & biên dịch Rule từ tiếng Việt"
+              >
+                <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+                <span className="hidden sm:inline">Rule Studio</span>
+              </button>
 
-            {providerOpen && (
-              <div className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 w-72 rounded-xl p-1.5">
-                <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  Động cơ phân tích mặc định
-                </div>
-                {PROVIDERS.map((p) => {
-                  const meta = PROVIDER_META[p];
-                  const ready = isProviderReady(p);
-                  const selected = p === provider;
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      disabled={!ready}
-                      title={!ready ? 'Chưa cài CLI trên máy — bấm vào badge trạng thái ở trang chủ để xem lệnh cài' : meta.description}
-                      onClick={() => {
-                        if (!ready) return;
-                        onChangeProvider(p);
-                        setProviderOpen(false);
-                      }}
-                      className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                        !ready
-                          ? 'cursor-not-allowed opacity-50'
-                          : selected
-                            ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                            : 'hover:bg-[var(--bg-hover)]'
-                      }`}
-                    >
-                      <span
-                        className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
-                          ready ? meta.dotClass : 'bg-slate-400/60'
-                        }`}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-medium text-[var(--text-primary)]">
-                            {meta.label}
-                          </span>
-                          {!ready && (
-                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                              Chưa cài CLI
-                            </span>
-                          )}
-                        </div>
-                        <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
-                          {meta.description}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                title={
+                  theme === 'dark'
+                    ? 'Chuyển sang Apple Daylight Light'
+                    : 'Chuyển sang Obsidian Dark'
+                }
+                aria-label="Đổi giao diện sáng/tối"
+              >
+                {theme === 'dark' ? (
+                  <Sun className="h-3.5 w-3.5" />
+                ) : (
+                  <Moon className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </>
+          )}
 
-          {/* Rule Studio */}
-          <button
-            type="button"
-            onClick={onOpenRuleStudio}
-            className="flex h-7 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-            title="Quản lý & biên dịch Rule từ tiếng Việt"
-          >
-            <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
-            <span className="hidden sm:inline">Rule Studio</span>
-          </button>
-
-          {/* Command Palette Trigger */}
+          {/* 1. Compact Command Palette Trigger */}
           <button
             type="button"
             onClick={onOpenCommandPalette}
@@ -438,109 +429,293 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             <span className="font-mono">K</span>
           </button>
 
-          {/* Keyboard Shortcuts & Glossary Help */}
-          <button
-            type="button"
-            onClick={onOpenShortcutsHelp}
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title="Phím tắt & Giải thích thuật ngữ (Phím ?)"
-          >
-            <HelpCircle className="h-3.5 w-3.5" />
-          </button>
+          {/* 2. Unified Environment & Settings Popover */}
+          <div className="relative" ref={settingsRef} data-no-drag>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen((v) => !v)}
+              aria-expanded={settingsOpen}
+              aria-haspopup="menu"
+              title="Cài đặt AI, Editor, Rule Studio & Giao diện"
+              className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors ${
+                settingsOpen
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  isProviderReady(provider) ? currentProviderMeta.dotClass : 'bg-amber-500'
+                }`}
+              />
+              {!activeRun && (
+                <span className="hidden whitespace-nowrap text-[11px] font-medium text-[var(--text-primary)] sm:inline">
+                  {currentProviderMeta.shortLabel}
+                </span>
+              )}
+              <ChevronDown
+                className={`h-3 w-3 shrink-0 text-[var(--text-muted)] transition-transform duration-150 ${
+                  settingsOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
 
-          {/* Compact Preferred Editor Selector (when multiple editors installed) */}
-          {showEditorSelector && onSelectEditor && (
-            <div className="relative" ref={editorDropdownRef} data-no-drag>
-              <button
-                type="button"
-                onClick={() => setEditorOpen((v) => !v)}
-                className="flex h-7 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-                title={`Editor mặc định khi mở file (phím O): ${currentEditorLabel}`}
-              >
-                <Code2 className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
-                <span className="hidden xl:inline whitespace-nowrap">{currentEditorLabel}</span>
-                <ChevronDown className="h-2.5 w-2.5 text-[var(--text-muted)]" />
-              </button>
-
-              {editorOpen && (
-                <div className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 w-52 rounded-xl p-1.5">
-                  <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    Mở code bằng Editor (O)
+            {settingsOpen && (
+              <div className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 flex w-80 flex-col gap-2 rounded-2xl p-2 shadow-xl">
+                {/* Section 1: Động cơ AI mặc định */}
+                <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
+                  <div className="flex items-center justify-between px-1.5 pb-1.5 pt-0.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Động cơ AI mặc định
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                      {currentProviderMeta.shortLabel}
+                    </span>
                   </div>
-                  {installedEditors.map((ed) => {
-                    const isSelected = ed.id === selectedEditor;
-                    return (
+                  <div className="grid grid-cols-2 gap-1">
+                    {PROVIDERS.map((p) => {
+                      const meta = PROVIDER_META[p];
+                      const ready = isProviderReady(p);
+                      const selected = p === provider;
+                      return (
+                        <button
+                          key={p}
+                          type="button"
+                          disabled={!ready}
+                          title={
+                            !ready
+                              ? 'Chưa cài CLI trên máy — bấm vào badge trạng thái ở trang chủ để xem lệnh cài'
+                              : `${meta.label} — ${meta.description}`
+                          }
+                          onClick={() => {
+                            if (!ready) return;
+                            onChangeProvider(p);
+                          }}
+                          className={`flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                            !ready
+                              ? 'cursor-not-allowed bg-[var(--bg-surface)]/40 opacity-50'
+                              : selected
+                                ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                                : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${
+                                ready ? meta.dotClass : 'bg-slate-400/60'
+                              }`}
+                            />
+                            <div className="min-w-0">
+                              <div className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+                                {meta.shortLabel}
+                              </div>
+                              {!ready && (
+                                <div className="text-[9.5px] font-medium text-amber-700 dark:text-amber-300">
+                                  Chưa cài CLI
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          {selected && ready && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="px-1.5 pt-1.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
+                    {currentProviderMeta.description}
+                  </p>
+                </div>
+
+                {/* Section 2: Editor mặc định (phím O) */}
+                {installedEditors.length > 0 && onSelectEditor && (
+                  <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
+                    <div className="flex items-center justify-between px-1.5 pb-1.5 pt-0.5">
+                      <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        <Code2 className="h-3 w-3 text-cyan-700 dark:text-cyan-300" />
+                        Editor mặc định
+                      </span>
+                      <kbd className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
+                        O
+                      </kbd>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {installedEditors.map((ed) => {
+                        const isSelected = ed.id === effectiveSelectedEditor;
+                        return (
+                          <button
+                            key={ed.id}
+                            type="button"
+                            onClick={() => onSelectEditor(ed.id)}
+                            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors ${
+                              isSelected
+                                ? 'bg-[var(--bg-active)] font-semibold text-violet-700 dark:text-violet-200'
+                                : 'bg-[var(--bg-surface)]/80 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {isSelected && <Check className="h-3 w-3 shrink-0" />}
+                            <span>{ed.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Section 3: Công cụ & Hiển thị */}
+                <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1">
+                  <div className="px-2 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Công cụ &amp; Hiển thị
+                  </div>
+                  <div className="flex flex-col gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenRuleStudio();
+                        setSettingsOpen(false);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <BookOpenCheck className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                        <span className="truncate font-medium text-[var(--text-primary)]">
+                          Rule Studio
+                        </span>
+                        <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                          CLAUDE.md · ast-grep
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={onToggleTheme}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        {theme === 'dark' ? (
+                          <Moon className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                        ) : (
+                          <Sun className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
+                        )}
+                        <span className="truncate">
+                          Giao diện:{' '}
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {theme === 'dark' ? 'Obsidian Dark' : 'Apple Daylight Light'}
+                          </span>
+                        </span>
+                      </span>
+                      <span className="shrink-0 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                        Đổi
+                      </span>
+                    </button>
+
+                    {activeRun && onToggleZenMode && (
                       <button
-                        key={ed.id}
                         type="button"
-                        onClick={() => {
-                          onSelectEditor(ed.id);
-                          setEditorOpen(false);
-                        }}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                          isSelected
-                            ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
-                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                        }`}
+                        onClick={onToggleZenMode}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
-                        <span className="truncate">{ed.label}</span>
-                        {isSelected && (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                        <span className="flex min-w-0 items-center gap-2">
+                          {zenMode ? (
+                            <Minimize2 className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-300" />
+                          ) : (
+                            <Maximize2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                          )}
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            Chế độ tập trung Zen
+                          </span>
+                        </span>
+                        {zenMode ? (
+                          <span className="shrink-0 rounded-full bg-emerald-500/18 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                            Đang bật
+                          </span>
+                        ) : (
+                          <kbd className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                            Z
+                          </kbd>
                         )}
                       </button>
-                    );
-                  })}
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenShortcutsHelp();
+                        setSettingsOpen(false);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <HelpCircle className="h-3.5 w-3.5 shrink-0 text-sky-700 dark:text-sky-300" />
+                        <span className="truncate font-medium text-[var(--text-primary)]">
+                          Bảng phím tắt
+                        </span>
+                      </span>
+                      <kbd className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                        ?
+                      </kbd>
+                    </button>
+                  </div>
                 </div>
-              )}
-            </div>
-          )}
 
-          {/* Theme Toggle */}
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title={theme === 'dark' ? 'Chuyển sang Apple Porcelain Light' : 'Chuyển sang Obsidian Dark'}
-          >
-            {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-          </button>
+                {/* Section 4: Bố cục Cockpit (only when activeRun exists) */}
+                {activeRun && (
+                  <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
+                    <div className="px-1.5 pb-1.5 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Bố cục Cockpit
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={onToggleSidebar}
+                        className={`flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] transition-colors ${
+                          showSidebar
+                            ? 'bg-violet-500/16 font-medium text-violet-700 dark:text-violet-300'
+                            : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <PanelLeft className="h-3.5 w-3.5 shrink-0" />
+                          <span>Sidebar trái</span>
+                        </span>
+                        <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">
+                          [
+                        </kbd>
+                      </button>
 
-          {/* Left Sidebar & Right Inspector Toggles */}
-          {activeRun && (
-            <>
-              <button
-                type="button"
-                onClick={onToggleSidebar}
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-                  showSidebar
-                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-                title={showSidebar ? 'Ẩn danh sách Unit bên trái (phím [)' : 'Mở danh sách Unit bên trái (phím [)'}
-              >
-                <PanelLeft className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={onToggleInspector}
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-                  showInspector
-                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-                title={showInspector ? 'Thu gọn thanh Inspector bên phải (phím ])' : 'Mở thanh Inspector bên phải (phím ])'}
-              >
-                <PanelRight className="h-3.5 w-3.5" />
-              </button>
-            </>
-          )}
+                      <button
+                        type="button"
+                        onClick={onToggleInspector}
+                        className={`flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] transition-colors ${
+                          showInspector
+                            ? 'bg-violet-500/16 font-medium text-violet-700 dark:text-violet-300'
+                            : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <PanelRight className="h-3.5 w-3.5 shrink-0" />
+                          <span>Inspector phải</span>
+                        </span>
+                        <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">
+                          ]
+                        </kbd>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
-          {/* Primary Export Review CTA (Single glowing CTA per Apple HIG) */}
+          {/* 3. Primary Export Review CTA (Single glowing CTA per Apple HIG) */}
           {activeRun && (
             <button
               type="button"
               onClick={onOpenExportModal}
-              className="prism-btn-glow ml-1 flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold"
+              className="prism-btn-glow ml-0.5 flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold"
             >
               <Send className="h-3 w-3" />
               <span>Xuất Review</span>

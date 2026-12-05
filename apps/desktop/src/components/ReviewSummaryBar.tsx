@@ -1,13 +1,19 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCheck,
+  ChevronRight,
   Copy,
   Cpu,
   GitFork,
   Layers,
   Map as MapIcon,
-  Sparkles
+  Maximize2,
+  Minimize2,
+  RotateCw,
+  Sparkles,
+  X
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
 import {
@@ -15,6 +21,7 @@ import {
   REVIEW_TABS,
   type ReviewFilterTab
 } from '../utils/format';
+import type { VerificationStudioTab } from './VerificationStudioModal';
 
 interface ReviewSummaryBarProps {
   run: ReviewRun;
@@ -31,6 +38,13 @@ interface ReviewSummaryBarProps {
   onAcceptAllAstHigh: () => void;
   onAcceptTabPending: (tab: ReviewFilterTab) => void;
   batchBusy: boolean;
+  zenMode?: boolean;
+  onToggleZenMode?: () => void;
+  onOpenArchitectureGraph?: () => void;
+  onOpenVerificationStudio?: (tab?: VerificationStudioTab) => void;
+  externalBlastCount?: number;
+  circularCount?: number;
+  brokenSelectorCount?: number;
 }
 
 const TAB_VISUALS: Record<
@@ -79,8 +93,21 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     onOpenBriefing,
     onAcceptAllAstHigh,
     onAcceptTabPending,
-    batchBusy
+    batchBusy,
+    zenMode = false,
+    onToggleZenMode,
+    onOpenArchitectureGraph,
+    onOpenVerificationStudio,
+    externalBlastCount = 0,
+    circularCount = 0,
+    brokenSelectorCount = 0
   }) => {
+    const [priorityDismissed, setPriorityDismissed] = useState(false);
+
+    useEffect(() => {
+      setPriorityDismissed(false);
+    }, [run.id]);
+
     const { summary, deltaSummary } = run;
     const score = Math.max(0, Math.min(100, Math.round(summary.healthScore)));
     const scoreStyle = healthScoreColor(score);
@@ -96,202 +123,312 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     const activeTabMeta = REVIEW_TABS.find((t) => t.id === activeTab);
     const activeTabPending = pendingTabCounts[activeTab] ?? 0;
 
+    const healthTooltip = [
+      `Điểm sức khỏe PR: ${score}/100 (${scoreStyle.label})`,
+      `+${summary.totalAdditions} / -${summary.totalDeletions} dòng`,
+      deltaSummary
+        ? `So với phiên trước: ✓ Sửa ${deltaSummary.fixed}, Còn ${deltaSummary.persisted}, +${deltaSummary.added} mới${
+            deltaSummary.carriedOverDismissed > 0
+              ? `, Tự giữ ${deltaSummary.carriedOverDismissed} mục đã bỏ qua`
+              : ''
+          }`
+        : null
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const briefingTooltip = `Xem Bản đồ PR (tổng quan 10 giây) — ${summary.totalFiles} file → ${totalReviewableUnits} nhóm${
+      summary.noiseFilesCollapsed > 0
+        ? ` · đã gom ${summary.noiseFilesCollapsed} file nhiễu`
+        : ''
+    }`;
+
+    const showPriorityStrip =
+      !zenMode &&
+      !priorityDismissed &&
+      (externalBlastCount > 0 || brokenSelectorCount > 0 || circularCount > 0);
+
     return (
-      <div className="flex h-12 shrink-0 flex-nowrap items-center justify-between gap-2 overflow-x-auto bg-[var(--bg-elevated)] px-3">
-        {/* Left: Compact 34px Health Ring + Clickable Funnel Pill + Progress + Optional Delta Pill */}
-        <div className="flex shrink-0 items-center gap-2">
-          {/* 34px Health Score Ring */}
-          <div
-            className="flex items-center gap-2"
-            title={`Điểm sức khỏe PR: ${score}/100 (${scoreStyle.label}) · +${summary.totalAdditions} -${summary.totalDeletions}`}
-          >
-            <div className="relative flex h-[34px] w-[34px] shrink-0 items-center justify-center">
-              <svg className="h-[34px] w-[34px] -rotate-90" viewBox="0 0 34 34">
-                <circle
-                  cx="17"
-                  cy="17"
-                  r={r}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="3"
-                  className="text-[var(--bg-surface-2)]"
-                />
-                <circle
-                  cx="17"
-                  cy="17"
-                  r={r}
-                  fill="none"
-                  stroke={scoreStyle.stroke}
-                  strokeWidth="3"
-                  strokeDasharray={circumference}
-                  strokeDashoffset={dashOffset}
-                  strokeLinecap="round"
-                  className="transition-all duration-700 ease-out"
-                />
-              </svg>
-              <span className="absolute font-mono text-[11px] font-bold tabular-nums text-[var(--text-primary)]">
-                {score}
-              </span>
-            </div>
-            <div className="hidden leading-tight 2xl:block">
-              <div className={`text-[10px] font-semibold ${scoreStyle.text}`}>
-                {scoreStyle.label}
-              </div>
-              <div className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-                <span className="text-emerald-700 dark:text-emerald-400">
-                  +{summary.totalAdditions}
-                </span>{' '}
-                <span className="text-rose-700 dark:text-rose-400">
-                  -{summary.totalDeletions}
+      <div className="flex shrink-0 flex-col">
+        {/* Main 48px Executive Triage Summary Bar */}
+        <div className="flex h-12 shrink-0 flex-nowrap items-center justify-between gap-2 overflow-x-auto bg-[var(--bg-elevated)] px-3">
+          {/* Left: 34px Health Score Gauge + Compact Briefing Pill + Compact Progress + 2xl+ Delta */}
+          <div className="flex shrink-0 items-center gap-2">
+            {/* 34px Health Score Gauge */}
+            <div className="flex items-center gap-2" title={healthTooltip}>
+              <div className="relative flex h-[34px] w-[34px] shrink-0 items-center justify-center">
+                <svg className="h-[34px] w-[34px] -rotate-90" viewBox="0 0 34 34">
+                  <circle
+                    cx="17"
+                    cy="17"
+                    r={r}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="3"
+                    className="text-[var(--bg-surface-2)]"
+                  />
+                  <circle
+                    cx="17"
+                    cy="17"
+                    r={r}
+                    fill="none"
+                    stroke={scoreStyle.stroke}
+                    strokeWidth="3"
+                    strokeDasharray={circumference}
+                    strokeDashoffset={dashOffset}
+                    strokeLinecap="round"
+                    className="transition-all duration-700 ease-out"
+                  />
+                </svg>
+                <span className="absolute font-mono text-[11px] font-bold tabular-nums text-[var(--text-primary)]">
+                  {score}
                 </span>
               </div>
-            </div>
-          </div>
-
-          {/* Clickable Funnel Pill -> Opens Bản đồ PR (PrBriefingModal) */}
-          <button
-            type="button"
-            onClick={onOpenBriefing}
-            className="hidden items-center gap-1 rounded-full bg-[var(--bg-surface)] px-2.5 py-1 text-[10.5px] transition-colors hover:bg-[var(--bg-surface-2)] lg:flex"
-            title="Xem Bản đồ PR (tổng quan 10 giây)"
-          >
-            <MapIcon className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
-            <span className="whitespace-nowrap font-mono font-semibold text-[var(--text-primary)] tabular-nums">
-              {summary.totalFiles} file
-            </span>
-            <span className="text-[var(--text-muted)]">→</span>
-            <span className="whitespace-nowrap font-mono font-semibold text-violet-700 tabular-nums dark:text-violet-300">
-              {totalReviewableUnits} nhóm
-            </span>
-            {summary.noiseFilesCollapsed > 0 && (
-              <>
-                <span className="text-[var(--text-muted)]">·</span>
-                <span className="whitespace-nowrap font-mono text-cyan-700 tabular-nums dark:text-cyan-300">
-                  {summary.noiseFilesCollapsed} nhiễu
-                </span>
-              </>
-            )}
-          </button>
-
-          {/* Compact Live Review Progress Bar */}
-          <div
-            className="hidden items-center gap-2 rounded-full bg-[var(--bg-surface)] px-2.5 py-1 text-[10.5px] md:flex"
-            title={`Đã đánh dấu xem ${reviewedCount}/${totalReviewableUnits} nhóm · Đã xử lý ${resolvedFindingsCount}/${totalFindingsCount} lỗi (${triagePercent}%)`}
-          >
-            <span className="whitespace-nowrap font-mono font-medium text-[var(--text-secondary)] tabular-nums">
-              {reviewedCount}/{totalReviewableUnits} đã xem
-            </span>
-            <span className="text-[var(--text-muted)]">·</span>
-            <div className="flex items-center gap-1.5">
-              <div className="h-1.5 w-11 overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
-                <div
-                  className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-                  style={{ width: `${triagePercent}%` }}
-                />
+              <div className="hidden leading-tight 2xl:block">
+                <div className={`text-[10px] font-semibold ${scoreStyle.text}`}>
+                  {scoreStyle.label}
+                </div>
+                <div className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                  <span className="text-emerald-700 dark:text-emerald-400">
+                    +{summary.totalAdditions}
+                  </span>{' '}
+                  <span className="text-rose-700 dark:text-rose-400">
+                    -{summary.totalDeletions}
+                  </span>
+                </div>
               </div>
-              <span className="whitespace-nowrap font-mono font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
-                {triagePercent}%
-              </span>
             </div>
-          </div>
 
-          {/* Incremental Re-Review Delta Pill */}
-          {deltaSummary && (
-            <div
-              className="hidden items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 font-mono text-[10px] font-medium tabular-nums xl:flex"
-              title={`So sánh với phiên trước: Đã sửa ${deltaSummary.fixed}, Còn lại ${deltaSummary.persisted}, Mới thêm ${deltaSummary.added}${
-                deltaSummary.carriedOverDismissed > 0
-                  ? `, Tự giữ ${deltaSummary.carriedOverDismissed} mục đã bỏ qua`
-                  : ''
-              }`}
+            {/* Compact Clickable Briefing Pill -> Opens Bản đồ PR (PrBriefingModal) */}
+            <button
+              type="button"
+              onClick={onOpenBriefing}
+              className="hidden items-center gap-1 rounded-full bg-[var(--bg-surface)] px-2.5 py-1 text-[10.5px] transition-colors hover:bg-[var(--bg-surface-2)] sm:flex"
+              title={briefingTooltip}
             >
-              <span className="text-emerald-700 dark:text-emerald-300">
-                ✓ Sửa {deltaSummary.fixed}
+              <MapIcon className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
+              <span className="whitespace-nowrap font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                {summary.totalFiles}
+              </span>
+              <span className="text-[var(--text-muted)]">→</span>
+              <span className="whitespace-nowrap font-mono font-semibold text-violet-700 tabular-nums dark:text-violet-300">
+                {totalReviewableUnits} nhóm
+              </span>
+            </button>
+
+            {/* Compact Live Review Progress Pill */}
+            <div
+              className="hidden items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 py-1 text-[10.5px] md:flex"
+              title={`Đã đánh dấu xem ${reviewedCount}/${totalReviewableUnits} nhóm · Đã xử lý ${resolvedFindingsCount}/${totalFindingsCount} lỗi (${triagePercent}%)`}
+            >
+              <span className="whitespace-nowrap font-mono font-medium text-[var(--text-secondary)] tabular-nums">
+                {reviewedCount}/{totalReviewableUnits}
               </span>
               <span className="text-[var(--text-muted)]">·</span>
-              <span className="text-[var(--text-secondary)]">
-                Còn {deltaSummary.persisted}
-              </span>
-              <span className="text-[var(--text-muted)]">·</span>
-              <span className="text-amber-700 dark:text-amber-300">
-                +{deltaSummary.added} mới
-              </span>
+              <div className="flex items-center gap-1.5">
+                <div className="h-1.5 w-10 overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
+                  <div
+                    className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${triagePercent}%` }}
+                  />
+                </div>
+                <span className="whitespace-nowrap font-mono font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
+                  {triagePercent}%
+                </span>
+              </div>
             </div>
-          )}
-        </div>
 
-        {/* Right: 5 Crisp Mutually Exclusive Filter Tabs + Unified Contextual Bulk Accept */}
-        <div className="flex shrink-0 flex-nowrap items-center gap-1">
-          {REVIEW_TABS.map((tab) => {
-            const visuals = TAB_VISUALS[tab.id];
-            const isActive = activeTab === tab.id;
-            const total = totalTabCounts[tab.id];
-            const pending = pendingTabCounts[tab.id];
-            const drained = total > 0 && pending === 0;
-
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => onChangeTab(tab.id)}
-                title={`${tab.label} (Phím ${tab.hotkey}) — ${tab.tooltip} · ${pending} chờ / ${total} tổng`}
-                className={`group flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] font-medium transition-all ${
-                  isActive
-                    ? visuals.activeClass
-                    : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+            {/* Incremental Re-Review Delta Pill (2xl+ only to keep 1280px–1440px spacious) */}
+            {deltaSummary && (
+              <div
+                className="hidden items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 font-mono text-[10px] font-medium tabular-nums 2xl:flex"
+                title={`So sánh với phiên trước: Đã sửa ${deltaSummary.fixed}, Còn lại ${deltaSummary.persisted}, Mới thêm ${deltaSummary.added}${
+                  deltaSummary.carriedOverDismissed > 0
+                    ? `, Tự giữ ${deltaSummary.carriedOverDismissed} mục đã bỏ qua`
+                    : ''
                 }`}
               >
-                {visuals.icon}
-                <span className="whitespace-nowrap">{tab.label}</span>
-                {drained ? (
-                  <span className="inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
-                    <Check className="h-2.5 w-2.5 stroke-[3]" />
-                  </span>
+                <span className="text-emerald-700 dark:text-emerald-300">
+                  ✓{deltaSummary.fixed}
+                </span>
+                <span className="text-[var(--text-muted)]">·</span>
+                <span className="text-[var(--text-secondary)]">
+                  {deltaSummary.persisted}
+                </span>
+                <span className="text-[var(--text-muted)]">·</span>
+                <span className="text-amber-700 dark:text-amber-300">
+                  +{deltaSummary.added}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Right: 5 Crisp Filter Tabs + Unified Bulk Accept + Subtle Zen Toggle */}
+          <div className="flex shrink-0 flex-nowrap items-center gap-1">
+            {REVIEW_TABS.map((tab) => {
+              const visuals = TAB_VISUALS[tab.id];
+              const isActive = activeTab === tab.id;
+              const total = totalTabCounts[tab.id];
+              const pending = pendingTabCounts[tab.id];
+              const drained = total > 0 && pending === 0;
+
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => onChangeTab(tab.id)}
+                  title={`${tab.label} (Phím ${tab.hotkey}) — ${tab.tooltip} · ${pending} chờ / ${total} tổng`}
+                  className={`group flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] font-medium transition-all ${
+                    isActive
+                      ? visuals.activeClass
+                      : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {visuals.icon}
+                  <span className="whitespace-nowrap">{tab.label}</span>
+                  {drained ? (
+                    <span className="inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                      <Check className="h-2.5 w-2.5 stroke-[3]" />
+                    </span>
+                  ) : (
+                    <span
+                      className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums ${
+                        pending === 0
+                          ? 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
+                          : isActive
+                            ? visuals.badgeClass
+                            : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {pending}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+
+            {activeTab === 'all' && pendingAstCritHighCount > 0 && (
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={onAcceptAllAstHigh}
+                title={`Chốt nhanh toàn bộ ${pendingAstCritHighCount} lỗi cứng AST 100% mức Nghiêm trọng/Cao`}
+                className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
+              >
+                <CheckCheck className="h-3.5 w-3.5" />
+                <span className="whitespace-nowrap">
+                  Chốt AST<span className="hidden xl:inline"> Crit/High</span> (
+                  {pendingAstCritHighCount})
+                </span>
+              </button>
+            )}
+
+            {activeTab !== 'all' && activeTabPending > 0 && activeTabMeta && (
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={() => onAcceptTabPending(activeTab)}
+                title={`Chốt nhanh toàn bộ ${activeTabPending} lỗi đang chờ trong tab ${activeTabMeta.shortBulkLabel}`}
+                className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
+              >
+                <CheckCheck className="h-3.5 w-3.5" />
+                <span className="whitespace-nowrap">Chốt hết tab ({activeTabPending})</span>
+              </button>
+            )}
+
+            {onToggleZenMode && (
+              <button
+                type="button"
+                onClick={onToggleZenMode}
+                aria-pressed={zenMode}
+                aria-label={zenMode ? 'Thoát chế độ tập trung Zen' : 'Chế độ tập trung Zen'}
+                title={
+                  zenMode
+                    ? 'Thoát chế độ tập trung Zen (phím Z)'
+                    : 'Chế độ tập trung Zen (phím Z)'
+                }
+                className={`ml-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                  zenMode
+                    ? 'bg-violet-500/16 text-violet-700 hover:bg-violet-500/24 dark:text-violet-300'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {zenMode ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
                 ) : (
-                  <span
-                    className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums ${
-                      pending === 0
-                        ? 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
-                        : isActive
-                          ? visuals.badgeClass
-                          : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    {pending}
-                  </span>
+                  <Maximize2 className="h-3.5 w-3.5" />
                 )}
               </button>
-            );
-          })}
-
-          {activeTab === 'all' && pendingAstCritHighCount > 0 && (
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={onAcceptAllAstHigh}
-              title={`Chốt nhanh toàn bộ ${pendingAstCritHighCount} lỗi cứng AST 100% mức Nghiêm trọng/Cao`}
-              className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
-            >
-              <CheckCheck className="h-3.5 w-3.5" />
-              <span className="whitespace-nowrap">
-                Chốt AST Crit/High ({pendingAstCritHighCount})
-              </span>
-            </button>
-          )}
-
-          {activeTab !== 'all' && activeTabPending > 0 && activeTabMeta && (
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={() => onAcceptTabPending(activeTab)}
-              title={`Chốt nhanh toàn bộ ${activeTabPending} lỗi đang chờ trong tab ${activeTabMeta.shortBulkLabel}`}
-              className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
-            >
-              <CheckCheck className="h-3.5 w-3.5" />
-              <span className="whitespace-nowrap">Chốt hết tab ({activeTabPending})</span>
-            </button>
-          )}
+            )}
+          </div>
         </div>
+
+        {/* Smart 1-Line Guided Priority Strip (Hidden in Zen Mode or once dismissed for this run) */}
+        {showPriorityStrip && (
+          <div className="flex h-8 shrink-0 items-center justify-between gap-2 bg-[var(--bg-surface)]/75 px-3.5">
+            <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
+              <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                <Sparkles className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
+                <span className="whitespace-nowrap">Ưu tiên trước:</span>
+              </span>
+
+              {externalBlastCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onOpenArchitectureGraph?.()}
+                  title="Mở Sơ đồ Kiến trúc & Blast Radius để xem các file ngoài PR bị ảnh hưởng"
+                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-rose-500/13 px-2.5 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:bg-rose-500/16 dark:text-rose-300 dark:hover:bg-rose-500/24"
+                >
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span className="whitespace-nowrap tabular-nums">
+                    {externalBlastCount} file ngoài PR bị ảnh hưởng
+                  </span>
+                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
+                </button>
+              )}
+
+              {brokenSelectorCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onOpenVerificationStudio?.('self-healing')}
+                  title="Mở Tự chữa Selector (Autify) để xem & vá nhanh selector E2E bị gãy"
+                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-amber-500/14 px-2.5 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/22 dark:bg-amber-500/16 dark:text-amber-300 dark:hover:bg-amber-500/24"
+                >
+                  <Sparkles className="h-3 w-3 shrink-0" />
+                  <span className="whitespace-nowrap tabular-nums">
+                    {brokenSelectorCount} selector E2E bị gãy
+                  </span>
+                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
+                </button>
+              )}
+
+              {circularCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onOpenArchitectureGraph?.()}
+                  title="Mở Sơ đồ Kiến trúc để soi các vòng lặp phụ thuộc (Circular Dependency)"
+                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-rose-500/13 px-2.5 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:bg-rose-500/16 dark:text-rose-300 dark:hover:bg-rose-500/24"
+                >
+                  <RotateCw className="h-3 w-3 shrink-0" />
+                  <span className="whitespace-nowrap tabular-nums">
+                    {circularCount} vòng lặp Circular
+                  </span>
+                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setPriorityDismissed(true)}
+              title="Ẩn thanh gợi ý ưu tiên cho PR này"
+              aria-label="Ẩn thanh gợi ý ưu tiên"
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
       </div>
     );
   }

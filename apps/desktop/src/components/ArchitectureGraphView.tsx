@@ -153,6 +153,12 @@ const RISK_HEX: Record<RiskTier, string> = {
   noise: '#64748b'
 };
 
+const ARCH_RISK_ISSUE_CODES = new Set<string>([
+  'CIRCULAR_DEPENDENCY',
+  'CROSS_FEATURE_COUPLING',
+  'HIGH_FANOUT_HUB'
+]);
+
 interface SequenceRoleMeta {
   label: string;
   accentHex: string;
@@ -949,16 +955,21 @@ export function buildFallbackArchifyBundle(
     baMermaid.push(`  ${bId} ${arrow} ${aId}`);
   }
 
-  // 3. Deterministic Layout Validation
+  // 3. Deterministic Layout Clarity Validation (aligned with engine validateDiagramLayout)
   const laneIndexMap = new Map<ArchitectureGraphLane, number>(
     LANE_ORDER.map((l, idx) => [l, idx])
   );
+  const outDegree = new Map<string, number>();
   let multiLaneSpanEdges = 0;
   let longBlastPills = 0;
   for (const e of archGraph.edges) {
     const s = nodeById.get(e.source);
     const t = nodeById.get(e.target);
     if (!s || !t) continue;
+    outDegree.set(e.source, (outDegree.get(e.source) ?? 0) + 1);
+    if (e.bidirectional) {
+      outDegree.set(e.target, (outDegree.get(e.target) ?? 0) + 1);
+    }
     const span = Math.abs((laneIndexMap.get(t.lane) ?? 0) - (laneIndexMap.get(s.lane) ?? 0));
     if (span > 1) {
       multiLaneSpanEdges++;
@@ -973,34 +984,86 @@ export function buildFallbackArchifyBundle(
   const labelOverlapCount = 0;
   const issues: ArchifyValidationIssue[] = [];
 
+  // PR architectural insights (kept visible for reviewers, do NOT deduct from Layout Clarity score)
+  const circularEdges = archGraph.edges.filter((e) => e.kind === 'circular');
+  if (circularEdges.length > 0) {
+    const samplePairs = circularEdges
+      .slice(0, 3)
+      .map((e) => `${nodeById.get(e.source)?.label ?? e.source} ⇄ ${nodeById.get(e.target)?.label ?? e.target}`)
+      .join(', ');
+    issues.push({
+      code: 'CIRCULAR_DEPENDENCY',
+      severity: 'warning',
+      message: `Phát hiện ${circularEdges.length} vòng lặp phụ thuộc (Circular): ${samplePairs}${circularEdges.length > 3 ? '…' : ''}.`
+    });
+  }
+
+  const hubNodes = archGraph.nodes
+    .map((node) => ({ node, out: outDegree.get(node.id) ?? 0 }))
+    .filter((entry) => entry.out > 6)
+    .sort((a, b) => b.out - a.out || a.node.label.localeCompare(b.node.label));
+  for (const hub of hubNodes.slice(0, 4)) {
+    issues.push({
+      code: 'HIGH_FANOUT_HUB',
+      severity: 'warning',
+      message: `Node hub "${hub.node.label}" có ${hub.out} cạnh đi ra (> 6) — dễ tạo nút thắt phụ thuộc; nên bật bộ lọc hoặc tách trách nhiệm.`
+    });
+  }
+
+  if (archGraph.stats.crossFeatureEdgeCount > 0) {
+    issues.push({
+      code: 'CROSS_FEATURE_COUPLING',
+      severity: 'warning',
+      message: `Có ${archGraph.stats.crossFeatureEdgeCount} cạnh import chéo giữa các feature — nên đưa contract dùng chung về shared/.`
+    });
+  }
+
+  // Layout-resolved & actual layout clarity checks
   if (longBlastPills > 0) {
     issues.push({
-      code: 'GUTTER_PILL_ROUTING',
+      code: 'CROSS_LANE_BLAST_RADIUS',
       severity: 'info',
-      message: `${longBlastPills} nhãn Blast Radius xuyên swimlane đã được định vị vào khe trống (gutter) trước node đích để không che thẻ.`,
+      message: `Có ${longBlastPills} cạnh Blast Radius vượt nhiều làn; pill nhãn đã được neo vào rãnh trống sát đích để tránh đè lên thẻ trung gian.`,
       resolvedByLayout: true
     });
   }
   if (archGraph.stats.omittedPrUnits > 0) {
     issues.push({
-      code: 'NODE_DENSITY_CAP',
+      code: 'OMITTED_LOW_RISK_UNITS',
       severity: 'info',
-      message: `Đã tự động gộp ${archGraph.stats.omittedPrUnits} unit rủi ro thấp để giữ mật độ sơ đồ tối ưu.`,
+      message: `Đã tự động ẩn ${archGraph.stats.omittedPrUnits} đơn vị rủi ro thấp để giữ mật độ sơ đồ rõ nét.`,
       resolvedByLayout: true
     });
   }
-  if (edgeCrossingsEstimate > 5) {
+
+  const extremeCrossingExcess = Math.max(
+    0,
+    edgeCrossingsEstimate - Math.max(35, Math.round(archGraph.edges.length * 1.4))
+  );
+  const extremeCrossingPenalty =
+    extremeCrossingExcess > 0
+      ? Math.min(20, Math.round(Math.log2(1 + extremeCrossingExcess) * 2.8))
+      : 0;
+  const baseCrossingPenalty =
+    edgeCrossingsEstimate === 0
+      ? 0
+      : Math.min(6, Math.round(Math.log2(1 + edgeCrossingsEstimate) * 1.1));
+  const crossingPenalty = baseCrossingPenalty + extremeCrossingPenalty;
+
+  if (edgeCrossingsEstimate >= 4) {
     issues.push({
-      code: 'CROSS_LANE_DENSITY',
-      severity: 'warning',
-      message: `Có khoảng ${edgeCrossingsEstimate} giao cắt cạnh xuyên tầng — nên bật "Dò chuỗi đầy đủ" để soi từng tuyến.`,
+      code: 'EDGE_CROSSINGS',
+      severity: extremeCrossingPenalty > 0 ? 'warning' : 'info',
+      message: `Ước tính ${edgeCrossingsEstimate} điểm giao cắt cạnh xuyên làn; nhấn vào bất kỳ node nào để kích hoạt Click-to-Trace cô lập luồng.`,
       resolvedByLayout: false
     });
   }
 
+  const overlapPenalty = Math.min(28, labelOverlapCount * 7);
+  const densityPenalty = Math.min(6, Math.max(0, Math.floor((archGraph.nodes.length - 44) / 2)));
   const score = Math.max(
-    68,
-    Math.min(100, 100 - Math.min(18, edgeCrossingsEstimate * 2) - labelOverlapCount * 6)
+    0,
+    Math.min(100, Math.round(100 - crossingPenalty - overlapPenalty - densityPenalty))
   );
 
   return {
@@ -1020,7 +1083,7 @@ export function buildFallbackArchifyBundle(
       mermaid: baMermaid.join('\n')
     },
     validation: {
-      valid: score >= 75,
+      valid: score >= 70,
       score,
       edgeCrossingsEstimate,
       labelOverlapCount,
@@ -1786,6 +1849,18 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       (a, b) => edgePriority(a.kind) - edgePriority(b.kind)
     );
 
+    // Count multi-lane blast-radius edges per target so gutter pills stagger cleanly without stacking
+    const gutterTargetTotals = new Map<string, number>();
+    const gutterTargetSeen = new Map<string, number>();
+    for (const edge of sortedEdges) {
+      const src = nodePosMap.get(edge.source);
+      const tgt = nodePosMap.get(edge.target);
+      if (!src || !tgt) continue;
+      if (edge.kind === 'blast-radius' && Math.abs(tgt.laneIndex - src.laneIndex) > 1) {
+        gutterTargetTotals.set(edge.target, (gutterTargetTotals.get(edge.target) ?? 0) + 1);
+      }
+    }
+
     for (const edge of sortedEdges) {
       const src = nodePosMap.get(edge.source);
       const tgt = nodePosMap.get(edge.target);
@@ -1845,17 +1920,26 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
       const path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
       // Place long cross-lane blast-radius pills cleanly inside the open gutter before target node
-      // so they NEVER overlap intermediate swimlane cards!
+      // with vertical staggering so they NEVER overlap intermediate swimlane cards or sibling pills!
       const spansMultipleLanes = Math.abs(tgt.laneIndex - src.laneIndex) > 1;
-      const t = edge.kind === 'blast-radius' && spansMultipleLanes ? 0.91 : 0.5;
+      const isGutterPlaced = edge.kind === 'blast-radius' && spansMultipleLanes;
+      const t = isGutterPlaced ? 0.91 : 0.5;
       const mt = 1 - t;
       const bezierX =
         mt * mt * mt * x1 + 3 * mt * mt * t * cx1 + 3 * mt * t * t * cx2 + t * t * t * x2;
       const bezierY =
         mt * mt * mt * y1 + 3 * mt * mt * t * cy1 + 3 * mt * t * t * cy2 + t * t * t * y2;
-      const labelX =
-        edge.kind === 'blast-radius' && spansMultipleLanes ? x2 - 34 : bezierX;
-      const labelY = bezierY;
+      let gutterStaggerY = 0;
+      if (isGutterPlaced) {
+        const totalInGutter = gutterTargetTotals.get(edge.target) ?? 1;
+        const idxInGutter = gutterTargetSeen.get(edge.target) ?? 0;
+        gutterTargetSeen.set(edge.target, idxInGutter + 1);
+        if (totalInGutter > 1) {
+          gutterStaggerY = (idxInGutter - (totalInGutter - 1) / 2) * 22;
+        }
+      }
+      const labelX = isGutterPlaced ? x2 - 34 : bezierX;
+      const labelY = isGutterPlaced ? tgt.y + NODE_H / 2 + gutterStaggerY : bezierY;
 
       const isBrokenBlast = edge.kind === 'blast-radius' && Boolean(edge.diagnosticCode);
       let pillText: string | null = null;
@@ -2596,108 +2680,168 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
         {/* Right Side: Archify Layout Quality Badge + 1-Click Export Toolbar */}
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* Archify Layout Validator Quality Pill & Popover */}
-          {validation && (
-            <div ref={validationPopoverRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setValidationOpen((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-mono text-[11px] font-bold transition-all tabular-nums ${
-                  validation.score >= 80
-                    ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
-                    : 'bg-amber-500/16 text-amber-700 hover:bg-amber-500/24 dark:text-amber-300'
-                }`}
-                title="Xem báo cáo kiểm định bố cục Archify"
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span>✓ Archify {validation.score}/100</span>
-              </button>
+          {/* Archify Layout Clarity Pill & Popover */}
+          {validation && (() => {
+            const layoutIssues = validation.issues.filter(
+              (issue) => !ARCH_RISK_ISSUE_CODES.has(issue.code)
+            );
+            const archRiskIssues = validation.issues.filter((issue) =>
+              ARCH_RISK_ISSUE_CODES.has(issue.code)
+            );
+            return (
+              <div ref={validationPopoverRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setValidationOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-mono text-[11px] font-bold transition-all tabular-nums ${
+                    validation.score >= 80
+                      ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
+                      : 'bg-amber-500/16 text-amber-700 hover:bg-amber-500/24 dark:text-amber-300'
+                  }`}
+                  title="Xem báo cáo Độ sạch bố cục Archify (Layout Clarity)"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>✓ Archify {validation.score}/100</span>
+                </button>
 
-              {validationOpen && (
-                <div className="prism-modal animate-fade-slide-up absolute right-0 top-full z-30 mt-2 w-80 rounded-2xl p-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                      <ShieldCheck
-                        className={`h-4 w-4 ${
-                          validation.score >= 80
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-amber-600 dark:text-amber-400'
-                        }`}
-                      />
-                      <span>Archify Layout Validator</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setValidationOpen(false)}
-                      className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  {/* Deterministic Metrics */}
-                  <div className="mt-2.5 grid grid-cols-2 gap-2">
-                    <div className="rounded-xl bg-[var(--bg-surface)]/85 px-2.5 py-2">
-                      <div className="text-[10px] text-[var(--text-muted)]">Giao cắt ước tính</div>
-                      <div className="mt-0.5 font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">
-                        {validation.edgeCrossingsEstimate}
-                      </div>
-                    </div>
-                    <div className="rounded-xl bg-[var(--bg-surface)]/85 px-2.5 py-2">
-                      <div className="text-[10px] text-[var(--text-muted)]">Chồng nhãn (Overlap)</div>
-                      <div
-                        className={`mt-0.5 font-mono text-sm font-bold tabular-nums ${
-                          validation.labelOverlapCount === 0
-                            ? 'text-emerald-700 dark:text-emerald-300'
-                            : 'text-amber-700 dark:text-amber-300'
-                        }`}
-                      >
-                        {validation.labelOverlapCount}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Issues list */}
-                  <div className="mt-2.5 space-y-1.5">
-                    {validation.issues.length === 0 ? (
-                      <div className="flex items-start gap-2 rounded-xl bg-emerald-500/12 p-2.5 text-[11px] text-emerald-700 dark:text-emerald-300">
-                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <span>
-                          Không phát hiện vấn đề bố cục — tất cả swimlane và nhãn đều tách bạch rõ ràng.
-                        </span>
-                      </div>
-                    ) : (
-                      validation.issues.map((issue, idx) => (
-                        <div
-                          key={`${issue.code}-${idx}`}
-                          className="rounded-xl bg-[var(--bg-surface)]/85 p-2.5 text-[11px]"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold text-[var(--text-secondary)]">
-                              {issue.severity === 'warning' ? (
-                                <AlertTriangle className="h-3 w-3 text-amber-600 dark:text-amber-400" />
-                              ) : (
-                                <Info className="h-3 w-3 text-sky-600 dark:text-sky-400" />
-                              )}
-                              {issue.code}
-                            </span>
-                            {issue.resolvedByLayout && (
-                              <span className="rounded-full bg-emerald-500/16 px-2 py-0.5 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
-                                Đã tự căn chỉnh
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">
-                            {issue.message}
-                          </p>
+                {validationOpen && (
+                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-full z-30 mt-2 w-[340px] rounded-2xl p-3.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                          <ShieldCheck
+                            className={`h-4 w-4 shrink-0 ${
+                              validation.score >= 80
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          />
+                          <span>Độ sạch bố cục Archify</span>
                         </div>
-                      ))
-                    )}
+                        <div className="mt-0.5 pl-5.5 text-[10.5px] text-[var(--text-muted)]">
+                          Layout Clarity ·{' '}
+                          <span
+                            className={`font-mono font-bold tabular-nums ${
+                              validation.score >= 80
+                                ? 'text-emerald-700 dark:text-emerald-300'
+                                : 'text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {validation.score}/100
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setValidationOpen(false)}
+                        className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    {/* Deterministic Layout Metrics */}
+                    <div className="mt-2.5 grid grid-cols-2 gap-2">
+                      <div className="rounded-xl bg-[var(--bg-surface)]/85 px-2.5 py-2">
+                        <div className="text-[10px] text-[var(--text-muted)]">Giao cắt ước tính</div>
+                        <div className="mt-0.5 font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">
+                          {validation.edgeCrossingsEstimate}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-[var(--bg-surface)]/85 px-2.5 py-2">
+                        <div className="text-[10px] text-[var(--text-muted)]">Chồng nhãn (Overlap)</div>
+                        <div
+                          className={`mt-0.5 font-mono text-sm font-bold tabular-nums ${
+                            validation.labelOverlapCount === 0
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          {validation.labelOverlapCount}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Layout Clarity Status & Issues */}
+                    <div className="mt-3 max-h-72 space-y-2.5 overflow-y-auto pr-0.5">
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                          Kiểm định bố cục sơ đồ
+                        </div>
+                        {layoutIssues.length === 0 ? (
+                          <div className="flex items-start gap-2 rounded-xl bg-emerald-500/12 p-2.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              Bố cục sạch rõ — tất cả swimlane và nhãn cạnh đều tách bạch, không chồng chéo.
+                            </span>
+                          </div>
+                        ) : (
+                          layoutIssues.map((issue, idx) => (
+                            <div
+                              key={`layout-${issue.code}-${idx}`}
+                              className="rounded-xl bg-[var(--bg-surface)]/85 p-2.5 text-[11px]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold text-[var(--text-secondary)]">
+                                  {issue.severity === 'warning' ? (
+                                    <AlertTriangle className="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                                  ) : (
+                                    <Info className="h-3 w-3 text-sky-600 dark:text-sky-400" />
+                                  )}
+                                  {issue.code}
+                                </span>
+                                {issue.resolvedByLayout && (
+                                  <span className="rounded-full bg-emerald-500/16 px-2 py-0.5 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                    Đã tự căn chỉnh
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">
+                                {issue.message}
+                              </p>
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      {/* PR Architectural Risk Notes (distinct from Layout Clarity score) */}
+                      {archRiskIssues.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+                              Lưu ý kiến trúc PR ({archRiskIssues.length})
+                            </span>
+                            <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[9.5px] font-medium text-[var(--text-muted)]">
+                              Không trừ điểm bố cục
+                            </span>
+                          </div>
+                          {archRiskIssues.map((issue, idx) => (
+                            <div
+                              key={`arch-${issue.code}-${idx}`}
+                              className="rounded-xl bg-amber-500/10 p-2.5 text-[11px]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                                  <AlertTriangle className="h-3 w-3" />
+                                  {issue.code}
+                                </span>
+                                <span className="rounded-full bg-amber-500/16 px-2 py-0.5 text-[9.5px] font-semibold text-amber-700 dark:text-amber-300">
+                                  Rủi ro PR
+                                </span>
+                              </div>
+                              <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">
+                                {issue.message}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
-            </div>
-          )}
+                )}
+              </div>
+            );
+          })()}
 
           {/* Export HTML */}
           <button

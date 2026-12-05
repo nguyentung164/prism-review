@@ -19,6 +19,7 @@ const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
   },
   { keys: ['O'], label: 'Mở lỗi / file hiện tại trong Editor (Cursor / VS Code / Zed)' },
   { keys: ['[', ']'], label: 'Thu gọn / Mở rộng danh sách bên trái & Inspector bên phải' },
+  { keys: ['Z'], label: 'Bật / tắt Chế độ tập trung Zen (đọc diff toàn màn hình)' },
   { keys: ['1', '–', '5'], label: 'Chuyển nhanh 5 tab lọc (Tất cả → AI & Thủ công)' },
   { keys: ['⌘', 'K'], label: 'Mở bảng lệnh nhanh & nhảy tới bất kỳ Unit nào' },
   { keys: ['⌘', '⇧', 'F'], label: 'Tìm kiếm trực tiếp nội dung code trong toàn bộ Diff PR' },

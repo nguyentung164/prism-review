@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState
 } from 'react';
+import { Minimize2 } from 'lucide-react';
 import type {
   AngularUnit,
   AppliedLocalPatchSummary,
@@ -284,6 +285,13 @@ export const App: React.FC = () => {
   // Collapsible & Drag-Resizable Panes
   const [showSidebar, setShowSidebar] = useState(true);
   const [showInspector, setShowInspector] = useState(true);
+  const [zenMode, setZenMode] = useState(false);
+  const preZenPanesRef = useRef<{ sidebar: boolean; inspector: boolean }>({
+    sidebar: true,
+    inspector: true
+  });
+  const zenModeRef = useRef(false);
+  zenModeRef.current = zenMode;
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('drift');
   const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
     loadNumberSetting(SIDEBAR_WIDTH_KEY, 296, 220, 460)
@@ -321,6 +329,10 @@ export const App: React.FC = () => {
   const [verificationInitialTab, setVerificationInitialTab] =
     useState<VerificationStudioTab>('e2e');
   const [verificationMounted, setVerificationMounted] = useState(false);
+  const [brokenSelectorCount, setBrokenSelectorCount] = useState(0);
+  const [selfHealingSyncSeq, setSelfHealingSyncSeq] = useState(0);
+  const prevVerificationOpenRef = useRef(false);
+  const lastSelfHealingRunIdRef = useRef<string | null>(null);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -706,6 +718,53 @@ export const App: React.FC = () => {
   // Debounced (300ms) localStorage persistence keyed on activeRunId — NEVER triggered by finding updates!
   const activeRunId = activeRun?.id ?? null;
   const activeRunStatus = activeRun?.status ?? null;
+  const activeRunReadyForSelfHealing = Boolean(
+    activeRun &&
+      (activeRun.status === 'completed' ||
+        activeRun.status === 'paused-rate-limit' ||
+        activeRun.units.length > 0)
+  );
+
+  // Re-sync proactive self-healing badge when Verification Studio closes (e.g., after patching selectors)
+  useEffect(() => {
+    if (prevVerificationOpenRef.current && !verificationOpen) {
+      setSelfHealingSyncSeq((s) => s + 1);
+    }
+    prevVerificationOpenRef.current = verificationOpen;
+  }, [verificationOpen]);
+
+  // Proactive background self-healing detection for broken E2E selectors
+  useEffect(() => {
+    if (!activeRunId) {
+      lastSelfHealingRunIdRef.current = null;
+      setBrokenSelectorCount(0);
+      return;
+    }
+    if (lastSelfHealingRunIdRef.current !== activeRunId) {
+      lastSelfHealingRunIdRef.current = activeRunId;
+      setBrokenSelectorCount(0);
+    }
+    if (!activeRunReadyForSelfHealing) return;
+
+    let cancelled = false;
+    void apiClient
+      .analyzeSelfHealing(activeRunId)
+      .then((res) => {
+        if (cancelled) return;
+        const nextCount =
+          typeof res.brokenSelectorsFound === 'number'
+            ? res.brokenSelectorsFound
+            : res.proposals.length;
+        setBrokenSelectorCount(Math.max(0, nextCount));
+      })
+      .catch(() => {
+        // Silent background check — never show error toast
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRunId, activeRunStatus, activeRunReadyForSelfHealing, selfHealingSyncSeq]);
   useEffect(() => {
     if (!activeRunId || activeRunStatus === 'running') return;
     const timer = window.setTimeout(() => {
@@ -1173,6 +1232,14 @@ export const App: React.FC = () => {
     setScanProgress(null);
     setDismissedRunningOverlay(false);
     setVerificationOpen(false);
+    setBrokenSelectorCount(0);
+    lastSelfHealingRunIdRef.current = null;
+    if (zenModeRef.current) {
+      const prev = preZenPanesRef.current;
+      setShowSidebar(prev.sidebar || !prev.inspector);
+      setShowInspector(prev.inspector);
+    }
+    setZenMode(false);
     setLiveWatchActive(false);
     setLiveWatchRefreshing(false);
     setLiveWatchResolvedDelta(0);
@@ -1224,6 +1291,14 @@ export const App: React.FC = () => {
     setScanProgress(null);
     setDismissedRunningOverlay(false);
     setVerificationOpen(false);
+    setBrokenSelectorCount(0);
+    lastSelfHealingRunIdRef.current = null;
+    if (zenModeRef.current) {
+      const prev = preZenPanesRef.current;
+      setShowSidebar(prev.sidebar || !prev.inspector);
+      setShowInspector(prev.inspector);
+    }
+    setZenMode(false);
     setLiveWatchActive(false);
     setLiveWatchRefreshing(false);
     setLiveWatchResolvedDelta(0);
@@ -2221,6 +2296,30 @@ export const App: React.FC = () => {
     setShowInspector((v) => !v);
   }, []);
 
+  const handleToggleZenMode = useCallback(() => {
+    if (!zenMode) {
+      preZenPanesRef.current = {
+        sidebar: showSidebar,
+        inspector: showInspector
+      };
+      setShowSidebar(false);
+      setShowInspector(false);
+      setZenMode(true);
+    } else {
+      const prev = preZenPanesRef.current;
+      setShowSidebar(prev.sidebar || !prev.inspector);
+      setShowInspector(prev.inspector);
+      setZenMode(false);
+    }
+  }, [zenMode, showSidebar, showInspector]);
+
+  // Auto-exit Zen mode when the user manually re-opens Sidebar or Inspector
+  useEffect(() => {
+    if (zenMode && (showSidebar || showInspector)) {
+      setZenMode(false);
+    }
+  }, [zenMode, showSidebar, showInspector]);
+
   const handleToggleOnlyWithFindings = useCallback(() => {
     setOnlyWithFindings((v) => !v);
   }, []);
@@ -2282,21 +2381,31 @@ export const App: React.FC = () => {
     [notify]
   );
 
-  const graphAlertCount = useMemo(() => {
-    if (!activeRun) return 0;
-    if (activeRun.architectureGraph) {
-      return (
-        activeRun.architectureGraph.stats.externalImpactCount +
-        activeRun.architectureGraph.stats.circularEdgeCount
-      );
+  const { externalBlastCount, circularCount, graphAlertCount } = useMemo(() => {
+    if (!activeRun) {
+      return { externalBlastCount: 0, circularCount: 0, graphAlertCount: 0 };
     }
-    const extFiles = new Set<string>();
-    for (const u of activeRun.units) {
-      for (const c of u.blastRadius) {
-        if (!c.inPr) extFiles.add(c.filePath);
-      }
-    }
-    return extFiles.size;
+    const extCount =
+      activeRun.architectureGraph?.stats.externalImpactCount ??
+      (() => {
+        const extFiles = new Set<string>();
+        for (const u of activeRun.units) {
+          for (const c of u.blastRadius) {
+            if (!c.inPr) extFiles.add(c.filePath);
+          }
+        }
+        return extFiles.size;
+      })();
+
+    const circCount =
+      activeRun.architectureGraph?.stats.circularEdgeCount ??
+      activeRun.findings.filter((f) => f.ruleId === 'hygiene-circular-dependency').length;
+
+    return {
+      externalBlastCount: extCount,
+      circularCount: circCount,
+      graphAlertCount: extCount + circCount
+    };
   }, [activeRun]);
 
   // WOW #1: Safe Undo for applied local file patches
@@ -2635,7 +2744,7 @@ export const App: React.FC = () => {
     };
   }, [watchRepoPath, notify, refreshRuns]);
 
-  // Global keyboard shortcuts (⌘K, ⌘⇧F, ?, 1-5, j/k, n/p, a/d, v, c, g, t, o, [, ], Esc)
+  // Global keyboard shortcuts (⌘K, ⌘⇧F, ?, 1-5, j/k, n/p, a/d, v, c, g, t, o, z, [, ], Esc)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -2766,6 +2875,12 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        handleToggleZenMode();
+        return;
+      }
+
       if (e.key === '[') {
         e.preventDefault();
         setShowSidebar((v) => !v);
@@ -2808,6 +2923,7 @@ export const App: React.FC = () => {
     handleStepFinding,
     handleStepUnit,
     handleToggleUnitReviewed,
+    handleToggleZenMode,
     handleUpdateFinding,
     ruleStudioOpen,
     selectedUnitId,
@@ -2851,6 +2967,9 @@ export const App: React.FC = () => {
         onOpenArchitectureGraph={handleOpenArchitectureGraph}
         graphAlertCount={graphAlertCount}
         onOpenVerificationStudio={handleOpenVerificationStudio}
+        brokenSelectorCount={brokenSelectorCount}
+        zenMode={zenMode}
+        onToggleZenMode={handleToggleZenMode}
         liveWatchAvailable={Boolean(activeRun?.repoPath)}
         liveWatchActive={liveWatchActive}
         liveWatchRefreshing={liveWatchRefreshing}
@@ -2921,6 +3040,13 @@ export const App: React.FC = () => {
             onAcceptAllAstHigh={handleAcceptAllAstHigh}
             onAcceptTabPending={handleAcceptTabPending}
             batchBusy={batchBusy}
+            zenMode={zenMode}
+            onToggleZenMode={handleToggleZenMode}
+            onOpenArchitectureGraph={handleOpenArchitectureGraph}
+            onOpenVerificationStudio={handleOpenVerificationStudio}
+            externalBlastCount={externalBlastCount}
+            circularCount={circularCount}
+            brokenSelectorCount={brokenSelectorCount}
           />
 
           {/* 3-Pane Resizable Review Cockpit */}
@@ -3047,6 +3173,19 @@ export const App: React.FC = () => {
               </>
             )}
           </div>
+
+          {/* Floating Borderless Zen Mode Exit Pill */}
+          {zenMode && (
+            <button
+              type="button"
+              onClick={handleToggleZenMode}
+              className="fixed bottom-3 left-3 z-30 flex items-center gap-1.5 rounded-full bg-[var(--bg-elevated)]/90 px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-md backdrop-blur-md transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+              title="Khôi phục Sidebar & Inspector (Phím Z)"
+            >
+              <Minimize2 className="h-3 w-3 shrink-0" />
+              <span>Thoát chế độ Zen (Z)</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -3118,6 +3257,8 @@ export const App: React.FC = () => {
             onToggleInspector={handleToggleInspector}
             onToggleDiffViewMode={handleToggleDiffViewMode}
             onToggleFocusMode={handleToggleFocusMode}
+            zenMode={zenMode}
+            onToggleZenMode={handleToggleZenMode}
             onGoHome={handleGoHome}
           />
         )}

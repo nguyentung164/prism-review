@@ -11,6 +11,8 @@ import {
   HelpCircle,
   Home,
   Map as MapIcon,
+  Maximize2,
+  Minimize2,
   Moon,
   Network,
   PanelLeft,
@@ -60,6 +62,8 @@ interface CommandPaletteProps {
   onToggleInspector: () => void;
   onToggleDiffViewMode: () => void;
   onToggleFocusMode: () => void;
+  zenMode?: boolean;
+  onToggleZenMode?: () => void;
   onGoHome: () => void;
   onOpenArchitectureGraph?: () => void;
   onOpenVerificationStudio?: (tab?: VerificationStudioTab) => void;
@@ -106,6 +110,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onToggleInspector,
   onToggleDiffViewMode,
   onToggleFocusMode,
+  zenMode = false,
+  onToggleZenMode,
   onGoHome,
   onOpenArchitectureGraph,
   onOpenVerificationStudio,
@@ -337,6 +343,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           icon: <Filter className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
           run: onToggleFocusMode
         },
+        ...(onToggleZenMode
+          ? [
+              {
+                id: 'act-zen-mode',
+                group: 'Hành động nhanh',
+                label: 'Bật / Tắt Chế độ tập trung Zen (Z)',
+                hint: zenMode ? 'Đang bật · Phím Z' : 'Phím Z',
+                icon: zenMode ? (
+                  <Minimize2 className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+                ),
+                run: onToggleZenMode
+              }
+            ]
+          : []),
         {
           id: 'act-sidebar',
           group: 'Hành động nhanh',
@@ -418,6 +440,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onToggleInspector,
     onToggleDiffViewMode,
     onToggleFocusMode,
+    zenMode,
+    onToggleZenMode,
     onGoHome,
     onOpenArchitectureGraph,
     onOpenVerificationStudio,

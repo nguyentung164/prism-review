@@ -214,8 +214,13 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = ({
                 >
                   {shortRolePill(file.role, file.path)}
                 </span>
-                <span className="max-w-[200px] truncate font-mono text-[11px]">
-                  {fileBasename(file.path)}
+                <span
+                  className="max-w-[165px] truncate font-mono text-[11px]"
+                  title={file.path}
+                >
+                  {unit.kind === 'component-triplet' && fileBasename(file.path).includes('.component.')
+                    ? `component.${fileBasename(file.path).split('.component.')[1]}`
+                    : fileBasename(file.path)}
                 </span>
                 <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                   <span className="text-emerald-400/90">+{file.additions}</span>
@@ -667,7 +672,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = ({
               Copy
             </button>
           </div>
-          <pre className="overflow-x-auto p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
+          <pre className="whitespace-pre-wrap break-words p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
             {finding.suggestion}
           </pre>
         </div>

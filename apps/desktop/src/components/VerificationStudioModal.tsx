@@ -972,6 +972,39 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       </button>
                     </div>
 
+                    {/* Clear 1-line mode explanation: PR Sandbox vs Live Dev Server */}
+                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          devServerUrl.trim() ? 'bg-emerald-500' : 'bg-sky-400'
+                        }`}
+                      />
+                      {devServerUrl.trim() ? (
+                        <span>
+                          <strong className="font-semibold text-[var(--text-secondary)]">
+                            Live Server:
+                          </strong>{' '}
+                          Chromium sẽ mở trực tiếp{' '}
+                          <span className="font-mono text-[var(--text-primary)]">
+                            {devServerUrl.trim()}
+                          </span>{' '}
+                          để chạy E2E, bắt lỗi console &amp; HTTP 5xx thực tế.
+                        </span>
+                      ) : (
+                        <span>
+                          <strong className="font-semibold text-[var(--text-secondary)]">
+                            PR Sandbox:
+                          </strong>{' '}
+                          dựng nhanh từ code thay đổi trong PR để kiểm tra cấu trúc — nhập URL dev
+                          server thật (vd:{' '}
+                          <span className="font-mono text-[var(--text-secondary)]">
+                            http://localhost:4200
+                          </span>
+                          ) nếu muốn test app đang chạy.
+                        </span>
+                      )}
+                    </div>
+
                     {/* Detected Route Chips & Secondary Spec Actions */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -2189,7 +2222,23 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       {/* Main Visual Stage */}
                       <div className="rounded-2xl bg-[var(--bg-surface)] p-3.5 shadow-sm">
                         {visualMode === 'slider' && (
-                          <div className="flex flex-col gap-3">
+                          <div className="flex flex-col gap-2.5">
+                            {/* Always-Visible Orientation Header — above the fold & zero overlap with screenshot */}
+                            <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
+                              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/14 px-2.5 py-0.5 font-semibold text-amber-700 dark:text-amber-300">
+                                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                Trước PR (Baseline)
+                              </span>
+                              <span className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                                Kéo thanh giữa · {Math.round(sliderPos)}% /{' '}
+                                {100 - Math.round(sliderPos)}%
+                              </span>
+                              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/14 px-2.5 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                                Sau PR (Head)
+                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                              </span>
+                            </div>
+
                             <div
                               ref={sliderContainerRef}
                               onPointerDown={handleSliderPointerDown}
@@ -2235,16 +2284,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 >
                                   <MoveHorizontal className="h-4.5 w-4.5" />
                                 </div>
-                              </div>
-
-                              {/* Corner Tonal Badges — Bottom-anchored so they never overlap preview headers or URL bars */}
-                              <div className="pointer-events-none absolute bottom-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-full bg-slate-950/72 px-3 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur-md">
-                                <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                                Trước PR
-                              </div>
-                              <div className="pointer-events-none absolute right-3 bottom-3 z-10 inline-flex items-center gap-1.5 rounded-full bg-slate-950/72 px-3 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur-md">
-                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                                Sau PR
                               </div>
                             </div>
 

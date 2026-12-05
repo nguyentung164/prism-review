@@ -1221,9 +1221,11 @@ export const App: React.FC = () => {
       window.clearTimeout(liveWatchDebounceRef.current);
       liveWatchDebounceRef.current = null;
     }
-    if (activeRun?.id && activeRun.status === 'running') {
+    const cancelTargetId =
+      activeRun?.status === 'running' ? activeRun.id : scanProgress?.runId ?? null;
+    if (cancelTargetId) {
       try {
-        await apiClient.cancelRun(activeRun.id);
+        await apiClient.cancelRun(cancelTargetId);
       } catch {
         // ignore
       }
@@ -1234,6 +1236,10 @@ export const App: React.FC = () => {
     setVerificationOpen(false);
     setBrokenSelectorCount(0);
     lastSelfHealingRunIdRef.current = null;
+    void apiClient
+      .listRuns()
+      .then((runs) => setRecentRuns(runs))
+      .catch(() => {});
     if (zenModeRef.current) {
       const prev = preZenPanesRef.current;
       setShowSidebar(prev.sidebar || !prev.inspector);
@@ -3174,12 +3180,12 @@ export const App: React.FC = () => {
             )}
           </div>
 
-          {/* Floating Borderless Zen Mode Exit Pill */}
+          {/* Floating Borderless Zen Mode Exit Pill — bottom-right so it never overlaps left-aligned code */}
           {zenMode && (
             <button
               type="button"
               onClick={handleToggleZenMode}
-              className="fixed bottom-3 left-3 z-30 flex items-center gap-1.5 rounded-full bg-[var(--bg-elevated)]/90 px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-md backdrop-blur-md transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+              className="fixed right-4 bottom-3 z-30 flex items-center gap-1.5 rounded-full bg-[var(--bg-elevated)]/92 px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-md backdrop-blur-md transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
               title="Khôi phục Sidebar & Inspector (Phím Z)"
             >
               <Minimize2 className="h-3 w-3 shrink-0" />

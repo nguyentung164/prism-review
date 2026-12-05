@@ -899,7 +899,7 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
       const cancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel$/);
       if (method === 'POST' && cancelMatch) {
         const runId = decodeURIComponent(cancelMatch[1]);
-        const ok = pipeline.cancelRun(runId);
+        const ok = pipeline.cancelRun(runId) || db.cancelStaleRunningRun(runId);
         await replyJson(200, { ok });
         return;
       }
@@ -1461,6 +1461,12 @@ export async function startServer(
   port: number = Number(process.env.PRISM_PORT || DEFAULT_ENGINE_PORT),
   db: PrismDatabase = getDb()
 ): Promise<PrismServerHandle> {
+  const recoveredRuns = db.recoverOrphanRunningRuns();
+  if (recoveredRuns > 0) {
+    console.log(
+      `[PrismReview Engine] Recovered ${recoveredRuns} stale running session(s) from previous shutdown.`
+    );
+  }
   const { server, pipeline } = createPrismServer(db);
 
   await new Promise<void>((resolve, reject) => {

@@ -1376,6 +1376,64 @@ export class PrismDatabase {
     }
   }
 
+  /**
+   * Recover stale runs left in status='running' after an abrupt engine shutdown or restart.
+   * Runs with completed AI batch checkpoints transition to 'paused-rate-limit' (resumable);
+   * others transition cleanly to 'cancelled' so the UI never gets stuck on a dead scan overlay.
+   */
+  public recoverOrphanRunningRuns(): number {
+    const rows = this.db
+      .prepare(`SELECT id FROM review_runs WHERE status = 'running'`)
+      .all() as Array<{ id: string }>;
+    if (rows.length === 0) return 0;
+
+    const nowIso = new Date().toISOString();
+    let recovered = 0;
+
+    for (const row of rows) {
+      const run = this.getRun(row.id);
+      if (!run || run.status !== 'running') continue;
+
+      const hasCompletedCheckpoints =
+        Array.isArray(run.checkpoints) &&
+        run.checkpoints.some((cp) => cp.status === 'completed');
+
+      const updated: ReviewRun = hasCompletedCheckpoints
+        ? {
+            ...run,
+            status: 'paused-rate-limit',
+            error:
+              run.error ||
+              'Phiên quét trước bị gián đoạn khi khởi động lại Engine — bạn có thể tiếp tục từ checkpoint đã lưu.'
+          }
+        : {
+            ...run,
+            status: 'cancelled',
+            completedAt: run.completedAt ?? nowIso,
+            error: run.error || 'Phiên quét trước bị gián đoạn khi tắt ứng dụng.'
+          };
+
+      this.saveRun(updated);
+      recovered++;
+    }
+
+    return recovered;
+  }
+
+  /**
+   * Force-cancel a stale 'running' run directly in SQLite when it is no longer active in RAM.
+   */
+  public cancelStaleRunningRun(runId: string): boolean {
+    const run = this.getRun(runId);
+    if (!run || run.status !== 'running') return false;
+    this.saveRun({
+      ...run,
+      status: 'cancelled',
+      completedAt: run.completedAt ?? new Date().toISOString()
+    });
+    return true;
+  }
+
   public close(): void {
     this.runMetaCache.clear();
     this.db.close();

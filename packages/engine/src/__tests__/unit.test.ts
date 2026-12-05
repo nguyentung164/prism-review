@@ -1,7 +1,11 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_REVIEW_RULES,
-  type RepoDNA
+  type RepoDNA,
+  type ReviewRun
 } from '@prism/shared';
 import {
   parseUnifiedDiff,
@@ -9,7 +13,8 @@ import {
   detectDuplicateAssets,
   runAngularAstRules,
   computeHealthScore,
-  deduplicateFindings
+  deduplicateFindings,
+  PrismDatabase
 } from '../index.js';
 import type { Finding } from '@prism/shared';
 
@@ -172,5 +177,81 @@ describe('@prism/engine core unit checks', () => {
     const humanF: Finding = { ...mkFinding('manual-1', 'medium'), source: 'human', ruleId: 'human-review' };
     const deduped = deduplicateFindings([astF, humanF]);
     expect(deduped).toHaveLength(2);
+  });
+
+  it('recovers orphan running runs on restart and cancels stale running runs in SQLite', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-db-recover-'));
+    const db = new PrismDatabase(path.join(tmpDir, 'test.db'));
+
+    const mkRun = (id: string, withCompletedCheckpoint: boolean): ReviewRun => ({
+      id,
+      repoPath: '/tmp/repo',
+      repoName: 'repo',
+      pr: {
+        id: `pr-${id}`,
+        source: 'local-branch',
+        title: `Run ${id}`,
+        author: 'dev',
+        baseRef: 'main',
+        headRef: 'feat/test',
+        additions: 10,
+        deletions: 2,
+        changedFiles: 1,
+        updatedAt: new Date().toISOString()
+      },
+      provider: 'claude-cli',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      summary: {
+        totalFiles: 1,
+        noiseFilesCollapsed: 0,
+        logicalUnits: 1,
+        highRiskUnits: 0,
+        totalAdditions: 10,
+        totalDeletions: 2,
+        healthScore: 95,
+        countsByCategory: { duplicate: 0, structure: 0, consistency: 0, ast: 0, 'ai-logic': 0, security: 0 },
+        countsBySeverity: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+        countsByDecision: { pending: 0, accepted: 0, dismissed: 0, 'false-positive': 0 }
+      },
+      units: [],
+      clusters: [],
+      findings: [],
+      consistencyMetrics: [],
+      duplicates: [],
+      checkpoints: withCompletedCheckpoint
+        ? [
+            {
+              batchId: 'b1',
+              provider: 'claude-cli',
+              auditorName: 'Auditor',
+              unitIds: ['u1'],
+              status: 'completed',
+              findingsCount: 1,
+              updatedAt: new Date().toISOString()
+            }
+          ]
+        : []
+    });
+
+    try {
+      // 1. Direct stale cancel fallback when run is no longer in RAM
+      db.saveRun(mkRun('run-stale-cancel', false));
+      expect(db.cancelStaleRunningRun('run-stale-cancel')).toBe(true);
+      expect(db.getRun('run-stale-cancel')?.status).toBe('cancelled');
+      expect(db.cancelStaleRunningRun('run-stale-cancel')).toBe(false);
+
+      // 2. Startup recovery: uncheckpointed -> cancelled, checkpointed -> paused-rate-limit
+      db.saveRun(mkRun('run-orphan-empty', false));
+      db.saveRun(mkRun('run-orphan-cp', true));
+      const recovered = db.recoverOrphanRunningRuns();
+      expect(recovered).toBe(2);
+      expect(db.getRun('run-orphan-empty')?.status).toBe('cancelled');
+      expect(db.getRun('run-orphan-cp')?.status).toBe('paused-rate-limit');
+      expect(db.recoverOrphanRunningRuns()).toBe(0);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -2080,6 +2080,16 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     return { node, incoming, outgoing };
   }, [selectedNodeId, effectiveGraph]);
 
+  const nodeBadgesById = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof buildNodeBadges>>();
+    for (const lane of layout.lanes) {
+      for (const { node } of lane.nodes) {
+        map.set(node.id, buildNodeBadges(node));
+      }
+    }
+    return map;
+  }, [layout.lanes]);
+
   const zoomScale = useMemo(() => {
     if (zoomMode === '70') return 0.7;
     if (zoomMode === '100') return 1;
@@ -3074,6 +3084,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   height={scaledH}
                   viewBox={`0 0 ${layout.totalWidth} ${layout.totalHeight}`}
                   className="block shrink-0 text-[var(--text-primary)]"
+                  style={{
+                    transform: 'translateZ(0)',
+                    willChange: 'transform',
+                    contain: 'layout style paint'
+                  }}
                   role="img"
                   aria-label="Sơ đồ Kiến trúc và Blast Radius 6 swimlane"
                 >
@@ -3087,26 +3102,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     >
                       <circle cx="2" cy="2" r="1" fill="currentColor" fillOpacity="0.065" />
                     </pattern>
-
-                    {/* Glow filter for circular & critical broken blast edges */}
-                    <filter id="prism-edge-glow" x="-20%" y="-20%" width="140%" height="140%">
-                      <feGaussianBlur stdDeviation="2.4" result="blur" />
-                      <feMerge>
-                        <feMergeNode in="blur" />
-                        <feMergeNode in="SourceGraphic" />
-                      </feMerge>
-                    </filter>
-
-                    {/* Subtle drop shadow for SVG node cards */}
-                    <filter id="prism-node-shadow" x="-12%" y="-12%" width="124%" height="132%">
-                      <feDropShadow
-                        dx="0"
-                        dy="3"
-                        stdDeviation="4.5"
-                        floodColor="#000000"
-                        floodOpacity="0.16"
-                      />
-                    </filter>
 
                     {/* Arrowhead markers */}
                     <marker
@@ -3217,23 +3212,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             <circle
                               cx={lane.x + 18}
                               cy={lane.y + LANE_HEADER_H / 2}
-                              r="4.5"
+                              r="7.5"
                               fill="#f43f5e"
-                              opacity="0.35"
-                            >
-                              <animate
-                                attributeName="r"
-                                values="4.5;9.5;4.5"
-                                dur="1.9s"
-                                repeatCount="indefinite"
-                              />
-                              <animate
-                                attributeName="opacity"
-                                values="0.55;0.05;0.55"
-                                dur="1.9s"
-                                repeatCount="indefinite"
-                              />
-                            </circle>
+                              opacity="0.22"
+                            />
                             <circle
                               cx={lane.x + 18}
                               cy={lane.y + LANE_HEADER_H / 2}
@@ -3300,8 +3282,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       let dashArray: string | undefined;
                       let markerEnd = 'url(#arrow-import)';
                       let markerStart: string | undefined;
-                      let filterAttr: string | undefined;
-                      let animateDash = false;
+                      let showHalo = false;
 
                       if (edge.kind === 'circular') {
                         stroke = '#fb7185';
@@ -3312,8 +3293,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         if (edge.bidirectional) {
                           markerStart = 'url(#arrow-circular)';
                         }
-                        filterAttr = isDimmed ? undefined : 'url(#prism-edge-glow)';
-                        animateDash = !isDimmed;
+                        showHalo = !isDimmed;
                       } else if (edge.kind === 'blast-radius') {
                         stroke = isBrokenBlast ? '#f43f5e' : '#f59e0b';
                         strokeWidth = isFocused ? 2.5 : isBrokenBlast ? 2.1 : 1.9;
@@ -3322,9 +3302,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         markerEnd = isBrokenBlast
                           ? 'url(#arrow-blast-broken)'
                           : 'url(#arrow-blast)';
-                        filterAttr =
-                          isBrokenBlast && !isDimmed ? 'url(#prism-edge-glow)' : undefined;
-                        animateDash = (isBrokenBlast || isFocused) && !isDimmed;
+                        showHalo = isBrokenBlast && !isDimmed;
                       } else if (edge.kind === 'cross-feature') {
                         stroke = '#c084fc';
                         strokeWidth = isFocused ? 2.3 : 1.8;
@@ -3340,6 +3318,33 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           : 'url(#arrow-import)';
                       }
 
+                      if (showHalo) {
+                        return (
+                          <g key={edge.id}>
+                            <path
+                              d={path}
+                              fill="none"
+                              stroke={stroke}
+                              strokeWidth={strokeWidth + 4.4}
+                              strokeOpacity={0.18}
+                              strokeLinecap="round"
+                              pointerEvents="none"
+                            />
+                            <path
+                              d={path}
+                              fill="none"
+                              stroke={stroke}
+                              strokeWidth={strokeWidth}
+                              strokeOpacity={strokeOpacity}
+                              strokeDasharray={dashArray}
+                              strokeLinecap="round"
+                              markerEnd={markerEnd}
+                              markerStart={markerStart}
+                            />
+                          </g>
+                        );
+                      }
+
                       return (
                         <path
                           key={edge.id}
@@ -3352,19 +3357,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           strokeLinecap="round"
                           markerEnd={markerEnd}
                           markerStart={markerStart}
-                          filter={filterAttr}
-                          style={{ transition: 'stroke-opacity 150ms ease, stroke-width 150ms ease' }}
-                        >
-                          {animateDash && (
-                            <animate
-                              attributeName="stroke-dashoffset"
-                              from="24"
-                              to="0"
-                              dur={edge.kind === 'circular' ? '1.6s' : '2.1s'}
-                              repeatCount="indefinite"
-                            />
-                          )}
-                        </path>
+                        />
                       );
                     })}
                   </g>
@@ -3381,7 +3374,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           ? !focusedNodeIds.has(node.id) && !isSearchMatch
                           : Boolean(searchMatchedNodeIds) && !isSearchMatch;
                         const riskHex = RISK_HEX[node.riskTier];
-                        const badges = buildNodeBadges(node);
+                        const badges = nodeBadgesById.get(node.id) ?? [];
 
                         const cardStroke = isSelected
                           ? '#8b5cf6'
@@ -3414,10 +3407,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             data-graph-node="true"
                             transform={`translate(${x}, ${y})`}
                             opacity={isDimmed ? 0.16 : 1}
-                            style={{
-                              cursor: 'pointer',
-                              transition: 'opacity 150ms ease'
-                            }}
+                            style={{ cursor: 'pointer' }}
                             onMouseEnter={() => setHoveredNodeId(node.id)}
                             onMouseLeave={() =>
                               setHoveredNodeId((cur) => (cur === node.id ? null : cur))
@@ -3435,6 +3425,19 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                               {`${node.label}\n${node.filePath}${node.line ? `:${node.line}` : ''}\nRisk: ${node.riskScore}/100 · ${node.findingCount} lỗi`}
                             </title>
 
+                            {isActive && (
+                              <rect
+                                x="0"
+                                y="3"
+                                width={NODE_W}
+                                height={NODE_H}
+                                rx="12"
+                                fill="#000000"
+                                fillOpacity="0.16"
+                                pointerEvents="none"
+                              />
+                            )}
+
                             <rect
                               x="0"
                               y="0"
@@ -3445,7 +3448,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                               stroke={cardStroke}
                               strokeOpacity={cardStrokeOpacity}
                               strokeWidth={cardStrokeWidth}
-                              filter={isActive ? 'url(#prism-node-shadow)' : undefined}
                             />
 
                             {/* Cyan search match wash */}
@@ -3730,11 +3732,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       }
 
                       return pills.map((p) => (
-                        <g
-                          key={p.key}
-                          opacity={p.isDimmed ? 0.14 : 1}
-                          style={{ transition: 'opacity 150ms ease' }}
-                        >
+                        <g key={p.key} opacity={p.isDimmed ? 0.14 : 1}>
                           <rect
                             x={p.labelX - p.pillW / 2}
                             y={p.labelY - p.pillH / 2}
@@ -4332,6 +4330,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   height={seqScaledH}
                   viewBox={`0 0 ${sequenceData.totalWidth} ${sequenceData.totalHeight}`}
                   className="block shrink-0 text-[var(--text-primary)]"
+                  style={{
+                    transform: 'translateZ(0)',
+                    willChange: 'transform',
+                    contain: 'layout style paint'
+                  }}
                   role="img"
                   aria-label="Sơ đồ luồng Sequence tương tác"
                 >
@@ -4344,24 +4347,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     >
                       <circle cx="2" cy="2" r="1" fill="currentColor" fillOpacity="0.06" />
                     </pattern>
-
-                    <filter id="seq-edge-glow" x="-20%" y="-40%" width="140%" height="180%">
-                      <feGaussianBlur stdDeviation="2.4" result="blur" />
-                      <feMerge>
-                        <feMergeNode in="blur" />
-                        <feMergeNode in="SourceGraphic" />
-                      </feMerge>
-                    </filter>
-
-                    <filter id="seq-card-shadow" x="-12%" y="-12%" width="124%" height="132%">
-                      <feDropShadow
-                        dx="0"
-                        dy="3"
-                        stdDeviation="4.5"
-                        floodColor="#000000"
-                        floodOpacity="0.16"
-                      />
-                    </filter>
 
                     <marker
                       id="seq-arrow-call"
@@ -4463,7 +4448,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           rx="16"
                           fill={roleMeta.accentHex}
                           fillOpacity={isParticipantHighlighted ? 0.065 : 0.025}
-                          style={{ transition: 'fill-opacity 150ms ease' }}
                         />
                         {/* Vertical dashed lifeline */}
                         <line
@@ -4502,6 +4486,16 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         <title>{`${p.label}\n${p.filePath ?? p.sublabel}`}</title>
                         <rect
                           x="0"
+                          y="3"
+                          width={SEQ_COL_W}
+                          height={SEQ_HEADER_H}
+                          rx="13"
+                          fill="#000000"
+                          fillOpacity="0.12"
+                          pointerEvents="none"
+                        />
+                        <rect
+                          x="0"
                           y="0"
                           width={SEQ_COL_W}
                           height={SEQ_HEADER_H}
@@ -4510,7 +4504,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           stroke={isSelected ? roleMeta.accentHex : 'currentColor'}
                           strokeOpacity={isSelected ? 0.9 : 0.08}
                           strokeWidth={isSelected ? 2 : 1}
-                          filter="url(#seq-card-shadow)"
                         />
                         {/* Top role tint wash */}
                         <rect
@@ -4620,7 +4613,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           key={step.id}
                           data-graph-node="true"
                           opacity={isDimmed ? 0.22 : 1}
-                          style={{ cursor: 'pointer', transition: 'opacity 150ms ease' }}
+                          style={{ cursor: 'pointer' }}
                           onMouseEnter={() => setHoveredStepId(step.id)}
                           onMouseLeave={() =>
                             setHoveredStepId((cur) => (cur === step.id ? null : cur))
@@ -4631,6 +4624,16 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             setSelectedStepId(step.id);
                           }}
                         >
+                          {(isBroken || isCircular) && !isDimmed && (
+                            <path
+                              d={pathD}
+                              fill="none"
+                              stroke={strokeColor}
+                              strokeWidth={6}
+                              strokeOpacity={0.18}
+                              pointerEvents="none"
+                            />
+                          )}
                           <path
                             d={pathD}
                             fill="none"
@@ -4638,7 +4641,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             strokeWidth={isHighlighted ? 2.6 : 2}
                             strokeDasharray={dashArray}
                             markerEnd={markerEnd}
-                            filter={isBroken || isCircular ? 'url(#seq-edge-glow)' : undefined}
                           />
                           <circle cx={fromPos.cx} cy={y - 6} r="10" fill={strokeColor} />
                           <text
@@ -4697,7 +4699,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         key={step.id}
                         data-graph-node="true"
                         opacity={isDimmed ? 0.2 : 1}
-                        style={{ cursor: 'pointer', transition: 'opacity 150ms ease' }}
+                        style={{ cursor: 'pointer' }}
                         onMouseEnter={() => setHoveredStepId(step.id)}
                         onMouseLeave={() =>
                           setHoveredStepId((cur) => (cur === step.id ? null : cur))
@@ -4742,6 +4744,19 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         />
 
                         {/* Horizontal Sequence Arrow */}
+                        {(isBroken || isCircular) && !isDimmed && (
+                          <line
+                            x1={startX}
+                            y1={y}
+                            x2={endX}
+                            y2={y}
+                            stroke={strokeColor}
+                            strokeWidth={6.5}
+                            strokeOpacity={0.18}
+                            strokeLinecap="round"
+                            pointerEvents="none"
+                          />
+                        )}
                         <line
                           x1={startX}
                           y1={y}
@@ -4753,31 +4768,20 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           strokeLinecap="round"
                           markerEnd={markerEnd}
                           markerStart={isCircular ? 'url(#seq-arrow-circular)' : undefined}
-                          filter={
-                            (isBroken || isCircular) && !isDimmed
-                              ? 'url(#seq-edge-glow)'
-                              : undefined
-                          }
-                        >
-                          {(isBroken || isCircular) && !isDimmed && (
-                            <animate
-                              attributeName="stroke-dashoffset"
-                              from="20"
-                              to="0"
-                              dur="1.7s"
-                              repeatCount="indefinite"
-                            />
-                          )}
-                        </line>
+                        />
 
                         {/* Numbered step circle */}
-                        <circle
-                          cx={badgeCircleX}
-                          cy={y}
-                          r="10"
-                          fill={strokeColor}
-                          filter={isSelected ? 'url(#seq-card-shadow)' : undefined}
-                        />
+                        {isSelected && (
+                          <circle
+                            cx={badgeCircleX}
+                            cy={y + 2}
+                            r="11"
+                            fill="#000000"
+                            fillOpacity="0.18"
+                            pointerEvents="none"
+                          />
+                        )}
+                        <circle cx={badgeCircleX} cy={y} r="10" fill={strokeColor} />
                         <text
                           x={badgeCircleX}
                           y={y + 3.4}

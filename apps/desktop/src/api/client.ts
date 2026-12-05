@@ -58,6 +58,23 @@ import {
   type WorkingTreeWatchEvent
 } from '@prism/shared';
 
+// Lightweight client-side prefetch & dedupe caches for instant modal opens
+const archifyBundleCache = new Map<string, ArchifyDiagramBundle>();
+const archifyInFlight = new Map<string, Promise<ArchifyDiagramBundle>>();
+
+const testPlanCache = new Map<string, PrTestPlan>();
+const testPlanInFlight = new Map<string, Promise<PrTestPlan>>();
+
+const selfHealingCache = new Map<string, SelfHealingReport>();
+const selfHealingInFlight = new Map<string, Promise<SelfHealingReport>>();
+
+let mcpConfigCache: McpConfigResponse | null = null;
+let mcpConfigInFlight: Promise<McpConfigResponse> | null = null;
+
+function testPlanCacheKey(runId: string, baseUrl?: string): string {
+  return `${runId}::${baseUrl?.trim() ?? ''}`;
+}
+
 export function isTauri(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -442,6 +459,7 @@ export const apiClient = {
     patchId: string,
     opts?: { force?: boolean }
   ): Promise<UndoLocalFixResponse> {
+    selfHealingCache.clear();
     return request<UndoLocalFixResponse>(
       `${API_ROUTES.UNDO_LOCAL_PATCH}/${encodeURIComponent(patchId)}/undo`,
       {
@@ -451,16 +469,57 @@ export const apiClient = {
     );
   },
 
+  peekArchifyBundle(runId: string): ArchifyDiagramBundle | null {
+    return archifyBundleCache.get(runId) ?? null;
+  },
+
+  peekTestPlan(runId: string, baseUrl?: string): PrTestPlan | null {
+    return testPlanCache.get(testPlanCacheKey(runId, baseUrl)) ?? null;
+  },
+
+  peekSelfHealing(runId: string): SelfHealingReport | null {
+    return selfHealingCache.get(runId) ?? null;
+  },
+
+  peekMcpConfig(): McpConfigResponse | null {
+    return mcpConfigCache;
+  },
+
+  invalidateRunCaches(runId: string): void {
+    archifyBundleCache.delete(runId);
+    selfHealingCache.delete(runId);
+    for (const key of Array.from(testPlanCache.keys())) {
+      if (key.startsWith(`${runId}::`)) {
+        testPlanCache.delete(key);
+      }
+    }
+  },
+
   getArchitectureGraph(runId: string): Promise<ArchitectureGraph> {
     return request<ArchitectureGraph>(
       `${API_ROUTES.ARCHITECTURE_GRAPH}/${encodeURIComponent(runId)}/architecture-graph`
     );
   },
 
-  getArchifyBundle(runId: string): Promise<ArchifyDiagramBundle> {
-    return request<ArchifyDiagramBundle>(
+  getArchifyBundle(runId: string, opts?: { force?: boolean }): Promise<ArchifyDiagramBundle> {
+    if (!opts?.force) {
+      const cached = archifyBundleCache.get(runId);
+      if (cached) return Promise.resolve(cached);
+      const pending = archifyInFlight.get(runId);
+      if (pending) return pending;
+    }
+    const promise = request<ArchifyDiagramBundle>(
       `${API_ROUTES.ARCHIFY_BUNDLE}/${encodeURIComponent(runId)}/archify`
-    );
+    )
+      .then((bundle) => {
+        archifyBundleCache.set(runId, bundle);
+        return bundle;
+      })
+      .finally(() => {
+        archifyInFlight.delete(runId);
+      });
+    archifyInFlight.set(runId, promise);
+    return promise;
   },
 
   exportArchifyHtml(runId: string): Promise<ArchifyExportHtmlResponse> {
@@ -469,14 +528,34 @@ export const apiClient = {
     );
   },
 
-  generateTestPlan(runId: string, opts?: { baseUrl?: string }): Promise<PrTestPlan> {
-    return request<PrTestPlan>(
+  generateTestPlan(
+    runId: string,
+    opts?: { baseUrl?: string; force?: boolean }
+  ): Promise<PrTestPlan> {
+    const key = testPlanCacheKey(runId, opts?.baseUrl);
+    if (!opts?.force) {
+      const cached = testPlanCache.get(key);
+      if (cached) return Promise.resolve(cached);
+      const pending = testPlanInFlight.get(key);
+      if (pending) return pending;
+    }
+    const bodyPayload = opts?.baseUrl ? { baseUrl: opts.baseUrl } : {};
+    const promise = request<PrTestPlan>(
       `${API_ROUTES.TEST_PLAN}/${encodeURIComponent(runId)}/test-plan`,
       {
         method: 'POST',
-        body: JSON.stringify(opts ?? {})
+        body: JSON.stringify(bodyPayload)
       }
-    );
+    )
+      .then((plan) => {
+        testPlanCache.set(key, plan);
+        return plan;
+      })
+      .finally(() => {
+        testPlanInFlight.delete(key);
+      });
+    testPlanInFlight.set(key, promise);
+    return promise;
   },
 
   runRuntimeVerification(
@@ -492,16 +571,32 @@ export const apiClient = {
     );
   },
 
-  analyzeSelfHealing(runId: string): Promise<SelfHealingReport> {
-    return request<SelfHealingReport>(
+  analyzeSelfHealing(runId: string, opts?: { force?: boolean }): Promise<SelfHealingReport> {
+    if (!opts?.force) {
+      const cached = selfHealingCache.get(runId);
+      if (cached) return Promise.resolve(cached);
+      const pending = selfHealingInFlight.get(runId);
+      if (pending) return pending;
+    }
+    const promise = request<SelfHealingReport>(
       `${API_ROUTES.SELF_HEALING}/${encodeURIComponent(runId)}/self-healing`
-    );
+    )
+      .then((report) => {
+        selfHealingCache.set(runId, report);
+        return report;
+      })
+      .finally(() => {
+        selfHealingInFlight.delete(runId);
+      });
+    selfHealingInFlight.set(runId, promise);
+    return promise;
   },
 
   applySelfHealing(
     runId: string,
     req: ApplySelfHealingRequest
   ): Promise<ApplySelfHealingResponse> {
+    selfHealingCache.delete(runId);
     return request<ApplySelfHealingResponse>(
       `${API_ROUTES.SELF_HEALING_APPLY}/${encodeURIComponent(runId)}/self-healing/apply`,
       {
@@ -525,7 +620,17 @@ export const apiClient = {
   },
 
   getMcpConfig(): Promise<McpConfigResponse> {
-    return request<McpConfigResponse>(API_ROUTES.MCP_CONFIG);
+    if (mcpConfigCache) return Promise.resolve(mcpConfigCache);
+    if (mcpConfigInFlight) return mcpConfigInFlight;
+    mcpConfigInFlight = request<McpConfigResponse>(API_ROUTES.MCP_CONFIG)
+      .then((cfg) => {
+        mcpConfigCache = cfg;
+        return cfg;
+      })
+      .finally(() => {
+        mcpConfigInFlight = null;
+      });
+    return mcpConfigInFlight;
   },
 
   getEditors(): Promise<EditorsResponse> {

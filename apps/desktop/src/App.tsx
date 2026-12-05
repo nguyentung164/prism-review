@@ -58,30 +58,65 @@ import { ToastHost, type ToastAction, type ToastItem } from './components/ToastH
 import type { CommandPaletteMode } from './components/CommandPalette';
 import type { VerificationStudioTab } from './components/VerificationStudioModal';
 
-// Code-split modals with React.lazy for lean initial bundle & instant cold start
-const RuleStudioModal = React.lazy(() =>
+// Code-split modals with zero-Suspense-throttle idle preloading:
+// Keeps the initial Launchpad bundle lean while bypassing React 19's 300ms Suspense
+// commit throttle on first modal open once idle preloading has resolved the module.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function createPrefetchableLazy<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>
+) {
+  let Resolved: T | null = null;
+  let inFlight: Promise<{ default: T }> | null = null;
+  const preload = () => {
+    if (!inFlight) {
+      inFlight = loader().then((mod) => {
+        Resolved = mod.default;
+        return mod;
+      });
+    }
+    return inFlight;
+  };
+  const LazyComp = React.lazy(preload);
+  const Component: React.FC<React.ComponentProps<T>> = (props) => {
+    if (Resolved) {
+      return React.createElement(Resolved, props);
+    }
+    return React.createElement(LazyComp, props);
+  };
+  return { Component, preload };
+}
+
+const ruleStudioLazy = createPrefetchableLazy(() =>
   import('./components/RuleStudioModal').then((m) => ({ default: m.RuleStudioModal }))
 );
-const ExportActionModal = React.lazy(() =>
+const exportActionLazy = createPrefetchableLazy(() =>
   import('./components/ExportActionModal').then((m) => ({ default: m.ExportActionModal }))
 );
-const CommandPalette = React.lazy(() =>
+const commandPaletteLazy = createPrefetchableLazy(() =>
   import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
 );
-const CodePeekModal = React.lazy(() =>
+const codePeekLazy = createPrefetchableLazy(() =>
   import('./components/CodePeekModal').then((m) => ({ default: m.CodePeekModal }))
 );
-const PrBriefingModal = React.lazy(() =>
+const prBriefingLazy = createPrefetchableLazy(() =>
   import('./components/PrBriefingModal').then((m) => ({ default: m.PrBriefingModal }))
 );
-const ShortcutsHelpModal = React.lazy(() =>
+const shortcutsHelpLazy = createPrefetchableLazy(() =>
   import('./components/ShortcutsHelpModal').then((m) => ({ default: m.ShortcutsHelpModal }))
 );
-const VerificationStudioModal = React.lazy(() =>
+const verificationStudioLazy = createPrefetchableLazy(() =>
   import('./components/VerificationStudioModal').then((m) => ({
     default: m.VerificationStudioModal
   }))
 );
+
+const RuleStudioModal = ruleStudioLazy.Component;
+const ExportActionModal = exportActionLazy.Component;
+const CommandPalette = commandPaletteLazy.Component;
+const CodePeekModal = codePeekLazy.Component;
+const PrBriefingModal = prBriefingLazy.Component;
+const ShortcutsHelpModal = shortcutsHelpLazy.Component;
+const VerificationStudioModal = verificationStudioLazy.Component;
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
 const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
@@ -765,6 +800,44 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, [activeRunId, activeRunStatus, activeRunReadyForSelfHealing, selfHealingSyncSeq]);
+
+  // Idle prefetch lazy modal chunks & lightweight API payloads once a PR Cockpit is active
+  // so pressing G (Archify), T (Verification Studio), ⌘K, or Rule Studio paints on frame 1 (< 60ms)
+  useEffect(() => {
+    if (!activeRunId || activeRunStatus === 'running') return;
+    let cancelled = false;
+    const warmCockpitModals = () => {
+      if (cancelled) return;
+      void prBriefingLazy.preload().catch(() => {});
+      void verificationStudioLazy.preload().catch(() => {});
+      void ruleStudioLazy.preload().catch(() => {});
+      void commandPaletteLazy.preload().catch(() => {});
+      void exportActionLazy.preload().catch(() => {});
+      void codePeekLazy.preload().catch(() => {});
+      void shortcutsHelpLazy.preload().catch(() => {});
+      void apiClient.getArchifyBundle(activeRunId).catch(() => {});
+      void apiClient.generateTestPlan(activeRunId).catch(() => {});
+      void apiClient.getMcpConfig().catch(() => {});
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(warmCockpitModals, { timeout: 600 });
+      return () => {
+        cancelled = true;
+        win.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timer = window.setTimeout(warmCockpitModals, 140);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeRunId, activeRunStatus]);
+
   useEffect(() => {
     if (!activeRunId || activeRunStatus === 'running') return;
     const timer = window.setTimeout(() => {

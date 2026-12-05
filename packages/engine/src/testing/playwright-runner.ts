@@ -37,7 +37,9 @@ import type {
 const MAX_TEST_CASES = 6;
 const LIVE_PROBE_TIMEOUT_MS = 1500;
 const LIVE_STEP_TIMEOUT_MS = 4000;
-const SANDBOX_STEP_TIMEOUT_MS = 900;
+const SANDBOX_STEP_TIMEOUT_MS = 220;
+const SANDBOX_CONCURRENCY = 4;
+const LIVE_CONCURRENCY = 2;
 const DEFAULT_VIEWPORT = { width: 1280, height: 760 };
 
 export interface DetectedChromiumExecutable {
@@ -2066,7 +2068,7 @@ async function executeTestCaseInContext(params: {
           });
         }
       }
-      await page.waitForTimeout(40);
+      await page.waitForTimeout(20);
       pageLoaded = true;
     }
   };
@@ -2277,7 +2279,11 @@ async function executeTestCaseInContext(params: {
               }
             } else {
               const requestedMs = step.value && /^\d+$/.test(step.value.trim()) ? Number(step.value.trim()) : 150;
-              await page.waitForTimeout(Math.min(Math.max(requestedMs, 30), 1200));
+              const waitMs =
+                mode === 'chromium-sandbox'
+                  ? Math.min(Math.max(requestedMs, 20), 60)
+                  : Math.min(Math.max(requestedMs, 30), 1200);
+              await page.waitForTimeout(waitMs);
             }
           } else if (step.action === 'assert') {
             const selector = step.selector?.trim();
@@ -2687,50 +2693,65 @@ export async function runPrRuntimeVerification(
       };
     }
 
-    const results: PrTestCaseResult[] = [];
+    const results: PrTestCaseResult[] = new Array(selectedCases.length);
+    const concurrency = Math.max(
+      1,
+      Math.min(
+        selectedCases.length,
+        mode === 'chromium-sandbox' ? SANDBOX_CONCURRENCY : LIVE_CONCURRENCY,
+      ),
+    );
+    let nextCaseIndex = 0;
 
-    for (const tc of selectedCases) {
-      let context: BrowserContext | null = null;
-      try {
-        context = await browser.newContext({
-          viewport,
-          ignoreHTTPSErrors: true,
-        });
-        const caseResult = await executeTestCaseInContext({
-          context,
-          run,
-          plan,
-          tc,
-          mode,
-          baseUrl: effectiveBaseUrl,
-          enableSelfHealing,
-          renameHints,
-        });
-        results.push(caseResult);
-      } catch (caseErr) {
-        const errMsg = caseErr instanceof Error ? caseErr.message : String(caseErr);
-        results.push({
-          testCaseId: tc.id,
-          title: tc.title,
-          routePath: tc.routePath,
-          status: 'failed',
-          durationMs: 0,
-          steps: [],
-          diagnostics: [{ kind: 'page-error', message: errMsg }],
-          rootCause: {
-            layer: 'client-runtime',
-            summary: `Unhandled Chromium execution failure on ${tc.routePath}: ${errMsg}`,
-            suggestedFix: `Inspect ${tc.sourceFilePath} and verify the page renders cleanly without crashing the browser context.`,
-            probableFilePath: tc.sourceFilePath,
-          },
-          healedSelectors: [],
-        });
-      } finally {
-        if (context) {
-          await context.close().catch(() => {});
+    const runWorker = async (): Promise<void> => {
+      while (true) {
+        const idx = nextCaseIndex;
+        nextCaseIndex += 1;
+        if (idx >= selectedCases.length) return;
+        const tc = selectedCases[idx];
+        let context: BrowserContext | null = null;
+        try {
+          context = await browser!.newContext({
+            viewport,
+            ignoreHTTPSErrors: true,
+          });
+          results[idx] = await executeTestCaseInContext({
+            context,
+            run,
+            plan,
+            tc,
+            mode,
+            baseUrl: effectiveBaseUrl,
+            enableSelfHealing,
+            renameHints,
+          });
+        } catch (caseErr) {
+          const errMsg = caseErr instanceof Error ? caseErr.message : String(caseErr);
+          results[idx] = {
+            testCaseId: tc.id,
+            title: tc.title,
+            routePath: tc.routePath,
+            status: 'failed',
+            durationMs: 0,
+            steps: [],
+            diagnostics: [{ kind: 'page-error', message: errMsg }],
+            rootCause: {
+              layer: 'client-runtime',
+              summary: `Unhandled Chromium execution failure on ${tc.routePath}: ${errMsg}`,
+              suggestedFix: `Inspect ${tc.sourceFilePath} and verify the page renders cleanly without crashing the browser context.`,
+              probableFilePath: tc.sourceFilePath,
+            },
+            healedSelectors: [],
+          };
+        } finally {
+          if (context) {
+            await context.close().catch(() => {});
+          }
         }
       }
-    }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
 
     const totals = {
       total: results.length,

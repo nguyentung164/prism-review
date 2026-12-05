@@ -261,6 +261,14 @@ function buildSplitRows(lines: DiffLine[], tokenRows: SyntaxToken[][]): SplitRow
   return rows;
 }
 
+// Module-level WeakMap cache so revisiting files or switching filter tabs is O(1)
+const tokenizedHunksCache = new WeakMap<ParsedFileDiff, SyntaxToken[][][]>();
+
+function isRecordEmpty(rec: Record<string, boolean>): boolean {
+  for (const _ in rec) return false;
+  return true;
+}
+
 // ============================================================================
 // DiffWorkspace Component
 // ============================================================================
@@ -433,29 +441,35 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return () => window.removeEventListener('mousedown', onDocClick);
     }, [aiPopoverOpen, editorMenuOpen]);
 
-    // Track scroll viewport width so sticky inline finding cards stay pinned cleanly on wide lines
+    const hasActiveUnit = Boolean(unit && unit.files.length > 0);
+
+    // Track scroll viewport width so sticky inline finding cards stay pinned cleanly on wide lines.
+    // Re-attach ONLY when the scroll container mounts/unmounts (not on every j/k unit switch!).
     useEffect(() => {
       const el = scrollContainerRef.current;
       if (!el) return;
-      const update = () => setViewportWidth(el.clientWidth);
+      const update = () => {
+        const w = el.clientWidth;
+        setViewportWidth((prev) => (prev === w ? prev : w));
+      };
       update();
       const ro = new ResizeObserver(update);
       ro.observe(el);
       return () => ro.disconnect();
-    }, [unit?.id, selectedFilePath]);
+    }, [hasActiveUnit]);
 
-    // Reset per-file ephemeral UI state on unit/file switch
+    // Reset per-file ephemeral UI state on unit/file switch ONLY when non-empty (zero wasted double-render!)
     useEffect(() => {
-      setRiskPopoverOpen(false);
-      setAiPopoverOpen(false);
-      setAiCustomFocus('');
-      setExpandedCleanHunks({});
-      setExpandedCleanRanges({});
-      setExpandedLineAccordions({});
-      setExpandedFormatHunks({});
-      setExpandedMovedBlocks({});
-      setCommentComposer(null);
-      setVisibleLineCap(INITIAL_LINE_CAP);
+      setRiskPopoverOpen((prev) => (prev ? false : prev));
+      setAiPopoverOpen((prev) => (prev ? false : prev));
+      setAiCustomFocus((prev) => (prev ? '' : prev));
+      setExpandedCleanHunks((prev) => (isRecordEmpty(prev) ? prev : {}));
+      setExpandedCleanRanges((prev) => (isRecordEmpty(prev) ? prev : {}));
+      setExpandedLineAccordions((prev) => (isRecordEmpty(prev) ? prev : {}));
+      setExpandedFormatHunks((prev) => (isRecordEmpty(prev) ? prev : {}));
+      setExpandedMovedBlocks((prev) => (isRecordEmpty(prev) ? prev : {}));
+      setCommentComposer((prev) => (prev === null ? prev : null));
+      setVisibleLineCap((prev) => (prev === INITIAL_LINE_CAP ? prev : INITIAL_LINE_CAP));
     }, [unit?.id, selectedFilePath]);
 
     const activeFile: ParsedFileDiff | null = useMemo(() => {
@@ -489,13 +503,17 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       );
     }, [activeFile, movedBlocks, semanticDiffEnabled, expandedMovedBlocks]);
 
-    // Pre-tokenize ALL lines of activeFile ONCE per activeFile change (60fps triage!)
+    // Pre-tokenize ALL lines of activeFile ONCE per ParsedFileDiff (WeakMap-cached across revisits!)
     const tokenizedHunks = useMemo<SyntaxToken[][][]>(() => {
       if (!activeFile) return [];
+      const cached = tokenizedHunksCache.get(activeFile);
+      if (cached) return cached;
       const lang = detectLanguage(activeFile.path);
-      return activeFile.hunks.map((hunk) =>
+      const computed = activeFile.hunks.map((hunk) =>
         hunk.lines.map((line) => tokenizeLine(line.content, lang))
       );
+      tokenizedHunksCache.set(activeFile, computed);
+      return computed;
     }, [activeFile]);
 
     // Lazy Split Compute: ONLY compute splitHunks when diffViewMode === 'split'
@@ -2977,7 +2995,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               onToggleExpand(finding.id);
             }
           }}
-          className={`flex h-[34px] cursor-pointer items-center justify-between gap-2 rounded-lg px-3 text-xs transition-all ${
+          className={`diff-finding-card-compact flex h-[34px] cursor-pointer items-center justify-between gap-2 rounded-lg px-3 text-xs transition-colors ${
             focused
               ? 'shadow-[0_6px_26px_-6px_rgba(139,92,246,0.34)] bg-violet-500/[0.06] dark:bg-[#1a1c2b]'
               : isAccepted
@@ -3093,7 +3111,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
         id={`finding-card-${finding.id}`}
         data-finding-id={finding.id}
         onClick={() => onFocus(finding.id)}
-        className={`prism-card relative rounded-xl p-3.5 transition-all ${
+        className={`prism-card diff-finding-card relative rounded-xl p-3.5 transition-colors ${
           focused
             ? 'shadow-[0_6px_26px_-6px_rgba(139,92,246,0.34)] bg-violet-500/[0.06] dark:bg-[#1a1c2b]'
             : isAccepted

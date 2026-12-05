@@ -48,11 +48,17 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   const [fetchedGraph, setFetchedGraph] = useState<{
     runId: string;
     graph: ArchitectureGraph;
-  } | null>(null);
+  } | null>(() => {
+    const cached = run ? apiClient.peekArchifyBundle(run.id) : null;
+    return cached && run ? { runId: run.id, graph: cached.architecture } : null;
+  });
   const [fetchedArchifyBundle, setFetchedArchifyBundle] = useState<{
     runId: string;
     bundle: ArchifyDiagramBundle;
-  } | null>(null);
+  } | null>(() => {
+    const cached = run ? apiClient.peekArchifyBundle(run.id) : null;
+    return cached && run ? { runId: run.id, bundle: cached } : null;
+  });
   const [graphLoading, setGraphLoading] = useState(false);
 
   // Sync active tab with initialTab whenever modal opens
@@ -66,6 +72,14 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   useEffect(() => {
     if (!open || !run || activeTab !== 'graph') return;
     if (fetchedArchifyBundle?.runId === run.id) return;
+
+    const cachedBundle = apiClient.peekArchifyBundle(run.id);
+    if (cachedBundle && cachedBundle.architecture && Array.isArray(cachedBundle.architecture.nodes)) {
+      setFetchedArchifyBundle({ runId: run.id, bundle: cachedBundle });
+      setFetchedGraph({ runId: run.id, graph: cachedBundle.architecture });
+      setGraphLoading(false);
+      return;
+    }
 
     let cancelled = false;
     setGraphLoading(true);
@@ -109,7 +123,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   const resolvedArchifyBundle = useMemo<ArchifyDiagramBundle | null>(() => {
     if (!run) return null;
     if (fetchedArchifyBundle?.runId === run.id) return fetchedArchifyBundle.bundle;
-    return null;
+    return apiClient.peekArchifyBundle(run.id);
   }, [run, fetchedArchifyBundle]);
 
   const resolvedGraph = useMemo<ArchitectureGraph | null>(() => {

@@ -249,6 +249,14 @@ html.light .prism-aura {
   content-visibility: auto;
   contain-intrinsic-size: auto 440px;
 }
+.diff-finding-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 168px;
+}
+.diff-finding-card-compact {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
+}
 
 /* Syntax highlighter classes */
 .tok-kw {

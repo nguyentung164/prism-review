@@ -258,8 +258,12 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const visualAutoTriggeredRef = useRef<Set<string>>(new Set());
   const mcpConfigCacheRef = useRef<McpConfigResponse | null>(null);
 
-  // Tab 1 — TestSprite E2E Runtime state
-  const [testPlan, setTestPlan] = useState<PrTestPlan | null>(null);
+  // Tab 1 — TestSprite E2E Runtime state (hydrated synchronously from prefetch cache when available)
+  const initialPrefetchedPlan = run?.id ? apiClient.peekTestPlan(run.id) : null;
+  const initialPrefetchedHealing = run?.id ? apiClient.peekSelfHealing(run.id) : null;
+  const initialPrefetchedMcp = apiClient.peekMcpConfig();
+
+  const [testPlan, setTestPlan] = useState<PrTestPlan | null>(() => initialPrefetchedPlan);
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [planError, setPlanError] = useState<string | null>(null);
   const [devServerUrl, setDevServerUrl] = useState('');
@@ -267,12 +271,16 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [runningE2e, setRunningE2e] = useState(false);
   const [verification, setVerification] = useState<PrRuntimeVerificationRun | null>(null);
   const [e2eError, setE2eError] = useState<string | null>(null);
-  const [selectedTestCaseId, setSelectedTestCaseId] = useState<string | null>(null);
+  const [selectedTestCaseId, setSelectedTestCaseId] = useState<string | null>(
+    () => initialPrefetchedPlan?.testCases[0]?.id ?? null
+  );
   const [showFullSpec, setShowFullSpec] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Tab 2 — Autify Self-Healing state
-  const [selfHealingReport, setSelfHealingReport] = useState<SelfHealingReport | null>(null);
+  const [selfHealingReport, setSelfHealingReport] = useState<SelfHealingReport | null>(
+    () => initialPrefetchedHealing
+  );
   const [loadingSelfHealing, setLoadingSelfHealing] = useState(false);
   const [selfHealingError, setSelfHealingError] = useState<string | null>(null);
   const [appliedPatches, setAppliedPatches] = useState<Record<string, string>>({});
@@ -290,11 +298,18 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [selectedVisualId, setSelectedVisualId] = useState<string | null>(null);
   const [visualMode, setVisualMode] = useState<VisualViewMode>('slider');
   const [sliderPos, setSliderPos] = useState<number>(42);
-  const [isDraggingSlider, setIsDraggingSlider] = useState(false);
   const sliderContainerRef = useRef<HTMLDivElement | null>(null);
+  const sliderClipRef = useRef<HTMLDivElement | null>(null);
+  const sliderDividerRef = useRef<HTMLDivElement | null>(null);
+  const sliderHandleRef = useRef<HTMLDivElement | null>(null);
+  const sliderPctLabelRef = useRef<HTMLSpanElement | null>(null);
+  const sliderRangeRef = useRef<HTMLInputElement | null>(null);
+  const sliderDraggingRef = useRef<boolean>(false);
+  const sliderRectRef = useRef<DOMRect | null>(null);
+  const sliderLivePosRef = useRef<number>(42);
 
   // Tab 4 — MCP Server state
-  const [mcpConfig, setMcpConfig] = useState<McpConfigResponse | null>(null);
+  const [mcpConfig, setMcpConfig] = useState<McpConfigResponse | null>(() => initialPrefetchedMcp);
   const [loadingMcp, setLoadingMcp] = useState(false);
   const [mcpError, setMcpError] = useState<string | null>(null);
   const [mcpClientTab, setMcpClientTab] = useState<McpClientTab>('claude');
@@ -351,9 +366,11 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     if (!open) return;
     let cancelled = false;
 
-    // MCP config (global, cached once)
-    if (mcpConfigCacheRef.current) {
-      setMcpConfig(mcpConfigCacheRef.current);
+    // MCP config (global, cached once — check client prefetch cache synchronously first)
+    const cachedMcp = mcpConfigCacheRef.current ?? apiClient.peekMcpConfig();
+    if (cachedMcp) {
+      mcpConfigCacheRef.current = cachedMcp;
+      setMcpConfig(cachedMcp);
     } else {
       setLoadingMcp(true);
       setMcpError(null);
@@ -393,12 +410,14 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     const cachedVisual = visualReportCacheRef.current.get(runId) ?? null;
     setVisualReport(cachedVisual);
     setSelectedVisualId(cachedVisual?.entries[0]?.id ?? null);
+    sliderLivePosRef.current = 42;
     setSliderPos(42);
     setVisualError(null);
 
-    // Tab 1: Auto-fetch PR Test Plan (cached per runId)
-    const cachedPlan = testPlanCacheRef.current.get(runId);
+    // Tab 1: Auto-fetch PR Test Plan (cached per runId + idle prefetch cache)
+    const cachedPlan = testPlanCacheRef.current.get(runId) ?? apiClient.peekTestPlan(runId);
     if (cachedPlan) {
+      testPlanCacheRef.current.set(runId, cachedPlan);
       setTestPlan(cachedPlan);
       setSelectedTestCaseId((prev) =>
         prev && cachedPlan.testCases.some((tc) => tc.id === prev)
@@ -429,11 +448,20 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         });
     }
 
-    // Tab 2: Auto-fetch Autify Self-Healing analysis (cached per runId)
-    const cachedHealing = selfHealingCacheRef.current.get(runId);
+    // Tab 2: Auto-fetch Autify Self-Healing analysis (cached per runId + idle prefetch cache)
+    const cachedHealing =
+      selfHealingCacheRef.current.get(runId) ?? apiClient.peekSelfHealing(runId);
     if (cachedHealing) {
+      selfHealingCacheRef.current.set(runId, cachedHealing);
       setSelfHealingReport(cachedHealing);
       setSelfHealingError(null);
+      const preApplied: Record<string, string> = {};
+      for (const p of cachedHealing.proposals) {
+        if (p.appliedPatchId) preApplied[p.id] = p.appliedPatchId;
+      }
+      if (Object.keys(preApplied).length > 0) {
+        setAppliedPatches((prev) => ({ ...preApplied, ...prev }));
+      }
     } else {
       setLoadingSelfHealing(true);
       setSelfHealingError(null);
@@ -483,6 +511,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         visualReportCacheRef.current.set(runId, report);
         setVisualReport(report);
         setSelectedVisualId(report.entries[0]?.id ?? null);
+        applySliderDomPosition(42);
         setSliderPos(42);
       } catch (err) {
         const msg =
@@ -556,7 +585,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     setLoadingSelfHealing(true);
     setSelfHealingError(null);
     try {
-      const report = await apiClient.analyzeSelfHealing(runId);
+      const report = await apiClient.analyzeSelfHealing(runId, { force: true });
       selfHealingCacheRef.current.set(runId, report);
       setSelfHealingReport(report);
       onNotify?.({
@@ -638,32 +667,65 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     }
   };
 
-  // Interactive split slider pointer calculation
-  const updateSliderFromClientX = useCallback((clientX: number) => {
-    const el = sliderContainerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const pct = ((clientX - rect.left) / rect.width) * 100;
-    setSliderPos(Math.max(0, Math.min(100, pct)));
+  // Interactive split slider — direct DOM style updates during pointer drag for locked 60 FPS
+  // with zero per-pixel React re-renders and zero per-move layout reflows
+  const applySliderDomPosition = useCallback((pct: number) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    sliderLivePosRef.current = clamped;
+    if (sliderClipRef.current) {
+      sliderClipRef.current.style.clipPath = `inset(0 ${100 - clamped}% 0 0)`;
+    }
+    if (sliderDividerRef.current) {
+      sliderDividerRef.current.style.left = `${clamped}%`;
+    }
+    const rounded = Math.round(clamped);
+    if (sliderPctLabelRef.current) {
+      sliderPctLabelRef.current.textContent = `Kéo thanh giữa · ${rounded}% / ${100 - rounded}%`;
+    }
+    if (sliderRangeRef.current) {
+      sliderRangeRef.current.value = String(rounded);
+    }
   }, []);
+
+  const updateSliderFromClientX = useCallback(
+    (clientX: number, cachedRect?: DOMRect | null) => {
+      const rect = cachedRect ?? sliderContainerRef.current?.getBoundingClientRect() ?? null;
+      if (!rect || rect.width <= 0) return;
+      const pct = ((clientX - rect.left) / rect.width) * 100;
+      applySliderDomPosition(pct);
+    },
+    [applySliderDomPosition]
+  );
 
   const handleSliderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
-    setIsDraggingSlider(true);
-    updateSliderFromClientX(e.clientX);
+    sliderDraggingRef.current = true;
+    const rect = sliderContainerRef.current?.getBoundingClientRect() ?? null;
+    sliderRectRef.current = rect;
+    if (sliderHandleRef.current) {
+      sliderHandleRef.current.classList.remove('scale-100');
+      sliderHandleRef.current.classList.add('scale-110');
+    }
+    updateSliderFromClientX(e.clientX, rect);
   };
 
   const handleSliderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDraggingSlider) return;
-    updateSliderFromClientX(e.clientX);
+    if (!sliderDraggingRef.current) return;
+    updateSliderFromClientX(e.clientX, sliderRectRef.current);
   };
 
   const handleSliderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    setIsDraggingSlider(false);
+    if (!sliderDraggingRef.current) return;
+    sliderDraggingRef.current = false;
+    sliderRectRef.current = null;
+    if (sliderHandleRef.current) {
+      sliderHandleRef.current.classList.remove('scale-110');
+      sliderHandleRef.current.classList.add('scale-100');
+    }
+    setSliderPos(sliderLivePosRef.current);
   };
 
   // Derived data
@@ -1108,7 +1170,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                             setPlanError(null);
                             setLoadingPlan(true);
                             apiClient
-                              .generateTestPlan(runId)
+                              .generateTestPlan(runId, { force: true })
                               .then((plan) => {
                                 testPlanCacheRef.current.set(runId, plan);
                                 setTestPlan(plan);
@@ -2190,6 +2252,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 type="button"
                                 onClick={() => {
                                   setSelectedVisualId(entry.id);
+                                  applySliderDomPosition(42);
                                   setSliderPos(42);
                                 }}
                                 className={`inline-flex items-center gap-2 rounded-xl px-3 py-1.5 text-xs font-medium transition-all ${
@@ -2243,7 +2306,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                                 Trước PR (Baseline)
                               </span>
-                              <span className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                              <span
+                                ref={sliderPctLabelRef}
+                                className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums"
+                              >
                                 Kéo thanh giữa · {Math.round(sliderPos)}% /{' '}
                                 {100 - Math.round(sliderPos)}%
                               </span>
@@ -2277,9 +2343,11 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
 
                               {/* Clipped overlay: Trước PR (Before) */}
                               <div
+                                ref={sliderClipRef}
                                 className="pointer-events-none absolute inset-0"
                                 style={{
-                                  clipPath: `inset(0 ${100 - sliderPos}% 0 0)`
+                                  clipPath: `inset(0 ${100 - sliderPos}% 0 0)`,
+                                  willChange: 'clip-path'
                                 }}
                               >
                                 <img
@@ -2292,14 +2360,14 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
 
                               {/* Vertical Luminous Hairline Divider + Draggable Handle */}
                               <div
+                                ref={sliderDividerRef}
                                 className="pointer-events-none absolute top-0 bottom-0 z-10"
-                                style={{ left: `${sliderPos}%` }}
+                                style={{ left: `${sliderPos}%`, willChange: 'left' }}
                               >
                                 <div className="h-full w-0.5 -translate-x-1/2 bg-gradient-to-b from-violet-400 via-white to-cyan-400 shadow-[0_0_16px_rgba(139,92,246,0.95)]" />
                                 <div
-                                  className={`absolute top-1/2 left-0 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-[var(--bg-surface)] text-violet-700 shadow-lg transition-transform dark:text-violet-300 ${
-                                    isDraggingSlider ? 'scale-110' : 'scale-100'
-                                  }`}
+                                  ref={sliderHandleRef}
+                                  className="scale-100 absolute top-1/2 left-0 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-[var(--bg-surface)] text-violet-700 shadow-lg transition-transform dark:text-violet-300"
                                 >
                                   <MoveHorizontal className="h-4.5 w-4.5" />
                                 </div>
@@ -2312,12 +2380,17 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 Trước PR
                               </span>
                               <input
+                                ref={sliderRangeRef}
                                 type="range"
                                 min={0}
                                 max={100}
                                 step={1}
                                 value={Math.round(sliderPos)}
-                                onChange={(e) => setSliderPos(Number(e.target.value))}
+                                onChange={(e) => {
+                                  const next = Number(e.target.value);
+                                  sliderLivePosRef.current = next;
+                                  setSliderPos(next);
+                                }}
                                 aria-label="Thanh kéo so sánh Trước PR và Sau PR"
                                 className="h-1.5 flex-1 cursor-pointer accent-violet-600 dark:accent-violet-400"
                               />
@@ -2329,7 +2402,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                   <button
                                     key={preset}
                                     type="button"
-                                    onClick={() => setSliderPos(preset)}
+                                    onClick={() => {
+                                      applySliderDomPosition(preset);
+                                      setSliderPos(preset);
+                                    }}
                                     className={`rounded-lg px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
                                       Math.round(sliderPos) === preset
                                         ? 'bg-violet-500/18 text-violet-700 dark:text-violet-300'

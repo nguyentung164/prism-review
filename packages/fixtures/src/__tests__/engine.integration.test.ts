@@ -12,7 +12,10 @@ import {
 } from '@prism/engine';
 import type {
   BatchFindingUpdateResponse,
+  CreateManualFindingResponse,
+  DeleteManualFindingResponse,
   FileSliceResponse,
+  FixPromptResult,
   ReviewRun
 } from '@prism/shared';
 
@@ -83,8 +86,11 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
     expect(completedRun.status).toBe('completed');
     expect(completedRun.summary.totalFiles).toBeGreaterThanOrEqual(120);
     expect(completedRun.summary.noiseFilesCollapsed).toBeGreaterThanOrEqual(40);
+    const reviewableUnitCount = completedRun.units.filter((u) => u.riskTier !== 'noise').length;
+    expect(completedRun.summary.logicalUnits).toBe(reviewableUnitCount);
+    expect(completedRun.summary.logicalUnits).toBe(44);
     expect(completedRun.summary.logicalUnits).toBeLessThan(completedRun.summary.totalFiles);
-    expect(completedRun.summary.healthScore).toBeGreaterThan(0);
+    expect(completedRun.summary.healthScore).toBeGreaterThan(15);
     expect(completedRun.summary.healthScore).toBeLessThan(80);
 
     // 1. Clean Session 1 checkout components should have ZERO RxJS leak false positives
@@ -178,6 +184,16 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
   it('serves live HTTP health, repo info, run details, and demo endpoints', async () => {
     const handle = await startServer(0, db);
     try {
+      // Ultra-fast /api/ping liveness endpoint (zero subprocesses)
+      const pingStart = performance.now();
+      const pingRes = await fetch(`${handle.url}/api/ping`);
+      const pingMs = performance.now() - pingStart;
+      expect(pingRes.status).toBe(200);
+      const pingJson = (await pingRes.json()) as { ok: boolean; ts: number };
+      expect(pingJson.ok).toBe(true);
+      expect(typeof pingJson.ts).toBe('number');
+      expect(pingMs).toBeLessThan(200);
+
       const healthRes = await fetch(`${handle.url}/api/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { platform: string; gh: { installed: boolean } };
@@ -247,6 +263,74 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
       );
       expect(traversalRes.status).toBe(403);
 
+      // Manual Human Inline Comments: POST -> GET -> Fix Prompt -> DELETE
+      const targetUnit = fetchedRun.units.find((u) => u.riskTier !== 'noise')!;
+      const targetFile = targetUnit.files[0]!;
+      const createManualRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/findings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          unitId: targetUnit.id,
+          filePath: targetFile.path,
+          line: 12,
+          severity: 'high',
+          title: 'Kiểm tra lại logic phân quyền trước khi gọi API',
+          message: 'Cần xác nhận role người dùng trước khi dispatch request thanh toán.',
+          suggestion: 'Bổ sung guard hoặc check AuthService.hasPermission() trước khi submit.'
+        })
+      });
+      expect(createManualRes.status).toBe(200);
+      const createdManual = (await createManualRes.json()) as CreateManualFindingResponse;
+      expect(createdManual.finding.id).toMatch(/^manual-/);
+      expect(createdManual.finding.source).toBe('human');
+      expect(createdManual.finding.decision).toBe('accepted');
+      expect(createdManual.finding.ruleId).toBe('human-review');
+      expect(createdManual.summary.countsByDecision.accepted).toBe(3);
+
+      // Appears in GET /api/runs/:runId
+      const afterManualRunRes = await fetch(`${handle.url}/api/runs/${completedRun.id}`);
+      expect(afterManualRunRes.status).toBe(200);
+      const afterManualRun = (await afterManualRunRes.json()) as ReviewRun;
+      expect(
+        afterManualRun.findings.some(
+          (f) => f.id === createdManual.finding.id && f.source === 'human'
+        )
+      ).toBe(true);
+
+      // Appears in Fix Prompt with [Reviewer] label
+      const fixPromptRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/fix-prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language: 'vi', includeRepoBlueprint: false })
+      });
+      expect(fixPromptRes.status).toBe(200);
+      const fixPromptJson = (await fixPromptRes.json()) as FixPromptResult;
+      expect(fixPromptJson.markdown).toContain('[Reviewer]');
+      expect(fixPromptJson.markdown).toContain('Kiểm tra lại logic phân quyền trước khi gọi API');
+
+      // DELETE removes manual finding cleanly
+      const deleteManualRes = await fetch(
+        `${handle.url}/api/runs/${completedRun.id}/findings/${createdManual.finding.id}`,
+        { method: 'DELETE' }
+      );
+      expect(deleteManualRes.status).toBe(200);
+      const deletedManual = (await deleteManualRes.json()) as DeleteManualFindingResponse;
+      expect(deletedManual.deletedId).toBe(createdManual.finding.id);
+      expect(deletedManual.summary.countsByDecision.accepted).toBe(2);
+
+      const afterDeleteRunRes = await fetch(`${handle.url}/api/runs/${completedRun.id}`);
+      const afterDeleteRun = (await afterDeleteRunRes.json()) as ReviewRun;
+      expect(afterDeleteRun.findings.some((f) => f.id === createdManual.finding.id)).toBe(false);
+
+      // Lightweight SSE stream for completed run emits small run-updated payload
+      const sseRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/stream`);
+      expect(sseRes.status).toBe(200);
+      const sseText = await sseRes.text();
+      expect(sseText).toContain('event: run-updated');
+      expect(sseText).toContain(`"runId":"${completedRun.id}"`);
+      expect(sseText).toContain('"partial":false');
+
+      // Second demo review computes Incremental Re-Review Delta & carries over dismissed decisions
       const demoRes = await fetch(`${handle.url}/api/runs/demo`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -257,6 +341,25 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
       expect(demoStart.runId).toBeTruthy();
       const demoRun = await waitForCompletion(handle.pipeline, db, demoStart.runId);
       expect(demoRun.status).toBe('completed');
+      expect(demoRun.previousRunId).toBe(completedRun.id);
+      expect(demoRun.deltaSummary).toBeDefined();
+      expect(demoRun.deltaSummary!.persisted).toBeGreaterThan(0);
+      expect(demoRun.deltaSummary!.fixed).toBe(0);
+      expect(demoRun.deltaSummary!.added).toBe(0);
+      expect(demoRun.deltaSummary!.carriedOverDismissed).toBe(5);
+      expect(demoRun.summary.countsByDecision.dismissed).toBe(5);
+
+      // DELETE /api/runs/:runId deletes run cleanly from SQLite
+      const deleteRunRes = await fetch(`${handle.url}/api/runs/${demoRun.id}`, {
+        method: 'DELETE'
+      });
+      expect(deleteRunRes.status).toBe(200);
+      const deleteRunJson = (await deleteRunRes.json()) as { deleted: boolean };
+      expect(deleteRunJson.deleted).toBe(true);
+
+      const getDeletedRes = await fetch(`${handle.url}/api/runs/${demoRun.id}`);
+      expect(getDeletedRes.status).toBe(404);
+      expect(db.getRun(demoRun.id)).toBeNull();
     } finally {
       await handle.close();
     }

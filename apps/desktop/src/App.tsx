@@ -1,7 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react';
 import type {
   AngularUnit,
   BatchFindingUpdateItem,
+  CreateManualFindingRequest,
   EnvironmentStatus,
   Finding,
   FindingDecision,
@@ -11,8 +20,10 @@ import type {
 } from '@prism/shared';
 import {
   apiClient,
+  isFullReviewRun,
   subscribeRunStream,
-  type RepoInfoResponse
+  type RepoInfoResponse,
+  type RunUpdatePayload
 } from './api/client';
 import {
   countByTab,
@@ -29,11 +40,28 @@ import { ReviewSummaryBar } from './components/ReviewSummaryBar';
 import { UnitSidebar } from './components/UnitSidebar';
 import { DiffWorkspace } from './components/DiffWorkspace';
 import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
-import { RuleStudioModal } from './components/RuleStudioModal';
-import { ExportActionModal } from './components/ExportActionModal';
-import { CommandPalette } from './components/CommandPalette';
-import { CodePeekModal } from './components/CodePeekModal';
 import { ToastHost, type ToastAction, type ToastItem } from './components/ToastHost';
+import type { CommandPaletteMode } from './components/CommandPalette';
+
+// Code-split modals with React.lazy for lean initial bundle & instant cold start
+const RuleStudioModal = React.lazy(() =>
+  import('./components/RuleStudioModal').then((m) => ({ default: m.RuleStudioModal }))
+);
+const ExportActionModal = React.lazy(() =>
+  import('./components/ExportActionModal').then((m) => ({ default: m.ExportActionModal }))
+);
+const CommandPalette = React.lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const CodePeekModal = React.lazy(() =>
+  import('./components/CodePeekModal').then((m) => ({ default: m.CodePeekModal }))
+);
+const PrBriefingModal = React.lazy(() =>
+  import('./components/PrBriefingModal').then((m) => ({ default: m.PrBriefingModal }))
+);
+const ShortcutsHelpModal = React.lazy(() =>
+  import('./components/ShortcutsHelpModal').then((m) => ({ default: m.ShortcutsHelpModal }))
+);
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
 const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
@@ -100,26 +128,34 @@ function saveRunState(runId: string, state: PersistedRunState): void {
   }
 }
 
+function matchesSeverityFilter(finding: Finding, onlyHighSeverity: boolean): boolean {
+  if (!onlyHighSeverity) return true;
+  return finding.severity === 'critical' || finding.severity === 'high';
+}
+
 function pickSmartFileForUnit(
   unit: AngularUnit | undefined | null,
   findings: Finding[],
-  tab: ReviewFilterTab
+  tab: ReviewFilterTab,
+  onlyHighSeverity = false
 ): string | null {
   if (!unit || unit.files.length === 0) return null;
-  const matching = findings.filter((f) => f.unitId === unit.id && matchesFilterTab(f, tab));
-  // 1. Prefer first file in unit.files with a PENDING finding matching activeTab
+  const matching = findings.filter(
+    (f) =>
+      f.unitId === unit.id &&
+      matchesFilterTab(f, tab) &&
+      matchesSeverityFilter(f, onlyHighSeverity)
+  );
   for (const file of unit.files) {
     if (matching.some((f) => f.filePath === file.path && f.decision === 'pending')) {
       return file.path;
     }
   }
-  // 2. Fallback: first file with ANY finding matching activeTab
   for (const file of unit.files) {
     if (matching.some((f) => f.filePath === file.path)) {
       return file.path;
     }
   }
-  // 3. Fallback: first file in unit
   return unit.files[0]?.path ?? null;
 }
 
@@ -137,6 +173,7 @@ export const App: React.FC = () => {
   const [envStatus, setEnvStatus] = useState<EnvironmentStatus | null>(null);
   const [engineOffline, setEngineOffline] = useState(false);
   const [provider, setProvider] = useState<ReviewProvider>('ast-only');
+  const userChoseProviderRef = useRef(false);
 
   // Repo explorer state
   const [repoPath, setRepoPath] = useState<string>('');
@@ -151,18 +188,33 @@ export const App: React.FC = () => {
   const [activeRun, setActiveRun] = useState<ReviewRun | null>(null);
   const [scanProgress, setScanProgress] = useState<ScanProgressEvent | null>(null);
   const [startingRun, setStartingRun] = useState(false);
+  const [rescanning, setRescanning] = useState(false);
   const [viewPartialPaused, setViewPartialPaused] = useState(false);
+  const [dismissedRunningOverlay, setDismissedRunningOverlay] = useState(false);
+  const [aiReviewingUnitId, setAiReviewingUnitId] = useState<string | null>(null);
+
   const streamUnsubRef = useRef<(() => void) | null>(null);
   const restoredRunRef = useRef(false);
+  const inFlightRunFetchRef = useRef<string | null>(null);
+  const pendingRunRefetchRef = useRef<string | null>(null);
+  const dismissedRunningOverlayRef = useRef(false);
+  const activeRunIdRef = useRef<string | null>(null);
+  const findingMutationSeqRef = useRef<Map<string, number>>(new Map());
 
-  // Cockpit UI state (lifted sidebar filters + diff view controls + review progress)
+  // Keep refs synced for async SSE callbacks
+  dismissedRunningOverlayRef.current = dismissedRunningOverlay;
+  activeRunIdRef.current = activeRun?.id ?? null;
+
+  // Cockpit UI state
   const [activeTab, setActiveTab] = useState<ReviewFilterTab>('all');
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [focusedFindingId, setFocusedFindingId] = useState<string | null>(null);
   const [groupMode, setGroupMode] = useState<'risk' | 'cluster'>('risk');
   const [sidebarSearch, setSidebarSearch] = useState('');
+  const deferredSidebarSearch = useDeferredValue(sidebarSearch);
   const [onlyWithFindings, setOnlyWithFindings] = useState(false);
+  const [onlyHighSeverity, setOnlyHighSeverity] = useState(false);
   const [hideReviewed, setHideReviewed] = useState(false);
   const [reviewedUnitIds, setReviewedUnitIds] = useState<Set<string>>(() => new Set());
   const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split'>('unified');
@@ -204,8 +256,18 @@ export const App: React.FC = () => {
     title?: string;
     subtitle?: string;
   }>({ open: false, filePath: null, line: 1 });
-  const [commandOpen, setCommandOpen] = useState(false);
+  const [commandState, setCommandState] = useState<{
+    open: boolean;
+    mode: CommandPaletteMode;
+  }>({ open: false, mode: 'all' });
+  const [briefingOpen, setBriefingOpen] = useState(false);
+  const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const handleChangeProvider = useCallback((p: ReviewProvider) => {
+    userChoseProviderRef.current = true;
+    setProvider(p);
+  }, []);
 
   // Apply theme class to html element
   useEffect(() => {
@@ -244,9 +306,9 @@ export const App: React.FC = () => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const refreshRuns = useCallback(async (filterRepo?: string) => {
+  const refreshRuns = useCallback(async () => {
     try {
-      const list = await apiClient.listRuns(filterRepo || undefined);
+      const list = await apiClient.listRuns();
       setRecentRuns(list);
     } catch {
       // ignore if engine offline
@@ -262,6 +324,7 @@ export const App: React.FC = () => {
     setDiffViewMode(saved?.diffViewMode ?? 'unified');
     setFocusMode(Boolean(saved?.focusMode));
     setCardsCollapsed(false);
+    setOnlyHighSeverity(false);
 
     if (saved?.selectedUnitId && run.units.some((u) => u.id === saved.selectedUnitId)) {
       const unit = run.units.find((u) => u.id === saved.selectedUnitId)!;
@@ -289,11 +352,88 @@ export const App: React.FC = () => {
     setFocusedFindingId(null);
   }, []);
 
+  // Apply a full ReviewRun snapshot smoothly (preserving live-review selection if already reviewing!)
+  const applyRunSnapshot = useCallback(
+    (updatedRun: ReviewRun, fromStream: boolean) => {
+      const wasLiveReviewingSameRun =
+        dismissedRunningOverlayRef.current && activeRunIdRef.current === updatedRun.id;
+
+      setActiveRun(updatedRun);
+      try {
+        localStorage.setItem(ACTIVE_RUN_ID_KEY, updatedRun.id);
+      } catch {
+        // ignore
+      }
+      if (updatedRun.repoPath) {
+        setRepoPath(updatedRun.repoPath);
+      }
+
+      if (updatedRun.status === 'completed') {
+        setScanProgress(null);
+        setDismissedRunningOverlay(false);
+        if (!wasLiveReviewingSameRun) {
+          initializeRunCockpit(updatedRun);
+        }
+        void refreshRuns();
+        if (fromStream) {
+          notify(
+            'success',
+            wasLiveReviewingSameRun
+              ? 'AI chạy nền đã hoàn tất!'
+              : 'Hoàn tất phân tích PR!',
+            `Tổng cộng ${updatedRun.findings.length} vấn đề trên ${updatedRun.summary.logicalUnits} nhóm.`
+          );
+        }
+      } else if (updatedRun.status === 'paused-rate-limit') {
+        setDismissedRunningOverlay(false);
+        void refreshRuns();
+        if (fromStream) {
+          notify(
+            'info',
+            'Tạm dừng tại Checkpoint (Rate Limit)',
+            'Kết quả các batch đã xong đều đã được lưu an toàn.'
+          );
+        }
+      } else if (updatedRun.status === 'failed') {
+        setDismissedRunningOverlay(false);
+        if (fromStream) {
+          notify('error', 'Phiên review thất bại', updatedRun.error);
+        }
+      }
+    },
+    [initializeRunCockpit, notify, refreshRuns]
+  );
+
+  // Deduplicated full-run fetcher for lightweight SSE `run-updated` notifications
+  const fetchFullRunDeduplicated = useCallback(
+    async (targetRunId: string) => {
+      if (inFlightRunFetchRef.current === targetRunId) {
+        pendingRunRefetchRef.current = targetRunId;
+        return;
+      }
+      inFlightRunFetchRef.current = targetRunId;
+      try {
+        const full = await apiClient.getRun(targetRunId);
+        applyRunSnapshot(full, true);
+      } catch {
+        // ignore transient errors
+      } finally {
+        inFlightRunFetchRef.current = null;
+        if (pendingRunRefetchRef.current === targetRunId) {
+          pendingRunRefetchRef.current = null;
+          void fetchFullRunDeduplicated(targetRunId);
+        }
+      }
+    },
+    [applyRunSnapshot]
+  );
+
   const attachToRun = useCallback(
     async (runId: string, silentIfMissing = false) => {
       streamUnsubRef.current?.();
       streamUnsubRef.current = null;
       setViewPartialPaused(false);
+      setDismissedRunningOverlay(false);
 
       try {
         const initial = await apiClient.getRun(runId);
@@ -327,77 +467,92 @@ export const App: React.FC = () => {
         onProgress: (ev) => {
           setScanProgress(ev);
         },
-        onRunUpdated: (updatedRun) => {
-          setActiveRun(updatedRun);
-          try {
-            localStorage.setItem(ACTIVE_RUN_ID_KEY, updatedRun.id);
-          } catch {
-            // ignore
-          }
-          if (updatedRun.repoPath) {
-            setRepoPath(updatedRun.repoPath);
-          }
-          if (updatedRun.status === 'completed') {
-            setScanProgress(null);
-            initializeRunCockpit(updatedRun);
-            void refreshRuns();
-            notify(
-              'success',
-              'Hoàn tất phân tích PR!',
-              `Phát hiện ${updatedRun.findings.length} vấn đề trên ${updatedRun.summary.logicalUnits} Angular Units.`
-            );
-          } else if (updatedRun.status === 'paused-rate-limit') {
-            void refreshRuns();
-            notify(
-              'info',
-              'Tạm dừng tại Checkpoint (Rate Limit)',
-              'Kết quả các batch đã xong đều đã được lưu an toàn.'
-            );
-          } else if (updatedRun.status === 'failed') {
-            notify('error', 'Phiên review thất bại', updatedRun.error);
+        onRunUpdated: (payload: RunUpdatePayload) => {
+          if (isFullReviewRun(payload)) {
+            applyRunSnapshot(payload, true);
+          } else {
+            // Lightweight `{ runId, status, summary, partial? }` -> fetch gzipped full run cleanly
+            void fetchFullRunDeduplicated(payload.runId || runId);
           }
         }
       });
     },
-    [notify, refreshRuns, initializeRunCockpit]
+    [applyRunSnapshot, fetchFullRunDeduplicated, initializeRunCockpit]
   );
 
-  const checkHealth = useCallback(async () => {
+  // Fast Cold Start: ping `/api/ping` with exponential backoff (150ms -> 300ms -> 600ms -> 1500ms),
+  // then load `/api/health` in the background!
+  const loadHealthBackground = useCallback(async () => {
     try {
       const status = await apiClient.getHealth();
       setEnvStatus(status);
-      setEngineOffline(false);
-      await refreshRuns();
-
-      // Auto-restore active run on initial page mount
-      if (!restoredRunRef.current) {
-        restoredRunRef.current = true;
-        try {
-          const savedRunId = localStorage.getItem(ACTIVE_RUN_ID_KEY);
-          if (savedRunId) {
-            void attachToRun(savedRunId, true);
-          }
-        } catch {
-          // ignore
+      if (!userChoseProviderRef.current) {
+        if (status.claude.installed) {
+          setProvider('claude-cli');
+        } else if (status.codex.installed) {
+          setProvider('codex-cli');
+        } else {
+          setProvider('ast-only');
         }
       }
     } catch {
-      setEngineOffline(true);
+      // ignore background health errors if ping succeeded
     }
-  }, [refreshRuns, attachToRun]);
+  }, []);
+
+  const bootEngine = useCallback(async () => {
+    const delays = [150, 300, 600, 1500];
+    let connected = false;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        await apiClient.ping();
+        connected = true;
+        break;
+      } catch {
+        if (attempt === 0) {
+          // Only flash offline banner if still not up after first fast retry
+        }
+        if (attempt < delays.length) {
+          await new Promise((r) => window.setTimeout(r, delays[attempt]));
+        }
+      }
+    }
+
+    if (!connected) {
+      setEngineOffline(true);
+      return;
+    }
+
+    setEngineOffline(false);
+    // Fire runs + health + restore in parallel immediately after sub-1ms ping!
+    void loadHealthBackground();
+    void refreshRuns();
+
+    if (!restoredRunRef.current) {
+      restoredRunRef.current = true;
+      try {
+        const savedRunId = localStorage.getItem(ACTIVE_RUN_ID_KEY);
+        if (savedRunId) {
+          void attachToRun(savedRunId, true);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }, [attachToRun, loadHealthBackground, refreshRuns]);
 
   useEffect(() => {
-    void checkHealth();
-  }, [checkHealth]);
+    void bootEngine();
+  }, [bootEngine]);
 
-  // Auto-retry health ping while offline
+  // Auto-retry ping while offline
   useEffect(() => {
     if (!engineOffline) return;
     const timer = window.setInterval(() => {
-      void checkHealth();
-    }, 3500);
+      void bootEngine();
+    }, 2500);
     return () => window.clearInterval(timer);
-  }, [engineOffline, checkHealth]);
+  }, [engineOffline, bootEngine]);
 
   // Cleanup SSE on unmount
   useEffect(() => {
@@ -407,19 +562,25 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Persist per-run cockpit state whenever key state changes
+  // Debounced (300ms) localStorage persistence keyed on activeRunId — NEVER triggered by finding updates!
+  const activeRunId = activeRun?.id ?? null;
+  const activeRunStatus = activeRun?.status ?? null;
   useEffect(() => {
-    if (!activeRun || activeRun.status === 'running') return;
-    saveRunState(activeRun.id, {
-      selectedUnitId,
-      selectedFilePath,
-      activeTab,
-      reviewedUnitIds: Array.from(reviewedUnitIds),
-      diffViewMode,
-      focusMode
-    });
+    if (!activeRunId || activeRunStatus === 'running') return;
+    const timer = window.setTimeout(() => {
+      saveRunState(activeRunId, {
+        selectedUnitId,
+        selectedFilePath,
+        activeTab,
+        reviewedUnitIds: Array.from(reviewedUnitIds),
+        diffViewMode,
+        focusMode
+      });
+    }, 300);
+    return () => window.clearTimeout(timer);
   }, [
-    activeRun,
+    activeRunId,
+    activeRunStatus,
     selectedUnitId,
     selectedFilePath,
     activeTab,
@@ -483,7 +644,7 @@ export const App: React.FC = () => {
         setRepoPath(trimmed);
         setRepoInfo(info);
         setRecentRepos((prev) => saveRecentRepo(trimmed, prev));
-        void refreshRuns(trimmed);
+        void refreshRuns();
       } catch (err) {
         setRepoError(
           err instanceof Error ? err.message : 'Không thể đọc thông tin Git repository'
@@ -523,6 +684,7 @@ export const App: React.FC = () => {
   const handleStartDemo = useCallback(
     async (chosenProvider: ReviewProvider) => {
       setStartingRun(true);
+      setDismissedRunningOverlay(false);
       setScanProgress({
         runId: 'pending',
         stage: 'fetching-pr',
@@ -560,6 +722,7 @@ export const App: React.FC = () => {
       provider: ReviewProvider;
     }) => {
       setStartingRun(true);
+      setDismissedRunningOverlay(false);
       setScanProgress({
         runId: 'pending',
         stage: 'fetching-pr',
@@ -592,9 +755,43 @@ export const App: React.FC = () => {
     [attachToRun, notify]
   );
 
+  const handleRescanRun = useCallback(async () => {
+    if (!activeRun || rescanning) return;
+    setRescanning(true);
+    setDismissedRunningOverlay(false);
+    setScanProgress({
+      runId: 'pending',
+      stage: 'fetching-pr',
+      percent: 6,
+      message: 'Đang quét lại PR & đối chiếu Delta với phiên trước...',
+      timestamp: new Date().toISOString()
+    });
+    try {
+      const { runId } = await apiClient.startReview({
+        repoPath: activeRun.repoPath,
+        prNumber: activeRun.pr.number,
+        baseRef: activeRun.pr.baseRef,
+        headRef: activeRun.pr.headRef,
+        provider,
+        smartScope: true
+      });
+      await attachToRun(runId);
+    } catch (err) {
+      setScanProgress(null);
+      notify(
+        'error',
+        'Không thể quét lại PR',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setRescanning(false);
+    }
+  }, [activeRun, rescanning, provider, attachToRun, notify]);
+
   const handleResumeRun = useCallback(
     async (run: ReviewRun) => {
       setStartingRun(true);
+      setDismissedRunningOverlay(false);
       setScanProgress({
         runId: run.id,
         stage: 'running-ai-batches',
@@ -627,6 +824,31 @@ export const App: React.FC = () => {
     [attachToRun, notify]
   );
 
+  const handleDeleteRun = useCallback(
+    async (runId: string) => {
+      try {
+        await apiClient.deleteRun(runId);
+        setRecentRuns((prev) => prev.filter((r) => r.id !== runId));
+        try {
+          if (localStorage.getItem(ACTIVE_RUN_ID_KEY) === runId) {
+            localStorage.removeItem(ACTIVE_RUN_ID_KEY);
+          }
+          localStorage.removeItem(`prism-run-state:${runId}`);
+        } catch {
+          // ignore
+        }
+        notify('info', 'Đã xóa phiên review khỏi lịch sử');
+      } catch (err) {
+        notify(
+          'error',
+          'Không thể xóa phiên review',
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    },
+    [notify]
+  );
+
   const handleCancelScan = useCallback(async () => {
     streamUnsubRef.current?.();
     streamUnsubRef.current = null;
@@ -639,6 +861,7 @@ export const App: React.FC = () => {
     }
     setActiveRun(null);
     setScanProgress(null);
+    setDismissedRunningOverlay(false);
     try {
       localStorage.removeItem(ACTIVE_RUN_ID_KEY);
     } catch {
@@ -647,18 +870,44 @@ export const App: React.FC = () => {
     void refreshRuns();
   }, [activeRun, refreshRuns]);
 
+  const handleEnterLiveReview = useCallback(async () => {
+    const targetId = activeRun?.id || scanProgress?.runId;
+    if (targetId && targetId !== 'pending') {
+      try {
+        const latest = await apiClient.getRun(targetId);
+        setActiveRun(latest);
+        if (!selectedUnitId || !latest.units.some((u) => u.id === selectedUnitId)) {
+          initializeRunCockpit(latest);
+        }
+      } catch {
+        if (activeRun && !selectedUnitId) {
+          initializeRunCockpit(activeRun);
+        }
+      }
+    } else if (activeRun && !selectedUnitId) {
+      initializeRunCockpit(activeRun);
+    }
+    setDismissedRunningOverlay(true);
+    notify(
+      'info',
+      'Đã vào Cockpit với kết quả AST + Repo DNA',
+      'AI vẫn đang chạy nền và sẽ tự động đổ thêm nhận xét khi hoàn tất.'
+    );
+  }, [activeRun, scanProgress, selectedUnitId, initializeRunCockpit, notify]);
+
   const handleGoHome = useCallback(() => {
     streamUnsubRef.current?.();
     streamUnsubRef.current = null;
     setActiveRun(null);
     setScanProgress(null);
+    setDismissedRunningOverlay(false);
     try {
       localStorage.removeItem(ACTIVE_RUN_ID_KEY);
     } catch {
       // ignore
     }
-    void refreshRuns(repoPath || undefined);
-  }, [refreshRuns, repoPath]);
+    void refreshRuns();
+  }, [refreshRuns]);
 
   // Derived cockpit values
   const totalTabCounts = useMemo(
@@ -671,15 +920,29 @@ export const App: React.FC = () => {
     [activeRun?.findings]
   );
 
-  const { acceptedCount, resolvedFindingsCount } = useMemo(() => {
-    if (!activeRun) return { acceptedCount: 0, resolvedFindingsCount: 0 };
+  const { acceptedCount, resolvedFindingsCount, pendingAstCritHighCount } = useMemo(() => {
+    if (!activeRun) {
+      return { acceptedCount: 0, resolvedFindingsCount: 0, pendingAstCritHighCount: 0 };
+    }
     let accepted = 0;
     let resolved = 0;
+    let astCritHigh = 0;
     for (const f of activeRun.findings) {
       if (f.decision === 'accepted') accepted++;
       if (f.decision !== 'pending') resolved++;
+      if (
+        f.decision === 'pending' &&
+        f.source === 'ast-100' &&
+        (f.severity === 'critical' || f.severity === 'high')
+      ) {
+        astCritHigh++;
+      }
     }
-    return { acceptedCount: accepted, resolvedFindingsCount: resolved };
+    return {
+      acceptedCount: accepted,
+      resolvedFindingsCount: resolved,
+      pendingAstCritHighCount: astCritHigh
+    };
   }, [activeRun]);
 
   const reviewableUnits = useMemo(
@@ -712,20 +975,22 @@ export const App: React.FC = () => {
     return selectedUnit.files[0]?.path ?? null;
   }, [selectedUnit, selectedFilePath]);
 
-  // Exact visible ordered units matching UnitSidebar (for deterministic j/k navigation)
+  // Exact visible ordered units matching UnitSidebar (with useDeferredValue for zero-lag typing!)
   const visibleOrderedUnits = useMemo(() => {
     if (!activeRun) return [];
     const findingsMap = new Map<string, number>();
     for (const f of activeRun.findings) {
       if (!matchesFilterTab(f, activeTab)) continue;
+      if (!matchesSeverityFilter(f, onlyHighSeverity)) continue;
       findingsMap.set(f.unitId, (findingsMap.get(f.unitId) ?? 0) + 1);
     }
-    const q = sidebarSearch.trim().toLowerCase();
+    const q = deferredSidebarSearch.trim().toLowerCase();
     const baseSorted = reviewableUnits
       .filter((u) => {
         const count = findingsMap.get(u.id) ?? 0;
-        if (onlyWithFindings && count === 0) return false;
-        if (activeTab !== 'all' && count === 0) return false;
+        if ((onlyWithFindings || onlyHighSeverity || activeTab !== 'all') && count === 0) {
+          return false;
+        }
         if (hideReviewed && reviewedUnitIds.has(u.id)) return false;
         if (!q) return true;
         return (
@@ -750,7 +1015,6 @@ export const App: React.FC = () => {
       return baseSorted;
     }
 
-    // Match exact cluster rendering order in UnitSidebar
     const map = new Map<string, AngularUnit[]>();
     for (const u of baseSorted) {
       const key = u.featureCluster || 'other';
@@ -766,14 +1030,15 @@ export const App: React.FC = () => {
     activeRun,
     reviewableUnits,
     activeTab,
-    sidebarSearch,
+    deferredSidebarSearch,
     onlyWithFindings,
+    onlyHighSeverity,
     hideReviewed,
     reviewedUnitIds,
     groupMode
   ]);
 
-  // Deterministic sorted findings for active file (shared with DiffWorkspace for n/p & a/d)
+  // Deterministic sorted findings for active file
   const activeFileFindings = useMemo(() => {
     if (!activeRun || !selectedUnitId || !effectiveFilePath) return [];
     return activeRun.findings
@@ -781,10 +1046,11 @@ export const App: React.FC = () => {
         (f) =>
           f.unitId === selectedUnitId &&
           f.filePath === effectiveFilePath &&
-          matchesFilterTab(f, activeTab)
+          matchesFilterTab(f, activeTab) &&
+          matchesSeverityFilter(f, onlyHighSeverity)
       )
       .sort(sortFindingsDeterministic);
-  }, [activeRun, selectedUnitId, effectiveFilePath, activeTab]);
+  }, [activeRun, selectedUnitId, effectiveFilePath, activeTab, onlyHighSeverity]);
 
   // Auto-select first visible unit when filter hides currently selected unit
   useEffect(() => {
@@ -792,10 +1058,12 @@ export const App: React.FC = () => {
     if (!selectedUnitId || !visibleOrderedUnits.some((u) => u.id === selectedUnitId)) {
       const nextUnit = visibleOrderedUnits[0];
       setSelectedUnitId(nextUnit.id);
-      setSelectedFilePath(pickSmartFileForUnit(nextUnit, activeRun.findings, activeTab));
+      setSelectedFilePath(
+        pickSmartFileForUnit(nextUnit, activeRun.findings, activeTab, onlyHighSeverity)
+      );
       setFocusedFindingId(null);
     }
-  }, [activeRun, visibleOrderedUnits, selectedUnitId, activeTab]);
+  }, [activeRun, visibleOrderedUnits, selectedUnitId, activeTab, onlyHighSeverity]);
 
   // Auto-focus first pending finding in active file whenever file/unit/tab changes
   useEffect(() => {
@@ -814,12 +1082,17 @@ export const App: React.FC = () => {
     (nextTab: ReviewFilterTab) => {
       setActiveTab(nextTab);
       if (activeRun && selectedUnit) {
-        const smartFile = pickSmartFileForUnit(selectedUnit, activeRun.findings, nextTab);
+        const smartFile = pickSmartFileForUnit(
+          selectedUnit,
+          activeRun.findings,
+          nextTab,
+          onlyHighSeverity
+        );
         if (smartFile) setSelectedFilePath(smartFile);
       }
       setFocusedFindingId(null);
     },
-    [activeRun, selectedUnit]
+    [activeRun, selectedUnit, onlyHighSeverity]
   );
 
   const handleSelectUnit = useCallback(
@@ -829,11 +1102,33 @@ export const App: React.FC = () => {
         setSelectedFilePath(filePath);
       } else if (activeRun) {
         const unit = activeRun.units.find((u) => u.id === unitId);
-        setSelectedFilePath(pickSmartFileForUnit(unit, activeRun.findings, activeTab));
+        setSelectedFilePath(
+          pickSmartFileForUnit(unit, activeRun.findings, activeTab, onlyHighSeverity)
+        );
       }
       setFocusedFindingId(null);
     },
-    [activeRun, activeTab]
+    [activeRun, activeTab, onlyHighSeverity]
+  );
+
+  const selectedUnitIndex = useMemo(
+    () => visibleOrderedUnits.findIndex((u) => u.id === selectedUnitId),
+    [visibleOrderedUnits, selectedUnitId]
+  );
+
+  const handleStepUnit = useCallback(
+    (direction: 1 | -1) => {
+      if (visibleOrderedUnits.length === 0) return;
+      const nextIdx = Math.max(
+        0,
+        Math.min(visibleOrderedUnits.length - 1, selectedUnitIndex + direction)
+      );
+      const target = visibleOrderedUnits[nextIdx];
+      if (target && target.id !== selectedUnitId) {
+        handleSelectUnit(target.id);
+      }
+    },
+    [visibleOrderedUnits, selectedUnitIndex, selectedUnitId, handleSelectUnit]
   );
 
   const handleToggleUnitReviewed = useCallback((unitId: string) => {
@@ -845,19 +1140,160 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const handleStepFinding = useCallback(
-    (direction: 1 | -1) => {
-      if (activeFileFindings.length === 0) return;
-      const curIdx = activeFileFindings.findIndex((f) => f.id === focusedFindingId);
-      const nextIdx =
-        curIdx < 0
-          ? 0
-          : (curIdx + direction + activeFileFindings.length) % activeFileFindings.length;
-      setFocusedFindingId(activeFileFindings[nextIdx].id);
+  const handleMarkReviewedAndNext = useCallback(
+    (unitId: string) => {
+      const nextReviewed = new Set(reviewedUnitIds);
+      nextReviewed.add(unitId);
+      setReviewedUnitIds(nextReviewed);
+
+      const curIdx = visibleOrderedUnits.findIndex((u) => u.id === unitId);
+      const nextUnreviewed =
+        (curIdx >= 0
+          ? visibleOrderedUnits.slice(curIdx + 1).find((u) => !nextReviewed.has(u.id))
+          : undefined) ??
+        visibleOrderedUnits.slice(0, Math.max(0, curIdx)).find((u) => !nextReviewed.has(u.id));
+
+      if (nextUnreviewed) {
+        handleSelectUnit(nextUnreviewed.id);
+      } else {
+        notify('success', 'Đã xem hết tất cả nhóm hiển thị!', 'Bạn có thể bấm Xuất Review ở góc trên phải.');
+      }
     },
-    [activeFileFindings, focusedFindingId]
+    [reviewedUnitIds, visibleOrderedUnits, handleSelectUnit, notify]
   );
 
+  // Cross-file & Cross-unit `n` / `p` finding navigation!
+  const handleStepFinding = useCallback(
+    (direction: 1 | -1) => {
+      if (!activeRun || !selectedUnit) return;
+
+      const curIdx = activeFileFindings.findIndex((f) => f.id === focusedFindingId);
+      const nextInFileIdx = curIdx + direction;
+
+      // 1. Stay inside current file if within bounds
+      if (
+        activeFileFindings.length > 0 &&
+        curIdx >= 0 &&
+        nextInFileIdx >= 0 &&
+        nextInFileIdx < activeFileFindings.length
+      ) {
+        setFocusedFindingId(activeFileFindings[nextInFileIdx].id);
+        return;
+      }
+
+      // 2. If no finding focused yet in current file, focus first/last
+      if (activeFileFindings.length > 0 && curIdx < 0) {
+        setFocusedFindingId(
+          direction === 1
+            ? activeFileFindings[0].id
+            : activeFileFindings[activeFileFindings.length - 1].id
+        );
+        return;
+      }
+
+      // 3. Jump to next/previous file with matching findings inside the SAME unit
+      const curFileIdx = selectedUnit.files.findIndex((f) => f.path === effectiveFilePath);
+      const fileCount = selectedUnit.files.length;
+      if (fileCount > 1 && curFileIdx >= 0) {
+        const candidateFiles =
+          direction === 1
+            ? selectedUnit.files.slice(curFileIdx + 1)
+            : [...selectedUnit.files.slice(0, curFileIdx)].reverse();
+
+        for (const file of candidateFiles) {
+          const matches = activeRun.findings
+            .filter(
+              (f) =>
+                f.unitId === selectedUnit.id &&
+                f.filePath === file.path &&
+                matchesFilterTab(f, activeTab) &&
+                matchesSeverityFilter(f, onlyHighSeverity)
+            )
+            .sort(sortFindingsDeterministic);
+          if (matches.length > 0) {
+            setSelectedFilePath(file.path);
+            setFocusedFindingId(direction === 1 ? matches[0].id : matches[matches.length - 1].id);
+            return;
+          }
+        }
+      }
+
+      // 4. Jump to next/previous unit in visibleOrderedUnits with findings (preferring pending)
+      if (visibleOrderedUnits.length > 1 && selectedUnitIndex >= 0) {
+        const orderedCandidates =
+          direction === 1
+            ? [
+                ...visibleOrderedUnits.slice(selectedUnitIndex + 1),
+                ...visibleOrderedUnits.slice(0, selectedUnitIndex)
+              ]
+            : [
+                ...[...visibleOrderedUnits.slice(0, selectedUnitIndex)].reverse(),
+                ...[...visibleOrderedUnits.slice(selectedUnitIndex + 1)].reverse()
+              ];
+
+        const findUnitTarget = (requirePending: boolean) => {
+          for (const candidateUnit of orderedCandidates) {
+            const unitMatches = activeRun.findings.filter(
+              (f) =>
+                f.unitId === candidateUnit.id &&
+                matchesFilterTab(f, activeTab) &&
+                matchesSeverityFilter(f, onlyHighSeverity) &&
+                (!requirePending || f.decision === 'pending')
+            );
+            if (unitMatches.length === 0) continue;
+            const smartFile =
+              pickSmartFileForUnit(candidateUnit, activeRun.findings, activeTab, onlyHighSeverity) ??
+              unitMatches[0].filePath;
+            const fileMatches = activeRun.findings
+              .filter(
+                (f) =>
+                  f.unitId === candidateUnit.id &&
+                  f.filePath === smartFile &&
+                  matchesFilterTab(f, activeTab) &&
+                  matchesSeverityFilter(f, onlyHighSeverity)
+              )
+              .sort(sortFindingsDeterministic);
+            const chosen =
+              (requirePending ? fileMatches.find((f) => f.decision === 'pending') : undefined) ??
+              (direction === 1 ? fileMatches[0] : fileMatches[fileMatches.length - 1]);
+            if (chosen) {
+              setSelectedUnitId(candidateUnit.id);
+              setSelectedFilePath(smartFile);
+              setFocusedFindingId(chosen.id);
+              notify('info', `Chuyển sang ${candidateUnit.name}`, smartFile, { durationMs: 2200 });
+              return true;
+            }
+          }
+          return false;
+        };
+
+        if (findUnitTarget(true) || findUnitTarget(false)) {
+          return;
+        }
+      }
+
+      // 5. Fallback wrap inside current file
+      if (activeFileFindings.length > 0) {
+        const wrapped =
+          (curIdx + direction + activeFileFindings.length) % activeFileFindings.length;
+        setFocusedFindingId(activeFileFindings[wrapped].id);
+      }
+    },
+    [
+      activeRun,
+      selectedUnit,
+      activeFileFindings,
+      focusedFindingId,
+      effectiveFilePath,
+      activeTab,
+      onlyHighSeverity,
+      visibleOrderedUnits,
+      selectedUnitIndex,
+      notify
+    ]
+  );
+
+  // Single Finding Update with Out-of-Order Seq Guard + 5-Second Undo Toast
   const handleUpdateFinding = useCallback(
     async (
       findingId: string,
@@ -865,9 +1301,17 @@ export const App: React.FC = () => {
         decision?: FindingDecision;
         editedMessage?: string;
         falsePositiveReason?: string;
-      }
+      },
+      options?: { silentUndo?: boolean }
     ) => {
       if (!activeRun) return;
+      const runId = activeRun.id;
+      const existing = activeRun.findings.find((f) => f.id === findingId);
+      const prevDecision = existing?.decision;
+
+      // Increment per-finding mutation sequence so out-of-order HTTP responses cannot overwrite newer state
+      const seq = (findingMutationSeqRef.current.get(findingId) ?? 0) + 1;
+      findingMutationSeqRef.current.set(findingId, seq);
 
       // Auto-advance focus to next pending finding when triaging a finding out of 'pending'
       if (patch.decision && patch.decision !== 'pending') {
@@ -884,7 +1328,7 @@ export const App: React.FC = () => {
 
       // Optimistic update
       setActiveRun((prev) => {
-        if (!prev) return prev;
+        if (!prev || prev.id !== runId) return prev;
         const nextFindings = prev.findings.map((f) =>
           f.id === findingId
             ? {
@@ -898,10 +1342,37 @@ export const App: React.FC = () => {
         return { ...prev, findings: nextFindings };
       });
 
+      // 5-second Undo toast for single-card Accept / Dismiss triage
+      if (
+        !options?.silentUndo &&
+        prevDecision &&
+        patch.decision &&
+        patch.decision !== prevDecision &&
+        (patch.decision === 'accepted' || patch.decision === 'dismissed')
+      ) {
+        notify(
+          'info',
+          patch.decision === 'accepted' ? 'Đã chấp nhận nhận xét' : 'Đã bỏ qua nhận xét',
+          existing?.title,
+          {
+            durationMs: 5000,
+            action: {
+              label: 'Hoàn tác',
+              onClick: () => {
+                void handleUpdateFinding(findingId, { decision: prevDecision }, { silentUndo: true });
+              }
+            }
+          }
+        );
+      }
+
       try {
-        const updated = await apiClient.updateFinding(activeRun.id, findingId, patch);
+        const updated = await apiClient.updateFinding(runId, findingId, patch);
+        // Out-of-order guard: ignore stale response if user already triggered a newer mutation
+        if (findingMutationSeqRef.current.get(findingId) !== seq) return;
+
         setActiveRun((prev) => {
-          if (!prev) return prev;
+          if (!prev || prev.id !== runId) return prev;
           return {
             ...prev,
             findings: prev.findings.map((f) => (f.id === findingId ? updated : f))
@@ -915,6 +1386,15 @@ export const App: React.FC = () => {
           );
         }
       } catch (err) {
+        if (findingMutationSeqRef.current.get(findingId) === seq && existing) {
+          setActiveRun((prev) => {
+            if (!prev || prev.id !== runId) return prev;
+            return {
+              ...prev,
+              findings: prev.findings.map((f) => (f.id === findingId ? existing : f))
+            };
+          });
+        }
         notify(
           'error',
           'Không thể lưu trạng thái nhận xét',
@@ -923,6 +1403,151 @@ export const App: React.FC = () => {
       }
     },
     [activeRun, activeFileFindings, notify]
+  );
+
+  // FEATURE 1: Create & Delete Manual Human Inline Comments
+  const handleCreateManualFinding = useCallback(
+    async (req: CreateManualFindingRequest) => {
+      if (!activeRun) return;
+      const runId = activeRun.id;
+      try {
+        const res = await apiClient.createManualFinding(runId, req);
+        setActiveRun((prev) => {
+          if (!prev || prev.id !== runId) return prev;
+          const nextUnits = prev.units.map((u) =>
+            u.id === req.unitId
+              ? {
+                  ...u,
+                  findingCounts: {
+                    ...u.findingCounts,
+                    total: u.findingCounts.total + 1
+                  }
+                }
+              : u
+          );
+          return {
+            ...prev,
+            summary: res.summary,
+            units: nextUnits,
+            findings: [...prev.findings, res.finding]
+          };
+        });
+        setFocusedFindingId(res.finding.id);
+        notify('success', 'Đã thêm nhận xét thủ công (Đã chốt)', `${req.filePath}:${req.line}`);
+      } catch (err) {
+        notify(
+          'error',
+          'Không thể lưu nhận xét thủ công',
+          err instanceof Error ? err.message : undefined
+        );
+        throw err;
+      }
+    },
+    [activeRun, notify]
+  );
+
+  const handleDeleteManualFinding = useCallback(
+    async (findingId: string) => {
+      if (!activeRun) return;
+      const runId = activeRun.id;
+      const target = activeRun.findings.find((f) => f.id === findingId);
+      try {
+        const res = await apiClient.deleteManualFinding(runId, findingId);
+        setActiveRun((prev) => {
+          if (!prev || prev.id !== runId) return prev;
+          const nextUnits = target
+            ? prev.units.map((u) =>
+                u.id === target.unitId
+                  ? {
+                      ...u,
+                      findingCounts: {
+                        ...u.findingCounts,
+                        total: Math.max(0, u.findingCounts.total - 1)
+                      }
+                    }
+                  : u
+              )
+            : prev.units;
+          return {
+            ...prev,
+            summary: res.summary,
+            units: nextUnits,
+            findings: prev.findings.filter((f) => f.id !== findingId)
+          };
+        });
+        notify('info', 'Đã xóa nhận xét thủ công');
+      } catch (err) {
+        notify(
+          'error',
+          'Không thể xóa nhận xét',
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    },
+    [activeRun, notify]
+  );
+
+  // FEATURE 2: On-Demand AI Deep-Dive per Unit (`✨ Soi AI`)
+  const handleReviewUnitWithAi = useCallback(
+    async (unitId: string, chosenProvider: 'claude-cli' | 'codex-cli' | 'both') => {
+      if (!activeRun || aiReviewingUnitId) return;
+      const runId = activeRun.id;
+      const targetUnit = activeRun.units.find((u) => u.id === unitId);
+      setAiReviewingUnitId(unitId);
+      try {
+        const res = await apiClient.reviewUnitWithAi(runId, unitId, {
+          provider: chosenProvider
+        });
+        setActiveRun((prev) => {
+          if (!prev || prev.id !== runId) return prev;
+          const addedCount = res.addedFindings.length;
+          const nextUnits = prev.units.map((u) =>
+            u.id === unitId
+              ? {
+                  ...u,
+                  findingCounts: {
+                    ...u.findingCounts,
+                    ai: u.findingCounts.ai + addedCount,
+                    total: u.findingCounts.total + addedCount
+                  }
+                }
+              : u
+          );
+          return {
+            ...prev,
+            summary: res.summary,
+            units: nextUnits,
+            findings: res.findings
+          };
+        });
+
+        if (res.addedFindings.length > 0) {
+          const firstAdded = res.addedFindings[0];
+          setSelectedFilePath(firstAdded.filePath);
+          setFocusedFindingId(firstAdded.id);
+          notify(
+            'success',
+            `Soi AI hoàn tất trên ${targetUnit?.name ?? 'Unit'}`,
+            `Phát hiện thêm ${res.addedFindings.length} vấn đề mới.`
+          );
+        } else {
+          notify(
+            'info',
+            `Soi AI hoàn tất trên ${targetUnit?.name ?? 'Unit'}`,
+            'Không phát hiện thêm vấn đề logic hay bảo mật mới.'
+          );
+        }
+      } catch (err) {
+        notify(
+          'error',
+          'Soi AI trên Unit thất bại',
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setAiReviewingUnitId(null);
+      }
+    },
+    [activeRun, aiReviewingUnitId, notify]
   );
 
   // Unified Single-Request Bulk Triage with 6-Second Undo Toast
@@ -946,7 +1571,6 @@ export const App: React.FC = () => {
       const targetIds = new Set(targets.map((t) => t.id));
 
       setBatchBusy(true);
-      // Optimistic update
       setActiveRun((prev) => {
         if (!prev || prev.id !== runId) return prev;
         return {
@@ -955,12 +1579,13 @@ export const App: React.FC = () => {
         };
       });
 
-      // Auto-advance focus if the focused card was resolved by this bulk action
       if (decision !== 'pending' && focusedFindingId && targetIds.has(focusedFindingId)) {
         const curIdx = activeFileFindings.findIndex((f) => f.id === focusedFindingId);
         const nextPending =
           (curIdx >= 0
-            ? activeFileFindings.slice(curIdx + 1).find((f) => !targetIds.has(f.id) && f.decision === 'pending')
+            ? activeFileFindings
+                .slice(curIdx + 1)
+                .find((f) => !targetIds.has(f.id) && f.decision === 'pending')
             : undefined) ??
           activeFileFindings.find((f) => !targetIds.has(f.id) && f.decision === 'pending');
         if (nextPending) {
@@ -1013,7 +1638,6 @@ export const App: React.FC = () => {
           }
         });
       } catch (err) {
-        // Revert optimistic update on error
         const revertMap = new Map(undoSnapshot.map((u) => [u.findingId, u.decision!]));
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
@@ -1080,7 +1704,8 @@ export const App: React.FC = () => {
         (f) =>
           f.filePath === filePath &&
           f.decision === 'pending' &&
-          matchesFilterTab(f, activeTab)
+          matchesFilterTab(f, activeTab) &&
+          matchesSeverityFilter(f, onlyHighSeverity)
       );
       if (targets.length === 0) return;
       void runBatchDecision(
@@ -1090,7 +1715,7 @@ export const App: React.FC = () => {
         filePath
       );
     },
-    [activeRun, activeTab, runBatchDecision]
+    [activeRun, activeTab, onlyHighSeverity, runBatchDecision]
   );
 
   const handleBatchUpdateRule = useCallback(
@@ -1111,7 +1736,6 @@ export const App: React.FC = () => {
     [activeRun, runBatchDecision]
   );
 
-  // Jump to file (preserving activeTab unless findingId requires 'all')
   const handleJumpToFile = useCallback(
     (filePath: string, findingId?: string, line?: number) => {
       if (!activeRun) return;
@@ -1122,8 +1746,13 @@ export const App: React.FC = () => {
 
       if (findingId) {
         const targetFinding = activeRun.findings.find((f) => f.id === findingId);
-        if (targetFinding && !matchesFilterTab(targetFinding, activeTab)) {
-          setActiveTab('all');
+        if (targetFinding) {
+          if (!matchesFilterTab(targetFinding, activeTab)) {
+            setActiveTab('all');
+          }
+          if (!matchesSeverityFilter(targetFinding, onlyHighSeverity)) {
+            setOnlyHighSeverity(false);
+          }
         }
         setFocusedFindingId(findingId);
       }
@@ -1135,8 +1764,24 @@ export const App: React.FC = () => {
         setHighlightLineRequest({ filePath, line, seq: Date.now() });
       }
     },
-    [activeRun, activeTab]
+    [activeRun, activeTab, onlyHighSeverity]
   );
+
+  const handleJumpToDiffLine = useCallback(
+    (unitId: string, filePath: string, line: number) => {
+      setSelectedUnitId(unitId);
+      setSelectedFilePath(filePath);
+      setFocusMode(false);
+      setHighlightLineRequest({ filePath, line: Math.max(1, line), seq: Date.now() });
+    },
+    []
+  );
+
+  const handleSelectClusterFromBriefing = useCallback((clusterName: string) => {
+    setShowSidebar(true);
+    setGroupMode('cluster');
+    setSidebarSearch(clusterName);
+  }, []);
 
   const handlePeekFile = useCallback(
     (filePath: string, line: number, title?: string, subtitle?: string) => {
@@ -1167,7 +1812,7 @@ export const App: React.FC = () => {
 
   const handleUnacceptFinding = useCallback(
     (id: string) => {
-      void handleUpdateFinding(id, { decision: 'pending' });
+      void handleUpdateFinding(id, { decision: 'pending' }, { silentUndo: true });
     },
     [handleUpdateFinding]
   );
@@ -1192,6 +1837,10 @@ export const App: React.FC = () => {
     setOnlyWithFindings((v) => !v);
   }, []);
 
+  const handleToggleOnlyHighSeverity = useCallback(() => {
+    setOnlyHighSeverity((v) => !v);
+  }, []);
+
   const handleToggleHideReviewed = useCallback(() => {
     setHideReviewed((v) => !v);
   }, []);
@@ -1208,25 +1857,33 @@ export const App: React.FC = () => {
     setDiffViewMode((m) => (m === 'unified' ? 'split' : 'unified'));
   }, []);
 
-  // Global keyboard shortcuts (⌘K, 1-5, j/k, n/p, a/d, v, c, [, ], Esc)
-  // NOTE: Never hijack ArrowDown/ArrowUp so arrow keys naturally scroll the diff!
+  // Global keyboard shortcuts (⌘K, ⌘⇧F, ?, 1-5, j/k, n/p, a/d, v, c, [, ], Esc)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setCommandOpen((v) => !v);
+        setCommandState((prev) => ({ open: !prev.open, mode: 'all' }));
         return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        if (activeRun) {
+          e.preventDefault();
+          setCommandState({ open: true, mode: 'diff' });
+          return;
+        }
       }
 
       if (e.key === 'Escape') {
         if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
-        else if (commandOpen) setCommandOpen(false);
+        else if (shortcutsHelpOpen) setShortcutsHelpOpen(false);
+        else if (briefingOpen) setBriefingOpen(false);
+        else if (commandState.open) setCommandState((prev) => ({ ...prev, open: false }));
         else if (ruleStudioOpen) setRuleStudioOpen(false);
         else if (exportModal.open) setExportModal((prev) => ({ ...prev, open: false }));
         return;
       }
 
-      // Skip single-key shortcuts when typing inside inputs/textareas, holding modifiers, or modals are open
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       const isTyping =
@@ -1234,12 +1891,29 @@ export const App: React.FC = () => {
         tag === 'TEXTAREA' ||
         tag === 'SELECT' ||
         (e.target as HTMLElement | null)?.isContentEditable;
+      if (isTyping) return;
+
+      // `?` opens Shortcuts & Glossary modal anywhere (when no other modal is open)
       if (
-        isTyping ||
-        commandOpen ||
+        e.key === '?' &&
+        !commandState.open &&
+        !ruleStudioOpen &&
+        !exportModal.open &&
+        !codePeek.open &&
+        !briefingOpen
+      ) {
+        e.preventDefault();
+        setShortcutsHelpOpen((v) => !v);
+        return;
+      }
+
+      if (
+        commandState.open ||
         ruleStudioOpen ||
         exportModal.open ||
         codePeek.open ||
+        briefingOpen ||
+        shortcutsHelpOpen ||
         !activeRun
       ) {
         return;
@@ -1259,35 +1933,25 @@ export const App: React.FC = () => {
 
       if (e.key === 'j') {
         e.preventDefault();
-        if (visibleOrderedUnits.length === 0) return;
-        const idx = visibleOrderedUnits.findIndex((u) => u.id === selectedUnitId);
-        const next = visibleOrderedUnits[Math.min(visibleOrderedUnits.length - 1, idx + 1)];
-        if (next) handleSelectUnit(next.id);
+        handleStepUnit(1);
         return;
       }
 
       if (e.key === 'k') {
         e.preventDefault();
-        if (visibleOrderedUnits.length === 0) return;
-        const idx = visibleOrderedUnits.findIndex((u) => u.id === selectedUnitId);
-        const prev = visibleOrderedUnits[Math.max(0, idx - 1)];
-        if (prev) handleSelectUnit(prev.id);
+        handleStepUnit(-1);
         return;
       }
 
       if (e.key === 'n') {
-        if (activeFileFindings.length > 0) {
-          e.preventDefault();
-          handleStepFinding(1);
-        }
+        e.preventDefault();
+        handleStepFinding(1);
         return;
       }
 
       if (e.key === 'p') {
-        if (activeFileFindings.length > 0) {
-          e.preventDefault();
-          handleStepFinding(-1);
-        }
+        e.preventDefault();
+        handleStepFinding(-1);
         return;
       }
 
@@ -1333,23 +1997,27 @@ export const App: React.FC = () => {
   }, [
     activeRun,
     activeFileFindings,
+    briefingOpen,
     codePeek.open,
-    commandOpen,
+    commandState.open,
     exportModal.open,
     focusedFindingId,
     handleChangeTab,
-    handleSelectUnit,
     handleStepFinding,
+    handleStepUnit,
     handleToggleUnitReviewed,
     handleUpdateFinding,
     ruleStudioOpen,
     selectedUnitId,
-    visibleOrderedUnits
+    shortcutsHelpOpen
   ]);
 
+  const backgroundScanning = Boolean(
+    activeRun && activeRun.status === 'running' && dismissedRunningOverlay
+  );
+
   const showScanOverlay =
-    Boolean(scanProgress) ||
-    activeRun?.status === 'running' ||
+    (!dismissedRunningOverlay && (Boolean(scanProgress) || activeRun?.status === 'running')) ||
     (activeRun?.status === 'paused-rate-limit' && !viewPartialPaused) ||
     activeRun?.status === 'failed';
 
@@ -1360,10 +2028,15 @@ export const App: React.FC = () => {
         theme={theme}
         onToggleTheme={handleToggleTheme}
         provider={provider}
-        onChangeProvider={setProvider}
+        onChangeProvider={handleChangeProvider}
         envStatus={envStatus}
         activeRun={showScanOverlay ? null : activeRun}
         acceptedCount={acceptedCount}
+        backgroundScanning={backgroundScanning}
+        backgroundProgressPercent={scanProgress?.percent}
+        onShowScanProgress={() => setDismissedRunningOverlay(false)}
+        rescanning={rescanning}
+        onRescanRun={() => void handleRescanRun()}
         showSidebar={showSidebar}
         onToggleSidebar={handleToggleSidebar}
         showInspector={showInspector}
@@ -1373,7 +2046,8 @@ export const App: React.FC = () => {
           setRuleStudioDraft({});
           setRuleStudioOpen(true);
         }}
-        onOpenCommandPalette={() => setCommandOpen(true)}
+        onOpenCommandPalette={() => setCommandState({ open: true, mode: 'all' })}
+        onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
         onOpenExportModal={() => setExportModal({ open: true, tab: 'github' })}
       />
 
@@ -1391,13 +2065,15 @@ export const App: React.FC = () => {
             setScanProgress(null);
             if (activeRun) initializeRunCockpit(activeRun);
           }}
+          onEnterLiveReview={() => void handleEnterLiveReview()}
         />
       ) : !activeRun ? (
         <WelcomeSetup
           envStatus={envStatus}
           engineOffline={engineOffline}
-          onRetryHealth={() => void checkHealth()}
+          onRetryHealth={() => void bootEngine()}
           provider={provider}
+          onChangeProvider={handleChangeProvider}
           repoPath={repoPath}
           recentRepos={recentRepos}
           repoInfo={repoInfo}
@@ -1411,6 +2087,8 @@ export const App: React.FC = () => {
           onStartPrReview={(opts) => void handleStartPrReview(opts)}
           onOpenRun={(id) => void attachToRun(id)}
           onResumeRun={(run) => void handleResumeRun(run)}
+          onDeleteRun={(id) => void handleDeleteRun(id)}
+          onNotify={notify}
           starting={startingRun}
         />
       ) : (
@@ -1422,10 +2100,13 @@ export const App: React.FC = () => {
             onChangeTab={handleChangeTab}
             totalTabCounts={totalTabCounts}
             pendingTabCounts={pendingTabCounts}
+            pendingAstCritHighCount={pendingAstCritHighCount}
             reviewedCount={reviewedCount}
             totalReviewableUnits={reviewableUnits.length}
             resolvedFindingsCount={resolvedFindingsCount}
             totalFindingsCount={activeRun.findings.length}
+            onOpenBriefing={() => setBriefingOpen(true)}
+            onAcceptAllAstHigh={handleAcceptAllAstHigh}
             onAcceptTabPending={handleAcceptTabPending}
             batchBusy={batchBusy}
           />
@@ -1449,6 +2130,8 @@ export const App: React.FC = () => {
                   onChangeSearch={setSidebarSearch}
                   onlyWithFindings={onlyWithFindings}
                   onToggleOnlyWithFindings={handleToggleOnlyWithFindings}
+                  onlyHighSeverity={onlyHighSeverity}
+                  onToggleOnlyHighSeverity={handleToggleOnlyHighSeverity}
                   hideReviewed={hideReviewed}
                   onToggleHideReviewed={handleToggleHideReviewed}
                   reviewedUnitIds={reviewedUnitIds}
@@ -1467,16 +2150,28 @@ export const App: React.FC = () => {
 
             {/* Center Pane: Triplet File Tabs + Unified/Split Diff + Inline Finding Cards */}
             <DiffWorkspace
+              repoPath={activeRun.repoPath}
               unit={selectedUnit}
               selectedFilePath={effectiveFilePath}
               onSelectFilePath={setSelectedFilePath}
               findings={activeRun.findings}
               activeTab={activeTab}
+              onlyHighSeverity={onlyHighSeverity}
               focusedFindingId={focusedFindingId}
               onFocusFinding={setFocusedFindingId}
               onStepFinding={handleStepFinding}
+              onStepUnit={handleStepUnit}
+              canStepPrevUnit={selectedUnitIndex > 0}
+              canStepNextUnit={
+                selectedUnitIndex >= 0 && selectedUnitIndex < visibleOrderedUnits.length - 1
+              }
               isUnitReviewed={Boolean(selectedUnit && reviewedUnitIds.has(selectedUnit.id))}
               onToggleUnitReviewed={handleToggleUnitReviewed}
+              onMarkReviewedAndNext={handleMarkReviewedAndNext}
+              provider={provider}
+              envStatus={envStatus}
+              aiReviewingUnitId={aiReviewingUnitId}
+              onReviewUnitWithAi={handleReviewUnitWithAi}
               diffViewMode={diffViewMode}
               onChangeDiffViewMode={setDiffViewMode}
               focusMode={focusMode}
@@ -1487,6 +2182,8 @@ export const App: React.FC = () => {
               onOpenBlastRadius={handleOpenBlastRadius}
               onPeekFile={handlePeekFile}
               onUpdateFinding={handleUpdateFinding}
+              onCreateManualFinding={handleCreateManualFinding}
+              onDeleteManualFinding={handleDeleteManualFinding}
               onBatchUpdateRule={handleBatchUpdateRule}
               onAcceptFilePending={handleAcceptFilePending}
               onCreateRuleFromFinding={handleCreateRuleFromFinding}
@@ -1514,9 +2211,7 @@ export const App: React.FC = () => {
                   onJumpToFile={handleJumpToFile}
                   onPeekFile={handlePeekFile}
                   onUnacceptFinding={handleUnacceptFinding}
-                  onAcceptAllAstHigh={handleAcceptAllAstHigh}
                   onOpenExport={handleOpenExport}
-                  batchAccepting={batchBusy}
                 />
               </>
             )}
@@ -1524,55 +2219,87 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Modals */}
-      <CodePeekModal
-        open={codePeek.open}
-        repoPath={activeRun?.repoPath || repoPath || '.'}
-        filePath={codePeek.filePath}
-        line={codePeek.line}
-        title={codePeek.title}
-        subtitle={codePeek.subtitle}
-        onClose={() => setCodePeek((prev) => ({ ...prev, open: false }))}
-        onCopySuccess={handleCopySuccess}
-      />
+      {/* Lazy-Loaded Modals */}
+      <Suspense fallback={null}>
+        {codePeek.open && (
+          <CodePeekModal
+            open={codePeek.open}
+            repoPath={activeRun?.repoPath || repoPath || '.'}
+            filePath={codePeek.filePath}
+            line={codePeek.line}
+            title={codePeek.title}
+            subtitle={codePeek.subtitle}
+            onClose={() => setCodePeek((prev) => ({ ...prev, open: false }))}
+            onCopySuccess={handleCopySuccess}
+          />
+        )}
 
-      <RuleStudioModal
-        open={ruleStudioOpen}
-        repoPath={activeRun?.repoPath || repoPath || '.'}
-        initialPrompt={ruleStudioDraft.prompt}
-        initialSampleCode={ruleStudioDraft.sample}
-        onClose={() => setRuleStudioOpen(false)}
-        onNotify={notify}
-      />
+        {ruleStudioOpen && (
+          <RuleStudioModal
+            open={ruleStudioOpen}
+            repoPath={activeRun?.repoPath || repoPath || '.'}
+            initialPrompt={ruleStudioDraft.prompt}
+            initialSampleCode={ruleStudioDraft.sample}
+            onClose={() => setRuleStudioOpen(false)}
+            onNotify={notify}
+          />
+        )}
 
-      <ExportActionModal
-        open={exportModal.open}
-        initialTab={exportModal.tab}
-        run={activeRun}
-        onClose={() => setExportModal((prev) => ({ ...prev, open: false }))}
-        onNotify={notify}
-      />
+        {exportModal.open && (
+          <ExportActionModal
+            open={exportModal.open}
+            initialTab={exportModal.tab}
+            run={activeRun}
+            onClose={() => setExportModal((prev) => ({ ...prev, open: false }))}
+            onNotify={notify}
+          />
+        )}
 
-      <CommandPalette
-        open={commandOpen}
-        onClose={() => setCommandOpen(false)}
-        run={activeRun}
-        theme={theme}
-        onSelectUnit={(id) => handleSelectUnit(id)}
-        onSelectTab={handleChangeTab}
-        onAcceptAllAstHigh={handleAcceptAllAstHigh}
-        onOpenRuleStudio={() => {
-          setRuleStudioDraft({});
-          setRuleStudioOpen(true);
-        }}
-        onOpenExport={handleOpenExport}
-        onToggleTheme={handleToggleTheme}
-        onToggleSidebar={handleToggleSidebar}
-        onToggleInspector={handleToggleInspector}
-        onToggleDiffViewMode={handleToggleDiffViewMode}
-        onToggleFocusMode={handleToggleFocusMode}
-        onGoHome={handleGoHome}
-      />
+        {commandState.open && (
+          <CommandPalette
+            open={commandState.open}
+            initialMode={commandState.mode}
+            onClose={() => setCommandState((prev) => ({ ...prev, open: false }))}
+            run={activeRun}
+            theme={theme}
+            onSelectUnit={(id) => handleSelectUnit(id)}
+            onJumpToDiffLine={handleJumpToDiffLine}
+            onSelectTab={handleChangeTab}
+            onAcceptAllAstHigh={handleAcceptAllAstHigh}
+            onOpenBriefing={() => setBriefingOpen(true)}
+            onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
+            onOpenRuleStudio={() => {
+              setRuleStudioDraft({});
+              setRuleStudioOpen(true);
+            }}
+            onOpenExport={handleOpenExport}
+            onToggleTheme={handleToggleTheme}
+            onToggleSidebar={handleToggleSidebar}
+            onToggleInspector={handleToggleInspector}
+            onToggleDiffViewMode={handleToggleDiffViewMode}
+            onToggleFocusMode={handleToggleFocusMode}
+            onGoHome={handleGoHome}
+          />
+        )}
+
+        {briefingOpen && (
+          <PrBriefingModal
+            open={briefingOpen}
+            run={activeRun}
+            onClose={() => setBriefingOpen(false)}
+            onSelectCluster={handleSelectClusterFromBriefing}
+            onSelectUnit={(id) => handleSelectUnit(id)}
+            onJumpToFile={(fp) => handleJumpToFile(fp)}
+          />
+        )}
+
+        {shortcutsHelpOpen && (
+          <ShortcutsHelpModal
+            open={shortcutsHelpOpen}
+            onClose={() => setShortcutsHelpOpen(false)}
+          />
+        )}
+      </Suspense>
 
       {/* Bottom-Right macOS HUD Toasts (with Undo Action Support) */}
       <ToastHost toasts={toasts} onDismiss={dismissToast} />

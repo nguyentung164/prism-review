@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
-  CheckCheck,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -34,9 +33,7 @@ interface InspectorDrawerProps {
   onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onUnacceptFinding: (findingId: string) => void;
-  onAcceptAllAstHigh: () => void;
   onOpenExport: (initialTab: 'github' | 'prompt') => void;
-  batchAccepting: boolean;
 }
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
@@ -49,23 +46,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     onJumpToFile,
     onPeekFile,
     onUnacceptFinding,
-    onAcceptAllAstHigh,
-    onOpenExport,
-    batchAccepting
+    onOpenExport
   }) => {
     const acceptedFindings = useMemo(
       () => run.findings.filter((f) => f.decision === 'accepted'),
-      [run.findings]
-    );
-
-    const pendingAstHighCount = useMemo(
-      () =>
-        run.findings.filter(
-          (f) =>
-            f.decision === 'pending' &&
-            f.source === 'ast-100' &&
-            (f.severity === 'critical' || f.severity === 'high')
-        ).length,
       [run.findings]
     );
 
@@ -76,30 +60,35 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     const tabs: Array<{
       id: InspectorTab;
       label: string;
+      tooltip: string;
       count?: number;
       icon: React.ReactNode;
     }> = [
       {
         id: 'drift',
         label: 'Lệch chuẩn',
+        tooltip: 'Consistency Drift — phát hiện phong cách code không đồng nhất trong PR',
         count: run.consistencyMetrics.filter((m) => m.driftScore > 0).length,
         icon: <GitFork className="h-3.5 w-3.5" />
       },
       {
         id: 'dna',
-        label: 'Repo DNA',
+        label: 'Trùng lặp',
+        tooltip: 'Repo DNA — đối chiếu constant, enum, helper trùng với tài sản sẵn có',
         count: run.duplicates.length,
         icon: <Dna className="h-3.5 w-3.5" />
       },
       {
         id: 'blast',
-        label: 'Blast Radius',
+        label: 'Ảnh hưởng',
+        tooltip: 'Blast Radius — các file ngoài PR đang gọi symbol vừa thay đổi',
         count: externalCallers.length,
         icon: <Radio className="h-3.5 w-3.5" />
       },
       {
         id: 'accepted',
         label: 'Đã chốt',
+        tooltip: 'Danh sách nhận xét đã chấp nhận để xuất GitHub hoặc Fix Prompt',
         count: acceptedFindings.length,
         icon: <CheckCircle2 className="h-3.5 w-3.5" />
       }
@@ -110,16 +99,17 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
         style={{ width }}
         className="flex shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-elevated)]"
       >
-        {/* Contextual Mini-Tabs */}
-        <div className="grid grid-cols-4 gap-1 border-b border-[var(--border-hairline)] p-2">
+        {/* Contextual Mini-Tabs (Aligned cleanly with DiffWorkspace header) */}
+        <div className="grid shrink-0 grid-cols-4 gap-1 border-b border-[var(--border-hairline)] px-2 py-2">
           {tabs.map((tab) => {
             const isActive = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
+                title={tab.tooltip}
                 onClick={() => onChangeTab(tab.id)}
-                className={`flex flex-col items-center gap-1 rounded-lg border px-1 py-1.5 text-[10px] font-medium transition-all ${
+                className={`flex flex-col items-center justify-center gap-1 rounded-lg border px-1 py-1.5 text-[10px] font-medium transition-all ${
                   isActive
                     ? 'border-violet-500/40 bg-[var(--bg-active)] text-[var(--text-primary)]'
                     : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
@@ -178,9 +168,6 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
           {activeTab === 'accepted' && (
             <AcceptedQueuePanel
               accepted={acceptedFindings}
-              pendingAstHighCount={pendingAstHighCount}
-              batchAccepting={batchAccepting}
-              onAcceptAllAstHigh={onAcceptAllAstHigh}
               onUnaccept={onUnacceptFinding}
               onJumpToFile={onJumpToFile}
               onOpenExport={onOpenExport}
@@ -541,10 +528,11 @@ const BlastRadiusPanel: React.FC<{
               >
                 <div className="flex items-center justify-between gap-2">
                   <span
-                    className="min-w-0 truncate font-mono text-[11px] font-semibold text-[var(--text-primary)]"
-                    title={c.filePath}
+                    className="flex min-w-0 items-baseline font-mono text-[11px] font-semibold text-[var(--text-primary)]"
+                    title={`${c.filePath}:${c.line}`}
                   >
-                    {fileBasename(c.filePath)}:{c.line}
+                    <span className="min-w-0 truncate">{fileBasename(c.filePath)}</span>
+                    <span className="shrink-0 text-[var(--text-muted)]">:{c.line}</span>
                   </span>
                   {sharedSymbol ? (
                     <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-rose-700 opacity-75 group-hover:opacity-100 dark:text-rose-300">
@@ -584,8 +572,12 @@ const BlastRadiusPanel: React.FC<{
                 className="group flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/50 px-2.5 py-1.5 text-left font-mono text-[11px] transition-colors hover:border-violet-500/35 hover:bg-[var(--bg-hover)]"
                 title={c.filePath}
               >
-                <span className="min-w-0 truncate text-[var(--text-primary)]">
-                  {fileBasename(c.filePath)}:{c.line}
+                <span
+                  className="flex min-w-0 items-baseline text-[var(--text-primary)]"
+                  title={`${c.filePath}:${c.line}`}
+                >
+                  <span className="min-w-0 truncate">{fileBasename(c.filePath)}</span>
+                  <span className="shrink-0 text-[var(--text-muted)]">:{c.line}</span>
                 </span>
                 {!sharedSymbol ? (
                   <span className="shrink-0 whitespace-nowrap text-[10px] text-violet-700 dark:text-violet-300">
@@ -607,47 +599,11 @@ const BlastRadiusPanel: React.FC<{
 
 const AcceptedQueuePanel: React.FC<{
   accepted: Finding[];
-  pendingAstHighCount: number;
-  batchAccepting: boolean;
-  onAcceptAllAstHigh: () => void;
   onUnaccept: (findingId: string) => void;
   onJumpToFile: (filePath: string, findingId: string) => void;
   onOpenExport: (initialTab: 'github' | 'prompt') => void;
-}> = ({
-  accepted,
-  pendingAstHighCount,
-  batchAccepting,
-  onAcceptAllAstHigh,
-  onUnaccept,
-  onJumpToFile,
-  onOpenExport
-}) => (
+}> = ({ accepted, onUnaccept, onJumpToFile, onOpenExport }) => (
   <div className="flex flex-col gap-3">
-    {/* Power Action: Batch accept all AST Critical/High */}
-    {pendingAstHighCount > 0 && (
-      <button
-        type="button"
-        disabled={batchAccepting}
-        onClick={onAcceptAllAstHigh}
-        className="flex w-full items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-3 py-2.5 text-left transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          <CheckCheck className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-300" />
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-              Chốt nhanh toàn bộ AST 100%
-            </div>
-            <div className="text-[10px] text-[var(--text-secondary)]">
-              Chấp nhận {pendingAstHighCount} lỗi Critical/High chính xác tuyệt đối
-            </div>
-          </div>
-        </div>
-        <span className="shrink-0 whitespace-nowrap rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-700 tabular-nums dark:text-emerald-300">
-          +{pendingAstHighCount}
-        </span>
-      </button>
-    )}
-
     {accepted.length === 0 ? (
       <EmptyInspector
         icon={<CheckCircle2 className="h-6 w-6 text-[var(--text-muted)]" />}
@@ -660,7 +616,7 @@ const AcceptedQueuePanel: React.FC<{
           <button
             type="button"
             onClick={() => onOpenExport('github')}
-            className="prism-btn-glow flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-[11px] font-semibold"
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-violet-500/35 bg-violet-500/12 py-2 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
           >
             <Send className="h-3 w-3" />
             Đẩy GitHub ({accepted.length})
@@ -668,7 +624,7 @@ const AcceptedQueuePanel: React.FC<{
           <button
             type="button"
             onClick={() => onOpenExport('prompt')}
-            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-2)] py-2 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-2)] py-2 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
           >
             <Sparkles className="h-3 w-3 text-violet-700 dark:text-violet-300" />
             Fix Prompt
@@ -693,15 +649,16 @@ const AcceptedQueuePanel: React.FC<{
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${sev.dotClass}`} />
                       <span
-                        className="min-w-0 truncate font-mono text-[10px] text-[var(--text-muted)]"
+                        className="flex min-w-0 items-baseline font-mono text-[10px] text-[var(--text-muted)]"
                         title={`${f.filePath}:${f.line}`}
                       >
-                        {fileBasename(f.filePath)}:{f.line}
+                        <span className="min-w-0 truncate">{fileBasename(f.filePath)}</span>
+                        <span className="shrink-0">:{f.line}</span>
                       </span>
                       <span
                         className={`shrink-0 whitespace-nowrap rounded border px-1 py-0 font-mono text-[9px] font-medium ${src.badgeClass}`}
                       >
-                        {src.label}
+                        {src.shortLabel}
                       </span>
                     </div>
                     <div className="mt-1 line-clamp-2 text-xs font-medium text-[var(--text-primary)]">

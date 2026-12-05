@@ -1,13 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type {
   BatchCheckpoint,
   BatchFindingUpdateItem,
   BatchFindingUpdateResponse,
   Finding,
+  FindingCategory,
   FindingDecision,
+  FindingSeverity,
   RepoDNA,
   ReviewRun,
   ReviewRunSummary
@@ -30,8 +32,36 @@ interface CachedRunMeta {
   totalFindings: number;
   findings: Finding[];
   findingsById: Map<string, Finding>;
-  activeUnits: number;
-  avgDrift: number;
+  reviewableUnits: number;
+}
+
+interface PreparedStatements {
+  upsertRun: StatementSync;
+  clearDecisionsForRun: StatementSync;
+  upsertDecision: StatementSync;
+  deleteDecision: StatementSync;
+  getDecision: StatementSync;
+  getDecisionsForRun: StatementSync;
+  getRunRepoPath: StatementSync;
+  getRunStatus: StatementSync;
+  getRunHeader: StatementSync;
+  getRunData: StatementSync;
+  updateRunSummary: StatementSync;
+  listRunsByRepo: StatementSync;
+  listRunsAll: StatementSync;
+  backfillDecision: StatementSync;
+  getCompletedRunsByRepo: StatementSync;
+  deleteRun: StatementSync;
+  deleteCheckpointsForRun: StatementSync;
+  deleteManualFindingsForRun: StatementSync;
+  insertManualFinding: StatementSync;
+  deleteManualFinding: StatementSync;
+  getManualFindingsForRun: StatementSync;
+  getManualFindingIdsForRun: StatementSync;
+  saveCheckpoint: StatementSync;
+  getCheckpoints: StatementSync;
+  saveRepoDNA: StatementSync;
+  getRepoDNA: StatementSync;
 }
 
 const MAX_CACHED_RUN_META = 16;
@@ -94,26 +124,65 @@ function buildRunSummaryProjection(run: ReviewRun): ReviewRun {
     consistencyMetrics: [],
     duplicates: [],
     checkpoints: [],
+    ...(run.previousRunId !== undefined ? { previousRunId: run.previousRunId } : {}),
+    ...(run.deltaSummary !== undefined ? { deltaSummary: run.deltaSummary } : {}),
     ...(run.error !== undefined ? { error: run.error } : {})
   };
 }
 
-function computeActiveUnitsAndDrift(run: ReviewRun): { activeUnits: number; avgDrift: number } {
-  const activeUnits = Math.max(1, run.units.filter((u) => u.riskTier !== 'noise').length);
-  const avgDrift =
-    run.consistencyMetrics.length > 0
-      ? run.consistencyMetrics.reduce((acc, m) => acc + m.driftScore, 0) /
-        run.consistencyMetrics.length
-      : 0;
-  return { activeUnits, avgDrift };
+/**
+ * Calibrated per-unit weighted density health score (5..100).
+ * Shared by both pipeline.ts and db.ts so scores are always 100% consistent.
+ */
+export function computeHealthScore(
+  findings: Finding[],
+  reviewableUnits: number,
+  decisionOverrides?: Map<string, { decision: FindingDecision; editedMessage?: string }> | null
+): number {
+  let weightedPenalty = 0;
+
+  for (const f of findings) {
+    const decision = decisionOverrides?.get(f.id)?.decision ?? f.decision;
+    if (decision === 'dismissed' || decision === 'false-positive') continue;
+
+    if (f.severity === 'critical') weightedPenalty += 9;
+    else if (f.severity === 'high') weightedPenalty += 4.5;
+    else if (f.severity === 'medium') weightedPenalty += 1.0;
+    else if (f.severity === 'low') weightedPenalty += 0.25;
+  }
+
+  if (weightedPenalty <= 0) return 100;
+
+  const norm = Math.max(8, reviewableUnits * 4.2);
+  const raw = Math.round(100 / (1 + Math.pow(weightedPenalty / norm, 1.15)));
+  return Math.max(5, Math.min(100, raw));
 }
 
-function computeCountsAndHealthScore(
+function computeFindingSummaryMetrics(
   findings: Finding[],
   decisionOverrides: Map<string, { decision: FindingDecision; editedMessage?: string }> | null,
-  activeUnits: number,
-  avgDrift: number
-): { countsByDecision: Record<FindingDecision, number>; healthScore: number } {
+  reviewableUnits: number
+): {
+  countsByCategory: Record<FindingCategory, number>;
+  countsBySeverity: Record<FindingSeverity, number>;
+  countsByDecision: Record<FindingDecision, number>;
+  healthScore: number;
+} {
+  const countsByCategory: Record<FindingCategory, number> = {
+    duplicate: 0,
+    structure: 0,
+    consistency: 0,
+    ast: 0,
+    'ai-logic': 0,
+    security: 0
+  };
+  const countsBySeverity: Record<FindingSeverity, number> = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    info: 0
+  };
   const countsByDecision: Record<FindingDecision, number> = {
     pending: 0,
     accepted: 0,
@@ -121,40 +190,19 @@ function computeCountsAndHealthScore(
     'false-positive': 0
   };
 
-  let activeCritical = 0;
-  let activeHigh = 0;
-  let activeMedium = 0;
-  let activeLow = 0;
-
   for (const f of findings) {
+    countsByCategory[f.category] = (countsByCategory[f.category] ?? 0) + 1;
+    countsBySeverity[f.severity] = (countsBySeverity[f.severity] ?? 0) + 1;
     const decision = decisionOverrides?.get(f.id)?.decision ?? f.decision;
     countsByDecision[decision] = (countsByDecision[decision] ?? 0) + 1;
-    if (decision !== 'dismissed' && decision !== 'false-positive') {
-      if (f.severity === 'critical') activeCritical++;
-      else if (f.severity === 'high') activeHigh++;
-      else if (f.severity === 'medium') activeMedium++;
-      else if (f.severity === 'low') activeLow++;
-    }
   }
 
-  const weightedPenalty =
-    activeCritical * 6.5 +
-    activeHigh * 3.5 +
-    activeMedium * 1.4 +
-    activeLow * 0.4 +
-    avgDrift * 0.35;
+  const healthScore = computeHealthScore(findings, reviewableUnits, decisionOverrides);
+  return { countsByCategory, countsBySeverity, countsByDecision, healthScore };
+}
 
-  const healthScore =
-    weightedPenalty <= 0
-      ? 100
-      : Math.round(
-          Math.max(
-            5,
-            Math.min(99, 100 * Math.exp(-weightedPenalty / Math.max(36, activeUnits * 2.4)))
-          )
-        );
-
-  return { countsByDecision, healthScore };
+function countReviewableUnits(run: ReviewRun): number {
+  return run.units.filter((u) => u.riskTier !== 'noise').length;
 }
 
 function totalFindingsFromSummary(summary: ReviewRunSummary): number {
@@ -170,10 +218,58 @@ function totalFindingsFromSummary(summary: ReviewRunSummary): number {
   );
 }
 
+function recomputeUnitAndClusterCounts(run: ReviewRun): void {
+  const unitCounts = new Map<
+    string,
+    { duplicate: number; structure: number; consistency: number; ast: number; ai: number; total: number }
+  >();
+  for (const unit of run.units) {
+    unitCounts.set(unit.id, {
+      duplicate: 0,
+      structure: 0,
+      consistency: 0,
+      ast: 0,
+      ai: 0,
+      total: 0
+    });
+  }
+
+  for (const f of run.findings) {
+    const uc = unitCounts.get(f.unitId);
+    if (!uc) continue;
+    uc.total++;
+    if (f.category === 'duplicate') uc.duplicate++;
+    else if (f.category === 'structure') uc.structure++;
+    else if (f.category === 'consistency') uc.consistency++;
+    else if (f.category === 'ast') uc.ast++;
+    else uc.ai++;
+  }
+
+  for (const unit of run.units) {
+    unit.findingCounts = unitCounts.get(unit.id) ?? {
+      duplicate: 0,
+      structure: 0,
+      consistency: 0,
+      ast: 0,
+      ai: 0,
+      total: 0
+    };
+  }
+
+  for (const cluster of run.clusters) {
+    let clusterFindings = 0;
+    for (const uid of cluster.unitIds) {
+      clusterFindings += unitCounts.get(uid)?.total ?? 0;
+    }
+    cluster.findingCount = clusterFindings;
+  }
+}
+
 export class PrismDatabase {
   private readonly db: DatabaseSync;
   public readonly dbPath: string;
   private readonly runMetaCache = new Map<string, CachedRunMeta>();
+  private stmts!: PreparedStatements;
 
   constructor(dbPath: string = resolveDefaultDbPath()) {
     this.dbPath = dbPath;
@@ -182,6 +278,7 @@ export class PrismDatabase {
     }
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
+    this.initPreparedStatements();
   }
 
   private initSchema(): void {
@@ -215,6 +312,16 @@ export class PrismDatabase {
       CREATE INDEX IF NOT EXISTS idx_finding_decisions_run
         ON finding_decisions(run_id);
 
+      CREATE TABLE IF NOT EXISTS manual_findings (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_manual_findings_run
+        ON manual_findings(run_id);
+
       CREATE TABLE IF NOT EXISTS repo_dna_cache (
         repo_path TEXT PRIMARY KEY,
         scanned_at TEXT NOT NULL,
@@ -237,40 +344,160 @@ export class PrismDatabase {
     }
   }
 
-  private cacheRunMeta(run: ReviewRun): CachedRunMeta {
+  private initPreparedStatements(): void {
+    this.stmts = {
+      upsertRun: this.db.prepare(`
+        INSERT INTO review_runs (
+          id, repo_path, repo_name, status, started_at, completed_at, data_json, summary_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          repo_path = excluded.repo_path,
+          repo_name = excluded.repo_name,
+          status = excluded.status,
+          started_at = excluded.started_at,
+          completed_at = excluded.completed_at,
+          data_json = excluded.data_json,
+          summary_json = excluded.summary_json
+      `),
+      clearDecisionsForRun: this.db.prepare(`DELETE FROM finding_decisions WHERE run_id = ?`),
+      upsertDecision: this.db.prepare(`
+        INSERT INTO finding_decisions (run_id, finding_id, decision, edited_message, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, finding_id) DO UPDATE SET
+          decision = excluded.decision,
+          edited_message = excluded.edited_message,
+          updated_at = excluded.updated_at
+      `),
+      deleteDecision: this.db.prepare(
+        `DELETE FROM finding_decisions WHERE run_id = ? AND finding_id = ?`
+      ),
+      getDecision: this.db.prepare(`
+        SELECT finding_id, decision, edited_message
+        FROM finding_decisions
+        WHERE run_id = ? AND finding_id = ?
+      `),
+      getDecisionsForRun: this.db.prepare(`
+        SELECT finding_id, decision, edited_message
+        FROM finding_decisions
+        WHERE run_id = ?
+      `),
+      getRunRepoPath: this.db.prepare(`SELECT repo_path FROM review_runs WHERE id = ?`),
+      getRunStatus: this.db.prepare(`SELECT status FROM review_runs WHERE id = ?`),
+      getRunHeader: this.db.prepare(`
+        SELECT status, completed_at, summary_json
+        FROM review_runs
+        WHERE id = ?
+      `),
+      getRunData: this.db.prepare(`SELECT data_json FROM review_runs WHERE id = ?`),
+      updateRunSummary: this.db.prepare(`UPDATE review_runs SET summary_json = ? WHERE id = ?`),
+      listRunsByRepo: this.db.prepare(`
+        SELECT
+          id,
+          summary_json,
+          CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json
+        FROM review_runs
+        WHERE repo_path = ?
+        ORDER BY started_at DESC
+        LIMIT ?
+      `),
+      listRunsAll: this.db.prepare(`
+        SELECT
+          id,
+          summary_json,
+          CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json
+        FROM review_runs
+        ORDER BY started_at DESC
+        LIMIT ?
+      `),
+      backfillDecision: this.db.prepare(`
+        INSERT OR IGNORE INTO finding_decisions (run_id, finding_id, decision, edited_message, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+      `),
+      getCompletedRunsByRepo: this.db.prepare(`
+        SELECT id, summary_json
+        FROM review_runs
+        WHERE repo_path = ? AND status = 'completed'
+        ORDER BY completed_at DESC, started_at DESC
+        LIMIT 30
+      `),
+      deleteRun: this.db.prepare(`DELETE FROM review_runs WHERE id = ?`),
+      deleteCheckpointsForRun: this.db.prepare(`DELETE FROM batch_checkpoints WHERE run_id = ?`),
+      deleteManualFindingsForRun: this.db.prepare(`DELETE FROM manual_findings WHERE run_id = ?`),
+      insertManualFinding: this.db.prepare(`
+        INSERT INTO manual_findings (id, run_id, data_json, created_at)
+        VALUES (?, ?, ?, ?)
+      `),
+      deleteManualFinding: this.db.prepare(
+        `DELETE FROM manual_findings WHERE run_id = ? AND id = ?`
+      ),
+      getManualFindingsForRun: this.db.prepare(`
+        SELECT data_json
+        FROM manual_findings
+        WHERE run_id = ?
+        ORDER BY created_at ASC
+      `),
+      getManualFindingIdsForRun: this.db.prepare(`
+        SELECT id FROM manual_findings WHERE run_id = ?
+      `),
+      saveCheckpoint: this.db.prepare(`
+        INSERT INTO batch_checkpoints (run_id, batch_id, data_json)
+        VALUES (?, ?, ?)
+        ON CONFLICT(run_id, batch_id) DO UPDATE SET
+          data_json = excluded.data_json
+      `),
+      getCheckpoints: this.db.prepare(`
+        SELECT data_json FROM batch_checkpoints
+        WHERE run_id = ?
+        ORDER BY batch_id ASC
+      `),
+      saveRepoDNA: this.db.prepare(`
+        INSERT INTO repo_dna_cache (repo_path, scanned_at, commit_sha, data_json)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(repo_path) DO UPDATE SET
+          scanned_at = excluded.scanned_at,
+          commit_sha = excluded.commit_sha,
+          data_json = excluded.data_json
+      `),
+      getRepoDNA: this.db.prepare(`
+        SELECT data_json FROM repo_dna_cache WHERE repo_path = ?
+      `)
+    };
+  }
+
+  private cacheRunMeta(
+    runId: string,
+    status: ReviewRun['status'],
+    completedAt: string | null,
+    findings: Finding[],
+    reviewableUnits: number
+  ): CachedRunMeta {
     const findingsById = new Map<string, Finding>();
-    for (const f of run.findings) {
+    for (const f of findings) {
       findingsById.set(f.id, f);
     }
-    const { activeUnits, avgDrift } = computeActiveUnitsAndDrift(run);
     const meta: CachedRunMeta = {
-      status: run.status,
-      completedAt: run.completedAt ?? null,
-      totalFindings: run.findings.length,
-      findings: run.findings,
+      status,
+      completedAt,
+      totalFindings: findings.length,
+      findings,
       findingsById,
-      activeUnits,
-      avgDrift
+      reviewableUnits
     };
-    if (this.runMetaCache.size >= MAX_CACHED_RUN_META && !this.runMetaCache.has(run.id)) {
+    if (this.runMetaCache.size >= MAX_CACHED_RUN_META && !this.runMetaCache.has(runId)) {
       const oldestKey = this.runMetaCache.keys().next().value;
       if (oldestKey !== undefined) {
         this.runMetaCache.delete(oldestKey);
       }
     }
-    this.runMetaCache.set(run.id, meta);
+    this.runMetaCache.set(runId, meta);
     return meta;
   }
 
   private loadDecisionMap(
     runId: string
   ): Map<string, { decision: FindingDecision; editedMessage?: string }> {
-    const stmt = this.db.prepare(`
-      SELECT finding_id, decision, edited_message
-      FROM finding_decisions
-      WHERE run_id = ?
-    `);
-    const rows = stmt.all(runId) as unknown as DecisionRow[];
+    const rows = this.stmts.getDecisionsForRun.all(runId) as unknown as DecisionRow[];
     const map = new Map<string, { decision: FindingDecision; editedMessage?: string }>();
     for (const row of rows) {
       map.set(row.finding_id, {
@@ -281,15 +508,37 @@ export class PrismDatabase {
     return map;
   }
 
+  private loadManualFindings(runId: string): Finding[] {
+    const rows = this.stmts.getManualFindingsForRun.all(runId) as Array<{ data_json: string }>;
+    if (rows.length === 0) return [];
+    const results: Finding[] = [];
+    for (const row of rows) {
+      try {
+        results.push(JSON.parse(row.data_json) as Finding);
+      } catch {
+        // skip corrupted row
+      }
+    }
+    return results;
+  }
+
+  private mergeFindingsWithManual(baseFindings: Finding[], manualFindings: Finding[]): Finding[] {
+    if (manualFindings.length === 0) return baseFindings;
+    const seen = new Set(baseFindings.map((f) => f.id));
+    const merged = [...baseFindings];
+    for (const mf of manualFindings) {
+      if (!seen.has(mf.id)) {
+        seen.add(mf.id);
+        merged.push(mf);
+      }
+    }
+    return merged;
+  }
+
   private loadRunMetaAndSummary(
     runId: string
   ): { meta: CachedRunMeta; summaryProjection: ReviewRun } | null {
-    const headerStmt = this.db.prepare(`
-      SELECT status, completed_at, summary_json
-      FROM review_runs
-      WHERE id = ?
-    `);
-    const header = headerStmt.get(runId) as
+    const header = this.stmts.getRunHeader.get(runId) as
       | { status: ReviewRun['status']; completed_at: string | null; summary_json: string | null }
       | undefined;
     if (!header) return null;
@@ -314,15 +563,22 @@ export class PrismDatabase {
       return { meta: cached, summaryProjection };
     }
 
-    // Cache miss or legacy row without summary_json: load full data_json once
-    const dataRow = this.db
-      .prepare(`SELECT data_json FROM review_runs WHERE id = ?`)
-      .get(runId) as { data_json: string } | undefined;
+    // Cache miss or legacy row without summary_json: load full data_json + manual_findings once
+    const dataRow = this.stmts.getRunData.get(runId) as { data_json: string } | undefined;
     if (!dataRow) return null;
 
     try {
       const fullRun = JSON.parse(dataRow.data_json) as ReviewRun;
-      const meta = this.cacheRunMeta(fullRun);
+      const manualFindings = this.loadManualFindings(runId);
+      const allFindings = this.mergeFindingsWithManual(fullRun.findings, manualFindings);
+      const reviewableUnits = countReviewableUnits(fullRun);
+      const meta = this.cacheRunMeta(
+        fullRun.id,
+        fullRun.status,
+        fullRun.completedAt ?? null,
+        allFindings,
+        reviewableUnits
+      );
       const projection = summaryProjection ?? buildRunSummaryProjection(fullRun);
       return { meta, summaryProjection: projection };
     } catch {
@@ -336,53 +592,77 @@ export class PrismDatabase {
       ...run,
       repoPath: normalizedRepoPath
     });
-    const summaryProjection = buildRunSummaryProjection(stripped);
     const nowIso = new Date().toISOString();
 
-    const upsertRunStmt = this.db.prepare(`
-      INSERT INTO review_runs (
-        id, repo_path, repo_name, status, started_at, completed_at, data_json, summary_json
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        repo_path = excluded.repo_path,
-        repo_name = excluded.repo_name,
-        status = excluded.status,
-        started_at = excluded.started_at,
-        completed_at = excluded.completed_at,
-        data_json = excluded.data_json,
-        summary_json = excluded.summary_json
-    `);
-
-    const clearDecisionsStmt = this.db.prepare(`DELETE FROM finding_decisions WHERE run_id = ?`);
-    const insertDecisionStmt = this.db.prepare(`
-      INSERT INTO finding_decisions (run_id, finding_id, decision, edited_message, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-    `);
-
     this.db.exec('BEGIN IMMEDIATE');
+    let cachedFindings: Finding[] = stripped.findings;
+    const reviewableUnits = countReviewableUnits(stripped);
     try {
-      upsertRunStmt.run(
+      // Keep manual_findings solely in the manual_findings table (avoid duplicating inside data_json)
+      const manualIdRows = this.stmts.getManualFindingIdsForRun.all(stripped.id) as Array<{
+        id: string;
+      }>;
+      const manualIdSet = new Set(manualIdRows.map((r) => r.id));
+      const baseFindings =
+        manualIdSet.size > 0
+          ? stripped.findings.filter((f) => !manualIdSet.has(f.id))
+          : stripped.findings;
+
+      const manualFindings = manualIdSet.size > 0 ? this.loadManualFindings(stripped.id) : [];
+      cachedFindings = this.mergeFindingsWithManual(baseFindings, manualFindings);
+
+      const summaryRun: ReviewRun =
+        manualFindings.length > 0
+          ? {
+              ...stripped,
+              summary: {
+                ...stripped.summary,
+                ...computeFindingSummaryMetrics(cachedFindings, null, reviewableUnits)
+              }
+            }
+          : stripped;
+
+      const runForDataJson: ReviewRun =
+        manualIdSet.size > 0 ? { ...stripped, findings: baseFindings } : stripped;
+
+      const summaryProjection = buildRunSummaryProjection(summaryRun);
+
+      this.stmts.upsertRun.run(
         stripped.id,
         stripped.repoPath,
         stripped.repoName,
         stripped.status,
         stripped.startedAt,
         stripped.completedAt ?? null,
-        JSON.stringify(stripped),
+        JSON.stringify(runForDataJson),
         JSON.stringify(summaryProjection)
       );
 
-      clearDecisionsStmt.run(stripped.id);
+      this.stmts.clearDecisionsForRun.run(stripped.id);
       for (const f of stripped.findings) {
         if (f.decision !== 'pending' || f.editedMessage !== undefined) {
-          insertDecisionStmt.run(
+          this.stmts.upsertDecision.run(
             stripped.id,
             f.id,
             f.decision,
             f.editedMessage ?? null,
             nowIso
           );
+        }
+      }
+      // Preserve decisions for manual findings if they weren't in stripped.findings
+      if (manualFindings.length > 0) {
+        const strippedIds = new Set(stripped.findings.map((f) => f.id));
+        for (const mf of manualFindings) {
+          if (!strippedIds.has(mf.id) && (mf.decision !== 'pending' || mf.editedMessage !== undefined)) {
+            this.stmts.upsertDecision.run(
+              stripped.id,
+              mf.id,
+              mf.decision,
+              mf.editedMessage ?? null,
+              nowIso
+            );
+          }
         }
       }
 
@@ -392,19 +672,79 @@ export class PrismDatabase {
       throw err;
     }
 
-    this.cacheRunMeta(stripped);
+    this.cacheRunMeta(
+      stripped.id,
+      stripped.status,
+      stripped.completedAt ?? null,
+      cachedFindings,
+      reviewableUnits
+    );
   }
 
   public getRunRepoPath(id: string): string | null {
-    const row = this.db
-      .prepare(`SELECT repo_path FROM review_runs WHERE id = ?`)
-      .get(id) as { repo_path: string } | undefined;
+    const row = this.stmts.getRunRepoPath.get(id) as { repo_path: string } | undefined;
     return row ? row.repo_path : null;
   }
 
+  public getRunStatus(id: string): ReviewRun['status'] | null {
+    const row = this.stmts.getRunStatus.get(id) as { status: ReviewRun['status'] } | undefined;
+    return row ? row.status : null;
+  }
+
+  public getRunStatusAndSummary(
+    id: string
+  ): { status: ReviewRun['status']; summary: ReviewRunSummary | null } | null {
+    const row = this.stmts.getRunHeader.get(id) as
+      | { status: ReviewRun['status']; completed_at: string | null; summary_json: string | null }
+      | undefined;
+    if (!row) return null;
+    let summary: ReviewRunSummary | null = null;
+    if (row.summary_json) {
+      try {
+        const parsed = JSON.parse(row.summary_json) as ReviewRun;
+        summary = parsed.summary ?? null;
+      } catch {
+        summary = null;
+      }
+    }
+    return { status: row.status, summary };
+  }
+
+  public getLatestCompletedRunForPr(
+    repoPath: string,
+    prId: string,
+    excludeRunId?: string
+  ): ReviewRun | null {
+    const normalized = normalizeRepoPath(repoPath);
+    const rows = this.stmts.getCompletedRunsByRepo.all(normalized) as Array<{
+      id: string;
+      summary_json: string | null;
+    }>;
+
+    for (const row of rows) {
+      if (excludeRunId && row.id === excludeRunId) continue;
+      if (row.summary_json) {
+        try {
+          const proj = JSON.parse(row.summary_json) as ReviewRun;
+          if (proj.pr?.id === prId) {
+            return this.getRun(row.id);
+          }
+          continue;
+        } catch {
+          // Fall through to full load
+        }
+      }
+      const full = this.getRun(row.id);
+      if (full && full.pr?.id === prId) {
+        return full;
+      }
+    }
+
+    return null;
+  }
+
   public getRun(id: string): ReviewRun | null {
-    const stmt = this.db.prepare(`SELECT data_json FROM review_runs WHERE id = ?`);
-    const row = stmt.get(id) as { data_json: string } | undefined;
+    const row = this.stmts.getRunData.get(id) as { data_json: string } | undefined;
     if (!row) return null;
 
     let run: ReviewRun;
@@ -412,6 +752,11 @@ export class PrismDatabase {
       run = JSON.parse(row.data_json) as ReviewRun;
     } catch {
       return null;
+    }
+
+    const manualFindings = this.loadManualFindings(id);
+    if (manualFindings.length > 0) {
+      run.findings = this.mergeFindingsWithManual(run.findings, manualFindings);
     }
 
     const decisionMap = this.loadDecisionMap(id);
@@ -429,20 +774,28 @@ export class PrismDatabase {
       }
     }
 
-    const { activeUnits, avgDrift } = computeActiveUnitsAndDrift(run);
-    const { countsByDecision, healthScore } = computeCountsAndHealthScore(
-      run.findings,
-      null,
-      activeUnits,
-      avgDrift
-    );
+    if (manualFindings.length > 0) {
+      recomputeUnitAndClusterCounts(run);
+    }
+
+    const reviewableUnits = countReviewableUnits(run);
+    const metrics = computeFindingSummaryMetrics(run.findings, null, reviewableUnits);
     run.summary = {
       ...run.summary,
-      countsByDecision,
-      healthScore
+      logicalUnits: reviewableUnits,
+      countsByCategory: metrics.countsByCategory,
+      countsBySeverity: metrics.countsBySeverity,
+      countsByDecision: metrics.countsByDecision,
+      healthScore: metrics.healthScore
     };
 
-    this.cacheRunMeta(run);
+    this.cacheRunMeta(
+      run.id,
+      run.status,
+      run.completedAt ?? null,
+      run.findings,
+      reviewableUnits
+    );
     return run;
   }
 
@@ -456,38 +809,12 @@ export class PrismDatabase {
     let rows: ListRow[];
     if (repoPath && repoPath.trim().length > 0) {
       const normalized = normalizeRepoPath(repoPath);
-      const stmt = this.db.prepare(`
-        SELECT
-          id,
-          summary_json,
-          CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json
-        FROM review_runs
-        WHERE repo_path = ?
-        ORDER BY started_at DESC
-        LIMIT ?
-      `);
-      rows = stmt.all(normalized, limit) as unknown as ListRow[];
+      rows = this.stmts.listRunsByRepo.all(normalized, limit) as unknown as ListRow[];
     } else {
-      const stmt = this.db.prepare(`
-        SELECT
-          id,
-          summary_json,
-          CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json
-        FROM review_runs
-        ORDER BY started_at DESC
-        LIMIT ?
-      `);
-      rows = stmt.all(limit) as unknown as ListRow[];
+      rows = this.stmts.listRunsAll.all(limit) as unknown as ListRow[];
     }
 
     const runs: ReviewRun[] = [];
-    const backfillSummaryStmt = this.db.prepare(
-      `UPDATE review_runs SET summary_json = ? WHERE id = ?`
-    );
-    const backfillDecisionStmt = this.db.prepare(`
-      INSERT OR IGNORE INTO finding_decisions (run_id, finding_id, decision, edited_message, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-    `);
 
     for (const row of rows) {
       if (row.summary_json) {
@@ -502,12 +829,21 @@ export class PrismDatabase {
       if (row.fallback_data_json) {
         try {
           const full = JSON.parse(row.fallback_data_json) as ReviewRun;
+          const manualFindings = this.loadManualFindings(row.id);
+          const allFindings = this.mergeFindingsWithManual(full.findings, manualFindings);
+          const reviewableUnits = countReviewableUnits(full);
+          const metrics = computeFindingSummaryMetrics(allFindings, null, reviewableUnits);
+          full.summary = {
+            ...full.summary,
+            logicalUnits: reviewableUnits,
+            ...metrics
+          };
           const projection = buildRunSummaryProjection(full);
           const nowIso = new Date().toISOString();
-          backfillSummaryStmt.run(JSON.stringify(projection), row.id);
-          for (const f of full.findings) {
+          this.stmts.updateRunSummary.run(JSON.stringify(projection), row.id);
+          for (const f of allFindings) {
             if (f.decision !== 'pending' || f.editedMessage !== undefined) {
-              backfillDecisionStmt.run(
+              this.stmts.backfillDecision.run(
                 row.id,
                 f.id,
                 f.decision,
@@ -523,16 +859,18 @@ export class PrismDatabase {
       }
     }
 
-    // Overlay live decision counts from finding_decisions in a single aggregate query
+    // Overlay live decision counts from finding_decisions + manual_findings in aggregate queries
     if (runs.length > 0) {
-      const placeholders = runs.map(() => '?').join(', ');
+      const runIds = runs.map((r) => r.id);
+      const placeholders = runIds.map(() => '?').join(', ');
+
       const aggStmt = this.db.prepare(`
         SELECT run_id, decision, COUNT(*) AS cnt
         FROM finding_decisions
         WHERE run_id IN (${placeholders})
         GROUP BY run_id, decision
       `);
-      const aggRows = aggStmt.all(...runs.map((r) => r.id)) as Array<{
+      const aggRows = aggStmt.all(...runIds) as Array<{
         run_id: string;
         decision: string;
         cnt: number;
@@ -571,6 +909,121 @@ export class PrismDatabase {
     return runs;
   }
 
+  public deleteRun(id: string): boolean {
+    let deleted = false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.stmts.clearDecisionsForRun.run(id);
+      this.stmts.deleteCheckpointsForRun.run(id);
+      this.stmts.deleteManualFindingsForRun.run(id);
+      const res = this.stmts.deleteRun.run(id);
+      deleted = Number(res.changes ?? 0) > 0;
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    this.runMetaCache.delete(id);
+    return deleted;
+  }
+
+  public addManualFinding(runId: string, finding: Finding): ReviewRunSummary | null {
+    const loaded = this.loadRunMetaAndSummary(runId);
+    if (!loaded) return null;
+
+    const { meta, summaryProjection } = loaded;
+    const nowIso = new Date().toISOString();
+    let nextSummary: ReviewRunSummary;
+    let nextFindings: Finding[];
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.stmts.insertManualFinding.run(finding.id, runId, JSON.stringify(finding), nowIso);
+
+      if (finding.decision !== 'pending' || finding.editedMessage !== undefined) {
+        this.stmts.upsertDecision.run(
+          runId,
+          finding.id,
+          finding.decision,
+          finding.editedMessage ?? null,
+          nowIso
+        );
+      }
+
+      const decisionMap = this.loadDecisionMap(runId);
+      nextFindings = [...meta.findings, finding];
+      const metrics = computeFindingSummaryMetrics(nextFindings, decisionMap, meta.reviewableUnits);
+
+      nextSummary = {
+        ...summaryProjection.summary,
+        countsByCategory: metrics.countsByCategory,
+        countsBySeverity: metrics.countsBySeverity,
+        countsByDecision: metrics.countsByDecision,
+        healthScore: metrics.healthScore
+      };
+
+      const nextProjection: ReviewRun = {
+        ...summaryProjection,
+        summary: nextSummary
+      };
+
+      this.stmts.updateRunSummary.run(JSON.stringify(nextProjection), runId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    this.cacheRunMeta(runId, meta.status, meta.completedAt, nextFindings, meta.reviewableUnits);
+    return nextSummary;
+  }
+
+  public deleteManualFinding(runId: string, findingId: string): ReviewRunSummary | null {
+    const loaded = this.loadRunMetaAndSummary(runId);
+    if (!loaded) return null;
+
+    const { meta, summaryProjection } = loaded;
+    let nextSummary: ReviewRunSummary;
+    let nextFindings: Finding[];
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const delRes = this.stmts.deleteManualFinding.run(runId, findingId);
+      if (Number(delRes.changes ?? 0) === 0) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+
+      this.stmts.deleteDecision.run(runId, findingId);
+
+      const decisionMap = this.loadDecisionMap(runId);
+      nextFindings = meta.findings.filter((f) => f.id !== findingId);
+      const metrics = computeFindingSummaryMetrics(nextFindings, decisionMap, meta.reviewableUnits);
+
+      nextSummary = {
+        ...summaryProjection.summary,
+        countsByCategory: metrics.countsByCategory,
+        countsBySeverity: metrics.countsBySeverity,
+        countsByDecision: metrics.countsByDecision,
+        healthScore: metrics.healthScore
+      };
+
+      const nextProjection: ReviewRun = {
+        ...summaryProjection,
+        summary: nextSummary
+      };
+
+      this.stmts.updateRunSummary.run(JSON.stringify(nextProjection), runId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    this.cacheRunMeta(runId, meta.status, meta.completedAt, nextFindings, meta.reviewableUnits);
+    return nextSummary;
+  }
+
   public updateFindingDecision(
     runId: string,
     findingId: string,
@@ -583,61 +1036,54 @@ export class PrismDatabase {
     const baseFinding = meta.findingsById.get(findingId);
     if (!baseFinding) return null;
 
-    const existingRow = this.db
-      .prepare(`
-        SELECT finding_id, decision, edited_message
-        FROM finding_decisions
-        WHERE run_id = ? AND finding_id = ?
-      `)
-      .get(runId, findingId) as DecisionRow | undefined;
-
-    const nextDecision: FindingDecision =
-      patch.decision !== undefined
-        ? patch.decision
-        : existingRow
-          ? (existingRow.decision as FindingDecision)
-          : baseFinding.decision;
-
-    const nextEditedMessage: string | undefined =
-      patch.editedMessage !== undefined
-        ? patch.editedMessage
-        : existingRow && existingRow.edited_message !== null
-          ? existingRow.edited_message
-          : baseFinding.editedMessage;
-
     const nowIso = new Date().toISOString();
+    let nextDecision!: FindingDecision;
+    let nextEditedMessage: string | undefined;
 
-    this.db
-      .prepare(`
-        INSERT INTO finding_decisions (run_id, finding_id, decision, edited_message, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(run_id, finding_id) DO UPDATE SET
-          decision = excluded.decision,
-          edited_message = excluded.edited_message,
-          updated_at = excluded.updated_at
-      `)
-      .run(runId, findingId, nextDecision, nextEditedMessage ?? null, nowIso);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existingRow = this.stmts.getDecision.get(runId, findingId) as DecisionRow | undefined;
 
-    const decisionMap = this.loadDecisionMap(runId);
-    const { countsByDecision, healthScore } = computeCountsAndHealthScore(
-      meta.findings,
-      decisionMap,
-      meta.activeUnits,
-      meta.avgDrift
-    );
+      nextDecision =
+        patch.decision !== undefined
+          ? patch.decision
+          : existingRow
+            ? (existingRow.decision as FindingDecision)
+            : baseFinding.decision;
 
-    const nextProjection: ReviewRun = {
-      ...summaryProjection,
-      summary: {
-        ...summaryProjection.summary,
-        countsByDecision,
-        healthScore
-      }
-    };
+      nextEditedMessage =
+        patch.editedMessage !== undefined
+          ? patch.editedMessage
+          : existingRow && existingRow.edited_message !== null
+            ? existingRow.edited_message
+            : baseFinding.editedMessage;
 
-    this.db
-      .prepare(`UPDATE review_runs SET summary_json = ? WHERE id = ?`)
-      .run(JSON.stringify(nextProjection), runId);
+      this.stmts.upsertDecision.run(
+        runId,
+        findingId,
+        nextDecision,
+        nextEditedMessage ?? null,
+        nowIso
+      );
+
+      const decisionMap = this.loadDecisionMap(runId);
+      const metrics = computeFindingSummaryMetrics(meta.findings, decisionMap, meta.reviewableUnits);
+
+      const nextProjection: ReviewRun = {
+        ...summaryProjection,
+        summary: {
+          ...summaryProjection.summary,
+          countsByDecision: metrics.countsByDecision,
+          healthScore: metrics.healthScore
+        }
+      };
+
+      this.stmts.updateRunSummary.run(JSON.stringify(nextProjection), runId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
 
     return {
       ...baseFinding,
@@ -655,18 +1101,6 @@ export class PrismDatabase {
 
     const { meta, summaryProjection } = loaded;
     const nowIso = new Date().toISOString();
-
-    const upsertStmt = this.db.prepare(`
-      INSERT INTO finding_decisions (run_id, finding_id, decision, edited_message, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(run_id, finding_id) DO UPDATE SET
-        decision = excluded.decision,
-        edited_message = excluded.edited_message,
-        updated_at = excluded.updated_at
-    `);
-    const updateSummaryStmt = this.db.prepare(
-      `UPDATE review_runs SET summary_json = ? WHERE id = ?`
-    );
 
     const updatedById = new Map<string, Finding>();
     let nextSummary: ReviewRunSummary;
@@ -691,7 +1125,7 @@ export class PrismDatabase {
             ? item.editedMessage
             : current?.editedMessage ?? baseFinding.editedMessage;
 
-        upsertStmt.run(
+        this.stmts.upsertDecision.run(
           runId,
           item.findingId,
           nextDecision,
@@ -711,17 +1145,12 @@ export class PrismDatabase {
         });
       }
 
-      const { countsByDecision, healthScore } = computeCountsAndHealthScore(
-        meta.findings,
-        decisionMap,
-        meta.activeUnits,
-        meta.avgDrift
-      );
+      const metrics = computeFindingSummaryMetrics(meta.findings, decisionMap, meta.reviewableUnits);
 
       nextSummary = {
         ...summaryProjection.summary,
-        countsByDecision,
-        healthScore
+        countsByDecision: metrics.countsByDecision,
+        healthScore: metrics.healthScore
       };
 
       const nextProjection: ReviewRun = {
@@ -729,7 +1158,7 @@ export class PrismDatabase {
         summary: nextSummary
       };
 
-      updateSummaryStmt.run(JSON.stringify(nextProjection), runId);
+      this.stmts.updateRunSummary.run(JSON.stringify(nextProjection), runId);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -743,22 +1172,11 @@ export class PrismDatabase {
   }
 
   public saveCheckpoint(runId: string, cp: BatchCheckpoint): void {
-    const stmt = this.db.prepare(`
-      INSERT INTO batch_checkpoints (run_id, batch_id, data_json)
-      VALUES (?, ?, ?)
-      ON CONFLICT(run_id, batch_id) DO UPDATE SET
-        data_json = excluded.data_json
-    `);
-    stmt.run(runId, cp.batchId, JSON.stringify(cp));
+    this.stmts.saveCheckpoint.run(runId, cp.batchId, JSON.stringify(cp));
   }
 
   public getCheckpoints(runId: string): BatchCheckpoint[] {
-    const stmt = this.db.prepare(`
-      SELECT data_json FROM batch_checkpoints
-      WHERE run_id = ?
-      ORDER BY batch_id ASC
-    `);
-    const rows = stmt.all(runId) as Array<{ data_json: string }>;
+    const rows = this.stmts.getCheckpoints.all(runId) as Array<{ data_json: string }>;
     const checkpoints: BatchCheckpoint[] = [];
     for (const row of rows) {
       try {
@@ -776,15 +1194,7 @@ export class PrismDatabase {
       ...dna,
       repoPath: normalizedRepoPath
     };
-    const stmt = this.db.prepare(`
-      INSERT INTO repo_dna_cache (repo_path, scanned_at, commit_sha, data_json)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(repo_path) DO UPDATE SET
-        scanned_at = excluded.scanned_at,
-        commit_sha = excluded.commit_sha,
-        data_json = excluded.data_json
-    `);
-    stmt.run(
+    this.stmts.saveRepoDNA.run(
       toStore.repoPath,
       toStore.scannedAt,
       toStore.commitSha ?? null,
@@ -794,10 +1204,7 @@ export class PrismDatabase {
 
   public getRepoDNA(repoPath: string): RepoDNA | null {
     const normalized = normalizeRepoPath(repoPath);
-    const stmt = this.db.prepare(`
-      SELECT data_json FROM repo_dna_cache WHERE repo_path = ?
-    `);
-    const row = stmt.get(normalized) as { data_json: string } | undefined;
+    const row = this.stmts.getRepoDNA.get(normalized) as { data_json: string } | undefined;
     if (!row) return null;
     try {
       return JSON.parse(row.data_json) as RepoDNA;

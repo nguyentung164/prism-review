@@ -6,6 +6,7 @@ import type {
   ParsedFileDiff,
   RepoDNA,
 } from '@prism/shared';
+import { getOrParseSourceFile } from './repo-dna.js';
 
 interface StyleOccurrence {
   filePath: string;
@@ -17,8 +18,8 @@ function getLine(sf: ts.SourceFile, node: ts.Node): number {
   return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 }
 
-function getSnippet(content: string, line: number): string | undefined {
-  return content.split('\n')[line - 1]?.trim();
+function getSnippet(contentLines: string[], line: number): string | undefined {
+  return contentLines[line - 1]?.trim();
 }
 
 function buildVariants(
@@ -132,6 +133,7 @@ export function analyzeConsistencyDrift(
   dna: RepoDNA,
   runId: string,
   unitByFile: Map<string, string>,
+  sourceFileCache?: Map<string, ts.SourceFile>,
 ): { metrics: ConsistencyMetric[]; findings: Finding[] } {
   const gp = dna.goldenPatterns;
   const stats = gp.stats;
@@ -179,13 +181,13 @@ export function analyzeConsistencyDrift(
         cfLegacy.push({
           filePath: file.path,
           line: legacyLine,
-          snippet: getSnippet(content, legacyLine),
+          snippet: getSnippet(lines, legacyLine),
         });
       } else if (modernLine !== null) {
         cfModern.push({
           filePath: file.path,
           line: modernLine,
-          snippet: getSnippet(content, modernLine),
+          snippet: getSnippet(lines, modernLine),
         });
       }
       continue;
@@ -201,7 +203,8 @@ export function analyzeConsistencyDrift(
     }
 
     const content = file.newContent;
-    const sf = ts.createSourceFile(file.path, content, ts.ScriptTarget.Latest, true);
+    const contentLines = content.split('\n');
+    const sf = getOrParseSourceFile(file.path, content, sourceFileCache);
 
     let injectLine: number | null = null;
     let ctorDiLine: number | null = null;
@@ -312,36 +315,36 @@ export function analyzeConsistencyDrift(
 
     // Record DI style
     if (ctorDiLine !== null && injectLine === null) {
-      diCtor.push({ filePath: file.path, line: ctorDiLine, snippet: getSnippet(content, ctorDiLine) });
+      diCtor.push({ filePath: file.path, line: ctorDiLine, snippet: getSnippet(contentLines, ctorDiLine) });
     } else if (injectLine !== null && ctorDiLine === null) {
-      diInject.push({ filePath: file.path, line: injectLine, snippet: getSnippet(content, injectLine) });
+      diInject.push({ filePath: file.path, line: injectLine, snippet: getSnippet(contentLines, injectLine) });
     } else if (injectLine !== null && ctorDiLine !== null) {
       // Mixed within the same file: record whichever differs from canonical later by adding to non-canonical bucket
       if (gp.diStyle === 'constructor') {
-        diInject.push({ filePath: file.path, line: injectLine, snippet: getSnippet(content, injectLine) });
+        diInject.push({ filePath: file.path, line: injectLine, snippet: getSnippet(contentLines, injectLine) });
       } else {
-        diCtor.push({ filePath: file.path, line: ctorDiLine, snippet: getSnippet(content, ctorDiLine) });
+        diCtor.push({ filePath: file.path, line: ctorDiLine, snippet: getSnippet(contentLines, ctorDiLine) });
       }
     }
 
     // Record State style
     if (subjectLine !== null && signalLine === null) {
-      stateRxjs.push({ filePath: file.path, line: subjectLine, snippet: getSnippet(content, subjectLine) });
+      stateRxjs.push({ filePath: file.path, line: subjectLine, snippet: getSnippet(contentLines, subjectLine) });
     } else if (signalLine !== null && subjectLine === null) {
-      stateSignals.push({ filePath: file.path, line: signalLine, snippet: getSnippet(content, signalLine) });
+      stateSignals.push({ filePath: file.path, line: signalLine, snippet: getSnippet(contentLines, signalLine) });
     } else if (signalLine !== null && subjectLine !== null) {
       if (gp.stateStyle === 'rxjs') {
-        stateSignals.push({ filePath: file.path, line: signalLine, snippet: getSnippet(content, signalLine) });
+        stateSignals.push({ filePath: file.path, line: signalLine, snippet: getSnippet(contentLines, signalLine) });
       } else {
-        stateRxjs.push({ filePath: file.path, line: subjectLine, snippet: getSnippet(content, subjectLine) });
+        stateRxjs.push({ filePath: file.path, line: subjectLine, snippet: getSnippet(contentLines, subjectLine) });
       }
     }
 
     // Record Change Detection
     if (defaultCdLine !== null) {
-      cdDefault.push({ filePath: file.path, line: defaultCdLine, snippet: getSnippet(content, defaultCdLine) });
+      cdDefault.push({ filePath: file.path, line: defaultCdLine, snippet: getSnippet(contentLines, defaultCdLine) });
     } else if (onPushLine !== null) {
-      cdOnPush.push({ filePath: file.path, line: onPushLine, snippet: getSnippet(content, onPushLine) });
+      cdOnPush.push({ filePath: file.path, line: onPushLine, snippet: getSnippet(contentLines, onPushLine) });
     }
 
     // Record HTTP Layer (exclude BaseApiService definition itself)
@@ -350,13 +353,13 @@ export function analyzeConsistencyDrift(
         httpDirect.push({
           filePath: file.path,
           line: directHttpLine,
-          snippet: getSnippet(content, directHttpLine),
+          snippet: getSnippet(contentLines, directHttpLine),
         });
       } else if (baseApiLine !== null) {
         httpWrapper.push({
           filePath: file.path,
           line: baseApiLine,
-          snippet: getSnippet(content, baseApiLine),
+          snippet: getSnippet(contentLines, baseApiLine),
         });
       }
     }

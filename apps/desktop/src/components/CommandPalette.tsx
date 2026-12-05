@@ -2,10 +2,13 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpenCheck,
   CheckCheck,
+  Code2,
   Columns2,
   FileCode2,
   Filter,
+  HelpCircle,
   Home,
+  Map as MapIcon,
   Moon,
   PanelLeft,
   PanelRight,
@@ -15,25 +18,33 @@ import {
   Sun
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
-import { RISK_META, type ReviewFilterTab } from '../utils/format';
+import { fileBasename, RISK_META, type ReviewFilterTab } from '../utils/format';
 
 interface CommandItem {
   id: string;
   group: string;
   label: string;
   hint?: string;
+  snippet?: string;
+  lineType?: 'add' | 'del' | 'context';
   icon: React.ReactNode;
   run: () => void;
 }
 
+export type CommandPaletteMode = 'all' | 'diff';
+
 interface CommandPaletteProps {
   open: boolean;
+  initialMode?: CommandPaletteMode;
   onClose: () => void;
   run: ReviewRun | null;
   theme: 'dark' | 'light';
   onSelectUnit: (unitId: string) => void;
+  onJumpToDiffLine: (unitId: string, filePath: string, line: number) => void;
   onSelectTab: (tab: ReviewFilterTab) => void;
   onAcceptAllAstHigh: () => void;
+  onOpenBriefing: () => void;
+  onOpenShortcutsHelp: () => void;
   onOpenRuleStudio: () => void;
   onOpenExport: (tab: 'github' | 'prompt') => void;
   onToggleTheme: () => void;
@@ -44,14 +55,36 @@ interface CommandPaletteProps {
   onGoHome: () => void;
 }
 
+function renderHighlightedSnippet(snippet: string, query: string): React.ReactNode {
+  const trimmed = snippet.trim();
+  if (!query) return trimmed;
+  const idx = trimmed.toLowerCase().indexOf(query.toLowerCase());
+  if (idx < 0) return trimmed;
+  const before = trimmed.slice(Math.max(0, idx - 32), idx);
+  const match = trimmed.slice(idx, idx + query.length);
+  const after = trimmed.slice(idx + query.length, idx + query.length + 64);
+  return (
+    <>
+      {idx > 32 ? '…' : ''}
+      {before}
+      <mark className="rounded bg-amber-400/35 px-0.5 text-[var(--text-primary)]">{match}</mark>
+      {after}
+    </>
+  );
+}
+
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
+  initialMode = 'all',
   onClose,
   run,
   theme,
   onSelectUnit,
+  onJumpToDiffLine,
   onSelectTab,
   onAcceptAllAstHigh,
+  onOpenBriefing,
+  onOpenShortcutsHelp,
   onOpenRuleStudio,
   onOpenExport,
   onToggleTheme,
@@ -61,19 +94,56 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onToggleFocusMode,
   onGoHome
 }) => {
+  const [mode, setMode] = useState<CommandPaletteMode>(initialMode);
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open) {
+      setMode(run ? initialMode : 'all');
       setQuery('');
       setSelectedIdx(0);
       window.setTimeout(() => inputRef.current?.focus(), 20);
     }
-  }, [open]);
+  }, [open, initialMode, run]);
 
   const items = useMemo<CommandItem[]>(() => {
+    const q = query.trim().toLowerCase();
+
+    // FEATURE 4: In-PR Diff Content Search (<10ms across all diff hunks)
+    if (mode === 'diff' && run) {
+      if (q.length < 2) return [];
+      const matches: CommandItem[] = [];
+      const MAX_RESULTS = 50;
+
+      outer: for (const unit of run.units) {
+        if (unit.riskTier === 'noise') continue;
+        for (const file of unit.files) {
+          if (file.isBinary || file.isNoise) continue;
+          for (const hunk of file.hunks) {
+            for (const line of hunk.lines) {
+              if (line.content.toLowerCase().includes(q)) {
+                const lineNum = line.newLineNumber ?? line.oldLineNumber ?? 1;
+                matches.push({
+                  id: `diff-${unit.id}-${file.path}-${lineNum}-${matches.length}`,
+                  group: `Khớp trong Code Diff`,
+                  label: `${fileBasename(file.path)}:${lineNum}`,
+                  hint: unit.name,
+                  snippet: line.content,
+                  lineType: line.type,
+                  icon: <Code2 className="h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" />,
+                  run: () => onJumpToDiffLine(unit.id, file.path, lineNum)
+                });
+                if (matches.length >= MAX_RESULTS) break outer;
+              }
+            }
+          }
+        }
+      }
+      return matches;
+    }
+
     const actions: CommandItem[] = [
       {
         id: 'act-rule-studio',
@@ -82,6 +152,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         hint: '.review-rules/',
         icon: <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
         run: onOpenRuleStudio
+      },
+      {
+        id: 'act-help',
+        group: 'Hành động nhanh',
+        label: 'Xem Phím tắt & Giải thích thuật ngữ',
+        hint: 'Phím ?',
+        icon: <HelpCircle className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />,
+        run: onOpenShortcutsHelp
       },
       {
         id: 'act-theme',
@@ -110,6 +188,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     if (run) {
       actions.unshift(
+        {
+          id: 'act-briefing',
+          group: 'Hành động nhanh',
+          label: 'Bản đồ PR — Tổng quan 10 giây & Hotspots',
+          hint: 'Briefing',
+          icon: <MapIcon className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
+          run: onOpenBriefing
+        },
         {
           id: 'act-accept-ast',
           group: 'Hành động nhanh',
@@ -171,10 +257,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       // Filter tabs
       const filterTabs: Array<[ReviewFilterTab, string, string]> = [
         ['all', 'Lọc: Tất cả vấn đề', '1'],
-        ['duplicate', 'Lọc: Trùng lặp & Đẻ thừa', '2'],
-        ['structure-drift', 'Lọc: Cấu trúc & Lệch chuẩn', '3'],
-        ['ast', 'Lọc: Lỗi cứng AST 100%', '4'],
-        ['ai-security', 'Lọc: Logic & Bảo mật AI', '5']
+        ['duplicate', 'Lọc: Trùng lặp (Repo DNA)', '2'],
+        ['structure-drift', 'Lọc: Lệch chuẩn (Drift)', '3'],
+        ['ast', 'Lọc: Lỗi cứng (AST 100%)', '4'],
+        ['ai-security', 'Lọc: AI & Thủ công', '5']
       ];
       for (const [tabId, label, key] of filterTabs) {
         actions.push({
@@ -192,7 +278,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         if (u.riskTier === 'noise') continue;
         actions.push({
           id: `unit-${u.id}`,
-          group: 'Nhảy tới Angular Unit',
+          group: 'Nhảy tới Nhóm (Unit)',
           label: u.name,
           hint: `${u.featureCluster} · ${RISK_META[u.riskTier].label} · ${u.findingCounts.total} lỗi`,
           icon: <FileCode2 className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />,
@@ -201,7 +287,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       }
     }
 
-    const q = query.trim().toLowerCase();
     if (!q) return actions.slice(0, 26);
 
     return actions
@@ -213,12 +298,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       )
       .slice(0, 30);
   }, [
+    mode,
     run,
     query,
     theme,
     onSelectUnit,
+    onJumpToDiffLine,
     onSelectTab,
     onAcceptAllAstHigh,
+    onOpenBriefing,
+    onOpenShortcutsHelp,
     onOpenRuleStudio,
     onOpenExport,
     onToggleTheme,
@@ -231,14 +320,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   useEffect(() => {
     setSelectedIdx(0);
-  }, [query]);
+  }, [query, mode]);
 
   if (!open) return null;
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedIdx((i) => Math.min(items.length - 1, i + 1));
+      setSelectedIdx((i) => Math.min(Math.max(0, items.length - 1), i + 1));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setSelectedIdx((i) => Math.max(0, i - 1));
@@ -249,38 +338,88 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     } else if (e.key === 'Escape') {
       e.preventDefault();
       onClose();
+    } else if (e.key === 'Tab' && run) {
+      e.preventDefault();
+      setMode((m) => (m === 'all' ? 'diff' : 'all'));
     }
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-[12vh] backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-[11vh] backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="prism-modal animate-fade-slide-up w-full max-w-xl overflow-hidden rounded-2xl"
+        className="prism-modal animate-fade-slide-up w-full max-w-2xl overflow-hidden rounded-2xl"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
-        <div className="flex items-center gap-2.5 border-b border-[var(--border-hairline)] px-4 py-3">
-          <Search className="h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Tìm Angular unit, hành động, bộ lọc..."
-            className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-          />
-          <kbd className="rounded border border-[var(--border-hairline)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-            ESC
-          </kbd>
+        {/* Mode Switcher + Search Input */}
+        <div className="flex flex-col border-b border-[var(--border-hairline)]">
+          {run && (
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)]/60 bg-[var(--bg-canvas)]/45 px-3.5 py-1.5">
+              <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setMode('all')}
+                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                    mode === 'all'
+                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Tất cả
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode('diff')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                    mode === 'diff'
+                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <Code2 className="h-3 w-3 text-cyan-700 dark:text-cyan-300" />
+                  Tìm trong Code Diff
+                </button>
+              </div>
+              <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                Tab để đổi chế độ · ⌘⇧F
+              </span>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2.5 px-4 py-3">
+            <Search className="h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />
+            <input
+              ref={inputRef}
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={
+                mode === 'diff'
+                  ? 'Gõ từ khóa tìm trong toàn bộ code diff PR (vd: HttpClient, subscribe, orderStatus)...'
+                  : 'Tìm nhóm code, hành động, Bản đồ PR, bộ lọc...'
+              }
+              className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            />
+            <kbd className="rounded border border-[var(--border-hairline)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+              ESC
+            </kbd>
+          </div>
         </div>
 
-        <div className="max-h-[380px] overflow-y-auto p-2">
-          {items.length === 0 ? (
+        {/* Results */}
+        <div className="max-h-[400px] overflow-y-auto p-2">
+          {mode === 'diff' && query.trim().length < 2 ? (
             <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-              Không tìm thấy lệnh hoặc unit nào khớp “{query}”.
+              Nhập ít nhất 2 ký tự để tìm tức thì trên toàn bộ các dòng code diff trong PR này.
+            </div>
+          ) : items.length === 0 ? (
+            <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+              {mode === 'diff'
+                ? `Không tìm thấy dòng code diff nào chứa “${query}”.`
+                : `Không tìm thấy lệnh hoặc unit nào khớp “${query}”.`}
             </div>
           ) : (
             items.map((item, idx) => {
@@ -291,6 +430,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   {showGroupHeader && (
                     <div className="px-2.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                       {item.group}
+                      {mode === 'diff' ? ` (${items.length}${items.length === 50 ? '+' : ''})` : ''}
                     </div>
                   )}
                   <button
@@ -300,20 +440,36 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                       item.run();
                       onClose();
                     }}
-                    className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-xs transition-colors ${
+                    className={`flex w-full flex-col gap-1 rounded-xl px-3 py-2 text-left text-xs transition-colors ${
                       active
                         ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
                     }`}
                   >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      {item.icon}
-                      <span className="truncate font-medium">{item.label}</span>
+                    <div className="flex w-full items-center justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-2">
+                        {item.icon}
+                        <span className="truncate font-mono font-medium">{item.label}</span>
+                      </div>
+                      {item.hint && (
+                        <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                          {item.hint}
+                        </span>
+                      )}
                     </div>
-                    {item.hint && (
-                      <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                        {item.hint}
-                      </span>
+                    {item.snippet !== undefined && (
+                      <div
+                        className={`ml-5.5 truncate rounded px-2 py-0.5 font-mono text-[11px] ${
+                          item.lineType === 'add'
+                            ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : item.lineType === 'del'
+                              ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                              : 'bg-[var(--bg-code)] text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        {item.lineType === 'add' ? '+ ' : item.lineType === 'del' ? '- ' : '  '}
+                        {renderHighlightedSnippet(item.snippet, query.trim())}
+                      </div>
                     )}
                   </button>
                 </React.Fragment>
@@ -323,8 +479,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         </div>
 
         <div className="flex items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]/55 px-4 py-2 text-[10px] text-[var(--text-muted)]">
-          <span>↑↓ di chuyển · Enter để thực thi</span>
-          <span className="font-mono">PrismReview ⌘K</span>
+          <span>↑↓ di chuyển · Enter để nhảy tới · Tab đổi chế độ</span>
+          <span className="font-mono">PrismReview {mode === 'diff' ? '⌘⇧F' : '⌘K'}</span>
         </div>
       </div>
     </div>

@@ -5,6 +5,9 @@ import {
   type BatchFindingUpdateResponse,
   type CompileRuleRequest,
   type CompileRuleResponse,
+  type CreateManualFindingRequest,
+  type CreateManualFindingResponse,
+  type DeleteManualFindingResponse,
   type EnvironmentStatus,
   type FalsePositiveSuppression,
   type FileSliceResponse,
@@ -19,9 +22,19 @@ import {
   type ReviewProvider,
   type ReviewRule,
   type ReviewRun,
+  type ReviewRunSummary,
   type ScanProgressEvent,
-  type StartReviewRequest
+  type StartReviewRequest,
+  type UnitAiReviewRequest,
+  type UnitAiReviewResponse
 } from '@prism/shared';
+
+export function isTauri(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
+  );
+}
 
 export const ENGINE_URL: string =
   (import.meta.env.VITE_ENGINE_URL as string | undefined)?.replace(/\/+$/, '') ||
@@ -108,6 +121,10 @@ function encodeQuery(params: Record<string, string | undefined>): string {
 }
 
 export const apiClient = {
+  ping(): Promise<{ ok: boolean; ts: number }> {
+    return request<{ ok: boolean; ts: number }>(API_ROUTES.PING);
+  },
+
   getHealth(): Promise<EnvironmentStatus> {
     return request<EnvironmentStatus>(API_ROUTES.HEALTH);
   },
@@ -225,10 +242,54 @@ export const apiClient = {
     return request<ReviewRun>(`${API_ROUTES.RUN_DETAIL}/${encodeURIComponent(runId)}`);
   },
 
+  deleteRun(runId: string): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(
+      `${API_ROUTES.RUN_DETAIL}/${encodeURIComponent(runId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
   cancelRun(runId: string): Promise<{ ok: boolean }> {
     return request<{ ok: boolean }>(
       `${API_ROUTES.RUN_CANCEL}/${encodeURIComponent(runId)}/cancel`,
       { method: 'POST' }
+    );
+  },
+
+  createManualFinding(
+    runId: string,
+    payload: CreateManualFindingRequest
+  ): Promise<CreateManualFindingResponse> {
+    return request<CreateManualFindingResponse>(
+      `${API_ROUTES.MANUAL_FINDING}/${encodeURIComponent(runId)}/findings`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
+  },
+
+  deleteManualFinding(
+    runId: string,
+    findingId: string
+  ): Promise<DeleteManualFindingResponse> {
+    return request<DeleteManualFindingResponse>(
+      `${API_ROUTES.MANUAL_FINDING}/${encodeURIComponent(runId)}/findings/${encodeURIComponent(findingId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  reviewUnitWithAi(
+    runId: string,
+    unitId: string,
+    payload: UnitAiReviewRequest
+  ): Promise<UnitAiReviewResponse> {
+    return request<UnitAiReviewResponse>(
+      `${API_ROUTES.UNIT_AI_REVIEW}/${encodeURIComponent(runId)}/units/${encodeURIComponent(unitId)}/ai-review`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
     );
   },
 
@@ -290,16 +351,36 @@ export const apiClient = {
   }
 };
 
+export interface LightweightRunUpdate {
+  runId: string;
+  status: ReviewRun['status'];
+  summary?: ReviewRunSummary;
+  partial?: boolean;
+}
+
+export type RunUpdatePayload = ReviewRun | LightweightRunUpdate;
+
+export function isFullReviewRun(payload: RunUpdatePayload): payload is ReviewRun {
+  return (
+    typeof payload === 'object' &&
+    payload !== null &&
+    'units' in payload &&
+    Array.isArray(payload.units) &&
+    'findings' in payload &&
+    Array.isArray(payload.findings)
+  );
+}
+
 export interface StreamHandlers {
   onProgress: (event: ScanProgressEvent) => void;
-  onRunUpdated: (run: ReviewRun) => void;
+  onRunUpdated: (payload: RunUpdatePayload) => void;
   onError?: (err: Error) => void;
 }
 
 /**
  * Subscribe to SSE stream `/api/runs/:runId/stream` with graceful handling for
- * both named events (`progress`, `run-updated`) and default `message` events.
- * Avoids duplicate `getRun()` fetch when `run-updated` already delivers the full ReviewRun.
+ * both full `ReviewRun` payloads and lightweight `{ runId, status, summary, partial? }`
+ * notifications (letting the caller fetch full gzipped `getRun(runId)` without double-fetching).
  */
 export function subscribeRunStream(runId: string, handlers: StreamHandlers): () => void {
   const url = `${ENGINE_URL}${API_ROUTES.RUN_STREAM}/${encodeURIComponent(runId)}/stream`;
@@ -307,7 +388,7 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
   let source: EventSource | null = null;
   let pollTimer: number | null = null;
   let terminalFallbackTimer: number | null = null;
-  let receivedRunUpdate = false;
+  let receivedTerminalUpdate = false;
 
   const stopPolling = () => {
     if (pollTimer !== null) {
@@ -325,7 +406,9 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
     try {
       const run = await apiClient.getRun(runId);
       if (!closed) {
-        receivedRunUpdate = true;
+        if (run.status !== 'running') {
+          receivedTerminalUpdate = true;
+        }
         handlers.onRunUpdated(run);
         if (run.status !== 'running') {
           cleanup();
@@ -340,19 +423,40 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
     if (closed || !raw) return;
     try {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (eventType === 'run-updated' || ('units' in parsed && 'findings' in parsed)) {
-        receivedRunUpdate = true;
-        if (terminalFallbackTimer !== null) {
-          window.clearTimeout(terminalFallbackTimer);
-          terminalFallbackTimer = null;
+      const isFull = Array.isArray(parsed.units) && Array.isArray(parsed.findings);
+      const isLightweightRunUpdate =
+        eventType === 'run-updated' ||
+        (!isFull && 'status' in parsed && ('runId' in parsed || 'id' in parsed) && !('stage' in parsed));
+
+      if (isFull || isLightweightRunUpdate) {
+        const status = parsed.status as ReviewRun['status'] | undefined;
+        const isTerminal = status !== undefined && status !== 'running';
+        if (isTerminal) {
+          receivedTerminalUpdate = true;
+          if (terminalFallbackTimer !== null) {
+            window.clearTimeout(terminalFallbackTimer);
+            terminalFallbackTimer = null;
+          }
         }
-        const run = parsed as unknown as ReviewRun;
-        handlers.onRunUpdated(run);
-        if (run.status !== 'running') {
+
+        if (isFull) {
+          handlers.onRunUpdated(parsed as unknown as ReviewRun);
+        } else {
+          const light: LightweightRunUpdate = {
+            runId: String(parsed.runId ?? parsed.id ?? runId),
+            status: status ?? 'running',
+            summary: parsed.summary as ReviewRunSummary | undefined,
+            partial: Boolean(parsed.partial)
+          };
+          handlers.onRunUpdated(light);
+        }
+
+        if (isTerminal) {
           cleanup();
         }
         return;
       }
+
       if ('stage' in parsed && 'percent' in parsed) {
         const ev = parsed as unknown as ScanProgressEvent;
         handlers.onProgress(ev);
@@ -360,13 +464,13 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
           (ev.stage === 'completed' ||
             ev.stage === 'paused-rate-limit' ||
             ev.stage === 'error') &&
-          !receivedRunUpdate &&
+          !receivedTerminalUpdate &&
           terminalFallbackTimer === null
         ) {
           // Wait briefly for the server's `run-updated` SSE payload before falling back to GET
           terminalFallbackTimer = window.setTimeout(() => {
             terminalFallbackTimer = null;
-            if (!closed && !receivedRunUpdate) {
+            if (!closed && !receivedTerminalUpdate) {
               void fetchLatestRun();
             }
           }, 500);
@@ -425,10 +529,7 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
  * Native macOS directory picker via Tauri plugin-dialog, gracefully returning null in browser.
  */
 export async function pickDirectoryNative(): Promise<string | null> {
-  const isTauri =
-    typeof window !== 'undefined' &&
-    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
-  if (!isTauri) {
+  if (!isTauri()) {
     return null;
   }
   try {
@@ -447,10 +548,7 @@ export async function pickDirectoryNative(): Promise<string | null> {
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
-  const isTauri =
-    typeof window !== 'undefined' &&
-    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
-  if (isTauri) {
+  if (isTauri()) {
     try {
       const opener = await import('@tauri-apps/plugin-opener');
       await opener.openUrl(url);

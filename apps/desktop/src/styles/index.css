@@ -26,7 +26,7 @@ html.dark {
 
   --text-primary: #f1f3f9;
   --text-secondary: #a1a8be;
-  --text-muted: #6c748b;
+  --text-muted: #8690a8;
 
   --accent-prism: #8b5cf6;
   --accent-prism-soft: rgba(139, 92, 246, 0.16);
@@ -247,6 +247,10 @@ html.light .prism-aura {
 .diff-hunk-row {
   background: var(--diff-hunk-bg);
   color: var(--diff-hunk-text);
+}
+.diff-hunk-chunk {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 440px;
 }
 
 /* Syntax highlighter classes */

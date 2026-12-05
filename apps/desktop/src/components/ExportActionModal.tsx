@@ -2,10 +2,13 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   ExternalLink,
   GitPullRequest,
   Loader2,
+  RotateCcw,
   Send,
   Sparkles,
   X
@@ -17,7 +20,7 @@ import type {
   ReviewRun
 } from '@prism/shared';
 import { apiClient, openExternalUrl } from '../api/client';
-import { SEVERITY_META } from '../utils/format';
+import { fileBasename, SEVERITY_META } from '../utils/format';
 
 interface ExportActionModalProps {
   open: boolean;
@@ -43,19 +46,28 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   const [selectedSeverities, setSelectedSeverities] = useState<Set<FindingSeverity>>(
     () => new Set<FindingSeverity>(['critical', 'high', 'medium', 'low', 'info'])
   );
+  const [excludedIds, setExcludedIds] = useState<Set<string>>(() => new Set());
+  const [previewCommentsOpen, setPreviewCommentsOpen] = useState(false);
   const [summaryBody, setSummaryBody] = useState('');
+  const [summaryDirty, setSummaryDirty] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [publishResult, setPublishResult] = useState<GitHubPublishResult | null>(null);
 
   // Fix prompt state
   const [language, setLanguage] = useState<'vi' | 'en'>('vi');
   const [includeBlueprint, setIncludeBlueprint] = useState(true);
+  const [usePendingFallback, setUsePendingFallback] = useState(false);
   const [loadingPrompt, setLoadingPrompt] = useState(false);
   const [promptResult, setPromptResult] = useState<FixPromptResult | null>(null);
   const [copied, setCopied] = useState(false);
 
   const acceptedFindings = useMemo(
     () => (run ? run.findings.filter((f) => f.decision === 'accepted') : []),
+    [run]
+  );
+
+  const pendingFindings = useMemo(
+    () => (run ? run.findings.filter((f) => f.decision === 'pending') : []),
     [run]
   );
 
@@ -73,19 +85,30 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     return counts;
   }, [acceptedFindings]);
 
-  const githubFindings = useMemo(
+  const severityFilteredFindings = useMemo(
     () => acceptedFindings.filter((f) => selectedSeverities.has(f.severity)),
     [acceptedFindings, selectedSeverities]
   );
 
-  // Reset modal state & smart default severity filter when modal opens
+  const githubFindings = useMemo(
+    () => severityFilteredFindings.filter((f) => !excludedIds.has(f.id)),
+    [severityFilteredFindings, excludedIds]
+  );
+
+  // Reset modal state & smart default tab/severity filter when modal opens
   useEffect(() => {
     if (!open || !run) return;
-    setTab(initialTab);
+    // Automatically default to 'prompt' tab for local/demo branches with no PR number
+    const smartInitialTab: 'github' | 'prompt' = !run.pr.number ? 'prompt' : initialTab;
+    setTab(smartInitialTab);
     setPublishResult(null);
     setCopied(false);
+    setSummaryDirty(false);
+    setExcludedIds(new Set());
+    setPreviewCommentsOpen(false);
+    setUsePendingFallback(false);
+    setPromptResult(null);
 
-    // Default to Critical + High when total accepted > 15 to avoid PR comment spam
     if (acceptedFindings.length > 15) {
       setSelectedSeverities(new Set<FindingSeverity>(['critical', 'high']));
     } else {
@@ -95,25 +118,41 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     }
   }, [open, initialTab, run, acceptedFindings.length]);
 
-  // Keep summary body synced with filtered GitHub comments when opening or changing severity filter
-  useEffect(() => {
-    if (!open || !run) return;
+  const defaultSummary = useMemo(() => {
+    if (!run) return '';
     const dupCount = githubFindings.filter((f) => f.category === 'duplicate').length;
     const astCount = githubFindings.filter((f) => f.source === 'ast-100').length;
-    const defaultSummary = `### PrismReview Summary (Điểm PR: ${run.summary.healthScore}/100)\n\n- Đã rà soát **${run.summary.totalFiles} files** (gom thành ${run.summary.logicalUnits} Angular units, lọc ${run.summary.noiseFilesCollapsed} file nhiễu).\n- Chốt **${githubFindings.length} nhận xét** cần xử lý (${dupCount} trùng lặp tài sản chung, ${astCount} lỗi cứng AST).`;
-    setSummaryBody(defaultSummary);
-  }, [open, run, githubFindings]);
+    return `### PrismReview Summary (Điểm PR: ${run.summary.healthScore}/100)\n\n- Đã rà soát **${run.summary.totalFiles} files** (gom thành ${run.summary.logicalUnits} nhóm, lọc ${run.summary.noiseFilesCollapsed} file nhiễu).\n- Chốt **${githubFindings.length} nhận xét** cần xử lý (${dupCount} trùng lặp tài sản chung, ${astCount} lỗi cứng AST).`;
+  }, [run, githubFindings]);
 
-  // Auto-generate Fix Prompt preview using ALL accepted findings (never limited by GitHub filter)
+  // Keep summary body synced ONLY while the user hasn't manually edited it!
+  useEffect(() => {
+    if (!open || !run || summaryDirty) return;
+    setSummaryBody(defaultSummary);
+  }, [open, run, defaultSummary, summaryDirty]);
+
+  // Generate Fix Prompt ONLY when acceptedFindings > 0 OR user explicitly opted into pending fallback
   useEffect(() => {
     if (!open || !run || tab !== 'prompt') return;
+    const targetIds =
+      acceptedFindings.length > 0
+        ? acceptedFindings.map((f) => f.id)
+        : usePendingFallback
+          ? pendingFindings.map((f) => f.id)
+          : [];
+
+    if (targetIds.length === 0) {
+      setPromptResult(null);
+      setLoadingPrompt(false);
+      return;
+    }
+
     let cancelled = false;
     const generate = async () => {
       setLoadingPrompt(true);
       try {
         const res = await apiClient.generateFixPrompt(run.id, {
-          findingIds:
-            acceptedFindings.length > 0 ? acceptedFindings.map((f) => f.id) : undefined,
+          findingIds: targetIds,
           language,
           includeRepoBlueprint: includeBlueprint
         });
@@ -134,7 +173,17 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, run, tab, language, includeBlueprint, acceptedFindings, onNotify]);
+  }, [
+    open,
+    run,
+    tab,
+    language,
+    includeBlueprint,
+    acceptedFindings,
+    pendingFindings,
+    usePendingFallback,
+    onNotify
+  ]);
 
   if (!open || !run) return null;
 
@@ -143,6 +192,15 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
       const next = new Set(prev);
       if (next.has(sev)) next.delete(sev);
       else next.add(sev);
+      return next;
+    });
+  };
+
+  const toggleCommentIncluded = (findingId: string) => {
+    setExcludedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(findingId)) next.delete(findingId);
+      else next.add(findingId);
       return next;
     });
   };
@@ -211,7 +269,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
               <p className="text-[11px] text-[var(--text-muted)]">
                 {acceptedFindings.length > 0
                   ? `${acceptedFindings.length} comment đã chốt sẵn sàng xuất`
-                  : 'Chưa chốt comment riêng — Fix Prompt sẽ gom tất cả lỗi cần xử lý'}
+                  : 'Chưa chốt comment nào — hãy bấm Chấp nhận (phím a) hoặc chọn tạo từ lỗi đang chờ'}
               </p>
             </div>
           </div>
@@ -256,7 +314,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5">
           {tab === 'github' ? (
             <div className="flex flex-col gap-4">
-              {/* Smart Severity Filter for GitHub Export */}
+              {/* Smart Severity Filter Chips (Styled Buttons — Zero Native Checkboxes) */}
               {acceptedFindings.length > 0 && (
                 <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/55 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -296,53 +354,107 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                   </div>
 
                   <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                    {SEVERITY_LIST.map((sev) => {
-                      const meta = SEVERITY_META[sev];
-                      const count = acceptedCountBySeverity[sev];
-                      const checked = selectedSeverities.has(sev);
-                      return (
-                        <label
-                          key={sev}
-                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                            checked
-                              ? meta.badgeClass
-                              : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleSeverity(sev)}
-                            className="rounded accent-violet-500"
-                          />
-                          <span>{meta.label}</span>
-                          <span className="font-mono text-[10.5px] tabular-nums opacity-85">
-                            ({count})
-                          </span>
-                        </label>
-                      );
-                    })}
-                    {acceptedCountBySeverity.info > 0 && (
-                      <label
-                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                          selectedSeverities.has('info')
-                            ? SEVERITY_META.info.badgeClass
-                            : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={selectedSeverities.has('info')}
-                          onChange={() => toggleSeverity('info')}
-                          className="rounded accent-violet-500"
-                        />
-                        <span>Gợi ý</span>
-                        <span className="font-mono text-[10.5px] tabular-nums opacity-85">
-                          ({acceptedCountBySeverity.info})
-                        </span>
-                      </label>
+                    {[...SEVERITY_LIST, ...(acceptedCountBySeverity.info > 0 ? (['info'] as const) : [])].map(
+                      (sev) => {
+                        const meta = SEVERITY_META[sev];
+                        const count = acceptedCountBySeverity[sev];
+                        const checked = selectedSeverities.has(sev);
+                        return (
+                          <button
+                            key={sev}
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            onClick={() => toggleSeverity(sev)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-all ${
+                              checked
+                                ? meta.badgeClass
+                                : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] opacity-75 hover:opacity-100'
+                            }`}
+                          >
+                            <span
+                              className={`flex h-3.5 w-3.5 items-center justify-center rounded border ${
+                                checked
+                                  ? 'border-current bg-current/15'
+                                  : 'border-[var(--border-strong)]'
+                              }`}
+                            >
+                              {checked && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                            </span>
+                            <span>{meta.label}</span>
+                            <span className="font-mono text-[10.5px] tabular-nums opacity-85">
+                              ({count})
+                            </span>
+                          </button>
+                        );
+                      }
                     )}
                   </div>
+
+                  {/* Collapsible Per-Comment Preview & Uncheck List */}
+                  {severityFilteredFindings.length > 0 && (
+                    <div className="mt-3 border-t border-[var(--border-hairline)] pt-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewCommentsOpen((v) => !v)}
+                        className="flex w-full items-center justify-between text-left text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        <span className="inline-flex items-center gap-1">
+                          {previewCommentsOpen ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          Xem trước {githubFindings.length} comment sẽ đẩy lên GitHub
+                        </span>
+                        {excludedIds.size > 0 && (
+                          <span className="font-mono text-[10px] text-amber-700 dark:text-amber-300">
+                            Đã bỏ chọn {excludedIds.size}
+                          </span>
+                        )}
+                      </button>
+
+                      {previewCommentsOpen && (
+                        <div className="mt-2 flex max-h-44 flex-col gap-1 overflow-y-auto pr-1">
+                          {severityFilteredFindings.map((f) => {
+                            const included = !excludedIds.has(f.id);
+                            const sev = SEVERITY_META[f.severity];
+                            return (
+                              <button
+                                key={f.id}
+                                type="button"
+                                role="checkbox"
+                                aria-checked={included}
+                                onClick={() => toggleCommentIncluded(f.id)}
+                                className={`flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                                  included
+                                    ? 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                                    : 'border-transparent bg-[var(--bg-canvas)]/40 text-[var(--text-muted)] opacity-60'
+                                }`}
+                              >
+                                <span
+                                  className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+                                    included
+                                      ? 'border-violet-500 bg-violet-500 text-white'
+                                      : 'border-[var(--border-strong)]'
+                                  }`}
+                                >
+                                  {included && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                                </span>
+                                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${sev.dotClass}`} />
+                                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                                  {fileBasename(f.filePath)}:{f.line}
+                                </span>
+                                <span className="min-w-0 flex-1 truncate font-medium">
+                                  {f.title}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -392,12 +504,27 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 </div>
               </div>
 
-              {/* Editable Summary Header */}
+              {/* Editable Summary Header (Preserves manual edits via summaryDirty) */}
               <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-[var(--text-primary)]">
-                    Nội dung tóm tắt PR Review (Markdown)
-                  </label>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs font-semibold text-[var(--text-primary)]">
+                      Nội dung tóm tắt PR Review (Markdown)
+                    </label>
+                    {summaryDirty && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSummaryDirty(false);
+                          setSummaryBody(defaultSummary);
+                        }}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-violet-700 hover:bg-violet-500/12 dark:text-violet-300"
+                      >
+                        <RotateCcw className="h-2.5 w-2.5" />
+                        Khôi phục mẫu
+                      </button>
+                    )}
+                  </div>
                   <span className="font-mono text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
                     {githubFindings.length} / {acceptedFindings.length} inline comments sẽ đẩy
                   </span>
@@ -405,7 +532,10 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 <textarea
                   rows={5}
                   value={summaryBody}
-                  onChange={(e) => setSummaryBody(e.target.value)}
+                  onChange={(e) => {
+                    setSummaryDirty(true);
+                    setSummaryBody(e.target.value);
+                  }}
                   className="mt-1.5 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-code)] p-3 font-mono text-xs text-[var(--text-primary)] focus:border-violet-500/60 focus:outline-none"
                 />
               </div>
@@ -488,7 +618,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
             <div className="flex flex-col gap-3.5">
               {/* Options Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5">
                     <button
                       type="button"
@@ -514,15 +644,29 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                     </button>
                   </div>
 
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-secondary)]">
-                    <input
-                      type="checkbox"
-                      checked={includeBlueprint}
-                      onChange={(e) => setIncludeBlueprint(e.target.checked)}
-                      className="rounded border-[var(--border-strong)] accent-violet-500"
-                    />
+                  {/* Styled Blueprint Toggle Chip */}
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={includeBlueprint}
+                    onClick={() => setIncludeBlueprint((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      includeBlueprint
+                        ? 'border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                    }`}
+                  >
+                    <span
+                      className={`flex h-3.5 w-3.5 items-center justify-center rounded border ${
+                        includeBlueprint
+                          ? 'border-violet-500 bg-violet-500 text-white'
+                          : 'border-[var(--border-strong)]'
+                      }`}
+                    >
+                      {includeBlueprint && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                    </span>
                     <span>Đính kèm Repo DNA Blueprint</span>
-                  </label>
+                  </button>
                 </div>
 
                 <button
@@ -545,35 +689,63 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 </button>
               </div>
 
-              {/* Prompt Metadata Strip */}
-              {promptResult && (
-                <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
-                  <span>
-                    Gom toàn bộ các lỗi đã chốt theo Trùng lặp / Cấu trúc / AST / Logic:{' '}
-                    <strong className="font-mono text-[var(--text-primary)] tabular-nums">
-                      {promptResult.findingCount} vấn đề
-                    </strong>{' '}
-                    trên{' '}
-                    <strong className="font-mono text-[var(--text-primary)] tabular-nums">
-                      {promptResult.fileCount} files
-                    </strong>
-                  </span>
+              {/* Empty Accepted State with Explicit Opt-In Button */}
+              {acceptedFindings.length === 0 && !usePendingFallback ? (
+                <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50 px-6 py-12 text-center">
+                  <Sparkles className="h-7 w-7 text-violet-700/70 dark:text-violet-300/70" />
+                  <h3 className="mt-2.5 text-sm font-semibold text-[var(--text-primary)]">
+                    Bạn chưa chốt (Chấp nhận) nhận xét nào
+                  </h3>
+                  <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--text-muted)]">
+                    Để Fix Prompt chỉ chứa các lỗi bạn thực sự muốn member sửa, hãy bấm “Chấp nhận” (phím{' '}
+                    <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">a</kbd>) trên các thẻ lỗi, hoặc tạo nhanh từ danh sách đang chờ.
+                  </p>
+                  {pendingFindings.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setUsePendingFallback(true)}
+                      className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-violet-500/40 bg-violet-500/14 px-4 py-2 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-200"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Tạo từ toàn bộ lỗi đang chờ ({pendingFindings.length})
+                    </button>
+                  )}
                 </div>
-              )}
+              ) : (
+                <>
+                  {/* Prompt Metadata Strip */}
+                  {promptResult && (
+                    <div className="flex items-center justify-between gap-3 text-[11px] text-[var(--text-muted)]">
+                      <span>
+                        {acceptedFindings.length > 0
+                          ? 'Gom các lỗi đã chốt: '
+                          : 'Đang tạo từ toàn bộ lỗi đang chờ: '}
+                        <strong className="font-mono text-[var(--text-primary)] tabular-nums">
+                          {promptResult.findingCount} vấn đề
+                        </strong>{' '}
+                        trên{' '}
+                        <strong className="font-mono text-[var(--text-primary)] tabular-nums">
+                          {promptResult.fileCount} files
+                        </strong>
+                      </span>
+                    </div>
+                  )}
 
-              {/* Live Markdown Preview */}
-              <div className="relative max-h-[420px] overflow-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-code)] p-4">
-                {loadingPrompt ? (
-                  <div className="flex items-center justify-center py-14 text-xs text-[var(--text-muted)]">
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-700 dark:text-violet-300" />
-                    Đang tạo Fix Prompt chuẩn hóa cho member dán vào Cursor / Claude Code...
+                  {/* Live Markdown Preview */}
+                  <div className="relative max-h-[420px] overflow-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-code)] p-4">
+                    {loadingPrompt ? (
+                      <div className="flex items-center justify-center py-14 text-xs text-[var(--text-muted)]">
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-700 dark:text-violet-300" />
+                        Đang tạo Fix Prompt chuẩn hóa cho member dán vào Cursor / Claude Code...
+                      </div>
+                    ) : (
+                      <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)]">
+                        {promptResult?.markdown || 'Chưa có nội dung Fix Prompt.'}
+                      </pre>
+                    )}
                   </div>
-                ) : (
-                  <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)]">
-                    {promptResult?.markdown || 'Chưa có nội dung Fix Prompt.'}
-                  </pre>
-                )}
-              </div>
+                </>
+              )}
             </div>
           )}
         </div>

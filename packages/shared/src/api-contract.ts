@@ -7,6 +7,8 @@ export const DEFAULT_ENGINE_PORT = 47891;
 export const DEFAULT_ENGINE_URL = `http://127.0.0.1:${DEFAULT_ENGINE_PORT}`;
 
 export const API_ROUTES = {
+  /** GET -> { ok: true } sub-millisecond liveness ping for Tauri cold start */
+  PING: '/api/ping',
   /** GET -> EnvironmentStatus (gh, claude, codex, mac hardware) */
   HEALTH: '/api/health',
   /** GET ?repoPath=... -> { repoName, currentBranch, prs: PrSummary[], branches: string[], hasDna: boolean } */
@@ -33,8 +35,12 @@ export const API_ROUTES = {
   RUNS_START: '/api/runs/start',
   /** POST { provider?, forceRegenerate? } -> { runId: string, repoPath: string } (generates & runs 110+ file Angular demo PR) */
   RUNS_DEMO: '/api/runs/demo',
-  /** GET /api/runs/:runId -> ReviewRun */
+  /** GET /api/runs/:runId -> ReviewRun | DELETE /api/runs/:runId -> { deleted: boolean } */
   RUN_DETAIL: '/api/runs',
+  /** POST /api/runs/:runId/findings CreateManualFindingRequest -> CreateManualFindingResponse */
+  MANUAL_FINDING: '/api/runs',
+  /** POST /api/runs/:runId/units/:unitId/ai-review UnitAiReviewRequest -> UnitAiReviewResponse */
+  UNIT_AI_REVIEW: '/api/runs',
   /** GET /api/runs/:runId/stream -> text/event-stream of ScanProgressEvent + final 'run-updated' */
   RUN_STREAM: '/api/runs',
   /** POST /api/runs/:runId/cancel -> { ok: boolean } */

@@ -238,10 +238,31 @@ function formatParamsSignature(params: ts.NodeArray<ts.ParameterDeclaration>): s
     .join(', ')})`;
 }
 
-export function extractAssetsFromSource(filePath: string, content: string): RepoAsset[] {
+const DNA_READ_CONCURRENCY = 16;
+
+export function getOrParseSourceFile(
+  filePath: string,
+  content: string,
+  cache?: Map<string, ts.SourceFile>,
+): ts.SourceFile {
+  const normPath = filePath.replace(/\\/g, '/');
+  if (cache) {
+    const cached = cache.get(normPath);
+    if (cached) return cached;
+  }
+  const sf = ts.createSourceFile(normPath, content, ts.ScriptTarget.Latest, true);
+  cache?.set(normPath, sf);
+  return sf;
+}
+
+export function extractAssetsFromSource(
+  filePath: string,
+  content: string,
+  sourceFile?: ts.SourceFile,
+): RepoAsset[] {
   const normPath = filePath.replace(/\\/g, '/');
   const shared = isSharedPath(normPath);
-  const sf = ts.createSourceFile(normPath, content, ts.ScriptTarget.Latest, true);
+  const sf = sourceFile ?? ts.createSourceFile(normPath, content, ts.ScriptTarget.Latest, true);
   const assets: RepoAsset[] = [];
 
   const getLine = (node: ts.Node): number =>
@@ -557,131 +578,207 @@ export async function scanRepoDNA(repoPath: string): Promise<RepoDNA> {
 
   const baseApiCandidates = new Map<string, number>();
 
-  for (const fullPath of tsFiles) {
-    let content: string;
-    try {
-      content = await fs.readFile(fullPath, 'utf8');
-    } catch {
-      continue;
-    }
-
-    const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
-    const dir = path.posix.dirname(relPath);
-    const fileAssets = extractAssetsFromSource(relPath, content);
-    assets.push(...fileAssets);
-
-    for (const a of fileAssets) {
-      if (a.isSharedLocation) {
-        if (a.kind === 'constant' || a.kind === 'enum') {
-          if (/(^|\/)constants?(\/|$)/i.test(dir) || /(const|enum)\.ts$/i.test(relPath)) {
-            sharedConstantsDirSet.add(dir);
-          }
-        } else if (a.kind === 'helper' || a.kind === 'pipe') {
-          sharedUtilsDirSet.add(dir);
-        } else if (a.kind === 'interface' || a.kind === 'type') {
-          sharedModelsDirSet.add(dir);
-        } else if (a.kind === 'component') {
-          sharedComponentsDirSet.add(dir);
-        }
-      }
-    }
-
-    const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
-    let fileUsesInject = false;
-    let fileUsesCtorDi = false;
-    let fileUsesSignals = false;
-    let fileUsesBehaviorSubject = false;
-
-    const visit = (node: ts.Node): void => {
-      if (ts.isClassDeclaration(node)) {
-        const meta = getDecoratorMeta(node);
-        if (meta.kind === 'component') {
-          totalComponents++;
-          if (meta.onPush) onPushCount++;
-          if (meta.standalone) standaloneCount++;
-        } else if (meta.kind === 'service' && node.name) {
-          const clsName = node.name.text;
-          const clsText = node.getText(sf);
-          if (
-            /\bHttpClient\b/.test(clsText) &&
-            /(^base.*api|^api.*service|http.*service)/i.test(clsName)
-          ) {
-            baseApiCandidates.set(clsName, (baseApiCandidates.get(clsName) ?? 0) + 1);
-          }
-        }
-
-        // Check constructor DI
-        for (const member of node.members) {
-          if (ts.isConstructorDeclaration(member) && member.parameters.length > 0) {
-            const hasDiParam = member.parameters.some(
-              (p) =>
-                p.type !== undefined ||
-                (ts.canHaveModifiers(p) &&
-                  ts.getModifiers(p)?.some(
-                    (m) =>
-                      m.kind === ts.SyntaxKind.PrivateKeyword ||
-                      m.kind === ts.SyntaxKind.PublicKeyword ||
-                      m.kind === ts.SyntaxKind.ProtectedKeyword ||
-                      m.kind === ts.SyntaxKind.ReadonlyKeyword,
-                  )),
-            );
-            if (hasDiParam) fileUsesCtorDi = true;
-          }
-        }
-      }
-
-      if (ts.isCallExpression(node)) {
-        const callee = node.expression.getText(sf);
-        if (callee === 'inject') {
-          fileUsesInject = true;
-        } else if (
-          callee === 'signal' ||
-          callee === 'computed' ||
-          callee === 'input' ||
-          callee === 'input.required' ||
-          callee === 'output' ||
-          callee === 'model' ||
-          callee === 'linkedSignal'
-        ) {
-          fileUsesSignals = true;
-        }
-      }
-
-      if (ts.isNewExpression(node)) {
-        const exprText = node.expression.getText(sf);
-        if (
-          exprText === 'BehaviorSubject' ||
-          exprText === 'Subject' ||
-          exprText === 'ReplaySubject'
-        ) {
-          fileUsesBehaviorSubject = true;
-        }
-      }
-
-      ts.forEachChild(node, visit);
-    };
-
-    visit(sf);
-
-    if (fileUsesInject) injectCount++;
-    if (fileUsesCtorDi) constructorCount++;
-    if (fileUsesSignals) signalsCount++;
-    if (fileUsesBehaviorSubject) behaviorSubjectCount++;
+  interface TsFileScanResult {
+    assets: RepoAsset[];
+    sharedConstantsDirs: string[];
+    sharedUtilsDirs: string[];
+    sharedModelsDirs: string[];
+    sharedComponentsDirs: string[];
+    components: number;
+    onPush: number;
+    standalone: number;
+    usesInject: boolean;
+    usesCtorDi: boolean;
+    usesSignals: boolean;
+    usesBehaviorSubject: boolean;
+    baseApiCandidates: string[];
   }
 
-  // Scan HTML templates for control flow style
-  for (const fullPath of htmlFiles) {
-    let content: string;
-    try {
-      content = await fs.readFile(fullPath, 'utf8');
-    } catch {
-      continue;
-    }
+  const tsResults = new Array<TsFileScanResult | null>(tsFiles.length).fill(null);
+  if (tsFiles.length > 0) {
+    let tsCursor = 0;
+    const tsWorkers = Math.min(DNA_READ_CONCURRENCY, tsFiles.length);
+    await Promise.all(
+      Array.from({ length: tsWorkers }, async () => {
+        while (tsCursor < tsFiles.length) {
+          const idx = tsCursor++;
+          const fullPath = tsFiles[idx];
+          let content: string;
+          try {
+            content = await fs.readFile(fullPath, 'utf8');
+          } catch {
+            continue;
+          }
 
-    const hasModern = /@(if|for|switch|defer)\s*\(/.test(content);
-    const hasLegacy = /\*ng(If|For|Switch)\b/.test(content);
-    if (hasModern) modernControlFlowCount++;
-    if (hasLegacy) legacyControlFlowCount++;
+          const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
+          const dir = path.posix.dirname(relPath);
+          // Parse TS AST ONCE per file and reuse across asset extraction + golden pattern profiling
+          const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
+          const fileAssets = extractAssetsFromSource(relPath, content, sf);
+
+          const fileConstDirs: string[] = [];
+          const fileUtilDirs: string[] = [];
+          const fileModelDirs: string[] = [];
+          const fileCompDirs: string[] = [];
+
+          for (const a of fileAssets) {
+            if (a.isSharedLocation) {
+              if (a.kind === 'constant' || a.kind === 'enum') {
+                if (/(^|\/)constants?(\/|$)/i.test(dir) || /(const|enum)\.ts$/i.test(relPath)) {
+                  fileConstDirs.push(dir);
+                }
+              } else if (a.kind === 'helper' || a.kind === 'pipe') {
+                fileUtilDirs.push(dir);
+              } else if (a.kind === 'interface' || a.kind === 'type') {
+                fileModelDirs.push(dir);
+              } else if (a.kind === 'component') {
+                fileCompDirs.push(dir);
+              }
+            }
+          }
+
+          let fileComponents = 0;
+          let fileOnPush = 0;
+          let fileStandalone = 0;
+          let fileUsesInject = false;
+          let fileUsesCtorDi = false;
+          let fileUsesSignals = false;
+          let fileUsesBehaviorSubject = false;
+          const fileBaseApiCandidates: string[] = [];
+
+          const visit = (node: ts.Node): void => {
+            if (ts.isClassDeclaration(node)) {
+              const meta = getDecoratorMeta(node);
+              if (meta.kind === 'component') {
+                fileComponents++;
+                if (meta.onPush) fileOnPush++;
+                if (meta.standalone) fileStandalone++;
+              } else if (meta.kind === 'service' && node.name) {
+                const clsName = node.name.text;
+                const clsText = node.getText(sf);
+                if (
+                  /\bHttpClient\b/.test(clsText) &&
+                  /(^base.*api|^api.*service|http.*service)/i.test(clsName)
+                ) {
+                  fileBaseApiCandidates.push(clsName);
+                }
+              }
+
+              // Check constructor DI
+              for (const member of node.members) {
+                if (ts.isConstructorDeclaration(member) && member.parameters.length > 0) {
+                  const hasDiParam = member.parameters.some(
+                    (p) =>
+                      p.type !== undefined ||
+                      (ts.canHaveModifiers(p) &&
+                        ts.getModifiers(p)?.some(
+                          (m) =>
+                            m.kind === ts.SyntaxKind.PrivateKeyword ||
+                            m.kind === ts.SyntaxKind.PublicKeyword ||
+                            m.kind === ts.SyntaxKind.ProtectedKeyword ||
+                            m.kind === ts.SyntaxKind.ReadonlyKeyword,
+                        )),
+                  );
+                  if (hasDiParam) fileUsesCtorDi = true;
+                }
+              }
+            }
+
+            if (ts.isCallExpression(node)) {
+              const callee = node.expression.getText(sf);
+              if (callee === 'inject') {
+                fileUsesInject = true;
+              } else if (
+                callee === 'signal' ||
+                callee === 'computed' ||
+                callee === 'input' ||
+                callee === 'input.required' ||
+                callee === 'output' ||
+                callee === 'model' ||
+                callee === 'linkedSignal'
+              ) {
+                fileUsesSignals = true;
+              }
+            }
+
+            if (ts.isNewExpression(node)) {
+              const exprText = node.expression.getText(sf);
+              if (
+                exprText === 'BehaviorSubject' ||
+                exprText === 'Subject' ||
+                exprText === 'ReplaySubject'
+              ) {
+                fileUsesBehaviorSubject = true;
+              }
+            }
+
+            ts.forEachChild(node, visit);
+          };
+
+          visit(sf);
+
+          tsResults[idx] = {
+            assets: fileAssets,
+            sharedConstantsDirs: fileConstDirs,
+            sharedUtilsDirs: fileUtilDirs,
+            sharedModelsDirs: fileModelDirs,
+            sharedComponentsDirs: fileCompDirs,
+            components: fileComponents,
+            onPush: fileOnPush,
+            standalone: fileStandalone,
+            usesInject: fileUsesInject,
+            usesCtorDi: fileUsesCtorDi,
+            usesSignals: fileUsesSignals,
+            usesBehaviorSubject: fileUsesBehaviorSubject,
+            baseApiCandidates: fileBaseApiCandidates,
+          };
+        }
+      }),
+    );
+  }
+
+  for (const r of tsResults) {
+    if (!r) continue;
+    assets.push(...r.assets);
+    for (const d of r.sharedConstantsDirs) sharedConstantsDirSet.add(d);
+    for (const d of r.sharedUtilsDirs) sharedUtilsDirSet.add(d);
+    for (const d of r.sharedModelsDirs) sharedModelsDirSet.add(d);
+    for (const d of r.sharedComponentsDirs) sharedComponentsDirSet.add(d);
+    totalComponents += r.components;
+    onPushCount += r.onPush;
+    standaloneCount += r.standalone;
+    if (r.usesInject) injectCount++;
+    if (r.usesCtorDi) constructorCount++;
+    if (r.usesSignals) signalsCount++;
+    if (r.usesBehaviorSubject) behaviorSubjectCount++;
+    for (const clsName of r.baseApiCandidates) {
+      baseApiCandidates.set(clsName, (baseApiCandidates.get(clsName) ?? 0) + 1);
+    }
+  }
+
+  // Scan HTML templates concurrently for control flow style
+  if (htmlFiles.length > 0) {
+    let htmlCursor = 0;
+    const htmlWorkers = Math.min(DNA_READ_CONCURRENCY, htmlFiles.length);
+    await Promise.all(
+      Array.from({ length: htmlWorkers }, async () => {
+        while (htmlCursor < htmlFiles.length) {
+          const idx = htmlCursor++;
+          const fullPath = htmlFiles[idx];
+          let content: string;
+          try {
+            content = await fs.readFile(fullPath, 'utf8');
+          } catch {
+            continue;
+          }
+
+          const hasModern = /@(if|for|switch|defer)\s*\(/.test(content);
+          const hasLegacy = /\*ng(If|For|Switch)\b/.test(content);
+          if (hasModern) modernControlFlowCount++;
+          if (hasLegacy) legacyControlFlowCount++;
+        }
+      }),
+    );
   }
 
   // Determine dominant BaseApiService if any (count references across repo files)

@@ -207,6 +207,19 @@ async function getCommitMeta(
   };
 }
 
+export async function getRepoName(repoPath: string): Promise<string> {
+  const resolved = path.resolve(repoPath);
+  const remoteRes = await safeExec('git', ['config', '--get', 'remote.origin.url'], {
+    cwd: resolved,
+    timeoutMs: 3000,
+  });
+  const remoteUrl = remoteRes.ok ? remoteRes.stdout.trim() || undefined : undefined;
+  return (remoteUrl ? parseRepoNameFromRemote(remoteUrl) : undefined) ?? path.basename(resolved);
+}
+
+const MAX_LOCAL_BRANCHES = 15;
+const LOCAL_BRANCH_CONCURRENCY = 6;
+
 export async function getRepoInfo(repoPath: string): Promise<{
   repoName: string;
   currentBranch: string;
@@ -217,7 +230,11 @@ export async function getRepoInfo(repoPath: string): Promise<{
   const [branchRes, remoteRes, allBranchesRes] = await Promise.all([
     safeExec('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoPath }),
     safeExec('git', ['config', '--get', 'remote.origin.url'], { cwd: repoPath }),
-    safeExec('git', ['branch', '--format=%(refname:short)'], { cwd: repoPath }),
+    safeExec(
+      'git',
+      ['for-each-ref', '--sort=-committerdate', '--format=%(refname:short)', 'refs/heads'],
+      { cwd: repoPath },
+    ),
   ]);
 
   const currentBranch = branchRes.ok ? branchRes.stdout.trim() || 'HEAD' : 'HEAD';
@@ -267,39 +284,51 @@ export async function getRepoInfo(repoPath: string): Promise<{
     }
   }
 
-  // Also include local non-default branches as PrSummary items with source: 'local-branch'
+  // Also include up to 15 most recently committed local non-default branches as PrSummary items
   const defaultBranch = await detectDefaultBaseBranch(repoPath, branches);
   const protectedDefaults = new Set([defaultBranch, 'main', 'master', 'HEAD']);
 
-  const localFeatureBranches = branches.filter(
-    (b) => !protectedDefaults.has(b) && !ghHeadBranches.has(b),
-  );
+  const localFeatureBranches = branches
+    .filter((b) => !protectedDefaults.has(b) && !ghHeadBranches.has(b))
+    .slice(0, MAX_LOCAL_BRANCHES);
 
-  for (const branch of localFeatureBranches) {
-    const [statRes, meta] = await Promise.all([
-      safeExec('git', ['diff', '--shortstat', `${defaultBranch}...${branch}`], {
-        cwd: repoPath,
+  if (localFeatureBranches.length > 0) {
+    const localPrs = new Array<PrSummary>(localFeatureBranches.length);
+    let cursor = 0;
+    const workerCount = Math.min(LOCAL_BRANCH_CONCURRENCY, localFeatureBranches.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < localFeatureBranches.length) {
+          const idx = cursor++;
+          const branch = localFeatureBranches[idx];
+          const [statRes, meta] = await Promise.all([
+            safeExec('git', ['diff', '--shortstat', `${defaultBranch}...${branch}`], {
+              cwd: repoPath,
+            }),
+            getCommitMeta(repoPath, branch),
+          ]);
+          const stats = statRes.ok
+            ? parseShortStat(statRes.stdout)
+            : { changedFiles: 0, additions: 0, deletions: 0 };
+
+          localPrs[idx] = {
+            id: `local-${branch}`,
+            source: 'local-branch',
+            title: meta.title || branch,
+            author: meta.author,
+            baseRef: defaultBranch,
+            headRef: branch,
+            state: 'LOCAL',
+            additions: stats.additions,
+            deletions: stats.deletions,
+            changedFiles: stats.changedFiles,
+            updatedAt: meta.updatedAt,
+            labels: ['local-branch'],
+          };
+        }
       }),
-      getCommitMeta(repoPath, branch),
-    ]);
-    const stats = statRes.ok
-      ? parseShortStat(statRes.stdout)
-      : { changedFiles: 0, additions: 0, deletions: 0 };
-
-    prs.push({
-      id: `local-${branch}`,
-      source: 'local-branch',
-      title: meta.title || branch,
-      author: meta.author,
-      baseRef: defaultBranch,
-      headRef: branch,
-      state: 'LOCAL',
-      additions: stats.additions,
-      deletions: stats.deletions,
-      changedFiles: stats.changedFiles,
-      updatedAt: meta.updatedAt,
-      labels: ['local-branch'],
-    });
+    );
+    prs.push(...localPrs);
   }
 
   return {

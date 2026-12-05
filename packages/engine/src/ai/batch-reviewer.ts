@@ -58,6 +58,8 @@ export interface RunAiBatchesOptions {
   dna: RepoDNA;
   existingFindings: Finding[];
   provider: Exclude<ReviewProvider, 'ast-only'>;
+  /** Optional pre-built batches (e.g. for on-demand single-unit deep dive) */
+  batches?: AiReviewBatch[];
   claudeModel?: string;
   codexModel?: string;
   concurrency?: number;
@@ -592,10 +594,13 @@ function normalizeSeverity(sev: string): FindingSeverity {
   return 'medium';
 }
 
-function isDuplicateFinding(candidate: Finding, existing: Finding[]): boolean {
+function isDuplicateFindingInBucket(candidate: Finding, sameFileExisting: Finding[]): boolean {
+  if (candidate.source === 'human') {
+    return sameFileExisting.some((prev) => prev.id === candidate.id);
+  }
   const candDet = candidate.source === 'ast-100' || candidate.source === 'repo-dna';
-  for (const prev of existing) {
-    if (prev.filePath !== candidate.filePath) continue;
+  for (const prev of sameFileExisting) {
+    if (prev.source === 'human') continue;
     const lineDist = Math.abs(prev.line - candidate.line);
     if (lineDist > 3) continue;
 
@@ -635,7 +640,15 @@ export function verifyAndConvertAiFindings(
   const fileIndex = buildBatchFileIndex(batch.units);
   const ruleNameMap = new Map<string, string>(rules.map((r) => [r.id, r.name]));
   const verified: Finding[] = [];
-  const allSeen: Finding[] = [...existingFindings];
+  const seenByFile = new Map<string, Finding[]>();
+  for (const f of existingFindings) {
+    let bucket = seenByFile.get(f.filePath);
+    if (!bucket) {
+      bucket = [];
+      seenByFile.set(f.filePath, bucket);
+    }
+    bucket.push(f);
+  }
 
   for (const raw of rawFindings) {
     if (!raw || typeof raw !== 'object') continue;
@@ -677,18 +690,26 @@ export function verifyAndConvertAiFindings(
     };
 
     if (!finding.message) continue;
-    if (isDuplicateFinding(finding, allSeen)) continue;
+    let bucket = seenByFile.get(finding.filePath);
+    if (bucket && isDuplicateFindingInBucket(finding, bucket)) continue;
 
     verified.push(finding);
-    allSeen.push(finding);
+    if (!bucket) {
+      bucket = [];
+      seenByFile.set(finding.filePath, bucket);
+    }
+    bucket.push(finding);
   }
 
   return verified;
 }
 
 export function deduplicateFindings(findings: Finding[]): Finding[] {
-  // Sort so deterministic findings & higher severity/confidence win ties
+  // Sort so human & deterministic findings and higher severity/confidence win ties
   const sorted = [...findings].sort((a, b) => {
+    const aHuman = a.source === 'human' ? 1 : 0;
+    const bHuman = b.source === 'human' ? 1 : 0;
+    if (bHuman !== aHuman) return bHuman - aHuman;
     const aDet = a.source === 'ast-100' || a.source === 'repo-dna' ? 1 : 0;
     const bDet = b.source === 'ast-100' || b.source === 'repo-dna' ? 1 : 0;
     if (bDet !== aDet) return bDet - aDet;
@@ -698,16 +719,24 @@ export function deduplicateFindings(findings: Finding[]): Finding[] {
   });
 
   const kept: Finding[] = [];
+  const keptByFile = new Map<string, Finding[]>();
   for (const f of sorted) {
-    if (!isDuplicateFinding(f, kept)) {
-      kept.push(f);
+    let bucket = keptByFile.get(f.filePath);
+    if (bucket && isDuplicateFindingInBucket(f, bucket)) {
+      continue;
     }
+    kept.push(f);
+    if (!bucket) {
+      bucket = [];
+      keptByFile.set(f.filePath, bucket);
+    }
+    bucket.push(f);
   }
   return kept;
 }
 
 export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatchesResult> {
-  const batches = buildReviewBatches(opts.units, opts.provider, opts.smartScope ?? true);
+  const batches = opts.batches ?? buildReviewBatches(opts.units, opts.provider, opts.smartScope ?? true);
   const checkpointMap = new Map<string, BatchCheckpoint>();
 
   // Seed with existing checkpoints if resuming
@@ -738,142 +767,158 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
   let completedCount = batches.length - pendingBatches.length;
 
   const collectedFindings: Finding[] = [];
-  let pausedRateLimit = false;
+  const pausedProviders = new Set<AiCliProvider>();
   let rateLimitError: string | undefined;
 
   const maxConcurrency = Math.max(1, Math.min(4, opts.concurrency ?? 2));
-  let cursor = 0;
 
-  const worker = async (): Promise<void> => {
-    while (cursor < pendingBatches.length) {
-      if (pausedRateLimit || opts.signal?.aborted) break;
-      const batch = pendingBatches[cursor++];
-      const batchStartedAt = Date.now();
+  const runQueue = async (queue: AiReviewBatch[], concurrency: number): Promise<void> => {
+    if (queue.length === 0) return;
+    let cursor = 0;
 
-      const runningCp: BatchCheckpoint = {
-        batchId: batch.batchId,
-        provider: batch.provider,
-        auditorName: batch.auditorName,
-        unitIds: batch.units.map((u) => u.id),
-        status: 'running',
-        findingsCount: 0,
-        updatedAt: new Date().toISOString()
-      };
-      checkpointMap.set(batch.batchId, runningCp);
-      opts.db.saveCheckpoint(opts.runId, runningCp);
-      opts.onCheckpoint?.(runningCp);
+    const worker = async (): Promise<void> => {
+      while (cursor < queue.length) {
+        if (opts.signal?.aborted) break;
+        const batch = queue[cursor++];
+        if (pausedProviders.has(batch.provider)) break;
+        const batchStartedAt = Date.now();
 
-      try {
-        const relevantRules = selectRelevantRules(batch.units, opts.rules);
-        const { systemPrompt, userPrompt } = buildPrompts(batch, relevantRules, opts.dna, [
-          ...opts.existingFindings,
-          ...collectedFindings
-        ]);
-
-        const callOpts = {
-          repoPath: opts.repoPath,
-          systemPrompt,
-          userPrompt,
-          schema: AI_REVIEW_BATCH_SCHEMA as unknown as Record<string, unknown>,
-          model: batch.provider === 'claude-cli' ? opts.claudeModel : opts.codexModel,
-          signal: opts.signal
-        };
-
-        const res =
-          batch.provider === 'claude-cli'
-            ? await runClaudeStructured<RawAiBatchResponse>(callOpts)
-            : await runCodexStructured<RawAiBatchResponse>(callOpts);
-
-        const rawList = Array.isArray(res.data?.findings) ? res.data.findings : [];
-        const verified = verifyAndConvertAiFindings(
-          rawList,
-          batch,
-          opts.runId,
-          opts.rules,
-          [...opts.existingFindings, ...collectedFindings]
-        );
-
-        collectedFindings.push(...verified);
-        completedCount++;
-
-        const doneCp: BatchCheckpoint = {
+        const runningCp: BatchCheckpoint = {
           batchId: batch.batchId,
           provider: batch.provider,
           auditorName: batch.auditorName,
           unitIds: batch.units.map((u) => u.id),
-          status: 'completed',
-          findingsCount: verified.length,
-          durationMs: Date.now() - batchStartedAt,
+          status: 'running',
+          findingsCount: 0,
           updatedAt: new Date().toISOString()
         };
-        checkpointMap.set(batch.batchId, doneCp);
-        opts.db.saveCheckpoint(opts.runId, doneCp);
-        opts.onCheckpoint?.(doneCp);
+        checkpointMap.set(batch.batchId, runningCp);
+        opts.db.saveCheckpoint(opts.runId, runningCp);
+        opts.onCheckpoint?.(runningCp);
 
-        opts.onProgress?.({
-          completedBatches: completedCount,
-          totalBatches: batches.length,
-          batchId: batch.batchId,
-          auditorName: batch.auditorName,
-          findingsSoFar: opts.existingFindings.length + collectedFindings.length,
-          detail: res.data?.unitSummary || `Verified ${verified.length} findings`
-        });
-      } catch (err) {
-        if (err instanceof RateLimitError) {
-          pausedRateLimit = true;
-          rateLimitError = err.message;
-          const pausedCp: BatchCheckpoint = {
+        try {
+          const relevantRules = selectRelevantRules(batch.units, opts.rules);
+          const { systemPrompt, userPrompt } = buildPrompts(batch, relevantRules, opts.dna, [
+            ...opts.existingFindings,
+            ...collectedFindings
+          ]);
+
+          const callOpts = {
+            repoPath: opts.repoPath,
+            systemPrompt,
+            userPrompt,
+            schema: AI_REVIEW_BATCH_SCHEMA as unknown as Record<string, unknown>,
+            model: batch.provider === 'claude-cli' ? opts.claudeModel : opts.codexModel,
+            signal: opts.signal
+          };
+
+          const res =
+            batch.provider === 'claude-cli'
+              ? await runClaudeStructured<RawAiBatchResponse>(callOpts)
+              : await runCodexStructured<RawAiBatchResponse>(callOpts);
+
+          const rawList = Array.isArray(res.data?.findings) ? res.data.findings : [];
+          const verified = verifyAndConvertAiFindings(
+            rawList,
+            batch,
+            opts.runId,
+            opts.rules,
+            [...opts.existingFindings, ...collectedFindings]
+          );
+
+          collectedFindings.push(...verified);
+          completedCount++;
+
+          const doneCp: BatchCheckpoint = {
             batchId: batch.batchId,
             provider: batch.provider,
             auditorName: batch.auditorName,
             unitIds: batch.units.map((u) => u.id),
-            status: 'paused-rate-limit',
-            findingsCount: 0,
+            status: 'completed',
+            findingsCount: verified.length,
             durationMs: Date.now() - batchStartedAt,
-            error: err.message,
             updatedAt: new Date().toISOString()
           };
-          checkpointMap.set(batch.batchId, pausedCp);
-          opts.db.saveCheckpoint(opts.runId, pausedCp);
-          opts.onCheckpoint?.(pausedCp);
-          break;
+          checkpointMap.set(batch.batchId, doneCp);
+          opts.db.saveCheckpoint(opts.runId, doneCp);
+          opts.onCheckpoint?.(doneCp);
+
+          opts.onProgress?.({
+            completedBatches: completedCount,
+            totalBatches: batches.length,
+            batchId: batch.batchId,
+            auditorName: batch.auditorName,
+            findingsSoFar: opts.existingFindings.length + collectedFindings.length,
+            detail: res.data?.unitSummary || `Verified ${verified.length} findings`
+          });
+        } catch (err) {
+          if (err instanceof RateLimitError) {
+            pausedProviders.add(batch.provider);
+            rateLimitError = err.message;
+            const pausedCp: BatchCheckpoint = {
+              batchId: batch.batchId,
+              provider: batch.provider,
+              auditorName: batch.auditorName,
+              unitIds: batch.units.map((u) => u.id),
+              status: 'paused-rate-limit',
+              findingsCount: 0,
+              durationMs: Date.now() - batchStartedAt,
+              error: err.message,
+              updatedAt: new Date().toISOString()
+            };
+            checkpointMap.set(batch.batchId, pausedCp);
+            opts.db.saveCheckpoint(opts.runId, pausedCp);
+            opts.onCheckpoint?.(pausedCp);
+            break;
+          }
+
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (opts.signal?.aborted) break;
+
+          completedCount++;
+          const failedCp: BatchCheckpoint = {
+            batchId: batch.batchId,
+            provider: batch.provider,
+            auditorName: batch.auditorName,
+            unitIds: batch.units.map((u) => u.id),
+            status: 'failed',
+            findingsCount: 0,
+            durationMs: Date.now() - batchStartedAt,
+            error: errMsg,
+            updatedAt: new Date().toISOString()
+          };
+          checkpointMap.set(batch.batchId, failedCp);
+          opts.db.saveCheckpoint(opts.runId, failedCp);
+          opts.onCheckpoint?.(failedCp);
+
+          opts.onProgress?.({
+            completedBatches: completedCount,
+            totalBatches: batches.length,
+            batchId: batch.batchId,
+            auditorName: batch.auditorName,
+            findingsSoFar: opts.existingFindings.length + collectedFindings.length,
+            detail: `Batch failed: ${errMsg.slice(0, 120)}`
+          });
         }
-
-        const errMsg = err instanceof Error ? err.message : String(err);
-        if (opts.signal?.aborted) break;
-
-        completedCount++;
-        const failedCp: BatchCheckpoint = {
-          batchId: batch.batchId,
-          provider: batch.provider,
-          auditorName: batch.auditorName,
-          unitIds: batch.units.map((u) => u.id),
-          status: 'failed',
-          findingsCount: 0,
-          durationMs: Date.now() - batchStartedAt,
-          error: errMsg,
-          updatedAt: new Date().toISOString()
-        };
-        checkpointMap.set(batch.batchId, failedCp);
-        opts.db.saveCheckpoint(opts.runId, failedCp);
-        opts.onCheckpoint?.(failedCp);
-
-        opts.onProgress?.({
-          completedBatches: completedCount,
-          totalBatches: batches.length,
-          batchId: batch.batchId,
-          auditorName: batch.auditorName,
-          findingsSoFar: opts.existingFindings.length + collectedFindings.length,
-          detail: `Batch failed: ${errMsg.slice(0, 120)}`
-        });
       }
-    }
+    };
+
+    const workers = Array.from({ length: Math.min(concurrency, queue.length) }, () => worker());
+    await Promise.all(workers);
   };
 
-  const workers = Array.from({ length: Math.min(maxConcurrency, pendingBatches.length || 1) }, () =>
-    worker()
-  );
-  await Promise.all(workers);
+  if (opts.provider === 'both') {
+    const claudeQueue = pendingBatches.filter((b) => b.provider === 'claude-cli');
+    const codexQueue = pendingBatches.filter((b) => b.provider === 'codex-cli');
+    await Promise.all([
+      runQueue(claudeQueue, maxConcurrency),
+      runQueue(codexQueue, maxConcurrency)
+    ]);
+  } else {
+    await runQueue(pendingBatches, maxConcurrency);
+  }
+
+  const pausedRateLimit = pausedProviders.size > 0;
 
   // If paused due to rate limit, mark all remaining pending batches as paused-rate-limit cleanly
   if (pausedRateLimit) {

@@ -120,6 +120,7 @@ function isDigitChar(code: number): boolean {
 
 export function tokenizeLine(line: string, lang: CodeLanguage): SyntaxToken[] {
   if (!line) return EMPTY_TOKENS;
+  if (line.length > 1000) return [{ text: line }];
   if (lang === 'plain') return [{ text: line }];
 
   const isTs = lang === 'ts' || lang === 'json';

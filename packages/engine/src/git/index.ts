@@ -1,5 +1,6 @@
 export {
   detectEnvironment,
+  getRepoName,
   getRepoInfo,
   fetchPrDiff,
   publishGitHubReview,

@@ -1,13 +1,27 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { minimatch } from 'minimatch';
+import { Minimatch } from 'minimatch';
 import {
   DEFAULT_REVIEW_RULES,
   type FalsePositiveSuppression,
   type Finding,
   type ReviewRule
 } from '@prism/shared';
+
+const loaderMinimatchCache = new Map<string, Minimatch>();
+
+function getLoaderMinimatch(pattern: string): Minimatch {
+  let mm = loaderMinimatchCache.get(pattern);
+  if (!mm) {
+    mm = new Minimatch(pattern, { dot: true, matchBase: !pattern.includes('/') });
+    if (loaderMinimatchCache.size > 512) {
+      loaderMinimatchCache.clear();
+    }
+    loaderMinimatchCache.set(pattern, mm);
+  }
+  return mm;
+}
 
 const RULES_DIR_NAME = '.review-rules';
 const RULES_FILE_NAME = 'rules.json';
@@ -57,15 +71,11 @@ export function matchesGlobs(filePath: string, globs: string[]): boolean {
 
   const matchedPositive =
     positives.length === 0 ||
-    positives.some((pattern) =>
-      minimatch(normalized, pattern, { dot: true, matchBase: !pattern.includes('/') })
-    );
+    positives.some((pattern) => getLoaderMinimatch(pattern).match(normalized));
 
   if (!matchedPositive) return false;
 
-  const matchedNegative = negatives.some((pattern) =>
-    minimatch(normalized, pattern, { dot: true, matchBase: !pattern.includes('/') })
-  );
+  const matchedNegative = negatives.some((pattern) => getLoaderMinimatch(pattern).match(normalized));
 
   return !matchedNegative;
 }
@@ -172,38 +182,52 @@ export function loadSuppressions(repoPath: string): FalsePositiveSuppression[] {
   return [];
 }
 
-export function saveSuppression(
+export type SuppressionInput = Omit<FalsePositiveSuppression, 'id' | 'createdAt'> & {
+  id?: string;
+  createdAt?: string;
+};
+
+export function saveSuppressionsBatch(
   repoPath: string,
-  input: Omit<FalsePositiveSuppression, 'id' | 'createdAt'> & {
-    id?: string;
-    createdAt?: string;
-  }
+  inputs: SuppressionInput[]
 ): FalsePositiveSuppression[] {
   const existing = loadSuppressions(repoPath);
-  const normalizedFilePattern = input.filePattern.replace(/\\/g, '/').trim() || '*';
-  const normalizedSymbol = input.symbolOrSnippet?.trim() || undefined;
+  if (inputs.length === 0) return existing;
 
-  const duplicate = existing.find(
-    (s) =>
-      s.ruleId === input.ruleId &&
-      s.filePattern === normalizedFilePattern &&
-      (s.symbolOrSnippet ?? '') === (normalizedSymbol ?? '')
+  const seen = new Set(
+    existing.map((s) => `${s.ruleId}\0${s.filePattern}\0${s.symbolOrSnippet ?? ''}`)
   );
+  let changed = false;
 
-  if (!duplicate) {
-    const entry: FalsePositiveSuppression = {
+  for (const input of inputs) {
+    const normalizedFilePattern = input.filePattern.replace(/\\/g, '/').trim() || '*';
+    const normalizedSymbol = input.symbolOrSnippet?.trim() || undefined;
+    const key = `${input.ruleId}\0${normalizedFilePattern}\0${normalizedSymbol ?? ''}`;
+    if (seen.has(key)) continue;
+
+    seen.add(key);
+    existing.push({
       id: input.id ?? `sup-${crypto.randomBytes(6).toString('hex')}`,
       ruleId: input.ruleId,
       filePattern: normalizedFilePattern,
       ...(normalizedSymbol ? { symbolOrSnippet: normalizedSymbol } : {}),
       reason: input.reason?.trim() || 'Marked as false positive',
       createdAt: input.createdAt ?? new Date().toISOString()
-    };
-    existing.push(entry);
-    writeJsonFile(getSuppressionsFilePath(repoPath), existing);
+    });
+    changed = true;
   }
 
+  if (changed) {
+    writeJsonFile(getSuppressionsFilePath(repoPath), existing);
+  }
   return existing;
+}
+
+export function saveSuppression(
+  repoPath: string,
+  input: SuppressionInput
+): FalsePositiveSuppression[] {
+  return saveSuppressionsBatch(repoPath, [input]);
 }
 
 export function deleteSuppression(repoPath: string, id: string): FalsePositiveSuppression[] {
@@ -229,7 +253,7 @@ export function isFindingSuppressed(
       pattern === '*' ||
       pattern === '**/*' ||
       pattern === normPath ||
-      minimatch(normPath, pattern, { dot: true, matchBase: !pattern.includes('/') });
+      getLoaderMinimatch(pattern).match(normPath);
     if (!fileMatches) continue;
 
     if (sup.symbolOrSnippet && sup.symbolOrSnippet.trim().length > 0) {

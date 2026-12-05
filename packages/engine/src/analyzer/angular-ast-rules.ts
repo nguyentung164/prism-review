@@ -18,7 +18,7 @@ import {
   tmplAstVisitAll,
   type AST,
 } from '@angular/compiler';
-import { minimatch } from 'minimatch';
+import { Minimatch } from 'minimatch';
 import ts from 'typescript';
 import type {
   Finding,
@@ -26,22 +26,47 @@ import type {
   RepoDNA,
   ReviewRule,
 } from '@prism/shared';
+import { getOrParseSourceFile } from './repo-dna.js';
 
-function matchesGlobs(filePath: string, globs: string[]): boolean {
-  if (!globs || globs.length === 0) return true;
-  const norm = filePath.replace(/\\/g, '/');
-  const positives = globs.filter((g) => !g.startsWith('!'));
-  const negatives = globs.filter((g) => g.startsWith('!')).map((g) => g.slice(1));
+const minimatchCache = new Map<string, Minimatch>();
 
+function getCompiledMinimatch(pattern: string): Minimatch {
+  let mm = minimatchCache.get(pattern);
+  if (!mm) {
+    mm = new Minimatch(pattern, { dot: true, matchBase: true });
+    if (minimatchCache.size > 512) {
+      minimatchCache.clear();
+    }
+    minimatchCache.set(pattern, mm);
+  }
+  return mm;
+}
+
+interface CompiledGlobs {
+  positives: Minimatch[];
+  negatives: Minimatch[];
+}
+
+function compileGlobs(globs: string[]): CompiledGlobs {
+  const positives: Minimatch[] = [];
+  const negatives: Minimatch[] = [];
+  for (const g of globs) {
+    if (g.startsWith('!')) {
+      negatives.push(getCompiledMinimatch(g.slice(1)));
+    } else {
+      positives.push(getCompiledMinimatch(g));
+    }
+  }
+  return { positives, negatives };
+}
+
+function matchesCompiledGlobs(normPath: string, compiled: CompiledGlobs): boolean {
+  if (compiled.positives.length === 0 && compiled.negatives.length === 0) return true;
   const matchedPositive =
-    positives.length === 0 ||
-    positives.some((pattern) => minimatch(norm, pattern, { dot: true, matchBase: true }));
+    compiled.positives.length === 0 ||
+    compiled.positives.some((mm) => mm.match(normPath));
   if (!matchedPositive) return false;
-
-  const matchedNegative = negatives.some((pattern) =>
-    minimatch(norm, pattern, { dot: true, matchBase: true }),
-  );
-  return !matchedNegative;
+  return !compiled.negatives.some((mm) => mm.match(normPath));
 }
 
 function getAddedLines(file: ParsedFileDiff): Set<number> {
@@ -167,10 +192,13 @@ function hasComponentDecorator(cls: ts.ClassDeclaration, sf: ts.SourceFile): boo
   );
 }
 
-function collectSignalNamesFromTs(tsContent?: string): Set<string> {
+function collectSignalNamesFromTs(
+  tsInfo?: { path: string; content: string },
+  sourceFileCache?: Map<string, ts.SourceFile>,
+): Set<string> {
   const names = new Set<string>();
-  if (!tsContent) return names;
-  const sf = ts.createSourceFile('component.ts', tsContent, ts.ScriptTarget.Latest, true);
+  if (!tsInfo) return names;
+  const sf = getOrParseSourceFile(tsInfo.path, tsInfo.content, sourceFileCache);
 
   const SIGNAL_CREATORS = new Set([
     'signal',
@@ -263,15 +291,21 @@ export function runAngularAstRules(
   dna: RepoDNA,
   runId: string,
   unitByFile: Map<string, string>,
+  sourceFileCache?: Map<string, ts.SourceFile>,
 ): Finding[] {
-  const enabledRules = new Map<string, ReviewRule>();
-  const customRegexRules: ReviewRule[] = [];
+  const enabledRules = new Map<string, { rule: ReviewRule; globs: CompiledGlobs }>();
+  const customRegexRules: Array<{ rule: ReviewRule; globs: CompiledGlobs; regex: RegExp }> = [];
 
   for (const r of rules) {
     if (!r.enabled) continue;
-    enabledRules.set(r.id, r);
+    const compiled = compileGlobs(r.globs ?? []);
+    enabledRules.set(r.id, { rule: r, globs: compiled });
     if (r.engine === 'ast-regex' && r.pattern) {
-      customRegexRules.push(r);
+      try {
+        customRegexRules.push({ rule: r, globs: compiled, regex: new RegExp(r.pattern) });
+      } catch {
+        // skip invalid user regex pattern
+      }
     }
   }
 
@@ -285,19 +319,21 @@ export function runAngularAstRules(
     findings.push(f);
   };
 
-  // Map component base path -> .component.ts content so HTML rules know which members are Signals
-  const tsByCompBase = new Map<string, string>();
+  // Map component base path -> .component.ts info so HTML rules know which members are Signals
+  const tsByCompBase = new Map<string, { path: string; content: string }>();
+  const signalNamesCache = new Map<string, Set<string>>();
   for (const f of files) {
     if (f.role === 'component-ts' && f.newContent) {
-      const base = f.path.replace(/\.component\.ts$/i, '');
-      tsByCompBase.set(base, f.newContent);
+      const norm = f.path.replace(/\\/g, '/');
+      const base = norm.replace(/\.component\.ts$/i, '');
+      tsByCompBase.set(base, { path: norm, content: f.newContent });
     }
   }
 
-  const ruleApplies = (ruleId: string, filePath: string): ReviewRule | undefined => {
-    const r = enabledRules.get(ruleId);
-    if (!r) return undefined;
-    return matchesGlobs(filePath, r.globs) ? r : undefined;
+  const ruleApplies = (ruleId: string, normPath: string): ReviewRule | undefined => {
+    const entry = enabledRules.get(ruleId);
+    if (!entry) return undefined;
+    return matchesCompiledGlobs(normPath, entry.globs) ? entry.rule : undefined;
   };
 
   for (const file of files) {
@@ -380,7 +416,7 @@ export function runAngularAstRules(
     // TypeScript AST Rules
     // ------------------------------------------------------------------
     if (normPath.endsWith('.ts') && content) {
-      const sf = ts.createSourceFile(normPath, content, ts.ScriptTarget.Latest, true);
+      const sf = getOrParseSourceFile(normPath, content, sourceFileCache);
 
       const crossFeatRule = ruleApplies('struct-cross-feature-import', normPath);
       const subscribeLeakRule = ruleApplies('ng-rxjs-subscribe-leak', normPath);
@@ -802,7 +838,11 @@ export function runAngularAstRules(
 
       if (tplMethodRule || forTrackRule || xssRule) {
         const compBase = normPath.replace(/\.component\.html$/i, '');
-        const signalNames = collectSignalNamesFromTs(tsByCompBase.get(compBase));
+        let signalNames = signalNamesCache.get(compBase);
+        if (!signalNames) {
+          signalNames = collectSignalNamesFromTs(tsByCompBase.get(compBase), sourceFileCache);
+          signalNamesCache.set(compBase, signalNames);
+        }
 
         let parsedOk = false;
         try {
@@ -1142,14 +1182,8 @@ export function runAngularAstRules(
     // ------------------------------------------------------------------
     if (customRegexRules.length > 0 && content) {
       const lines = contentLines ?? [];
-      for (const customRule of customRegexRules) {
-        if (!matchesGlobs(normPath, customRule.globs) || !customRule.pattern) continue;
-        let regex: RegExp;
-        try {
-          regex = new RegExp(customRule.pattern);
-        } catch {
-          continue;
-        }
+      for (const { rule: customRule, globs, regex } of customRegexRules) {
+        if (!matchesCompiledGlobs(normPath, globs)) continue;
         for (const ln of addedLines) {
           const text = lines[ln - 1] ?? '';
           if (regex.test(text)) {

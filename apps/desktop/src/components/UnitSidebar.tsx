@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -9,7 +10,8 @@ import {
   FolderTree,
   Search,
   Sparkles,
-  VolumeX
+  VolumeX,
+  X
 } from 'lucide-react';
 import type { AngularUnit, FeatureCluster, Finding } from '@prism/shared';
 import {
@@ -35,6 +37,8 @@ interface UnitSidebarProps {
   onChangeSearch: (value: string) => void;
   onlyWithFindings: boolean;
   onToggleOnlyWithFindings: () => void;
+  onlyHighSeverity: boolean;
+  onToggleOnlyHighSeverity: () => void;
   hideReviewed: boolean;
   onToggleHideReviewed: () => void;
   reviewedUnitIds: Set<string>;
@@ -56,6 +60,8 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     onChangeSearch,
     onlyWithFindings,
     onToggleOnlyWithFindings,
+    onlyHighSeverity,
+    onToggleOnlyHighSeverity,
     hideReviewed,
     onToggleHideReviewed,
     reviewedUnitIds,
@@ -79,12 +85,13 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       const map = new Map<string, Finding[]>();
       for (const f of findings) {
         if (!matchesFilterTab(f, activeTab)) continue;
+        if (onlyHighSeverity && f.severity !== 'critical' && f.severity !== 'high') continue;
         const list = map.get(f.unitId) ?? [];
         list.push(f);
         map.set(f.unitId, list);
       }
       return map;
-    }, [findings, activeTab]);
+    }, [findings, activeTab, onlyHighSeverity]);
 
     const activeUnitsCount = useMemo(
       () => units.filter((u) => !(u.riskTier === 'noise' || u.files.every((f) => f.isNoise))).length,
@@ -254,7 +261,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
             </button>
           </div>
 
-          {/* Search Input */}
+          {/* Search Input with Clear Button */}
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
@@ -262,13 +269,23 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               value={search}
               onChange={(e) => onChangeSearch(e.target.value)}
               placeholder="Tìm component, service, file..."
-              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-1.5 pl-8 pr-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
             />
+            {search.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onChangeSearch('')}
+                title="Xóa từ khóa tìm kiếm"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
           </div>
 
           {/* Quick Filter Row */}
           <div className="flex items-center justify-between gap-1 text-[10.5px]">
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
                 onClick={onToggleOnlyWithFindings}
@@ -283,6 +300,19 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               </button>
               <button
                 type="button"
+                onClick={onToggleOnlyHighSeverity}
+                title="Chỉ hiển thị lỗi mức Nghiêm trọng (Critical) & Cao (High)"
+                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition-colors ${
+                  onlyHighSeverity
+                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    : 'border-[var(--border-hairline)] bg-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                }`}
+              >
+                <AlertTriangle className="h-2.5 w-2.5" />
+                Crit/High
+              </button>
+              <button
+                type="button"
                 onClick={onToggleHideReviewed}
                 className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition-colors ${
                   hideReviewed
@@ -292,7 +322,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                 title="Ẩn các unit đã đánh dấu Đã xem (phím v)"
               >
                 <EyeOff className="h-2.5 w-2.5" />
-                Ẩn đã xem
+                Ẩn xem
               </button>
             </div>
             <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">

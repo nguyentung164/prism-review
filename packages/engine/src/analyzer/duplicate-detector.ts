@@ -1,4 +1,5 @@
 import path from 'node:path';
+import type ts from 'typescript';
 import type {
   AssetKind,
   DuplicateMatch,
@@ -7,7 +8,11 @@ import type {
   RepoAsset,
   RepoDNA,
 } from '@prism/shared';
-import { extractAssetsFromSource, splitIdentifierTokens } from './repo-dna.js';
+import {
+  extractAssetsFromSource,
+  getOrParseSourceFile,
+  splitIdentifierTokens,
+} from './repo-dna.js';
 
 const TRIVIAL_LITERALS = new Set(['', '0', '1', '-1', 'true', 'false', 'null', 'undefined']);
 
@@ -256,7 +261,7 @@ function buildDuplicateFinding(
   match: DuplicateMatch,
   runId: string,
   unitId: string,
-  file: ParsedFileDiff,
+  contentLines: string[],
 ): Finding {
   const isConstOrEnum = match.newKind === 'constant' || match.newKind === 'enum';
   const ruleId = isConstOrEnum ? 'dna-duplicate-constant' : 'dna-duplicate-helper';
@@ -283,8 +288,7 @@ function buildDuplicateFinding(
       break;
   }
 
-  const lines = file.newContent?.split('\n') ?? [];
-  const snippet = lines[match.newLine - 1]?.trim();
+  const snippet = contentLines[match.newLine - 1]?.trim();
 
   return {
     id: `dup-${runId}-${match.newFilePath}-${match.newLine}-${match.newSymbol}`,
@@ -445,6 +449,7 @@ export function detectDuplicateAssets(
   dna: RepoDNA,
   runId: string,
   unitByFile: Map<string, string>,
+  sourceFileCache?: Map<string, ts.SourceFile>,
 ): { matches: DuplicateMatch[]; findings: Finding[] } {
   const matches: DuplicateMatch[] = [];
   const findings: Finding[] = [];
@@ -468,10 +473,13 @@ export function detectDuplicateAssets(
     if (!file.newContent) continue;
 
     const addedLines = getAddedLineSet(file);
-    const prAssets = extractAssetsFromSource(file.path, file.newContent).filter((a) =>
+    const sf = getOrParseSourceFile(file.path, file.newContent, sourceFileCache);
+    const prAssets = extractAssetsFromSource(file.path, file.newContent, sf).filter((a) =>
       isAssetTouchedInDiff(a, file, addedLines),
     );
+    if (prAssets.length === 0) continue;
 
+    const contentLines = file.newContent.split('\n');
     const unitId = unitByFile.get(file.path) ?? file.path;
 
     for (const newAsset of prAssets) {
@@ -516,7 +524,7 @@ export function detectDuplicateAssets(
 
       if (bestMatch) {
         matches.push(bestMatch);
-        findings.push(buildDuplicateFinding(bestMatch, runId, unitId, file));
+        findings.push(buildDuplicateFinding(bestMatch, runId, unitId, contentLines));
       }
     }
   }

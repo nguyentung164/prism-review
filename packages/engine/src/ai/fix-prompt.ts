@@ -224,9 +224,15 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
     for (let i = 0; i < logicAstSecurity.length; i++) {
       const f = logicAstSecurity[i];
       const msg = f.editedMessage?.trim() || f.message;
-      lines.push(
-        `${i + 1}. **${severityBadge(f.severity)} \`${f.filePath}:${f.line}\`** (\`${f.ruleId}\`, source: \`${f.source}\`) — ${f.title}`
-      );
+      if (f.source === 'human') {
+        lines.push(
+          `${i + 1}. **${severityBadge(f.severity)} [Reviewer] \`${f.filePath}:${f.line}\`** — ${f.title}`
+        );
+      } else {
+        lines.push(
+          `${i + 1}. **${severityBadge(f.severity)} \`${f.filePath}:${f.line}\`** (\`${f.ruleId}\`, source: \`${f.source}\`) — ${f.title}`
+        );
+      }
       lines.push(`   - **${isVi ? 'Vấn đề' : 'Issue'}:** ${msg}`);
       if (f.codeSnippet) {
         lines.push(`   - **Code:** \`${f.codeSnippet.replace(/`/g, "'")}\``);

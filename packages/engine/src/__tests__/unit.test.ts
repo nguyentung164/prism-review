@@ -7,8 +7,11 @@ import {
   parseUnifiedDiff,
   groupIntoAngularUnits,
   detectDuplicateAssets,
-  runAngularAstRules
+  runAngularAstRules,
+  computeHealthScore,
+  deduplicateFindings
 } from '../index.js';
+import type { Finding } from '@prism/shared';
 
 describe('@prism/engine core unit checks', () => {
   it('groups Angular .ts + .html + .scss into a single component-triplet unit', () => {
@@ -118,5 +121,56 @@ describe('@prism/engine core unit checks', () => {
     expect(dupRes.matches).toHaveLength(1);
     expect(dupRes.matches[0].matchType).toBe('value-overlap');
     expect(dupRes.matches[0].existingAsset.name).toBe('ORDER_STATUS');
+  });
+
+  it('calibrates computeHealthScore smoothly across clean, moderate, messy, and critical-disaster PRs', () => {
+    const mkFinding = (id: string, severity: Finding['severity'], decision: Finding['decision'] = 'pending'): Finding => ({
+      id,
+      runId: 'r1',
+      unitId: 'u1',
+      filePath: 'a.ts',
+      line: 1,
+      side: 'RIGHT',
+      category: 'ast',
+      severity,
+      source: 'ast-100',
+      ruleId: 'test',
+      ruleName: 'Test',
+      title: 'Test',
+      message: 'Test',
+      decision,
+      verified: true,
+      confidence: 1
+    });
+
+    // Clean PR (or all findings dismissed) -> 100
+    expect(computeHealthScore([], 10)).toBe(100);
+    expect(computeHealthScore([mkFinding('1', 'critical', 'dismissed')], 10)).toBe(100);
+
+    // Light PR: 2 medium findings across 10 units -> 90..100
+    const lightScore = computeHealthScore([mkFinding('1', 'medium'), mkFinding('2', 'medium')], 10);
+    expect(lightScore).toBeGreaterThanOrEqual(90);
+    expect(lightScore).toBeLessThanOrEqual(100);
+
+    // Moderate PR: 3 high + 8 medium across 10 units -> 55..80
+    const moderateFindings = [
+      ...Array.from({ length: 3 }, (_, i) => mkFinding(`h${i}`, 'high')),
+      ...Array.from({ length: 8 }, (_, i) => mkFinding(`m${i}`, 'medium'))
+    ];
+    const moderateScore = computeHealthScore(moderateFindings, 10);
+    expect(moderateScore).toBeGreaterThanOrEqual(55);
+    expect(moderateScore).toBeLessThanOrEqual(80);
+
+    // Extreme critical-only disaster -> 5..15
+    const disasterFindings = Array.from({ length: 40 }, (_, i) => mkFinding(`c${i}`, 'critical'));
+    const disasterScore = computeHealthScore(disasterFindings, 5);
+    expect(disasterScore).toBeGreaterThanOrEqual(5);
+    expect(disasterScore).toBeLessThanOrEqual(15);
+
+    // Deduplication preserves human findings alongside AST findings on the same line
+    const astF = mkFinding('ast-1', 'high');
+    const humanF: Finding = { ...mkFinding('manual-1', 'medium'), source: 'human', ruleId: 'human-review' };
+    const deduped = deduplicateFindings([astF, humanF]);
+    expect(deduped).toHaveLength(2);
   });
 });

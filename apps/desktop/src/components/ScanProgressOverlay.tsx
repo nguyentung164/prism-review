@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Cpu,
   Dna,
@@ -23,6 +24,7 @@ interface ScanProgressOverlayProps {
   onCancel: () => void;
   onResume: () => void;
   onViewPartial: () => void;
+  onEnterLiveReview: () => void;
 }
 
 const PIPELINE_STEPS: Array<{
@@ -83,11 +85,24 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
   progress,
   onCancel,
   onResume,
-  onViewPartial
+  onViewPartial,
+  onEnterLiveReview
 }) => {
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
+
+  useEffect(() => {
+    if (!confirmingCancel) return;
+    const timer = window.setTimeout(() => setConfirmingCancel(false), 4500);
+    return () => window.clearTimeout(timer);
+  }, [confirmingCancel]);
+
   const isPaused =
     run?.status === 'paused-rate-limit' || progress?.stage === 'paused-rate-limit';
   const isError = run?.status === 'failed' || progress?.stage === 'error';
+  const canStreamEarly =
+    !isPaused &&
+    !isError &&
+    (progress?.stage === 'running-ai-batches' || progress?.stage === 'verifying');
   const currentIdx = stageToStepIndex(progress?.stage);
   const percent = Math.max(0, Math.min(100, Math.round(progress?.percent ?? (isPaused ? 74 : 12))));
 
@@ -330,19 +345,55 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
               </button>
             </>
           ) : (
-            <>
-              <span className="text-[11px] text-[var(--text-muted)]">
-                Mọi batch AI đều lưu checkpoint tự động — không bao giờ mất công nếu chạm giới hạn sub.
-              </span>
-              <button
-                type="button"
-                onClick={onCancel}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
-              >
-                <XCircle className="h-3.5 w-3.5" />
-                Hủy phiên
-              </button>
-            </>
+            <div className="flex w-full flex-wrap items-center justify-between gap-2.5">
+              {canStreamEarly ? (
+                <button
+                  type="button"
+                  onClick={onEnterLiveReview}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-violet-500/40 bg-violet-500/14 px-3.5 py-2 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-200"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  <span>Vào review trước (AI đang chạy nền)</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              ) : (
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  Mọi batch AI đều lưu checkpoint tự động — không bao giờ mất công nếu chạm giới hạn sub.
+                </span>
+              )}
+
+              {confirmingCancel ? (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingCancel(false)}
+                    className="rounded-xl border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    Giữ lại
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmingCancel(false);
+                      onCancel();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/50 bg-rose-500/20 px-3.5 py-1.5 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-500/30 dark:text-rose-200"
+                  >
+                    <XCircle className="h-3.5 w-3.5" />
+                    Xác nhận hủy?
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingCancel(true)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  Hủy phiên
+                </button>
+              )}
+            </div>
           )}
         </div>
       </div>

@@ -282,7 +282,7 @@ export type FindingCategory =
 
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';
 
-export type FindingSource = 'ast-100' | 'repo-dna' | 'claude-cli' | 'codex-cli';
+export type FindingSource = 'ast-100' | 'repo-dna' | 'claude-cli' | 'codex-cli' | 'human';
 
 export type FindingDecision = 'pending' | 'accepted' | 'dismissed' | 'false-positive';
 
@@ -401,6 +401,15 @@ export interface ReviewRun {
     goldenPatterns: GoldenPatternProfile;
   };
   checkpoints: BatchCheckpoint[];
+  /** Previous run id for the same repo + PR/branch (Incremental Re-Review) */
+  previousRunId?: string;
+  /** Delta comparison against previousRunId */
+  deltaSummary?: {
+    fixed: number;
+    persisted: number;
+    added: number;
+    carriedOverDismissed: number;
+  };
   error?: string;
 }
 
@@ -517,4 +526,38 @@ export interface FileSliceResponse {
   totalLines: number;
   highlightLine: number;
   lines: FileSliceLine[];
+}
+
+export interface CreateManualFindingRequest {
+  unitId: string;
+  filePath: string;
+  line: number;
+  side?: 'RIGHT' | 'LEFT';
+  severity: FindingSeverity;
+  title?: string;
+  message: string;
+  suggestion?: string;
+}
+
+export interface CreateManualFindingResponse {
+  finding: Finding;
+  summary: ReviewRunSummary;
+}
+
+export interface DeleteManualFindingResponse {
+  deletedId: string;
+  summary: ReviewRunSummary;
+}
+
+export interface UnitAiReviewRequest {
+  provider: 'claude-cli' | 'codex-cli' | 'both';
+  claudeModel?: string;
+  codexModel?: string;
+}
+
+export interface UnitAiReviewResponse {
+  unitId: string;
+  addedFindings: Finding[];
+  findings: Finding[];
+  summary: ReviewRunSummary;
 }

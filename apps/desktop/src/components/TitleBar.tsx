@@ -4,14 +4,17 @@ import {
   ChevronDown,
   Command,
   GitPullRequest,
-  Home,
+  HelpCircle,
+  Loader2,
   Moon,
   PanelLeft,
   PanelRight,
+  RefreshCw,
   Send,
   Sun
 } from 'lucide-react';
 import type { EnvironmentStatus, ReviewProvider, ReviewRun } from '@prism/shared';
+import { isTauri } from '../api/client';
 import { PROVIDER_META } from '../utils/format';
 
 interface TitleBarProps {
@@ -22,6 +25,11 @@ interface TitleBarProps {
   envStatus: EnvironmentStatus | null;
   activeRun: ReviewRun | null;
   acceptedCount: number;
+  backgroundScanning?: boolean;
+  backgroundProgressPercent?: number;
+  onShowScanProgress?: () => void;
+  rescanning?: boolean;
+  onRescanRun?: () => void;
   showSidebar: boolean;
   onToggleSidebar: () => void;
   showInspector: boolean;
@@ -29,6 +37,7 @@ interface TitleBarProps {
   onGoHome: () => void;
   onOpenRuleStudio: () => void;
   onOpenCommandPalette: () => void;
+  onOpenShortcutsHelp: () => void;
   onOpenExportModal: () => void;
 }
 
@@ -89,6 +98,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     envStatus,
     activeRun,
     acceptedCount,
+    backgroundScanning = false,
+    backgroundProgressPercent,
+    onShowScanProgress,
+    rescanning = false,
+    onRescanRun,
     showSidebar,
     onToggleSidebar,
     showInspector,
@@ -96,10 +110,12 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onGoHome,
     onOpenRuleStudio,
     onOpenCommandPalette,
+    onOpenShortcutsHelp,
     onOpenExportModal
   }) => {
     const [providerOpen, setProviderOpen] = useState(false);
     const dropdownRef = useRef<HTMLDivElement | null>(null);
+    const inTauri = isTauri();
 
     useEffect(() => {
       if (!providerOpen) return;
@@ -119,21 +135,29 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
       if (!envStatus) return false;
       if (p === 'claude-cli') return envStatus.claude.installed;
       if (p === 'codex-cli') return envStatus.codex.installed;
-      return envStatus.claude.installed || envStatus.codex.installed;
+      return envStatus.claude.installed && envStatus.codex.installed;
     };
+
+    const canRescan =
+      Boolean(activeRun) &&
+      Boolean(onRescanRun) &&
+      !backgroundScanning &&
+      (activeRun?.status === 'completed' || activeRun?.status === 'paused-rate-limit');
 
     return (
       <header
         data-tauri-drag-region
-        className="prism-glass relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] pl-[82px] pr-3 select-none"
+        className={`prism-glass relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] pr-3 select-none ${
+          inTauri ? 'pl-[82px]' : 'pl-3.5'
+        }`}
       >
-        {/* Left: Brand & Repo/PR Breadcrumb */}
+        {/* Left: Brand & Clean Repo/PR Breadcrumb */}
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
             onClick={onGoHome}
             title="Về trang chủ Launchpad"
-            className="group flex items-center gap-2 rounded-lg px-2 py-1 transition-colors hover:bg-[var(--bg-hover)]"
+            className="group flex shrink-0 items-center gap-2 rounded-lg px-2 py-1 transition-colors hover:bg-[var(--bg-hover)]"
           >
             <PrismLogoMark size={19} className="transition-transform duration-200 group-hover:scale-105" />
             <span className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
@@ -143,41 +167,71 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
 
           {activeRun && (
             <>
-              <span className="text-[var(--text-muted)]/60">/</span>
-              <button
-                type="button"
-                onClick={onGoHome}
-                title="Đổi repository hoặc PR"
-                className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              <span className="shrink-0 text-[var(--text-muted)]/60">/</span>
+              <span
+                className="max-w-[130px] truncate text-xs font-medium text-[var(--text-secondary)]"
+                title={activeRun.repoPath || activeRun.repoName}
               >
-                <Home className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                <span className="max-w-[140px] truncate">{activeRun.repoName}</span>
-              </button>
-              <span className="text-[var(--text-muted)]/60">/</span>
+                {activeRun.repoName}
+              </span>
+              <span className="shrink-0 text-[var(--text-muted)]/60">/</span>
               <div className="flex min-w-0 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 px-2 py-0.5 text-xs">
                 <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
                 {activeRun.pr.number ? (
-                  <span className="font-mono text-[11px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
+                  <span className="shrink-0 font-mono text-[11px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
                     #{activeRun.pr.number}
                   </span>
                 ) : null}
-                <span className="max-w-[230px] truncate font-medium text-[var(--text-primary)]">
+                <span
+                  className="max-w-[210px] truncate font-medium text-[var(--text-primary)]"
+                  title={activeRun.pr.title}
+                >
                   {activeRun.pr.title}
                 </span>
               </div>
+
+              {canRescan && (
+                <button
+                  type="button"
+                  disabled={rescanning}
+                  onClick={onRescanRun}
+                  title="Quét lại PR (Incremental Re-Review — giữ nguyên trạng thái đã bỏ qua & so sánh delta)"
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${rescanning ? 'animate-spin' : ''}`} />
+                  <span className="hidden lg:inline">Quét lại</span>
+                </button>
+              )}
+
+              {backgroundScanning && (
+                <button
+                  type="button"
+                  onClick={onShowScanProgress}
+                  title="AI đang tiếp tục chạy nền và tự động đổ thêm kết quả vào Cockpit"
+                  className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border border-violet-500/35 bg-violet-500/12 px-2.5 text-[11px] font-medium text-violet-700 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
+                >
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span className="whitespace-nowrap font-mono tabular-nums">
+                    AI đang quét...{' '}
+                    {typeof backgroundProgressPercent === 'number'
+                      ? `${Math.round(backgroundProgressPercent)}%`
+                      : ''}
+                  </span>
+                </button>
+              )}
             </>
           )}
         </div>
 
-        {/* Right: Provider Pill + Quick Actions + Pane Toggles + Export CTA */}
-        <div className="flex items-center gap-1.5">
+        {/* Right: Provider Pill + Quick Actions + Help + Pane Toggles + Export CTA */}
+        <div className="flex shrink-0 items-center gap-1.5">
           {/* Provider Selector Pill */}
           <div className="relative" ref={dropdownRef} data-no-drag>
             <button
               type="button"
               onClick={() => setProviderOpen((v) => !v)}
               className="flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-2)]"
-              title="Chọn động cơ AI review"
+              title="Chọn động cơ phân tích mặc định"
             >
               <span
                 className={`h-2 w-2 rounded-full ${
@@ -201,14 +255,19 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     <button
                       key={p}
                       type="button"
+                      disabled={!ready}
+                      title={!ready ? 'Chưa cài CLI trên máy — bấm vào badge trạng thái ở trang chủ để xem lệnh cài' : meta.description}
                       onClick={() => {
+                        if (!ready) return;
                         onChangeProvider(p);
                         setProviderOpen(false);
                       }}
                       className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                        selected
-                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                          : 'hover:bg-[var(--bg-hover)]'
+                        !ready
+                          ? 'cursor-not-allowed opacity-50'
+                          : selected
+                            ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                            : 'hover:bg-[var(--bg-hover)]'
                       }`}
                     >
                       <span
@@ -254,10 +313,20 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             type="button"
             onClick={onOpenCommandPalette}
             className="flex h-7 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-            title="Mở bảng lệnh nhanh (⌘K)"
+            title="Mở bảng lệnh nhanh (⌘K) hoặc tìm trong Code Diff (⌘⇧F)"
           >
             <Command className="h-3 w-3" />
             <span className="font-mono">K</span>
+          </button>
+
+          {/* Keyboard Shortcuts & Glossary Help */}
+          <button
+            type="button"
+            onClick={onOpenShortcutsHelp}
+            className="flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            title="Phím tắt & Giải thích thuật ngữ (Phím ?)"
+          >
+            <HelpCircle className="h-3.5 w-3.5" />
           </button>
 
           {/* Theme Toggle */}
@@ -300,7 +369,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </>
           )}
 
-          {/* Primary Export Review CTA */}
+          {/* Primary Export Review CTA (Single glowing CTA per Apple HIG) */}
           {activeRun && (
             <button
               type="button"

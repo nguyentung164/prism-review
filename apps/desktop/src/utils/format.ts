@@ -11,29 +11,74 @@ import type {
 
 export type ReviewFilterTab = 'all' | 'duplicate' | 'structure-drift' | 'ast' | 'ai-security';
 
-export function matchesFilterTab(finding: Finding, tab: ReviewFilterTab): boolean {
-  switch (tab) {
-    case 'all':
-      return true;
-    case 'duplicate':
-      return finding.category === 'duplicate';
-    case 'structure-drift':
-      return finding.category === 'structure' || finding.category === 'consistency';
-    case 'ast':
-      return (
-        finding.category === 'ast' ||
-        (finding.source === 'ast-100' &&
-          finding.category !== 'security' &&
-          finding.category !== 'structure')
-      );
-    case 'ai-security':
-      return (
-        finding.category === 'ai-logic' ||
-        finding.category === 'security' ||
-        finding.source === 'claude-cli' ||
-        finding.source === 'codex-cli'
-      );
+export interface ReviewTabMeta {
+  id: ReviewFilterTab;
+  hotkey: string;
+  label: string;
+  shortBulkLabel: string;
+  tooltip: string;
+}
+
+export const REVIEW_TABS: ReviewTabMeta[] = [
+  {
+    id: 'all',
+    hotkey: '1',
+    label: 'Tất cả',
+    shortBulkLabel: 'Tất cả',
+    tooltip: 'Toàn bộ vấn đề phát hiện trong PR (AST + Repo DNA + AI + Thủ công)'
+  },
+  {
+    id: 'duplicate',
+    hotkey: '2',
+    label: 'Trùng lặp',
+    shortBulkLabel: 'Trùng lặp',
+    tooltip: 'Tài sản mới tạo trùng tên hoặc trùng giá trị với Repo DNA (constant, enum, helper)'
+  },
+  {
+    id: 'structure-drift',
+    hotkey: '3',
+    label: 'Lệch chuẩn',
+    shortBulkLabel: 'Lệch chuẩn',
+    tooltip: 'Trộn lẫn phong cách trong cùng PR hoặc lệch chuẩn Repo (DI, State, @if/@for, OnPush)'
+  },
+  {
+    id: 'ast',
+    hotkey: '4',
+    label: 'Lỗi cứng',
+    shortBulkLabel: 'Lỗi cứng',
+    tooltip: 'Quy tắc phân tích tĩnh AST 100% & cấu trúc Angular — chính xác tuyệt đối'
+  },
+  {
+    id: 'ai-security',
+    hotkey: '5',
+    label: 'AI & Thủ công',
+    shortBulkLabel: 'AI & Thủ công',
+    tooltip: 'Logic sâu từ Claude/Codex CLI, lỗi bảo mật (XSS) và nhận xét thủ công của Lead'
   }
+];
+
+/**
+ * Assigns every finding to exactly ONE mutually exclusive filter tab so the 4 tabs
+ * always sum cleanly to `Tất cả` without double-counting drift or security findings.
+ */
+export function classifyFindingTab(finding: Finding): Exclude<ReviewFilterTab, 'all'> {
+  if (finding.category === 'duplicate') return 'duplicate';
+  if (finding.category === 'consistency') return 'structure-drift';
+  if (
+    finding.source === 'claude-cli' ||
+    finding.source === 'codex-cli' ||
+    finding.source === 'human' ||
+    finding.category === 'security' ||
+    finding.category === 'ai-logic'
+  ) {
+    return 'ai-security';
+  }
+  return 'ast';
+}
+
+export function matchesFilterTab(finding: Finding, tab: ReviewFilterTab): boolean {
+  if (tab === 'all') return true;
+  return classifyFindingTab(finding) === tab;
 }
 
 export function countByTab(findings: Finding[]): Record<ReviewFilterTab, number> {
@@ -45,10 +90,7 @@ export function countByTab(findings: Finding[]): Record<ReviewFilterTab, number>
     'ai-security': 0
   };
   for (const f of findings) {
-    if (matchesFilterTab(f, 'duplicate')) counts.duplicate++;
-    if (matchesFilterTab(f, 'structure-drift')) counts['structure-drift']++;
-    if (matchesFilterTab(f, 'ast')) counts.ast++;
-    if (matchesFilterTab(f, 'ai-security')) counts['ai-security']++;
+    counts[classifyFindingTab(f)]++;
   }
   return counts;
 }
@@ -64,10 +106,7 @@ export function countPendingByTab(findings: Finding[]): Record<ReviewFilterTab, 
   for (const f of findings) {
     if (f.decision !== 'pending') continue;
     counts.all++;
-    if (matchesFilterTab(f, 'duplicate')) counts.duplicate++;
-    if (matchesFilterTab(f, 'structure-drift')) counts['structure-drift']++;
-    if (matchesFilterTab(f, 'ast')) counts.ast++;
-    if (matchesFilterTab(f, 'ai-security')) counts['ai-security']++;
+    counts[classifyFindingTab(f)]++;
   }
   return counts;
 }
@@ -153,27 +192,37 @@ export function sortFindingsDeterministic(a: Finding, b: Finding): number {
 
 export const SOURCE_META: Record<
   FindingSource,
-  { label: string; badgeClass: string }
+  { label: string; shortLabel: string; badgeClass: string }
 > = {
   'ast-100': {
     label: 'AST 100%',
+    shortLabel: 'AST',
     badgeClass:
       'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
   },
   'repo-dna': {
     label: 'Repo DNA',
+    shortLabel: 'DNA',
     badgeClass:
       'bg-amber-500/14 text-amber-700 dark:text-amber-300 border-amber-500/30'
   },
   'claude-cli': {
     label: 'Claude Sub',
+    shortLabel: 'Claude',
     badgeClass:
       'bg-orange-500/14 text-orange-700 dark:text-orange-300 border-orange-500/30'
   },
   'codex-cli': {
     label: 'Codex Sub',
+    shortLabel: 'Codex',
     badgeClass:
       'bg-sky-500/14 text-sky-700 dark:text-sky-300 border-sky-500/30'
+  },
+  human: {
+    label: 'Bạn (Lead)',
+    shortLabel: 'Lead',
+    badgeClass:
+      'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30'
   }
 };
 

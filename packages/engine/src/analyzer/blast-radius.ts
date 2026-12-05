@@ -1,10 +1,19 @@
-import fs from 'node:fs';
+import { execFile as execFileCb } from 'node:child_process';
+import fs from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import ts from 'typescript';
 import type { AngularUnit, BlastRadiusCaller } from '@prism/shared';
+import { getOrParseSourceFile } from './repo-dna.js';
 
-const MAX_SCAN_FILES = 3000;
+const execFile = promisify(execFileCb);
+
 const MAX_CALLERS_PER_UNIT = 25;
+const SYMBOL_BATCH_SIZE = 40;
+const GIT_GREP_MAX_BUFFER = 16 * 1024 * 1024;
+const GIT_GREP_CONCURRENCY = 4;
+const FALLBACK_MAX_SCAN_FILES = 5000;
+const FALLBACK_READ_CONCURRENCY = 16;
 
 const SKIP_DIRS = new Set([
   'node_modules',
@@ -18,13 +27,19 @@ const SKIP_DIRS = new Set([
   'generated',
 ]);
 
+const IDENTIFIER_RE = /\b[A-Za-z_$][A-Za-z0-9_$]{2,}\b/g;
+
 function hasExportModifier(node: ts.Node): boolean {
   if (!ts.canHaveModifiers(node)) return false;
   return Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
 }
 
-function extractExportedSymbols(filePath: string, content: string): string[] {
-  const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true);
+function extractExportedSymbols(
+  filePath: string,
+  content: string,
+  sourceFileCache?: Map<string, ts.SourceFile>,
+): string[] {
+  const sf = getOrParseSourceFile(filePath, content, sourceFileCache);
   const symbols = new Set<string>();
 
   for (const stmt of sf.statements) {
@@ -53,14 +68,179 @@ function extractExportedSymbols(filePath: string, content: string): string[] {
   return Array.from(symbols);
 }
 
-function collectTsFilesSync(rootDir: string, maxFiles: number): string[] {
+interface UnitTarget {
+  unit: AngularUnit;
+  ownFiles: Set<string>;
+  seenFiles: Set<string>;
+  externalCallers: BlastRadiusCaller[];
+  inPrCallers: BlastRadiusCaller[];
+}
+
+function isCommentLine(trimmed: string): boolean {
+  return (
+    !trimmed ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('/*') ||
+    trimmed.startsWith('*')
+  );
+}
+
+function isExcludedPath(relPath: string): boolean {
+  const lower = relPath.toLowerCase();
+  if (lower.endsWith('.d.ts') || lower.endsWith('.generated.ts') || lower.endsWith('.g.ts')) {
+    return true;
+  }
+  const segments = lower.split('/');
+  for (const seg of segments) {
+    if (SKIP_DIRS.has(seg)) return true;
+  }
+  return false;
+}
+
+function recordLineMatches(
+  relPath: string,
+  lineNum: number,
+  rawLine: string,
+  inPr: boolean,
+  allWatchedSymbols: Set<string>,
+  symbolToTargets: Map<string, UnitTarget[]>,
+): void {
+  const trimmed = rawLine.trim();
+  if (isCommentLine(trimmed)) return;
+
+  IDENTIFIER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = IDENTIFIER_RE.exec(trimmed)) !== null) {
+    const ident = match[0];
+    if (!allWatchedSymbols.has(ident)) continue;
+    const owners = symbolToTargets.get(ident);
+    if (!owners) continue;
+
+    for (const target of owners) {
+      if (target.ownFiles.has(relPath) || target.seenFiles.has(relPath)) continue;
+      if (!inPr && target.externalCallers.length >= MAX_CALLERS_PER_UNIT) continue;
+      if (inPr && target.inPrCallers.length >= MAX_CALLERS_PER_UNIT) continue;
+
+      target.seenFiles.add(relPath);
+      const caller: BlastRadiusCaller = {
+        filePath: relPath,
+        line: lineNum,
+        symbol: ident,
+        snippet: trimmed.slice(0, 160),
+        inPr,
+      };
+      if (inPr) {
+        target.inPrCallers.push(caller);
+      } else {
+        target.externalCallers.push(caller);
+      }
+    }
+  }
+}
+
+async function runGitGrepBatches(
+  resolvedRoot: string,
+  symbols: string[],
+  allPrFiles: Set<string>,
+  allWatchedSymbols: Set<string>,
+  symbolToTargets: Map<string, UnitTarget[]>,
+): Promise<boolean> {
+  const batches: string[][] = [];
+  for (let i = 0; i < symbols.length; i += SYMBOL_BATCH_SIZE) {
+    batches.push(symbols.slice(i, i + SYMBOL_BATCH_SIZE));
+  }
+
+  let gitFailed = false;
+  let cursor = 0;
+  const workerCount = Math.min(GIT_GREP_CONCURRENCY, batches.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < batches.length && !gitFailed) {
+        const batch = batches[cursor++];
+        const args = [
+          '-c',
+          'core.quotepath=false',
+          'grep',
+          '-n',
+          '-I',
+          '-F',
+          '--no-color',
+        ];
+        for (const sym of batch) {
+          args.push('-e', sym);
+        }
+        args.push(
+          '--',
+          '*.ts',
+          '*.html',
+          ':(exclude,glob)**/node_modules/**',
+          ':(exclude,glob)**/dist/**',
+          ':(exclude,glob)**/.angular/**',
+          ':(exclude,glob)**/coverage/**',
+          ':(exclude,glob)**/build/**',
+          ':(exclude,glob)**/out/**',
+          ':(exclude,glob)**/generated/**',
+          ':(exclude,glob)**/*.d.ts',
+          ':(exclude,glob)**/*.generated.ts',
+          ':(exclude,glob)**/*.g.ts',
+        );
+
+        try {
+          const { stdout } = await execFile('git', args, {
+            cwd: resolvedRoot,
+            maxBuffer: GIT_GREP_MAX_BUFFER,
+            timeout: 15_000,
+          });
+          if (!stdout) continue;
+
+          const lines = stdout.split('\n');
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            if (!line) continue;
+            const firstColon = line.indexOf(':');
+            if (firstColon <= 0) continue;
+            const secondColon = line.indexOf(':', firstColon + 1);
+            if (secondColon <= firstColon + 1) continue;
+
+            const relPath = line.slice(0, firstColon).replace(/\\/g, '/');
+            if (isExcludedPath(relPath)) continue;
+            const lineNum = Number.parseInt(line.slice(firstColon + 1, secondColon), 10);
+            if (!Number.isFinite(lineNum) || lineNum < 1) continue;
+            const text = line.slice(secondColon + 1);
+            recordLineMatches(
+              relPath,
+              lineNum,
+              text,
+              allPrFiles.has(relPath),
+              allWatchedSymbols,
+              symbolToTargets,
+            );
+          }
+        } catch (err: unknown) {
+          const e = err as { code?: number | string; status?: number };
+          // Exit code 1 simply means zero matches for this batch (valid git repo)
+          if (e?.code === 1 || e?.status === 1) {
+            continue;
+          }
+          gitFailed = true;
+          return;
+        }
+      }
+    }),
+  );
+
+  return !gitFailed;
+}
+
+async function collectFilesFallback(rootDir: string, maxFiles: number): Promise<string[]> {
   const results: string[] = [];
 
-  function walk(dir: string): void {
+  async function walk(dir: string): Promise<void> {
     if (results.length >= maxFiles) return;
-    let entries: fs.Dirent[];
+    let entries;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fs.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -70,11 +250,11 @@ function collectTsFilesSync(rootDir: string, maxFiles: number): string[] {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
-        walk(fullPath);
+        await walk(fullPath);
       } else if (entry.isFile()) {
         const lower = entry.name.toLowerCase();
         if (
-          lower.endsWith('.ts') &&
+          (lower.endsWith('.ts') || lower.endsWith('.html')) &&
           !lower.endsWith('.d.ts') &&
           !lower.endsWith('.generated.ts') &&
           !lower.endsWith('.g.ts')
@@ -85,16 +265,69 @@ function collectTsFilesSync(rootDir: string, maxFiles: number): string[] {
     }
   }
 
-  walk(rootDir);
+  await walk(rootDir);
   return results;
 }
 
-const IDENTIFIER_RE = /\b[A-Za-z_$][A-Za-z0-9_$]{2,}\b/g;
+async function runFsFallbackScan(
+  resolvedRoot: string,
+  allPrFiles: Set<string>,
+  allWatchedSymbols: Set<string>,
+  symbolToTargets: Map<string, UnitTarget[]>,
+): Promise<void> {
+  const files = await collectFilesFallback(resolvedRoot, FALLBACK_MAX_SCAN_FILES);
+  if (files.length === 0) return;
 
-export function computeBlastRadius(
+  let cursor = 0;
+  const workerCount = Math.min(FALLBACK_READ_CONCURRENCY, files.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < files.length) {
+        const fullPath = files[cursor++];
+        const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
+        const inPr = allPrFiles.has(relPath);
+
+        let content: string;
+        try {
+          content = await fs.readFile(fullPath, 'utf8');
+        } catch {
+          continue;
+        }
+
+        // Quick whole-file identifier pre-check before splitting into lines
+        let anyHit = false;
+        IDENTIFIER_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = IDENTIFIER_RE.exec(content)) !== null) {
+          if (allWatchedSymbols.has(m[0])) {
+            anyHit = true;
+            break;
+          }
+        }
+        if (!anyHit) continue;
+
+        const lines = content.split('\n');
+        for (let idx = 0; idx < lines.length; idx++) {
+          recordLineMatches(
+            relPath,
+            idx + 1,
+            lines[idx],
+            inPr,
+            allWatchedSymbols,
+            symbolToTargets,
+          );
+        }
+      }
+    }),
+  );
+}
+
+export async function computeBlastRadius(
   repoPath: string,
   units: AngularUnit[],
-): Map<string, BlastRadiusCaller[]> {
+  sourceFileCache?: Map<string, ts.SourceFile>,
+): Promise<Map<string, BlastRadiusCaller[]>> {
   const result = new Map<string, BlastRadiusCaller[]>();
   const resolvedRoot = path.resolve(repoPath);
 
@@ -103,13 +336,6 @@ export function computeBlastRadius(
     for (const f of unit.files) {
       allPrFiles.add(f.path.replace(/\\/g, '/'));
     }
-  }
-
-  // Filter eligible units (critical / high / medium) and extract their exported symbols
-  interface UnitTarget {
-    unit: AngularUnit;
-    ownFiles: Set<string>;
-    callers: BlastRadiusCaller[];
   }
 
   const targets: UnitTarget[] = [];
@@ -134,7 +360,7 @@ export function computeBlastRadius(
       const norm = f.path.replace(/\\/g, '/');
       ownFiles.add(norm);
       if (norm.endsWith('.ts') && !norm.endsWith('.spec.ts') && f.newContent) {
-        for (const sym of extractExportedSymbols(norm, f.newContent)) {
+        for (const sym of extractExportedSymbols(norm, f.newContent, sourceFileCache)) {
           symbolSet.add(sym);
           allWatchedSymbols.add(sym);
         }
@@ -150,7 +376,9 @@ export function computeBlastRadius(
     const target: UnitTarget = {
       unit,
       ownFiles,
-      callers: [],
+      seenFiles: new Set<string>(),
+      externalCallers: [],
+      inPrCallers: [],
     };
     targets.push(target);
 
@@ -168,96 +396,35 @@ export function computeBlastRadius(
     return result;
   }
 
-  const repoTsFiles = collectTsFilesSync(resolvedRoot, MAX_SCAN_FILES);
-  let remainingActiveTargets = targets.length;
+  const symbolsList = Array.from(allWatchedSymbols);
+  const gitOk = await runGitGrepBatches(
+    resolvedRoot,
+    symbolsList,
+    allPrFiles,
+    allWatchedSymbols,
+    symbolToTargets,
+  );
 
-  for (const fullPath of repoTsFiles) {
-    if (remainingActiveTargets <= 0) break;
-
-    const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
-    const inPr = allPrFiles.has(relPath);
-
-    let content: string;
-    try {
-      content = fs.readFileSync(fullPath, 'utf8');
-    } catch {
-      continue;
+  if (!gitOk) {
+    // Clear any partial results from failed git invocation and run async fs fallback
+    for (const target of targets) {
+      target.seenFiles.clear();
+      target.externalCallers.length = 0;
+      target.inPrCallers.length = 0;
     }
-
-    // Single-pass identifier scan across file content against the watched symbol Set
-    const matchedTargets = new Map<UnitTarget, Set<string>>();
-    IDENTIFIER_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = IDENTIFIER_RE.exec(content)) !== null) {
-      const ident = m[0];
-      if (!allWatchedSymbols.has(ident)) continue;
-      const owners = symbolToTargets.get(ident);
-      if (!owners) continue;
-      for (const target of owners) {
-        if (target.ownFiles.has(relPath)) continue;
-        if (target.callers.length >= MAX_CALLERS_PER_UNIT) continue;
-        let syms = matchedTargets.get(target);
-        if (!syms) {
-          syms = new Set<string>();
-          matchedTargets.set(target, syms);
-        }
-        syms.add(ident);
-      }
-    }
-
-    if (matchedTargets.size === 0) continue;
-
-    // Split lines only for files that actually matched at least one watched symbol
-    const lines = content.split('\n');
-    const pendingTargets = new Map(matchedTargets);
-
-    for (let idx = 0; idx < lines.length && pendingTargets.size > 0; idx++) {
-      const trimmed = lines[idx].trim();
-      if (
-        !trimmed ||
-        trimmed.startsWith('//') ||
-        trimmed.startsWith('/*') ||
-        trimmed.startsWith('*')
-      ) {
-        continue;
-      }
-
-      IDENTIFIER_RE.lastIndex = 0;
-      let lm: RegExpExecArray | null;
-      while ((lm = IDENTIFIER_RE.exec(trimmed)) !== null && pendingTargets.size > 0) {
-        const ident = lm[0];
-        if (!allWatchedSymbols.has(ident)) continue;
-        const owners = symbolToTargets.get(ident);
-        if (!owners) continue;
-
-        for (const target of owners) {
-          const syms = pendingTargets.get(target);
-          if (!syms || !syms.has(ident)) continue;
-
-          target.callers.push({
-            filePath: relPath,
-            line: idx + 1,
-            symbol: ident,
-            snippet: trimmed.slice(0, 160),
-            inPr,
-          });
-          if (target.callers.length >= MAX_CALLERS_PER_UNIT) {
-            remainingActiveTargets--;
-          }
-          // Only record once per (callerFile, unit) to keep blast radius concise
-          pendingTargets.delete(target);
-        }
-      }
-    }
+    await runFsFallbackScan(resolvedRoot, allPrFiles, allWatchedSymbols, symbolToTargets);
   }
 
   for (const target of targets) {
-    // Prioritize external non-PR callers first, then sort by path
-    target.callers.sort(
-      (a, b) => Number(a.inPr) - Number(b.inPr) || a.filePath.localeCompare(b.filePath),
+    target.externalCallers.sort((a, b) => a.filePath.localeCompare(b.filePath));
+    target.inPrCallers.sort((a, b) => a.filePath.localeCompare(b.filePath));
+    // Prioritize external non-PR callers first, capped at MAX_CALLERS_PER_UNIT
+    const merged = [...target.externalCallers, ...target.inPrCallers].slice(
+      0,
+      MAX_CALLERS_PER_UNIT,
     );
-    target.unit.blastRadius = target.callers;
-    result.set(target.unit.id, target.callers);
+    target.unit.blastRadius = merged;
+    result.set(target.unit.id, merged);
   }
 
   return result;

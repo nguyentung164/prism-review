@@ -206,12 +206,18 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     return (
       <header
         data-tauri-drag-region
-        className={`prism-glass relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 pr-3 select-none ${
-          inTauri ? 'pl-[82px]' : 'pl-3.5'
+        className={`prism-glass relative z-30 flex h-10 shrink-0 items-center justify-between gap-2 pr-3.5 select-none ${
+          inTauri ? 'pl-[88px]' : 'pl-3.5'
         }`}
       >
         {/* Left & Center-Left: Brand, Clean PR Breadcrumb & Active Studio Pills */}
         <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
+          {inTauri && (
+            <span
+              aria-hidden="true"
+              className="mr-0.5 h-3.5 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
+            />
+          )}
           <button
             type="button"
             data-tour="titlebar-home"

@@ -590,11 +590,26 @@ export const App: React.FC = () => {
         return true;
       })
       .sort((a, b) => {
+        const aCount = findingsMap.get(a.id) ?? 0;
+        const bCount = findingsMap.get(b.id) ?? 0;
+        const aHas = aCount > 0 ? 1 : 0;
+        const bHas = bCount > 0 ? 1 : 0;
+        if (bHas !== aHas) return bHas - aHas;
         const diff = RISK_META[a.riskTier].order - RISK_META[b.riskTier].order;
         if (diff !== 0) return diff;
-        return (findingsMap.get(b.id) ?? 0) - (findingsMap.get(a.id) ?? 0);
+        if (bCount !== aCount) return bCount - aCount;
+        return b.riskScore - a.riskScore;
       });
   }, [activeRun, activeTab]);
+
+  // Auto-select first visible unit when switching filter tabs hides the currently selected unit
+  useEffect(() => {
+    if (!activeRun || visibleOrderedUnits.length === 0) return;
+    if (!selectedUnitId || !visibleOrderedUnits.some((u) => u.id === selectedUnitId)) {
+      setSelectedUnitId(visibleOrderedUnits[0].id);
+      setSelectedFilePath(null);
+    }
+  }, [activeRun, visibleOrderedUnits, selectedUnitId]);
 
   // Global keyboard shortcuts (⌘K, 1-5, j/k, a/d, Esc)
   useEffect(() => {

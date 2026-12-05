@@ -104,10 +104,13 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = ({
         );
       })
       .sort((a, b) => {
-        const orderDiff = RISK_META[a.riskTier].order - RISK_META[b.riskTier].order;
-        if (orderDiff !== 0) return orderDiff;
         const aCount = (findingsByUnit.get(a.id) ?? []).length;
         const bCount = (findingsByUnit.get(b.id) ?? []).length;
+        const aHas = aCount > 0 ? 1 : 0;
+        const bHas = bCount > 0 ? 1 : 0;
+        if (bHas !== aHas) return bHas - aHas;
+        const orderDiff = RISK_META[a.riskTier].order - RISK_META[b.riskTier].order;
+        if (orderDiff !== 0) return orderDiff;
         if (bCount !== aCount) return bCount - aCount;
         return b.riskScore - a.riskScore;
       });

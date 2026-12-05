@@ -304,9 +304,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = ({
             {activeFile.hunks.map((hunk, hIdx) => (
               <div key={`${hunk.header}-${hIdx}`} className="border-b border-[var(--border-hairline)]/60">
                 {/* Hunk Header */}
-                <div className="diff-hunk-row flex items-center gap-3 px-4 py-1 text-[11px] font-medium">
-                  <span className="select-none opacity-60">@@</span>
-                  <span>{hunk.header}</span>
+                <div className="diff-hunk-row flex items-center gap-2 px-4 py-1 text-[11px] font-medium">
+                  <span>{hunk.header.startsWith('@@') ? hunk.header : `@@ ${hunk.header}`}</span>
                 </div>
 
                 {/* Diff Lines */}

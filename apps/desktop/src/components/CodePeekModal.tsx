@@ -90,7 +90,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
           onClick={(e) => e.stopPropagation()}
         >
           {/* Header */}
-          <div className="flex items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-4 py-3">
+          <div className="flex items-center justify-between gap-3 bg-[var(--bg-elevated)]/65 px-4 py-3">
             <div className="flex min-w-0 items-center gap-2.5">
               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 text-violet-700 dark:text-violet-300">
                 <Code2 className="h-4 w-4" />
@@ -101,7 +101,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
                     {fileBasename(filePath)}:{line}
                   </span>
                   {title && (
-                    <span className="shrink-0 rounded-md border border-violet-500/25 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                    <span className="shrink-0 rounded-md bg-violet-500/14 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
                       {title}
                     </span>
                   )}
@@ -117,7 +117,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
               <button
                 type="button"
                 onClick={handleCopyPath}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
                 title="Copy đường dẫn tương đối"
               >
                 <Copy className="h-3 w-3" />
@@ -127,7 +127,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
                 type="button"
                 onClick={handleOpenVsCode}
                 disabled={!slice && loading}
-                className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/12 px-2.5 py-1.5 text-[11px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/20 disabled:opacity-50 dark:text-sky-300"
+                className="inline-flex items-center gap-1 rounded-lg bg-sky-500/14 px-2.5 py-1.5 text-[11px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/22 disabled:opacity-50 dark:text-sky-300"
                 title="Mở vị trí này trong Visual Studio Code"
               >
                 <ExternalLink className="h-3 w-3" />
@@ -164,10 +164,10 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
                 {tokenizedLines.map((row) => (
                   <div
                     key={row.lineNumber}
-                    className={`flex items-stretch px-1 transition-colors hover:bg-[var(--bg-hover)] ${
+                    className={`relative flex items-stretch px-1.5 transition-colors hover:bg-[var(--bg-hover)] ${
                       row.isHighlight
-                        ? 'border-l-2 border-l-violet-500 bg-violet-500/14'
-                        : 'border-l-2 border-l-transparent'
+                        ? 'bg-violet-500/16 before:absolute before:inset-y-0.5 before:left-0 before:w-[3px] before:rounded-r-full before:bg-violet-500'
+                        : ''
                     }`}
                   >
                     <span
@@ -198,7 +198,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
 
           {/* Footer */}
           {slice && (
-            <div className="flex items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-1.5 font-mono text-[10px] text-[var(--text-muted)]">
+            <div className="flex items-center justify-between bg-[var(--bg-elevated)] px-4 py-1.5 font-mono text-[10px] text-[var(--text-muted)]">
               <span className="tabular-nums">
                 Hiển thị dòng {slice.startLine}–{slice.endLine} / {slice.totalLines} dòng (chỉ đọc)
               </span>

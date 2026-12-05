@@ -219,7 +219,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               {roleFiles.slice(0, 4).map((f) => (
                 <span
                   key={f.path}
-                  className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1 py-0 font-mono text-[9px] font-medium text-[var(--text-muted)]"
+                  className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9px] font-medium text-[var(--text-muted)]"
                 >
                   {shortRolePill(f.role, f.path)}
                 </span>
@@ -243,18 +243,18 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     return (
       <aside
         style={{ width }}
-        className="flex shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-elevated)]"
+        className="flex shrink-0 flex-col bg-[var(--bg-elevated)]"
       >
         {/* Top Controls */}
-        <div className="flex flex-col gap-2 border-b border-[var(--border-hairline)] p-2.5">
+        <div className="flex flex-col gap-2 p-2.5">
           {/* View Mode Segmented Control */}
-          <div className="grid grid-cols-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 p-0.5">
+          <div className="grid grid-cols-2 rounded-lg bg-[var(--bg-canvas)]/75 p-0.5">
             <button
               type="button"
               onClick={() => onChangeGroupMode('risk')}
               className={`flex items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-medium transition-colors ${
                 groupMode === 'risk'
-                  ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)] shadow-sm'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
               }`}
             >
@@ -266,7 +266,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               onClick={() => onChangeGroupMode('cluster')}
               className={`flex items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-medium transition-colors ${
                 groupMode === 'cluster'
-                  ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)] shadow-sm'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
               }`}
             >
@@ -283,7 +283,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               value={search}
               onChange={(e) => onChangeSearch(e.target.value)}
               placeholder="Tìm component, service, file..."
-              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+              className="w-full rounded-lg bg-[var(--bg-canvas)] py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface)] focus:outline-none"
             />
             {search.length > 0 && (
               <button
@@ -303,10 +303,10 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               <button
                 type="button"
                 onClick={onToggleOnlyWithFindings}
-                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition-colors ${
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition-colors ${
                   onlyWithFindings
-                    ? 'border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                    : 'border-[var(--border-hairline)] bg-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                    ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                    : 'bg-[var(--bg-surface)]/75 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]'
                 }`}
               >
                 <Sparkles className="h-2.5 w-2.5" />
@@ -316,10 +316,10 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                 type="button"
                 onClick={onToggleOnlyHighSeverity}
                 title="Chỉ hiển thị lỗi mức Nghiêm trọng (Critical) & Cao (High)"
-                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition-colors ${
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition-colors ${
                   onlyHighSeverity
-                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    : 'border-[var(--border-hairline)] bg-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                    ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
+                    : 'bg-[var(--bg-surface)]/75 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]'
                 }`}
               >
                 <AlertTriangle className="h-2.5 w-2.5" />
@@ -328,10 +328,10 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               <button
                 type="button"
                 onClick={onToggleHideReviewed}
-                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition-colors ${
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition-colors ${
                   hideReviewed
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    : 'border-[var(--border-hairline)] bg-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                    ? 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-[var(--bg-surface)]/75 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]'
                 }`}
                 title="Ẩn các unit đã đánh dấu Đã xem (phím v)"
               >
@@ -342,10 +342,10 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                 <button
                   type="button"
                   onClick={onToggleOnlyChangedSincePrevRun}
-                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition-colors ${
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition-colors ${
                     onlyChangedSincePrevRun
-                      ? 'border-violet-500/50 bg-violet-500/18 text-violet-700 dark:text-violet-300'
-                      : 'border-violet-500/25 bg-violet-500/[0.06] text-violet-700/80 hover:bg-violet-500/14 dark:text-violet-300/85'
+                      ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
+                      : 'bg-violet-500/10 text-violet-700/80 hover:bg-violet-500/16 dark:text-violet-300/85'
                   }`}
                   title={`Chỉ hiển thị ${changedFilesCount} file mới sửa từ vòng review trước`}
                 >
@@ -390,7 +390,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
 
         {/* Collapsible Bottom Drawer: Noise Collapsed */}
         {noiseFiles.length > 0 && (
-          <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]/55">
+          <div className="bg-[var(--bg-canvas)]/45">
             <button
               type="button"
               onClick={() => setNoiseOpen((v) => !v)}
@@ -411,7 +411,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
             </button>
 
             {noiseOpen && (
-              <div className="max-h-44 overflow-y-auto border-t border-[var(--border-hairline)] px-2 py-1.5">
+              <div className="max-h-44 overflow-y-auto px-2 pb-1.5">
                 {noiseFiles.map((nf) => (
                   <button
                     key={`${nf.unitId}-${nf.path}`}
@@ -432,21 +432,21 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         )}
 
         {/* Keyboard Hints Footer */}
-        <div className="flex items-center justify-between border-t border-[var(--border-hairline)] px-2.5 py-1.5 text-[10px] text-[var(--text-muted)]">
+        <div className="flex items-center justify-between bg-[var(--bg-canvas)]/30 px-2.5 py-1.5 text-[10px] text-[var(--text-muted)]">
           <span className="flex items-center gap-1">
-            <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">j/k</kbd>
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono">j/k</kbd>
             <span>unit</span>
           </span>
           <span className="flex items-center gap-1">
-            <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">n/p</kbd>
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono">n/p</kbd>
             <span>lỗi</span>
           </span>
           <span className="flex items-center gap-1">
-            <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">a/d</kbd>
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono">a/d</kbd>
             <span>duyệt</span>
           </span>
           <span className="flex items-center gap-1">
-            <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">v</kbd>
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono">v</kbd>
             <span>xem</span>
           </span>
         </div>

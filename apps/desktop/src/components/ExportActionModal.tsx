@@ -270,7 +270,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
+        <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300">
               <Send className="h-4 w-4" />
@@ -296,14 +296,14 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
         </div>
 
         {/* Tabs */}
-        <div className="flex items-center gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/45 px-5 py-2">
+        <div className="flex items-center gap-1.5 bg-[var(--bg-elevated)]/45 px-5 py-2">
           <button
             type="button"
             onClick={() => setTab('github')}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
               tab === 'github'
-                ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
-                : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
             }`}
           >
             <GitPullRequest className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
@@ -314,8 +314,8 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
             onClick={() => setTab('prompt')}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
               tab === 'prompt'
-                ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
-                : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
             }`}
           >
             <Sparkles className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
@@ -332,7 +332,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
 
               {/* Smart Severity Filter Chips (Styled Buttons — Zero Native Checkboxes) */}
               {acceptedFindings.length > 0 && (
-                <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/55 p-3">
+                <div className="rounded-xl bg-[var(--bg-surface-2)]/60 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <span className="text-xs font-semibold text-[var(--text-primary)]">
@@ -382,17 +382,15 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                             role="checkbox"
                             aria-checked={checked}
                             onClick={() => toggleSeverity(sev)}
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-all ${
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-all ${
                               checked
                                 ? meta.badgeClass
-                                : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] opacity-75 hover:opacity-100'
+                                : 'bg-[var(--bg-surface)] text-[var(--text-muted)] opacity-75 hover:opacity-100'
                             }`}
                           >
                             <span
-                              className={`flex h-3.5 w-3.5 items-center justify-center rounded border ${
-                                checked
-                                  ? 'border-current bg-current/15'
-                                  : 'border-[var(--border-strong)]'
+                              className={`flex h-3.5 w-3.5 items-center justify-center rounded ${
+                                checked ? 'bg-current/20' : 'bg-[var(--bg-surface-2)]'
                               }`}
                             >
                               {checked && <Check className="h-2.5 w-2.5 stroke-[3]" />}
@@ -409,7 +407,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
 
                   {/* Collapsible Per-Comment Preview & Uncheck List */}
                   {severityFilteredFindings.length > 0 && (
-                    <div className="mt-3 border-t border-[var(--border-hairline)] pt-2.5">
+                    <div className="mt-3 pt-2">
                       <button
                         type="button"
                         onClick={() => setPreviewCommentsOpen((v) => !v)}
@@ -442,17 +440,17 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                                 role="checkbox"
                                 aria-checked={included}
                                 onClick={() => toggleCommentIncluded(f.id)}
-                                className={`flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] transition-colors ${
                                   included
-                                    ? 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]'
-                                    : 'border-transparent bg-[var(--bg-canvas)]/40 text-[var(--text-muted)] opacity-60'
+                                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                                    : 'bg-[var(--bg-canvas)]/45 text-[var(--text-muted)] opacity-60'
                                 }`}
                               >
                                 <span
-                                  className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+                                  className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded ${
                                     included
-                                      ? 'border-violet-500 bg-violet-500 text-white'
-                                      : 'border-[var(--border-strong)]'
+                                      ? 'bg-violet-500 text-white'
+                                      : 'bg-[var(--bg-surface-2)]'
                                   }`}
                                 >
                                   {included && <Check className="h-2.5 w-2.5 stroke-[3]" />}
@@ -465,7 +463,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                                   {f.title}
                                 </span>
                                 {f.githubSuggestion && (
-                                  <span className="shrink-0 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                  <span className="shrink-0 rounded-full bg-emerald-500/14 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
                                     1-click
                                   </span>
                                 )}
@@ -508,10 +506,10 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                       key={id}
                       type="button"
                       onClick={() => setPublishMode(id)}
-                      className={`rounded-xl border p-3 text-left transition-all ${
+                      className={`rounded-xl p-3 text-left transition-all ${
                         publishMode === id
-                          ? 'border-violet-500/50 bg-[var(--bg-active)]'
-                          : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50 hover:border-[var(--border-strong)]'
+                          ? 'bg-[var(--bg-active)] shadow-[0_4px_16px_-6px_rgba(139,92,246,0.3)]'
+                          : 'bg-[var(--bg-surface-2)]/65 hover:bg-[var(--bg-surface-2)]'
                       }`}
                     >
                       <div className="text-xs font-semibold text-[var(--text-primary)]">
@@ -548,7 +546,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     {suggestionCount > 0 && (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/14 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
                         <Sparkles className="h-2.5 w-2.5" />
                         {suggestionCount} gợi ý 1-click Commit
                       </span>
@@ -570,12 +568,12 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                     setSummaryDirty(true);
                     setSummaryBody(e.target.value);
                   }}
-                  className="mt-1.5 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-code)] p-3 font-mono text-xs text-[var(--text-primary)] focus:border-violet-500/60 focus:outline-none"
+                  className="mt-1.5 w-full rounded-xl bg-[var(--bg-code)] p-3 font-mono text-xs text-[var(--text-primary)] transition-colors focus:brightness-105 focus:outline-none"
                 />
               </div>
 
               {!run.pr.number && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+                <div className="rounded-xl bg-amber-500/12 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
                   Phiên review này chạy trên nhánh local / Demo PR (chưa gắn GitHub PR #). Bạn có thể chuyển sang tab{' '}
                   <button
                     type="button"
@@ -590,10 +588,10 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
 
               {publishResult && (
                 <div
-                  className={`rounded-xl border p-3.5 text-xs ${
+                  className={`rounded-xl p-3.5 text-xs ${
                     publishResult.success
-                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                      : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
                   }`}
                 >
                   {publishResult.success ? (
@@ -612,7 +610,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                         <button
                           type="button"
                           onClick={() => void openExternalUrl(publishResult.reviewUrl!)}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/30 dark:text-emerald-200"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/30 dark:text-emerald-200"
                         >
                           Mở trên GitHub
                           <ExternalLink className="h-3 w-3" />
@@ -625,11 +623,11 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-2 border-t border-[var(--border-hairline)] pt-3">
+              <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl border border-[var(--border-hairline)] px-4 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  className="rounded-xl bg-[var(--bg-surface-2)] px-4 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
                 >
                   Đóng
                 </button>
@@ -653,13 +651,13 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
               {/* Options Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5">
+                  <div className="inline-flex rounded-lg bg-[var(--bg-surface-2)] p-0.5">
                     <button
                       type="button"
                       onClick={() => setLanguage('vi')}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                         language === 'vi'
-                          ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                           : 'text-[var(--text-muted)]'
                       }`}
                     >
@@ -668,9 +666,9 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setLanguage('en')}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                         language === 'en'
-                          ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                           : 'text-[var(--text-muted)]'
                       }`}
                     >
@@ -684,17 +682,17 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                     role="checkbox"
                     aria-checked={includeBlueprint}
                     onClick={() => setIncludeBlueprint((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                       includeBlueprint
-                        ? 'border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300'
-                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                        ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                        : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
                     }`}
                   >
                     <span
-                      className={`flex h-3.5 w-3.5 items-center justify-center rounded border ${
+                      className={`flex h-3.5 w-3.5 items-center justify-center rounded ${
                         includeBlueprint
-                          ? 'border-violet-500 bg-violet-500 text-white'
-                          : 'border-[var(--border-strong)]'
+                          ? 'bg-violet-500 text-white'
+                          : 'bg-[var(--bg-surface)]'
                       }`}
                     >
                       {includeBlueprint && <Check className="h-2.5 w-2.5 stroke-[3]" />}
@@ -725,20 +723,20 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
 
               {/* Empty Accepted State with Explicit Opt-In Button */}
               {acceptedFindings.length === 0 && !usePendingFallback ? (
-                <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50 px-6 py-12 text-center">
+                <div className="flex flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 px-6 py-12 text-center">
                   <Sparkles className="h-7 w-7 text-violet-700/70 dark:text-violet-300/70" />
                   <h3 className="mt-2.5 text-sm font-semibold text-[var(--text-primary)]">
                     Bạn chưa chốt (Chấp nhận) nhận xét nào
                   </h3>
                   <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--text-muted)]">
                     Để Fix Prompt chỉ chứa các lỗi bạn thực sự muốn member sửa, hãy bấm “Chấp nhận” (phím{' '}
-                    <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">a</kbd>) trên các thẻ lỗi, hoặc tạo nhanh từ danh sách đang chờ.
+                    <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono">a</kbd>) trên các thẻ lỗi, hoặc tạo nhanh từ danh sách đang chờ.
                   </p>
                   {pendingFindings.length > 0 && (
                     <button
                       type="button"
                       onClick={() => setUsePendingFallback(true)}
-                      className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-violet-500/40 bg-violet-500/14 px-4 py-2 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-200"
+                      className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-violet-500/15 px-4 py-2 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-200"
                     >
                       <Sparkles className="h-3.5 w-3.5" />
                       Tạo từ toàn bộ lỗi đang chờ ({pendingFindings.length})
@@ -766,7 +764,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                   )}
 
                   {/* Live Markdown Preview */}
-                  <div className="relative max-h-[420px] overflow-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-code)] p-4">
+                  <div className="relative max-h-[420px] overflow-auto rounded-xl bg-[var(--bg-code)] p-4">
                     {loadingPrompt ? (
                       <div className="flex items-center justify-center py-14 text-xs text-[var(--text-muted)]">
                         <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-700 dark:text-violet-300" />

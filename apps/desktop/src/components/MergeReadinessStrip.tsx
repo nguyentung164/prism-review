@@ -13,21 +13,19 @@ export const MergeReadinessStrip: React.FC<MergeReadinessStripProps> = ({
 }) => {
   return (
     <div
-      className={`rounded-xl border transition-colors ${
-        gate.ready
-          ? 'border-emerald-500/30 bg-emerald-500/[0.06]'
-          : 'border-rose-500/35 bg-rose-500/[0.06]'
+      className={`rounded-xl transition-colors ${
+        gate.ready ? 'bg-emerald-500/[0.08]' : 'bg-rose-500/[0.08]'
       } ${compact ? 'p-2.5' : 'p-3'}`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           {gate.ready ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
               <ShieldCheck className="h-3.5 w-3.5" />
               Sẵn sàng Merge ✓
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
               <ShieldAlert className="h-3.5 w-3.5" />
               Chưa nên Merge · {gate.blockingFailed} chốt chặn
             </span>
@@ -49,14 +47,14 @@ export const MergeReadinessStrip: React.FC<MergeReadinessStripProps> = ({
           return (
             <div
               key={check.id}
-              className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+              className={`flex items-start gap-2 rounded-lg px-2.5 py-1.5 text-[11px] ${
                 isBlockingFail
-                  ? 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
                   : isWarn
-                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                    ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
                     : isInformative
-                      ? 'border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)]'
-                      : 'border-emerald-500/25 bg-[var(--bg-surface)]/80 text-emerald-700 dark:text-emerald-300'
+                      ? 'bg-[var(--bg-surface)]/85 text-[var(--text-secondary)]'
+                      : 'bg-[var(--bg-surface)]/85 text-emerald-700 dark:text-emerald-300'
               }`}
             >
               <span className="mt-0.5 shrink-0">

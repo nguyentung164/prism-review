@@ -118,12 +118,12 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
             <div
-              className={`flex h-11 w-11 items-center justify-center rounded-xl border ${
+              className={`flex h-11 w-11 items-center justify-center rounded-xl ${
                 isPaused
-                  ? 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                   : isError
-                    ? 'border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    : 'border-violet-500/35 bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
               }`}
             >
               {isPaused ? (
@@ -217,14 +217,14 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
             return (
               <div
                 key={step.id}
-                className={`flex items-center gap-3 rounded-xl border px-3.5 py-2.5 transition-all ${
+                className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 transition-all ${
                   active
-                    ? 'border-violet-500/40 bg-violet-500/[0.09]'
+                    ? 'bg-violet-500/12'
                     : pausedHere
-                      ? 'border-amber-500/40 bg-amber-500/[0.09]'
+                      ? 'bg-amber-500/12'
                       : done
-                        ? 'border-emerald-500/20 bg-emerald-500/[0.04]'
-                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/40 opacity-55'
+                        ? 'bg-emerald-500/[0.07]'
+                        : 'bg-[var(--bg-canvas)]/55 opacity-60'
                 }`}
               >
                 <div
@@ -273,7 +273,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
               {checkpoints.map((cp) => (
                 <div
                   key={cp.batchId}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-2.5 py-1.5 text-[11px]"
+                  className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/60 px-2.5 py-1.5 text-[11px]"
                 >
                   <div className="min-w-0">
                     <div className="truncate font-medium text-[var(--text-primary)]">
@@ -311,13 +311,13 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
         )}
 
         {/* Footer Actions */}
-        <div className="mt-6 flex items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-4">
+        <div className="mt-6 flex items-center justify-between gap-3 pt-2">
           {isPaused ? (
             <>
               <button
                 type="button"
                 onClick={onViewPartial}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:brightness-105"
               >
                 <Eye className="h-3.5 w-3.5" />
                 Xem kết quả hiện có
@@ -339,7 +339,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
               <button
                 type="button"
                 onClick={onCancel}
-                className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-2)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="rounded-xl bg-[var(--bg-surface-2)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105"
               >
                 Quay lại
               </button>
@@ -350,7 +350,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                 <button
                   type="button"
                   onClick={onEnterLiveReview}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-violet-500/40 bg-violet-500/14 px-3.5 py-2 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-200"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-violet-500/15 px-3.5 py-2 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-200"
                 >
                   <Eye className="h-3.5 w-3.5" />
                   <span>Vào review trước (AI đang chạy nền)</span>
@@ -367,7 +367,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                   <button
                     type="button"
                     onClick={() => setConfirmingCancel(false)}
-                    className="rounded-xl border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    className="rounded-xl bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
                   >
                     Giữ lại
                   </button>
@@ -377,7 +377,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                       setConfirmingCancel(false);
                       onCancel();
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/50 bg-rose-500/20 px-3.5 py-1.5 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-500/30 dark:text-rose-200"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500/22 px-3.5 py-1.5 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-500/32 dark:text-rose-200"
                   >
                     <XCircle className="h-3.5 w-3.5" />
                     Xác nhận hủy?
@@ -387,7 +387,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmingCancel(true)}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-rose-500/12 px-3.5 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-500/22 dark:text-rose-300"
                 >
                   <XCircle className="h-3.5 w-3.5" />
                   Hủy phiên
@@ -406,7 +406,7 @@ const StatBox: React.FC<{ label: string; value: number | string; tone: string }>
   value,
   tone
 }) => (
-  <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/55 px-3.5 py-2.5">
+  <div className="rounded-xl bg-[var(--bg-canvas)]/60 px-3.5 py-2.5">
     <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
       {label}
     </div>

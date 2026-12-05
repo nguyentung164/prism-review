@@ -151,36 +151,31 @@ export const SEVERITY_META: Record<
 > = {
   critical: {
     label: 'Nghiêm trọng',
-    badgeClass:
-      'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+    badgeClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
     dotClass: 'bg-rose-500 dark:shadow-[0_0_8px_rgba(244,63,94,0.7)]',
     order: 0
   },
   high: {
     label: 'Cao',
-    badgeClass:
-      'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+    badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
     dotClass: 'bg-amber-500 dark:shadow-[0_0_8px_rgba(245,158,11,0.65)]',
     order: 1
   },
   medium: {
     label: 'Trung bình',
-    badgeClass:
-      'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+    badgeClass: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
     dotClass: 'bg-violet-500 dark:bg-violet-400',
     order: 2
   },
   low: {
     label: 'Thấp',
-    badgeClass:
-      'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
+    badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
     dotClass: 'bg-sky-500 dark:bg-sky-400',
     order: 3
   },
   info: {
     label: 'Gợi ý',
-    badgeClass:
-      'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/25',
+    badgeClass: 'bg-slate-500/15 text-slate-700 dark:text-slate-300',
     dotClass: 'bg-slate-400',
     order: 4
   }
@@ -201,32 +196,27 @@ export const SOURCE_META: Record<
   'ast-100': {
     label: 'AST 100%',
     shortLabel: 'AST',
-    badgeClass:
-      'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+    badgeClass: 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
   },
   'repo-dna': {
     label: 'Repo DNA',
     shortLabel: 'DNA',
-    badgeClass:
-      'bg-amber-500/14 text-amber-700 dark:text-amber-300 border-amber-500/30'
+    badgeClass: 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
   },
   'claude-cli': {
     label: 'Claude Sub',
     shortLabel: 'Claude',
-    badgeClass:
-      'bg-orange-500/14 text-orange-700 dark:text-orange-300 border-orange-500/30'
+    badgeClass: 'bg-orange-500/14 text-orange-700 dark:text-orange-300'
   },
   'codex-cli': {
     label: 'Codex Sub',
     shortLabel: 'Codex',
-    badgeClass:
-      'bg-sky-500/14 text-sky-700 dark:text-sky-300 border-sky-500/30'
+    badgeClass: 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
   },
   human: {
     label: 'Bạn (Lead)',
     shortLabel: 'Lead',
-    badgeClass:
-      'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30'
+    badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
   }
 };
 
@@ -246,31 +236,31 @@ export const RISK_META: Record<
   critical: {
     label: 'Critical',
     dotClass: 'bg-rose-500 dark:shadow-[0_0_8px_rgba(244,63,94,0.75)]',
-    pillClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+    pillClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
     order: 0
   },
   high: {
     label: 'High',
     dotClass: 'bg-amber-500 dark:shadow-[0_0_7px_rgba(245,158,11,0.7)]',
-    pillClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+    pillClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
     order: 1
   },
   medium: {
     label: 'Medium',
     dotClass: 'bg-violet-500 dark:bg-violet-400',
-    pillClass: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+    pillClass: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
     order: 2
   },
   low: {
     label: 'Low',
     dotClass: 'bg-emerald-500 dark:bg-emerald-400',
-    pillClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+    pillClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
     order: 3
   },
   noise: {
     label: 'Nhiễu',
     dotClass: 'bg-slate-400',
-    pillClass: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/25',
+    pillClass: 'bg-slate-500/15 text-slate-700 dark:text-slate-300',
     order: 4
   }
 };
@@ -324,21 +314,21 @@ export function rolePillColor(role: AngularFileRole): string {
     case 'component-ts':
     case 'service':
     case 'state':
-      return 'bg-sky-500/14 text-sky-700 dark:text-sky-300 border-sky-500/25';
+      return 'bg-sky-500/14 text-sky-700 dark:text-sky-300';
     case 'component-html':
-      return 'bg-orange-500/14 text-orange-700 dark:text-orange-300 border-orange-500/25';
+      return 'bg-orange-500/14 text-orange-700 dark:text-orange-300';
     case 'component-scss':
-      return 'bg-pink-500/14 text-pink-700 dark:text-pink-300 border-pink-500/25';
+      return 'bg-pink-500/14 text-pink-700 dark:text-pink-300';
     case 'constant':
-      return 'bg-amber-500/14 text-amber-700 dark:text-amber-300 border-amber-500/25';
+      return 'bg-amber-500/14 text-amber-700 dark:text-amber-300';
     case 'guard':
     case 'interceptor':
     case 'route':
-      return 'bg-violet-500/14 text-violet-700 dark:text-violet-300 border-violet-500/25';
+      return 'bg-violet-500/14 text-violet-700 dark:text-violet-300';
     case 'spec':
-      return 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300 border-emerald-500/25';
+      return 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300';
     default:
-      return 'bg-slate-500/12 text-slate-700 dark:text-slate-300 border-slate-500/20';
+      return 'bg-slate-500/12 text-slate-700 dark:text-slate-300';
   }
 }
 
@@ -454,25 +444,25 @@ export const SUPPRESSION_SCOPE_META: Record<
   line: {
     label: 'Dòng này',
     shortLabel: 'Dòng',
-    badgeClass: 'bg-sky-500/14 text-sky-700 dark:text-sky-300 border-sky-500/25',
+    badgeClass: 'bg-sky-500/14 text-sky-700 dark:text-sky-300',
     description: 'Chỉ bỏ qua đúng đoạn code/dòng này'
   },
   file: {
     label: 'File này',
     shortLabel: 'File',
-    badgeClass: 'bg-violet-500/14 text-violet-700 dark:text-violet-300 border-violet-500/25',
+    badgeClass: 'bg-violet-500/14 text-violet-700 dark:text-violet-300',
     description: 'Bỏ qua rule này trên toàn bộ file hiện tại'
   },
   folder: {
     label: 'Thư mục này',
     shortLabel: 'Thư mục',
-    badgeClass: 'bg-amber-500/14 text-amber-700 dark:text-amber-300 border-amber-500/25',
+    badgeClass: 'bg-amber-500/14 text-amber-700 dark:text-amber-300',
     description: 'Bỏ qua rule này cho toàn bộ thư mục chứa file'
   },
   repo: {
     label: 'Toàn repo',
     shortLabel: 'Toàn repo',
-    badgeClass: 'bg-rose-500/14 text-rose-700 dark:text-rose-300 border-rose-500/25',
+    badgeClass: 'bg-rose-500/14 text-rose-700 dark:text-rose-300',
     description: 'Bỏ qua rule này trên toàn dự án'
   }
 };

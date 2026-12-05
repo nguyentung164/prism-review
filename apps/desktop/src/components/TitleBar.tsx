@@ -147,7 +147,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     return (
       <header
         data-tauri-drag-region
-        className={`prism-glass relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] pr-3 select-none ${
+        className={`prism-glass relative z-30 flex h-11 shrink-0 items-center justify-between pr-3 select-none ${
           inTauri ? 'pl-[82px]' : 'pl-3.5'
         }`}
       >
@@ -175,7 +175,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 {activeRun.repoName}
               </span>
               <span className="shrink-0 text-[var(--text-muted)]/60">/</span>
-              <div className="flex min-w-0 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 px-2 py-0.5 text-xs">
+              <div className="flex min-w-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-xs shadow-xs">
                 <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
                 {activeRun.pr.number ? (
                   <span className="shrink-0 font-mono text-[11px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
@@ -196,7 +196,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   disabled={rescanning}
                   onClick={onRescanRun}
                   title="Quét lại PR (Incremental Re-Review — giữ nguyên trạng thái đã bỏ qua & so sánh delta)"
-                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3 w-3 ${rescanning ? 'animate-spin' : ''}`} />
                   <span className="hidden lg:inline">Quét lại</span>
@@ -208,7 +208,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   type="button"
                   onClick={onShowScanProgress}
                   title="AI đang tiếp tục chạy nền và tự động đổ thêm kết quả vào Cockpit"
-                  className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border border-violet-500/35 bg-violet-500/12 px-2.5 text-[11px] font-medium text-violet-700 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
+                  className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 text-[11px] font-medium text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
                 >
                   <Loader2 className="h-3 w-3 animate-spin" />
                   <span className="whitespace-nowrap font-mono tabular-nums">
@@ -230,7 +230,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             <button
               type="button"
               onClick={() => setProviderOpen((v) => !v)}
-              className="flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-2)]"
+              className="flex h-7 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-2)]"
               title="Chọn động cơ phân tích mặc định"
             >
               <span
@@ -301,7 +301,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           <button
             type="button"
             onClick={onOpenRuleStudio}
-            className="flex h-7 items-center gap-1.5 rounded-lg border border-transparent px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="flex h-7 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
             title="Quản lý & biên dịch Rule từ tiếng Việt"
           >
             <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
@@ -312,7 +312,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           <button
             type="button"
             onClick={onOpenCommandPalette}
-            className="flex h-7 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            className="flex h-7 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
             title="Mở bảng lệnh nhanh (⌘K) hoặc tìm trong Code Diff (⌘⇧F)"
           >
             <Command className="h-3 w-3" />
@@ -323,7 +323,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           <button
             type="button"
             onClick={onOpenShortcutsHelp}
-            className="flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             title="Phím tắt & Giải thích thuật ngữ (Phím ?)"
           >
             <HelpCircle className="h-3.5 w-3.5" />
@@ -333,8 +333,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           <button
             type="button"
             onClick={onToggleTheme}
-            className="flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title={theme === 'dark' ? 'Chuyển sang Apple Daylight Light' : 'Chuyển sang macOS Obsidian Dark'}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            title={theme === 'dark' ? 'Chuyển sang Apple Porcelain Light' : 'Chuyển sang Obsidian Dark'}
           >
             {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
           </button>
@@ -345,10 +345,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               <button
                 type="button"
                 onClick={onToggleSidebar}
-                className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
                   showSidebar
-                    ? 'border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300'
-                    : 'border-transparent text-[var(--text-secondary)] hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
                 title={showSidebar ? 'Ẩn danh sách Unit bên trái (phím [)' : 'Mở danh sách Unit bên trái (phím [)'}
               >
@@ -357,10 +357,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               <button
                 type="button"
                 onClick={onToggleInspector}
-                className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
                   showInspector
-                    ? 'border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300'
-                    : 'border-transparent text-[var(--text-secondary)] hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
                 title={showInspector ? 'Thu gọn thanh Inspector bên phải (phím ])' : 'Mở thanh Inspector bên phải (phím ])'}
               >

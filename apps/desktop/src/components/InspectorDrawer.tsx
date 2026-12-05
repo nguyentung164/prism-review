@@ -123,10 +123,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     return (
       <aside
         style={{ width }}
-        className="flex shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-elevated)]"
+        className="flex shrink-0 flex-col bg-[var(--bg-elevated)]"
       >
         {/* Contextual Mini-Tabs (Aligned cleanly with DiffWorkspace header) */}
-        <div className="grid shrink-0 grid-cols-4 gap-1 border-b border-[var(--border-hairline)] px-2 py-2">
+        <div className="grid shrink-0 grid-cols-4 gap-1 px-2 py-2">
           {tabs.map((tab) => {
             const isActive = activeTab === tab.id;
             return (
@@ -135,10 +135,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
                 type="button"
                 title={tab.tooltip}
                 onClick={() => onChangeTab(tab.id)}
-                className={`flex flex-col items-center justify-center gap-1 rounded-lg border px-1 py-1.5 text-[10px] font-medium transition-all ${
+                className={`flex flex-col items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[10px] font-medium transition-all ${
                   isActive
-                    ? 'border-violet-500/40 bg-[var(--bg-active)] text-[var(--text-primary)]'
-                    : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                 }`}
               >
                 <div className="flex items-center gap-1">
@@ -305,7 +305,7 @@ const DriftPanel: React.FC<{
 
             {/* Sleek Hover Rows for Outlier Files (First 4 + Show More toggle) */}
             {metric.outlierFiles.length > 0 && (
-              <div className="mt-2.5 border-t border-[var(--border-hairline)] pt-2">
+              <div className="mt-2.5 pt-1.5">
                 <div className="mb-1 text-[10px] font-medium text-amber-700 dark:text-amber-300">
                   File lệch chuẩn ({metric.outlierFiles.length}):
                 </div>
@@ -433,7 +433,7 @@ const RepoDnaPanel: React.FC<{
                     onJumpToFile(dup.newFilePath);
                   }
                 }}
-                className="prism-card group flex cursor-pointer flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:border-amber-500/40"
+                className="prism-card group flex cursor-pointer flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:bg-[var(--bg-surface-2)]/75"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-mono text-xs font-semibold text-amber-700 dark:text-amber-300">
@@ -483,7 +483,7 @@ const RepoDnaPanel: React.FC<{
 };
 
 const GoldenPill: React.FC<{ label: string; value: string }> = ({ label, value }) => (
-  <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/70 px-2 py-0.5 text-[10px]">
+  <span className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface-2)]/80 px-2 py-0.5 text-[10px]">
     <span className="text-[var(--text-muted)]">{label}:</span>
     <span className="font-mono font-semibold text-violet-700 dark:text-violet-300">{value}</span>
   </span>
@@ -501,10 +501,10 @@ const BlastRadiusPanel: React.FC<{
 }> = ({ unit, compilerCheck, externalCallers, internalCallers, onJumpToFile, onPeekFile }) => {
   const compilerBanner = compilerCheck?.ran ? (
     <div
-      className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px] font-semibold ${
+      className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px] font-semibold ${
         compilerCheck.brokenExternalCallers > 0
-          ? 'border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300'
-          : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+          ? 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
+          : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
       }`}
     >
       <span className="inline-flex items-center gap-1.5">
@@ -591,15 +591,15 @@ const BlastRadiusPanel: React.FC<{
                 onClick={() =>
                   onPeekFile(c.filePath, c.line, c.symbol, `Caller ngoài PR của ${unit.name}`)
                 }
-                className={`prism-card group w-full rounded-xl p-2.5 text-left transition-all hover:bg-[var(--bg-hover)] ${
+                className={`group w-full rounded-xl p-2.5 text-left transition-all ${
                   c.compilerBroken
-                    ? 'border-rose-500/55 bg-rose-500/[0.06] hover:border-rose-500/80'
-                    : 'border-rose-500/25 hover:border-rose-500/50'
+                    ? 'bg-rose-500/12 hover:bg-rose-500/18'
+                    : 'prism-card hover:bg-[var(--bg-surface-2)]/70'
                 }`}
               >
                 {c.compilerBroken && (
                   <div className="mb-1.5 flex flex-col gap-1">
-                    <span className="inline-flex w-fit items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/18 px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wide text-rose-700 dark:text-rose-200">
+                    <span className="inline-flex w-fit items-center gap-1 rounded-md bg-rose-500/18 px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wide text-rose-700 dark:text-rose-200">
                       <AlertTriangle className="h-2.5 w-2.5" />
                       LỖI COMPILE{c.compilerCode ? ` · ${c.compilerCode}` : ''}
                     </span>
@@ -654,7 +654,7 @@ const BlastRadiusPanel: React.FC<{
                 key={`${c.filePath}-${c.line}-${idx}`}
                 type="button"
                 onClick={() => onJumpToFile(c.filePath, undefined, c.line)}
-                className="group flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/50 px-2.5 py-1.5 text-left font-mono text-[11px] transition-colors hover:border-violet-500/35 hover:bg-[var(--bg-hover)]"
+                className="group flex w-full items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)]/80 px-2.5 py-1.5 text-left font-mono text-[11px] transition-colors hover:bg-[var(--bg-surface)]"
                 title={c.filePath}
               >
                 <span
@@ -701,7 +701,7 @@ const AcceptedQueuePanel: React.FC<{
           <button
             type="button"
             onClick={() => onOpenExport('github')}
-            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-violet-500/35 bg-violet-500/12 py-2 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-violet-500/15 py-2 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
           >
             <Send className="h-3 w-3" />
             Đẩy GitHub ({accepted.length})
@@ -709,7 +709,7 @@ const AcceptedQueuePanel: React.FC<{
           <button
             type="button"
             onClick={() => onOpenExport('prompt')}
-            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-2)] py-2 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-surface)] py-2 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-2)]"
           >
             <Sparkles className="h-3 w-3 text-violet-700 dark:text-violet-300" />
             Fix Prompt
@@ -723,7 +723,7 @@ const AcceptedQueuePanel: React.FC<{
             return (
               <div
                 key={f.id}
-                className="prism-card group rounded-xl p-2.5 transition-colors hover:border-[var(--border-strong)]"
+                className="prism-card group rounded-xl p-2.5 transition-colors hover:bg-[var(--bg-surface-2)]/70"
               >
                 <div className="flex items-start justify-between gap-2">
                   <button
@@ -741,7 +741,7 @@ const AcceptedQueuePanel: React.FC<{
                         <span className="shrink-0">:{f.line}</span>
                       </span>
                       <span
-                        className={`shrink-0 whitespace-nowrap rounded border px-1 py-0 font-mono text-[9px] font-medium ${src.badgeClass}`}
+                        className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0 font-mono text-[9px] font-medium ${src.badgeClass}`}
                       >
                         {src.shortLabel}
                       </span>
@@ -788,7 +788,7 @@ const EmptyInspector: React.FC<{
   title: string;
   sub: string;
 }> = ({ icon, title, sub }) => (
-  <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-canvas)]/40 px-4 py-10 text-center">
+  <div className="flex flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 px-4 py-10 text-center">
     {icon}
     <div className="mt-2.5 text-xs font-semibold text-[var(--text-primary)]">{title}</div>
     <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">{sub}</p>

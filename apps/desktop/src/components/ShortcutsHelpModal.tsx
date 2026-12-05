@@ -65,7 +65,7 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({ open, on
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
+        <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300">
               <HelpCircle className="h-4 w-4" />
@@ -96,18 +96,18 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({ open, on
               <Keyboard className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
               <span>Phím tắt tăng tốc</span>
             </div>
-            <div className="flex flex-col divide-y divide-[var(--border-hairline)] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50">
+            <div className="flex flex-col gap-0.5 rounded-xl bg-[var(--bg-canvas)]/55 p-1.5">
               {SHORTCUTS.map((sc, idx) => (
                 <div
                   key={idx}
-                  className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                  className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-xs transition-colors hover:bg-[var(--bg-hover)]"
                 >
                   <span className="text-[var(--text-secondary)]">{sc.label}</span>
                   <div className="flex shrink-0 items-center gap-1">
                     {sc.keys.map((k, kIdx) => (
                       <kbd
                         key={kIdx}
-                        className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)]"
+                        className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)]"
                       >
                         {k}
                       </kbd>
@@ -128,7 +128,7 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({ open, on
               {GLOSSARY.map((item) => (
                 <div
                   key={item.term}
-                  className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50 px-3 py-2.5"
+                  className="rounded-xl bg-[var(--bg-canvas)]/55 px-3 py-2.5"
                 >
                   <div className="text-xs font-semibold text-[var(--text-primary)]">
                     {item.term}

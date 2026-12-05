@@ -256,7 +256,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
       <div className="mx-auto flex max-w-5xl flex-col gap-6 pb-10">
         {/* Offline Engine Warning */}
         {engineOffline && (
-          <div className="flex items-center justify-between gap-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3">
+          <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-500/12 px-4 py-3">
             <div className="flex items-center gap-3">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
               <div className="text-xs">
@@ -271,7 +271,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             <button
               type="button"
               onClick={onRetryHealth}
-              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-200"
+              className="flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-500/18 px-3 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-500/26 dark:text-amber-200"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Thử lại
@@ -281,7 +281,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
         {/* Hero Header */}
         <section className="flex flex-col items-center pt-2 text-center">
-          <div className="mb-4 flex items-center justify-center rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/80 p-3 shadow-[0_0_40px_-10px_rgba(139,92,246,0.4)]">
+          <div className="mb-4 flex items-center justify-center rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[0_6px_32px_-8px_rgba(139,92,246,0.38)]">
             <PrismLogoMark size={34} />
           </div>
           <h1 className="text-3xl font-bold tracking-tight text-[var(--text-primary)] dark:bg-gradient-to-b dark:from-[var(--text-primary)] dark:to-[var(--text-secondary)] dark:bg-clip-text dark:text-transparent sm:text-4xl">
@@ -337,14 +337,14 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     <X className="h-3.5 w-3.5" />
                   </button>
                 </div>
-                <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-code)] px-2.5 py-2">
+                <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-code)] px-2.5 py-2">
                   <code className="truncate font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
                     {CLI_SETUP_COMMANDS[setupPopover].command}
                   </code>
                   <button
                     type="button"
                     onClick={() => void handleCopyCliCmd(CLI_SETUP_COMMANDS[setupPopover].command)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
                   >
                     {copiedCmd ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
                     Copy
@@ -358,7 +358,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           </div>
 
           {/* Inline Provider Segmented Selector */}
-          <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/90 p-1 shadow-sm">
+          <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-1 rounded-xl bg-[var(--bg-surface)] p-1 shadow-[var(--shadow-card)]">
             {LAUNCHPAD_PROVIDERS.map((p) => {
               const meta = PROVIDER_META[p];
               const ready = isProviderReady(p);
@@ -374,7 +374,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     !ready
                       ? 'cursor-not-allowed text-[var(--text-muted)]/60'
                       : selected
-                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-sm ring-1 ring-violet-500/35'
+                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-sm'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                   }`}
                 >
@@ -392,11 +392,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
         </section>
 
         {/* Big Prominent Demo CTA Card */}
-        <section className="relative overflow-hidden rounded-2xl border border-violet-500/30 bg-gradient-to-br from-violet-500/[0.11] via-[var(--bg-surface)] to-cyan-500/[0.08] p-5 shadow-[0_16px_48px_-20px_rgba(124,58,237,0.35)]">
+        <section className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-violet-500/[0.12] via-[var(--bg-surface)] to-cyan-500/[0.09] p-5 shadow-[0_16px_48px_-18px_rgba(124,58,237,0.32)]">
           <div className="pointer-events-none absolute -right-12 -top-12 h-44 w-44 rounded-full bg-violet-500/15 blur-3xl" />
           <div className="relative flex flex-col justify-between gap-5 lg:flex-row lg:items-center">
             <div className="max-w-xl">
-              <div className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
                 <Sparkles className="h-3 w-3" />
                 Trải nghiệm ngay trong 3 giây · Không cần cấu hình
               </div>
@@ -445,7 +445,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   type="button"
                   disabled={scanningDna}
                   onClick={() => onScanDna(repoPath)}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
                 >
                   {scanningDna ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-700 dark:text-violet-300" />
@@ -462,7 +462,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               <button
                 type="button"
                 onClick={() => void handleBrowseFolder()}
-                className="flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-2)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                className="flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:brightness-105"
                 title="Chọn thư mục bằng macOS Finder"
               >
                 <FolderOpen className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
@@ -477,19 +477,19 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   if (browseHint) setBrowseHint(null);
                 }}
                 placeholder="/Users/you/projects/angular-app"
-                className="min-w-0 flex-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                className="min-w-0 flex-1 rounded-xl bg-[var(--bg-surface-2)]/75 px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={loadingRepo || !pathInput.trim() || engineOffline}
-                className="shrink-0 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-2)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                className="shrink-0 rounded-xl bg-[var(--bg-surface-2)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105 disabled:opacity-45"
               >
                 {loadingRepo ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Nạp'}
               </button>
             </form>
 
             {browseHint && (
-              <div className="mt-2 rounded-lg border border-sky-500/25 bg-sky-500/10 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-300">
+              <div className="mt-2 rounded-lg bg-sky-500/12 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-300">
                 {browseHint}
               </div>
             )}
@@ -509,10 +509,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         setPathInput(rp);
                         onLoadRepo(rp);
                       }}
-                      className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                      className={`rounded-md px-2 py-0.5 font-mono text-[11px] transition-colors ${
                         active
-                          ? 'border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300'
-                          : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                          ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                          : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
                       }`}
                       title={rp}
                     >
@@ -524,7 +524,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             )}
 
             {repoError && (
-              <div className="mt-3 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              <div className="mt-3 rounded-lg bg-rose-500/12 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
                 {repoError}
               </div>
             )}
@@ -532,15 +532,15 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             {/* Loaded Repo PRs & Branches */}
             {repoInfo ? (
               <div className="mt-4 flex flex-1 flex-col">
-                <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-2.5">
-                  <div className="flex items-center gap-2">
+                <div className="flex items-center justify-between pb-2.5">
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => setSourceTab('prs')}
                       className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                         sourceTab === 'prs'
                           ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                          : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                       }`}
                     >
                       <GitPullRequest className="h-3.5 w-3.5" />
@@ -555,7 +555,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                         sourceTab === 'branches'
                           ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                          : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                       }`}
                     >
                       <GitBranch className="h-3.5 w-3.5" />
@@ -564,7 +564,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   </div>
 
                   {repoInfo.hasDna && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                       <CheckCircle2 className="h-3 w-3" />
                       Repo DNA sẵn sàng
                     </span>
@@ -573,7 +573,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
                 {sourceTab === 'prs' ? (
                   repoInfo.prs.length > 0 ? (
-                    <div className="mt-2.5 flex flex-col gap-2">
+                    <div className="mt-2 flex flex-col gap-2">
                       {/* PR Search Input */}
                       <div className="relative">
                         <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -582,7 +582,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                           value={prSearch}
                           onChange={(e) => setPrSearch(e.target.value)}
                           placeholder="Tìm theo #PR, tiêu đề, tác giả, nhánh..."
-                          className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                          className="w-full rounded-lg bg-[var(--bg-surface-2)]/75 py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
                         />
                         {prSearch.length > 0 && (
                           <button
@@ -608,10 +608,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                 key={pr.id}
                                 type="button"
                                 onClick={() => setSelectedPr(pr)}
-                                className={`flex items-start justify-between gap-3 rounded-xl border p-3 text-left transition-all ${
+                                className={`flex items-start justify-between gap-3 rounded-xl p-3 text-left transition-all ${
                                   isSelected
-                                    ? 'border-violet-500/45 bg-[var(--bg-active)]'
-                                    : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50 hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'
+                                    ? 'bg-[var(--bg-active)]'
+                                    : 'bg-[var(--bg-surface-2)]/55 hover:bg-[var(--bg-surface-2)]'
                                 }`}
                               >
                                 <div className="min-w-0 flex-1">
@@ -657,7 +657,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <div className="mt-4 rounded-xl border border-dashed border-[var(--border-hairline)] p-5 text-center text-xs text-[var(--text-muted)]">
+                    <div className="mt-4 rounded-xl bg-[var(--bg-surface-2)]/55 p-5 text-center text-xs text-[var(--text-muted)]">
                       Không tìm thấy GitHub PR đang mở. Bạn có thể chuyển sang tab{' '}
                       <button
                         type="button"
@@ -678,7 +678,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       <select
                         value={baseBranch}
                         onChange={(e) => setBaseBranch(e.target.value)}
-                        className="mt-1 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-violet-500/60 focus:outline-none"
+                        className="mt-1 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:brightness-105 focus:outline-none"
                       >
                         {repoInfo.branches.map((b) => (
                           <option key={b} value={b}>
@@ -694,7 +694,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       <select
                         value={headBranch}
                         onChange={(e) => setHeadBranch(e.target.value)}
-                        className="mt-1 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-violet-500/60 focus:outline-none"
+                        className="mt-1 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:brightness-105 focus:outline-none"
                       >
                         {repoInfo.branches.map((b) => (
                           <option key={b} value={b}>
@@ -707,7 +707,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
 
                 {/* Start Review Action Bar */}
-                <div className="mt-4 flex items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3.5">
+                <div className="mt-4 flex items-center justify-between gap-3 pt-2">
                   <div className="text-[11px] text-[var(--text-muted)]">
                     Động cơ:{' '}
                     <span className="font-medium text-[var(--text-primary)]">
@@ -750,7 +750,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-canvas)]/35 px-4 py-8 text-center">
+              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 px-4 py-8 text-center">
                 <FolderOpen className="h-7 w-7 text-[var(--text-muted)]/60" />
                 <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
                   Chưa chọn thư mục repository
@@ -772,13 +772,13 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 </h3>
               </div>
               {repoPath ? (
-                <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[10.5px]">
+                <div className="inline-flex rounded-lg bg-[var(--bg-surface-2)] p-0.5 text-[10.5px]">
                   <button
                     type="button"
                     onClick={() => setRunScope('all')}
                     className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
                       runScope === 'all'
-                        ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                         : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                     }`}
                   >
@@ -789,7 +789,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     onClick={() => setRunScope('repo')}
                     className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
                       runScope === 'repo'
-                        ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                         : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                     }`}
                   >
@@ -811,7 +811,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   value={runSearch}
                   onChange={(e) => setRunSearch(e.target.value)}
                   placeholder="Tìm lịch sử theo repo, #PR, tiêu đề..."
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                  className="w-full rounded-lg bg-[var(--bg-surface-2)]/75 py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
                 />
                 {runSearch.length > 0 && (
                   <button
@@ -826,7 +826,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             )}
 
             {recentRuns.length === 0 ? (
-              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-canvas)]/35 p-6 text-center">
+              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
                 <Sparkles className="h-6 w-6 text-[var(--text-muted)]/60" />
                 <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
                   Chưa có lịch sử review
@@ -836,7 +836,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 </p>
               </div>
             ) : filteredRuns.length === 0 ? (
-              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-canvas)]/35 p-6 text-center">
+              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
                 <p className="text-xs font-medium text-[var(--text-secondary)]">
                   Không có phiên review khớp bộ lọc
                 </p>
@@ -876,7 +876,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                           onOpenRun(run.id);
                         }
                       }}
-                      className="group flex cursor-pointer items-center gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50 p-3 transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                      className="group flex cursor-pointer items-center gap-3 rounded-xl bg-[var(--bg-surface-2)]/55 p-3 transition-all hover:bg-[var(--bg-surface-2)]"
                     >
                       {/* Mini SVG Health Ring */}
                       <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
@@ -888,7 +888,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                             fill="none"
                             stroke="currentColor"
                             strokeWidth="3"
-                            className="text-[var(--border-hairline)]"
+                            className="text-[var(--bg-surface)]"
                           />
                           <circle
                             cx="18"
@@ -942,7 +942,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                               e.stopPropagation();
                               onResumeRun(run);
                             }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                            className="inline-flex items-center gap-1 rounded-lg bg-amber-500/16 px-2 py-1 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
                           >
                             <RotateCcw className="h-3 w-3" />
                             Tiếp tục
@@ -998,11 +998,11 @@ const EnvPill: React.FC<{
   sub?: string;
   onClick?: () => void;
 }> = ({ icon, label, ready, sub, onClick }) => {
-  const cls = `inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+  const cls = `inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
     ready
-      ? 'border-emerald-500/25 bg-emerald-500/[0.08] text-[var(--text-primary)]'
-      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 text-[var(--text-muted)]'
-  } ${onClick ? 'cursor-pointer hover:border-violet-500/40 hover:bg-[var(--bg-surface-2)]' : ''}`;
+      ? 'bg-emerald-500/12 text-[var(--text-primary)]'
+      : 'bg-[var(--bg-surface)] text-[var(--text-muted)]'
+  } ${onClick ? 'cursor-pointer hover:bg-[var(--bg-surface-2)]' : ''}`;
 
   const content = (
     <>

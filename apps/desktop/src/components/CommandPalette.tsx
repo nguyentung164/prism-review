@@ -355,16 +355,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         onKeyDown={handleKeyDown}
       >
         {/* Mode Switcher + Search Input */}
-        <div className="flex flex-col border-b border-[var(--border-hairline)]">
+        <div className="flex flex-col bg-[var(--bg-elevated)]/55">
           {run && (
-            <div className="flex items-center justify-between border-b border-[var(--border-hairline)]/60 bg-[var(--bg-canvas)]/45 px-3.5 py-1.5">
-              <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+            <div className="flex items-center justify-between bg-[var(--bg-canvas)]/45 px-3.5 py-1.5">
+              <div className="inline-flex rounded-lg bg-[var(--bg-surface-2)] p-0.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setMode('all')}
                   className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
                     mode === 'all'
-                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                   }`}
                 >
@@ -375,7 +375,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   onClick={() => setMode('diff')}
                   className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-medium transition-colors ${
                     mode === 'diff'
-                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                   }`}
                 >
@@ -403,7 +403,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               }
               className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
-            <kbd className="rounded border border-[var(--border-hairline)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
               ESC
             </kbd>
           </div>
@@ -478,7 +478,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]/55 px-4 py-2 text-[10px] text-[var(--text-muted)]">
+        <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-4 py-2 text-[10px] text-[var(--text-muted)]">
           <span>↑↓ di chuyển · Enter để nhảy tới · Tab đổi chế độ</span>
           <span className="font-mono">PrismReview {mode === 'diff' ? '⌘⇧F' : '⌘K'}</span>
         </div>

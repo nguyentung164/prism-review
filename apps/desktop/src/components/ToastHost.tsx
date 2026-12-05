@@ -53,7 +53,7 @@ export const ToastHost: React.FC<ToastHostProps> = React.memo(({ toasts, onDismi
                     toast.action?.onClick();
                     onDismiss(toast.id);
                   }}
-                  className="inline-flex items-center gap-1 rounded-md border border-violet-500/35 bg-violet-500/12 px-2 py-0.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
+                  className="inline-flex items-center gap-1 rounded-md bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
                 >
                   <RotateCcw className="h-3 w-3" />
                   {toast.action.label}

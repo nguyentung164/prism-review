@@ -432,7 +432,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
+        <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300">
               <BookOpenCheck className="h-4 w-4" />
@@ -456,7 +456,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex items-center gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/45 px-5 py-2">
+        <div className="flex items-center gap-1 bg-[var(--bg-elevated)]/45 px-5 py-2">
           <TabBtn
             active={tab === 'compile'}
             onClick={() => setTab('compile')}
@@ -484,7 +484,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
           {tab === 'compile' && (
             <div className="flex flex-col gap-4">
               {isEditingExisting && draftRule ? (
-                <div className="flex items-center justify-between gap-2 rounded-xl border border-violet-500/30 bg-violet-500/[0.08] px-3.5 py-2 text-xs">
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-violet-500/12 px-3.5 py-2 text-xs">
                   <div className="flex items-center gap-2 text-[var(--text-primary)]">
                     <Pencil className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
                     <span>
@@ -499,7 +499,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       setIsEditingExisting(false);
                       setDryRunResult(null);
                     }}
-                    className="rounded-md px-2 py-0.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/15 dark:text-violet-300"
+                    className="rounded-md bg-violet-500/12 px-2 py-0.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
                   >
                     Tạo Rule mới
                   </button>
@@ -515,7 +515,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       value={naturalText}
                       onChange={(e) => setNaturalText(e.target.value)}
                       placeholder='Ví dụ: "Mọi service gọi API phải kế thừa BaseApiService và không inject HttpClient trực tiếp"'
-                      className="mt-2 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                      className="mt-2 w-full rounded-xl bg-[var(--bg-surface-2)]/75 p-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
                     />
 
                     {/* Quick example chips */}
@@ -526,7 +526,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           key={ex}
                           type="button"
                           onClick={() => setNaturalText(ex)}
-                          className="max-w-xs truncate rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors hover:border-violet-500/40 hover:text-[var(--text-primary)]"
+                          className="max-w-xs truncate rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
                         >
                           {ex}
                         </button>
@@ -543,7 +543,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       value={sampleCode}
                       onChange={(e) => setSampleCode(e.target.value)}
                       placeholder="Dán 1 đoạn code mẫu để compiler sinh regex/AST chính xác hơn..."
-                      className="mt-1.5 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                      className="mt-1.5 w-full rounded-xl bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                     />
                   </div>
 
@@ -562,10 +562,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           key={id}
                           type="button"
                           onClick={() => setCompiler(id)}
-                          className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                          className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                             compiler === id
-                              ? 'border-violet-500/45 bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                              : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                              : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                           }`}
                         >
                           {label}
@@ -592,7 +592,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
               {/* Compiled / Edited Rule Preview + Testbench + Dry-Run */}
               {draftRule && effectivePreviewRule && (
-                <div className="prism-card animate-fade-slide-up flex flex-col gap-3.5 rounded-xl border-violet-500/35 p-4">
+                <div className="prism-card animate-fade-slide-up flex flex-col gap-3.5 rounded-xl p-4">
                   {/* Rule Header + Primary Actions */}
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
@@ -605,12 +605,12 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           {draftRule.engine}
                         </span>
                         <span
-                          className={`rounded border px-1.5 py-0 text-[10px] font-semibold ${SEVERITY_META[draftRule.severity].badgeClass}`}
+                          className={`rounded px-1.5 py-0 text-[10px] font-semibold ${SEVERITY_META[draftRule.severity].badgeClass}`}
                         >
                           {SEVERITY_META[draftRule.severity].label}
                         </span>
                         {draftRule.mode === 'shadow' && (
-                          <span className="rounded border border-dashed border-amber-500/45 bg-amber-500/10 px-1.5 py-0 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                          <span className="rounded bg-amber-500/14 px-1.5 py-0 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
                             Shadow Mode
                           </span>
                         )}
@@ -625,7 +625,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         type="button"
                         disabled={dryRunning}
                         onClick={handleManualDryRun}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/12 px-3 py-1.5 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 disabled:opacity-50 dark:text-violet-300"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 disabled:opacity-50 dark:text-violet-300"
                       >
                         {dryRunning ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -667,7 +667,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         value={globsInput}
                         onChange={(e) => setGlobsInput(e.target.value)}
                         placeholder="**/*.ts, **/*.html"
-                        className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                        className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
                     </div>
                     <div>
@@ -679,7 +679,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         value={excludeGlobsInput}
                         onChange={(e) => setExcludeGlobsInput(e.target.value)}
                         placeholder="**/*.spec.ts, src/legacy/**"
-                        className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                        className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
                     </div>
                   </div>
@@ -695,7 +695,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         value={patternInput}
                         onChange={(e) => setPatternInput(e.target.value)}
                         placeholder="Ví dụ: new\s+HttpClient\b"
-                        className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                        className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
                     </div>
                   )}
@@ -712,7 +712,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           value={allowedPathsInput}
                           onChange={(e) => setAllowedPathsInput(e.target.value)}
                           placeholder="src/app/shared/constants/**"
-                          className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                          className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                         />
                       </div>
                       <div>
@@ -724,14 +724,14 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           value={disallowedPathsInput}
                           onChange={(e) => setDisallowedPathsInput(e.target.value)}
                           placeholder="**/components/**"
-                          className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                          className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                         />
                       </div>
                     </div>
                   )}
 
                   {/* Shadow Mode Toggle Strip */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-3 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface-2)]/60 px-3 py-2">
                     <div className="flex items-center gap-2 text-xs">
                       <Eye className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
                       <div>
@@ -743,7 +743,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         </span>
                       </div>
                     </div>
-                    <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                    <div className="inline-flex rounded-lg bg-[var(--bg-surface)] p-0.5 text-[11px]">
                       <button
                         type="button"
                         onClick={() => setDraftRule({ ...draftRule, mode: 'enforce' })}
@@ -771,7 +771,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                   {/* 2 Compact Test Inputs: Must Match (Bad) & Must Not Match (Good) */}
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    <div className="rounded-lg border border-rose-500/25 bg-rose-500/[0.05] p-2.5">
+                    <div className="rounded-lg bg-rose-500/[0.08] p-2.5">
                       <label className="block text-[10.5px] font-semibold text-rose-700 dark:text-rose-400">
                         ✗ Mẫu phải bắt (Bad)
                       </label>
@@ -780,10 +780,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         value={badSampleInput}
                         onChange={(e) => setBadSampleInput(e.target.value)}
                         placeholder="Đoạn code sai mà rule BẮT BUỘC phải phát hiện..."
-                        className="mt-1.5 w-full rounded-md border border-rose-500/20 bg-[var(--bg-code)] p-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-rose-500/50 focus:outline-none"
+                        className="mt-1.5 w-full rounded-md bg-[var(--bg-code)] p-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
                     </div>
-                    <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.05] p-2.5">
+                    <div className="rounded-lg bg-emerald-500/[0.08] p-2.5">
                       <label className="block text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-400">
                         ✓ Mẫu không được bắt (Good)
                       </label>
@@ -792,14 +792,14 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         value={goodSampleInput}
                         onChange={(e) => setGoodSampleInput(e.target.value)}
                         placeholder="Đoạn code đúng mà rule KHÔNG được báo nhầm..."
-                        className="mt-1.5 w-full rounded-md border border-emerald-500/20 bg-[var(--bg-code)] p-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-emerald-500/50 focus:outline-none"
+                        className="mt-1.5 w-full rounded-md bg-[var(--bg-code)] p-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
                     </div>
                   </div>
 
                   {/* Dry-Run Results Strip */}
                   {(dryRunning || dryRunResult) && (
-                    <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/75 p-3">
+                    <div className="rounded-xl bg-[var(--bg-canvas)]/75 p-3">
                       {dryRunning ? (
                         <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
                           <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600 dark:text-violet-400" />
@@ -810,12 +810,12 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           <div className="flex flex-wrap items-center gap-2">
                             {/* ReDoS Safety Indicator */}
                             {dryRunResult.regexSafe ? (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/14 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                                 <ShieldCheck className="h-3 w-3" />
                                 ✓ Regex an toàn
                               </span>
                             ) : (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                              <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
                                 <ShieldAlert className="h-3 w-3" />
                                 Regex không an toàn (ReDoS)
                               </span>
@@ -824,10 +824,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             {/* Test Cases Pass/Fail Chip */}
                             {totalTests > 0 && (
                               <span
-                                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tabular-nums ${
+                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tabular-nums ${
                                   passedTests === totalTests
-                                    ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                                    : 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                                    ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
                                 }`}
                               >
                                 {passedTests === totalTests ? (
@@ -847,12 +847,12 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 type="button"
                                 disabled={dryRunResult.prMatches.length === 0}
                                 onClick={() => setPrMatchesExpanded((v) => !v)}
-                                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tabular-nums transition-colors ${
+                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tabular-nums transition-colors ${
                                   dryRunResult.prMatchCount > 20
-                                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                                    ? 'bg-rose-500/16 text-rose-700 hover:bg-rose-500/24 dark:text-rose-300'
                                     : dryRunResult.prMatchCount > 0
-                                      ? 'border-violet-500/35 bg-violet-500/12 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300'
-                                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                                      ? 'bg-violet-500/15 text-violet-700 hover:bg-violet-500/24 dark:text-violet-300'
+                                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
                                 }`}
                               >
                                 {dryRunResult.prMatches.length > 0 &&
@@ -864,7 +864,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 <span>Khớp {dryRunResult.prMatchCount} vị trí trên PR này</span>
                               </button>
                             ) : (
-                              <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+                              <span className="rounded-full bg-[var(--bg-surface)] px-2.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
                                 Mở một PR để xem Dry-Run trực tiếp trên diff
                               </span>
                             )}
@@ -872,7 +872,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                           {/* ReDoS Warning Detail */}
                           {!dryRunResult.regexSafe && dryRunResult.regexWarning && (
-                            <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
+                            <div className="flex items-start gap-2 rounded-lg bg-rose-500/12 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
                               <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                               <span>{dryRunResult.regexWarning}</span>
                             </div>
@@ -880,7 +880,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                           {/* Failed Test Samples Detail */}
                           {failedTests.length > 0 && (
-                            <div className="flex flex-col gap-1 rounded-lg border border-rose-500/30 bg-rose-500/[0.07] p-2 text-[11px]">
+                            <div className="flex flex-col gap-1 rounded-lg bg-rose-500/10 p-2 text-[11px]">
                               {failedTests.map((ft, idx) => (
                                 <div key={idx} className="flex items-start gap-1.5 text-rose-700 dark:text-rose-300">
                                   <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -901,7 +901,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                           {/* High-Noise / >20 PR Matches Alert Banner */}
                           {highNoiseWarning && (
-                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-500/12 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
                               <div className="flex items-start gap-2">
                                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                                 <span>
@@ -913,7 +913,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={handleToggleDraftMode}
-                                  className="shrink-0 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-200"
+                                  className="shrink-0 rounded-md bg-rose-500/18 px-2 py-0.5 text-[10.5px] font-semibold text-rose-700 hover:bg-rose-500/28 dark:text-rose-200"
                                 >
                                   Bật Shadow Mode
                                 </button>
@@ -923,12 +923,12 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                           {/* Expandable PR Matches Preview List */}
                           {prMatchesExpanded && dryRunResult.prMatches.length > 0 && (
-                            <div className="max-h-44 overflow-y-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-code)] p-2">
+                            <div className="max-h-44 overflow-y-auto rounded-lg bg-[var(--bg-code)] p-2">
                               <div className="flex flex-col gap-1.5">
                                 {dryRunResult.prMatches.map((m, idx) => (
                                   <div
                                     key={`${m.filePath}-${m.line}-${idx}`}
-                                    className="rounded-md border border-[var(--border-hairline)]/60 bg-[var(--bg-surface)]/70 px-2.5 py-1.5"
+                                    className="rounded-md bg-[var(--bg-surface)]/80 px-2.5 py-1.5"
                                   >
                                     <div className="font-mono text-[10px] font-semibold text-violet-700 dark:text-violet-300">
                                       {m.filePath}:{m.line}
@@ -951,7 +951,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                     <summary className="cursor-pointer text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]">
                       Xem cấu hình JSON đã biên dịch
                     </summary>
-                    <pre className="mt-2 max-h-44 overflow-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-code)] p-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                    <pre className="mt-2 max-h-44 overflow-auto rounded-lg bg-[var(--bg-code)] p-3 font-mono text-[11px] text-[var(--text-secondary)]">
                       {JSON.stringify(effectivePreviewRule, null, 2)}
                     </pre>
                   </details>
@@ -969,7 +969,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                   value={ruleSearch}
                   onChange={(e) => setRuleSearch(e.target.value)}
                   placeholder="Tìm rule theo tên, id hoặc mô tả..."
-                  className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-2 pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                  className="w-full rounded-xl bg-[var(--bg-surface-2)]/75 py-2 pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
                 />
               </div>
 
@@ -1002,7 +1002,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                               {rule.name}
                             </span>
                             <span
-                              className={`rounded border px-1.5 py-0 text-[10px] font-semibold ${sev.badgeClass}`}
+                              className={`rounded px-1.5 py-0 text-[10px] font-semibold ${sev.badgeClass}`}
                             >
                               {sev.label}
                             </span>
@@ -1017,14 +1017,14 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             {ruleStats && precisionPct !== null && (
                               <span
                                 title={`Đã chốt: ${ruleStats.accepted} · Bỏ qua: ${ruleStats.dismissed} · Báo sai (FP): ${ruleStats.falsePositives}`}
-                                className={`rounded-full border px-2 py-0 font-mono text-[10px] font-semibold tabular-nums ${
+                                className={`rounded-full px-2 py-0 font-mono text-[10px] font-semibold tabular-nums ${
                                   ruleStats.suggestDisable
-                                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
                                     : ruleStats.noisy
-                                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                                       : precisionPct >= 80
-                                        ? 'border-emerald-500/35 bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
-                                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
+                                        ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                                        : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
                                 }`}
                               >
                                 {ruleStats.suggestDisable
@@ -1039,7 +1039,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                             {/* Shadow Badge */}
                             {isShadow && (
-                              <span className="rounded border border-dashed border-amber-500/45 bg-amber-500/10 px-1.5 py-0 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                              <span className="rounded bg-amber-500/14 px-1.5 py-0 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
                                 Shadow
                               </span>
                             )}
@@ -1082,10 +1082,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 ? 'Đang ở Shadow Mode — bấm để chuyển sang Enforce'
                                 : 'Đang ở Enforce — bấm để chuyển sang Shadow Mode (theo dõi độ chính xác)'
                             }
-                            className={`rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors ${
+                            className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors ${
                               isShadow
-                                ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300'
-                                : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-violet-500/35 hover:text-[var(--text-primary)]'
+                                ? 'bg-amber-500/15 text-amber-700 hover:bg-amber-500/24 dark:text-amber-300'
+                                : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:brightness-105'
                             }`}
                           >
                             {isShadow ? 'Shadow → Enforce' : 'Enforce → Shadow'}
@@ -1139,7 +1139,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
           {tab === 'suppressions' && (
             <div className="flex flex-col gap-2.5">
               {suppressions.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[var(--border-hairline)] py-12 text-center text-xs text-[var(--text-muted)]">
+                <div className="rounded-xl bg-[var(--bg-surface-2)]/55 py-12 text-center text-xs text-[var(--text-muted)]">
                   Chưa có mẫu báo sai (False Positive) nào được lưu. Khi bạn bấm “Báo sai” trên một lỗi, PrismReview sẽ tự ghi nhớ phạm vi bỏ qua tại đây.
                 </div>
               ) : (
@@ -1153,7 +1153,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
                           <span
-                            className={`rounded border px-1.5 py-0 font-sans text-[10px] font-semibold ${scopeMeta.badgeClass}`}
+                            className={`rounded px-1.5 py-0 font-sans text-[10px] font-semibold ${scopeMeta.badgeClass}`}
                             title={scopeMeta.description}
                           >
                             {scopeMeta.shortLabel}
@@ -1205,7 +1205,7 @@ const TabBtn: React.FC<{
     onClick={onClick}
     className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
       active
-        ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
         : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
     }`}
   >

@@ -2,27 +2,27 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ============================================================================
- * PrismReview Design System — macOS Obsidian Dark × Apple Daylight Light
- * Linear × Raycast × Zed × Native macOS Specular Chrome
+ * PrismReview Design System — Borderless Tonal Surface
+ * Obsidian Dark × Apple Porcelain Light (macOS Sequoia × Things 3 × Arc)
  * ============================================================================ */
 
 :root,
 html.dark {
   color-scheme: dark;
 
-  --bg-canvas: #090a0e;
-  --bg-elevated: #101218;
-  --bg-surface: #161922;
-  --bg-surface-2: #1c202c;
-  --bg-hover: rgba(255, 255, 255, 0.045);
-  --bg-active: rgba(139, 92, 246, 0.13);
-  --bg-glass: rgba(16, 18, 24, 0.78);
-  --bg-glass-strong: rgba(12, 14, 20, 0.88);
-  --bg-code: #0b0d12;
+  --bg-canvas: #08090d;
+  --bg-elevated: #0e1017;
+  --bg-surface: #151822;
+  --bg-surface-2: #1d2130;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(139, 92, 246, 0.16);
+  --bg-glass: rgba(14, 16, 23, 0.88);
+  --bg-glass-strong: rgba(18, 20, 29, 0.96);
+  --bg-code: #0b0d13;
 
-  --border-hairline: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.13);
-  --border-specular: rgba(255, 255, 255, 0.14);
+  --border-hairline: transparent;
+  --border-strong: transparent;
+  --border-specular: transparent;
 
   --text-primary: #f1f3f9;
   --text-secondary: #a1a8be;
@@ -51,8 +51,9 @@ html.dark {
   --tok-attr: #fbbf24;
   --tok-angular: #a78bfa;
 
-  --shadow-card: 0 1px 0 0 rgba(255, 255, 255, 0.05) inset, 0 8px 24px -12px rgba(0, 0, 0, 0.65);
-  --shadow-modal: 0 1px 0 0 rgba(255, 255, 255, 0.08) inset, 0 28px 70px -15px rgba(0, 0, 0, 0.82);
+  --shadow-card: 0 4px 18px -4px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 28px 80px -12px rgba(0, 0, 0, 0.82), 0 8px 24px -8px rgba(0, 0, 0, 0.5);
+  --shadow-glass: 0 2px 12px rgba(0, 0, 0, 0.25);
   --scrollbar-thumb: rgba(255, 255, 255, 0.13);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
 }
@@ -60,19 +61,19 @@ html.dark {
 html.light {
   color-scheme: light;
 
-  --bg-canvas: #f5f6fa;
-  --bg-elevated: #ffffff;
+  --bg-canvas: #f1f3f8;
+  --bg-elevated: #e7eaf2;
   --bg-surface: #ffffff;
-  --bg-surface-2: #f0f2f7;
-  --bg-hover: rgba(15, 23, 42, 0.045);
-  --bg-active: rgba(124, 58, 237, 0.09);
-  --bg-glass: rgba(255, 255, 255, 0.82);
-  --bg-glass-strong: rgba(255, 255, 255, 0.94);
-  --bg-code: #f8fafc;
+  --bg-surface-2: #e4e8f2;
+  --bg-hover: rgba(15, 23, 42, 0.055);
+  --bg-active: rgba(124, 58, 237, 0.11);
+  --bg-glass: rgba(231, 234, 242, 0.9);
+  --bg-glass-strong: rgba(255, 255, 255, 0.97);
+  --bg-code: #f4f6fb;
 
-  --border-hairline: rgba(15, 23, 42, 0.085);
-  --border-strong: rgba(15, 23, 42, 0.15);
-  --border-specular: rgba(255, 255, 255, 0.85);
+  --border-hairline: transparent;
+  --border-strong: transparent;
+  --border-specular: transparent;
 
   --text-primary: #0f172a;
   --text-secondary: #475569;
@@ -101,8 +102,9 @@ html.light {
   --tok-attr: #b45309;
   --tok-angular: #6d28d9;
 
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --shadow-modal: 0 1px 0 0 rgba(255, 255, 255, 0.95) inset, 0 24px 64px -16px rgba(15, 23, 42, 0.24);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 18px -6px rgba(15, 23, 42, 0.07);
+  --shadow-modal: 0 28px 72px -16px rgba(15, 23, 42, 0.22), 0 6px 20px -6px rgba(15, 23, 42, 0.08);
+  --shadow-glass: 0 1px 8px rgba(0, 0, 0, 0.06);
   --scrollbar-thumb: rgba(15, 23, 42, 0.15);
   --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
 }
@@ -165,16 +167,16 @@ pre,
   background-clip: padding-box;
 }
 
-/* Specular surface helpers */
+/* Borderless tonal surface helpers */
 .prism-glass {
   background: var(--bg-glass);
   backdrop-filter: blur(18px) saturate(160%);
   -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: var(--shadow-glass);
 }
 
 .prism-card {
   background: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-card);
 }
 
@@ -182,16 +184,13 @@ pre,
   background: var(--bg-glass-strong);
   backdrop-filter: blur(26px) saturate(175%);
   -webkit-backdrop-filter: blur(26px) saturate(175%);
-  border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-modal);
 }
 
 .prism-btn-glow {
   background: linear-gradient(135deg, #7c3aed 0%, #6366f1 55%, #06b6d4 100%);
   color: #ffffff;
-  box-shadow:
-    0 1px 0 0 rgba(255, 255, 255, 0.28) inset,
-    0 6px 20px -6px rgba(124, 58, 237, 0.65);
+  box-shadow: 0 6px 20px -6px rgba(124, 58, 237, 0.65);
   transition:
     transform 140ms ease,
     box-shadow 180ms ease,
@@ -200,9 +199,7 @@ pre,
 
 .prism-btn-glow:hover:not(:disabled) {
   filter: brightness(1.07);
-  box-shadow:
-    0 1px 0 0 rgba(255, 255, 255, 0.36) inset,
-    0 10px 26px -6px rgba(124, 58, 237, 0.78);
+  box-shadow: 0 10px 26px -6px rgba(124, 58, 237, 0.78);
 }
 
 .prism-btn-glow:active:not(:disabled) {

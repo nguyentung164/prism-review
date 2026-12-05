@@ -633,8 +633,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             Chọn một nhóm code bên trái để bắt đầu review
           </h3>
           <p className="mt-1 max-w-sm text-xs text-[var(--text-muted)]">
-            Dùng phím <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">j</kbd> /{' '}
-            <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">k</kbd> để duyệt nhanh qua các cụm component, service và constant.
+            Dùng phím <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono">j</kbd> /{' '}
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono">k</kbd> để duyệt nhanh qua các cụm component, service và constant.
           </p>
         </main>
       );
@@ -681,7 +681,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         <div
           key={`gh-cluster-${clusterKey}`}
           style={stickyStyle}
-          className="sticky left-0 z-10 border-y border-sky-500/20 bg-[var(--bg-canvas)]/92 px-4 py-2 font-sans"
+          className="sticky left-0 z-10 bg-[var(--bg-canvas)]/92 px-4 py-2 font-sans"
         >
           <div className="mx-auto flex max-w-4xl flex-col gap-1.5">
             {anchoredThreads.map((comment) => (
@@ -705,12 +705,12 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         return (
           <div
             style={stickyStyle}
-            className="sticky left-0 z-10 border-y border-[var(--border-hairline)] bg-[var(--bg-canvas)]/90 px-4 py-1 font-sans"
+            className="sticky left-0 z-10 bg-[var(--bg-canvas)]/90 px-4 py-1 font-sans"
           >
             <button
               type="button"
               onClick={onToggleCardsCollapsed}
-              className="inline-flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-violet-500/40 hover:text-[var(--text-primary)]"
+              className="inline-flex items-center gap-2 rounded-md bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
             >
               <span className="h-2 w-2 rounded-full bg-violet-500" />
               <span className="font-semibold text-[var(--text-primary)]">
@@ -739,11 +739,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return (
         <div
           style={stickyStyle}
-          className="sticky left-0 z-10 border-y border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-4 py-2.5 font-sans"
+          className="sticky left-0 z-10 bg-[var(--bg-canvas)]/95 px-4 py-2.5 font-sans"
         >
           <div className="mx-auto flex max-w-4xl flex-col gap-2">
             {isMulti && (
-              <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/70 px-2.5 py-1 text-[11px]">
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface-2)]/75 px-2.5 py-1 text-[11px]">
                 <div className="flex items-center gap-2">
                   <span className="font-semibold text-[var(--text-primary)] tabular-nums">
                     {anchoredFindings.length} lỗi tại dòng {lineNum}
@@ -786,7 +786,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     type="button"
                     data-finding-id={finding.id}
                     onClick={() => onFocusFinding(finding.id)}
-                    className="flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-left text-xs transition-colors hover:border-violet-500/40 hover:bg-[var(--bg-hover)]"
+                    className="flex h-8 w-full items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-3 text-left text-xs transition-colors hover:bg-[var(--bg-surface-2)]"
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <span className={`h-2 w-2 shrink-0 rounded-full ${sev.dotClass}`} />
@@ -868,7 +868,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
         {/* Unit Header Bar — Strictly 2 Sleek Lines Max */}
-        <div className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/90 px-3.5 pt-2">
+        <div className="shrink-0 bg-[var(--bg-elevated)] px-3.5 pb-2 pt-2">
           {/* Line 1: Unit Identity + Risk Popover + External Callers + Prev/Next + Soi AI + Reviewed & Next */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
@@ -876,7 +876,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               <h2 className="truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
                 {unit.name}
               </h2>
-              <span className="hidden shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] xl:inline-flex">
+              <span className="hidden shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] xl:inline-flex">
                 <FolderGit2 className="h-2.5 w-2.5 text-violet-700 dark:text-violet-300" />
                 {unit.featureCluster}
               </span>
@@ -890,7 +890,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     if (unit.riskReasons.length > 0) setRiskPopoverOpen(true);
                   }}
                   onMouseLeave={() => setRiskPopoverOpen(false)}
-                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
                   title={
                     unit.riskReasons.length > 0
                       ? unit.riskReasons.join(' • ')
@@ -929,10 +929,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 <button
                   type="button"
                   onClick={onOpenBlastRadius}
-                  className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
                     brokenExternalCallerCount > 0
-                      ? 'border-rose-500/50 bg-rose-500/20 text-rose-700 shadow-xs hover:bg-rose-500/25 dark:text-rose-200'
-                      : 'border-rose-500/30 bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                      ? 'bg-rose-500/20 text-rose-700 hover:bg-rose-500/28 dark:text-rose-200'
+                      : 'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:text-rose-300'
                   }`}
                   title={
                     brokenExternalCallerCount > 0
@@ -953,13 +953,13 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             {/* Mouse-First Unit Flow: Prev/Next Unit + On-Demand Soi AI + Split Reviewed & Next */}
             <div className="flex shrink-0 items-center gap-1.5">
               {/* Subtle Prev/Next Unit Buttons */}
-              <div className="inline-flex items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+              <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface)] p-0.5">
                 <button
                   type="button"
                   disabled={!canStepPrevUnit}
                   onClick={() => onStepUnit(-1)}
                   title="Nhóm trước (Phím k)"
-                  className="px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                  className="rounded-md px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
                 >
                   <ChevronUp className="h-3.5 w-3.5" />
                 </button>
@@ -968,7 +968,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   disabled={!canStepNextUnit}
                   onClick={() => onStepUnit(1)}
                   title="Nhóm tiếp theo (Phím j)"
-                  className="border-l border-[var(--border-hairline)] px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                  className="rounded-md px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
                 >
                   <ChevronDown className="h-3.5 w-3.5" />
                 </button>
@@ -981,7 +981,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   disabled={Boolean(aiReviewingUnitId)}
                   onClick={handleAiDeepDiveClick}
                   title="Chạy AI soi sâu logic nghiệp vụ, race condition & bảo mật riêng cho nhóm này"
-                  className="inline-flex items-center gap-1 rounded-md border border-violet-500/35 bg-violet-500/12 px-2 py-0.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 disabled:opacity-55 dark:text-violet-300"
+                  className="inline-flex items-center gap-1 rounded-lg bg-violet-500/14 px-2.5 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 disabled:opacity-55 dark:text-violet-300"
                 >
                   {isAiReviewingThisUnit ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
@@ -994,7 +994,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 </button>
 
                 {aiPopoverOpen && (
-                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-7 z-40 w-72 rounded-xl p-2">
+                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-8 z-40 w-72 rounded-xl p-2">
                     <div className="px-1.5 pb-1.5">
                       <label className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                         Trọng tâm cần AI soi (tùy chọn)
@@ -1014,11 +1014,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                           }
                         }}
                         placeholder="VD: Soi race condition khi bấm thanh toán 2 lần"
-                        className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-violet-500/60 focus:outline-none"
+                        className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)]/75 px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
                       />
                     </div>
 
-                    <div className="border-t border-[var(--border-hairline)] pt-1">
+                    <div className="pt-1">
                       {(
                         [
                           ['claude-cli', 'Claude Sub', claudeInstalled],
@@ -1040,7 +1040,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                             className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                               ready
                                 ? isPreferred
-                                  ? 'bg-violet-500/12 font-semibold text-violet-700 hover:bg-violet-500/20 dark:text-violet-300'
+                                  ? 'bg-violet-500/14 font-semibold text-violet-700 hover:bg-violet-500/22 dark:text-violet-300'
                                   : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                                 : 'cursor-not-allowed text-[var(--text-muted)] opacity-50'
                             }`}
@@ -1064,14 +1064,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               </div>
 
               {/* Split Action: Đã xem & Tiếp → */}
-              <div className="inline-flex items-center overflow-hidden rounded-md border border-[var(--border-hairline)]">
+              <div className="inline-flex items-center gap-0.5 overflow-hidden rounded-lg bg-[var(--bg-surface)] p-0.5">
                 {isUnitReviewed ? (
                   <>
                     <button
                       type="button"
                       onClick={() => onToggleUnitReviewed(unit.id)}
                       title="Bỏ đánh dấu Đã xem (Phím v)"
-                      className="inline-flex items-center gap-1 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 dark:text-emerald-300"
+                      className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 dark:text-emerald-300"
                     >
                       <CheckCircle2 className="h-3 w-3" />
                       <span>Đã xem</span>
@@ -1080,7 +1080,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       type="button"
                       onClick={() => onMarkReviewedAndNext(unit.id)}
                       title="Chuyển tới nhóm chưa xem tiếp theo"
-                      className="border-l border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
+                      className="rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-500/22 dark:text-emerald-300"
                     >
                       <ArrowRight className="h-3 w-3" />
                     </button>
@@ -1091,7 +1091,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       type="button"
                       onClick={() => onMarkReviewedAndNext(unit.id)}
                       title="Đánh dấu Đã xem và chuyển tới nhóm chưa xem tiếp theo"
-                      className="inline-flex items-center gap-1 bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                     >
                       <CheckCircle2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                       <span className="whitespace-nowrap">Đã xem &amp; Tiếp</span>
@@ -1101,7 +1101,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       type="button"
                       onClick={() => onToggleUnitReviewed(unit.id)}
                       title="Chỉ đánh dấu Đã xem (Phím v)"
-                      className="border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-emerald-600 dark:hover:text-emerald-400"
+                      className="rounded-md px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-emerald-600 dark:hover:text-emerald-400"
                     >
                       <Check className="h-3 w-3" />
                     </button>
@@ -1112,7 +1112,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
           </div>
 
           {/* Line 2: Triplet File Tabs */}
-          <div className="mt-1.5 flex items-center gap-1 overflow-x-auto pb-0">
+          <div className="mt-2 flex items-center gap-1 overflow-x-auto">
             {unit.files.map((file) => {
               const isActive = file.path === activeFile.path;
               const stats = fileStatsMap.get(file.path) ?? { total: 0, pending: 0 };
@@ -1127,10 +1127,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   key={file.path}
                   type="button"
                   onClick={() => onSelectFilePath(file.path)}
-                  className={`group relative flex shrink-0 items-center gap-1.5 rounded-t-lg border-x border-t px-2.5 py-1.5 text-xs transition-all ${
+                  className={`group flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition-all ${
                     isActive
-                      ? 'border-[var(--border-hairline)] bg-[var(--bg-code)] font-semibold text-[var(--text-primary)]'
-                      : 'border-transparent bg-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                      ? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-sm'
+                      : 'bg-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                   }`}
                   title={file.path}
                 >
@@ -1150,9 +1150,6 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       <Check className="h-2.5 w-2.5 stroke-[3]" />
                     </span>
                   ) : null}
-                  {isActive && (
-                    <span className="absolute inset-x-0 -bottom-px h-px bg-[var(--bg-code)]" />
-                  )}
                 </button>
               );
             })}
@@ -1160,7 +1157,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         </div>
 
         {/* File Path + Diff Toolbar Sub-bar — Strictly 1 Single Row */}
-        <div className="flex h-9 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-code)] px-3.5">
+        <div className="flex h-9 shrink-0 flex-nowrap items-center justify-between gap-2 bg-[var(--bg-code)] px-3.5">
           {/* Left: Status + Path + Copy */}
           <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
             <span
@@ -1196,8 +1193,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
           <div className="flex shrink-0 items-center gap-1">
             {/* Finding Cursor Pill */}
             {fileFindings.length > 0 && (
-              <div className="inline-flex h-6 items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10.5px]">
-                <span className="whitespace-nowrap px-2 font-mono font-medium text-[var(--text-secondary)] tabular-nums">
+              <div className="inline-flex h-6 items-center gap-0.5 rounded-md bg-[var(--bg-surface)] px-0.5 text-[10.5px]">
+                <span className="whitespace-nowrap px-1.5 font-mono font-medium text-[var(--text-secondary)] tabular-nums">
                   {focusedIndex >= 0 ? focusedIndex + 1 : 1}/{fileFindings.length}
                   {filePendingCount > 0 ? ` (${filePendingCount} chờ)` : ''}
                 </span>
@@ -1205,7 +1202,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   type="button"
                   onClick={() => onStepFinding(-1)}
                   title="Lỗi trước (Phím p)"
-                  className="flex h-full items-center border-l border-[var(--border-hairline)] px-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <ChevronLeft className="h-3 w-3" />
                 </button>
@@ -1213,7 +1210,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   type="button"
                   onClick={() => onStepFinding(1)}
                   title="Lỗi tiếp theo (Phím n)"
-                  className="flex h-full items-center border-l border-[var(--border-hairline)] px-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <ChevronRight className="h-3 w-3" />
                 </button>
@@ -1226,7 +1223,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 type="button"
                 disabled={batchBusy}
                 onClick={() => onAcceptFilePending(activeFile.path)}
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2 text-[10.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+                className="inline-flex h-6 items-center gap-1 rounded-md bg-emerald-500/14 px-2 text-[10.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
                 title={`Chốt nhanh toàn bộ ${filePendingCount} lỗi chờ xử lý trong file này`}
               >
                 <CheckCheck className="h-3 w-3" />
@@ -1235,14 +1232,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             )}
 
             {/* Icon-Only Unified | Split Segmented Toggle */}
-            <div className="inline-flex h-6 items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5">
+            <div className="inline-flex h-6 items-center rounded-md bg-[var(--bg-surface-2)] p-0.5">
               <button
                 type="button"
                 onClick={() => onChangeDiffViewMode('unified')}
                 title="Xem Diff gộp (Unified)"
                 className={`flex h-5 w-6 items-center justify-center rounded transition-colors ${
                   diffViewMode === 'unified'
-                    ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                 }`}
               >
@@ -1254,7 +1251,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 title="Xem Diff song song (Split)"
                 className={`flex h-5 w-6 items-center justify-center rounded transition-colors ${
                   diffViewMode === 'split'
-                    ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                 }`}
               >
@@ -1267,10 +1264,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               type="button"
               onClick={() => setWrapLines((v) => !v)}
               title={wrapLines ? 'Đang bật xuống dòng (Wrap) — bấm để cuộn ngang không cắt từ' : 'Đang tắt xuống dòng (No-Wrap) — bấm để tự động xuống dòng'}
-              className={`flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+              className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                 wrapLines
-                  ? 'border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
               }`}
             >
               <WrapText className="h-3 w-3" />
@@ -1283,10 +1280,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   type="button"
                   onClick={onToggleFocusMode}
                   title="Chỉ hiện lỗi — thu gọn các đoạn code sạch (±4 dòng quanh lỗi)"
-                  className={`flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+                  className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                     focusMode
-                      ? 'border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   <Filter className="h-3 w-3" />
@@ -1296,10 +1293,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   type="button"
                   onClick={onToggleCardsCollapsed}
                   title={cardsCollapsed ? 'Hiện thẻ nhận xét (Phím c)' : 'Ẩn thẻ nhận xét để đọc code thuần (Phím c)'}
-                  className={`flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+                  className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                     cardsCollapsed
-                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      ? 'bg-amber-500/16 text-amber-700 dark:text-amber-300'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   {cardsCollapsed ? (
@@ -1312,12 +1309,12 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             )}
 
             {/* Open in VS Code / Cursor with Tiny Editor Switcher */}
-            <div className="relative inline-flex h-6 items-center" ref={editorMenuRef}>
+            <div className="relative inline-flex h-6 items-center gap-0.5 rounded-md bg-[var(--bg-surface)] p-0.5" ref={editorMenuRef}>
               <button
                 type="button"
                 onClick={() => handleOpenInEditor()}
                 title={`Mở file này trong ${preferredEditor === 'cursor' ? 'Cursor' : 'VS Code'}`}
-                className="flex h-6 items-center gap-1 rounded-l-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="flex h-5 items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <Code2 className="h-3 w-3 text-sky-700 dark:text-sky-300" />
                 <span className="hidden 2xl:inline">
@@ -1328,7 +1325,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 type="button"
                 onClick={() => setEditorMenuOpen((v) => !v)}
                 title="Đổi trình soạn thảo (VS Code / Cursor)"
-                className="flex h-6 items-center rounded-r-md border-y border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="flex h-5 items-center rounded px-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <ChevronDown className="h-2.5 w-2.5" />
               </button>
@@ -1371,7 +1368,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
           {topFindings.length > 0 && (
             <div
               style={stickyStyle}
-              className="sticky left-0 z-10 flex flex-col gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/80 px-4 py-3"
+              className="sticky left-0 z-10 flex flex-col gap-2 bg-[var(--bg-canvas)]/80 px-4 py-3"
             >
               <div className="mx-auto flex w-full max-w-4xl flex-col gap-2">
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -1404,7 +1401,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
           {topGithubComments.length > 0 && (
             <div
               style={stickyStyle}
-              className="sticky left-0 z-10 flex flex-col gap-1.5 border-b border-sky-500/20 bg-[var(--bg-canvas)]/85 px-4 py-2.5"
+              className="sticky left-0 z-10 flex flex-col gap-1.5 bg-[var(--bg-canvas)]/85 px-4 py-2.5"
             >
               <div className="mx-auto flex w-full max-w-4xl flex-col gap-1.5">
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300">
@@ -1432,7 +1429,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               {focusMode && hiddenCleanHunkIndices.size > 0 && (
                 <div
                   style={stickyStyle}
-                  className="sticky left-0 z-10 flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/60 px-4 py-1.5 font-sans text-[11px] text-[var(--text-secondary)]"
+                  className="sticky left-0 z-10 flex items-center justify-between bg-[var(--bg-surface-2)]/60 px-4 py-1.5 font-sans text-[11px] text-[var(--text-secondary)]"
                 >
                   <span>
                     Đã ẩn <strong className="font-mono">{hiddenCleanHunkIndices.size}</strong> hunk không có lỗi trong Chế độ tập trung.
@@ -1538,9 +1535,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   return (
                     <div
                       key={`${hunk.header}-${hIdx}`}
-                      className={`border-b border-[var(--border-hairline)]/60 ${
-                        isLargeFile ? 'diff-hunk-chunk' : ''
-                      }`}
+                      className={isLargeFile ? 'diff-hunk-chunk' : ''}
                     >
                       <div
                         style={stickyStyle}
@@ -1559,7 +1554,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                             <div
                               key={`fold-${rangeKey}`}
                               style={stickyStyle}
-                              className="sticky left-0 z-10 border-y border-[var(--border-hairline)]/50 bg-[var(--bg-surface-2)]/40 px-4 py-1 font-sans text-[11px]"
+                              className="sticky left-0 z-10 bg-[var(--bg-surface-2)]/45 px-4 py-1 font-sans text-[11px]"
                             >
                               <button
                                 type="button"
@@ -1692,9 +1687,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 return (
                   <div
                     key={`${hunk.header}-${hIdx}`}
-                    className={`border-b border-[var(--border-hairline)]/60 ${
-                      isLargeFile ? 'diff-hunk-chunk' : ''
-                    }`}
+                    className={isLargeFile ? 'diff-hunk-chunk' : ''}
                   >
                     <div
                       style={stickyStyle}
@@ -1713,7 +1706,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                           <div
                             key={`fold-${rangeKey}`}
                             style={stickyStyle}
-                            className="sticky left-0 z-10 border-y border-[var(--border-hairline)]/50 bg-[var(--bg-surface-2)]/40 px-4 py-1 font-sans text-[11px]"
+                            className="sticky left-0 z-10 bg-[var(--bg-surface-2)]/45 px-4 py-1 font-sans text-[11px]"
                           >
                             <button
                               type="button"
@@ -1772,7 +1765,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               {isLargeFile && !focusMode && totalFileLines > cumulativeLinesRendered && (
                 <div
                   style={stickyStyle}
-                  className="sticky left-0 z-10 flex flex-wrap items-center justify-center gap-3 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 font-sans text-xs"
+                  className="sticky left-0 z-10 flex flex-wrap items-center justify-center gap-3 bg-[var(--bg-surface)] px-4 py-3 font-sans text-xs"
                 >
                   <span className="text-[var(--text-muted)] tabular-nums">
                     Đang hiển thị {cumulativeLinesRendered}/{totalFileLines} dòng (tối ưu 60fps cho file lớn)
@@ -1780,7 +1773,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   <button
                     type="button"
                     onClick={() => setVisibleLineCap((c) => c + INITIAL_LINE_CAP)}
-                    className="rounded-lg border border-violet-500/35 bg-violet-500/12 px-3 py-1 font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
+                    className="rounded-lg bg-violet-500/15 px-3 py-1 font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
                   >
                     Hiển thị thêm {INITIAL_LINE_CAP} dòng (còn{' '}
                     {totalFileLines - cumulativeLinesRendered} dòng)
@@ -1788,7 +1781,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   <button
                     type="button"
                     onClick={() => setVisibleLineCap(totalFileLines + 100)}
-                    className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-3 py-1 font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                    className="rounded-lg bg-[var(--bg-surface-2)] px-3 py-1 font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
                   >
                     Hiện toàn bộ
                   </button>
@@ -1833,9 +1826,9 @@ const InlineCommentComposer: React.FC<{
   return (
     <div
       style={stickyStyle}
-      className="sticky left-0 z-10 border-y border-sky-500/35 bg-[var(--bg-canvas)]/95 px-4 py-3 font-sans"
+      className="sticky left-0 z-10 bg-[var(--bg-canvas)]/95 px-4 py-3 font-sans"
     >
-      <div className="prism-card mx-auto max-w-4xl rounded-xl border-sky-500/35 p-3">
+      <div className="prism-card mx-auto max-w-4xl rounded-xl p-3 shadow-[0_6px_26px_-6px_rgba(14,165,233,0.28)]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300">
             <MessageSquarePlus className="h-3.5 w-3.5" />
@@ -1854,10 +1847,10 @@ const InlineCommentComposer: React.FC<{
                   key={sev}
                   type="button"
                   onClick={() => setSeverity(sev)}
-                  className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                  className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition-colors ${
                     active
                       ? meta.badgeClass
-                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                      : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                   }`}
                 >
                   {meta.label}
@@ -1882,14 +1875,14 @@ const InlineCommentComposer: React.FC<{
             }
           }}
           placeholder="Viết nhận xét review cho dòng code này (hỗ trợ `code` và **in đậm**)... Nhấn ⌘↵ để lưu & chốt ngay."
-          className="mt-2 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-sky-500/60 focus:outline-none"
+          className="mt-2 w-full rounded-lg bg-[var(--bg-surface-2)]/75 p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
         />
 
         <div className="mt-2 flex items-center justify-end gap-2">
           <button
             type="button"
             onClick={onCancel}
-            className="rounded-lg border border-[var(--border-hairline)] px-3 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+            className="rounded-lg bg-[var(--bg-surface-2)] px-3 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
           >
             Hủy
           </button>
@@ -1897,7 +1890,7 @@ const InlineCommentComposer: React.FC<{
             type="button"
             disabled={saving || !message.trim()}
             onClick={() => void handleSave()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 disabled:opacity-45 dark:text-emerald-300"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/16 px-3 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 disabled:opacity-45 dark:text-emerald-300"
           >
             {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
             <span>⌘↵ Lưu &amp; Chấp nhận</span>
@@ -1927,7 +1920,7 @@ const UnifiedDiffLineRow = React.memo<{
       ? 'diff-gutter-add'
       : line.type === 'del'
         ? 'diff-gutter-del'
-        : 'text-[var(--text-muted)]/65';
+        : 'bg-[var(--bg-elevated)]/40 text-[var(--text-muted)]/65';
   const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ';
   const dataLine = line.newLineNumber ?? line.oldLineNumber ?? undefined;
   const commentSide: 'RIGHT' | 'LEFT' =
@@ -1939,12 +1932,10 @@ const UnifiedDiffLineRow = React.memo<{
       data-diff-line={dataLine}
       className={`group flex items-stretch transition-colors hover:bg-[var(--bg-hover)] ${
         wrapLines ? 'w-full' : 'min-w-max'
-      } ${rowBg} ${
-        highlighted ? 'ring-1 ring-inset ring-violet-500/70 bg-violet-500/15' : ''
-      }`}
+      } ${rowBg} ${highlighted ? 'bg-violet-500/18' : ''}`}
     >
       <span
-        className={`relative w-12 shrink-0 select-none border-r border-[var(--border-hairline)]/50 px-2 text-right text-[11px] tabular-nums ${gutterClass}`}
+        className={`relative w-12 shrink-0 select-none px-2.5 text-right text-[11px] tabular-nums ${gutterClass}`}
       >
         {commentLine !== null && (
           <button
@@ -1959,7 +1950,7 @@ const UnifiedDiffLineRow = React.memo<{
         {line.oldLineNumber ?? ''}
       </span>
       <span
-        className={`w-12 shrink-0 select-none border-r border-[var(--border-hairline)]/50 px-2 text-right text-[11px] tabular-nums ${gutterClass}`}
+        className={`w-12 shrink-0 select-none px-2.5 text-right text-[11px] tabular-nums ${gutterClass}`}
       >
         {line.newLineNumber ?? ''}
       </span>
@@ -2009,8 +2000,8 @@ const SplitDiffLineRow = React.memo<{
   ) => {
     if (!cell) {
       return (
-        <div className="flex min-w-0 flex-1 items-stretch bg-[var(--bg-canvas)]/35">
-          <span className="w-11 shrink-0 select-none border-r border-[var(--border-hairline)]/40 px-2" />
+        <div className="flex min-w-0 flex-1 items-stretch bg-[var(--bg-canvas)]/70">
+          <span className="w-11 shrink-0 select-none bg-[var(--bg-elevated)]/40 px-2" />
           <span className="w-5 shrink-0 select-none" />
           <span className="flex-1" />
         </div>
@@ -2024,57 +2015,61 @@ const SplitDiffLineRow = React.memo<{
       ? 'diff-gutter-add'
       : isDel
         ? 'diff-gutter-del'
-        : 'text-[var(--text-muted)]/65';
+        : 'bg-[var(--bg-elevated)]/40 text-[var(--text-muted)]/65';
     const lineNum = side === 'left' ? line.oldLineNumber : line.newLineNumber;
     const commentSide: 'LEFT' | 'RIGHT' = side === 'left' ? 'LEFT' : 'RIGHT';
     const sign = isAdd ? '+' : isDel ? '-' : ' ';
 
     return (
-      <div
-        className={`group/cell flex min-w-0 flex-1 items-stretch transition-colors hover:bg-[var(--bg-hover)] ${bg}`}
-      >
-        <span
-          className={`relative w-11 shrink-0 select-none border-r border-[var(--border-hairline)]/40 px-1.5 text-right text-[11px] tabular-nums ${gutter}`}
-        >
-          {lineNum !== null && (
-            <button
-              type="button"
-              onClick={() => onStartComment(lineNum, commentSide, rowKey)}
-              title={`Thêm nhận xét tại dòng ${lineNum}`}
-              className="absolute left-0.5 top-1/2 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded bg-sky-500 text-white opacity-0 shadow-sm transition-opacity hover:bg-sky-600 group-hover/cell:opacity-100 focus:opacity-100"
-            >
-              <Plus className="h-3 w-3 stroke-[2.5]" />
-            </button>
-          )}
-          {lineNum ?? ''}
-        </span>
-        <span
-          className={`w-5 shrink-0 select-none text-center font-semibold ${
-            isAdd
-              ? 'text-emerald-700 dark:text-emerald-400'
-              : isDel
-                ? 'text-rose-700 dark:text-rose-400'
-                : 'text-transparent'
+      <div className="min-w-0 flex-1 bg-[var(--bg-code)]">
+        <div
+          className={`group/cell flex h-full min-w-0 items-stretch transition-colors hover:bg-[var(--bg-hover)] ${bg} ${
+            highlighted ? 'bg-violet-500/18' : ''
           }`}
         >
-          {sign}
-        </span>
-        <div className={`min-w-0 flex-1 ${wrapLines ? '' : 'overflow-x-auto'}`}>
-          <code
-            className={`block pr-3 text-[var(--text-primary)] ${
-              wrapLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+          <span
+            className={`relative w-11 shrink-0 select-none px-2 text-right text-[11px] tabular-nums ${gutter}`}
+          >
+            {lineNum !== null && (
+              <button
+                type="button"
+                onClick={() => onStartComment(lineNum, commentSide, rowKey)}
+                title={`Thêm nhận xét tại dòng ${lineNum}`}
+                className="absolute left-0.5 top-1/2 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded bg-sky-500 text-white opacity-0 shadow-sm transition-opacity hover:bg-sky-600 group-hover/cell:opacity-100 focus:opacity-100"
+              >
+                <Plus className="h-3 w-3 stroke-[2.5]" />
+              </button>
+            )}
+            {lineNum ?? ''}
+          </span>
+          <span
+            className={`w-5 shrink-0 select-none text-center font-semibold ${
+              isAdd
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : isDel
+                  ? 'text-rose-700 dark:text-rose-400'
+                  : 'text-transparent'
             }`}
           >
-            {tokens.map((tok, tIdx) =>
-              tok.className ? (
-                <span key={tIdx} className={tok.className}>
-                  {tok.text}
-                </span>
-              ) : (
-                <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
-              )
-            )}
-          </code>
+            {sign}
+          </span>
+          <div className={`min-w-0 flex-1 ${wrapLines ? '' : 'overflow-x-auto'}`}>
+            <code
+              className={`block pr-3 text-[var(--text-primary)] ${
+                wrapLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+              }`}
+            >
+              {tokens.map((tok, tIdx) =>
+                tok.className ? (
+                  <span key={tIdx} className={tok.className}>
+                    {tok.text}
+                  </span>
+                ) : (
+                  <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
+                )
+              )}
+            </code>
+          </div>
         </div>
       </div>
     );
@@ -2083,9 +2078,7 @@ const SplitDiffLineRow = React.memo<{
   return (
     <div
       data-diff-line={primaryLine || undefined}
-      className={`grid w-full grid-cols-2 divide-x divide-[var(--border-hairline)] ${
-        highlighted ? 'ring-1 ring-inset ring-violet-500/70 bg-violet-500/12' : ''
-      }`}
+      className="grid w-full grid-cols-2 gap-[3px] bg-[var(--bg-elevated)]"
     >
       {renderCell(row.left, 'left')}
       {renderCell(row.right, 'right')}
@@ -2190,14 +2183,12 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               onToggleExpand(finding.id);
             }
           }}
-          className={`flex h-[34px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 text-xs transition-all ${
+          className={`flex h-[34px] cursor-pointer items-center justify-between gap-2 rounded-lg px-3 text-xs transition-all ${
             focused
-              ? 'border-l-4 border-l-violet-500 ring-2 ring-violet-500/35'
-              : 'border-[var(--border-hairline)]'
-          } ${
-            isAccepted
-              ? 'bg-emerald-500/[0.06] hover:bg-emerald-500/[0.1]'
-              : 'bg-[var(--bg-surface)] opacity-75 hover:opacity-100'
+              ? 'shadow-[0_6px_26px_-6px_rgba(139,92,246,0.34)] bg-violet-500/[0.06] dark:bg-[#1a1c2b]'
+              : isAccepted
+                ? 'bg-emerald-500/[0.08] hover:bg-emerald-500/[0.12]'
+                : 'bg-[var(--bg-surface)] opacity-75 hover:opacity-100'
           }`}
         >
           <div className="flex min-w-0 items-center gap-2">
@@ -2226,7 +2217,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             </span>
             {finding.shadow && (
               <span
-                className="shrink-0 rounded border border-dashed border-amber-500/45 bg-amber-500/[0.08] px-1.5 py-0 text-[9.5px] font-semibold text-amber-700 dark:text-amber-300"
+                className="shrink-0 rounded bg-amber-500/14 px-1.5 py-0 text-[9.5px] font-semibold text-amber-700 dark:text-amber-300"
                 title="Chế độ Shadow — không ảnh hưởng điểm PR hay mặc định đẩy GitHub"
               >
                 Shadow
@@ -2234,10 +2225,10 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             )}
             {finding.source === 'human' && finding.carriedOverStatus && (
               <span
-                className={`shrink-0 rounded border px-1.5 py-0 text-[9.5px] font-semibold ${
+                className={`shrink-0 rounded px-1.5 py-0 text-[9.5px] font-semibold ${
                   finding.carriedOverStatus === 'line-changed'
-                    ? 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300'
-                    : 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                    ? 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
+                    : 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
                 }`}
               >
                 {finding.carriedOverStatus === 'line-changed'
@@ -2280,21 +2271,19 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
         data-finding-id={finding.id}
         onClick={() => onFocus(finding.id)}
         className={`prism-card relative rounded-xl p-3.5 transition-all ${
-          focused ? 'border-l-4 border-l-violet-500 ring-2 ring-violet-500/35' : ''
-        } ${
-          isAccepted
-            ? 'border-emerald-500/40 bg-emerald-500/[0.04]'
-            : isDismissed
-              ? 'opacity-75'
+          focused
+            ? 'shadow-[0_6px_26px_-6px_rgba(139,92,246,0.34)] bg-violet-500/[0.06] dark:bg-[#1a1c2b]'
+            : isAccepted
+              ? 'bg-emerald-500/[0.06]'
               : ''
-        }`}
+        } ${isDismissed ? 'opacity-75' : ''}`}
       >
         {/* Top Meta Row */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {/* Source Badge */}
             <span
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${sourceMeta.badgeClass}`}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold ${sourceMeta.badgeClass}`}
             >
               {finding.source === 'ast-100' && <ShieldCheck className="h-3 w-3" />}
               {finding.source === 'repo-dna' && <Dna className="h-3 w-3" />}
@@ -2307,7 +2296,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
 
             {/* Severity Badge */}
             <span
-              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${severityMeta.badgeClass}`}
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${severityMeta.badgeClass}`}
             >
               <span className={`h-1.5 w-1.5 rounded-full ${severityMeta.dotClass}`} />
               {severityMeta.label}
@@ -2330,7 +2319,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             {/* Shadow Mode Indicator */}
             {finding.shadow && (
               <span
-                className="rounded-md border border-dashed border-amber-500/45 bg-amber-500/[0.08] px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                className="rounded-md bg-amber-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
                 title="Rule đang chạy chế độ Shadow — chỉ theo dõi độ chính xác, không trừ điểm PR và không mặc định đẩy lên GitHub"
               >
                 Shadow
@@ -2340,10 +2329,10 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             {/* Carried-Over Human Comment Status */}
             {finding.source === 'human' && finding.carriedOverStatus && (
               <span
-                className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${
+                className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
                   finding.carriedOverStatus === 'line-changed'
-                    ? 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300'
-                    : 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                    ? 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
+                    : 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
                 }`}
               >
                 {finding.carriedOverStatus === 'line-changed'
@@ -2400,7 +2389,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               rows={3}
               value={draftMsg}
               onChange={(e) => setDraftMsg(e.target.value)}
-              className="w-full rounded-lg border border-violet-500/45 bg-[var(--bg-canvas)] p-2.5 text-xs text-[var(--text-primary)] focus:outline-none"
+              className="w-full rounded-lg bg-[var(--bg-surface-2)]/80 p-2.5 text-xs text-[var(--text-primary)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
             />
             <div className="flex items-center justify-end gap-1.5">
               <button
@@ -2409,7 +2398,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   setEditing(false);
                   setDraftMsg(finding.editedMessage ?? finding.message);
                 }}
-                className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
               >
                 Hủy
               </button>
@@ -2420,7 +2409,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   await runPatch({ editedMessage: draftMsg.trim() });
                   setEditing(false);
                 }}
-                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105"
               >
                 Lưu
               </button>
@@ -2431,7 +2420,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   await runPatch({ editedMessage: draftMsg.trim(), decision: 'accepted' });
                   setEditing(false);
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/16 px-3 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 dark:text-emerald-300"
               >
                 <Check className="h-3 w-3" />
                 Lưu &amp; Chấp nhận
@@ -2446,7 +2435,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
 
         {/* Duplicate Match Comparison Strip */}
         {dup && (
-          <div className="mt-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] p-3">
+          <div className="mt-3 rounded-xl bg-amber-500/[0.08] p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
                 <Dna className="h-3.5 w-3.5" />
@@ -2541,15 +2530,15 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             cleanedSuggestion.includes('`') &&
             !/^(import|export|const|let|var|return|this\.|@|<)/.test(cleanedSuggestion);
           return (
-            <div className="mt-3 overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-code)]">
-              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-2.5 py-1 text-[10px] text-[var(--text-muted)]">
+            <div className="mt-3 overflow-hidden rounded-lg bg-[var(--bg-code)]">
+              <div className="flex items-center justify-between px-2.5 py-1.5 text-[10px] text-[var(--text-muted)]">
                 <div className="flex items-center gap-1.5">
                   <span className="font-medium text-emerald-700 dark:text-emerald-300">
                     Gợi ý sửa nhanh
                   </span>
                   {finding.githubSuggestion && (
                     <span
-                      className="inline-flex items-center gap-0.5 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300"
+                      className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/15 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300"
                       title="Khi đẩy lên GitHub, PR sẽ hiển thị nút Commit suggestion 1-click"
                     >
                       <Sparkles className="h-2.5 w-2.5" />
@@ -2571,11 +2560,11 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                 </button>
               </div>
               {isSingleLineProse ? (
-                <div className="p-2.5 text-xs leading-relaxed text-[var(--text-primary)]">
+                <div className="px-2.5 pb-2.5 pt-1 text-xs leading-relaxed text-[var(--text-primary)]">
                   {renderInlineMarkdown(cleanedSuggestion)}
                 </div>
               ) : (
-                <pre className="whitespace-pre-wrap break-words p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
+                <pre className="whitespace-pre-wrap break-words px-2.5 pb-2.5 pt-1 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
                   {cleanedSuggestion}
                 </pre>
               )}
@@ -2587,7 +2576,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
         {reportingFp && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="mt-3 flex flex-col gap-2 rounded-lg border border-rose-500/30 bg-rose-500/[0.06] p-2.5"
+            className="mt-3 flex flex-col gap-2 rounded-lg bg-rose-500/[0.08] p-2.5"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1">
@@ -2603,10 +2592,10 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                       type="button"
                       onClick={() => setFpScope(scope)}
                       title={meta.description}
-                      className={`rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                      className={`rounded-md px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
                         active
                           ? meta.badgeClass
-                          : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                       }`}
                     >
                       {meta.label}
@@ -2621,7 +2610,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   void navigator.clipboard.writeText(`// prism-ignore-next-line ${finding.ruleId}`);
                   onCopySuccess('Đã copy // prism-ignore-next-line');
                 }}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] transition-colors hover:border-violet-500/35 hover:text-[var(--text-primary)]"
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
                 title={`Copy "// prism-ignore-next-line ${finding.ruleId}"`}
               >
                 <Copy className="h-2.5 w-2.5" />
@@ -2653,7 +2642,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   }
                 }}
                 placeholder="Lý do báo sai để lần sau không lặp lại (tùy chọn)..."
-                className="min-w-0 flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-rose-500/50 focus:outline-none"
+                className="min-w-0 flex-1 rounded-md bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
               />
               <button
                 type="button"
@@ -2683,7 +2672,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
         )}
 
         {/* Decluttered Action Bar: 3 Primary Buttons + `⋯` Secondary Dropdown */}
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
@@ -2692,10 +2681,10 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                 e.stopPropagation();
                 void runPatch({ decision: isAccepted ? 'pending' : 'accepted' });
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-all ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-all ${
                 isAccepted
-                  ? 'border-emerald-500/45 bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
-                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
+                  ? 'bg-emerald-500/22 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
               }`}
             >
               <Check className="h-3.5 w-3.5" />
@@ -2716,10 +2705,10 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   decision: finding.decision === 'dismissed' ? 'pending' : 'dismissed'
                 });
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
                 finding.decision === 'dismissed'
-                  ? 'border-slate-500/40 bg-slate-500/20 text-slate-700 dark:text-slate-300'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                  ? 'bg-slate-500/22 text-slate-700 dark:text-slate-300'
+                  : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:brightness-105'
               }`}
             >
               <XCircle className="h-3.5 w-3.5" />
@@ -2739,7 +2728,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   e.stopPropagation();
                   onBatchUpdateRule(finding.ruleId, 'accepted');
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
                 title={`Chốt toàn bộ ${sameRulePendingCount} lỗi đang chờ của rule ${finding.ruleId}`}
               >
                 <CheckCheck className="h-3.5 w-3.5" />
@@ -2757,7 +2746,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                 setMoreOpen((v) => !v);
               }}
               title="Thao tác khác (Sửa, Báo sai, Tạo Rule...)"
-              className="flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <MoreHorizontal className="h-4 w-4" />
             </button>
@@ -2821,26 +2810,23 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                 </button>
 
                 {finding.source === 'human' && (
-                  <>
-                    <div className="my-1 border-t border-[var(--border-hairline)]" />
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={async () => {
-                        setMoreOpen(false);
-                        setBusy(true);
-                        try {
-                          await onDeleteManual(finding.id);
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-rose-700 transition-colors hover:bg-rose-500/12 dark:text-rose-300"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>Xóa nhận xét</span>
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setMoreOpen(false);
+                      setBusy(true);
+                      try {
+                        await onDeleteManual(finding.id);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="mt-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-rose-700 transition-colors hover:bg-rose-500/12 dark:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Xóa nhận xét</span>
+                  </button>
                 )}
               </div>
             )}
@@ -2864,10 +2850,10 @@ const GitHubThreadCard: React.FC<{ comment: GitHubReviewComment }> = React.memo(
 
   return (
     <div
-      className={`rounded-lg border transition-colors ${
+      className={`rounded-lg transition-colors ${
         comment.isResolved
-          ? 'border-[var(--border-hairline)] bg-[var(--bg-surface)]/75 opacity-85 hover:opacity-100'
-          : 'border-sky-500/30 bg-sky-500/[0.05]'
+          ? 'bg-[var(--bg-surface)]/80 opacity-85 hover:opacity-100'
+          : 'bg-sky-500/[0.08]'
       }`}
     >
       <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px]">
@@ -2930,7 +2916,7 @@ const GitHubThreadCard: React.FC<{ comment: GitHubReviewComment }> = React.memo(
       </div>
 
       {expanded && (
-        <div className="border-t border-[var(--border-hairline)]/70 px-3 py-2 text-xs text-[var(--text-secondary)]">
+        <div className="px-3 pb-2.5 pt-1 text-xs text-[var(--text-secondary)]">
           <p className="whitespace-pre-line leading-relaxed">
             {renderInlineMarkdown(comment.body)}
           </p>
@@ -2953,7 +2939,7 @@ const GitHubThreadCard: React.FC<{ comment: GitHubReviewComment }> = React.memo(
               </button>
 
               {repliesOpen && (
-                <div className="mt-1.5 flex flex-col gap-1.5 border-l-2 border-sky-500/25 pl-3">
+                <div className="mt-1.5 flex flex-col gap-1.5 rounded-lg bg-[var(--bg-surface)]/75 p-2.5">
                   {replies.map((r, idx) => (
                     <div key={`${comment.id}-r-${idx}`} className="text-[11px]">
                       <div className="flex items-center gap-1.5 text-[10px]">

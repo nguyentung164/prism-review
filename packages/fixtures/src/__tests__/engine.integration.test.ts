@@ -10,7 +10,11 @@ import {
   generateFixPrompt,
   startServer
 } from '@prism/engine';
-import type { ReviewRun } from '@prism/shared';
+import type {
+  BatchFindingUpdateResponse,
+  FileSliceResponse,
+  ReviewRun
+} from '@prism/shared';
 
 async function waitForCompletion(
   mgr: ReviewPipelineManager,
@@ -192,6 +196,56 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
       expect(runRes.status).toBe(200);
       const fetchedRun = (await runRes.json()) as ReviewRun;
       expect(fetchedRun.id).toBe(completedRun.id);
+      // Persisted run strips raw newContent to keep DB & HTTP payloads lean
+      const anyNewContent = fetchedRun.units.some((u) =>
+        u.files.some((f) => typeof f.newContent === 'string' && f.newContent.length > 0)
+      );
+      expect(anyNewContent).toBe(false);
+
+      // Lightweight listRuns returns summary-only runs (empty heavy arrays)
+      const listRes = await fetch(`${handle.url}/api/runs`);
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as ReviewRun[];
+      expect(listJson.length).toBeGreaterThanOrEqual(1);
+      const listed = listJson.find((r) => r.id === completedRun.id)!;
+      expect(listed).toBeDefined();
+      expect(listed.units).toHaveLength(0);
+      expect(listed.findings).toHaveLength(0);
+      expect(listed.summary.countsByDecision.accepted).toBe(2);
+
+      // Transactional batch finding update endpoint
+      const batchTargets = fetchedRun.findings.filter((f) => f.decision === 'pending').slice(0, 5);
+      expect(batchTargets.length).toBe(5);
+      const batchRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/findings/batch`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          updates: batchTargets.map((f) => ({ findingId: f.id, decision: 'dismissed' }))
+        })
+      });
+      expect(batchRes.status).toBe(200);
+      const batchJson = (await batchRes.json()) as BatchFindingUpdateResponse;
+      expect(batchJson.updated).toHaveLength(5);
+      expect(batchJson.summary.countsByDecision.dismissed).toBeGreaterThanOrEqual(5);
+
+      // Code Peek file-slice endpoint + path traversal protection
+      const baseApiCaller = fetchedRun.units
+        .find((u) => u.files.some((f) => f.path.endsWith('base-api.service.ts')))
+        ?.blastRadius.find((c) => !c.inPr);
+      expect(baseApiCaller).toBeDefined();
+      const sliceRes = await fetch(
+        `${handle.url}/api/repo/file-slice?repoPath=${encodeURIComponent(demoInfo.repoPath)}&filePath=${encodeURIComponent(baseApiCaller!.filePath)}&line=${baseApiCaller!.line}&radius=8`
+      );
+      expect(sliceRes.status).toBe(200);
+      const sliceJson = (await sliceRes.json()) as FileSliceResponse;
+      expect(sliceJson.filePath).toBe(baseApiCaller!.filePath);
+      expect(sliceJson.highlightLine).toBe(baseApiCaller!.line);
+      expect(sliceJson.lines.some((l) => l.lineNumber === baseApiCaller!.line && l.isHighlight)).toBe(true);
+
+      const traversalRes = await fetch(
+        `${handle.url}/api/repo/file-slice?repoPath=${encodeURIComponent(demoInfo.repoPath)}&filePath=${encodeURIComponent('../../../../etc/passwd')}&line=1`
+      );
+      expect(traversalRes.status).toBe(403);
 
       const demoRes = await fetch(`${handle.url}/api/runs/demo`, {
         method: 'POST',

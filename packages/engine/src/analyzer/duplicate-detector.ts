@@ -309,6 +309,137 @@ function buildDuplicateFinding(
   };
 }
 
+interface DnaAssetIndexes {
+  byNormName: Map<string, number[]>;
+  byStrippedName: Map<string, number[]>;
+  byLiteralValue: Map<string, number[]>;
+  byToken: Map<string, number[]>;
+  byTrigram: Map<string, number[]>;
+}
+
+function addToIndex(map: Map<string, number[]>, key: string, idx: number): void {
+  if (!key) return;
+  let list = map.get(key);
+  if (!list) {
+    list = [];
+    map.set(key, list);
+  }
+  if (list[list.length - 1] !== idx) {
+    list.push(idx);
+  }
+}
+
+function buildDnaAssetIndexes(dnaAssets: RepoAsset[]): DnaAssetIndexes {
+  const byNormName = new Map<string, number[]>();
+  const byStrippedName = new Map<string, number[]>();
+  const byLiteralValue = new Map<string, number[]>();
+  const byToken = new Map<string, number[]>();
+  const byTrigram = new Map<string, number[]>();
+
+  for (let i = 0; i < dnaAssets.length; i++) {
+    const asset = dnaAssets[i];
+    const norm = normalizeSymbolName(asset.name);
+    if (norm.length >= 3) {
+      addToIndex(byNormName, norm, i);
+    }
+
+    if (asset.isSharedLocation) {
+      const stripped = stripNoisePrefix(asset.name);
+      if (stripped.length >= 3) {
+        addToIndex(byStrippedName, stripped, i);
+      }
+    }
+
+    if (
+      asset.literalValues.length >= 2 &&
+      (asset.kind === 'constant' || asset.kind === 'enum' || asset.kind === 'type')
+    ) {
+      for (const normVal of meaningfulLiterals(asset.literalValues).keys()) {
+        addToIndex(byLiteralValue, normVal, i);
+      }
+    }
+
+    if (asset.isSharedLocation) {
+      for (const tok of asset.tokens) {
+        addToIndex(byToken, tok.toLowerCase(), i);
+      }
+      for (const tok of splitIdentifierTokens(asset.name)) {
+        addToIndex(byToken, tok.toLowerCase(), i);
+      }
+      if (
+        asset.kind === 'helper' ||
+        asset.kind === 'pipe' ||
+        asset.kind === 'constant' ||
+        asset.kind === 'enum'
+      ) {
+        for (const tri of trigrams(asset.name)) {
+          addToIndex(byTrigram, tri, i);
+        }
+      }
+    }
+  }
+
+  return { byNormName, byStrippedName, byLiteralValue, byToken, byTrigram };
+}
+
+function collectCandidateIndices(
+  newAsset: RepoAsset,
+  indexes: DnaAssetIndexes,
+): number[] {
+  const candidates = new Set<number>();
+  const addList = (list?: number[]) => {
+    if (!list) return;
+    for (const idx of list) candidates.add(idx);
+  };
+
+  const normNew = normalizeSymbolName(newAsset.name);
+  if (normNew.length >= 3) {
+    addList(indexes.byNormName.get(normNew));
+    addList(indexes.byStrippedName.get(stripNoisePrefix(newAsset.name)));
+  }
+
+  if (
+    newAsset.literalValues.length >= 2 &&
+    (newAsset.kind === 'constant' || newAsset.kind === 'enum' || newAsset.kind === 'type')
+  ) {
+    for (const normVal of meaningfulLiterals(newAsset.literalValues).keys()) {
+      addList(indexes.byLiteralValue.get(normVal));
+    }
+  }
+
+  if (
+    newAsset.kind === 'interface' ||
+    newAsset.kind === 'type' ||
+    newAsset.kind === 'helper' ||
+    newAsset.kind === 'pipe' ||
+    newAsset.kind === 'constant' ||
+    newAsset.kind === 'enum'
+  ) {
+    for (const tok of newAsset.tokens) {
+      addList(indexes.byToken.get(tok.toLowerCase()));
+    }
+    for (const tok of splitIdentifierTokens(newAsset.name)) {
+      addList(indexes.byToken.get(tok.toLowerCase()));
+    }
+  }
+
+  if (
+    newAsset.kind === 'helper' ||
+    newAsset.kind === 'pipe' ||
+    newAsset.kind === 'constant' ||
+    newAsset.kind === 'enum'
+  ) {
+    for (const tri of trigrams(newAsset.name)) {
+      addList(indexes.byTrigram.get(tri));
+    }
+  }
+
+  if (candidates.size <= 1) {
+    return Array.from(candidates);
+  }
+  return Array.from(candidates).sort((a, b) => a - b);
+}
+
 export function detectDuplicateAssets(
   files: ParsedFileDiff[],
   dna: RepoDNA,
@@ -326,6 +457,8 @@ export function detectDuplicateAssets(
   if (dnaAssets.length === 0) {
     return { matches, findings };
   }
+
+  const indexes = buildDnaAssetIndexes(dnaAssets);
 
   for (const file of files) {
     if (file.status === 'deleted' || file.isNoise || file.isBinary) continue;
@@ -351,9 +484,11 @@ export function detectDuplicateAssets(
         continue;
       }
 
+      const candidateIndices = collectCandidateIndices(newAsset, indexes);
       let bestMatch: DuplicateMatch | null = null;
 
-      for (const existing of dnaAssets) {
+      for (const idx of candidateIndices) {
+        const existing = dnaAssets[idx];
         if (existing.filePath === file.path) continue;
         // Skip comparing shared-to-shared unless exact same symbol name in another file
         const candidate = evaluateCandidate(newAsset, existing);

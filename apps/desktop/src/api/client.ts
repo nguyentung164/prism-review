@@ -1,10 +1,13 @@
 import {
   API_ROUTES,
   DEFAULT_ENGINE_URL,
+  type BatchFindingUpdateItem,
+  type BatchFindingUpdateResponse,
   type CompileRuleRequest,
   type CompileRuleResponse,
   type EnvironmentStatus,
   type FalsePositiveSuppression,
+  type FileSliceResponse,
   type Finding,
   type FindingDecision,
   type FixPromptOptions,
@@ -112,6 +115,22 @@ export const apiClient = {
   getRepoInfo(repoPath: string): Promise<RepoInfoResponse> {
     return request<RepoInfoResponse>(
       `${API_ROUTES.REPO_INFO}${encodeQuery({ repoPath })}`
+    );
+  },
+
+  getFileSlice(
+    repoPath: string,
+    filePath: string,
+    line: number,
+    radius = 15
+  ): Promise<FileSliceResponse> {
+    return request<FileSliceResponse>(
+      `${API_ROUTES.REPO_FILE_SLICE}${encodeQuery({
+        repoPath,
+        filePath,
+        line: String(line),
+        radius: String(radius)
+      })}`
     );
   },
 
@@ -231,6 +250,19 @@ export const apiClient = {
     );
   },
 
+  batchUpdateFindings(
+    runId: string,
+    updates: BatchFindingUpdateItem[]
+  ): Promise<BatchFindingUpdateResponse> {
+    return request<BatchFindingUpdateResponse>(
+      `${API_ROUTES.FINDINGS_BATCH}/${encodeURIComponent(runId)}/findings/batch`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ updates })
+      }
+    );
+  },
+
   publishGitHub(
     runId: string,
     payload: Omit<GitHubPublishRequest, 'runId'>
@@ -267,17 +299,24 @@ export interface StreamHandlers {
 /**
  * Subscribe to SSE stream `/api/runs/:runId/stream` with graceful handling for
  * both named events (`progress`, `run-updated`) and default `message` events.
+ * Avoids duplicate `getRun()` fetch when `run-updated` already delivers the full ReviewRun.
  */
 export function subscribeRunStream(runId: string, handlers: StreamHandlers): () => void {
   const url = `${ENGINE_URL}${API_ROUTES.RUN_STREAM}/${encodeURIComponent(runId)}/stream`;
   let closed = false;
   let source: EventSource | null = null;
   let pollTimer: number | null = null;
+  let terminalFallbackTimer: number | null = null;
+  let receivedRunUpdate = false;
 
   const stopPolling = () => {
     if (pollTimer !== null) {
       window.clearInterval(pollTimer);
       pollTimer = null;
+    }
+    if (terminalFallbackTimer !== null) {
+      window.clearTimeout(terminalFallbackTimer);
+      terminalFallbackTimer = null;
     }
   };
 
@@ -286,6 +325,7 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
     try {
       const run = await apiClient.getRun(runId);
       if (!closed) {
+        receivedRunUpdate = true;
         handlers.onRunUpdated(run);
         if (run.status !== 'running') {
           cleanup();
@@ -301,6 +341,11 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
     try {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       if (eventType === 'run-updated' || ('units' in parsed && 'findings' in parsed)) {
+        receivedRunUpdate = true;
+        if (terminalFallbackTimer !== null) {
+          window.clearTimeout(terminalFallbackTimer);
+          terminalFallbackTimer = null;
+        }
         const run = parsed as unknown as ReviewRun;
         handlers.onRunUpdated(run);
         if (run.status !== 'running') {
@@ -312,11 +357,19 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
         const ev = parsed as unknown as ScanProgressEvent;
         handlers.onProgress(ev);
         if (
-          ev.stage === 'completed' ||
-          ev.stage === 'paused-rate-limit' ||
-          ev.stage === 'error'
+          (ev.stage === 'completed' ||
+            ev.stage === 'paused-rate-limit' ||
+            ev.stage === 'error') &&
+          !receivedRunUpdate &&
+          terminalFallbackTimer === null
         ) {
-          void fetchLatestRun();
+          // Wait briefly for the server's `run-updated` SSE payload before falling back to GET
+          terminalFallbackTimer = window.setTimeout(() => {
+            terminalFallbackTimer = null;
+            if (!closed && !receivedRunUpdate) {
+              void fetchLatestRun();
+            }
+          }, 500);
         }
       }
     } catch {

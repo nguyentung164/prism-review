@@ -41,6 +41,10 @@ export const API_ROUTES = {
   RUN_CANCEL: '/api/runs',
   /** PATCH /api/runs/:runId/findings/:findingId { decision?, editedMessage?, falsePositiveReason? } -> Finding */
   FINDING_UPDATE: '/api/runs',
+  /** PATCH /api/runs/:runId/findings/batch BatchFindingUpdateRequest -> BatchFindingUpdateResponse */
+  FINDINGS_BATCH: '/api/runs',
+  /** GET /api/repo/file-slice?repoPath=...&filePath=...&line=...&radius=15 -> FileSliceResponse */
+  REPO_FILE_SLICE: '/api/repo/file-slice',
   /** POST /api/runs/:runId/publish-github GitHubPublishRequest -> GitHubPublishResult */
   PUBLISH_GITHUB: '/api/runs',
   /** POST /api/runs/:runId/fix-prompt FixPromptOptions -> FixPromptResult */

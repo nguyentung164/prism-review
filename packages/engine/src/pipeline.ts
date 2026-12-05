@@ -193,6 +193,21 @@ export function attachFindingCountsAndSummary(
   };
 }
 
+function stripNewContentFromRun(run: ReviewRun): ReviewRun {
+  if (!run.units || run.units.length === 0) return run;
+  return {
+    ...run,
+    units: run.units.map((unit) => ({
+      ...unit,
+      files: unit.files.map((file) => {
+        if (file.newContent === undefined) return file;
+        const { newContent: _omit, ...rest } = file;
+        return rest;
+      })
+    }))
+  };
+}
+
 function isRuleEnabled(ruleId: string, rules: ReviewRule[]): boolean {
   const found = rules.find((r) => r.id === ruleId);
   return found ? found.enabled : true;
@@ -247,8 +262,15 @@ export class ReviewPipelineManager extends EventEmitter {
   }
 
   private emitRunUpdated(run: ReviewRun): void {
-    this.emit(`run-updated:${run.id}`, run);
-    this.emit('run-updated', run);
+    const stripped = stripNewContentFromRun(run);
+    this.emit(`run-updated:${stripped.id}`, stripped);
+    this.emit('run-updated', stripped);
+  }
+
+  private persistRun(run: ReviewRun): ReviewRun {
+    const stripped = stripNewContentFromRun(run);
+    this.db.saveRun(stripped);
+    return stripped;
   }
 
   public cancelRun(runId: string): boolean {
@@ -270,7 +292,7 @@ export class ReviewPipelineManager extends EventEmitter {
         completedAt: new Date().toISOString(),
         error: 'Cancelled by user'
       };
-      this.db.saveRun(updated);
+      const persisted = this.persistRun(updated);
       this.emitProgress({
         runId,
         stage: 'error',
@@ -278,7 +300,7 @@ export class ReviewPipelineManager extends EventEmitter {
         message: 'Review run cancelled',
         timestamp: new Date().toISOString()
       });
-      this.emitRunUpdated(updated);
+      this.emitRunUpdated(persisted);
     }
 
     return true;
@@ -353,7 +375,7 @@ export class ReviewPipelineManager extends EventEmitter {
       };
     }
 
-    this.db.saveRun(initialRun);
+    this.persistRun(initialRun);
     this.progressHistory.set(runId, []);
 
     const controller = new AbortController();
@@ -571,7 +593,7 @@ export class ReviewPipelineManager extends EventEmitter {
         run.findings,
         consistencyMetrics
       );
-      this.db.saveRun(run);
+      this.persistRun(run);
 
       // ── Stage 7: Scoped AI Batches (Claude Code / Codex CLI) ─────────────
       let finalFindings = [...deterministicFindings];
@@ -651,7 +673,7 @@ export class ReviewPipelineManager extends EventEmitter {
           run.error =
             aiResult.rateLimitError ??
             'Subscription rate limit reached. Click Resume once quota resets.';
-          this.db.saveRun(run);
+          const persistedPaused = this.persistRun(run);
           this.emitProgress({
             runId,
             stage: 'paused-rate-limit',
@@ -663,7 +685,7 @@ export class ReviewPipelineManager extends EventEmitter {
             findingsSoFar: finalFindings.length,
             timestamp: new Date().toISOString()
           });
-          this.emitRunUpdated(run);
+          this.emitRunUpdated(persistedPaused);
           return;
         }
       }
@@ -680,7 +702,7 @@ export class ReviewPipelineManager extends EventEmitter {
       run.status = 'completed';
       run.completedAt = new Date().toISOString();
       run.error = undefined;
-      this.db.saveRun(run);
+      const persistedDone = this.persistRun(run);
 
       this.emitProgress({
         runId,
@@ -690,7 +712,7 @@ export class ReviewPipelineManager extends EventEmitter {
         findingsSoFar: finalFindings.length,
         timestamp: new Date().toISOString()
       });
-      this.emitRunUpdated(run);
+      this.emitRunUpdated(persistedDone);
     } catch (err) {
       if (signal.aborted) {
         return; // cancelRun already updated status and emitted events
@@ -699,7 +721,7 @@ export class ReviewPipelineManager extends EventEmitter {
       run.status = 'failed';
       run.completedAt = new Date().toISOString();
       run.error = message;
-      this.db.saveRun(run);
+      const persistedErr = this.persistRun(run);
 
       this.emitProgress({
         runId,
@@ -708,7 +730,7 @@ export class ReviewPipelineManager extends EventEmitter {
         message: `Review failed: ${message}`,
         timestamp: new Date().toISOString()
       });
-      this.emitRunUpdated(run);
+      this.emitRunUpdated(persistedErr);
     }
   }
 }

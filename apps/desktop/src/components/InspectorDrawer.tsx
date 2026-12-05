@@ -1,9 +1,13 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
   CheckCheck,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Dna,
+  Eye,
+  FileCode2,
   GitFork,
   Radio,
   Send,
@@ -17,162 +21,178 @@ import type {
   Finding,
   ReviewRun
 } from '@prism/shared';
-import { fileBasename, SEVERITY_META, SOURCE_META } from '../utils/format';
+import { fileBasename, parseInlineMarkdown, SEVERITY_META, SOURCE_META } from '../utils/format';
 
 export type InspectorTab = 'drift' | 'dna' | 'blast' | 'accepted';
 
 interface InspectorDrawerProps {
+  width: number;
   run: ReviewRun;
   selectedUnit: AngularUnit | null;
   activeTab: InspectorTab;
   onChangeTab: (tab: InspectorTab) => void;
-  onJumpToFile: (filePath: string, findingId?: string) => void;
+  onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
+  onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onUnacceptFinding: (findingId: string) => void;
   onAcceptAllAstHigh: () => void;
   onOpenExport: (initialTab: 'github' | 'prompt') => void;
   batchAccepting: boolean;
 }
 
-export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
-  run,
-  selectedUnit,
-  activeTab,
-  onChangeTab,
-  onJumpToFile,
-  onUnacceptFinding,
-  onAcceptAllAstHigh,
-  onOpenExport,
-  batchAccepting
-}) => {
-  const acceptedFindings = useMemo(
-    () => run.findings.filter((f) => f.decision === 'accepted'),
-    [run.findings]
-  );
+export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
+  ({
+    width,
+    run,
+    selectedUnit,
+    activeTab,
+    onChangeTab,
+    onJumpToFile,
+    onPeekFile,
+    onUnacceptFinding,
+    onAcceptAllAstHigh,
+    onOpenExport,
+    batchAccepting
+  }) => {
+    const acceptedFindings = useMemo(
+      () => run.findings.filter((f) => f.decision === 'accepted'),
+      [run.findings]
+    );
 
-  const pendingAstHighCount = useMemo(
-    () =>
-      run.findings.filter(
-        (f) =>
-          f.decision === 'pending' &&
-          f.source === 'ast-100' &&
-          (f.severity === 'critical' || f.severity === 'high')
-      ).length,
-    [run.findings]
-  );
+    const pendingAstHighCount = useMemo(
+      () =>
+        run.findings.filter(
+          (f) =>
+            f.decision === 'pending' &&
+            f.source === 'ast-100' &&
+            (f.severity === 'critical' || f.severity === 'high')
+        ).length,
+      [run.findings]
+    );
 
-  const blastCallers = selectedUnit?.blastRadius ?? [];
-  const externalCallers = blastCallers.filter((b) => !b.inPr);
-  const internalCallers = blastCallers.filter((b) => b.inPr);
+    const blastCallers = selectedUnit?.blastRadius ?? [];
+    const externalCallers = blastCallers.filter((b) => !b.inPr);
+    const internalCallers = blastCallers.filter((b) => b.inPr);
 
-  const tabs: Array<{
-    id: InspectorTab;
-    label: string;
-    count?: number;
-    icon: React.ReactNode;
-  }> = [
-    {
-      id: 'drift',
-      label: 'Lệch chuẩn',
-      count: run.consistencyMetrics.filter((m) => m.driftScore > 0).length,
-      icon: <GitFork className="h-3.5 w-3.5" />
-    },
-    {
-      id: 'dna',
-      label: 'Repo DNA',
-      count: run.duplicates.length,
-      icon: <Dna className="h-3.5 w-3.5" />
-    },
-    {
-      id: 'blast',
-      label: 'Blast Radius',
-      count: externalCallers.length,
-      icon: <Radio className="h-3.5 w-3.5" />
-    },
-    {
-      id: 'accepted',
-      label: 'Đã chốt',
-      count: acceptedFindings.length,
-      icon: <CheckCircle2 className="h-3.5 w-3.5" />
-    }
-  ];
+    const tabs: Array<{
+      id: InspectorTab;
+      label: string;
+      count?: number;
+      icon: React.ReactNode;
+    }> = [
+      {
+        id: 'drift',
+        label: 'Lệch chuẩn',
+        count: run.consistencyMetrics.filter((m) => m.driftScore > 0).length,
+        icon: <GitFork className="h-3.5 w-3.5" />
+      },
+      {
+        id: 'dna',
+        label: 'Repo DNA',
+        count: run.duplicates.length,
+        icon: <Dna className="h-3.5 w-3.5" />
+      },
+      {
+        id: 'blast',
+        label: 'Blast Radius',
+        count: externalCallers.length,
+        icon: <Radio className="h-3.5 w-3.5" />
+      },
+      {
+        id: 'accepted',
+        label: 'Đã chốt',
+        count: acceptedFindings.length,
+        icon: <CheckCircle2 className="h-3.5 w-3.5" />
+      }
+    ];
 
-  return (
-    <aside className="flex w-[348px] shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-elevated)]">
-      {/* Contextual Mini-Tabs */}
-      <div className="grid grid-cols-4 gap-1 border-b border-[var(--border-hairline)] p-2">
-        {tabs.map((tab) => {
-          const isActive = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => onChangeTab(tab.id)}
-              className={`flex flex-col items-center gap-1 rounded-lg border px-1 py-1.5 text-[10px] font-medium transition-all ${
-                isActive
-                  ? 'border-violet-500/40 bg-[var(--bg-active)] text-[var(--text-primary)]'
-                  : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
-              }`}
-            >
-              <div className="flex items-center gap-1">
-                {tab.icon}
-                {typeof tab.count === 'number' && tab.count > 0 && (
-                  <span
-                    className={`rounded-full px-1 font-mono text-[9px] font-bold tabular-nums ${
-                      tab.id === 'accepted'
-                        ? 'bg-emerald-500/20 text-emerald-400'
-                        : 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
-                    }`}
-                  >
-                    {tab.count}
-                  </span>
-                )}
-              </div>
-              <span className="truncate">{tab.label}</span>
-            </button>
-          );
-        })}
-      </div>
+    return (
+      <aside
+        style={{ width }}
+        className="flex shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-elevated)]"
+      >
+        {/* Contextual Mini-Tabs */}
+        <div className="grid grid-cols-4 gap-1 border-b border-[var(--border-hairline)] p-2">
+          {tabs.map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => onChangeTab(tab.id)}
+                className={`flex flex-col items-center gap-1 rounded-lg border px-1 py-1.5 text-[10px] font-medium transition-all ${
+                  isActive
+                    ? 'border-violet-500/40 bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                }`}
+              >
+                <div className="flex items-center gap-1">
+                  {tab.icon}
+                  {typeof tab.count === 'number' && tab.count > 0 && (
+                    <span
+                      className={`rounded-full px-1 font-mono text-[9px] font-bold tabular-nums ${
+                        tab.id === 'accepted'
+                          ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                          : tab.id === 'blast'
+                            ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
+                            : 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  )}
+                </div>
+                <span className="truncate">{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
 
-      {/* Tab Content */}
-      <div className="flex-1 overflow-y-auto p-3.5">
-        {activeTab === 'drift' && (
-          <DriftPanel
-            metrics={run.consistencyMetrics}
-            onJumpToFile={onJumpToFile}
-          />
-        )}
+        {/* Tab Content */}
+        <div className="flex-1 overflow-y-auto p-3.5">
+          {activeTab === 'drift' && (
+            <DriftPanel
+              metrics={run.consistencyMetrics}
+              onJumpToFile={onJumpToFile}
+            />
+          )}
 
-        {activeTab === 'dna' && (
-          <RepoDnaPanel
-            summary={run.repoDnaSummary}
-            duplicates={run.duplicates}
-            onJumpToFile={onJumpToFile}
-          />
-        )}
+          {activeTab === 'dna' && (
+            <RepoDnaPanel
+              summary={run.repoDnaSummary}
+              duplicates={run.duplicates}
+              onJumpToFile={onJumpToFile}
+              onPeekFile={onPeekFile}
+            />
+          )}
 
-        {activeTab === 'blast' && (
-          <BlastRadiusPanel
-            unit={selectedUnit}
-            externalCallers={externalCallers}
-            internalCallers={internalCallers}
-          />
-        )}
+          {activeTab === 'blast' && (
+            <BlastRadiusPanel
+              unit={selectedUnit}
+              externalCallers={externalCallers}
+              internalCallers={internalCallers}
+              onJumpToFile={onJumpToFile}
+              onPeekFile={onPeekFile}
+            />
+          )}
 
-        {activeTab === 'accepted' && (
-          <AcceptedQueuePanel
-            accepted={acceptedFindings}
-            pendingAstHighCount={pendingAstHighCount}
-            batchAccepting={batchAccepting}
-            onAcceptAllAstHigh={onAcceptAllAstHigh}
-            onUnaccept={onUnacceptFinding}
-            onJumpToFile={onJumpToFile}
-            onOpenExport={onOpenExport}
-          />
-        )}
-      </div>
-    </aside>
-  );
-};
+          {activeTab === 'accepted' && (
+            <AcceptedQueuePanel
+              accepted={acceptedFindings}
+              pendingAstHighCount={pendingAstHighCount}
+              batchAccepting={batchAccepting}
+              onAcceptAllAstHigh={onAcceptAllAstHigh}
+              onUnaccept={onUnacceptFinding}
+              onJumpToFile={onJumpToFile}
+              onOpenExport={onOpenExport}
+            />
+          )}
+        </div>
+      </aside>
+    );
+  }
+);
+
+InspectorDrawer.displayName = 'InspectorDrawer';
 
 // ── 1. Consistency Drift Panel ───────────────────────────────────────────────
 
@@ -180,10 +200,12 @@ const DriftPanel: React.FC<{
   metrics: ConsistencyMetric[];
   onJumpToFile: (filePath: string) => void;
 }> = ({ metrics, onJumpToFile }) => {
+  const [expandedMetrics, setExpandedMetrics] = useState<Record<string, boolean>>({});
+
   if (metrics.length === 0) {
     return (
       <EmptyInspector
-        icon={<GitFork className="h-6 w-6 text-emerald-400" />}
+        icon={<GitFork className="h-6 w-6 text-emerald-700 dark:text-emerald-400" />}
         title="Code trong PR đồng nhất 100%"
         sub="Không phát hiện sự trộn lẫn phong cách giữa các file hay lệch chuẩn Repo DNA."
       />
@@ -198,19 +220,20 @@ const DriftPanel: React.FC<{
 
       {metrics.map((metric) => {
         const hasDrift = metric.driftScore > 0;
+        const expanded = Boolean(expandedMetrics[metric.id]);
+        const visibleOutliers = expanded ? metric.outlierFiles : metric.outlierFiles.slice(0, 4);
+        const hiddenCount = Math.max(0, metric.outlierFiles.length - 4);
+
         return (
-          <div
-            key={metric.id}
-            className="prism-card rounded-xl p-3"
-          >
+          <div key={metric.id} className="prism-card rounded-xl p-3">
             <div className="flex items-start justify-between gap-2">
-              <div>
+              <div className="min-w-0">
                 <div className="text-xs font-semibold text-[var(--text-primary)]">
                   {metric.name}
                 </div>
                 <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
                   Chuẩn repo:{' '}
-                  <span className="font-mono font-semibold text-emerald-400">
+                  <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
                     {metric.canonicalLabel}
                   </span>
                 </div>
@@ -218,8 +241,8 @@ const DriftPanel: React.FC<{
               <span
                 className={`shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] font-bold tabular-nums ${
                   hasDrift
-                    ? 'bg-violet-500/18 text-violet-300'
-                    : 'bg-emerald-500/15 text-emerald-400'
+                    ? 'bg-violet-500/18 text-violet-700 dark:text-violet-300'
+                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                 }`}
               >
                 {hasDrift ? `Lệch ${metric.driftScore}%` : 'Chuẩn'}
@@ -227,7 +250,7 @@ const DriftPanel: React.FC<{
             </div>
 
             {/* Stacked Horizontal Split Bar */}
-            <div className="mt-2.5 flex h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-canvas)]">
+            <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
               {metric.variants.map((v, idx) => (
                 <div
                   key={v.label}
@@ -250,7 +273,7 @@ const DriftPanel: React.FC<{
                 <div key={v.label} className="flex items-center gap-1">
                   <span
                     className={`h-2 w-2 rounded-full ${
-                      v.isCanonical ? 'bg-emerald-400' : 'bg-amber-400'
+                      v.isCanonical ? 'bg-emerald-500' : 'bg-amber-500'
                     }`}
                   />
                   <span className="font-medium text-[var(--text-secondary)]">
@@ -266,25 +289,50 @@ const DriftPanel: React.FC<{
               ))}
             </div>
 
-            {/* Clickable Outlier File Chips */}
+            {/* Sleek Hover Rows for Outlier Files (First 4 + Show More toggle) */}
             {metric.outlierFiles.length > 0 && (
               <div className="mt-2.5 border-t border-[var(--border-hairline)] pt-2">
-                <div className="mb-1.5 text-[10px] font-medium text-amber-400">
-                  File lệch chuẩn ({metric.outlierFiles.length}) — bấm để nhảy tới:
+                <div className="mb-1 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                  File lệch chuẩn ({metric.outlierFiles.length}):
                 </div>
-                <div className="flex flex-wrap gap-1">
-                  {metric.outlierFiles.map((filePath) => (
+                <div className="flex flex-col gap-0.5">
+                  {visibleOutliers.map((filePath) => (
                     <button
                       key={filePath}
                       type="button"
                       onClick={() => onJumpToFile(filePath)}
-                      className="rounded-md border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-500 dark:text-amber-300 transition-colors hover:bg-amber-500/20"
+                      className="group flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left font-mono text-[10.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       title={filePath}
                     >
-                      {fileBasename(filePath)}
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <FileCode2 className="h-3 w-3 shrink-0 text-amber-700/80 dark:text-amber-300/80" />
+                        <span className="truncate">{fileBasename(filePath)}</span>
+                      </span>
+                      <ArrowRight className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100" />
                     </button>
                   ))}
                 </div>
+                {hiddenCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedMetrics((prev) => ({ ...prev, [metric.id]: !prev[metric.id] }))
+                    }
+                    className="mt-1 inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10.5px] font-medium text-violet-700 transition-colors hover:bg-violet-500/10 dark:text-violet-300"
+                  >
+                    {expanded ? (
+                      <>
+                        <ChevronUp className="h-3 w-3" />
+                        Thu gọn
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="h-3 w-3" />
+                        Hiện thêm {hiddenCount} file
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -300,7 +348,8 @@ const RepoDnaPanel: React.FC<{
   summary?: ReviewRun['repoDnaSummary'];
   duplicates: DuplicateMatch[];
   onJumpToFile: (filePath: string) => void;
-}> = ({ summary, duplicates, onJumpToFile }) => {
+  onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
+}> = ({ summary, duplicates, onJumpToFile, onPeekFile }) => {
   const gp = summary?.goldenPatterns;
 
   return (
@@ -308,20 +357,20 @@ const RepoDnaPanel: React.FC<{
       {summary && (
         <div className="prism-card rounded-xl p-3">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-            <Dna className="h-3.5 w-3.5 text-amber-400" />
+            <Dna className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
             <span>Hồ sơ Repo DNA</span>
           </div>
 
           <div className="mt-2.5 grid grid-cols-2 gap-2">
-            <div className="rounded-lg bg-[var(--bg-canvas)]/70 px-2.5 py-2">
+            <div className="rounded-lg bg-[var(--bg-surface-2)]/70 px-2.5 py-2">
               <div className="text-[10px] text-[var(--text-muted)]">Tài sản đã lập chỉ mục</div>
               <div className="mt-0.5 font-mono text-base font-bold text-[var(--text-primary)] tabular-nums">
                 {summary.totalAssets}
               </div>
             </div>
-            <div className="rounded-lg bg-[var(--bg-canvas)]/70 px-2.5 py-2">
+            <div className="rounded-lg bg-[var(--bg-surface-2)]/70 px-2.5 py-2">
               <div className="text-[10px] text-[var(--text-muted)]">Shared Constants</div>
-              <div className="mt-0.5 font-mono text-base font-bold text-amber-400 tabular-nums">
+              <div className="mt-0.5 font-mono text-base font-bold text-amber-700 tabular-nums dark:text-amber-300">
                 {summary.sharedConstantsCount}
               </div>
             </div>
@@ -331,7 +380,10 @@ const RepoDnaPanel: React.FC<{
             <div className="mt-2.5 flex flex-wrap gap-1.5">
               <GoldenPill label="DI" value={gp.diStyle} />
               <GoldenPill label="State" value={gp.stateStyle} />
-              <GoldenPill label="Template" value={gp.controlFlowStyle === 'modern-at' ? '@if/@for' : gp.controlFlowStyle} />
+              <GoldenPill
+                label="Template"
+                value={gp.controlFlowStyle === 'modern-at' ? '@if/@for' : gp.controlFlowStyle}
+              />
               <GoldenPill label="CD" value={gp.changeDetectionDefault} />
               <GoldenPill label="Style" value={gp.componentStyle} />
             </div>
@@ -342,43 +394,64 @@ const RepoDnaPanel: React.FC<{
       <div>
         <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-[var(--text-primary)]">
           <span>Trùng lặp & Đẻ thừa phát hiện</span>
-          <span className="font-mono text-[10px] text-amber-400 tabular-nums">
+          <span className="font-mono text-[10px] text-amber-700 tabular-nums dark:text-amber-300">
             {duplicates.length} mục
           </span>
         </div>
 
         {duplicates.length === 0 ? (
           <EmptyInspector
-            icon={<Dna className="h-6 w-6 text-emerald-400" />}
+            icon={<Dna className="h-6 w-6 text-emerald-700 dark:text-emerald-400" />}
             title="Không có file trùng lặp"
             sub="Tất cả constant, enum và helper mới tạo không trùng với tài sản sẵn có."
           />
         ) : (
           <div className="flex flex-col gap-2">
             {duplicates.map((dup, idx) => (
-              <button
+              <div
                 key={`${dup.newFilePath}-${dup.newSymbol}-${idx}`}
-                type="button"
                 onClick={() => onJumpToFile(dup.newFilePath)}
-                className="prism-card group flex flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:border-amber-500/40"
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onJumpToFile(dup.newFilePath);
+                  }
+                }}
+                className="prism-card group flex cursor-pointer flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:border-amber-500/40"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-mono text-xs font-semibold text-amber-400">
+                  <span className="truncate font-mono text-xs font-semibold text-amber-700 dark:text-amber-300">
                     {dup.newSymbol}
                   </span>
-                  <span className="shrink-0 rounded-full bg-amber-500/18 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-400 tabular-nums">
+                  <span className="shrink-0 rounded-full bg-amber-500/18 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
                     {Math.round(dup.similarity * 100)}%
                   </span>
                 </div>
 
                 <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
-                  <span className="truncate font-mono text-rose-400">
+                  <span className="truncate font-mono text-rose-700 dark:text-rose-300">
                     {fileBasename(dup.newFilePath)}
                   </span>
                   <ArrowRight className="h-3 w-3 shrink-0" />
-                  <span className="truncate font-mono text-emerald-400">
-                    {fileBasename(dup.existingAsset.filePath)}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onPeekFile(
+                        dup.existingAsset.filePath,
+                        dup.existingAsset.line,
+                        dup.existingAsset.name,
+                        'Tài sản sẵn có trong Repo DNA'
+                      );
+                    }}
+                    className="inline-flex min-w-0 items-center gap-1 truncate rounded px-1 py-0.5 font-mono text-emerald-700 transition-colors hover:bg-emerald-500/12 hover:underline dark:text-emerald-300"
+                    title={`Xem nhanh ${dup.existingAsset.filePath}:${dup.existingAsset.line}`}
+                  >
+                    <Eye className="h-2.5 w-2.5 shrink-0" />
+                    <span className="truncate">{fileBasename(dup.existingAsset.filePath)}</span>
+                  </button>
                 </div>
 
                 {dup.overlappingValues.length > 0 && (
@@ -386,7 +459,7 @@ const RepoDnaPanel: React.FC<{
                     Giá trị: {dup.overlappingValues.slice(0, 4).join(', ')}
                   </div>
                 )}
-              </button>
+              </div>
             ))}
           </div>
         )}
@@ -396,9 +469,9 @@ const RepoDnaPanel: React.FC<{
 };
 
 const GoldenPill: React.FC<{ label: string; value: string }> = ({ label, value }) => (
-  <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 px-2 py-0.5 text-[10px]">
+  <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/70 px-2 py-0.5 text-[10px]">
     <span className="text-[var(--text-muted)]">{label}:</span>
-    <span className="font-mono font-semibold text-violet-400">{value}</span>
+    <span className="font-mono font-semibold text-violet-700 dark:text-violet-300">{value}</span>
   </span>
 );
 
@@ -408,7 +481,9 @@ const BlastRadiusPanel: React.FC<{
   unit: AngularUnit | null;
   externalCallers: AngularUnit['blastRadius'];
   internalCallers: AngularUnit['blastRadius'];
-}> = ({ unit, externalCallers, internalCallers }) => {
+  onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
+  onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
+}> = ({ unit, externalCallers, internalCallers, onJumpToFile, onPeekFile }) => {
   if (!unit) {
     return (
       <EmptyInspector
@@ -422,47 +497,73 @@ const BlastRadiusPanel: React.FC<{
   if (externalCallers.length === 0 && internalCallers.length === 0) {
     return (
       <EmptyInspector
-        icon={<Radio className="h-6 w-6 text-emerald-400" />}
+        icon={<Radio className="h-6 w-6 text-emerald-700 dark:text-emerald-400" />}
         title="Phạm vi ảnh hưởng an toàn"
         sub={`Không tìm thấy file nào bên ngoài PR đang gọi trực tiếp symbol đã thay đổi trong ${unit.name}.`}
       />
     );
   }
 
+  // Hoist single repeated symbol name to header when all callers share the same symbol
+  const allCallers = [...externalCallers, ...internalCallers];
+  const uniqueSymbols = Array.from(new Set(allCallers.map((c) => c.symbol).filter(Boolean)));
+  const sharedSymbol = uniqueSymbols.length === 1 ? uniqueSymbols[0] : null;
+
   return (
     <div className="flex flex-col gap-3">
       <div className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-        Các vị trí đang phụ thuộc vào symbol bị sửa trong{' '}
-        <span className="font-semibold text-[var(--text-primary)]">{unit.name}</span>.
+        Các vị trí đang phụ thuộc vào{' '}
+        {sharedSymbol ? (
+          <code className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 dark:text-rose-300">
+            {sharedSymbol}
+          </code>
+        ) : (
+          <span>symbol bị sửa</span>
+        )}{' '}
+        trong <span className="font-semibold text-[var(--text-primary)]">{unit.name}</span>.
       </div>
 
       {externalCallers.length > 0 && (
         <div>
-          <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-rose-400">
-            <span>Ngoài PR (Cần kiểm tra kỹ!)</span>
+          <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+            <span>Ngoài PR (Bấm để xem code)</span>
             <span className="font-mono tabular-nums">{externalCallers.length}</span>
           </div>
           <div className="flex flex-col gap-2">
             {externalCallers.map((c, idx) => (
-              <div
+              <button
                 key={`${c.filePath}-${c.line}-${idx}`}
-                className="prism-card rounded-xl border-rose-500/25 p-2.5"
+                type="button"
+                onClick={() =>
+                  onPeekFile(c.filePath, c.line, c.symbol, `Caller ngoài PR của ${unit.name}`)
+                }
+                className="prism-card group w-full rounded-xl border-rose-500/25 p-2.5 text-left transition-all hover:border-rose-500/50 hover:bg-[var(--bg-hover)]"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-mono text-[11px] font-semibold text-[var(--text-primary)]" title={c.filePath}>
+                  <span
+                    className="min-w-0 truncate font-mono text-[11px] font-semibold text-[var(--text-primary)]"
+                    title={c.filePath}
+                  >
                     {fileBasename(c.filePath)}:{c.line}
                   </span>
-                  <span className="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-rose-400">
-                    {c.symbol}
-                  </span>
+                  {sharedSymbol ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-rose-700 opacity-75 group-hover:opacity-100 dark:text-rose-300">
+                      <Eye className="h-3 w-3" />
+                      Xem
+                    </span>
+                  ) : (
+                    <span className="shrink-0 whitespace-nowrap rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-rose-700 dark:text-rose-300">
+                      {c.symbol}
+                    </span>
+                  )}
                 </div>
-                <div className="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
                   {c.filePath}
                 </div>
                 <pre className="mt-1.5 overflow-x-auto rounded-md bg-[var(--bg-code)] px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]">
                   {c.snippet}
                 </pre>
-              </div>
+              </button>
             ))}
           </div>
         </div>
@@ -471,22 +572,29 @@ const BlastRadiusPanel: React.FC<{
       {internalCallers.length > 0 && (
         <div>
           <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
-            <span>Bên trong PR</span>
+            <span>Bên trong PR (Bấm để nhảy tới)</span>
             <span className="font-mono tabular-nums">{internalCallers.length}</span>
           </div>
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-1">
             {internalCallers.map((c, idx) => (
-              <div
+              <button
                 key={`${c.filePath}-${c.line}-${idx}`}
-                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 p-2 text-[11px]"
+                type="button"
+                onClick={() => onJumpToFile(c.filePath, undefined, c.line)}
+                className="group flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/50 px-2.5 py-1.5 text-left font-mono text-[11px] transition-colors hover:border-violet-500/35 hover:bg-[var(--bg-hover)]"
+                title={c.filePath}
               >
-                <div className="flex items-center justify-between gap-2 font-mono">
-                  <span className="truncate text-[var(--text-primary)]">
-                    {fileBasename(c.filePath)}:{c.line}
+                <span className="min-w-0 truncate text-[var(--text-primary)]">
+                  {fileBasename(c.filePath)}:{c.line}
+                </span>
+                {!sharedSymbol ? (
+                  <span className="shrink-0 whitespace-nowrap text-[10px] text-violet-700 dark:text-violet-300">
+                    {c.symbol}
                   </span>
-                  <span className="text-[10px] text-violet-400">{c.symbol}</span>
-                </div>
-              </div>
+                ) : (
+                  <ArrowRight className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-60 group-hover:opacity-100" />
+                )}
+              </button>
             ))}
           </div>
         </div>
@@ -523,18 +631,18 @@ const AcceptedQueuePanel: React.FC<{
         onClick={onAcceptAllAstHigh}
         className="flex w-full items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-3 py-2.5 text-left transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
       >
-        <div className="flex items-center gap-2">
-          <CheckCheck className="h-4 w-4 shrink-0 text-emerald-400" />
-          <div>
-            <div className="text-xs font-semibold text-emerald-400">
-              Chốt nhanh toàn bộ [AST 100%]
+        <div className="flex min-w-0 items-center gap-2">
+          <CheckCheck className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-300" />
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+              Chốt nhanh toàn bộ AST 100%
             </div>
             <div className="text-[10px] text-[var(--text-secondary)]">
               Chấp nhận {pendingAstHighCount} lỗi Critical/High chính xác tuyệt đối
             </div>
           </div>
         </div>
-        <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-300 tabular-nums">
+        <span className="shrink-0 whitespace-nowrap rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-700 tabular-nums dark:text-emerald-300">
           +{pendingAstHighCount}
         </span>
       </button>
@@ -562,7 +670,7 @@ const AcceptedQueuePanel: React.FC<{
             onClick={() => onOpenExport('prompt')}
             className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-2)] py-2 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
-            <Sparkles className="h-3 w-3 text-violet-400" />
+            <Sparkles className="h-3 w-3 text-violet-700 dark:text-violet-300" />
             Fix Prompt
           </button>
         </div>
@@ -582,26 +690,44 @@ const AcceptedQueuePanel: React.FC<{
                     onClick={() => onJumpToFile(f.filePath, f.id)}
                     className="min-w-0 flex-1 text-left"
                   >
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
                       <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${sev.dotClass}`} />
-                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                      <span
+                        className="min-w-0 truncate font-mono text-[10px] text-[var(--text-muted)]"
+                        title={`${f.filePath}:${f.line}`}
+                      >
                         {fileBasename(f.filePath)}:{f.line}
                       </span>
                       <span
-                        className={`rounded border px-1 py-0 font-mono text-[9px] ${src.badgeClass}`}
+                        className={`shrink-0 whitespace-nowrap rounded border px-1 py-0 font-mono text-[9px] font-medium ${src.badgeClass}`}
                       >
                         {src.label}
                       </span>
                     </div>
                     <div className="mt-1 line-clamp-2 text-xs font-medium text-[var(--text-primary)]">
-                      {f.title}
+                      {parseInlineMarkdown(f.title).map((seg, i) =>
+                        seg.type === 'code' ? (
+                          <code
+                            key={i}
+                            className="mx-0.5 rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[10.5px]"
+                          >
+                            {seg.value}
+                          </code>
+                        ) : seg.type === 'bold' ? (
+                          <strong key={i} className="font-semibold">
+                            {seg.value}
+                          </strong>
+                        ) : (
+                          <React.Fragment key={i}>{seg.value}</React.Fragment>
+                        )
+                      )}
                     </div>
                   </button>
                   <button
                     type="button"
                     onClick={() => onUnaccept(f.id)}
                     title="Gỡ khỏi danh sách đã chốt"
-                    className="rounded p-1 text-[var(--text-muted)] opacity-60 transition-colors hover:bg-rose-500/15 hover:text-rose-400 group-hover:opacity-100"
+                    className="shrink-0 rounded p-1 text-[var(--text-muted)] opacity-60 transition-colors hover:bg-rose-500/15 hover:text-rose-700 group-hover:opacity-100 dark:hover:text-rose-300"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>

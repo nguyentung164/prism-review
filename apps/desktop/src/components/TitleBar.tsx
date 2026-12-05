@@ -6,6 +6,7 @@ import {
   GitPullRequest,
   Home,
   Moon,
+  PanelLeft,
   PanelRight,
   Send,
   Sun
@@ -21,6 +22,8 @@ interface TitleBarProps {
   envStatus: EnvironmentStatus | null;
   activeRun: ReviewRun | null;
   acceptedCount: number;
+  showSidebar: boolean;
+  onToggleSidebar: () => void;
   showInspector: boolean;
   onToggleInspector: () => void;
   onGoHome: () => void;
@@ -77,226 +80,246 @@ export const PrismLogoMark: React.FC<{ size?: number; className?: string }> = ({
   </svg>
 );
 
-export const TitleBar: React.FC<TitleBarProps> = ({
-  theme,
-  onToggleTheme,
-  provider,
-  onChangeProvider,
-  envStatus,
-  activeRun,
-  acceptedCount,
-  showInspector,
-  onToggleInspector,
-  onGoHome,
-  onOpenRuleStudio,
-  onOpenCommandPalette,
-  onOpenExportModal
-}) => {
-  const [providerOpen, setProviderOpen] = useState(false);
-  const dropdownRef = useRef<HTMLDivElement | null>(null);
+export const TitleBar: React.FC<TitleBarProps> = React.memo(
+  ({
+    theme,
+    onToggleTheme,
+    provider,
+    onChangeProvider,
+    envStatus,
+    activeRun,
+    acceptedCount,
+    showSidebar,
+    onToggleSidebar,
+    showInspector,
+    onToggleInspector,
+    onGoHome,
+    onOpenRuleStudio,
+    onOpenCommandPalette,
+    onOpenExportModal
+  }) => {
+    const [providerOpen, setProviderOpen] = useState(false);
+    const dropdownRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!providerOpen) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setProviderOpen(false);
-      }
+    useEffect(() => {
+      if (!providerOpen) return;
+      const onDocClick = (e: MouseEvent) => {
+        if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+          setProviderOpen(false);
+        }
+      };
+      window.addEventListener('mousedown', onDocClick);
+      return () => window.removeEventListener('mousedown', onDocClick);
+    }, [providerOpen]);
+
+    const currentProviderMeta = PROVIDER_META[provider];
+
+    const isProviderReady = (p: ReviewProvider): boolean => {
+      if (p === 'ast-only') return true;
+      if (!envStatus) return false;
+      if (p === 'claude-cli') return envStatus.claude.installed;
+      if (p === 'codex-cli') return envStatus.codex.installed;
+      return envStatus.claude.installed || envStatus.codex.installed;
     };
-    window.addEventListener('mousedown', onDocClick);
-    return () => window.removeEventListener('mousedown', onDocClick);
-  }, [providerOpen]);
 
-  const currentProviderMeta = PROVIDER_META[provider];
-
-  const isProviderReady = (p: ReviewProvider): boolean => {
-    if (p === 'ast-only') return true;
-    if (!envStatus) return false;
-    if (p === 'claude-cli') return envStatus.claude.installed;
-    if (p === 'codex-cli') return envStatus.codex.installed;
-    return envStatus.claude.installed || envStatus.codex.installed;
-  };
-
-  return (
-    <header
-      data-tauri-drag-region
-      className="prism-glass relative z-30 flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] pl-[82px] pr-3 select-none"
-    >
-      {/* Left: Brand & Repo/PR Breadcrumb */}
-      <div className="flex min-w-0 items-center gap-2.5">
-        <button
-          type="button"
-          onClick={onGoHome}
-          title="Về trang chủ Launchpad"
-          className="group flex items-center gap-2 rounded-lg px-2 py-1 transition-colors hover:bg-[var(--bg-hover)]"
-        >
-          <PrismLogoMark size={20} className="transition-transform duration-200 group-hover:scale-105" />
-          <span className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
-            PrismReview
-          </span>
-        </button>
-
-        {activeRun && (
-          <>
-            <span className="text-[var(--text-muted)]/60">/</span>
-            <button
-              type="button"
-              onClick={onGoHome}
-              title="Đổi repository hoặc PR"
-              className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <Home className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <span className="max-w-[140px] truncate">{activeRun.repoName}</span>
-            </button>
-            <span className="text-[var(--text-muted)]/60">/</span>
-            <div className="flex min-w-0 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 px-2 py-0.5 text-xs">
-              <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-violet-400" />
-              {activeRun.pr.number ? (
-                <span className="font-mono text-[11px] font-semibold text-violet-400 tabular-nums">
-                  #{activeRun.pr.number}
-                </span>
-              ) : null}
-              <span className="max-w-[230px] truncate font-medium text-[var(--text-primary)]">
-                {activeRun.pr.title}
-              </span>
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* Right: Provider Pill + Quick Actions + Export CTA */}
-      <div className="flex items-center gap-1.5">
-        {/* Provider Selector Pill */}
-        <div className="relative" ref={dropdownRef} data-no-drag>
+    return (
+      <header
+        data-tauri-drag-region
+        className="prism-glass relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] pl-[82px] pr-3 select-none"
+      >
+        {/* Left: Brand & Repo/PR Breadcrumb */}
+        <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
-            onClick={() => setProviderOpen((v) => !v)}
-            className="flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-2)]"
-            title="Chọn động cơ AI review"
+            onClick={onGoHome}
+            title="Về trang chủ Launchpad"
+            className="group flex items-center gap-2 rounded-lg px-2 py-1 transition-colors hover:bg-[var(--bg-hover)]"
           >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isProviderReady(provider) ? currentProviderMeta.dotClass : 'bg-amber-400'
-              }`}
-            />
-            <span className="whitespace-nowrap">{currentProviderMeta.shortLabel}</span>
-            <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
+            <PrismLogoMark size={19} className="transition-transform duration-200 group-hover:scale-105" />
+            <span className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
+              PrismReview
+            </span>
           </button>
 
-          {providerOpen && (
-            <div className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 w-72 rounded-xl p-1.5">
-              <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                Động cơ phân tích mặc định
+          {activeRun && (
+            <>
+              <span className="text-[var(--text-muted)]/60">/</span>
+              <button
+                type="button"
+                onClick={onGoHome}
+                title="Đổi repository hoặc PR"
+                className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Home className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span className="max-w-[140px] truncate">{activeRun.repoName}</span>
+              </button>
+              <span className="text-[var(--text-muted)]/60">/</span>
+              <div className="flex min-w-0 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 px-2 py-0.5 text-xs">
+                <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                {activeRun.pr.number ? (
+                  <span className="font-mono text-[11px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
+                    #{activeRun.pr.number}
+                  </span>
+                ) : null}
+                <span className="max-w-[230px] truncate font-medium text-[var(--text-primary)]">
+                  {activeRun.pr.title}
+                </span>
               </div>
-              {PROVIDERS.map((p) => {
-                const meta = PROVIDER_META[p];
-                const ready = isProviderReady(p);
-                const selected = p === provider;
-                return (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => {
-                      onChangeProvider(p);
-                      setProviderOpen(false);
-                    }}
-                    className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                      selected
-                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                        : 'hover:bg-[var(--bg-hover)]'
-                    }`}
-                  >
-                    <span
-                      className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
-                        ready ? meta.dotClass : 'bg-slate-500/60'
-                      }`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-[var(--text-primary)]">
-                          {meta.label}
-                        </span>
-                        {!ready && (
-                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
-                            Chưa cài CLI
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
-                        {meta.description}
-                      </p>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            </>
           )}
         </div>
 
-        {/* Rule Studio */}
-        <button
-          type="button"
-          onClick={onOpenRuleStudio}
-          className="flex h-7 items-center gap-1.5 rounded-lg border border-transparent px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          title="Quản lý & biên dịch Rule từ tiếng Việt"
-        >
-          <BookOpenCheck className="h-3.5 w-3.5 text-violet-400" />
-          <span className="hidden sm:inline">Rule Studio</span>
-        </button>
+        {/* Right: Provider Pill + Quick Actions + Pane Toggles + Export CTA */}
+        <div className="flex items-center gap-1.5">
+          {/* Provider Selector Pill */}
+          <div className="relative" ref={dropdownRef} data-no-drag>
+            <button
+              type="button"
+              onClick={() => setProviderOpen((v) => !v)}
+              className="flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-2)]"
+              title="Chọn động cơ AI review"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  isProviderReady(provider) ? currentProviderMeta.dotClass : 'bg-amber-500'
+                }`}
+              />
+              <span className="whitespace-nowrap">{currentProviderMeta.shortLabel}</span>
+              <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
+            </button>
 
-        {/* Command Palette Trigger */}
-        <button
-          type="button"
-          onClick={onOpenCommandPalette}
-          className="flex h-7 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-          title="Mở bảng lệnh nhanh (⌘K)"
-        >
-          <Command className="h-3 w-3" />
-          <span className="font-mono">K</span>
-        </button>
-
-        {/* Theme Toggle */}
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          className="flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          title={theme === 'dark' ? 'Chuyển sang Apple Daylight Light' : 'Chuyển sang macOS Obsidian Dark'}
-        >
-          {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-        </button>
-
-        {/* Inspector Drawer Toggle (visible when a run is open) */}
-        {activeRun && (
-          <button
-            type="button"
-            onClick={onToggleInspector}
-            className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
-              showInspector
-                ? 'border-violet-500/35 bg-violet-500/12 text-violet-400'
-                : 'border-transparent text-[var(--text-secondary)] hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-            }`}
-            title={showInspector ? 'Thu gọn thanh Inspector bên phải' : 'Mở thanh Inspector bên phải'}
-          >
-            <PanelRight className="h-3.5 w-3.5" />
-          </button>
-        )}
-
-        {/* Primary Export Review CTA */}
-        {activeRun && (
-          <button
-            type="button"
-            onClick={onOpenExportModal}
-            className="prism-btn-glow ml-1 flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold"
-          >
-            <Send className="h-3 w-3" />
-            <span>Xuất Review</span>
-            {acceptedCount > 0 && (
-              <span className="rounded-full bg-white/22 px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums">
-                {acceptedCount}
-              </span>
+            {providerOpen && (
+              <div className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 w-72 rounded-xl p-1.5">
+                <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Động cơ phân tích mặc định
+                </div>
+                {PROVIDERS.map((p) => {
+                  const meta = PROVIDER_META[p];
+                  const ready = isProviderReady(p);
+                  const selected = p === provider;
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => {
+                        onChangeProvider(p);
+                        setProviderOpen(false);
+                      }}
+                      className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                        selected
+                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          : 'hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <span
+                        className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                          ready ? meta.dotClass : 'bg-slate-400/60'
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-[var(--text-primary)]">
+                            {meta.label}
+                          </span>
+                          {!ready && (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              Chưa cài CLI
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                          {meta.description}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             )}
+          </div>
+
+          {/* Rule Studio */}
+          <button
+            type="button"
+            onClick={onOpenRuleStudio}
+            className="flex h-7 items-center gap-1.5 rounded-lg border border-transparent px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            title="Quản lý & biên dịch Rule từ tiếng Việt"
+          >
+            <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+            <span className="hidden sm:inline">Rule Studio</span>
           </button>
-        )}
-      </div>
-    </header>
-  );
-};
+
+          {/* Command Palette Trigger */}
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            className="flex h-7 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            title="Mở bảng lệnh nhanh (⌘K)"
+          >
+            <Command className="h-3 w-3" />
+            <span className="font-mono">K</span>
+          </button>
+
+          {/* Theme Toggle */}
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            title={theme === 'dark' ? 'Chuyển sang Apple Daylight Light' : 'Chuyển sang macOS Obsidian Dark'}
+          >
+            {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+          </button>
+
+          {/* Left Sidebar & Right Inspector Toggles */}
+          {activeRun && (
+            <>
+              <button
+                type="button"
+                onClick={onToggleSidebar}
+                className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+                  showSidebar
+                    ? 'border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                    : 'border-transparent text-[var(--text-secondary)] hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+                title={showSidebar ? 'Ẩn danh sách Unit bên trái (phím [)' : 'Mở danh sách Unit bên trái (phím [)'}
+              >
+                <PanelLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleInspector}
+                className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+                  showInspector
+                    ? 'border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                    : 'border-transparent text-[var(--text-secondary)] hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+                title={showInspector ? 'Thu gọn thanh Inspector bên phải (phím ])' : 'Mở thanh Inspector bên phải (phím ])'}
+              >
+                <PanelRight className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
+
+          {/* Primary Export Review CTA */}
+          {activeRun && (
+            <button
+              type="button"
+              onClick={onOpenExportModal}
+              className="prism-btn-glow ml-1 flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold"
+            >
+              <Send className="h-3 w-3" />
+              <span>Xuất Review</span>
+              {acceptedCount > 0 && (
+                <span className="rounded-full bg-white/22 px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums">
+                  {acceptedCount}
+                </span>
+              )}
+            </button>
+          )}
+        </div>
+      </header>
+    );
+  }
+);
+
+TitleBar.displayName = 'TitleBar';

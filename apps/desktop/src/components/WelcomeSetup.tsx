@@ -40,7 +40,6 @@ interface WelcomeSetupProps {
   engineOffline: boolean;
   onRetryHealth: () => void;
   provider: ReviewProvider;
-  onChangeProvider: (provider: ReviewProvider) => void;
   repoPath: string;
   recentRepos: string[];
   repoInfo: RepoInfoResponse | null;
@@ -63,14 +62,11 @@ interface WelcomeSetupProps {
   starting: boolean;
 }
 
-const PROVIDER_OPTIONS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
-
 export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   envStatus,
   engineOffline,
   onRetryHealth,
   provider,
-  onChangeProvider,
   repoPath,
   recentRepos,
   repoInfo,
@@ -138,6 +134,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     return envStatus.memoryGb ? `${cpu} · ${envStatus.memoryGb}GB` : cpu;
   }, [envStatus]);
 
+  const activeProviderMeta = PROVIDER_META[provider];
+
   return (
     <div className="prism-aura relative flex-1 overflow-y-auto px-6 py-8">
       <div className="mx-auto flex max-w-5xl flex-col gap-6 pb-10">
@@ -145,9 +143,9 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
         {engineOffline && (
           <div className="flex items-center justify-between gap-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3">
             <div className="flex items-center gap-3">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
               <div className="text-xs">
-                <span className="font-semibold text-amber-300">
+                <span className="font-semibold text-amber-700 dark:text-amber-300">
                   PrismReview Engine chưa sẵn sàng
                 </span>
                 <span className="ml-2 text-[var(--text-secondary)]">
@@ -158,7 +156,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             <button
               type="button"
               onClick={onRetryHealth}
-              className="flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/25"
+              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-200"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Thử lại
@@ -168,7 +166,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
         {/* Hero Header */}
         <section className="flex flex-col items-center pt-2 text-center">
-          <div className="mb-4 flex items-center justify-center rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/80 p-3 shadow-[0_0_40px_-10px_rgba(139,92,246,0.55)]">
+          <div className="mb-4 flex items-center justify-center rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/80 p-3 shadow-[0_0_40px_-10px_rgba(139,92,246,0.4)]">
             <PrismLogoMark size={34} />
           </div>
           <h1 className="bg-gradient-to-b from-[var(--text-primary)] to-[var(--text-secondary)] bg-clip-text text-3xl font-bold tracking-tight text-transparent sm:text-4xl">
@@ -210,11 +208,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
         </section>
 
         {/* Big Prominent Demo CTA Card */}
-        <section className="relative overflow-hidden rounded-2xl border border-violet-500/30 bg-gradient-to-br from-violet-500/[0.11] via-[var(--bg-surface)] to-cyan-500/[0.08] p-5 shadow-[0_16px_48px_-20px_rgba(124,58,237,0.45)]">
+        <section className="relative overflow-hidden rounded-2xl border border-violet-500/30 bg-gradient-to-br from-violet-500/[0.11] via-[var(--bg-surface)] to-cyan-500/[0.08] p-5 shadow-[0_16px_48px_-20px_rgba(124,58,237,0.35)]">
           <div className="pointer-events-none absolute -right-12 -top-12 h-44 w-44 rounded-full bg-violet-500/15 blur-3xl" />
           <div className="relative flex flex-col justify-between gap-5 lg:flex-row lg:items-center">
             <div className="max-w-xl">
-              <div className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/30 bg-violet-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-violet-300">
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
                 <Sparkles className="h-3 w-3" />
                 Trải nghiệm ngay trong 3 giây · Không cần cấu hình
               </div>
@@ -227,22 +225,17 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             </div>
 
             <div className="flex flex-col items-stretch gap-2.5 sm:items-end">
-              {/* Compact Mode Switcher */}
-              <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 p-0.5">
-                {PROVIDER_OPTIONS.map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => onChangeProvider(p)}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-all ${
-                      provider === p
-                        ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)] shadow-sm'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    {PROVIDER_META[p].shortLabel}
-                  </button>
-                ))}
+              {/* Crisp synced status pill pointing to topbar engine selector */}
+              <div
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
+                title="Đổi động cơ phân tích bằng nút chọn ở góc trên bên phải"
+              >
+                <span className={`h-2 w-2 rounded-full ${activeProviderMeta.dotClass}`} />
+                <span>Động cơ:</span>
+                <span className="font-semibold text-[var(--text-primary)]">
+                  {activeProviderMeta.shortLabel}
+                </span>
+                <span className="text-[10px] text-[var(--text-muted)]">· Đổi ở thanh trên</span>
               </div>
 
               <button
@@ -284,9 +277,9 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                 >
                   {scanningDna ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-400" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-700 dark:text-violet-300" />
                   ) : (
-                    <Dna className="h-3.5 w-3.5 text-amber-400" />
+                    <Dna className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
                   )}
                   {repoInfo.hasDna ? 'Cập nhật Repo DNA' : 'Quét Repo DNA'}
                 </button>
@@ -301,7 +294,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 className="flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-2)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                 title="Chọn thư mục bằng macOS Finder"
               >
-                <FolderOpen className="h-3.5 w-3.5 text-violet-400" />
+                <FolderOpen className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
                 Chọn thư mục
               </button>
               <input
@@ -337,7 +330,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       }}
                       className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${
                         active
-                          ? 'border-violet-500/40 bg-violet-500/12 text-violet-300'
+                          ? 'border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300'
                           : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
                       }`}
                       title={rp}
@@ -350,7 +343,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             )}
 
             {repoError && (
-              <div className="mt-3 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              <div className="mt-3 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
                 {repoError}
               </div>
             )}
@@ -390,7 +383,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   </div>
 
                   {repoInfo.hasDna && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                       <CheckCircle2 className="h-3 w-3" />
                       Repo DNA sẵn sàng
                     </span>
@@ -416,7 +409,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-2">
                                 {pr.number ? (
-                                  <span className="font-mono text-xs font-semibold text-violet-400 tabular-nums">
+                                  <span className="font-mono text-xs font-semibold text-violet-700 tabular-nums dark:text-violet-300">
                                     #{pr.number}
                                   </span>
                                 ) : null}
@@ -424,14 +417,16 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                   {pr.title}
                                 </span>
                               </div>
-                              <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                                <span>@{pr.author}</span>
-                                <span>·</span>
-                                <span className="font-mono text-[10px]">
+                              <div className="mt-1 flex flex-nowrap items-center gap-1.5 overflow-hidden text-[11px] text-[var(--text-muted)]">
+                                <span className="shrink-0">@{pr.author}</span>
+                                <span className="shrink-0">·</span>
+                                <span className="min-w-0 truncate font-mono text-[10px]">
                                   {pr.headRef} → {pr.baseRef}
                                 </span>
-                                <span>·</span>
-                                <span>{formatRelativeTime(pr.updatedAt)}</span>
+                                <span className="shrink-0">·</span>
+                                <span className="shrink-0 whitespace-nowrap">
+                                  {formatRelativeTime(pr.updatedAt)}
+                                </span>
                               </div>
                             </div>
                             <div className="flex shrink-0 flex-col items-end gap-1 font-mono text-[11px] tabular-nums">
@@ -439,8 +434,12 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                 {pr.changedFiles} files
                               </span>
                               <div>
-                                <span className="text-emerald-400">+{pr.additions}</span>{' '}
-                                <span className="text-rose-400">-{pr.deletions}</span>
+                                <span className="text-emerald-700 dark:text-emerald-400">
+                                  +{pr.additions}
+                                </span>{' '}
+                                <span className="text-rose-700 dark:text-rose-400">
+                                  -{pr.deletions}
+                                </span>
                               </div>
                             </div>
                           </button>
@@ -453,7 +452,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       <button
                         type="button"
                         onClick={() => setSourceTab('branches')}
-                        className="font-medium text-violet-400 underline-offset-2 hover:underline"
+                        className="font-medium text-violet-700 underline-offset-2 hover:underline dark:text-violet-300"
                       >
                         So sánh nhánh Local
                       </button>{' '}
@@ -502,7 +501,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   <div className="text-[11px] text-[var(--text-muted)]">
                     Động cơ:{' '}
                     <span className="font-medium text-[var(--text-primary)]">
-                      {PROVIDER_META[provider].label}
+                      {activeProviderMeta.label}
                     </span>
                   </div>
                   <button
@@ -557,7 +556,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           <section className="prism-card flex flex-col rounded-2xl p-5 lg:col-span-5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <History className="h-4 w-4 text-violet-400" />
+                <History className="h-4 w-4 text-violet-700 dark:text-violet-300" />
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                   Phiên Review gần đây
                 </h3>
@@ -583,6 +582,13 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   const score = run.summary?.healthScore ?? 0;
                   const scoreMeta = healthScoreColor(score);
                   const isPaused = run.status === 'paused-rate-limit';
+                  const totalFindings =
+                    run.findings.length > 0
+                      ? run.findings.length
+                      : Object.values(run.summary?.countsBySeverity ?? {}).reduce(
+                          (acc, n) => acc + n,
+                          0
+                        );
                   const circumference = 2 * Math.PI * 14;
                   const dashOffset = circumference * (1 - Math.max(0, Math.min(100, score)) / 100);
 
@@ -636,14 +642,23 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                             {run.pr.title}
                           </span>
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
-                          <span className="font-mono">{run.repoName}</span>
-                          <span>·</span>
-                          <span className="tabular-nums">{run.summary.totalFiles} files</span>
-                          <span>·</span>
-                          <span className="tabular-nums">{run.findings.length} lỗi</span>
-                          <span>·</span>
-                          <span>{formatRelativeTime(run.startedAt)}</span>
+                        {/* Single-line metadata — zero orphan dot wrapping */}
+                        <div className="mt-1 flex flex-nowrap items-center gap-1 overflow-hidden text-[10px] text-[var(--text-muted)]">
+                          <span className="min-w-0 truncate font-mono" title={run.repoName}>
+                            {run.repoName}
+                          </span>
+                          <span className="shrink-0">·</span>
+                          <span className="shrink-0 whitespace-nowrap tabular-nums">
+                            {run.summary.totalFiles}f
+                          </span>
+                          <span className="shrink-0">·</span>
+                          <span className="shrink-0 whitespace-nowrap tabular-nums">
+                            {totalFindings} lỗi
+                          </span>
+                          <span className="shrink-0">·</span>
+                          <span className="shrink-0 whitespace-nowrap">
+                            {formatRelativeTime(run.startedAt)}
+                          </span>
                         </div>
                       </div>
 
@@ -655,19 +670,19 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                               e.stopPropagation();
                               onResumeRun(run);
                             }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 transition-colors hover:bg-amber-500/25"
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
                           >
                             <RotateCcw className="h-3 w-3" />
                             Tiếp tục
                           </button>
                         ) : (
                           <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                            className={`whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium ${
                               run.status === 'completed'
-                                ? 'bg-emerald-500/12 text-emerald-400'
+                                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                                 : run.status === 'running'
-                                  ? 'bg-violet-500/15 text-violet-300'
-                                  : 'bg-rose-500/12 text-rose-400'
+                                  ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                                  : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
                             }`}
                           >
                             {run.status === 'completed'
@@ -705,14 +720,20 @@ const EnvPill: React.FC<{
         : 'border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 text-[var(--text-muted)]'
     }`}
   >
-    <span className={ready ? 'text-emerald-400' : 'text-[var(--text-muted)]'}>{icon}</span>
+    <span className={ready ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-muted)]'}>
+      {icon}
+    </span>
     <span>{label}</span>
     {sub ? (
-      <span className={`text-[10px] ${ready ? 'text-emerald-400' : 'text-[var(--text-muted)]'}`}>
+      <span
+        className={`text-[10px] ${
+          ready ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--text-muted)]'
+        }`}
+      >
         {ready ? '✓' : '·'} {sub}
       </span>
     ) : (
-      <span className="text-[10px] text-emerald-400">✓</span>
+      <span className="text-[10px] text-emerald-700 dark:text-emerald-400">✓</span>
     )}
   </div>
 );

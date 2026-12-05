@@ -1,4 +1,5 @@
 // Lightweight, zero-dependency, 60fps syntax highlighter for TypeScript, Angular HTML & SCSS
+// All RegExp instances are module-level static constants (zero per-line regex compilation).
 
 export interface SyntaxToken {
   text: string;
@@ -100,6 +101,7 @@ const TS_TYPES = new Set([
   'EventEmitter'
 ]);
 
+// Pre-compiled module-level static regexes — reused with lastIndex = 0 (zero per-line allocation)
 const TS_REGEX =
   /(\/\/.*$|\/\*[\s\S]*?\*\/|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|@[A-Za-z_]\w*|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b)/g;
 
@@ -109,75 +111,86 @@ const HTML_REGEX =
 const SCSS_REGEX =
   /(\/\/.*$|\/\*[\s\S]*?\*\/|#[0-9a-fA-F]{3,8}\b|\$[A-Za-z_-][\w-]*|--[A-Za-z_-][\w-]*|@[A-Za-z_-][\w-]*|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\b\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|ms|s)?\b)/g;
 
+const PASCAL_CASE_RE = /^[A-Z][A-Za-z0-9_]+$/;
+const EMPTY_TOKENS: SyntaxToken[] = [{ text: '' }];
+
+function isDigitChar(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
 export function tokenizeLine(line: string, lang: CodeLanguage): SyntaxToken[] {
-  if (!line) return [{ text: '' }];
+  if (!line) return EMPTY_TOKENS;
   if (lang === 'plain') return [{ text: line }];
 
-  const regex =
-    lang === 'ts' || lang === 'json'
-      ? new RegExp(TS_REGEX.source, 'g')
-      : lang === 'html'
-        ? new RegExp(HTML_REGEX.source, 'g')
-        : new RegExp(SCSS_REGEX.source, 'g');
+  const isTs = lang === 'ts' || lang === 'json';
+  const regex = isTs ? TS_REGEX : lang === 'html' ? HTML_REGEX : SCSS_REGEX;
+  regex.lastIndex = 0;
 
   const tokens: SyntaxToken[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
   while ((match = regex.exec(line)) !== null) {
+    const text = match[0];
+    if (text.length === 0) {
+      regex.lastIndex++;
+      continue;
+    }
+
     if (match.index > lastIndex) {
       tokens.push({ text: line.slice(lastIndex, match.index) });
     }
-    const text = match[0];
+
+    const c0 = text.charCodeAt(0);
     let className: string | undefined;
 
-    if (lang === 'ts' || lang === 'json') {
-      if (text.startsWith('//') || text.startsWith('/*')) {
+    if (isTs) {
+      if (c0 === 47 /* / */) {
         className = 'tok-cmt';
-      } else if (text.startsWith("'") || text.startsWith('"') || text.startsWith('`')) {
+      } else if (c0 === 39 /* ' */ || c0 === 34 /* " */ || c0 === 96 /* ` */) {
         className = 'tok-str';
-      } else if (text.startsWith('@')) {
+      } else if (c0 === 64 /* @ */) {
         className = 'tok-dec';
-      } else if (/^\d/.test(text)) {
+      } else if (isDigitChar(c0)) {
         className = 'tok-num';
       } else if (TS_KEYWORDS.has(text)) {
         className = 'tok-kw';
-      } else if (TS_TYPES.has(text) || (/^[A-Z][A-Za-z0-9_]+$/.test(text) && text !== text.toUpperCase())) {
+      } else if (
+        TS_TYPES.has(text) ||
+        (c0 >= 65 && c0 <= 90 && PASCAL_CASE_RE.test(text) && text !== text.toUpperCase())
+      ) {
         className = 'tok-typ';
       }
     } else if (lang === 'html') {
-      if (text.startsWith('<!--')) {
+      if (c0 === 60 /* < */ && text.startsWith('<!--')) {
         className = 'tok-cmt';
-      } else if (
-        text.startsWith('@') ||
-        text.startsWith('{{') ||
-        text.startsWith('*ng')
-      ) {
+      } else if (c0 === 64 /* @ */ || c0 === 123 /* { */ || c0 === 42 /* * */) {
         className = 'tok-ng';
-      } else if (text.startsWith('[') || text.startsWith('(')) {
+      } else if (c0 === 91 /* [ */ || c0 === 40 /* ( */) {
         className = 'tok-attr';
-      } else if (text.startsWith('<') || text === '>' || text === '/>') {
+      } else if (c0 === 60 /* < */ || c0 === 62 /* > */ || c0 === 47 /* / */) {
         className = 'tok-tag';
-      } else if (text.startsWith('"') || text.startsWith("'")) {
+      } else if (c0 === 34 /* " */ || c0 === 39 /* ' */) {
         className = 'tok-str';
       }
-    } else if (lang === 'scss') {
-      if (text.startsWith('//') || text.startsWith('/*')) {
+    } else {
+      // scss
+      if (c0 === 47 /* / */) {
         className = 'tok-cmt';
-      } else if (text.startsWith('#')) {
+      } else if (c0 === 35 /* # */) {
         className = 'tok-num';
-      } else if (text.startsWith('$') || text.startsWith('--')) {
+      } else if (c0 === 36 /* $ */ || c0 === 45 /* - */) {
         className = 'tok-typ';
-      } else if (text.startsWith('@')) {
+      } else if (c0 === 64 /* @ */) {
         className = 'tok-kw';
-      } else if (text.startsWith('"') || text.startsWith("'")) {
+      } else if (c0 === 34 /* " */ || c0 === 39 /* ' */) {
         className = 'tok-str';
-      } else if (/^\d/.test(text)) {
+      } else if (isDigitChar(c0)) {
         className = 'tok-num';
       }
     }
 
-    tokens.push({ text, className });
+    tokens.push(className ? { text, className } : { text });
     lastIndex = match.index + text.length;
   }
 

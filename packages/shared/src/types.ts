@@ -486,3 +486,35 @@ export interface FixPromptResult {
   findingCount: number;
   fileCount: number;
 }
+
+export interface BatchFindingUpdateItem {
+  findingId: string;
+  decision?: FindingDecision;
+  editedMessage?: string;
+  falsePositiveReason?: string;
+}
+
+export interface BatchFindingUpdateRequest {
+  updates: BatchFindingUpdateItem[];
+}
+
+export interface BatchFindingUpdateResponse {
+  updated: Finding[];
+  summary: ReviewRunSummary;
+}
+
+export interface FileSliceLine {
+  lineNumber: number;
+  content: string;
+  isHighlight: boolean;
+}
+
+export interface FileSliceResponse {
+  filePath: string;
+  absolutePath: string;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+  highlightLine: number;
+  lines: FileSliceLine[];
+}

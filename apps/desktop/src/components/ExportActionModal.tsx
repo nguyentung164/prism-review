@@ -11,11 +11,13 @@ import {
   X
 } from 'lucide-react';
 import type {
+  FindingSeverity,
   FixPromptResult,
   GitHubPublishResult,
   ReviewRun
 } from '@prism/shared';
 import { apiClient, openExternalUrl } from '../api/client';
+import { SEVERITY_META } from '../utils/format';
 
 interface ExportActionModalProps {
   open: boolean;
@@ -24,6 +26,8 @@ interface ExportActionModalProps {
   onClose: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
+
+const SEVERITY_LIST: FindingSeverity[] = ['critical', 'high', 'medium', 'low'];
 
 export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   open,
@@ -35,6 +39,9 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   const [tab, setTab] = useState<'github' | 'prompt'>(initialTab);
   const [publishMode, setPublishMode] = useState<'pending-draft' | 'comment' | 'request-changes'>(
     'pending-draft'
+  );
+  const [selectedSeverities, setSelectedSeverities] = useState<Set<FindingSeverity>>(
+    () => new Set<FindingSeverity>(['critical', 'high', 'medium', 'low', 'info'])
   );
   const [summaryBody, setSummaryBody] = useState('');
   const [publishing, setPublishing] = useState(false);
@@ -52,19 +59,52 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     [run]
   );
 
+  const acceptedCountBySeverity = useMemo(() => {
+    const counts: Record<FindingSeverity, number> = {
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+      info: 0
+    };
+    for (const f of acceptedFindings) {
+      counts[f.severity]++;
+    }
+    return counts;
+  }, [acceptedFindings]);
+
+  const githubFindings = useMemo(
+    () => acceptedFindings.filter((f) => selectedSeverities.has(f.severity)),
+    [acceptedFindings, selectedSeverities]
+  );
+
+  // Reset modal state & smart default severity filter when modal opens
   useEffect(() => {
     if (!open || !run) return;
     setTab(initialTab);
     setPublishResult(null);
     setCopied(false);
 
-    const dupCount = acceptedFindings.filter((f) => f.category === 'duplicate').length;
-    const astCount = acceptedFindings.filter((f) => f.source === 'ast-100').length;
-    const defaultSummary = `### PrismReview Summary (Điểm PR: ${run.summary.healthScore}/100)\n\n- Đã rà soát **${run.summary.totalFiles} files** (gom thành ${run.summary.logicalUnits} Angular units, lọc ${run.summary.noiseFilesCollapsed} file nhiễu).\n- Chốt **${acceptedFindings.length} nhận xét** cần xử lý (${dupCount} trùng lặp tài sản chung, ${astCount} lỗi cứng AST).`;
-    setSummaryBody(defaultSummary);
-  }, [open, initialTab, run, acceptedFindings]);
+    // Default to Critical + High when total accepted > 15 to avoid PR comment spam
+    if (acceptedFindings.length > 15) {
+      setSelectedSeverities(new Set<FindingSeverity>(['critical', 'high']));
+    } else {
+      setSelectedSeverities(
+        new Set<FindingSeverity>(['critical', 'high', 'medium', 'low', 'info'])
+      );
+    }
+  }, [open, initialTab, run, acceptedFindings.length]);
 
-  // Auto-generate Fix Prompt preview when prompt tab opens or options change
+  // Keep summary body synced with filtered GitHub comments when opening or changing severity filter
+  useEffect(() => {
+    if (!open || !run) return;
+    const dupCount = githubFindings.filter((f) => f.category === 'duplicate').length;
+    const astCount = githubFindings.filter((f) => f.source === 'ast-100').length;
+    const defaultSummary = `### PrismReview Summary (Điểm PR: ${run.summary.healthScore}/100)\n\n- Đã rà soát **${run.summary.totalFiles} files** (gom thành ${run.summary.logicalUnits} Angular units, lọc ${run.summary.noiseFilesCollapsed} file nhiễu).\n- Chốt **${githubFindings.length} nhận xét** cần xử lý (${dupCount} trùng lặp tài sản chung, ${astCount} lỗi cứng AST).`;
+    setSummaryBody(defaultSummary);
+  }, [open, run, githubFindings]);
+
+  // Auto-generate Fix Prompt preview using ALL accepted findings (never limited by GitHub filter)
   useEffect(() => {
     if (!open || !run || tab !== 'prompt') return;
     let cancelled = false;
@@ -98,6 +138,15 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
 
   if (!open || !run) return null;
 
+  const toggleSeverity = (sev: FindingSeverity) => {
+    setSelectedSeverities((prev) => {
+      const next = new Set(prev);
+      if (next.has(sev)) next.delete(sev);
+      else next.add(sev);
+      return next;
+    });
+  };
+
   const handlePublish = async () => {
     setPublishing(true);
     setPublishResult(null);
@@ -105,7 +154,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
       const res = await apiClient.publishGitHub(run.id, {
         mode: publishMode,
         summaryBody: summaryBody.trim() || undefined,
-        findingIds: acceptedFindings.map((f) => f.id)
+        findingIds: githubFindings.map((f) => f.id)
       });
       setPublishResult(res);
       if (res.success) {
@@ -152,7 +201,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-violet-500/15 text-violet-400">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300">
               <Send className="h-4 w-4" />
             </div>
             <div>
@@ -161,7 +210,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
               </h2>
               <p className="text-[11px] text-[var(--text-muted)]">
                 {acceptedFindings.length > 0
-                  ? `${acceptedFindings.length} comment đã chốt sẽ được xuất`
+                  ? `${acceptedFindings.length} comment đã chốt sẵn sàng xuất`
                   : 'Chưa chốt comment riêng — Fix Prompt sẽ gom tất cả lỗi cần xử lý'}
               </p>
             </div>
@@ -186,7 +235,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
             }`}
           >
-            <GitPullRequest className="h-3.5 w-3.5 text-violet-400" />
+            <GitPullRequest className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
             Đẩy lên GitHub PR
           </button>
           <button
@@ -198,7 +247,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
             }`}
           >
-            <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
+            <Sparkles className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
             Copy “Fix Prompt” cho Member
           </button>
         </div>
@@ -207,6 +256,96 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5">
           {tab === 'github' ? (
             <div className="flex flex-col gap-4">
+              {/* Smart Severity Filter for GitHub Export */}
+              {acceptedFindings.length > 0 && (
+                <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/55 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        Lọc mức độ đẩy comment lên GitHub
+                      </span>
+                      {acceptedFindings.length > 15 && (
+                        <span className="ml-2 text-[10.5px] text-amber-700 dark:text-amber-300">
+                          Mặc định chọn Critical + High (&gt;15 lỗi) để tránh spam PR
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 text-[10.5px]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedSeverities(
+                            new Set<FindingSeverity>(['critical', 'high', 'medium', 'low', 'info'])
+                          )
+                        }
+                        className="font-medium text-violet-700 hover:underline dark:text-violet-300"
+                      >
+                        Chọn tất cả
+                      </button>
+                      <span className="text-[var(--text-muted)]">·</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedSeverities(new Set<FindingSeverity>(['critical', 'high']))
+                        }
+                        className="font-medium text-[var(--text-secondary)] hover:underline"
+                      >
+                        Chỉ Critical + High
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    {SEVERITY_LIST.map((sev) => {
+                      const meta = SEVERITY_META[sev];
+                      const count = acceptedCountBySeverity[sev];
+                      const checked = selectedSeverities.has(sev);
+                      return (
+                        <label
+                          key={sev}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                            checked
+                              ? meta.badgeClass
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleSeverity(sev)}
+                            className="rounded accent-violet-500"
+                          />
+                          <span>{meta.label}</span>
+                          <span className="font-mono text-[10.5px] tabular-nums opacity-85">
+                            ({count})
+                          </span>
+                        </label>
+                      );
+                    })}
+                    {acceptedCountBySeverity.info > 0 && (
+                      <label
+                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                          selectedSeverities.has('info')
+                            ? SEVERITY_META.info.badgeClass
+                            : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={selectedSeverities.has('info')}
+                          onChange={() => toggleSeverity('info')}
+                          className="rounded accent-violet-500"
+                        />
+                        <span>Gợi ý</span>
+                        <span className="font-mono text-[10.5px] tabular-nums opacity-85">
+                          ({acceptedCountBySeverity.info})
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Mode selector cards */}
               <div>
                 <label className="block text-xs font-semibold text-[var(--text-primary)]">
@@ -259,8 +398,8 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                   <label className="text-xs font-semibold text-[var(--text-primary)]">
                     Nội dung tóm tắt PR Review (Markdown)
                   </label>
-                  <span className="font-mono text-[11px] text-emerald-400 tabular-nums">
-                    {acceptedFindings.length} inline comments đã chốt
+                  <span className="font-mono text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
+                    {githubFindings.length} / {acceptedFindings.length} inline comments sẽ đẩy
                   </span>
                 </div>
                 <textarea
@@ -272,7 +411,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
               </div>
 
               {!run.pr.number && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-300">
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
                   Phiên review này chạy trên nhánh local / Demo PR (chưa gắn GitHub PR #). Bạn có thể chuyển sang tab{' '}
                   <button
                     type="button"
@@ -289,8 +428,8 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 <div
                   className={`rounded-xl border p-3.5 text-xs ${
                     publishResult.success
-                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                      : 'border-rose-500/35 bg-rose-500/10 text-rose-300'
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
                   }`}
                 >
                   {publishResult.success ? (
@@ -309,7 +448,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                         <button
                           type="button"
                           onClick={() => void openExternalUrl(publishResult.reviewUrl!)}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/30 dark:text-emerald-200"
                         >
                           Mở trên GitHub
                           <ExternalLink className="h-3 w-3" />
@@ -332,7 +471,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={publishing || acceptedFindings.length === 0 || !run.pr.number}
+                  disabled={publishing || githubFindings.length === 0 || !run.pr.number}
                   onClick={() => void handlePublish()}
                   className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
                 >
@@ -341,7 +480,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                   ) : (
                     <Send className="h-3.5 w-3.5" />
                   )}
-                  Đẩy {acceptedFindings.length} comment lên GitHub
+                  Đẩy {githubFindings.length} comment lên GitHub
                 </button>
               </div>
             </div>
@@ -410,7 +549,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
               {promptResult && (
                 <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
                   <span>
-                    Gom nhóm theo Trùng lặp / Cấu trúc / AST / Logic:{' '}
+                    Gom toàn bộ các lỗi đã chốt theo Trùng lặp / Cấu trúc / AST / Logic:{' '}
                     <strong className="font-mono text-[var(--text-primary)] tabular-nums">
                       {promptResult.findingCount} vấn đề
                     </strong>{' '}
@@ -426,7 +565,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
               <div className="relative max-h-[420px] overflow-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-code)] p-4">
                 {loadingPrompt ? (
                   <div className="flex items-center justify-center py-14 text-xs text-[var(--text-muted)]">
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-400" />
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-700 dark:text-violet-300" />
                     Đang tạo Fix Prompt chuẩn hóa cho member dán vào Cursor / Claude Code...
                   </div>
                 ) : (

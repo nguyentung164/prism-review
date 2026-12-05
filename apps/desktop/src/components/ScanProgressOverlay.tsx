@@ -105,10 +105,10 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
             <div
               className={`flex h-11 w-11 items-center justify-center rounded-xl border ${
                 isPaused
-                  ? 'border-amber-500/35 bg-amber-500/15 text-amber-400'
+                  ? 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
                   : isError
-                    ? 'border-rose-500/35 bg-rose-500/15 text-rose-400'
-                    : 'border-violet-500/35 bg-violet-500/15 text-violet-300'
+                    ? 'border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    : 'border-violet-500/35 bg-violet-500/15 text-violet-700 dark:text-violet-300'
               }`}
             >
               {isPaused ? (
@@ -183,12 +183,12 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
           <StatBox
             label="Nhiễu đã thu gọn"
             value={noiseCollapsed > 0 ? noiseCollapsed : '0'}
-            tone="text-cyan-400"
+            tone="text-cyan-700 dark:text-cyan-300"
           />
           <StatBox
             label="Vấn đề phát hiện"
             value={findingsCount}
-            tone="text-amber-400"
+            tone="text-amber-700 dark:text-amber-300"
           />
         </div>
 
@@ -215,11 +215,11 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                 <div
                   className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
                     done
-                      ? 'bg-emerald-500/15 text-emerald-400'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                       : active
-                        ? 'bg-violet-500/20 text-violet-300'
+                        ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
                         : pausedHere
-                          ? 'bg-amber-500/20 text-amber-300'
+                          ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
                           : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
                   }`}
                 >
@@ -271,14 +271,14 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                   <span
                     className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-medium ${
                       cp.status === 'completed'
-                        ? 'bg-emerald-500/15 text-emerald-400'
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                         : cp.status === 'running'
-                          ? 'bg-violet-500/15 text-violet-300'
+                          ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
                           : cp.status === 'paused-rate-limit'
-                            ? 'bg-amber-500/15 text-amber-300'
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                             : cp.status === 'failed'
-                              ? 'bg-rose-500/15 text-rose-400'
-                              : 'bg-slate-500/15 text-slate-400'
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              : 'bg-slate-500/15 text-slate-700 dark:text-slate-300'
                     }`}
                   >
                     {cp.status === 'completed'
@@ -318,7 +318,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
             </>
           ) : isError ? (
             <>
-              <span className="text-xs text-rose-300">
+              <span className="text-xs text-rose-700 dark:text-rose-300">
                 {run?.error || progress?.message || 'Đã xảy ra lỗi không mong muốn'}
               </span>
               <button
@@ -337,7 +337,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
               <button
                 type="button"
                 onClick={onCancel}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-1.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
               >
                 <XCircle className="h-3.5 w-3.5" />
                 Hủy phiên

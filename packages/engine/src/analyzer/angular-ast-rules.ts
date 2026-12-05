@@ -56,18 +56,25 @@ function getAddedLines(file: ParsedFileDiff): Set<number> {
   return set;
 }
 
+const MAX_ANY_FINDINGS_PER_FILE = 8;
+const MAX_SCSS_HEX_FINDINGS_PER_FILE = 6;
+
 function firstAddedLine(addedLines: Set<number>): number {
   if (addedLines.size === 0) return 1;
-  return Math.min(...Array.from(addedLines));
+  let min = Infinity;
+  for (const ln of addedLines) {
+    if (ln < min) min = ln;
+  }
+  return Number.isFinite(min) ? min : 1;
 }
 
 function lineOfNode(sf: ts.SourceFile, node: ts.Node): number {
   return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 }
 
-function snippetAt(content: string | undefined, line: number): string | undefined {
-  if (!content) return undefined;
-  return content.split('\n')[line - 1]?.trim();
+function snippetAt(contentLines: string[] | undefined, line: number): string | undefined {
+  if (!contentLines) return undefined;
+  return contentLines[line - 1]?.trim();
 }
 
 function extractFeatureName(filePath: string): string | null {
@@ -299,6 +306,7 @@ export function runAngularAstRules(
     const unitId = unitByFile.get(file.path) ?? file.path;
     const addedLines = getAddedLines(file);
     const content = file.newContent;
+    const contentLines = content ? content.split('\n') : undefined;
     const normPath = file.path.replace(/\\/g, '/');
 
     // ------------------------------------------------------------------
@@ -331,7 +339,7 @@ export function runAngularAstRules(
           title: `File constant \`${path.posix.basename(normPath)}\` đặt sai thư mục chuẩn`,
           message: `File constant mới được tạo trong \`${dir}\` thay vì thư mục constants chuẩn của dự án (\`${recDir}\`). Tạo file constant rải rác trong thư mục component/feature dễ gây trùng lặp và khó tái sử dụng.`,
           suggestion: `Di chuyển file vào \`${recDir}/${path.posix.basename(normPath)}\` hoặc gộp vào file constant chung hiện có.`,
-          codeSnippet: snippetAt(content, line),
+          codeSnippet: snippetAt(contentLines, line),
           decision: 'pending',
           verified: true,
           confidence: 1.0,
@@ -361,7 +369,7 @@ export function runAngularAstRules(
         title: `File model \`${path.posix.basename(normPath)}\` nằm trong thư mục components/`,
         message: `File model/interface/DTO không nên đặt lẫn trong thư mục \`components/\`. Hãy tách ra thư mục \`models/\` của feature hoặc \`${recDir}\`.`,
         suggestion: `Chuyển file sang thư mục \`models/\` tương ứng (ví dụ \`${recDir}\`).`,
-        codeSnippet: snippetAt(content, line),
+        codeSnippet: snippetAt(contentLines, line),
         decision: 'pending',
         verified: true,
         confidence: 1.0,
@@ -422,7 +430,7 @@ export function runAngularAstRules(
                   title: `Import chéo nội bộ từ feature \`${targetFeature}\` vào \`${currentFeature}\``,
                   message: `Feature \`${currentFeature}\` đang import trực tiếp file nội bộ \`${spec}\` thuộc feature \`${targetFeature}\`. Điều này gây coupling chặt giữa các feature module.`,
                   suggestion: `Chuyển symbol dùng chung sang \`shared/\` hoặc export qua public API \`features/${targetFeature}/index.ts\`.`,
-                  codeSnippet: snippetAt(content, line),
+                  codeSnippet: snippetAt(contentLines, line),
                   decision: 'pending',
                   verified: true,
                   confidence: 1.0,
@@ -435,6 +443,7 @@ export function runAngularAstRules(
 
       // Walk full TS AST for remaining TS rules
       const subscribeStack: ts.CallExpression[] = [];
+      const anyFindingsByLine = new Map<number, Finding>();
 
       const visitTs = (node: ts.Node): void => {
         let pushedSubscribe = false;
@@ -478,7 +487,7 @@ export function runAngularAstRules(
                       'Component không khai báo `changeDetection: ChangeDetectionStrategy.OnPush`, khiến Angular kiểm tra lại toàn bộ cây component ở mỗi sự kiện.',
                     suggestion:
                       'Thêm `changeDetection: ChangeDetectionStrategy.OnPush` vào `@Component({ ... })`.',
-                    codeSnippet: snippetAt(content, decLine),
+                    codeSnippet: snippetAt(contentLines, decLine),
                     decision: 'pending',
                     verified: true,
                     confidence: 1.0,
@@ -513,7 +522,7 @@ export function runAngularAstRules(
                           'Component vi phạm phân tầng kiến trúc khi inject trực tiếp `HttpClient` thay vì gọi qua Service hoặc Facade.',
                         suggestion:
                           'Tạo hoặc tái sử dụng một `@Injectable()` Service để gọi API, sau đó inject Service đó vào Component.',
-                        codeSnippet: snippetAt(content, line),
+                        codeSnippet: snippetAt(contentLines, line),
                         decision: 'pending',
                         verified: true,
                         confidence: 1.0,
@@ -557,7 +566,7 @@ export function runAngularAstRules(
                     'Component đang gọi `inject(HttpClient)` trực tiếp, vi phạm phân tầng kiến trúc Angular.',
                   suggestion:
                     'Đưa logic gọi HTTP vào Service/Facade riêng và inject Service đó vào Component.',
-                  codeSnippet: snippetAt(content, line),
+                  codeSnippet: snippetAt(contentLines, line),
                   decision: 'pending',
                   verified: true,
                   confidence: 1.0,
@@ -592,7 +601,7 @@ export function runAngularAstRules(
                   'Lồng `.subscribe()` bên trong `.subscribe()` dễ gây race condition, memory leak và khó kiểm soát thứ tự hủy stream.',
                 suggestion:
                   'Chuyển sang RxJS higher-order operator như `switchMap`, `concatMap`, `exhaustMap` hoặc `mergeMap` trong `.pipe(...)`.',
-                codeSnippet: snippetAt(content, subLine),
+                codeSnippet: snippetAt(contentLines, subLine),
                 decision: 'pending',
                 verified: true,
                 confidence: 1.0,
@@ -626,7 +635,7 @@ export function runAngularAstRules(
                     'Lời gọi `.subscribe()` trong Component/Directive không đi kèm `takeUntilDestroyed()`, `takeUntil()`, `first()`, `take(1)` hoặc hủy subscription trong `ngOnDestroy()`.',
                   suggestion:
                     'Bổ sung `.pipe(takeUntilDestroyed(this.destroyRef))` (hoặc `async` pipe / `toSignal()`) trước `.subscribe()`.',
-                  codeSnippet: snippetAt(content, subLine),
+                  codeSnippet: snippetAt(contentLines, subLine),
                   decision: 'pending',
                   verified: true,
                   confidence: 1.0,
@@ -662,7 +671,7 @@ export function runAngularAstRules(
                 title: `Còn sót \`console.${node.expression.name.text}()\` trong code`,
                 message: 'Câu lệnh debug `console.log` / `console.debug` cần được xóa trước khi merge PR.',
                 suggestion: 'Xóa dòng debug này hoặc dùng LoggerService của dự án nếu cần ghi log.',
-                codeSnippet: snippetAt(content, line),
+                codeSnippet: snippetAt(contentLines, line),
                 decision: 'pending',
                 verified: true,
                 confidence: 1.0,
@@ -690,7 +699,7 @@ export function runAngularAstRules(
               title: 'Còn sót câu lệnh `debugger` trong code',
               message: 'Câu lệnh `debugger` sẽ tạm dừng thực thi trên trình duyệt người dùng khi mở DevTools.',
               suggestion: 'Xóa câu lệnh `debugger` này trước khi merge.',
-              codeSnippet: snippetAt(content, line),
+              codeSnippet: snippetAt(contentLines, line),
               decision: 'pending',
               verified: true,
               confidence: 1.0,
@@ -699,10 +708,11 @@ export function runAngularAstRules(
         }
 
         // ts-explicit-any-or-ignore: AnyKeyword (catches `: any`, `as any`, `<any>`, `any[]`)
+        // Emit at most 1 finding per line and cap per file below to keep messy files readable.
         if (anyRule && node.kind === ts.SyntaxKind.AnyKeyword) {
           const line = lineOfNode(sf, node);
-          if (addedLines.has(line)) {
-            pushFinding({
+          if (addedLines.has(line) && !anyFindingsByLine.has(line)) {
+            anyFindingsByLine.set(line, {
               id: `ast-any-${runId}-${normPath}-${line}`,
               runId,
               unitId,
@@ -718,7 +728,7 @@ export function runAngularAstRules(
               message:
                 'Khai báo kiểu `any` hoặc ép kiểu `as any` bỏ qua kiểm tra kiểu tĩnh của TypeScript, dễ gây lỗi runtime khó phát hiện.',
               suggestion: 'Thay `any` bằng interface/type cụ thể hoặc `unknown` kết hợp type guard.',
-              codeSnippet: snippetAt(content, line),
+              codeSnippet: snippetAt(contentLines, line),
               decision: 'pending',
               verified: true,
               confidence: 1.0,
@@ -735,13 +745,14 @@ export function runAngularAstRules(
 
       visitTs(sf);
 
-      // Also check @ts-ignore / @ts-nocheck on added lines
+      // Also check @ts-ignore / @ts-nocheck on added lines (at most 1 per line, capped per file)
       if (anyRule) {
-        const lines = content.split('\n');
+        const lines = contentLines ?? [];
         for (const ln of addedLines) {
+          if (anyFindingsByLine.has(ln)) continue;
           const text = lines[ln - 1] ?? '';
           if (/@ts-ignore\b|@ts-nocheck\b/.test(text)) {
-            pushFinding({
+            anyFindingsByLine.set(ln, {
               id: `ast-tsignore-${runId}-${normPath}-${ln}`,
               runId,
               unitId,
@@ -763,6 +774,20 @@ export function runAngularAstRules(
               confidence: 1.0,
             });
           }
+        }
+
+        const sortedAnyFindings = Array.from(anyFindingsByLine.values()).sort(
+          (a, b) => a.line - b.line,
+        );
+        const totalAnyInFile = sortedAnyFindings.length;
+        const keptAny = sortedAnyFindings.slice(0, MAX_ANY_FINDINGS_PER_FILE);
+        if (totalAnyInFile > MAX_ANY_FINDINGS_PER_FILE) {
+          const extra = totalAnyInFile - MAX_ANY_FINDINGS_PER_FILE;
+          const last = keptAny[keptAny.length - 1];
+          last.message = `${last.message} (Còn thêm ${extra} dòng dùng \`any\` / \`@ts-ignore\` khác trong file này đã được ẩn bớt để tránh nhiễu.)`;
+        }
+        for (const f of keptAny) {
+          pushFinding(f);
         }
       }
     }
@@ -812,7 +837,7 @@ export function runAngularAstRules(
                   message: `Biểu thức gọi hàm \`${call.exprText}\` trong template sẽ bị thực thi lại ở mọi chu kỳ Change Detection, gây suy giảm hiệu năng.`,
                   suggestion:
                     'Thay bằng `computed()` Signal trong Component hoặc một Pure `@Pipe` để cache kết quả tính toán.',
-                  codeSnippet: snippetAt(content, line),
+                  codeSnippet: snippetAt(contentLines, line),
                   decision: 'pending',
                   verified: true,
                   confidence: 1.0,
@@ -852,7 +877,7 @@ export function runAngularAstRules(
                         'Gán trực tiếp biểu thức động vào `[innerHTML]` mà không qua sanitizer/pipe an toàn có thể dẫn đến lỗ hổng XSS.',
                       suggestion:
                         'Tránh dùng `[innerHTML]` (dùng interpolation `{{ ... }}` thay thế), hoặc làm sạch HTML qua `DomSanitizer` / Pure Sanitize Pipe đã kiểm duyệt.',
-                      codeSnippet: snippetAt(content, line),
+                      codeSnippet: snippetAt(contentLines, line),
                       decision: 'pending',
                       verified: true,
                       confidence: 1.0,
@@ -885,7 +910,7 @@ export function runAngularAstRules(
                       message:
                         'Dùng `track $index` trên danh sách có thể thêm/xóa/sắp xếp lại sẽ làm Angular re-render sai state DOM và giảm hiệu năng.',
                       suggestion: `Thay \`track $index\` bằng khóa định danh duy nhất của phần tử, ví dụ \`track ${block.item.name}.id\`.`,
-                      codeSnippet: snippetAt(content, line),
+                      codeSnippet: snippetAt(contentLines, line),
                       decision: 'pending',
                       verified: true,
                       confidence: 1.0,
@@ -923,7 +948,7 @@ export function runAngularAstRules(
                           'Sử dụng `*ngFor` không có `trackBy` khiến Angular hủy và tạo lại toàn bộ DOM node mỗi khi mảng dữ liệu cập nhật.',
                         suggestion:
                           'Chuyển sang `@for (item of items; track item.id)` hoặc thêm `trackBy: trackById` vào `*ngFor`.',
-                        codeSnippet: snippetAt(content, line),
+                        codeSnippet: snippetAt(contentLines, line),
                         decision: 'pending',
                         verified: true,
                         confidence: 1.0,
@@ -943,7 +968,7 @@ export function runAngularAstRules(
 
         // Resilient regex fallback if Angular template parser failed
         if (!parsedOk) {
-          const lines = content.split('\n');
+          const lines = contentLines ?? [];
           for (const ln of addedLines) {
             const text = lines[ln - 1] ?? '';
 
@@ -1050,15 +1075,17 @@ export function runAngularAstRules(
     }
 
     // ------------------------------------------------------------------
-    // SCSS Hardcoded Hex Rule
+    // SCSS Hardcoded Hex Rule (at most 1 per line, capped at 6 per file)
     // ------------------------------------------------------------------
     const scssHexRule = ruleApplies('scss-hardcoded-hex', normPath);
     if (scssHexRule && content) {
       const baseLower = path.posix.basename(normPath).toLowerCase();
       const isTokenFile = /(variables|tokens|theme|palette|colors)/i.test(baseLower);
       if (!isTokenFile) {
-        const lines = content.split('\n');
+        const lines = contentLines ?? [];
+        const scssHexFindingsByLine = new Map<number, Finding>();
         for (const ln of addedLines) {
+          if (scssHexFindingsByLine.has(ln)) continue;
           const rawLine = lines[ln - 1] ?? '';
           const trimmed = rawLine.trim();
           if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) {
@@ -1071,7 +1098,7 @@ export function runAngularAstRules(
           const codeWithoutInlineComment = rawLine.replace(/\/\/.*$/, '');
           const hexMatch = codeWithoutInlineComment.match(/#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/);
           if (hexMatch) {
-            pushFinding({
+            scssHexFindingsByLine.set(ln, {
               id: `ast-scss-hex-${runId}-${normPath}-${ln}`,
               runId,
               unitId,
@@ -1093,6 +1120,20 @@ export function runAngularAstRules(
             });
           }
         }
+
+        const sortedHexFindings = Array.from(scssHexFindingsByLine.values()).sort(
+          (a, b) => a.line - b.line,
+        );
+        const totalHexInFile = sortedHexFindings.length;
+        const keptHex = sortedHexFindings.slice(0, MAX_SCSS_HEX_FINDINGS_PER_FILE);
+        if (totalHexInFile > MAX_SCSS_HEX_FINDINGS_PER_FILE) {
+          const extra = totalHexInFile - MAX_SCSS_HEX_FINDINGS_PER_FILE;
+          const last = keptHex[keptHex.length - 1];
+          last.message = `${last.message} (Còn thêm ${extra} dòng hardcode mã màu HEX khác trong file này đã được ẩn bớt để tránh nhiễu.)`;
+        }
+        for (const f of keptHex) {
+          pushFinding(f);
+        }
       }
     }
 
@@ -1100,7 +1141,7 @@ export function runAngularAstRules(
     // Custom `ast-regex` Rules
     // ------------------------------------------------------------------
     if (customRegexRules.length > 0 && content) {
-      const lines = content.split('\n');
+      const lines = contentLines ?? [];
       for (const customRule of customRegexRules) {
         if (!matchesGlobs(normPath, customRule.globs) || !customRule.pattern) continue;
         let regex: RegExp;

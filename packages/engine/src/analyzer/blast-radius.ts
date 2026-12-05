@@ -89,9 +89,7 @@ function collectTsFilesSync(rootDir: string, maxFiles: number): string[] {
   return results;
 }
 
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+const IDENTIFIER_RE = /\b[A-Za-z_$][A-Za-z0-9_$]{2,}\b/g;
 
 export function computeBlastRadius(
   repoPath: string,
@@ -111,13 +109,12 @@ export function computeBlastRadius(
   interface UnitTarget {
     unit: AngularUnit;
     ownFiles: Set<string>;
-    symbols: string[];
-    regexBySymbol: Map<string, RegExp>;
     callers: BlastRadiusCaller[];
   }
 
   const targets: UnitTarget[] = [];
   const allWatchedSymbols = new Set<string>();
+  const symbolToTargets = new Map<string, UnitTarget[]>();
 
   for (const unit of units) {
     if (
@@ -150,19 +147,21 @@ export function computeBlastRadius(
       continue;
     }
 
-    const symbols = Array.from(symbolSet);
-    const regexBySymbol = new Map<string, RegExp>();
-    for (const sym of symbols) {
-      regexBySymbol.set(sym, new RegExp(`\\b${escapeRegExp(sym)}\\b`));
-    }
-
-    targets.push({
+    const target: UnitTarget = {
       unit,
       ownFiles,
-      symbols,
-      regexBySymbol,
       callers: [],
-    });
+    };
+    targets.push(target);
+
+    for (const sym of symbolSet) {
+      let list = symbolToTargets.get(sym);
+      if (!list) {
+        list = [];
+        symbolToTargets.set(sym, list);
+      }
+      list.push(target);
+    }
   }
 
   if (targets.length === 0 || allWatchedSymbols.size === 0) {
@@ -170,8 +169,11 @@ export function computeBlastRadius(
   }
 
   const repoTsFiles = collectTsFilesSync(resolvedRoot, MAX_SCAN_FILES);
+  let remainingActiveTargets = targets.length;
 
   for (const fullPath of repoTsFiles) {
+    if (remainingActiveTargets <= 0) break;
+
     const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
     const inPr = allPrFiles.has(relPath);
 
@@ -182,49 +184,68 @@ export function computeBlastRadius(
       continue;
     }
 
-    let lines: string[] | null = null;
-
-    for (const target of targets) {
-      if (target.ownFiles.has(relPath)) continue;
-      if (target.callers.length >= MAX_CALLERS_PER_UNIT) continue;
-
-      for (const sym of target.symbols) {
-        // Fast pre-check before regex + line scan
-        if (!content.includes(sym)) continue;
-        const re = target.regexBySymbol.get(sym)!;
-
-        if (!lines) lines = content.split('\n');
-
-        // Find first meaningful referencing line (preferring import or call site)
-        let matchLine = -1;
-        let matchSnippet = '';
-        for (let idx = 0; idx < lines.length; idx++) {
-          const trimmed = lines[idx].trim();
-          if (
-            !trimmed ||
-            trimmed.startsWith('//') ||
-            trimmed.startsWith('/*') ||
-            trimmed.startsWith('*')
-          ) {
-            continue;
-          }
-          if (re.test(trimmed)) {
-            matchLine = idx + 1;
-            matchSnippet = trimmed.slice(0, 160);
-            break;
-          }
+    // Single-pass identifier scan across file content against the watched symbol Set
+    const matchedTargets = new Map<UnitTarget, Set<string>>();
+    IDENTIFIER_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = IDENTIFIER_RE.exec(content)) !== null) {
+      const ident = m[0];
+      if (!allWatchedSymbols.has(ident)) continue;
+      const owners = symbolToTargets.get(ident);
+      if (!owners) continue;
+      for (const target of owners) {
+        if (target.ownFiles.has(relPath)) continue;
+        if (target.callers.length >= MAX_CALLERS_PER_UNIT) continue;
+        let syms = matchedTargets.get(target);
+        if (!syms) {
+          syms = new Set<string>();
+          matchedTargets.set(target, syms);
         }
+        syms.add(ident);
+      }
+    }
 
-        if (matchLine !== -1) {
+    if (matchedTargets.size === 0) continue;
+
+    // Split lines only for files that actually matched at least one watched symbol
+    const lines = content.split('\n');
+    const pendingTargets = new Map(matchedTargets);
+
+    for (let idx = 0; idx < lines.length && pendingTargets.size > 0; idx++) {
+      const trimmed = lines[idx].trim();
+      if (
+        !trimmed ||
+        trimmed.startsWith('//') ||
+        trimmed.startsWith('/*') ||
+        trimmed.startsWith('*')
+      ) {
+        continue;
+      }
+
+      IDENTIFIER_RE.lastIndex = 0;
+      let lm: RegExpExecArray | null;
+      while ((lm = IDENTIFIER_RE.exec(trimmed)) !== null && pendingTargets.size > 0) {
+        const ident = lm[0];
+        if (!allWatchedSymbols.has(ident)) continue;
+        const owners = symbolToTargets.get(ident);
+        if (!owners) continue;
+
+        for (const target of owners) {
+          const syms = pendingTargets.get(target);
+          if (!syms || !syms.has(ident)) continue;
+
           target.callers.push({
             filePath: relPath,
-            line: matchLine,
-            symbol: sym,
-            snippet: matchSnippet,
+            line: idx + 1,
+            symbol: ident,
+            snippet: trimmed.slice(0, 160),
             inPr,
           });
+          if (target.callers.length >= MAX_CALLERS_PER_UNIT) {
+            remainingActiveTargets--;
+          }
           // Only record once per (callerFile, unit) to keep blast radius concise
-          break;
+          pendingTargets.delete(target);
         }
       }
     }

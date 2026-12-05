@@ -2,10 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpenCheck,
   CheckCheck,
+  Columns2,
   FileCode2,
   Filter,
   Home,
   Moon,
+  PanelLeft,
   PanelRight,
   Search,
   Send,
@@ -35,7 +37,10 @@ interface CommandPaletteProps {
   onOpenRuleStudio: () => void;
   onOpenExport: (tab: 'github' | 'prompt') => void;
   onToggleTheme: () => void;
+  onToggleSidebar: () => void;
   onToggleInspector: () => void;
+  onToggleDiffViewMode: () => void;
+  onToggleFocusMode: () => void;
   onGoHome: () => void;
 }
 
@@ -50,7 +55,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenRuleStudio,
   onOpenExport,
   onToggleTheme,
+  onToggleSidebar,
   onToggleInspector,
+  onToggleDiffViewMode,
+  onToggleFocusMode,
   onGoHome
 }) => {
   const [query, setQuery] = useState('');
@@ -72,7 +80,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         group: 'Hành động nhanh',
         label: 'Mở Rule Studio — Biên dịch Rule Tiếng Việt',
         hint: '.review-rules/',
-        icon: <BookOpenCheck className="h-3.5 w-3.5 text-violet-400" />,
+        icon: <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
         run: onOpenRuleStudio
       },
       {
@@ -85,9 +93,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         hint: 'Theme',
         icon:
           theme === 'dark' ? (
-            <Sun className="h-3.5 w-3.5 text-amber-400" />
+            <Sun className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
           ) : (
-            <Moon className="h-3.5 w-3.5 text-violet-400" />
+            <Moon className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
           ),
         run: onToggleTheme
       },
@@ -105,9 +113,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         {
           id: 'act-accept-ast',
           group: 'Hành động nhanh',
-          label: 'Chấp nhận toàn bộ lỗi cứng [AST 100%] Critical/High',
-          hint: 'Auto-accept',
-          icon: <CheckCheck className="h-3.5 w-3.5 text-emerald-400" />,
+          label: 'Chấp nhận toàn bộ lỗi cứng AST 100% Critical/High',
+          hint: 'Bulk',
+          icon: <CheckCheck className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
           run: onAcceptAllAstHigh
         },
         {
@@ -115,7 +123,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           group: 'Hành động nhanh',
           label: 'Xuất Fix Prompt cho Member',
           hint: 'Markdown',
-          icon: <Sparkles className="h-3.5 w-3.5 text-cyan-400" />,
+          icon: <Sparkles className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
           run: () => onOpenExport('prompt')
         },
         {
@@ -123,13 +131,38 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           group: 'Hành động nhanh',
           label: 'Đẩy Review đã chốt lên GitHub PR',
           hint: 'Draft Review',
-          icon: <Send className="h-3.5 w-3.5 text-violet-400" />,
+          icon: <Send className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
           run: () => onOpenExport('github')
+        },
+        {
+          id: 'act-split-diff',
+          group: 'Hành động nhanh',
+          label: 'Chuyển đổi chế độ Unified / Split Diff',
+          hint: 'View',
+          icon: <Columns2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
+          run: onToggleDiffViewMode
+        },
+        {
+          id: 'act-focus-mode',
+          group: 'Hành động nhanh',
+          label: 'Bật / Tắt Chế độ tập trung (Chỉ hiện lỗi)',
+          hint: 'Focus',
+          icon: <Filter className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
+          run: onToggleFocusMode
+        },
+        {
+          id: 'act-sidebar',
+          group: 'Hành động nhanh',
+          label: 'Đóng / Mở danh sách Unit bên trái',
+          hint: 'Phím [',
+          icon: <PanelLeft className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
+          run: onToggleSidebar
         },
         {
           id: 'act-inspector',
           group: 'Hành động nhanh',
           label: 'Đóng / Mở thanh Inspector bên phải',
+          hint: 'Phím ]',
           icon: <PanelRight className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
           run: onToggleInspector
         }
@@ -140,8 +173,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         ['all', 'Lọc: Tất cả vấn đề', '1'],
         ['duplicate', 'Lọc: Trùng lặp & Đẻ thừa', '2'],
         ['structure-drift', 'Lọc: Cấu trúc & Lệch chuẩn', '3'],
-        ['ast', 'Lọc: Lỗi cứng [AST 100%]', '4'],
-        ['ai-security', 'Lọc: Logic & Bảo mật [AI]', '5']
+        ['ast', 'Lọc: Lỗi cứng AST 100%', '4'],
+        ['ai-security', 'Lọc: Logic & Bảo mật AI', '5']
       ];
       for (const [tabId, label, key] of filterTabs) {
         actions.push({
@@ -149,7 +182,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           group: 'Bộ lọc Review',
           label,
           hint: `Phím ${key}`,
-          icon: <Filter className="h-3.5 w-3.5 text-violet-400" />,
+          icon: <Filter className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
           run: () => onSelectTab(tabId)
         });
       }
@@ -162,14 +195,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           group: 'Nhảy tới Angular Unit',
           label: u.name,
           hint: `${u.featureCluster} · ${RISK_META[u.riskTier].label} · ${u.findingCounts.total} lỗi`,
-          icon: <FileCode2 className="h-3.5 w-3.5 text-sky-400" />,
+          icon: <FileCode2 className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />,
           run: () => onSelectUnit(u.id)
         });
       }
     }
 
     const q = query.trim().toLowerCase();
-    if (!q) return actions.slice(0, 24);
+    if (!q) return actions.slice(0, 26);
 
     return actions
       .filter(
@@ -189,7 +222,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenRuleStudio,
     onOpenExport,
     onToggleTheme,
+    onToggleSidebar,
     onToggleInspector,
+    onToggleDiffViewMode,
+    onToggleFocusMode,
     onGoHome
   ]);
 
@@ -227,7 +263,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         onKeyDown={handleKeyDown}
       >
         <div className="flex items-center gap-2.5 border-b border-[var(--border-hairline)] px-4 py-3">
-          <Search className="h-4 w-4 shrink-0 text-violet-400" />
+          <Search className="h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />
           <input
             ref={inputRef}
             type="text"

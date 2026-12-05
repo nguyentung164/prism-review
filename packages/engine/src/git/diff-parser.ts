@@ -177,6 +177,16 @@ export function classifyAngularFileRole(filePath: string): AngularFileRole {
   return 'other';
 }
 
+function hasGeneratedFileHeader(content: string): boolean {
+  const head = content.slice(0, 400).toLowerCase();
+  return (
+    head.includes('@generated') ||
+    head.includes('auto-generated') ||
+    head.includes('do not edit manually') ||
+    head.includes('automatically generated')
+  );
+}
+
 function detectNoiseReason(
   filePath: string,
   status: FileChangeStatus,
@@ -209,16 +219,8 @@ function detectNoiseReason(
     return 'generated';
   }
 
-  if (newContent) {
-    const head = newContent.slice(0, 400).toLowerCase();
-    if (
-      head.includes('@generated') ||
-      head.includes('auto-generated') ||
-      head.includes('do not edit manually') ||
-      head.includes('automatically generated')
-    ) {
-      return 'generated';
-    }
+  if (newContent && hasGeneratedFileHeader(newContent)) {
+    return 'generated';
   }
 
   if (lower.endsWith('.snap') || lower.includes('/__snapshots__/')) {
@@ -287,86 +289,143 @@ function stripDiffPrefix(raw: string, prefix: 'a/' | 'b/'): string {
   return unquoted;
 }
 
+interface GitShowBudget {
+  disabled: boolean;
+  calls: number;
+  consecutiveMisses: number;
+}
+
+const MAX_GIT_SHOW_CALLS = 12;
+const MAX_GIT_SHOW_CONSECUTIVE_MISSES = 2;
+
+function findSampleAddedLine(hunks: DiffHunk[]): string | undefined {
+  for (const h of hunks) {
+    for (const l of h.lines) {
+      if (l.type === 'add') {
+        const trimmed = l.content.trim();
+        if (trimmed.length >= 8) return trimmed;
+      }
+    }
+  }
+  return undefined;
+}
+
+function reconstructFromHunks(status: FileChangeStatus, hunks: DiffHunk[]): string | undefined {
+  if (hunks.length === 0) return undefined;
+
+  // For added files, the diff hunks contain the complete file text
+  if (status === 'added') {
+    const out: string[] = [];
+    for (const h of hunks) {
+      for (const l of h.lines) {
+        if (l.type === 'add' || l.type === 'context') {
+          out.push(l.content);
+        }
+      }
+    }
+    return out.join('\n');
+  }
+
+  // For modified files when disk content isn't available or is from another branch,
+  // reconstruct a sparse line-aligned buffer so AST/line checks still anchor accurately.
+  let maxLine = 0;
+  for (const h of hunks) {
+    for (const l of h.lines) {
+      if (l.newLineNumber && l.newLineNumber > maxLine) {
+        maxLine = l.newLineNumber;
+      }
+    }
+  }
+  if (maxLine > 0 && maxLine <= 50_000) {
+    const buffer = new Array<string>(maxLine).fill('');
+    for (const h of hunks) {
+      for (const l of h.lines) {
+        if (l.newLineNumber !== null && l.type !== 'del') {
+          buffer[l.newLineNumber - 1] = l.content;
+        }
+      }
+    }
+    return buffer.join('\n');
+  }
+
+  return undefined;
+}
+
 function loadNewContent(
   filePath: string,
   status: FileChangeStatus,
   isBinary: boolean,
   hunks: DiffHunk[],
   repoPath?: string,
+  gitShowBudget?: GitShowBudget,
 ): string | undefined {
   if (status === 'deleted' || isBinary) return undefined;
+
+  const sampleAdd = findSampleAddedLine(hunks);
+  let existedOnDisk = false;
 
   if (repoPath) {
     const abs = path.join(repoPath, filePath);
     try {
       if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        existedOnDisk = true;
         const diskContent = fs.readFileSync(abs, 'utf8');
         // Verify disk content is reasonably consistent with the diff's added lines
         // (guards against viewing a PR branch while another branch is checked out)
-        const sampleAdd = hunks
-          .flatMap((h) => h.lines)
-          .find((l) => l.type === 'add' && l.content.trim().length >= 8);
-        if (!sampleAdd || diskContent.includes(sampleAdd.content.trim())) {
+        if (!sampleAdd || diskContent.includes(sampleAdd)) {
           return diskContent;
         }
       }
     } catch {
-      // Fall through to git / hunk reconstruction
+      // Fall through to hunk reconstruction / bounded git show
     }
 
-    // Fallback: try `git show HEAD:<filePath>` if not found on disk
-    try {
-      const gitContent = execFileSync('git', ['show', `HEAD:${filePath}`], {
-        cwd: repoPath,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        maxBuffer: 10 * 1024 * 1024,
-      });
-      const sampleAdd = hunks
-        .flatMap((h) => h.lines)
-        .find((l) => l.type === 'add' && l.content.trim().length >= 8);
-      if (!sampleAdd || gitContent.includes(sampleAdd.content.trim())) {
-        return gitContent;
-      }
-    } catch {
-      // Fall through to hunk reconstruction
+    // For added files, hunks already contain the entire file — never spawn `git show`
+    if (status === 'added' && hunks.length > 0) {
+      return reconstructFromHunks(status, hunks);
     }
-  }
 
-  // For added files, the diff hunks contain the complete file text
-  if (status === 'added' && hunks.length > 0) {
-    return hunks
-      .flatMap((h) => h.lines)
-      .filter((l) => l.type === 'add' || l.type === 'context')
-      .map((l) => l.content)
-      .join('\n');
-  }
+    // Bounded fallback: try `git show HEAD:<filePath>` ONLY if budget remains and HEAD may match.
+    // Avoids spawning hundreds of `git show` subprocesses when reviewing a PR while on another branch.
+    const budget = gitShowBudget;
+    const canTryGitShow =
+      !existedOnDisk &&
+      (!budget ||
+        (!budget.disabled &&
+          budget.calls < MAX_GIT_SHOW_CALLS &&
+          budget.consecutiveMisses < MAX_GIT_SHOW_CONSECUTIVE_MISSES));
 
-  // For modified files when disk content isn't available or is from another branch,
-  // reconstruct a sparse line-aligned buffer so AST/line checks still anchor accurately.
-  if (hunks.length > 0) {
-    let maxLine = 0;
-    for (const h of hunks) {
-      for (const l of h.lines) {
-        if (l.newLineNumber && l.newLineNumber > maxLine) {
-          maxLine = l.newLineNumber;
+    if (canTryGitShow) {
+      if (budget) budget.calls++;
+      try {
+        const gitContent = execFileSync('git', ['show', `HEAD:${filePath}`], {
+          cwd: repoPath,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          maxBuffer: 10 * 1024 * 1024,
+        });
+        if (!sampleAdd || gitContent.includes(sampleAdd)) {
+          if (budget) budget.consecutiveMisses = 0;
+          return gitContent;
         }
-      }
-    }
-    if (maxLine > 0 && maxLine <= 50_000) {
-      const buffer = new Array<string>(maxLine).fill('');
-      for (const h of hunks) {
-        for (const l of h.lines) {
-          if (l.newLineNumber !== null && l.type !== 'del') {
-            buffer[l.newLineNumber - 1] = l.content;
+        if (budget) {
+          budget.consecutiveMisses++;
+          if (budget.consecutiveMisses >= MAX_GIT_SHOW_CONSECUTIVE_MISSES) {
+            budget.disabled = true;
+          }
+        }
+      } catch {
+        if (budget) {
+          budget.consecutiveMisses++;
+          if (budget.consecutiveMisses >= MAX_GIT_SHOW_CONSECUTIVE_MISSES) {
+            budget.disabled = true;
           }
         }
       }
-      return buffer.join('\n');
     }
   }
 
-  return undefined;
+  return reconstructFromHunks(status, hunks);
 }
 
 export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFileDiff[] {
@@ -390,6 +449,11 @@ export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFile
   if (current) sections.push(current);
 
   const parsedFiles: ParsedFileDiff[] = [];
+  const gitShowBudget: GitShowBudget = {
+    disabled: !repoPath || !fs.existsSync(path.join(repoPath, '.git')),
+    calls: 0,
+    consecutiveMisses: 0,
+  };
 
   for (const section of sections) {
     const headerLine = section[0] ?? '';
@@ -529,16 +593,24 @@ export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFile
     }
 
     const role = classifyAngularFileRole(finalPath);
-    const newContent = loadNewContent(finalPath, status, isBinary, hunks, repoPath);
-    const noiseReason = detectNoiseReason(
+    // Run noise detection BEFORE loading file content so lockfiles, assets, snapshots,
+    // generated paths, pure renames, format-only, and import-sort-only files never touch disk or git.
+    let noiseReason = detectNoiseReason(
       finalPath,
       status,
       isBinary,
       additions,
       deletions,
       hunks,
-      newContent,
     );
+    let newContent: string | undefined;
+    if (!isBinary && status !== 'deleted' && !noiseReason) {
+      newContent = loadNewContent(finalPath, status, isBinary, hunks, repoPath, gitShowBudget);
+      if (newContent && hasGeneratedFileHeader(newContent)) {
+        noiseReason = 'generated';
+        newContent = undefined;
+      }
+    }
 
     parsedFiles.push({
       path: finalPath,

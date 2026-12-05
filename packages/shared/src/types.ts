@@ -1,0 +1,488 @@
+// ============================================================================
+// PrismReview — Shared Contracts (Single Source of Truth)
+// Used by @prism/engine, @prism/fixtures, and @prism/desktop (Tauri UI)
+// ============================================================================
+
+export type ReviewProvider = 'claude-cli' | 'codex-cli' | 'both' | 'ast-only';
+
+export interface CliToolStatus {
+  installed: boolean;
+  path?: string;
+  version?: string;
+  authenticated?: boolean;
+  account?: string;
+}
+
+export interface EnvironmentStatus {
+  gh: CliToolStatus;
+  claude: CliToolStatus;
+  codex: CliToolStatus;
+  ollama?: CliToolStatus;
+  platform: string;
+  arch: string;
+  cpuModel?: string;
+  memoryGb?: number;
+}
+
+// ----------------------------------------------------------------------------
+// Git / GitHub PR & Diff Structures
+// ----------------------------------------------------------------------------
+
+export interface PrSummary {
+  id: string; // e.g., "pr-412" or "local-HEAD~1..HEAD"
+  source: 'github-pr' | 'local-branch' | 'local-commit-range';
+  number?: number;
+  title: string;
+  author: string;
+  baseRef: string;
+  headRef: string;
+  url?: string;
+  state?: 'OPEN' | 'CLOSED' | 'MERGED' | 'LOCAL';
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  updatedAt: string;
+  labels?: string[];
+}
+
+export type NoiseReason =
+  | 'lockfile'
+  | 'generated'
+  | 'snapshot'
+  | 'asset'
+  | 'pure-rename'
+  | 'format-only'
+  | 'import-sort-only';
+
+export interface DiffLine {
+  type: 'context' | 'add' | 'del';
+  content: string;
+  oldLineNumber: number | null;
+  newLineNumber: number | null;
+}
+
+export interface DiffHunk {
+  header: string;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  lines: DiffLine[];
+}
+
+export type FileChangeStatus = 'added' | 'modified' | 'deleted' | 'renamed';
+
+export type AngularFileRole =
+  | 'component-ts'
+  | 'component-html'
+  | 'component-scss'
+  | 'spec'
+  | 'service'
+  | 'guard'
+  | 'interceptor'
+  | 'directive'
+  | 'pipe'
+  | 'constant'
+  | 'model'
+  | 'route'
+  | 'state'
+  | 'i18n'
+  | 'config'
+  | 'generated'
+  | 'other';
+
+export interface ParsedFileDiff {
+  path: string;
+  oldPath?: string;
+  status: FileChangeStatus;
+  role: AngularFileRole;
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+  isNoise: boolean;
+  noiseReason?: NoiseReason;
+  hunks: DiffHunk[];
+  /** Full new file text if readable from workspace (for AST & context) */
+  newContent?: string;
+}
+
+// ----------------------------------------------------------------------------
+// Angular Triplet Grouping & Blast Radius
+// ----------------------------------------------------------------------------
+
+export type RiskTier = 'critical' | 'high' | 'medium' | 'low' | 'noise';
+
+export interface BlastRadiusCaller {
+  filePath: string;
+  line: number;
+  symbol: string;
+  snippet: string;
+  inPr: boolean;
+}
+
+export interface AngularUnit {
+  id: string;
+  name: string; // e.g., "OrderCheckoutComponent" or "order-status.const.ts"
+  basePath: string; // e.g., "src/app/features/orders/components/order-checkout/order-checkout"
+  featureCluster: string; // e.g., "orders", "auth", "shared/constants"
+  kind: 'component-triplet' | 'service' | 'constant-file' | 'model-file' | 'routing-auth' | 'i18n' | 'config' | 'standalone';
+  riskTier: RiskTier;
+  riskScore: number; // 0-100
+  riskReasons: string[];
+  files: ParsedFileDiff[];
+  totalAdditions: number;
+  totalDeletions: number;
+  blastRadius: BlastRadiusCaller[];
+  findingCounts: {
+    duplicate: number;
+    structure: number;
+    consistency: number;
+    ast: number;
+    ai: number;
+    total: number;
+  };
+}
+
+export interface FeatureCluster {
+  id: string;
+  name: string;
+  unitIds: string[];
+  fileCount: number;
+  additions: number;
+  deletions: number;
+  maxRiskTier: RiskTier;
+  findingCount: number;
+}
+
+// ----------------------------------------------------------------------------
+// Repo DNA (Asset Registry, Folder Blueprint & Golden Patterns)
+// ----------------------------------------------------------------------------
+
+export type AssetKind =
+  | 'constant'
+  | 'enum'
+  | 'interface'
+  | 'type'
+  | 'helper'
+  | 'pipe'
+  | 'directive'
+  | 'component'
+  | 'service';
+
+export interface RepoAsset {
+  id: string;
+  name: string;
+  kind: AssetKind;
+  filePath: string;
+  line: number;
+  exported: boolean;
+  isSharedLocation: boolean;
+  /** Extracted literal string/number values for constants & enums, or property names for interfaces */
+  tokens: string[];
+  /** Raw values map for constants/enums so we catch renamed duplicates with identical values */
+  literalValues: string[];
+  signature?: string;
+  /** Selector for Angular components/directives/pipes */
+  angularSelector?: string;
+}
+
+export interface FolderRule {
+  id: string;
+  description: string;
+  /** Which file roles or filename patterns this rule applies to */
+  filePattern: string;
+  /** Allowed glob paths where such files belong */
+  allowedPaths: string[];
+  /** Disallowed glob paths */
+  disallowedPaths?: string[];
+  /** Preferred shared location message */
+  recommendedPath: string;
+}
+
+export interface GoldenPatternProfile {
+  diStyle: 'inject' | 'constructor' | 'mixed';
+  stateStyle: 'signals' | 'rxjs' | 'mixed';
+  controlFlowStyle: 'modern-at' | 'structural-star' | 'mixed';
+  changeDetectionDefault: 'OnPush' | 'Default' | 'mixed';
+  componentStyle: 'standalone' | 'ngmodule' | 'mixed';
+  baseApiServiceName?: string;
+  sharedConstantsDirs: string[];
+  sharedUtilsDirs: string[];
+  sharedModelsDirs: string[];
+  sharedComponentsDirs: string[];
+  stats: {
+    totalComponents: number;
+    injectCount: number;
+    constructorCount: number;
+    signalsCount: number;
+    behaviorSubjectCount: number;
+    onPushCount: number;
+    modernControlFlowCount: number;
+    legacyControlFlowCount: number;
+    standaloneCount: number;
+  };
+}
+
+export interface RepoDNA {
+  repoPath: string;
+  repoName: string;
+  scannedAt: string;
+  commitSha?: string;
+  totalFilesScanned: number;
+  assets: RepoAsset[];
+  folderRules: FolderRule[];
+  goldenPatterns: GoldenPatternProfile;
+}
+
+// ----------------------------------------------------------------------------
+// Consistency Drift & Duplicate Asset Matching
+// ----------------------------------------------------------------------------
+
+export interface DuplicateMatch {
+  newSymbol: string;
+  newKind: AssetKind;
+  newFilePath: string;
+  newLine: number;
+  matchType: 'exact-name' | 'value-overlap' | 'structural' | 'semantic';
+  similarity: number; // 0..1
+  overlappingValues: string[];
+  existingAsset: RepoAsset;
+}
+
+export interface ConsistencyVariant {
+  label: string;
+  count: number;
+  percentage: number;
+  isCanonical: boolean;
+  files: string[];
+}
+
+export interface ConsistencyMetric {
+  id: string;
+  name: string;
+  description: string;
+  canonicalLabel: string;
+  repoBaseline: string;
+  variants: ConsistencyVariant[];
+  outlierFiles: string[];
+  driftScore: number; // 0 = 100% consistent, 100 = completely chaotic
+}
+
+// ----------------------------------------------------------------------------
+// Rules & Findings
+// ----------------------------------------------------------------------------
+
+export type FindingCategory =
+  | 'duplicate'
+  | 'structure'
+  | 'consistency'
+  | 'ast'
+  | 'ai-logic'
+  | 'security';
+
+export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';
+
+export type FindingSource = 'ast-100' | 'repo-dna' | 'claude-cli' | 'codex-cli';
+
+export type FindingDecision = 'pending' | 'accepted' | 'dismissed' | 'false-positive';
+
+export interface Finding {
+  id: string;
+  runId: string;
+  unitId: string;
+  filePath: string;
+  line: number;
+  endLine?: number;
+  side: 'RIGHT' | 'LEFT';
+  category: FindingCategory;
+  severity: FindingSeverity;
+  source: FindingSource;
+  ruleId: string;
+  ruleName: string;
+  title: string;
+  message: string;
+  suggestion?: string;
+  codeSnippet?: string;
+  /** Populated when category === 'duplicate' */
+  duplicateMatch?: DuplicateMatch;
+  decision: FindingDecision;
+  editedMessage?: string;
+  verified: boolean;
+  confidence: number; // 0..1 (AST rules = 1.0)
+}
+
+export type RuleEngineKind =
+  | 'ast-builtin'
+  | 'ast-regex'
+  | 'structure'
+  | 'duplicate'
+  | 'consistency'
+  | 'ai-scoped';
+
+export interface ReviewRule {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  engine: RuleEngineKind;
+  category: FindingCategory;
+  severity: FindingSeverity;
+  globs: string[];
+  /** Optional regex/AST pattern for custom deterministic rules */
+  pattern?: string;
+  /** Trigger keywords/imports to decide whether to invoke an AI-scoped rule */
+  triggers?: string[];
+  /** Focused instruction passed to Claude/Codex CLI when engine === 'ai-scoped' */
+  promptInstruction?: string;
+  goodExample?: string;
+  badExample?: string;
+  source: 'builtin' | 'project' | 'learned';
+  createdAt?: string;
+}
+
+export interface FalsePositiveSuppression {
+  id: string;
+  ruleId: string;
+  filePattern: string;
+  symbolOrSnippet?: string;
+  reason: string;
+  createdAt: string;
+}
+
+// ----------------------------------------------------------------------------
+// Review Run, Checkpoints & Streaming Progress
+// ----------------------------------------------------------------------------
+
+export interface BatchCheckpoint {
+  batchId: string;
+  provider: 'claude-cli' | 'codex-cli';
+  auditorName: string;
+  unitIds: string[];
+  status: 'pending' | 'running' | 'completed' | 'paused-rate-limit' | 'failed';
+  findingsCount: number;
+  durationMs?: number;
+  error?: string;
+  updatedAt: string;
+}
+
+export interface ReviewRunSummary {
+  totalFiles: number;
+  noiseFilesCollapsed: number;
+  logicalUnits: number;
+  highRiskUnits: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  healthScore: number; // 0..100
+  countsByCategory: Record<FindingCategory, number>;
+  countsBySeverity: Record<FindingSeverity, number>;
+  countsByDecision: Record<FindingDecision, number>;
+}
+
+export interface ReviewRun {
+  id: string;
+  repoPath: string;
+  repoName: string;
+  pr: PrSummary;
+  provider: ReviewProvider;
+  claudeModel?: string;
+  codexModel?: string;
+  status: 'running' | 'completed' | 'paused-rate-limit' | 'failed' | 'cancelled';
+  startedAt: string;
+  completedAt?: string;
+  summary: ReviewRunSummary;
+  units: AngularUnit[];
+  clusters: FeatureCluster[];
+  findings: Finding[];
+  consistencyMetrics: ConsistencyMetric[];
+  duplicates: DuplicateMatch[];
+  repoDnaSummary?: {
+    totalAssets: number;
+    sharedConstantsCount: number;
+    goldenPatterns: GoldenPatternProfile;
+  };
+  checkpoints: BatchCheckpoint[];
+  error?: string;
+}
+
+export interface ScanProgressEvent {
+  runId: string;
+  stage:
+    | 'fetching-pr'
+    | 'parsing-diff'
+    | 'scanning-dna'
+    | 'running-ast'
+    | 'checking-duplicates'
+    | 'checking-consistency'
+    | 'running-ai-batches'
+    | 'verifying'
+    | 'completed'
+    | 'paused-rate-limit'
+    | 'error';
+  percent: number; // 0..100
+  message: string;
+  detail?: string;
+  completedBatches?: number;
+  totalBatches?: number;
+  findingsSoFar?: number;
+  timestamp: string;
+}
+
+// ----------------------------------------------------------------------------
+// API Request / Response Contracts (Engine HTTP Server <-> Tauri Desktop UI)
+// ----------------------------------------------------------------------------
+
+export interface StartReviewRequest {
+  repoPath: string;
+  prNumber?: number;
+  baseRef?: string;
+  headRef?: string;
+  provider: ReviewProvider;
+  claudeModel?: string;
+  codexModel?: string;
+  /** Max concurrent CLI sub-processes (default 2 to protect sub quota) */
+  concurrency?: number;
+  /** Skip noise files & run AI only on critical/high/medium units */
+  smartScope?: boolean;
+  /** Resume an existing paused run */
+  resumeRunId?: string;
+}
+
+export interface CompileRuleRequest {
+  repoPath: string;
+  naturalLanguage: string;
+  sampleCode?: string;
+  provider: 'claude-cli' | 'codex-cli' | 'heuristic';
+}
+
+export interface CompileRuleResponse {
+  rule: ReviewRule;
+  explanation: string;
+}
+
+export interface GitHubPublishRequest {
+  runId: string;
+  mode: 'pending-draft' | 'comment' | 'request-changes';
+  summaryBody?: string;
+  findingIds?: string[]; // if omitted, publishes all 'accepted' findings
+}
+
+export interface GitHubPublishResult {
+  success: boolean;
+  reviewUrl?: string;
+  postedComments: number;
+  skippedComments: number;
+  error?: string;
+}
+
+export interface FixPromptOptions {
+  runId: string;
+  findingIds?: string[]; // defaults to all accepted (or pending+accepted if none accepted yet)
+  language: 'vi' | 'en';
+  includeRepoBlueprint: boolean;
+}
+
+export interface FixPromptResult {
+  markdown: string;
+  findingCount: number;
+  fileCount: number;
+}

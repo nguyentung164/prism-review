@@ -1,0 +1,48 @@
+// ============================================================================
+// PrismReview — HTTP & SSE API Contract between @prism/engine & @prism/desktop
+// Default local engine port: 47891
+// ============================================================================
+
+export const DEFAULT_ENGINE_PORT = 47891;
+export const DEFAULT_ENGINE_URL = `http://127.0.0.1:${DEFAULT_ENGINE_PORT}`;
+
+export const API_ROUTES = {
+  /** GET -> EnvironmentStatus (gh, claude, codex, mac hardware) */
+  HEALTH: '/api/health',
+  /** GET ?repoPath=... -> { repoName, currentBranch, prs: PrSummary[], branches: string[], hasDna: boolean } */
+  REPO_INFO: '/api/repo/info',
+  /** POST { repoPath, force? } -> RepoDNA */
+  REPO_DNA_SCAN: '/api/repo/dna',
+  /** GET ?repoPath=... -> RepoDNA | null */
+  REPO_DNA_GET: '/api/repo/dna',
+  /** GET ?repoPath=... -> { rules: ReviewRule[], suppressions: FalsePositiveSuppression[] } */
+  RULES_LIST: '/api/rules',
+  /** POST { repoPath, rule: ReviewRule } -> { rules: ReviewRule[] } */
+  RULES_SAVE: '/api/rules',
+  /** DELETE /api/rules/:ruleId?repoPath=... -> { rules: ReviewRule[] } */
+  RULES_DELETE: '/api/rules',
+  /** POST CompileRuleRequest -> CompileRuleResponse */
+  RULES_COMPILE: '/api/rules/compile',
+  /** POST { repoPath, suppression } -> { suppressions: FalsePositiveSuppression[] } */
+  SUPPRESSIONS_ADD: '/api/suppressions',
+  /** DELETE /api/suppressions/:id?repoPath=... -> { suppressions: FalsePositiveSuppression[] } */
+  SUPPRESSIONS_DELETE: '/api/suppressions',
+  /** GET ?repoPath=... -> ReviewRun[] (summaries/recent runs) */
+  RUNS_LIST: '/api/runs',
+  /** POST StartReviewRequest -> { runId: string } (starts async pipeline, stream via SSE) */
+  RUNS_START: '/api/runs/start',
+  /** POST { provider?, forceRegenerate? } -> { runId: string, repoPath: string } (generates & runs 110+ file Angular demo PR) */
+  RUNS_DEMO: '/api/runs/demo',
+  /** GET /api/runs/:runId -> ReviewRun */
+  RUN_DETAIL: '/api/runs',
+  /** GET /api/runs/:runId/stream -> text/event-stream of ScanProgressEvent + final 'run-updated' */
+  RUN_STREAM: '/api/runs',
+  /** POST /api/runs/:runId/cancel -> { ok: boolean } */
+  RUN_CANCEL: '/api/runs',
+  /** PATCH /api/runs/:runId/findings/:findingId { decision?, editedMessage?, falsePositiveReason? } -> Finding */
+  FINDING_UPDATE: '/api/runs',
+  /** POST /api/runs/:runId/publish-github GitHubPublishRequest -> GitHubPublishResult */
+  PUBLISH_GITHUB: '/api/runs',
+  /** POST /api/runs/:runId/fix-prompt FixPromptOptions -> FixPromptResult */
+  FIX_PROMPT: '/api/runs'
+} as const;

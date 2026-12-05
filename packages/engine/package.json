@@ -1,0 +1,30 @@
+{
+  "name": "@prism/engine",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "prism": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "dev": "tsx watch src/server.ts",
+    "serve": "tsx src/server.ts",
+    "cli": "tsx src/cli.ts",
+    "demo": "tsx src/cli.ts demo",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@angular/compiler": "^19.2.0",
+    "@prism/shared": "workspace:*",
+    "minimatch": "^10.0.1",
+    "typescript": "^5.8.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "vitest": "^3.1.1"
+  }
+}

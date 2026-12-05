@@ -1,0 +1,18 @@
+{
+  "name": "prism-review-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "PrismReview — Native macOS Zero-Miss AI Code Review Workbench for 100-300 file Angular/TS PRs",
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "dev": "pnpm --filter @prism/desktop dev",
+    "dev:engine": "pnpm --filter @prism/engine dev",
+    "dev:tauri": "pnpm --filter @prism/desktop tauri:dev",
+    "build": "pnpm --filter @prism/shared build && pnpm --filter @prism/engine build && pnpm --filter @prism/desktop build",
+    "build:tauri": "pnpm --filter @prism/shared build && pnpm --filter @prism/engine build && pnpm --filter @prism/desktop tauri:build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "cli": "pnpm --filter @prism/engine cli --",
+    "demo": "pnpm --filter @prism/engine demo"
+  }
+}

@@ -1,0 +1,123 @@
+// ============================================================================
+// JSON Schemas for Structured CLI Output (Claude Code --json-schema & Codex --output-schema)
+// ============================================================================
+
+export const AI_REVIEW_BATCH_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['findings', 'unitSummary'],
+  properties: {
+    unitSummary: {
+      type: 'string',
+      description: 'Brief 1-2 sentence architectural summary of what this batch of Angular changes does.'
+    },
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'filePath',
+          'line',
+          'category',
+          'severity',
+          'ruleId',
+          'title',
+          'message',
+          'suggestion',
+          'confidence'
+        ],
+        properties: {
+          filePath: {
+            type: 'string',
+            description: 'Exact relative file path from the provided diff.'
+          },
+          line: {
+            type: 'integer',
+            minimum: 1,
+            description: 'Exact line number in the NEW version of the file (RIGHT side of diff).'
+          },
+          endLine: {
+            type: 'integer',
+            minimum: 1
+          },
+          category: {
+            type: 'string',
+            enum: ['duplicate', 'structure', 'consistency', 'ai-logic', 'security']
+          },
+          severity: {
+            type: 'string',
+            enum: ['critical', 'high', 'medium', 'low']
+          },
+          ruleId: {
+            type: 'string',
+            description: 'Rule ID from the provided ruleset or "ai-logic" / "project-standard".'
+          },
+          title: {
+            type: 'string',
+            description: 'Concise Vietnamese/English issue headline (max 90 chars).'
+          },
+          message: {
+            type: 'string',
+            description: 'Clear explanation of WHY this breaks project standards or causes a bug, referencing exact symbols.'
+          },
+          suggestion: {
+            type: 'string',
+            description: 'Concrete fix or replacement code snippet / shared file to import.'
+          },
+          confidence: {
+            type: 'number',
+            minimum: 0,
+            maximum: 1
+          }
+        }
+      }
+    }
+  }
+} as const;
+
+export const COMPILE_RULE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['rule', 'explanation'],
+  properties: {
+    explanation: {
+      type: 'string',
+      description: 'Short explanation of whether this rule can be enforced deterministically (regex/AST) or needs a scoped AI auditor.'
+    },
+    rule: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id', 'name', 'description', 'engine', 'category', 'severity', 'globs'],
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        description: { type: 'string' },
+        engine: {
+          type: 'string',
+          enum: ['ast-regex', 'structure', 'ai-scoped']
+        },
+        category: {
+          type: 'string',
+          enum: ['duplicate', 'structure', 'consistency', 'ast', 'ai-logic', 'security']
+        },
+        severity: {
+          type: 'string',
+          enum: ['critical', 'high', 'medium', 'low']
+        },
+        globs: {
+          type: 'array',
+          items: { type: 'string' }
+        },
+        pattern: { type: 'string' },
+        triggers: {
+          type: 'array',
+          items: { type: 'string' }
+        },
+        promptInstruction: { type: 'string' },
+        goodExample: { type: 'string' },
+        badExample: { type: 'string' }
+      }
+    }
+  }
+} as const;

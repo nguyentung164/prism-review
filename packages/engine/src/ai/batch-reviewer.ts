@@ -71,6 +71,8 @@ export interface RunAiBatchesOptions {
   suppressions?: FalsePositiveSuppression[];
   /** Optional 1-line Tech Lead priority focus directive (e.g. from deep-dive AI review) */
   customFocus?: string;
+  /** Optional combined repository guidelines (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules) */
+  repoGuidelines?: string;
   db: PrismDatabase;
   signal?: AbortSignal;
   onProgress?: (info: {
@@ -397,7 +399,8 @@ function buildPrompts(
   dna: RepoDNA,
   existingFindings: Finding[],
   suppressions?: FalsePositiveSuppression[],
-  customFocus?: string
+  customFocus?: string,
+  repoGuidelines?: string
 ): { systemPrompt: string; userPrompt: string } {
   const systemPrompt = [
     'You are PrismReview, a Principal Angular & TypeScript Code Review Auditor.',
@@ -454,6 +457,18 @@ function buildPrompts(
       .filter(Boolean)
       .join('\n')
   );
+
+  // 1b. Project Guidelines (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules)
+  if (repoGuidelines && repoGuidelines.trim().length > 0) {
+    const trimmedGuidelines = repoGuidelines.trim();
+    const boundedGuidelines =
+      trimmedGuidelines.length > 3500
+        ? `${trimmedGuidelines.slice(0, 3497).trimEnd()}...`
+        : trimmedGuidelines;
+    sections.push(
+      `## PROJECT GUIDELINES (CLAUDE.md / REVIEW.md)\nFollow these repository standards when auditing this batch:\n${boundedGuidelines}`
+    );
+  }
 
   // 2. Scoped AI Rules
   if (rules.length > 0) {
@@ -926,7 +941,8 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
             opts.dna,
             [...opts.existingFindings, ...collectedFindings],
             opts.suppressions,
-            opts.customFocus
+            opts.customFocus,
+            opts.repoGuidelines
           );
 
           const callOpts = {

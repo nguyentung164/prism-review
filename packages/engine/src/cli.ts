@@ -1,9 +1,16 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
+  API_ROUTES,
   DEFAULT_ENGINE_PORT,
+  type LaunchTarget,
   type ReviewProvider,
-  type ReviewRun
+  type ReviewRun,
+  type WorkingTreeMode
 } from '@prism/shared';
 import { generateFixPrompt } from './ai/fix-prompt.js';
 import { scanRepoDNA } from './analyzer/index.js';
@@ -50,6 +57,21 @@ function printHelp(): void {
   console.log(`PrismReview CLI — Local-first Angular PR Review Engine
 
 Usage:
+  prism . [options]
+  prism open [repoPath] [options]
+      Open PrismReview Desktop directly into a repository, PR, or working tree.
+      Options:
+        --working-tree [mode]     Review uncommitted changes: all (default) | staged | unstaged
+        --staged                  Shortcut for --working-tree=staged
+        --unstaged                Shortcut for --working-tree=unstaged
+        --pr <number>             Open a specific GitHub PR number
+        --base <ref>              Base git ref (e.g. main)
+        --head <ref>              Head git ref (e.g. HEAD)
+        --port <port>             Engine port (default: ${DEFAULT_ENGINE_PORT})
+
+  prism install-cli [--skill]
+      Install the global \`prism\` wrapper at ~/.local/bin/prism (and Claude Code /prism-review skill).
+
   prism serve [--port ${DEFAULT_ENGINE_PORT}]
       Start the local HTTP + SSE API server.
 
@@ -57,8 +79,11 @@ Usage:
       Scan repository DNA (shared constants, utils, models & Golden Patterns) and cache in SQLite.
 
   prism review <repoPath> [options]
-      Run the full 4-stage review pipeline on a GitHub PR or local branch diff.
+      Run the full 4-stage review pipeline on a GitHub PR, local branch diff, or working tree.
       Options:
+        --working-tree [mode]     Review uncommitted changes: all (default) | staged | unstaged
+        --staged                  Shortcut for --working-tree=staged
+        --unstaged                Shortcut for --working-tree=unstaged
         --pr <number>             GitHub PR number (uses gh CLI)
         --base <ref>              Base git ref (e.g. main)
         --head <ref>              Head git ref (e.g. HEAD)
@@ -78,6 +103,19 @@ Usage:
 `);
 }
 
+const PURE_BOOLEAN_FLAGS = new Set([
+  'help',
+  'staged',
+  'unstaged',
+  'fix-prompt',
+  'force',
+  'skill'
+]);
+
+const WORKING_TREE_MODES = new Set<WorkingTreeMode>(['all', 'staged', 'unstaged']);
+
+const KNOWN_COMMANDS = new Set(['serve', 'dna', 'review', 'demo', 'open', 'install-cli']);
+
 function parseFlags(args: string[]): { positionals: string[]; flags: Map<string, string | boolean> } {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
@@ -91,7 +129,16 @@ function parseFlags(args: string[]): { positionals: string[]; flags: Map<string,
       } else {
         const key = token.slice(2);
         const next = args[i + 1];
-        if (next && !next.startsWith('--')) {
+        if (PURE_BOOLEAN_FLAGS.has(key)) {
+          flags.set(key, true);
+        } else if (key === 'working-tree') {
+          if (next && WORKING_TREE_MODES.has(next as WorkingTreeMode)) {
+            flags.set(key, next);
+            i++;
+          } else {
+            flags.set(key, true);
+          }
+        } else if (next && !next.startsWith('--')) {
           flags.set(key, next);
           i++;
         } else {
@@ -113,6 +160,335 @@ function parseProvider(value: string | boolean | undefined): ReviewProvider {
     return value;
   }
   return 'ast-only';
+}
+
+function parseWorkingTreeMode(flags: Map<string, string | boolean>): WorkingTreeMode | undefined {
+  if (flags.get('staged') === true) return 'staged';
+  if (flags.get('unstaged') === true) return 'unstaged';
+  const wt = flags.get('working-tree');
+  if (wt === true) return 'all';
+  if (typeof wt === 'string' && WORKING_TREE_MODES.has(wt as WorkingTreeMode)) {
+    return wt as WorkingTreeMode;
+  }
+  return undefined;
+}
+
+function expandHome(inputPath: string): string {
+  if (inputPath === '~') return os.homedir();
+  if (inputPath.startsWith('~/')) return path.join(os.homedir(), inputPath.slice(2));
+  return inputPath;
+}
+
+function getCliDirs(): { cliDir: string; engineRoot: string; monorepoRoot: string } {
+  const cliFile = fileURLToPath(import.meta.url);
+  const cliDir = path.dirname(cliFile);
+  const base = path.basename(cliDir);
+  const engineRoot = base === 'dist' || base === 'src' ? path.resolve(cliDir, '..') : cliDir;
+  const monorepoRoot = path.resolve(engineRoot, '../..');
+  return { cliDir, engineRoot, monorepoRoot };
+}
+
+function findPrismAppPath(): string | null {
+  const { monorepoRoot } = getCliDirs();
+  const candidates: string[] = [];
+
+  if (process.env.PRISM_APP_PATH?.trim()) {
+    candidates.push(path.resolve(expandHome(process.env.PRISM_APP_PATH.trim())));
+  }
+
+  candidates.push(
+    '/Applications/PrismReview.app',
+    path.join(os.homedir(), 'Applications', 'PrismReview.app'),
+    path.join(
+      monorepoRoot,
+      'apps/desktop/src-tauri/target/release/bundle/macos/PrismReview.app'
+    ),
+    path.resolve(
+      process.cwd(),
+      'apps/desktop/src-tauri/target/release/bundle/macos/PrismReview.app'
+    ),
+    path.join(
+      monorepoRoot,
+      'apps/desktop/src-tauri/target/debug/bundle/macos/PrismReview.app'
+    )
+  );
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
+async function pingEngine(engineUrl: string, timeoutMs = 800): Promise<boolean> {
+  try {
+    const res = await fetch(`${engineUrl}${API_ROUTES.PING}`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForEngine(engineUrl: string, timeoutMs = 5000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await pingEngine(engineUrl, 500)) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return false;
+}
+
+async function postLaunchTarget(engineUrl: string, target: LaunchTarget): Promise<boolean> {
+  try {
+    const res = await fetch(`${engineUrl}${API_ROUTES.LAUNCH_TARGET}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(target),
+      signal: AbortSignal.timeout(2500)
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function shellDoubleQuote(value: string): string {
+  return `"${value.replace(/(["\\$`])/g, '\\$1')}"`;
+}
+
+function describeLaunchTarget(target: LaunchTarget): string {
+  const parts: string[] = [target.repoPath];
+  if (target.workingTreeMode) parts.push(`working-tree=${target.workingTreeMode}`);
+  if (target.prNumber !== undefined) parts.push(`PR #${target.prNumber}`);
+  if (target.baseRef || target.headRef) {
+    parts.push(`${target.baseRef ?? ''}..${target.headRef ?? ''}`);
+  }
+  return parts.join(' | ');
+}
+
+function isQuickOpenInvocation(argv: string[]): boolean {
+  const first = argv[0];
+  if (!first || KNOWN_COMMANDS.has(first)) return false;
+
+  // Flags like `prism --working-tree`, `prism --staged`, `prism --pr 42`
+  if (first.startsWith('--')) return true;
+
+  // Explicit path syntax (`.`, `..`, `./...`, `../...`, `/...`, `~/...`)
+  if (
+    first === '.' ||
+    first === '..' ||
+    first.startsWith('./') ||
+    first.startsWith('../') ||
+    first.startsWith('/') ||
+    first.startsWith('~/') ||
+    first === '~'
+  ) {
+    return true;
+  }
+
+  // Existing directory/path relative to cwd (e.g. `prism my-repo`)
+  const resolved = path.resolve(expandHome(first));
+  return fs.existsSync(resolved);
+}
+
+async function handleOpenCommand(
+  positionals: string[],
+  flags: Map<string, string | boolean>
+): Promise<void> {
+  const repoPath = path.resolve(expandHome(positionals[0] || '.'));
+  const prFlag = flags.get('pr');
+  const parsedPr = typeof prFlag === 'string' ? Number(prFlag) : undefined;
+  const prNumber = parsedPr !== undefined && Number.isFinite(parsedPr) ? parsedPr : undefined;
+  const workingTreeMode = parseWorkingTreeMode(flags);
+  const baseRef = typeof flags.get('base') === 'string' ? String(flags.get('base')) : undefined;
+  const headRef = typeof flags.get('head') === 'string' ? String(flags.get('head')) : undefined;
+
+  const portFlag = flags.get('port');
+  const port =
+    typeof portFlag === 'string' && Number.isFinite(Number(portFlag))
+      ? Number(portFlag)
+      : Number(process.env.PRISM_PORT || DEFAULT_ENGINE_PORT);
+  const engineUrl = `http://127.0.0.1:${port}`;
+
+  const launchTarget: LaunchTarget = {
+    repoPath,
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(workingTreeMode ? { workingTreeMode } : {}),
+    ...(baseRef ? { baseRef } : {}),
+    ...(headRef ? { headRef } : {}),
+    createdAt: new Date().toISOString()
+  };
+
+  const appPath = findPrismAppPath();
+  const engineReachable = await pingEngine(engineUrl);
+
+  if (engineReachable) {
+    const posted = await postLaunchTarget(engineUrl, launchTarget);
+    if (!posted) {
+      console.warn(
+        `[PrismReview] Warning: Engine at ${engineUrl} did not accept ${API_ROUTES.LAUNCH_TARGET}.`
+      );
+    }
+
+    if (process.platform === 'darwin') {
+      const targetApp = appPath ?? 'PrismReview';
+      const result = spawnSync('open', ['-a', targetApp], { stdio: 'ignore' });
+      if (result.status !== 0 && appPath) {
+        console.warn(`[PrismReview] Could not focus ${appPath}.`);
+      }
+    }
+
+    console.log(`[PrismReview] Opened in desktop app: ${describeLaunchTarget(launchTarget)}`);
+    return;
+  }
+
+  if (process.platform !== 'darwin') {
+    console.error(
+      `[PrismReview] Engine is not reachable at ${engineUrl}. Start it with \`prism serve\` or launch the desktop app.`
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  if (!appPath) {
+    console.error(
+      '[PrismReview] Could not locate PrismReview.app. Checked PRISM_APP_PATH, /Applications/PrismReview.app, ~/Applications/PrismReview.app, and apps/desktop/src-tauri/target/release/bundle/macos/PrismReview.app.'
+    );
+    console.error('Set PRISM_APP_PATH=/path/to/PrismReview.app or build the desktop app first.');
+    process.exitCode = 1;
+    return;
+  }
+
+  const appArgs: string[] = ['--repo', launchTarget.repoPath];
+  if (launchTarget.prNumber !== undefined) {
+    appArgs.push('--pr', String(launchTarget.prNumber));
+  }
+  if (launchTarget.workingTreeMode) {
+    appArgs.push('--working-tree', launchTarget.workingTreeMode);
+  }
+  if (launchTarget.baseRef) {
+    appArgs.push('--base', launchTarget.baseRef);
+  }
+  if (launchTarget.headRef) {
+    appArgs.push('--head', launchTarget.headRef);
+  }
+
+  const launchEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PRISM_LAUNCH_REPO: launchTarget.repoPath,
+    ...(launchTarget.prNumber !== undefined
+      ? { PRISM_LAUNCH_PR: String(launchTarget.prNumber) }
+      : {}),
+    ...(launchTarget.workingTreeMode
+      ? { PRISM_LAUNCH_WORKING_TREE: launchTarget.workingTreeMode }
+      : {}),
+    ...(launchTarget.baseRef ? { PRISM_LAUNCH_BASE: launchTarget.baseRef } : {}),
+    ...(launchTarget.headRef ? { PRISM_LAUNCH_HEAD: launchTarget.headRef } : {})
+  };
+
+  console.log(`[PrismReview] Launching ${appPath}...`);
+  const launchResult = spawnSync('open', ['-n', '-a', appPath, '--args', ...appArgs], {
+    env: launchEnv,
+    stdio: 'inherit'
+  });
+
+  if (launchResult.status !== 0) {
+    console.error(`[PrismReview] Failed to launch ${appPath} (exit ${launchResult.status ?? 1}).`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const becameReachable = await waitForEngine(engineUrl, 5000);
+  if (becameReachable) {
+    await postLaunchTarget(engineUrl, launchTarget);
+    console.log(`[PrismReview] Desktop app ready: ${describeLaunchTarget(launchTarget)}`);
+  } else {
+    console.log(
+      `[PrismReview] Launched desktop app with target args (${describeLaunchTarget(launchTarget)}). Engine is still starting up.`
+    );
+  }
+}
+
+function handleInstallCliCommand(flags: Map<string, string | boolean>): void {
+  const { engineRoot, monorepoRoot } = getCliDirs();
+  const distCliPath = path.resolve(engineRoot, 'dist/cli.js');
+  const binDir = path.join(os.homedir(), '.local', 'bin');
+  const wrapperPath = path.join(binDir, 'prism');
+
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const script = [
+    '#!/usr/bin/env sh',
+    `exec ${shellDoubleQuote(process.execPath)} ${shellDoubleQuote(distCliPath)} "$@"`,
+    ''
+  ].join('\n');
+
+  fs.writeFileSync(wrapperPath, script, 'utf8');
+  fs.chmodSync(wrapperPath, 0o755);
+
+  console.log(`[PrismReview] Installed CLI wrapper -> ${wrapperPath}`);
+  console.log(`              Target binary        -> ${distCliPath}`);
+
+  if (!fs.existsSync(distCliPath)) {
+    console.warn(
+      '[PrismReview] Note: dist/cli.js does not exist yet. Run `pnpm --filter @prism/engine build` before invoking `prism`.'
+    );
+  }
+
+  // Install Claude Code `/prism-review` slash command when `--skill` is passed or `~/.claude` exists
+  const claudeDir = path.join(os.homedir(), '.claude');
+  const shouldInstallSkill = flags.get('skill') === true || fs.existsSync(claudeDir);
+  let installedSkillPath: string | null = null;
+
+  if (shouldInstallSkill) {
+    const skillCandidates = [
+      path.join(monorepoRoot, '.claude/commands/prism-review.md'),
+      path.resolve(process.cwd(), '.claude/commands/prism-review.md')
+    ];
+    const sourceSkill = skillCandidates.find((p) => fs.existsSync(p));
+    if (sourceSkill) {
+      const targetCommandsDir = path.join(claudeDir, 'commands');
+      const targetSkill = path.join(targetCommandsDir, 'prism-review.md');
+      fs.mkdirSync(targetCommandsDir, { recursive: true });
+      fs.copyFileSync(sourceSkill, targetSkill);
+      installedSkillPath = targetSkill;
+      console.log(`[PrismReview] Installed Claude Code skill -> ${targetSkill}`);
+    } else if (flags.get('skill') === true) {
+      console.warn(
+        '[PrismReview] Could not locate .claude/commands/prism-review.md in the workspace.'
+      );
+    }
+  }
+
+  const pathEntries = (process.env.PATH ?? '').split(path.delimiter);
+  const binInPath = pathEntries.some(
+    (entry) => entry.trim().length > 0 && path.resolve(expandHome(entry.trim())) === binDir
+  );
+
+  console.log('');
+  if (!binInPath) {
+    console.log('Add ~/.local/bin to your PATH (add to ~/.zshrc or ~/.bashrc):');
+    console.log('  export PATH="$HOME/.local/bin:$PATH"');
+    console.log('');
+  }
+
+  console.log('Quick usage from any repository:');
+  console.log('  prism .                    Open current repo in PrismReview Desktop');
+  console.log('  prism . --working-tree     Review uncommitted changes in Desktop');
+  console.log('  prism . --pr 42            Open GitHub PR #42 in Desktop');
+  console.log('  prism review . --working-tree --fix-prompt');
+  if (installedSkillPath) {
+    console.log('  /prism-review              Invoke inside Claude Code');
+  } else {
+    console.log('  prism install-cli --skill  Also install Claude Code /prism-review skill');
+  }
 }
 
 function printRunSummary(run: ReviewRun): void {
@@ -143,14 +519,31 @@ function printRunSummary(run: ReviewRun): void {
 }
 
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
+  const rawArgv = process.argv.slice(2);
+  const argv = rawArgv[0] === '--' ? rawArgv.slice(1) : rawArgv;
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
     printHelp();
     return;
   }
 
+  if (isQuickOpenInvocation(argv)) {
+    const { positionals, flags } = parseFlags(argv);
+    await handleOpenCommand(positionals, flags);
+    return;
+  }
+
   const command = argv[0];
   const { positionals, flags } = parseFlags(argv.slice(1));
+
+  if (command === 'open') {
+    await handleOpenCommand(positionals, flags);
+    return;
+  }
+
+  if (command === 'install-cli') {
+    handleInstallCliCommand(flags);
+    return;
+  }
 
   if (command === 'serve') {
     const portFlag = flags.get('port');
@@ -169,7 +562,7 @@ async function main(): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const resolved = path.resolve(repoPath);
+    const resolved = path.resolve(expandHome(repoPath));
     console.log(`[PrismReview] Scanning Repo DNA at ${resolved}...`);
     const dna = await scanRepoDNA(resolved);
     const db = getDb();
@@ -192,6 +585,7 @@ async function main(): Promise<void> {
     const pipeline = new ReviewPipelineManager(db);
     const prFlag = flags.get('pr');
     const prNumber = typeof prFlag === 'string' ? Number(prFlag) : undefined;
+    const workingTreeMode = parseWorkingTreeMode(flags);
     const baseRef = typeof flags.get('base') === 'string' ? String(flags.get('base')) : undefined;
     const headRef = typeof flags.get('head') === 'string' ? String(flags.get('head')) : undefined;
     const provider = parseProvider(flags.get('provider'));
@@ -202,8 +596,9 @@ async function main(): Promise<void> {
 
     const run = await pipeline.runReviewAndWait(
       {
-        repoPath: path.resolve(repoPath),
+        repoPath: path.resolve(expandHome(repoPath)),
         prNumber: Number.isFinite(prNumber) ? prNumber : undefined,
+        workingTreeMode,
         baseRef,
         headRef,
         provider,

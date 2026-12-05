@@ -8,6 +8,7 @@ import {
   type ReviewRule,
   type RuleEngineKind
 } from '@prism/shared';
+import { validateAstGrepPattern } from '../analyzer/ast-grep-runner.js';
 import { checkRegexSafety } from '../rules/dry-run.js';
 import { runClaudeStructured } from './claude-cli.js';
 import { runCodexStructured } from './codex-cli.js';
@@ -18,12 +19,14 @@ interface CompiledRulePayload {
     id: string;
     name: string;
     description: string;
-    engine: 'ast-regex' | 'structure' | 'ai-scoped';
+    engine: 'ast-regex' | 'ast-grep' | 'structure' | 'ai-scoped';
     category: FindingCategory;
     severity: 'critical' | 'high' | 'medium' | 'low';
     globs: string[];
     excludeGlobs?: string[];
     pattern?: string;
+    astGrepLanguage?: 'typescript' | 'tsx' | 'html' | 'css';
+    fixPattern?: string;
     allowedPaths?: string[];
     disallowedPaths?: string[];
     triggers?: string[];
@@ -228,6 +231,213 @@ function isValidRegex(pattern: string): boolean {
   }
 }
 
+const FORBIDDEN_REPLACEMENT_OBJECTS = new Set([
+  'localstorage',
+  'sessionstorage',
+  'console',
+  'window',
+  'document',
+  'behaviorsubject',
+  'httpclient',
+  'setinterval',
+  'settimeout',
+]);
+
+function extractReplacementCall(text: string, defaultMethod: string): string | undefined {
+  // 1. Explicit method call like `this.storageService.set` or `authStorageService.setItem`
+  const memberRe = /`?(?:this\.)?([a-zA-Z_$][a-zA-Z0-9_$]*)\.([a-zA-Z_$][a-zA-Z0-9_$]*)`?/g;
+  for (const m of text.matchAll(memberRe)) {
+    const obj = m[1];
+    const method = m[2];
+    if (!obj || !method) continue;
+    if (FORBIDDEN_REPLACEMENT_OBJECTS.has(obj.toLowerCase())) continue;
+    // Skip file extensions like foo.ts / bar.service
+    if (/^(ts|tsx|js|html|scss|css|json|service|component|spec)$/i.test(method)) continue;
+    const rawMatch = m[0].replace(/`/g, '');
+    return rawMatch.startsWith('this.') ? rawMatch : `this.${obj}.${method}`;
+  }
+
+  // 2. Named Angular service class like `StorageService`, `SecureStorageService`, `LoggerService`
+  const serviceRe = /`?([A-Z][a-zA-Z0-9_]*(?:Service|Store|Facade|Client|Logger|Helper|Manager))`?/g;
+  for (const m of text.matchAll(serviceRe)) {
+    const className = m[1];
+    if (!className) continue;
+    if (FORBIDDEN_REPLACEMENT_OBJECTS.has(className.toLowerCase())) continue;
+    const camel = className.charAt(0).toLowerCase() + className.slice(1);
+    return `this.${camel}.${defaultMethod}`;
+  }
+
+  return undefined;
+}
+
+interface AstGrepHeuristicTemplate {
+  test: (text: string, lower: string) => boolean;
+  build: (text: string) => {
+    pattern: string;
+    astGrepLanguage: NonNullable<ReviewRule['astGrepLanguage']>;
+    fixPattern?: string;
+    label: string;
+    bad: string;
+    good: string;
+    categoryOverride?: FindingCategory;
+  };
+}
+
+const AST_GREP_HEURISTIC_TEMPLATES: AstGrepHeuristicTemplate[] = [
+  {
+    test: (text, lower) => /\beffect\b/i.test(text) && /\b(set|update|signal|write|ghi)\b/i.test(lower),
+    build: () => ({
+      pattern: 'effect(() => { $$$BEFORE $SIG.set($$$VAL) $$$AFTER })',
+      astGrepLanguage: 'typescript',
+      label: 'signal write inside Angular effect()',
+      bad: `effect(() => { this.doubled.set(this.count() * 2); });`,
+      good: `readonly doubled = computed(() => this.count() * 2);`,
+    }),
+  },
+  {
+    test: (text) => /\blocalstorage(?:\.(?:setitem|getitem|removeitem))?\b/i.test(text),
+    build: (text) => {
+      const onlyGet =
+        /\blocalstorage\.getitem\b/i.test(text) && !/\blocalstorage\.setitem\b/i.test(text);
+      const replacementCall = extractReplacementCall(text, onlyGet ? 'get' : 'set');
+      const pattern = onlyGet
+        ? 'localStorage.getItem($KEY)'
+        : 'localStorage.setItem($KEY, $VAL)';
+      const fixPattern = replacementCall
+        ? onlyGet
+          ? `${replacementCall}($KEY)`
+          : `${replacementCall}($KEY, $VAL)`
+        : undefined;
+      return {
+        pattern,
+        astGrepLanguage: 'typescript',
+        ...(fixPattern ? { fixPattern } : {}),
+        label: 'localStorage direct access',
+        bad: onlyGet
+          ? `const token = localStorage.getItem('access_token');`
+          : `localStorage.setItem('access_token', token);`,
+        good: replacementCall
+          ? onlyGet
+            ? `const token = ${replacementCall}('access_token');`
+            : `${replacementCall}('access_token', token);`
+          : `this.authStorageService.setSession(session);`,
+      };
+    },
+  },
+  {
+    test: (text) => /\bsessionstorage(?:\.(?:setitem|getitem|removeitem))?\b/i.test(text),
+    build: (text) => {
+      const onlyGet =
+        /\bsessionstorage\.getitem\b/i.test(text) && !/\bsessionstorage\.setitem\b/i.test(text);
+      const replacementCall = extractReplacementCall(text, onlyGet ? 'get' : 'set');
+      const pattern = onlyGet
+        ? 'sessionStorage.getItem($KEY)'
+        : 'sessionStorage.setItem($KEY, $VAL)';
+      const fixPattern = replacementCall
+        ? onlyGet
+          ? `${replacementCall}($KEY)`
+          : `${replacementCall}($KEY, $VAL)`
+        : undefined;
+      return {
+        pattern,
+        astGrepLanguage: 'typescript',
+        ...(fixPattern ? { fixPattern } : {}),
+        label: 'sessionStorage direct access',
+        bad: onlyGet
+          ? `const val = sessionStorage.getItem('key');`
+          : `sessionStorage.setItem('key', value);`,
+        good: replacementCall
+          ? onlyGet
+            ? `const val = ${replacementCall}('key');`
+            : `${replacementCall}('key', value);`
+          : `this.storageService.set('key', value);`,
+      };
+    },
+  },
+  {
+    test: (text) => /\bsetinterval\b/i.test(text),
+    build: () => ({
+      pattern: 'setInterval($$$ARGS)',
+      astGrepLanguage: 'typescript',
+      label: 'raw setInterval usage',
+      bad: `setInterval(() => this.poll(), 5000);`,
+      good: `interval(5000).pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => this.poll());`,
+    }),
+  },
+  {
+    test: (text) => /\bsettimeout\b/i.test(text),
+    build: () => ({
+      pattern: 'setTimeout($$$ARGS)',
+      astGrepLanguage: 'typescript',
+      label: 'raw setTimeout usage',
+      bad: `setTimeout(() => this.refresh(), 300);`,
+      good: `timer(300).pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => this.refresh());`,
+    }),
+  },
+  {
+    test: (text) => /\bconsole\.log\b/i.test(text),
+    build: (text) => {
+      const replacementCall = extractReplacementCall(text, 'debug');
+      const fixPattern = replacementCall ? `${replacementCall}($$$ARGS)` : undefined;
+      return {
+        pattern: 'console.log($$$ARGS)',
+        astGrepLanguage: 'typescript',
+        ...(fixPattern ? { fixPattern } : {}),
+        label: 'console.log usage',
+        bad: `console.log('debug', payload);`,
+        good: replacementCall
+          ? `${replacementCall}('debug', payload);`
+          : `this.logger.debug('payload', payload);`,
+      };
+    },
+  },
+  {
+    test: (text) => /\b(?:new\s+)?behaviorsubject\b/i.test(text),
+    build: () => ({
+      pattern: 'new BehaviorSubject($$$ARGS) || new BehaviorSubject<$T>($$$ARGS)',
+      astGrepLanguage: 'typescript',
+      label: 'BehaviorSubject instantiation',
+      bad: `private readonly state$ = new BehaviorSubject<string>('');`,
+      good: `readonly state = signal<string>('');`,
+    }),
+  },
+  {
+    test: (text) => /\bwindow\.open\b/i.test(text),
+    build: (text) => {
+      const replacementCall = extractReplacementCall(text, 'openExternal');
+      const fixPattern = replacementCall ? `${replacementCall}($$$ARGS)` : undefined;
+      return {
+        pattern: 'window.open($$$ARGS)',
+        astGrepLanguage: 'typescript',
+        ...(fixPattern ? { fixPattern } : {}),
+        label: 'window.open direct call',
+        bad: `window.open(url, '_blank');`,
+        good: replacementCall
+          ? `${replacementCall}(url, '_blank');`
+          : `this.navigationService.openExternal(url);`,
+      };
+    },
+  },
+  {
+    test: (text) => /\bdocument\.queryselector(?:all)?\b/i.test(text),
+    build: (text) => {
+      const onlyAll =
+        /\bdocument\.queryselectorall\b/i.test(text) && !/\bdocument\.queryselector\b/i.test(text);
+      return {
+        pattern: onlyAll
+          ? 'document.querySelectorAll($$$ARGS)'
+          : 'document.querySelector($$$ARGS)',
+        astGrepLanguage: 'typescript',
+        label: 'direct DOM querySelector call',
+        bad: onlyAll
+          ? `const els = document.querySelectorAll('.item');`
+          : `const el = document.querySelector('.modal');`,
+        good: `readonly modal = viewChild<ElementRef>('modal');`,
+      };
+    },
+  },
+];
+
 export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleResponse {
   const text = req.naturalLanguage.trim();
   const lower = text.toLowerCase();
@@ -278,35 +488,14 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
     category = 'security';
   }
 
-  // Check if rule maps cleanly to a deterministic regex pattern
+  // Check if rule maps cleanly to a deterministic regex pattern (non-ast-grep fallbacks)
   const knownTokenMatchers: Array<{ test: RegExp; regex: string; label: string; bad: string; good: string }> = [
     {
-      test: /\blocalstorage\b/i,
-      regex: '\\blocalStorage\\.(setItem|getItem|removeItem)\\b',
-      label: 'localStorage direct access',
-      bad: `localStorage.setItem('access_token', token);`,
-      good: `this.authStorageService.setSession(session);`
-    },
-    {
-      test: /\bsessionstorage\b/i,
-      regex: '\\bsessionStorage\\.(setItem|getItem|removeItem)\\b',
-      label: 'sessionStorage direct access',
-      bad: `sessionStorage.setItem('key', value);`,
-      good: `this.storageService.set('key', value);`
-    },
-    {
-      test: /\bconsole\.(log|warn|error|debug)\b|console\.log/i,
+      test: /\bconsole\.(warn|error|debug)\b/i,
       regex: '\\bconsole\\.(log|debug|info)\\s*\\(',
-      label: 'console.log usage',
-      bad: `console.log('debug', payload);`,
+      label: 'console debug/info usage',
+      bad: `console.debug('debug', payload);`,
       good: `this.logger.debug('payload', payload);`
-    },
-    {
-      test: /\bsettimeout\b/i,
-      regex: '\\bsetTimeout\\s*\\(',
-      label: 'raw setTimeout usage',
-      bad: `setTimeout(() => this.refresh(), 300);`,
-      good: `timer(300).pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => this.refresh());`
     },
     {
       test: /\bmoment\b/i,
@@ -336,14 +525,31 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
 
   let engine: RuleEngineKind = 'ai-scoped';
   let pattern: string | undefined;
+  let astGrepLanguage: ReviewRule['astGrepLanguage'];
+  let fixPattern: string | undefined;
   let allowedPaths: string[] | undefined;
   let disallowedPaths: string[] | undefined;
   let goodExample: string | undefined;
   let badExample: string | undefined;
   let explanation: string;
 
+  const astGrepTemplate =
+    category !== 'structure'
+      ? AST_GREP_HEURISTIC_TEMPLATES.find((t) => t.test(text, lower))
+      : undefined;
   const knownHit = knownTokenMatchers.find((m) => m.test.test(text));
-  if (knownHit && category !== 'structure') {
+
+  if (astGrepTemplate) {
+    const built = astGrepTemplate.build(text);
+    engine = 'ast-grep';
+    category = built.categoryOverride ?? (category === 'security' ? 'security' : 'ast');
+    pattern = built.pattern;
+    astGrepLanguage = built.astGrepLanguage;
+    fixPattern = built.fixPattern;
+    badExample = built.bad;
+    goodExample = built.good;
+    explanation = `Compiled into a 100% deterministic ast-grep structural AST rule targeting ${built.label}${fixPattern ? ' with automatic fixPattern' : ''} (zero AI tokens needed).`;
+  } else if (knownHit && category !== 'structure') {
     engine = 'ast-regex';
     category = category === 'security' ? 'security' : 'ast';
     pattern = knownHit.regex;
@@ -382,8 +588,23 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
       'This rule involves semantic judgment, so it was compiled into a scoped AI auditor rule (runs only on matching files/triggers).';
   }
 
-  // Validate compiled regex via ReDoS & breadth safety gate
-  if (pattern) {
+  // Validate compiled pattern via ast-grep validator or ReDoS safety gate
+  if (engine === 'ast-grep') {
+    if (pattern) {
+      const validation = validateAstGrepPattern(pattern, astGrepLanguage);
+      if (!validation.valid) {
+        pattern = undefined;
+        astGrepLanguage = undefined;
+        fixPattern = undefined;
+        engine = 'ai-scoped';
+        explanation = `Downgraded to ai-scoped because compiled ast-grep pattern failed validation: ${validation.error}`;
+      }
+    } else {
+      astGrepLanguage = undefined;
+      fixPattern = undefined;
+      engine = 'ai-scoped';
+    }
+  } else if (pattern) {
     const safety = checkRegexSafety(pattern);
     if (!safety.safe) {
       pattern = undefined;
@@ -410,6 +631,8 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
     severity,
     globs,
     ...(pattern ? { pattern } : {}),
+    ...(astGrepLanguage ? { astGrepLanguage } : {}),
+    ...(fixPattern ? { fixPattern } : {}),
     ...(allowedPaths && allowedPaths.length > 0 ? { allowedPaths } : {}),
     ...(disallowedPaths && disallowedPaths.length > 0 ? { disallowedPaths } : {}),
     ...(triggers.length > 0 ? { triggers } : {}),
@@ -444,7 +667,12 @@ export async function compileNaturalLanguageRule(
     'You are PrismReview Rule Compiler for Angular & TypeScript teams.',
     'Convert a team lead natural-language rule (Vietnamese or English) into a structured ReviewRule JSON matching the schema.',
     'Decision policy:',
-    '- Prefer `engine: "ast-regex"` with a clean, safe JavaScript RegExp `pattern` (NO nested quantifiers / ReDoS, NO match-all `.*`) whenever the rule can be matched deterministically on code lines (e.g. forbidden API, import, decorator, naming pattern).',
+    '- FIRST prefer `engine: "ast-grep"` for structural TypeScript, TSX, HTML, or CSS code patterns (function/method calls, API usage, Angular `effect()`, `new BehaviorSubject(...)`, `localStorage.setItem(...)`, `console.log(...)`, DOM calls, etc.).',
+    '  - Set `astGrepLanguage` to `"typescript"`, `"tsx"`, `"html"`, or `"css"`.',
+    '  - Write real ast-grep structural `pattern` syntax with uppercase metavariables: `$VAR` for a single AST node, `$$$ARGS` for zero-or-more nodes (e.g. `localStorage.setItem($KEY, $VAL)`, `setInterval($$$ARGS)`, `effect(() => { $$$BEFORE $SIG.set($$$VAL) $$$AFTER })`).',
+    '  - You may separate multiple structural variants with ` || ` (e.g. `new BehaviorSubject($$$ARGS) || new BehaviorSubject<$T>($$$ARGS)`).',
+    '  - When the user specifies a direct drop-in replacement API/service, also populate `fixPattern` reusing the exact metavariables from `pattern` (e.g. `this.storageService.set($KEY, $VAL)`) for automatic 1-click GitHub suggestions.',
+    '- Use `engine: "ast-regex"` with a clean, safe JavaScript RegExp `pattern` (NO nested quantifiers / ReDoS, NO match-all `.*`) ONLY for simple lexical/import/naming checks that do not need structural AST matching.',
     '- Use `engine: "structure"` for folder placement / file naming conventions, and ALWAYS populate `allowedPaths` and/or `disallowedPaths` globs (e.g. `**/shared/constants/**`, `**/features/**`), plus optional `pattern` if checking a specific declaration.',
     '- Use `engine: "ai-scoped"` with focused technical `triggers` (ASCII API/symbol keywords only, no stop words) and `promptInstruction` ONLY when semantic understanding is required.',
     '- Populate `excludeGlobs` when spec/test/legacy files should be excluded.',
@@ -478,6 +706,8 @@ export async function compileNaturalLanguageRule(
 
     let engine: RuleEngineKind = payload.rule.engine;
     let pattern = payload.rule.pattern?.trim() || undefined;
+    let astGrepLanguage: ReviewRule['astGrepLanguage'] = payload.rule.astGrepLanguage;
+    let fixPattern = payload.rule.fixPattern?.trim() || undefined;
     let allowedPaths =
       Array.isArray(payload.rule.allowedPaths) && payload.rule.allowedPaths.length > 0
         ? payload.rule.allowedPaths.filter((p) => typeof p === 'string' && p.trim().length > 0)
@@ -488,17 +718,38 @@ export async function compileNaturalLanguageRule(
         : undefined;
     let safetyNote = '';
 
-    if (pattern) {
-      const safety = checkRegexSafety(pattern);
-      if (!safety.safe || !isValidRegex(pattern)) {
-        safetyNote = ` (Regex safety fallback: ${safety.warning ?? 'invalid regex'})`;
-        pattern = undefined;
-        if (engine === 'ast-regex') {
+    if (engine === 'ast-grep') {
+      if (!pattern) {
+        engine = 'ai-scoped';
+        astGrepLanguage = undefined;
+        fixPattern = undefined;
+        safetyNote = ' (Missing ast-grep pattern; converted to ai-scoped.)';
+      } else {
+        astGrepLanguage = astGrepLanguage ?? 'typescript';
+        const validation = validateAstGrepPattern(pattern, astGrepLanguage);
+        if (!validation.valid) {
+          safetyNote = ` (ast-grep validation fallback: ${validation.error ?? 'invalid pattern'})`;
+          pattern = undefined;
+          astGrepLanguage = undefined;
+          fixPattern = undefined;
           engine = 'ai-scoped';
         }
       }
-    } else if (engine === 'ast-regex') {
-      engine = 'ai-scoped';
+    } else {
+      astGrepLanguage = undefined;
+      fixPattern = undefined;
+      if (pattern) {
+        const safety = checkRegexSafety(pattern);
+        if (!safety.safe || !isValidRegex(pattern)) {
+          safetyNote = ` (Regex safety fallback: ${safety.warning ?? 'invalid regex'})`;
+          pattern = undefined;
+          if (engine === 'ast-regex') {
+            engine = 'ai-scoped';
+          }
+        }
+      } else if (engine === 'ast-regex') {
+        engine = 'ai-scoped';
+      }
     }
 
     // Never emit a dead structure rule lacking allowedPaths/disallowedPaths
@@ -538,6 +789,8 @@ export async function compileNaturalLanguageRule(
           : ['**/*.ts'],
       ...(excludeGlobs ? { excludeGlobs } : {}),
       ...(pattern ? { pattern } : {}),
+      ...(astGrepLanguage ? { astGrepLanguage } : {}),
+      ...(fixPattern ? { fixPattern } : {}),
       ...(allowedPaths ? { allowedPaths } : {}),
       ...(disallowedPaths ? { disallowedPaths } : {}),
       ...(Array.isArray(payload.rule.triggers) && payload.rule.triggers.length > 0

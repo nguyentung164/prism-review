@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,10 +15,15 @@ import type {
   BatchFindingUpdateResponse,
   CreateManualFindingResponse,
   DeleteManualFindingResponse,
+  DiscoverRepoInstructionsResponse,
   DryRunRuleResponse,
   FalsePositiveSuppression,
   FileSliceResponse,
   FixPromptResult,
+  ImportRepoRulesResponse,
+  InboxResponse,
+  LaunchTarget,
+  ReadingChapterId,
   ReviewRule,
   ReviewRun,
   RulePrecisionStats
@@ -92,7 +98,7 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
     expect(completedRun.summary.noiseFilesCollapsed).toBeGreaterThanOrEqual(40);
     const reviewableUnitCount = completedRun.units.filter((u) => u.riskTier !== 'noise').length;
     expect(completedRun.summary.logicalUnits).toBe(reviewableUnitCount);
-    expect(completedRun.summary.logicalUnits).toBe(44);
+    expect(completedRun.summary.logicalUnits).toBe(45);
     expect(completedRun.summary.logicalUnits).toBeLessThan(completedRun.summary.totalFiles);
     expect(completedRun.summary.healthScore).toBeGreaterThan(15);
     expect(completedRun.summary.healthScore).toBeLessThan(80);
@@ -137,7 +143,46 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
     expect(ruleIds.has('ts-explicit-any-or-ignore')).toBe(true);
     expect(ruleIds.has('scss-hardcoded-hex')).toBe(true);
 
-    // 5. Blast Radius + Real TypeScript Compiler Ground-Truth Verification
+    // 4b. Wave 1-2 Native ast-grep & Hygiene Analyzer rules catch every planted showcase defect
+    expect(ruleIds.has('ng-effect-signal-write')).toBe(true);
+    expect(ruleIds.has('hygiene-unused-export')).toBe(true);
+    expect(ruleIds.has('hygiene-circular-dependency')).toBe(true);
+    expect(
+      completedRun.findings.some(
+        (f) => f.ruleId === 'hygiene-unused-export' && f.title.includes('legacyUnusedCrmScore')
+      )
+    ).toBe(true);
+    expect(
+      completedRun.findings.some(
+        (f) =>
+          f.ruleId === 'hygiene-circular-dependency' &&
+          (f.filePath.includes('crm-sync.service.ts') || f.filePath.includes('crm-export.service.ts'))
+      )
+    ).toBe(true);
+
+    // 4c. Guided Reading Order assigns valid readingChapter & sequential 1..N readingOrder to all non-noise units
+    const validChapters = new Set<ReadingChapterId>([
+      'contracts',
+      'core-services',
+      'routing-auth',
+      'ui-components',
+      'config-tests'
+    ]);
+    const nonNoiseUnits = completedRun.units.filter((u) => u.riskTier !== 'noise');
+    const noiseUnits = completedRun.units.filter((u) => u.riskTier === 'noise');
+    expect(nonNoiseUnits.every((u) => u.readingChapter && validChapters.has(u.readingChapter))).toBe(
+      true
+    );
+    const assignedOrders = nonNoiseUnits
+      .map((u) => u.readingOrder)
+      .filter((n): n is number => typeof n === 'number')
+      .sort((a, b) => a - b);
+    expect(assignedOrders).toHaveLength(nonNoiseUnits.length);
+    expect(assignedOrders[0]).toBe(1);
+    expect(assignedOrders[assignedOrders.length - 1]).toBe(nonNoiseUnits.length);
+    expect(noiseUnits.every((u) => u.readingOrder === undefined)).toBe(true);
+
+    // 5. Blast Radius + Real TypeScript Compiler Ground-Truth Verification + Semantic Diff Moved Blocks
     expect(completedRun.compilerCheck?.ran).toBe(true);
     expect(completedRun.compilerCheck?.tool).toBe('tsc');
     expect(completedRun.compilerCheck?.brokenExternalCallers).toBeGreaterThanOrEqual(4);
@@ -147,6 +192,12 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
       u.files.some((f) => f.path.endsWith('base-api.service.ts'))
     );
     expect(baseApiUnit).toBeDefined();
+    const baseApiFile = baseApiUnit!.files.find((f) => f.path.endsWith('base-api.service.ts'));
+    expect(baseApiFile?.movedBlocks).toBeDefined();
+    expect(baseApiFile!.movedBlocks!.length).toBeGreaterThanOrEqual(1);
+    expect(
+      baseApiFile!.movedBlocks!.some((b) => b.symbolName.includes('buildQueryParams'))
+    ).toBe(true);
     expect(baseApiUnit!.blastRadius.length).toBeGreaterThanOrEqual(4);
     expect(baseApiUnit!.blastRadius.some((c) => !c.inPr)).toBe(true);
     const brokenBaseApiCallers = baseApiUnit!.blastRadius.filter(
@@ -193,7 +244,7 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
 
     expect(compiled.rule.id).toBeTruthy();
     expect(compiled.rule.globs.length).toBeGreaterThan(0);
-    expect(['ast-regex', 'structure', 'ai-scoped']).toContain(compiled.rule.engine);
+    expect(['ast-grep', 'ast-regex', 'structure', 'ai-scoped']).toContain(compiled.rule.engine);
   });
 
   it('serves live HTTP health, repo info, run details, and demo endpoints', async () => {
@@ -401,6 +452,104 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
       expect(validDryRunJson.prMatchCount).toBeGreaterThanOrEqual(2);
       expect(validDryRunJson.prMatches.some((m) => m.filePath.includes('crm-sync.service.ts'))).toBe(true);
 
+      // POST /api/rules/dry-run with native Rust ast-grep rule & fixPattern
+      const astGrepDryRunRes = await fetch(`${handle.url}/api/rules/dry-run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: demoInfo.repoPath,
+          runId: completedRun.id,
+          rule: {
+            id: 'test-ast-grep-effect-write',
+            name: 'Disallowed Signal Write in effect()',
+            description: 'Avoid mutating signals inside Angular effect()',
+            enabled: true,
+            engine: 'ast-grep',
+            astGrepLanguage: 'typescript',
+            category: 'ast',
+            severity: 'high',
+            globs: ['**/*.ts', '!**/*.spec.ts'],
+            pattern: 'effect(() => { $$$BEFORE $SIG.set($VAL); $$$AFTER })',
+            fixPattern: 'computed(() => $VAL)',
+            source: 'project'
+          } satisfies ReviewRule,
+          mustMatch: ['effect(() => { this.totalCount.set(rows.length); });'],
+          mustNotMatch: ['readonly totalCount = computed(() => this.rows().length);']
+        })
+      });
+      expect(astGrepDryRunRes.status).toBe(200);
+      const astGrepDryRunJson = (await astGrepDryRunRes.json()) as DryRunRuleResponse;
+      expect(astGrepDryRunJson.regexSafe).toBe(true);
+      expect(astGrepDryRunJson.testResults).toHaveLength(2);
+      expect(astGrepDryRunJson.testResults.every((r) => r.passed)).toBe(true);
+      expect(astGrepDryRunJson.prMatchCount).toBeGreaterThanOrEqual(1);
+
+      // GET /api/rules/discover finds CLAUDE.md & REVIEW.md, and POST /api/rules/import-repo compiles without saving
+      const discoverRes = await fetch(
+        `${handle.url}/api/rules/discover?repoPath=${encodeURIComponent(demoInfo.repoPath)}`
+      );
+      expect(discoverRes.status).toBe(200);
+      const discoverJson = (await discoverRes.json()) as DiscoverRepoInstructionsResponse;
+      const discoveredPaths = new Set(discoverJson.files.map((f) => f.relativePath));
+      expect(discoveredPaths.has('CLAUDE.md')).toBe(true);
+      expect(discoveredPaths.has('REVIEW.md')).toBe(true);
+      expect(discoverJson.combinedPreview.length).toBeGreaterThan(20);
+
+      const importRepoRes = await fetch(`${handle.url}/api/rules/import-repo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: demoInfo.repoPath,
+          provider: 'heuristic',
+          save: false
+        })
+      });
+      expect(importRepoRes.status).toBe(200);
+      const importRepoJson = (await importRepoRes.json()) as ImportRepoRulesResponse;
+      expect(importRepoJson.savedCount).toBe(0);
+      expect(importRepoJson.importedRules.length).toBeGreaterThanOrEqual(1);
+      expect(importRepoJson.importedRules.every((r) => Boolean(r.id && r.name && r.globs.length > 0))).toBe(
+        true
+      );
+
+      // POST /api/launch-target -> GET /api/launch-target consumes once then returns null
+      const postLaunchRes = await fetch(`${handle.url}/api/launch-target`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: demoInfo.repoPath,
+          workingTreeMode: 'all'
+        })
+      });
+      expect(postLaunchRes.status).toBe(200);
+      const postLaunchJson = (await postLaunchRes.json()) as { ok: boolean; target: LaunchTarget };
+      expect(postLaunchJson.ok).toBe(true);
+      expect(postLaunchJson.target.repoPath).toBe(demoInfo.repoPath);
+      expect(postLaunchJson.target.workingTreeMode).toBe('all');
+      expect(postLaunchJson.target.createdAt).toBeTruthy();
+
+      const getLaunchFirst = await fetch(`${handle.url}/api/launch-target`);
+      expect(getLaunchFirst.status).toBe(200);
+      const launchTargetFirst = (await getLaunchFirst.json()) as LaunchTarget | null;
+      expect(launchTargetFirst).not.toBeNull();
+      expect(launchTargetFirst!.repoPath).toBe(demoInfo.repoPath);
+      expect(launchTargetFirst!.workingTreeMode).toBe('all');
+
+      const getLaunchSecond = await fetch(`${handle.url}/api/launch-target`);
+      expect(getLaunchSecond.status).toBe(200);
+      const launchTargetSecond = (await getLaunchSecond.json()) as LaunchTarget | null;
+      expect(launchTargetSecond).toBeNull();
+
+      // GET /api/inbox returns a valid InboxResponse
+      const inboxRes = await fetch(
+        `${handle.url}/api/inbox?repoPaths=${encodeURIComponent(demoInfo.repoPath)}`
+      );
+      expect(inboxRes.status).toBe(200);
+      const inboxJson = (await inboxRes.json()) as InboxResponse;
+      expect(Array.isArray(inboxJson.items)).toBe(true);
+      expect(typeof inboxJson.fetchedAt).toBe('string');
+      expect(typeof inboxJson.ghAuthenticated).toBe('boolean');
+
       // Scoped false-positive suppression ('folder') + Undo cleanup when reverted back to 'pending'
       const fpTarget = fetchedRun.findings.find(
         (f) => f.decision === 'pending' && !batchTargets.some((b) => b.id === f.id)
@@ -534,6 +683,99 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
       expect(db.getRun(demoRun.id)).toBeNull();
     } finally {
       await handle.close();
+    }
+  }, 30_000);
+
+  it('reviews uncommitted modified and untracked files via workingTreeMode: all in an isolated temp git repo', async () => {
+    const tempRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-wt-test-'));
+    try {
+      const git = (args: string[]) =>
+        execFileSync('git', args, {
+          cwd: tempRepo,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+
+      git(['init', '-b', 'main']);
+      git(['config', 'user.name', 'Test Dev']);
+      git(['config', 'user.email', 'dev@test.local']);
+
+      fs.mkdirSync(path.join(tempRepo, 'src/app/features/orders'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tempRepo, 'src/app/features/orders/order-list.component.ts'),
+        `import { ChangeDetectionStrategy, Component, signal } from '@angular/core';
+
+@Component({
+  selector: 'app-order-list',
+  standalone: true,
+  template: '<div>{{ count() }}</div>',
+  changeDetection: ChangeDetectionStrategy.OnPush
+})
+export class OrderListComponent {
+  readonly count = signal(0);
+}
+`,
+        'utf8'
+      );
+      git(['add', '-A']);
+      git(['commit', '--no-verify', '-m', 'chore: init']);
+
+      // 1. Uncommitted modification with explicit any & console.log
+      fs.writeFileSync(
+        path.join(tempRepo, 'src/app/features/orders/order-list.component.ts'),
+        `import { ChangeDetectionStrategy, Component, effect, signal } from '@angular/core';
+
+@Component({
+  selector: 'app-order-list',
+  standalone: true,
+  template: '<div>{{ count() }}</div>',
+  changeDetection: ChangeDetectionStrategy.OnPush
+})
+export class OrderListComponent {
+  readonly count = signal(0);
+  rawPayload: any = null;
+
+  sync(): void {
+    effect(() => { this.count.set(42); });
+    console.log('working tree debug', this.rawPayload);
+  }
+}
+`,
+        'utf8'
+      );
+
+      // 2. Untracked new helper file with orphan export
+      fs.writeFileSync(
+        path.join(tempRepo, 'src/app/features/orders/untracked-helper.ts'),
+        `export function unusedWorkingTreeHelper(val: number): number {
+  return val + 1;
+}
+`,
+        'utf8'
+      );
+
+      const { runId } = await pipeline.startReview({
+        repoPath: tempRepo,
+        workingTreeMode: 'all',
+        provider: 'ast-only'
+      });
+
+      const wtRun = await waitForCompletion(pipeline, db, runId);
+      expect(wtRun.status).toBe('completed');
+      expect(wtRun.pr.source).toBe('working-tree');
+      expect(wtRun.pr.id).toBe('working-tree-all');
+      expect(wtRun.githubComments).toBeUndefined();
+
+      const allPaths = new Set(wtRun.units.flatMap((u) => u.files.map((f) => f.path)));
+      expect(allPaths.has('src/app/features/orders/order-list.component.ts')).toBe(true);
+      expect(allPaths.has('src/app/features/orders/untracked-helper.ts')).toBe(true);
+
+      const wtRuleIds = new Set(wtRun.findings.map((f) => f.ruleId));
+      expect(wtRuleIds.has('ng-effect-signal-write')).toBe(true);
+      expect(wtRuleIds.has('ts-explicit-any-or-ignore')).toBe(true);
+      expect(wtRuleIds.has('hygiene-unused-export')).toBe(true);
+    } finally {
+      fs.rmSync(tempRepo, { recursive: true, force: true });
     }
   }, 30_000);
 });

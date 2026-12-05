@@ -29,8 +29,8 @@ export interface EnvironmentStatus {
 // ----------------------------------------------------------------------------
 
 export interface PrSummary {
-  id: string; // e.g., "pr-412" or "local-HEAD~1..HEAD"
-  source: 'github-pr' | 'local-branch' | 'local-commit-range';
+  id: string; // e.g., "pr-412", "local-HEAD~1..HEAD", or "working-tree-all"
+  source: 'github-pr' | 'local-branch' | 'local-commit-range' | 'working-tree';
   number?: number;
   title: string;
   author: string;
@@ -43,6 +43,17 @@ export interface PrSummary {
   changedFiles: number;
   updatedAt: string;
   labels?: string[];
+}
+
+export type WorkingTreeMode = 'all' | 'staged' | 'unstaged';
+
+export interface WorkingTreeStatus {
+  hasChanges: boolean;
+  stagedFiles: number;
+  unstagedFiles: number;
+  untrackedFiles: number;
+  totalFiles: number;
+  sampleFiles: string[];
 }
 
 export type NoiseReason =
@@ -91,6 +102,17 @@ export type AngularFileRole =
   | 'generated'
   | 'other';
 
+export interface MovedCodeBlock {
+  symbolName: string;
+  kind: 'function' | 'method' | 'class' | 'const' | 'interface';
+  oldStartLine: number;
+  oldEndLine: number;
+  newStartLine: number;
+  newEndLine: number;
+  lineCount: number;
+  similarity: number;
+}
+
 export interface ParsedFileDiff {
   path: string;
   oldPath?: string;
@@ -102,6 +124,10 @@ export interface ParsedFileDiff {
   isNoise: boolean;
   noiseReason?: NoiseReason;
   hunks: DiffHunk[];
+  /** Semantic Diff: functions/methods/consts relocated within the file with no logic change */
+  movedBlocks?: MovedCodeBlock[];
+  /** Semantic Diff: 0-based hunk indices containing whitespace/formatting-only edits */
+  formatOnlyHunkIndices?: number[];
   /** Full new file text if readable from workspace (for AST & context) */
   newContent?: string;
 }
@@ -124,12 +150,22 @@ export interface BlastRadiusCaller {
   compilerMessage?: string;
 }
 
+export type ReadingChapterId =
+  | 'contracts'
+  | 'core-services'
+  | 'routing-auth'
+  | 'ui-components'
+  | 'config-tests';
+
 export interface AngularUnit {
   id: string;
   name: string; // e.g., "OrderCheckoutComponent" or "order-status.const.ts"
   basePath: string; // e.g., "src/app/features/orders/components/order-checkout/order-checkout"
   featureCluster: string; // e.g., "orders", "auth", "shared/constants"
   kind: 'component-triplet' | 'service' | 'constant-file' | 'model-file' | 'routing-auth' | 'i18n' | 'config' | 'standalone';
+  /** Guided Reading Order chapter (Contracts -> Core Services -> Routing -> UI -> Config/Tests) */
+  readingChapter?: ReadingChapterId;
+  readingOrder?: number;
   riskTier: RiskTier;
   riskScore: number; // 0-100
   riskReasons: string[];
@@ -330,6 +366,7 @@ export interface Finding {
 export type RuleEngineKind =
   | 'ast-builtin'
   | 'ast-regex'
+  | 'ast-grep'
   | 'structure'
   | 'duplicate'
   | 'consistency'
@@ -348,8 +385,12 @@ export interface ReviewRule {
   excludeGlobs?: string[];
   /** 'enforce' (default) or 'shadow' (observe precision without impacting score/export) */
   mode?: 'enforce' | 'shadow';
-  /** Optional regex/AST pattern for custom deterministic rules */
+  /** Optional regex or ast-grep structural pattern for custom deterministic rules */
   pattern?: string;
+  /** Target language for engine === 'ast-grep' */
+  astGrepLanguage?: 'typescript' | 'tsx' | 'html' | 'css';
+  /** Optional ast-grep rewrite template for automatic 1-click GitHub suggestions */
+  fixPattern?: string;
   /** Deterministic path rules when engine === 'structure' */
   allowedPaths?: string[];
   disallowedPaths?: string[];
@@ -576,6 +617,8 @@ export interface StartReviewRequest {
   concurrency?: number;
   /** Skip noise files & run AI only on critical/high/medium units */
   smartScope?: boolean;
+  /** Review local uncommitted/staged working tree changes instead of committed refs */
+  workingTreeMode?: WorkingTreeMode;
   /** Resume an existing paused run */
   resumeRunId?: string;
 }
@@ -687,4 +730,74 @@ export interface UnitAiReviewResponse {
   addedFindings: Finding[];
   findings: Finding[];
   summary: ReviewRunSummary;
+}
+
+// ----------------------------------------------------------------------------
+// Auto-Import Repo Guidelines (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor)
+// ----------------------------------------------------------------------------
+
+export interface RepoInstructionFile {
+  relativePath: string;
+  kind: 'claude' | 'review' | 'agents' | 'cursor-rule' | 'copilot';
+  sizeBytes: number;
+  preview: string;
+  estimatedRuleCount: number;
+}
+
+export interface DiscoverRepoInstructionsResponse {
+  files: RepoInstructionFile[];
+  combinedPreview: string;
+}
+
+export interface ImportRepoRulesRequest {
+  repoPath: string;
+  filePaths?: string[];
+  provider?: 'heuristic' | 'claude-cli' | 'codex-cli';
+  save?: boolean;
+}
+
+export interface ImportRepoRulesResponse {
+  files: RepoInstructionFile[];
+  importedRules: ReviewRule[];
+  savedCount: number;
+}
+
+// ----------------------------------------------------------------------------
+// Multi-PR Inbox (gh-dash style) & CLI / Deep-Link Launcher
+// ----------------------------------------------------------------------------
+
+export interface InboxPrItem {
+  id: string;
+  number: number;
+  title: string;
+  author: string;
+  repoFullName: string;
+  localRepoPath?: string;
+  headRef: string;
+  baseRef: string;
+  url: string;
+  updatedAt: string;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  isDraft: boolean;
+  ciStatus: 'passing' | 'failing' | 'pending' | 'unknown';
+  reviewDecision?: string;
+  role: 'review-requested' | 'authored' | 'local-repo';
+}
+
+export interface InboxResponse {
+  items: InboxPrItem[];
+  fetchedAt: string;
+  ghAuthenticated: boolean;
+  error?: string;
+}
+
+export interface LaunchTarget {
+  repoPath: string;
+  prNumber?: number;
+  workingTreeMode?: WorkingTreeMode;
+  baseRef?: string;
+  headRef?: string;
+  createdAt: string;
 }

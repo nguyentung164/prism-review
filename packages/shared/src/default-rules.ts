@@ -264,6 +264,58 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     globs: ['**/*.scss'],
     source: 'builtin'
   },
+  {
+    id: 'ng-effect-signal-write',
+    name: 'Ghi Signal bên trong Angular effect() (ast-grep)',
+    description:
+      'Gọi .set() hoặc .update() lên signal bên trong effect() dễ gây vòng lặp vô hạn hoặc lỗi NG0600; ưu tiên dùng computed() hoặc linkedSignal().',
+    enabled: true,
+    engine: 'ast-grep',
+    astGrepLanguage: 'typescript',
+    pattern: 'effect(() => { $$$BEFORE $SIG.set($$$VAL) $$$AFTER })',
+    category: 'ast',
+    severity: 'high',
+    globs: ['**/*.ts', '!**/*.spec.ts'],
+    goodExample: `readonly doubled = computed(() => this.count() * 2);`,
+    badExample: `effect(() => { this.doubled.set(this.count() * 2); });`,
+    source: 'builtin'
+  },
+  {
+    id: 'hygiene-unused-export',
+    name: 'Export thừa / File mới trong PR không được sử dụng',
+    description:
+      'Phát hiện symbol hoặc file mới tạo trong PR (thường sót lại sau nhiều phiên AI code) nhưng không có bất kỳ nơi nào trong PR hay repo import.',
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'structure',
+    severity: 'medium',
+    globs: ['**/*.ts', '!**/*.spec.ts', '!**/*.routes.ts', '!**/index.ts'],
+    source: 'builtin'
+  },
+  {
+    id: 'hygiene-circular-dependency',
+    name: 'Phát sinh vòng lặp Import (Circular Dependency)',
+    description:
+      'Phát hiện chuỗi import vòng tròn mới tạo ra trong PR (VD: A → B → A) gây lỗi runtime DI của Angular hoặc vỡ tree-shaking.',
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'structure',
+    severity: 'high',
+    globs: ['**/*.ts', '!**/*.spec.ts'],
+    source: 'builtin'
+  },
+  {
+    id: 'hygiene-copy-paste-block',
+    name: 'Khối code copy-paste trùng lặp giữa nhiều file trong PR',
+    description:
+      'Phát hiện 2+ file mới trong cùng PR lặp lại nguyên khối logic dài giống nhau (≥10 dòng thực thi), nên tách ra shared helper/component.',
+    enabled: true,
+    engine: 'duplicate',
+    category: 'duplicate',
+    severity: 'medium',
+    globs: ['**/*.ts', '!**/*.spec.ts'],
+    source: 'builtin'
+  },
 
   // ── 5. Scoped Semantic AI Auditors (Claude Code / Codex CLI) ─────────────
   {

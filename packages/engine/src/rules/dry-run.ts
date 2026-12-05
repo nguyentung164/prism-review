@@ -13,6 +13,11 @@ import {
   matchesAnyPathPattern,
   stripTsCommentsAndStrings,
 } from '../analyzer/angular-ast-rules.js';
+import {
+  inferAstGrepLanguageKey,
+  matchAstGrepInContent,
+  validateAstGrepPattern,
+} from '../analyzer/ast-grep-runner.js';
 import { matchesRuleGlobs } from './loader.js';
 
 const OVERLY_BROAD_PATTERNS = new Set([
@@ -281,11 +286,47 @@ function extractPathFromStructureSample(sample: string): string | null {
   return null;
 }
 
+function inferRuleAstGrepLanguage(rule: ReviewRule): NonNullable<ReviewRule['astGrepLanguage']> {
+  if (rule.astGrepLanguage) {
+    return rule.astGrepLanguage;
+  }
+  const positives = (rule.globs ?? []).filter((g) => !g.startsWith('!'));
+  if (positives.length > 0) {
+    if (positives.every((g) => /\.(html|htm)$/i.test(g))) return 'html';
+    if (positives.every((g) => /\.(scss|sass|css|less)$/i.test(g))) return 'css';
+    if (positives.every((g) => /\.(tsx|jsx)$/i.test(g))) return 'tsx';
+  }
+  return 'typescript';
+}
+
+function rangeOverlapsLineSet(startLine: number, endLine: number, lineSet: Set<number>): boolean {
+  for (let ln = startLine; ln <= endLine; ln++) {
+    if (lineSet.has(ln)) return true;
+  }
+  return false;
+}
+
 function testRuleAgainstSample(
   sample: string,
   rule: ReviewRule,
   regex: RegExp | null,
 ): { matched: boolean; matchedSnippet?: string } {
+  if (rule.engine === 'ast-grep') {
+    if (!rule.pattern?.trim()) {
+      return { matched: false };
+    }
+    const matches = matchAstGrepInContent(
+      sample,
+      rule.pattern,
+      inferRuleAstGrepLanguage(rule),
+      rule.fixPattern,
+    );
+    if (matches.length > 0) {
+      return { matched: true, matchedSnippet: matches[0].text.trim() };
+    }
+    return { matched: false };
+  }
+
   if (rule.engine === 'structure') {
     const candidatePath = extractPathFromStructureSample(sample);
     if (!candidatePath) {
@@ -384,7 +425,11 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
   let regexWarning: string | undefined;
   let compiledRegex: RegExp | null = null;
 
-  if (rule.engine === 'ast-regex' || (rule.pattern && rule.pattern.trim().length > 0)) {
+  if (rule.engine === 'ast-grep') {
+    const validation = validateAstGrepPattern(rule.pattern ?? '', inferRuleAstGrepLanguage(rule));
+    regexSafe = validation.valid;
+    regexWarning = validation.error;
+  } else if (rule.engine === 'ast-regex' || (rule.pattern && rule.pattern.trim().length > 0)) {
     const safety = checkRegexSafety(rule.pattern ?? '');
     regexSafe = safety.safe;
     regexWarning = safety.warning;
@@ -420,11 +465,13 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
 
   const testResults: DryRunRuleTestResult[] = [];
 
+  const patternEngineFailed =
+    !regexSafe && (rule.engine === 'ast-regex' || rule.engine === 'ast-grep');
+
   for (const sample of mustMatchSamples) {
-    const res =
-      !regexSafe && rule.engine === 'ast-regex'
-        ? { matched: false }
-        : testRuleAgainstSample(sample, rule, compiledRegex);
+    const res = patternEngineFailed
+      ? { matched: false }
+      : testRuleAgainstSample(sample, rule, compiledRegex);
     testResults.push({
       kind: 'must-match',
       sample,
@@ -434,10 +481,9 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
   }
 
   for (const sample of mustNotMatchSamples) {
-    const res =
-      !regexSafe && rule.engine === 'ast-regex'
-        ? { matched: false }
-        : testRuleAgainstSample(sample, rule, compiledRegex);
+    const res = patternEngineFailed
+      ? { matched: false }
+      : testRuleAgainstSample(sample, rule, compiledRegex);
     testResults.push({
       kind: 'must-not-match',
       sample,
@@ -449,7 +495,7 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
   // 2. Dry-run against non-noise files in the active PR run
   const allPrMatches: DryRunRuleMatch[] = [];
 
-  if (run && run.units && (regexSafe || rule.engine !== 'ast-regex')) {
+  if (run && run.units && !patternEngineFailed) {
     const seenFilePaths = new Set<string>();
     for (const unit of run.units) {
       if (unit.riskTier === 'noise') continue;
@@ -552,6 +598,85 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
                   filePath: normPath,
                   line: entry.line,
                   snippet: entry.content.trim(),
+                });
+              }
+            }
+          }
+          continue;
+        }
+
+        if (rule.engine === 'ast-grep' && rule.pattern) {
+          const fileLang = inferAstGrepLanguageKey(rule.astGrepLanguage, normPath);
+          const fullContent = getFileContentForDryRun(file, req.repoPath);
+          const addedLineSet = new Set(addedEntries.map((e) => e.line));
+
+          if (fullContent !== null) {
+            const rawLines = fullContent.split('\n');
+            const matches = matchAstGrepInContent(
+              fullContent,
+              rule.pattern,
+              fileLang,
+              rule.fixPattern,
+            );
+            for (const m of matches) {
+              const overlaps =
+                file.status === 'added' ||
+                rangeOverlapsLineSet(m.startLine, m.endLine, addedLineSet);
+              if (!overlaps) continue;
+              const snippet =
+                m.text
+                  .trim()
+                  .split('\n')
+                  .map((l) => l.trim())
+                  .find((l) => l.length > 0) ?? (rawLines[m.startLine - 1] ?? '').trim();
+              allPrMatches.push({
+                filePath: normPath,
+                line: m.startLine,
+                snippet: snippet.slice(0, 240),
+              });
+            }
+          } else if (addedEntries.length > 0) {
+            for (const hunk of file.hunks) {
+              const hunkLines: Array<{ line: number; content: string; isAdd: boolean }> = [];
+              for (const dl of hunk.lines) {
+                if (dl.type !== 'del' && dl.newLineNumber !== null) {
+                  hunkLines.push({
+                    line: dl.newLineNumber,
+                    content: dl.content,
+                    isAdd: dl.type === 'add',
+                  });
+                }
+              }
+              if (hunkLines.length === 0) continue;
+              const hunkText = hunkLines.map((l) => l.content).join('\n');
+              const matches = matchAstGrepInContent(
+                hunkText,
+                rule.pattern,
+                fileLang,
+                rule.fixPattern,
+              );
+              for (const m of matches) {
+                const startIdx = Math.max(0, m.startLine - 1);
+                const endIdx = Math.min(hunkLines.length - 1, m.endLine - 1);
+                let touchesAdd = file.status === 'added';
+                for (let idx = startIdx; idx <= endIdx; idx++) {
+                  if (hunkLines[idx]?.isAdd) {
+                    touchesAdd = true;
+                    break;
+                  }
+                }
+                if (!touchesAdd) continue;
+                const mappedLine = hunkLines[startIdx]?.line ?? 1;
+                const snippet =
+                  m.text
+                    .trim()
+                    .split('\n')
+                    .map((l) => l.trim())
+                    .find((l) => l.length > 0) ?? (hunkLines[startIdx]?.content ?? '').trim();
+                allPrMatches.push({
+                  filePath: normPath,
+                  line: mappedLine,
+                  snippet: snippet.slice(0, 240),
                 });
               }
             }

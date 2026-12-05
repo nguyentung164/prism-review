@@ -9,20 +9,26 @@ import {
   Flame,
   FolderTree,
   History,
+  ListOrdered,
   Search,
   Sparkles,
   VolumeX,
   X
 } from 'lucide-react';
-import type { AngularUnit, FeatureCluster, Finding } from '@prism/shared';
+import type { AngularUnit, FeatureCluster, Finding, ReadingChapterId } from '@prism/shared';
 import {
   fileBasename,
+  inferUnitChapter,
   matchesFilterTab,
   NOISE_REASON_LABEL,
+  READING_CHAPTER_META,
+  READING_CHAPTER_ORDER,
   RISK_META,
   shortRolePill,
   type ReviewFilterTab
 } from '../utils/format';
+
+export type SidebarGroupMode = 'risk' | 'cluster' | 'chapters';
 
 interface UnitSidebarProps {
   width: number;
@@ -32,8 +38,8 @@ interface UnitSidebarProps {
   findings: Finding[];
   activeTab: ReviewFilterTab;
   selectedUnitId: string | null;
-  groupMode: 'risk' | 'cluster';
-  onChangeGroupMode: (mode: 'risk' | 'cluster') => void;
+  groupMode: SidebarGroupMode;
+  onChangeGroupMode: (mode: SidebarGroupMode) => void;
   search: string;
   onChangeSearch: (value: string) => void;
   onlyWithFindings: boolean;
@@ -77,6 +83,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     onSelectUnit
   }) => {
     const [noiseOpen, setNoiseOpen] = useState(false);
+    const [collapsedChapters, setCollapsedChapters] = useState<Record<string, boolean>>({});
     const listContainerRef = useRef<HTMLDivElement | null>(null);
 
     // Keep selected unit visible when navigating with j/k
@@ -147,6 +154,50 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         return aIdx - bIdx;
       });
     }, [groupMode, orderedUnits, clusters]);
+
+    const groupedByChapter = useMemo(() => {
+      if (groupMode !== 'chapters') return [];
+      const buckets = new Map<ReadingChapterId, AngularUnit[]>();
+      for (const u of orderedUnits) {
+        const chapterId = inferUnitChapter(u);
+        const arr = buckets.get(chapterId) ?? [];
+        arr.push(u);
+        buckets.set(chapterId, arr);
+      }
+
+      return READING_CHAPTER_ORDER.flatMap((chapterId) => {
+        const chapterUnits = buckets.get(chapterId);
+        if (!chapterUnits || chapterUnits.length === 0) return [];
+        const sortedUnits = [...chapterUnits].sort((a, b) => {
+          const orderA = a.readingOrder ?? Number.MAX_SAFE_INTEGER;
+          const orderB = b.readingOrder ?? Number.MAX_SAFE_INTEGER;
+          if (orderA !== orderB) return orderA - orderB;
+          return b.riskScore - a.riskScore || a.name.localeCompare(b.name);
+        });
+
+        let pendingCount = 0;
+        let hasCritical = false;
+        for (const u of sortedUnits) {
+          const uFindings = findingsByUnit.get(u.id) ?? [];
+          for (const f of uFindings) {
+            if (f.decision === 'pending') {
+              pendingCount++;
+              if (f.severity === 'critical') hasCritical = true;
+            }
+          }
+        }
+
+        return [
+          {
+            id: chapterId,
+            meta: READING_CHAPTER_META[chapterId],
+            units: sortedUnits,
+            pendingCount,
+            hasCritical
+          }
+        ];
+      });
+    }, [groupMode, orderedUnits, findingsByUnit]);
 
     const renderUnitCard = (unit: AngularUnit) => {
       const isSelected = unit.id === selectedUnitId;
@@ -248,30 +299,45 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         {/* Top Controls */}
         <div className="flex flex-col gap-2 p-2.5">
           {/* View Mode Segmented Control */}
-          <div className="grid grid-cols-2 rounded-lg bg-[var(--bg-canvas)]/75 p-0.5">
+          <div className="grid grid-cols-3 rounded-lg bg-[var(--bg-canvas)]/75 p-0.5">
             <button
               type="button"
               onClick={() => onChangeGroupMode('risk')}
-              className={`flex items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-medium transition-colors ${
+              title="Sắp xếp theo mức độ rủi ro và số lỗi"
+              className={`flex items-center justify-center gap-1 rounded-md px-1 py-1 text-[11px] font-medium transition-colors ${
                 groupMode === 'risk'
                   ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
               }`}
             >
-              <Flame className="h-3 w-3 text-amber-700 dark:text-amber-300" />
-              Mức rủi ro
+              <Flame className="h-3 w-3 shrink-0 text-amber-700 dark:text-amber-300" />
+              <span className="truncate">Rủi ro</span>
             </button>
             <button
               type="button"
               onClick={() => onChangeGroupMode('cluster')}
-              className={`flex items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-medium transition-colors ${
+              title="Nhóm theo cụm tính năng (Feature Cluster)"
+              className={`flex items-center justify-center gap-1 rounded-md px-1 py-1 text-[11px] font-medium transition-colors ${
                 groupMode === 'cluster'
                   ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
               }`}
             >
-              <FolderTree className="h-3 w-3 text-violet-700 dark:text-violet-300" />
-              Cluster
+              <FolderTree className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
+              <span className="truncate">Cluster</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeGroupMode('chapters')}
+              title="Trình tự đọc kiến trúc: Contracts → Services → Routing → UI → Config"
+              className={`flex items-center justify-center gap-1 rounded-md px-1 py-1 text-[11px] font-medium transition-colors ${
+                groupMode === 'chapters'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+              }`}
+            >
+              <ListOrdered className="h-3 w-3 shrink-0 text-sky-700 dark:text-sky-300" />
+              <span className="truncate">Trình tự</span>
             </button>
           </div>
 
@@ -373,6 +439,71 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
             </div>
           ) : groupMode === 'risk' ? (
             <div className="flex flex-col gap-0.5">{orderedUnits.map(renderUnitCard)}</div>
+          ) : groupMode === 'chapters' ? (
+            <div className="flex flex-col gap-2.5">
+              {groupedByChapter.map((chapter) => {
+                const isCollapsed = Boolean(collapsedChapters[chapter.id]);
+                const cleanTitle = chapter.meta.label.replace(/^\d+\.\s*/, '');
+                return (
+                  <div key={chapter.id}>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedChapters((prev) => ({
+                          ...prev,
+                          [chapter.id]: !prev[chapter.id]
+                        }))
+                      }
+                      title={`${chapter.meta.label} — ${chapter.meta.description}`}
+                      className="mb-1 flex w-full items-center justify-between gap-1.5 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {isCollapsed ? (
+                          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                        )}
+                        <span
+                          className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-md font-mono text-[10px] font-bold tabular-nums ${chapter.meta.accentClass}`}
+                        >
+                          {chapter.meta.step}
+                        </span>
+                        <span className="truncate text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                          {cleanTitle}
+                        </span>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {chapter.pendingCount > 0 && (
+                          <span
+                            className={`rounded-full px-1.5 py-0 font-mono text-[9.5px] font-bold tabular-nums ${
+                              chapter.hasCritical
+                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            }`}
+                            title={`${chapter.pendingCount} lỗi chờ xử lý trong chương này`}
+                          >
+                            {chapter.pendingCount}
+                          </span>
+                        )}
+                        <span
+                          className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-muted)] tabular-nums"
+                          title={`${chapter.units.length} unit`}
+                        >
+                          {chapter.units.length}
+                        </span>
+                      </div>
+                    </button>
+
+                    {!isCollapsed && (
+                      <div className="flex flex-col gap-0.5">
+                        {chapter.units.map(renderUnitCard)}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           ) : (
             <div className="flex flex-col gap-3">
               {groupedByCluster.map(([clusterName, clusterUnits]) => (

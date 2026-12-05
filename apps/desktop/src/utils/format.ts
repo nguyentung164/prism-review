@@ -1,5 +1,6 @@
 import type {
   AngularFileRole,
+  AngularUnit,
   Finding,
   FindingCategory,
   FindingSeverity,
@@ -7,6 +8,7 @@ import type {
   MergeReadinessCheck,
   MergeReadinessGate,
   NoiseReason,
+  ReadingChapterId,
   ReviewProvider,
   ReviewRun,
   RiskTier,
@@ -561,4 +563,142 @@ export function computeMergeReadiness(run: ReviewRun): MergeReadinessGate {
     blockingFailed,
     checks
   };
+}
+
+// ============================================================================
+// Guided Reading Order Chapters (Foundations -> Core -> Routing -> UI -> Config)
+// ============================================================================
+
+export const READING_CHAPTER_ORDER: ReadingChapterId[] = [
+  'contracts',
+  'core-services',
+  'routing-auth',
+  'ui-components',
+  'config-tests'
+];
+
+export const READING_CHAPTER_META: Record<
+  ReadingChapterId,
+  { step: number; label: string; shortLabel: string; description: string; accentClass: string }
+> = {
+  contracts: {
+    step: 1,
+    label: '1. Contracts & Models',
+    shortLabel: 'Contracts',
+    description: 'Constants, enums, interfaces, API models',
+    accentClass: 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
+  },
+  'core-services': {
+    step: 2,
+    label: '2. Core Services & API',
+    shortLabel: 'Services',
+    description: 'Services, state stores, shared helpers',
+    accentClass: 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
+  },
+  'routing-auth': {
+    step: 3,
+    label: '3. Routing & Bảo mật',
+    shortLabel: 'Routing',
+    description: 'Routes, guards, interceptors',
+    accentClass: 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
+  },
+  'ui-components': {
+    step: 4,
+    label: '4. UI Components',
+    shortLabel: 'UI',
+    description: 'Component triplets (.ts / .html / .scss)',
+    accentClass: 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
+  },
+  'config-tests': {
+    step: 5,
+    label: '5. Config & Tests',
+    shortLabel: 'Config',
+    description: 'i18n, config, specs, standalone',
+    accentClass: 'bg-slate-500/14 text-slate-700 dark:text-slate-300'
+  }
+};
+
+/**
+ * Resolves the architectural reading chapter for a unit.
+ * Uses engine-computed `unit.readingChapter` when present, and falls back to
+ * deterministic inference from `unit.kind`, file roles, and file paths so older
+ * cached runs work identically.
+ */
+export function inferUnitChapter(unit: AngularUnit): ReadingChapterId {
+  if (unit.readingChapter && unit.readingChapter in READING_CHAPTER_META) {
+    return unit.readingChapter;
+  }
+
+  switch (unit.kind) {
+    case 'constant-file':
+    case 'model-file':
+      return 'contracts';
+    case 'service':
+      return 'core-services';
+    case 'routing-auth':
+      return 'routing-auth';
+    case 'component-triplet':
+      return 'ui-components';
+    case 'i18n':
+    case 'config':
+      return 'config-tests';
+    default:
+      break;
+  }
+
+  const files = unit.files ?? [];
+  const allSpecOrConfig =
+    files.length > 0 &&
+    files.every(
+      (f) =>
+        f.role === 'spec' ||
+        f.role === 'i18n' ||
+        f.role === 'config' ||
+        f.role === 'generated' ||
+        /\.(spec|test)\.[jt]sx?$/i.test(f.path)
+    );
+  if (allSpecOrConfig) {
+    return 'config-tests';
+  }
+
+  if (files.some((f) => f.role === 'guard' || f.role === 'interceptor' || f.role === 'route')) {
+    return 'routing-auth';
+  }
+  if (files.some((f) => f.role === 'constant' || f.role === 'model')) {
+    return 'contracts';
+  }
+  if (files.some((f) => f.role === 'service' || f.role === 'state')) {
+    return 'core-services';
+  }
+  if (
+    files.some(
+      (f) =>
+        f.role === 'component-ts' ||
+        f.role === 'component-html' ||
+        f.role === 'component-scss' ||
+        f.role === 'directive' ||
+        f.role === 'pipe'
+    )
+  ) {
+    return 'ui-components';
+  }
+
+  const probe = `${unit.basePath} ${files.map((f) => f.path).join(' ')}`.toLowerCase();
+  if (/(^|[/. _-])(i18n|locale|locales|config|configs|env|environments|__tests__|spec|test)\b/.test(probe)) {
+    return 'config-tests';
+  }
+  if (/(^|[/. _-])(route|routes|routing|guard|guards|interceptor|interceptors)\b/.test(probe)) {
+    return 'routing-auth';
+  }
+  if (/(^|[/. _-])(const|constants|enum|enums|model|models|dto|dtos|contract|contracts|interface|interfaces|types?)\b/.test(probe)) {
+    return 'contracts';
+  }
+  if (/(^|[/. _-])(service|services|store|stores|state|facade|api|util|utils|helper|helpers)\b/.test(probe)) {
+    return 'core-services';
+  }
+  if (/(^|[/. _-])(component|components|directive|directives|pipe|pipes|widget|modal|dialog|page|view)\b/.test(probe)) {
+    return 'ui-components';
+  }
+
+  return 'config-tests';
 }

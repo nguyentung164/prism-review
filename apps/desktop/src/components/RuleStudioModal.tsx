@@ -6,7 +6,10 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Cpu,
+  Download,
   Eye,
+  FileText,
   FlaskConical,
   Loader2,
   Pencil,
@@ -18,6 +21,7 @@ import {
   Sparkles,
   Trash2,
   Wand2,
+  Wrench,
   X,
   XCircle
 } from 'lucide-react';
@@ -25,7 +29,9 @@ import {
   DEFAULT_REVIEW_RULES,
   type DryRunRuleResponse,
   type FalsePositiveSuppression,
+  type RepoInstructionFile,
   type ReviewRule,
+  type RuleEngineKind,
   type RulePrecisionStats
 } from '@prism/shared';
 import { apiClient } from '../api/client';
@@ -50,6 +56,41 @@ const EXAMPLE_PROMPTS = [
   'Không được đặt file *.const.ts bên trong thư mục components/, phải gom vào shared/constants/',
   'Mọi nút submit thanh toán hoặc xóa dữ liệu phải có trạng thái disabled khi đang loading để chống double-click'
 ];
+
+type EditableEngineKind = Extract<
+  RuleEngineKind,
+  'ast-grep' | 'ast-regex' | 'structure' | 'ai-scoped'
+>;
+type AstGrepLanguage = NonNullable<ReviewRule['astGrepLanguage']>;
+
+const EDITABLE_ENGINES: Array<{
+  id: EditableEngineKind;
+  label: string;
+  hint: string;
+}> = [
+  {
+    id: 'ast-grep',
+    label: 'ast-grep',
+    hint: 'AST Structural · Rust (khớp cấu trúc cây cú pháp + Auto-Fix)'
+  },
+  {
+    id: 'ast-regex',
+    label: 'ast-regex',
+    hint: 'Biểu thức Regex dòng code (chạy tức thì)'
+  },
+  {
+    id: 'structure',
+    label: 'structure',
+    hint: 'Kiểm tra vị trí thư mục allowedPaths / disallowedPaths'
+  },
+  {
+    id: 'ai-scoped',
+    label: 'ai-scoped',
+    hint: 'AI đánh giá ngữ nghĩa theo phạm vi & từ khóa trigger'
+  }
+];
+
+const AST_GREP_LANGUAGES: AstGrepLanguage[] = ['typescript', 'tsx', 'html', 'css'];
 
 function parseCommaList(input: string): string[] {
   return input
@@ -99,10 +140,18 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const [globsInput, setGlobsInput] = useState('');
   const [excludeGlobsInput, setExcludeGlobsInput] = useState('');
   const [patternInput, setPatternInput] = useState('');
+  const [astGrepLanguageInput, setAstGrepLanguageInput] = useState<AstGrepLanguage>('typescript');
+  const [fixPatternInput, setFixPatternInput] = useState('');
   const [allowedPathsInput, setAllowedPathsInput] = useState('');
   const [disallowedPathsInput, setDisallowedPathsInput] = useState('');
   const [badSampleInput, setBadSampleInput] = useState('');
   const [goodSampleInput, setGoodSampleInput] = useState('');
+
+  // Auto-Import Repo Instructions (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules)
+  const [discoveredFiles, setDiscoveredFiles] = useState<RepoInstructionFile[]>([]);
+  const [importingRepoRules, setImportingRepoRules] = useState(false);
+  const [importBannerExpanded, setImportBannerExpanded] = useState(true);
+  const [importResultMsg, setImportResultMsg] = useState<string | null>(null);
 
   // Dry-Run state
   const [dryRunning, setDryRunning] = useState(false);
@@ -126,9 +175,15 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
         globs: globs.length > 0 ? globs : base.globs,
         excludeGlobs: excludeGlobs.length > 0 ? excludeGlobs : undefined,
         pattern:
-          base.engine === 'ast-regex' || base.pattern !== undefined
+          base.engine === 'ast-regex' ||
+          base.engine === 'ast-grep' ||
+          base.pattern !== undefined
             ? patternInput.trim() || undefined
             : base.pattern,
+        astGrepLanguage:
+          base.engine === 'ast-grep' ? astGrepLanguageInput : undefined,
+        fixPattern:
+          base.engine === 'ast-grep' ? fixPatternInput.trim() || undefined : undefined,
         allowedPaths:
           base.engine === 'structure'
             ? allowedPaths.length > 0
@@ -151,6 +206,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       globsInput,
       excludeGlobsInput,
       patternInput,
+      astGrepLanguageInput,
+      fixPatternInput,
       allowedPathsInput,
       disallowedPathsInput,
       badSampleInput,
@@ -201,6 +258,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       setGlobsInput(rule.globs.join(', '));
       setExcludeGlobsInput((rule.excludeGlobs ?? []).join(', '));
       setPatternInput(rule.pattern ?? '');
+      setAstGrepLanguageInput(rule.astGrepLanguage ?? 'typescript');
+      setFixPatternInput(rule.fixPattern ?? '');
       setAllowedPathsInput((rule.allowedPaths ?? []).join(', '));
       setDisallowedPathsInput((rule.disallowedPaths ?? []).join(', '));
       setBadSampleInput(badInit);
@@ -250,6 +309,29 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       }
     };
     void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, repoPath]);
+
+  useEffect(() => {
+    if (!open || !repoPath) return;
+    let cancelled = false;
+    setDiscoveredFiles([]);
+    setImportResultMsg(null);
+    setImportBannerExpanded(true);
+
+    const discover = async () => {
+      try {
+        const res = await apiClient.discoverRepoInstructions(repoPath);
+        if (!cancelled) {
+          setDiscoveredFiles(res.files ?? []);
+        }
+      } catch {
+        // Silently ignore if no instruction files or engine doesn't expose discovery yet
+      }
+    };
+    void discover();
     return () => {
       cancelled = true;
     };
@@ -305,6 +387,104 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     if (!draftRule) return;
     const nextMode: 'enforce' | 'shadow' = draftRule.mode === 'shadow' ? 'enforce' : 'shadow';
     setDraftRule({ ...draftRule, mode: nextMode });
+  };
+
+  const handleSelectDraftEngine = (nextEngine: EditableEngineKind) => {
+    if (!draftRule || draftRule.engine === nextEngine) return;
+    let nextLang = astGrepLanguageInput;
+    if (nextEngine === 'ast-grep' && !draftRule.astGrepLanguage) {
+      const lowerGlobs = globsInput.toLowerCase();
+      if (lowerGlobs.includes('.html')) nextLang = 'html';
+      else if (lowerGlobs.includes('.scss') || lowerGlobs.includes('.css')) nextLang = 'css';
+      else if (lowerGlobs.includes('.tsx')) nextLang = 'tsx';
+      else nextLang = 'typescript';
+      setAstGrepLanguageInput(nextLang);
+    }
+    setDraftRule({
+      ...draftRule,
+      engine: nextEngine,
+      astGrepLanguage: nextEngine === 'ast-grep' ? nextLang : undefined
+    });
+    setDryRunResult(null);
+  };
+
+  const handleStartManualAstGrep = () => {
+    const desc = naturalText.trim() || 'Quy tắc AST Structural bằng ast-grep';
+    const shortName = desc.length > 68 ? `${desc.slice(0, 65).trim()}...` : desc;
+    const slug = `custom-ast-grep-${Date.now().toString(36).slice(-5)}`;
+    const blankRule: ReviewRule = {
+      id: slug,
+      name: shortName,
+      description: desc,
+      enabled: true,
+      engine: 'ast-grep',
+      astGrepLanguage: 'typescript',
+      category: 'ast',
+      severity: 'high',
+      globs: ['**/*.ts', '!**/*.spec.ts'],
+      pattern: '',
+      fixPattern: '',
+      badExample: sampleCode.trim() || undefined,
+      source: 'project',
+      createdAt: new Date().toISOString()
+    };
+    loadRuleIntoEditor(blankRule, desc, false, false);
+  };
+
+  const handleImportRepoRules = async () => {
+    if (importingRepoRules) return;
+    setImportingRepoRules(true);
+    setImportResultMsg(null);
+    try {
+      const targetRepo = repoPath || '.';
+      const res = await apiClient.importRepoRules({
+        repoPath: targetRepo,
+        save: true
+      });
+      try {
+        const listRes = await apiClient.listRules(targetRepo);
+        setRules(listRes.rules.length > 0 ? listRes.rules : DEFAULT_REVIEW_RULES);
+        setSuppressions(listRes.suppressions ?? []);
+        setStats(listRes.stats ?? {});
+      } catch {
+        if (res.importedRules.length > 0) {
+          setRules((prev) => {
+            const byId = new Map(prev.map((r) => [r.id, r]));
+            for (const r of res.importedRules) {
+              byId.set(r.id, r);
+            }
+            return Array.from(byId.values());
+          });
+        }
+      }
+
+      const fileList = (res.files.length > 0 ? res.files : discoveredFiles)
+        .map((f) => f.relativePath)
+        .slice(0, 4)
+        .join(' / ');
+      const confirmation =
+        res.savedCount > 0
+          ? `Đã import ${res.savedCount} rule mới từ ${fileList}`
+          : res.importedRules.length > 0
+            ? `Đã đồng bộ ${res.importedRules.length} rule từ ${fileList} (không có rule mới)`
+            : `Chưa trích xuất được rule mới từ ${fileList}`;
+      setImportResultMsg(confirmation);
+      onNotify(
+        res.savedCount > 0 ? 'success' : 'info',
+        res.savedCount > 0
+          ? `Đã import ${res.savedCount} rule mới`
+          : 'Đã quét file quy ước repo',
+        confirmation
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Import Rule tự động thất bại',
+        err instanceof Error ? err.message : 'Vui lòng kiểm tra Engine server'
+      );
+    } finally {
+      setImportingRepoRules(false);
+    }
   };
 
   const handleSaveDraft = async () => {
@@ -483,6 +663,80 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5">
           {tab === 'compile' && (
             <div className="flex flex-col gap-4">
+              {/* Auto-Import Repo Instructions Banner (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules) */}
+              {discoveredFiles.length > 0 && (
+                <div className="rounded-xl bg-indigo-500/12 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setImportBannerExpanded((v) => !v)}
+                      className="flex min-w-0 items-center gap-2 text-left"
+                    >
+                      <FileText className="h-4 w-4 shrink-0 text-indigo-700 dark:text-indigo-300" />
+                      <span className="text-xs font-semibold text-indigo-900 dark:text-indigo-200">
+                        Phát hiện {discoveredFiles.length} file quy ước sẵn trong repo:
+                      </span>
+                      {importBannerExpanded ? (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-indigo-700/75 dark:text-indigo-300/75" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-indigo-700/75 dark:text-indigo-300/75" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={importingRepoRules}
+                      onClick={() => void handleImportRepoRules()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition-colors hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {importingRepoRules ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      {importingRepoRules ? 'Đang import...' : 'Import Rule tự động'}
+                    </button>
+                  </div>
+
+                  {importBannerExpanded && (
+                    <div className="mt-2.5 flex flex-col gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {discoveredFiles.map((file) => (
+                          <span
+                            key={file.relativePath}
+                            title={file.preview}
+                            className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-2.5 py-0.5 font-mono text-[10.5px] text-indigo-800 dark:text-indigo-200"
+                          >
+                            <span>{file.relativePath}</span>
+                            {file.estimatedRuleCount > 0 && (
+                              <span className="font-sans text-[10px] opacity-80">
+                                (~{file.estimatedRuleCount} rule)
+                              </span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+
+                      {importResultMsg && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/14 px-3 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                          <div className="flex items-center gap-1.5">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            <span>{importResultMsg}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setTab('rules')}
+                            className="shrink-0 rounded-md bg-emerald-500/18 px-2 py-0.5 text-[10.5px] font-semibold transition-colors hover:bg-emerald-500/28"
+                          >
+                            Xem Bộ Rule →
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {isEditingExisting && draftRule ? (
                 <div className="flex items-center justify-between gap-2 rounded-xl bg-violet-500/12 px-3.5 py-2 text-xs">
                   <div className="flex items-center gap-2 text-[var(--text-primary)]">
@@ -573,19 +827,30 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       ))}
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={compiling || !naturalText.trim()}
-                      onClick={() => void handleCompile()}
-                      className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
-                    >
-                      {compiling ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Sparkles className="h-3.5 w-3.5" />
-                      )}
-                      Biên dịch Rule
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleStartManualAstGrep}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500/14 px-3 py-2 text-xs font-semibold text-cyan-700 transition-colors hover:bg-cyan-500/22 dark:text-cyan-300"
+                        title="Mở nhanh trình soạn thảo AST Structural Pattern (ast-grep) + Auto-Fix"
+                      >
+                        <Cpu className="h-3.5 w-3.5" />
+                        Soạn ast-grep
+                      </button>
+                      <button
+                        type="button"
+                        disabled={compiling || !naturalText.trim()}
+                        onClick={() => void handleCompile()}
+                        className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                      >
+                        {compiling ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        Biên dịch Rule
+                      </button>
+                    </div>
                   </div>
                 </>
               )}
@@ -601,7 +866,13 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         <span className="text-xs font-semibold text-[var(--text-primary)]">
                           {draftRule.name}
                         </span>
-                        <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] text-violet-700 dark:text-violet-300">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                            draftRule.engine === 'ast-grep'
+                              ? 'bg-cyan-500/18 font-semibold text-cyan-700 dark:text-cyan-300'
+                              : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                          }`}
+                        >
                           {draftRule.engine}
                         </span>
                         <span
@@ -642,7 +913,9 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         className="prism-btn-glow inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
                         title={
                           dryRunResult && !dryRunResult.regexSafe
-                            ? 'Regex có nguy cơ ReDoS — hãy sửa pattern trước khi lưu'
+                            ? draftRule.engine === 'ast-grep'
+                              ? 'AST Pattern chưa hợp lệ — hãy kiểm tra lại pattern trước khi lưu'
+                              : 'Regex có nguy cơ ReDoS — hãy sửa pattern trước khi lưu'
                             : undefined
                         }
                       >
@@ -653,6 +926,38 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         )}
                         {isEditingExisting ? 'Cập nhật Rule' : 'Lưu vào .review-rules/'}
                       </button>
+                    </div>
+                  </div>
+
+                  {/* Engine Selector Strip */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface-2)]/60 px-3 py-2">
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <Cpu className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
+                      <span className="font-medium text-[var(--text-primary)]">
+                        Động cơ phân tích (Engine)
+                      </span>
+                    </div>
+                    <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                      {EDITABLE_ENGINES.map((eng) => {
+                        const active = draftRule.engine === eng.id;
+                        return (
+                          <button
+                            key={eng.id}
+                            type="button"
+                            title={eng.hint}
+                            onClick={() => handleSelectDraftEngine(eng.id)}
+                            className={`rounded-md px-2.5 py-0.5 font-mono text-[10.5px] font-medium transition-colors ${
+                              active
+                                ? eng.id === 'ast-grep'
+                                  ? 'bg-cyan-500/20 font-semibold text-cyan-700 dark:text-cyan-300'
+                                  : 'bg-violet-500/18 text-violet-700 dark:text-violet-300'
+                                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {eng.label}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -684,21 +989,117 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Regex Pattern Input (for regex rules) */}
-                  {(draftRule.engine === 'ast-regex' || draftRule.pattern !== undefined) && (
-                    <div>
-                      <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
-                        Biểu thức Regex (pattern)
-                      </label>
-                      <input
-                        type="text"
-                        value={patternInput}
-                        onChange={(e) => setPatternInput(e.target.value)}
-                        placeholder="Ví dụ: new\s+HttpClient\b"
-                        className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                      />
+                  {/* ast-grep Structural Pattern & Auto-Fix Panel */}
+                  {draftRule.engine === 'ast-grep' && (
+                    <div className="flex flex-col gap-2.5 rounded-xl bg-cyan-500/[0.08] p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/18 px-2.5 py-0.5 text-[10.5px] font-semibold text-cyan-700 dark:text-cyan-300">
+                          <Cpu className="h-3 w-3" />
+                          <span>ast-grep</span>
+                          <span className="opacity-75">·</span>
+                          <span>AST Structural · Rust</span>
+                        </span>
+
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
+                            Ngôn ngữ:
+                          </span>
+                          <div className="inline-flex rounded-lg bg-[var(--bg-surface)] p-0.5">
+                            {AST_GREP_LANGUAGES.map((lang) => {
+                              const active = astGrepLanguageInput === lang;
+                              return (
+                                <button
+                                  key={lang}
+                                  type="button"
+                                  onClick={() => {
+                                    setAstGrepLanguageInput(lang);
+                                    setDraftRule((prev) =>
+                                      prev ? { ...prev, astGrepLanguage: lang } : prev
+                                    );
+                                  }}
+                                  className={`rounded-md px-2 py-0.5 font-mono text-[10.5px] font-medium transition-colors ${
+                                    active
+                                      ? 'bg-cyan-500/20 font-semibold text-cyan-700 dark:text-cyan-300'
+                                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  {lang}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+
+                      {!isEditingExisting && draftRule.id.startsWith('custom-ast-grep-') && (
+                        <div>
+                          <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                            Tên Rule
+                          </label>
+                          <input
+                            type="text"
+                            value={draftRule.name}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setDraftRule((prev) =>
+                                prev ? { ...prev, name: val, description: val } : prev
+                              );
+                              setDraftExplanation(val);
+                            }}
+                            placeholder="VD: Cấm ghi signal trong effect()"
+                            className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                          />
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                          Structural Pattern (ast-grep)
+                        </label>
+                        <input
+                          type="text"
+                          value={patternInput}
+                          onChange={(e) => setPatternInput(e.target.value)}
+                          placeholder="VD: effect(() => { $$$A $SIG.set($$$V) $$$B })"
+                          className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                          <Wrench className="h-3 w-3 text-cyan-700 dark:text-cyan-300" />
+                          <span>Auto-Fix Pattern (1-click GitHub Suggestion)</span>
+                          <span className="text-[10px] font-normal text-[var(--text-muted)]">
+                            (tùy chọn)
+                          </span>
+                        </label>
+                        <input
+                          type="text"
+                          value={fixPatternInput}
+                          onChange={(e) => setFixPatternInput(e.target.value)}
+                          placeholder="VD: this.tokenStorage.set($KEY, $VAL)"
+                          className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                        />
+                      </div>
                     </div>
                   )}
+
+                  {/* Regex Pattern Input (for regex rules) */}
+                  {draftRule.engine !== 'ast-grep' &&
+                    (draftRule.engine === 'ast-regex' || draftRule.pattern !== undefined) && (
+                      <div>
+                        <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                          Biểu thức Regex (pattern)
+                        </label>
+                        <input
+                          type="text"
+                          value={patternInput}
+                          onChange={(e) => setPatternInput(e.target.value)}
+                          placeholder="Ví dụ: new\s+HttpClient\b"
+                          className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                        />
+                      </div>
+                    )}
 
                   {/* Allowed / Disallowed Paths (for structure rules) */}
                   {draftRule.engine === 'structure' && (
@@ -808,16 +1209,20 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       ) : dryRunResult ? (
                         <div className="flex flex-col gap-2.5">
                           <div className="flex flex-wrap items-center gap-2">
-                            {/* ReDoS Safety Indicator */}
+                            {/* Pattern / ReDoS Safety Indicator */}
                             {dryRunResult.regexSafe ? (
                               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/14 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                                 <ShieldCheck className="h-3 w-3" />
-                                ✓ Regex an toàn
+                                {draftRule.engine === 'ast-grep'
+                                  ? '✓ AST Pattern hợp lệ'
+                                  : '✓ Regex an toàn'}
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
                                 <ShieldAlert className="h-3 w-3" />
-                                Regex không an toàn (ReDoS)
+                                {draftRule.engine === 'ast-grep'
+                                  ? 'AST Pattern chưa hợp lệ'
+                                  : 'Regex không an toàn (ReDoS)'}
                               </span>
                             )}
 
@@ -1009,9 +1414,21 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 text-[10px] text-[var(--text-secondary)]">
                               {CATEGORY_LABEL[rule.category]}
                             </span>
-                            <span className="rounded bg-violet-500/12 px-1.5 py-0 font-mono text-[10px] text-violet-700 dark:text-violet-300">
+                            <span
+                              className={`rounded px-1.5 py-0 font-mono text-[10px] ${
+                                rule.engine === 'ast-grep'
+                                  ? 'bg-cyan-500/18 font-semibold text-cyan-700 dark:text-cyan-300'
+                                  : 'bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                              }`}
+                            >
                               {rule.engine}
                             </span>
+
+                            {rule.engine === 'ast-grep' && rule.fixPattern && (
+                              <span className="rounded bg-emerald-500/14 px-1.5 py-0 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                Auto-Fix
+                              </span>
+                            )}
 
                             {/* Precision Scoreboard Badge */}
                             {ruleStats && precisionPct !== null && (
@@ -1045,7 +1462,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             )}
 
                             {rule.source !== 'builtin' && (
-                              <span className="rounded bg-cyan-500/15 px-1.5 py-0 text-[10px] font-medium text-cyan-700 dark:text-cyan-300">
+                              <span className="rounded bg-indigo-500/14 px-1.5 py-0 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
                                 Custom
                               </span>
                             )}

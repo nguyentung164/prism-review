@@ -8,6 +8,7 @@ import {
   type CreateManualFindingRequest,
   type CreateManualFindingResponse,
   type DeleteManualFindingResponse,
+  type DiscoverRepoInstructionsResponse,
   type DryRunRuleRequest,
   type DryRunRuleResponse,
   type EnvironmentStatus,
@@ -19,6 +20,10 @@ import {
   type FixPromptResult,
   type GitHubPublishRequest,
   type GitHubPublishResult,
+  type ImportRepoRulesRequest,
+  type ImportRepoRulesResponse,
+  type InboxResponse,
+  type LaunchTarget,
   type PrSummary,
   type RepoDNA,
   type ReviewProvider,
@@ -30,7 +35,8 @@ import {
   type StartReviewRequest,
   type SuppressionScope,
   type UnitAiReviewRequest,
-  type UnitAiReviewResponse
+  type UnitAiReviewResponse,
+  type WorkingTreeStatus
 } from '@prism/shared';
 
 export function isTauri(): boolean {
@@ -50,7 +56,10 @@ export interface RepoInfoResponse {
   prs: PrSummary[];
   branches: string[];
   hasDna: boolean;
+  workingTree?: WorkingTreeStatus;
 }
+
+export type RepoInfo = RepoInfoResponse;
 
 export interface RulesListResponse {
   rules: ReviewRule[];
@@ -207,6 +216,33 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload)
     });
+  },
+
+  discoverRepoInstructions(repoPath: string): Promise<DiscoverRepoInstructionsResponse> {
+    return request<DiscoverRepoInstructionsResponse>(
+      `${API_ROUTES.RULES_DISCOVER_REPO}${encodeQuery({ repoPath })}`
+    );
+  },
+
+  importRepoRules(req: ImportRepoRulesRequest): Promise<ImportRepoRulesResponse> {
+    return request<ImportRepoRulesResponse>(API_ROUTES.RULES_IMPORT_REPO, {
+      method: 'POST',
+      body: JSON.stringify(req)
+    });
+  },
+
+  getInbox(repoPaths: string[] = []): Promise<InboxResponse> {
+    const cleanPaths = repoPaths.map((p) => p.trim()).filter(Boolean);
+    return request<InboxResponse>(
+      `${API_ROUTES.INBOX}${encodeQuery({
+        repoPaths: cleanPaths.length > 0 ? cleanPaths.join(',') : undefined
+      })}`
+    );
+  },
+
+  async consumeLaunchTarget(): Promise<LaunchTarget | null> {
+    const target = await request<LaunchTarget | null>(API_ROUTES.LAUNCH_TARGET);
+    return target ?? null;
   },
 
   addSuppression(
@@ -577,4 +613,21 @@ export async function openExternalUrl(url: string): Promise<void> {
     }
   }
   window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+/**
+ * Reads and clears pending CLI launch arguments passed to the Tauri desktop app
+ * (e.g. `prism .` or `prism pr 412`), gracefully returning null outside Tauri.
+ */
+export async function takeTauriLaunchArgs(): Promise<LaunchTarget | null> {
+  if (!isTauri()) {
+    return null;
+  }
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const target = await invoke<LaunchTarget | null>('take_launch_args');
+    return target ?? null;
+  } catch {
+    return null;
+  }
 }

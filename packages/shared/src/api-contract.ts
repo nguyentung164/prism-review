@@ -27,6 +27,14 @@ export const API_ROUTES = {
   RULES_COMPILE: '/api/rules/compile',
   /** POST DryRunRuleRequest -> DryRunRuleResponse */
   RULES_DRY_RUN: '/api/rules/dry-run',
+  /** GET ?repoPath=... -> DiscoverRepoInstructionsResponse (CLAUDE.md, REVIEW.md, AGENTS.md, .cursor/rules) */
+  RULES_DISCOVER_REPO: '/api/rules/discover',
+  /** POST ImportRepoRulesRequest -> ImportRepoRulesResponse */
+  RULES_IMPORT_REPO: '/api/rules/import-repo',
+  /** GET ?repoPaths=... -> InboxResponse (gh-dash style multi-PR inbox) */
+  INBOX: '/api/inbox',
+  /** POST LaunchTarget / GET -> LaunchTarget | null (prism CLI -> Desktop app handoff) */
+  LAUNCH_TARGET: '/api/launch-target',
   /** POST { repoPath, suppression } -> { suppressions: FalsePositiveSuppression[] } */
   SUPPRESSIONS_ADD: '/api/suppressions',
   /** DELETE /api/suppressions/:id?repoPath=... -> { suppressions: FalsePositiveSuppression[] } */

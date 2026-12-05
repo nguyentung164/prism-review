@@ -25,11 +25,15 @@ import type {
 } from '@prism/shared';
 import {
   analyzeConsistencyDrift,
+  analyzeSemanticDiff,
+  assignReadingOrder,
   computeBlastRadius,
   detectDuplicateAssets,
   groupIntoAngularUnits,
   runAngularAstRules,
+  runAstGrepRules,
   runCompilerCheck,
+  runHygieneAnalysis,
   scanRepoDNA
 } from './analyzer/index.js';
 import {
@@ -40,6 +44,7 @@ import {
 import {
   fetchGitHubPrComments,
   fetchPrDiff,
+  fetchWorkingTreeDiff,
   getChangedFilesBetween,
   getHeadCommitSha,
   getRepoName,
@@ -51,6 +56,7 @@ import {
   loadSuppressions,
   stripInlineIgnoredFindings
 } from './rules/loader.js';
+import { readCombinedRepoGuidelines } from './rules/repo-guidelines.js';
 import { computeHealthScore, type PrismDatabase } from './storage/db.js';
 
 const DNA_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -451,7 +457,10 @@ export class ReviewPipelineManager extends EventEmitter {
       throw new Error(`Unit ${unitId} not found in run ${runId}`);
     }
 
-    const dna = await this.getOrScanRepoDNA(run.repoPath);
+    const [dna, repoGuidelines] = await Promise.all([
+      this.getOrScanRepoDNA(run.repoPath),
+      readCombinedRepoGuidelines(run.repoPath, 3500).catch(() => '')
+    ]);
     const rules = loadEffectiveRules(run.repoPath);
     const suppressions = loadSuppressions(run.repoPath);
 
@@ -477,6 +486,7 @@ export class ReviewPipelineManager extends EventEmitter {
       existingCheckpoints: [],
       suppressions,
       customFocus: req.customFocus,
+      repoGuidelines: repoGuidelines || undefined,
       db: this.db
     });
 
@@ -546,24 +556,44 @@ export class ReviewPipelineManager extends EventEmitter {
       };
     } else {
       runId = `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-      const placeholderPr: PrSummary = {
-        id: req.prNumber
-          ? `pr-${req.prNumber}`
-          : `local-${req.baseRef ?? 'main'}..${req.headRef ?? 'HEAD'}`,
-        source: req.prNumber ? 'github-pr' : 'local-branch',
-        number: req.prNumber,
-        title: req.prNumber
-          ? `PR #${req.prNumber}`
-          : `${req.baseRef ?? 'main'}..${req.headRef ?? 'HEAD'}`,
-        author: 'local',
-        baseRef: req.baseRef ?? 'main',
-        headRef: req.headRef ?? 'HEAD',
-        state: req.prNumber ? 'OPEN' : 'LOCAL',
-        additions: 0,
-        deletions: 0,
-        changedFiles: 0,
-        updatedAt: new Date().toISOString()
-      };
+      const placeholderPr: PrSummary = req.workingTreeMode
+        ? {
+            id: `working-tree-${req.workingTreeMode}`,
+            source: 'working-tree',
+            title:
+              req.workingTreeMode === 'staged'
+                ? 'Thay đổi đã stage (Staged Diff)'
+                : req.workingTreeMode === 'unstaged'
+                  ? 'Thay đổi chưa stage (Unstaged Diff)'
+                  : 'Thay đổi chưa commit (Working Tree)',
+            author: 'local',
+            baseRef: 'HEAD',
+            headRef: 'HEAD (working tree)',
+            state: 'LOCAL',
+            additions: 0,
+            deletions: 0,
+            changedFiles: 0,
+            updatedAt: new Date().toISOString(),
+            labels: ['working-tree', req.workingTreeMode]
+          }
+        : {
+            id: req.prNumber
+              ? `pr-${req.prNumber}`
+              : `local-${req.baseRef ?? 'main'}..${req.headRef ?? 'HEAD'}`,
+            source: req.prNumber ? 'github-pr' : 'local-branch',
+            number: req.prNumber,
+            title: req.prNumber
+              ? `PR #${req.prNumber}`
+              : `${req.baseRef ?? 'main'}..${req.headRef ?? 'HEAD'}`,
+            author: 'local',
+            baseRef: req.baseRef ?? 'main',
+            headRef: req.headRef ?? 'HEAD',
+            state: req.prNumber ? 'OPEN' : 'LOCAL',
+            additions: 0,
+            deletions: 0,
+            changedFiles: 0,
+            updatedAt: new Date().toISOString()
+          };
 
       initialRun = {
         id: runId,
@@ -671,28 +701,37 @@ export class ReviewPipelineManager extends EventEmitter {
     };
 
     try {
-      // ── Stage 1: Fetch PR / Local Diff ───────────────────────────────────
+      // ── Stage 1: Fetch PR / Local Diff / Working Tree Diff ───────────────
       this.emitProgress({
         runId,
         stage: 'fetching-pr',
         percent: 5,
-        message: req.prNumber
-          ? `Fetching GitHub PR #${req.prNumber} diff...`
-          : `Fetching git diff (${req.baseRef ?? 'base'}..${req.headRef ?? 'HEAD'})...`,
+        message: req.workingTreeMode
+          ? `Fetching local working tree diff (${req.workingTreeMode})...`
+          : req.prNumber
+            ? `Fetching GitHub PR #${req.prNumber} diff...`
+            : `Fetching git diff (${req.baseRef ?? 'base'}..${req.headRef ?? 'HEAD'})...`,
         timestamp: new Date().toISOString()
       });
 
-      const prNumber = req.prNumber ?? run.pr.number;
-      const ghCommentsPromise = prNumber
-        ? fetchGitHubPrComments(repoPath, prNumber).catch(() => [])
-        : Promise.resolve(undefined);
+      const isWorkingTree = Boolean(req.workingTreeMode);
+      const prNumber = isWorkingTree ? undefined : (req.prNumber ?? run.pr.number);
+      const ghCommentsPromise =
+        !isWorkingTree && prNumber
+          ? fetchGitHubPrComments(repoPath, prNumber).catch(() => [])
+          : Promise.resolve(undefined);
 
       const [{ pr, rawDiff }, repoName] = await Promise.all([
-        fetchPrDiff(repoPath, {
-          prNumber,
-          baseRef: req.baseRef ?? (prNumber ? undefined : run.pr.baseRef),
-          headRef: req.headRef ?? (prNumber ? undefined : run.pr.headRef)
-        }),
+        req.workingTreeMode
+          ? fetchWorkingTreeDiff(repoPath, req.workingTreeMode).then(({ pr: wtPr, diffText }) => ({
+              pr: wtPr,
+              rawDiff: diffText
+            }))
+          : fetchPrDiff(repoPath, {
+              prNumber,
+              baseRef: req.baseRef ?? (prNumber ? undefined : run.pr.baseRef),
+              headRef: req.headRef ?? (prNumber ? undefined : run.pr.headRef)
+            }),
         getRepoName(repoPath).catch(() => path.basename(repoPath))
       ]);
       checkCancelled();
@@ -702,17 +741,20 @@ export class ReviewPipelineManager extends EventEmitter {
         run.repoName = repoName;
       }
 
-      // ── Stage 2: Parse Unified Diff ──────────────────────────────────────
+      // ── Stage 2: Parse Unified Diff & Semantic Diff Analysis ─────────────
       this.emitProgress({
         runId,
         stage: 'parsing-diff',
         percent: 15,
-        message: 'Parsing unified diff and collapsing noise files...',
+        message: 'Parsing unified diff, detecting moved code blocks & collapsing noise files...',
         timestamp: new Date().toISOString()
       });
 
       const parsedFiles = parseUnifiedDiff(rawDiff, repoPath);
       const filesByPath = new Map(parsedFiles.map((f) => [f.path, f]));
+      // Shared TypeScript AST cache across Semantic Diff, Blast Radius, AST Rules, Hygiene, Duplicates & Drift
+      const sourceFileCache = new Map<string, ts.SourceFile>();
+      await analyzeSemanticDiff(parsedFiles, repoPath, pr.baseRef, sourceFileCache);
       checkCancelled();
 
       // ── Stage 3: Scan or Load Cached Repo DNA ────────────────────────────
@@ -726,7 +768,9 @@ export class ReviewPipelineManager extends EventEmitter {
 
       const [dna, headCommitSha] = await Promise.all([
         this.getOrScanRepoDNA(repoPath),
-        getHeadCommitSha(repoPath, pr.headRef).catch(() => undefined)
+        getHeadCommitSha(repoPath, pr.source === 'working-tree' ? 'HEAD' : pr.headRef).catch(
+          () => undefined
+        )
       ]);
       checkCancelled();
 
@@ -741,9 +785,6 @@ export class ReviewPipelineManager extends EventEmitter {
         ).length,
         goldenPatterns: dna.goldenPatterns
       };
-
-      // Shared TypeScript AST cache across Blast Radius, AST Rules, Duplicates & Consistency Drift
-      const sourceFileCache = new Map<string, ts.SourceFile>();
 
       // Group into Angular Triplets + Blast Radius (async git grep) + Compiler Ground-Truth
       const { units, clusters } = groupIntoAngularUnits(parsedFiles);
@@ -760,9 +801,12 @@ export class ReviewPipelineManager extends EventEmitter {
 
       const [compilerCheck, githubComments] = await Promise.all([
         runCompilerCheck(repoPath, units),
-        ghCommentsPromise
+        pr.source === 'working-tree' ? Promise.resolve(undefined) : ghCommentsPromise
       ]);
       checkCancelled();
+
+      // Recompute Guided Reading Order now that real Blast Radius callers & compiler checks are attached
+      assignReadingOrder(units);
 
       run.compilerCheck = compilerCheck;
       if (githubComments !== undefined) {
@@ -775,12 +819,12 @@ export class ReviewPipelineManager extends EventEmitter {
       const suppressions = loadSuppressions(repoPath);
       const reviewableUnitCount = units.filter((u) => u.riskTier !== 'noise').length;
 
-      // ── Stage 4: Deterministic Angular AST & Structure Rules ─────────────
+      // ── Stage 4: Deterministic Angular AST, ast-grep & Hygiene Rules ─────
       this.emitProgress({
         runId,
         stage: 'running-ast',
         percent: 42,
-        message: `Running 100%-precision Angular AST & structure rules on ${reviewableUnitCount} reviewable units...`,
+        message: `Running Angular AST, native ast-grep & code hygiene checks on ${reviewableUnitCount} reviewable units...`,
         timestamp: new Date().toISOString()
       });
 
@@ -793,6 +837,10 @@ export class ReviewPipelineManager extends EventEmitter {
         sourceFileCache,
         repoPath
       );
+      const [astGrepFindings, hygieneFindings] = await Promise.all([
+        runAstGrepRules(parsedFiles, rules, runId, unitByFile),
+        runHygieneAnalysis(parsedFiles, dna, rules, runId, unitByFile, repoPath, sourceFileCache)
+      ]);
       checkCancelled();
 
       // ── Stage 5: Duplicate Asset Detection against Repo DNA ──────────────
@@ -801,7 +849,7 @@ export class ReviewPipelineManager extends EventEmitter {
         stage: 'checking-duplicates',
         percent: 52,
         message: `Checking PR symbols against ${dna.assets.length} Repo DNA assets...`,
-        findingsSoFar: astFindings.length,
+        findingsSoFar: astFindings.length + astGrepFindings.length + hygieneFindings.length,
         timestamp: new Date().toISOString()
       });
 
@@ -823,7 +871,11 @@ export class ReviewPipelineManager extends EventEmitter {
         stage: 'checking-consistency',
         percent: 62,
         message: 'Analyzing Intra-PR & Repo Golden Pattern consistency drift...',
-        findingsSoFar: astFindings.length + duplicateFindings.length,
+        findingsSoFar:
+          astFindings.length +
+          astGrepFindings.length +
+          hygieneFindings.length +
+          duplicateFindings.length,
         timestamp: new Date().toISOString()
       });
 
@@ -843,7 +895,13 @@ export class ReviewPipelineManager extends EventEmitter {
 
       const deterministicRawFindings = applySuppressions(
         stripInlineIgnoredFindings(
-          deduplicateFindings([...astFindings, ...duplicateFindings, ...consistencyFindings]),
+          deduplicateFindings([
+            ...astFindings,
+            ...astGrepFindings,
+            ...hygieneFindings,
+            ...duplicateFindings,
+            ...consistencyFindings
+          ]),
           filesByPath
         ),
         suppressions
@@ -965,6 +1023,8 @@ export class ReviewPipelineManager extends EventEmitter {
           timestamp: new Date().toISOString()
         });
 
+        const repoGuidelines = await readCombinedRepoGuidelines(repoPath, 3500).catch(() => '');
+
         const aiResult = await runAiBatches({
           runId,
           repoPath,
@@ -979,6 +1039,7 @@ export class ReviewPipelineManager extends EventEmitter {
           smartScope: req.smartScope ?? true,
           existingCheckpoints: resumeCheckpoints,
           suppressions,
+          repoGuidelines: repoGuidelines || undefined,
           db: this.db,
           signal,
           onProgress: (info) => {

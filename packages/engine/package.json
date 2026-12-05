@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@angular/compiler": "^19.2.0",
+    "@ast-grep/napi": "^0.51.3",
     "@prism/shared": "workspace:*",
     "minimatch": "^10.0.1",
     "typescript": "^5.8.3"

@@ -17,7 +17,7 @@ export interface DemoRepoResult {
 
 const BASE_BRANCH = 'main';
 const HEAD_BRANCH = 'feature/mega-checkout-and-crm';
-const FIXTURE_VERSION = 'v2-wave2-tsconfig-rxjs';
+const FIXTURE_VERSION = 'v3-wave3-7features-showcase-r2';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -245,6 +245,33 @@ Synthetic enterprise Angular 19 repository used by PrismReview to benchmark:
 - Multi-session AI consistency drift (inject vs constructor, signals vs BehaviorSubject, @if/@for vs *ngIf/*ngFor)
 - Deterministic Angular AST checks (OnPush, RxJS leaks, nested subscribe, XSS innerHTML, direct HttpClient)
 - Cross-feature boundary & Blast Radius detection
+`,
+  );
+
+  writeRepoFile(
+    repoRoot,
+    'CLAUDE.md',
+    `# Acme Commerce & CRM — Engineering Guidelines
+
+## Angular & TypeScript Rules
+- Always inject \`BaseApiService\` instead of calling \`HttpClient\` directly inside feature components.
+- Never store authentication tokens or secrets using \`localStorage.setItem\`; use HttpOnly cookies or \`TokenStorageService\`.
+- Must declare \`changeDetection: ChangeDetectionStrategy.OnPush\` on every standalone Angular component.
+- Never write to Angular signals via \`.set()\` or \`.update()\` inside \`effect()\`; prefer \`computed()\` for derived state.
+- Always use \`takeUntilDestroyed(this.destroyRef)\` when subscribing to Observables inside components.
+`,
+  );
+
+  writeRepoFile(
+    repoRoot,
+    'REVIEW.md',
+    `# Pull Request Review Standards
+
+## Mandatory Review Checklist
+- Always reuse shared constants from \`src/app/shared/constants/\` instead of redefining duplicate lookup objects inside feature folders.
+- Never leave unused orphan exports or circular runtime imports between feature services.
+- Avoid calling calculation methods directly inside Angular HTML templates; prefer Pure Pipes or \`computed()\` signals.
+- Must protect every \`admin/*\` route with both \`authGuard\` and \`adminGuard\` in route definitions.
 `,
   );
 
@@ -638,13 +665,18 @@ export class BaseApiService {
   private readonly http = inject(HttpClient);
   private readonly apiRoot = '/api/v1';
 
-  get<T>(endpoint: string, params?: Record<string, string | number>): Observable<T> {
+  private buildQueryParams(params?: Record<string, string | number>): HttpParams {
     let httpParams = new HttpParams();
     if (params) {
       for (const [key, value] of Object.entries(params)) {
         httpParams = httpParams.set(key, String(value));
       }
     }
+    return httpParams;
+  }
+
+  get<T>(endpoint: string, params?: Record<string, string | number>): Observable<T> {
+    const httpParams = this.buildQueryParams(params);
     return this.http.get<T>(\`\${this.apiRoot}\${endpoint}\`, { params: httpParams });
   }
 
@@ -1076,6 +1108,7 @@ function buildMessyCrmComponentTriplet(
     hasNestedSubscribe?: boolean;
     hasInnerHtmlXss?: boolean;
     hasTsIgnore?: boolean;
+    hasEffectSignalWrite?: boolean;
   },
 ): void {
   const className = `${toPascalCase(kebabName)}Component`;
@@ -1102,9 +1135,21 @@ function buildMessyCrmComponentTriplet(
     ? `    // @ts-ignore quick hotfix for legacy crm payload shape\n`
     : '';
 
+  const coreImports = opts.hasEffectSignalWrite
+    ? `import { Component, OnInit, effect, signal } from '@angular/core';`
+    : `import { Component, OnInit } from '@angular/core';`;
+
+  const totalCountDecl = opts.hasEffectSignalWrite
+    ? `  totalCount = signal<number>(0);`
+    : `  totalCount = 0;`;
+
+  const totalCountUpdate = opts.hasEffectSignalWrite
+    ? `      effect(() => { this.totalCount.set(rows.length); });`
+    : `      this.totalCount = rows.length;`;
+
   const ts = `import { CommonModule } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
-import { Component, OnInit } from '@angular/core';
+${coreImports}
 import { Router } from '@angular/router';
 import { BehaviorSubject } from 'rxjs';
 
@@ -1119,7 +1164,7 @@ export class ${className} implements OnInit {
   records$ = new BehaviorSubject<any[]>([]);
   selectedDetail: any = null;
   searchTerm: any = '';
-  totalCount = 0;
+${totalCountDecl}
 
   constructor(
     private http: HttpClient,
@@ -1128,7 +1173,7 @@ export class ${className} implements OnInit {
 
   ngOnInit(): void {
     this.records$.subscribe((rows) => {
-      this.totalCount = rows.length;
+${totalCountUpdate}
     });
 ${nestedBlock}
   }
@@ -1201,10 +1246,22 @@ function applySession2MessyCrm(repoRoot: string): void {
     hasNestedSubscribe?: boolean;
     hasInnerHtmlXss?: boolean;
     hasTsIgnore?: boolean;
+    hasEffectSignalWrite?: boolean;
   }> = [
-    { name: 'customer-table', apiPath: '/crm/customers', hasNestedSubscribe: true, hasTsIgnore: true },
+    {
+      name: 'customer-table',
+      apiPath: '/crm/customers',
+      hasNestedSubscribe: true,
+      hasTsIgnore: true,
+      hasEffectSignalWrite: true,
+    },
     { name: 'customer-detail-card', apiPath: '/crm/customers/detail', hasInnerHtmlXss: true },
-    { name: 'lead-pipeline', apiPath: '/crm/leads', hasNestedSubscribe: true },
+    {
+      name: 'lead-pipeline',
+      apiPath: '/crm/leads',
+      hasNestedSubscribe: true,
+      hasEffectSignalWrite: true,
+    },
     { name: 'deal-activity-log', apiPath: '/crm/deals/activities', hasInnerHtmlXss: true, hasTsIgnore: true },
     { name: 'crm-role-badge', apiPath: '/crm/roles' },
     { name: 'campaign-metrics', apiPath: '/crm/campaigns' },
@@ -1334,6 +1391,17 @@ export function checkIsExpired(isoDate: string): boolean {
 `,
   );
 
+  // 3.5b Newly added helper file with a genuine orphan export (Triggers hygiene-unused-export!)
+  writeRepoFile(
+    repoRoot,
+    'src/app/core/utils/crm-score.helper.ts',
+    `// Orphan export left behind after AI refactoring — never imported anywhere in the repo
+export function legacyUnusedCrmScore(raw: number): number {
+  return raw * 2;
+}
+`,
+  );
+
   // 3.6 Model file misplaced inside components/ instead of models/
   writeRepoFile(
     repoRoot,
@@ -1383,17 +1451,21 @@ export class CrmCheckoutBridgeService {
 `,
   );
 
-  // 3.9 Security issue: localStorage auth_token + cross-feature import + direct HttpClient
+  // 3.9 Security issue: localStorage auth_token + cross-feature import + direct HttpClient + circular dep with CrmExportService
   writeRepoFile(
     repoRoot,
     'src/app/features/crm/services/crm-sync.service.ts',
     `import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { formatVndCurrency } from '../../checkout/utils/money-helper';
+import { CrmExportService } from './crm-export.service';
 
 @Injectable({ providedIn: 'root' })
 export class CrmSyncService {
-  constructor(private http: HttpClient) {}
+  constructor(
+    private http: HttpClient,
+    private exportService: CrmExportService,
+  ) {}
 
   saveSessionCredentials(token: string, refreshToken: string): void {
     localStorage.setItem('auth_token', token);
@@ -1410,27 +1482,37 @@ export class CrmSyncService {
       )
       .subscribe((res: any) => {
         console.log('Synced ledger:', formatVndCurrency(res?.balanceVnd ?? 0));
+        if (res?.autoExport) {
+          this.exportService.exportCartSnapshot([]);
+        }
       });
   }
 }
 `,
   );
 
-  // 3.10 Second CRM service with cross-feature model import + unsubscribed subscribe
+  // 3.10 Second CRM service with cross-feature model import + unsubscribed subscribe + circular dep with CrmSyncService
   writeRepoFile(
     repoRoot,
     'src/app/features/crm/services/crm-export.service.ts',
     `import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { CartLineDraft } from '../../checkout/components/cart-summary/cart-item.model';
+import { CrmSyncService } from './crm-sync.service';
 
 @Injectable({ providedIn: 'root' })
 export class CrmExportService {
-  constructor(private http: HttpClient) {}
+  constructor(
+    private http: HttpClient,
+    private syncService: CrmSyncService,
+  ) {}
 
   exportCartSnapshot(items: CartLineDraft[]): void {
     this.http.post<any>('/api/v1/crm/export-csv', { items }).subscribe((resp: any) => {
       console.log('Export job created:', resp);
+      if (resp?.customerId) {
+        this.syncService.syncCustomerLedger(resp.customerId);
+      }
     });
   }
 }
@@ -1598,7 +1680,7 @@ export interface CrmDeal {
 `,
   );
 
-  // 3.17 MODIFIED BaseApiService — BREAKING SIGNATURE CHANGE on getPaged (Triggers Blast Radius!)
+  // 3.17 MODIFIED BaseApiService — BREAKING SIGNATURE CHANGE on getPaged (Blast Radius) + Relocated buildQueryParams (Semantic Diff movedBlocks!)
   writeRepoFile(
     repoRoot,
     'src/app/core/services/base-api.service.ts',
@@ -1621,12 +1703,7 @@ export class BaseApiService {
   private readonly apiRoot = '/api/v1';
 
   get<T>(endpoint: string, params?: Record<string, string | number>): Observable<T> {
-    let httpParams = new HttpParams();
-    if (params) {
-      for (const [key, value] of Object.entries(params)) {
-        httpParams = httpParams.set(key, String(value));
-      }
-    }
+    const httpParams = this.buildQueryParams(params);
     return this.http.get<T>(\`\${this.apiRoot}\${endpoint}\`, { params: httpParams });
   }
 
@@ -1659,6 +1736,16 @@ export class BaseApiService {
 
   delete<T>(endpoint: string): Observable<T> {
     return this.http.delete<T>(\`\${this.apiRoot}\${endpoint}\`);
+  }
+
+  private buildQueryParams(params?: Record<string, string | number>): HttpParams {
+    let httpParams = new HttpParams();
+    if (params) {
+      for (const [key, value] of Object.entries(params)) {
+        httpParams = httpParams.set(key, String(value));
+      }
+    }
+    return httpParams;
   }
 }
 `,

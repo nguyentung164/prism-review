@@ -3,6 +3,7 @@ import type {
   AngularUnit,
   FeatureCluster,
   ParsedFileDiff,
+  ReadingChapterId,
   RiskTier,
 } from '@prism/shared';
 
@@ -13,6 +14,128 @@ const RISK_ORDER: Record<RiskTier, number> = {
   low: 1,
   noise: 0,
 };
+
+const CHAPTER_WEIGHT: Record<ReadingChapterId, number> = {
+  contracts: 100,
+  'core-services': 200,
+  'routing-auth': 300,
+  'ui-components': 400,
+  'config-tests': 500,
+};
+
+const CONTRACTS_PATH_RE = /(constants?|models?|types?|interfaces?|enums?|dtos?)\//i;
+const CORE_SERVICES_PATH_RE =
+  /(core\/|shared\/(services|utils|helpers|pipes|directives)\/|services\/|stores?\/|state\/)/i;
+const ROUTING_AUTH_PATH_RE = /(routes?|routing|guard|interceptor|auth)\./i;
+const UI_COMPONENT_FILE_RE = /(\.component\.|\.directive\.|\.pipe\.|\.(html|scss|sass|css|less)$)/i;
+const TEST_FILE_RE = /\.(spec|test)\.[a-z0-9]+$/i;
+
+function isTestOnlyUnit(unit: AngularUnit): boolean {
+  if (unit.files.length > 0) {
+    return unit.files.every((f) => f.role === 'spec' || TEST_FILE_RE.test(f.path));
+  }
+  return TEST_FILE_RE.test(unit.basePath);
+}
+
+function countExternalBlastRadius(unit: AngularUnit): number {
+  if (!unit.blastRadius || unit.blastRadius.length === 0) return 0;
+  let count = 0;
+  for (const caller of unit.blastRadius) {
+    if (!caller.inPr) count++;
+  }
+  return count;
+}
+
+export function classifyReadingChapter(unit: AngularUnit): ReadingChapterId {
+  if (
+    unit.riskTier === 'noise' ||
+    (unit.files.length > 0 && unit.files.every((f) => f.isNoise)) ||
+    unit.kind === 'config' ||
+    unit.kind === 'i18n' ||
+    isTestOnlyUnit(unit)
+  ) {
+    return 'config-tests';
+  }
+
+  if (unit.kind === 'constant-file' || unit.kind === 'model-file') {
+    return 'contracts';
+  }
+  if (unit.kind === 'service') {
+    return 'core-services';
+  }
+  if (unit.kind === 'routing-auth') {
+    return 'routing-auth';
+  }
+  if (unit.kind === 'component-triplet') {
+    return 'ui-components';
+  }
+
+  const normalizedPaths = [
+    unit.basePath.replace(/\\/g, '/'),
+    ...unit.files.map((f) => f.path.replace(/\\/g, '/')),
+  ];
+
+  if (normalizedPaths.some((p) => CONTRACTS_PATH_RE.test(p))) {
+    return 'contracts';
+  }
+  if (normalizedPaths.some((p) => CORE_SERVICES_PATH_RE.test(p))) {
+    return 'core-services';
+  }
+  if (normalizedPaths.some((p) => ROUTING_AUTH_PATH_RE.test(p))) {
+    return 'routing-auth';
+  }
+  if (
+    normalizedPaths.some((p) => UI_COMPONENT_FILE_RE.test(p)) ||
+    unit.files.some(
+      (f) =>
+        f.role === 'component-ts' ||
+        f.role === 'component-html' ||
+        f.role === 'component-scss' ||
+        f.role === 'directive' ||
+        f.role === 'pipe',
+    )
+  ) {
+    return 'ui-components';
+  }
+
+  return 'config-tests';
+}
+
+export function assignReadingOrder(units: AngularUnit[]): void {
+  const reviewable: AngularUnit[] = [];
+
+  for (const unit of units) {
+    unit.readingChapter = classifyReadingChapter(unit);
+    if (unit.riskTier === 'noise') {
+      unit.readingOrder = undefined;
+    } else {
+      reviewable.push(unit);
+    }
+  }
+
+  reviewable.sort((a, b) => {
+    const aWeight = CHAPTER_WEIGHT[a.readingChapter ?? 'config-tests'];
+    const bWeight = CHAPTER_WEIGHT[b.readingChapter ?? 'config-tests'];
+    if (aWeight !== bWeight) return aWeight - bWeight;
+
+    const aBlast = countExternalBlastRadius(a);
+    const bBlast = countExternalBlastRadius(b);
+    if (aBlast !== bBlast) return bBlast - aBlast;
+
+    if (a.riskScore !== b.riskScore) return b.riskScore - a.riskScore;
+    if (a.totalAdditions !== b.totalAdditions) return b.totalAdditions - a.totalAdditions;
+
+    return (
+      a.name.localeCompare(b.name) ||
+      a.basePath.localeCompare(b.basePath) ||
+      a.id.localeCompare(b.id)
+    );
+  });
+
+  for (let i = 0; i < reviewable.length; i++) {
+    reviewable[i].readingOrder = i + 1;
+  }
+}
 
 function toPascalCase(str: string): string {
   return str
@@ -346,6 +469,9 @@ export function groupIntoAngularUnits(files: ParsedFileDiff[]): {
 
   // Sort units by riskScore desc, then name asc
   units.sort((a, b) => b.riskScore - a.riskScore || a.name.localeCompare(b.name));
+
+  // Classify every unit into its architectural chapter and assign sequential readingOrder (1..N)
+  assignReadingOrder(units);
 
   // Build FeatureCluster summary
   const clusterMap = new Map<string, AngularUnit[]>();

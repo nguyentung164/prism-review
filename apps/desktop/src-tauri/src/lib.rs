@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Manager, RunEvent};
 
 const ENGINE_HOST: &str = "127.0.0.1";
@@ -15,9 +15,187 @@ struct EngineProcessState {
     child: Mutex<Option<Child>>,
 }
 
+struct LaunchArgsState {
+    initial_target: Mutex<Option<serde_json::Value>>,
+}
+
 #[tauri::command]
 fn get_engine_url() -> String {
     ENGINE_URL.to_string()
+}
+
+#[tauri::command]
+fn take_launch_args(state: tauri::State<'_, LaunchArgsState>) -> Option<serde_json::Value> {
+    state.initial_target.lock().ok().and_then(|mut guard| guard.take())
+}
+
+fn normalize_working_tree_mode(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "staged" => Some("staged".to_string()),
+        "unstaged" => Some("unstaged".to_string()),
+        "all" | "true" | "1" | "yes" => Some("all".to_string()),
+        _ => None,
+    }
+}
+
+fn current_iso_timestamp() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant civil-from-days algorithm (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, m, d, hour, minute, second, millis
+    )
+}
+
+fn parse_initial_launch_args() -> Option<serde_json::Value> {
+    let mut repo_path: Option<String> = env::var("PRISM_LAUNCH_REPO")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut pr_number: Option<u64> = env::var("PRISM_LAUNCH_PR")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let mut working_tree_mode: Option<String> = env::var("PRISM_LAUNCH_WORKING_TREE")
+        .ok()
+        .and_then(|s| normalize_working_tree_mode(&s));
+    let mut base_ref: Option<String> = env::var("PRISM_LAUNCH_BASE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut head_ref: Option<String> = env::var("PRISM_LAUNCH_HEAD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(val) = arg.strip_prefix("--repo=") {
+            if !val.trim().is_empty() {
+                repo_path = Some(val.trim().to_string());
+            }
+        } else if arg == "--repo" {
+            if let Some(next) = args.get(i + 1) {
+                if !next.starts_with("--") && !next.trim().is_empty() {
+                    repo_path = Some(next.trim().to_string());
+                    i += 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--pr=") {
+            if let Ok(num) = val.trim().parse::<u64>() {
+                pr_number = Some(num);
+            }
+        } else if arg == "--pr" {
+            if let Some(next) = args.get(i + 1) {
+                if let Ok(num) = next.trim().parse::<u64>() {
+                    pr_number = Some(num);
+                    i += 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--working-tree=") {
+            if let Some(mode) = normalize_working_tree_mode(val) {
+                working_tree_mode = Some(mode);
+            }
+        } else if arg == "--working-tree" {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(mode) = normalize_working_tree_mode(next) {
+                    working_tree_mode = Some(mode);
+                    i += 1;
+                } else {
+                    working_tree_mode = Some("all".to_string());
+                }
+            } else {
+                working_tree_mode = Some("all".to_string());
+            }
+        } else if arg == "--staged" {
+            working_tree_mode = Some("staged".to_string());
+        } else if arg == "--unstaged" {
+            working_tree_mode = Some("unstaged".to_string());
+        } else if let Some(val) = arg.strip_prefix("--base=") {
+            if !val.trim().is_empty() {
+                base_ref = Some(val.trim().to_string());
+            }
+        } else if arg == "--base" {
+            if let Some(next) = args.get(i + 1) {
+                if !next.starts_with("--") && !next.trim().is_empty() {
+                    base_ref = Some(next.trim().to_string());
+                    i += 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--head=") {
+            if !val.trim().is_empty() {
+                head_ref = Some(val.trim().to_string());
+            }
+        } else if arg == "--head" {
+            if let Some(next) = args.get(i + 1) {
+                if !next.starts_with("--") && !next.trim().is_empty() {
+                    head_ref = Some(next.trim().to_string());
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let has_any = repo_path.is_some()
+        || pr_number.is_some()
+        || working_tree_mode.is_some()
+        || base_ref.is_some()
+        || head_ref.is_some();
+
+    if !has_any {
+        return None;
+    }
+
+    let resolved_repo = repo_path.or_else(|| {
+        env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    })?;
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("repoPath".to_string(), serde_json::Value::String(resolved_repo));
+    if let Some(pr) = pr_number {
+        obj.insert("prNumber".to_string(), serde_json::Value::Number(pr.into()));
+    }
+    if let Some(mode) = working_tree_mode {
+        obj.insert("workingTreeMode".to_string(), serde_json::Value::String(mode));
+    }
+    if let Some(base) = base_ref {
+        obj.insert("baseRef".to_string(), serde_json::Value::String(base));
+    }
+    if let Some(head) = head_ref {
+        obj.insert("headRef".to_string(), serde_json::Value::String(head));
+    }
+    obj.insert(
+        "createdAt".to_string(),
+        serde_json::Value::String(current_iso_timestamp()),
+    );
+
+    Some(serde_json::Value::Object(obj))
 }
 
 fn is_engine_reachable() -> bool {
@@ -210,13 +388,18 @@ fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let initial_launch_target = parse_initial_launch_args();
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(EngineProcessState {
             child: Mutex::new(None),
         })
-        .invoke_handler(tauri::generate_handler![get_engine_url])
+        .manage(LaunchArgsState {
+            initial_target: Mutex::new(initial_launch_target),
+        })
+        .invoke_handler(tauri::generate_handler![get_engine_url, take_launch_args])
         .setup(|app| {
             if !is_engine_reachable() {
                 if let Some(child) = spawn_engine_server(app) {

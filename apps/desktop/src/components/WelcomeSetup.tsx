@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -7,10 +7,13 @@ import {
   Copy,
   Cpu,
   Dna,
+  ExternalLink,
+  FileDiff,
   FolderOpen,
   GitBranch,
   GitPullRequest,
   History,
+  Inbox,
   Loader2,
   Play,
   RefreshCw,
@@ -24,12 +27,17 @@ import {
 } from 'lucide-react';
 import type {
   EnvironmentStatus,
+  InboxPrItem,
+  InboxResponse,
   PrSummary,
   ReviewProvider,
-  ReviewRun
+  ReviewRun,
+  WorkingTreeMode
 } from '@prism/shared';
 import {
+  apiClient,
   ENGINE_URL,
+  openExternalUrl,
   pickDirectoryNative,
   type RepoInfoResponse
 } from '../api/client';
@@ -63,6 +71,8 @@ interface WelcomeSetupProps {
     headRef?: string;
     provider: ReviewProvider;
   }) => void;
+  onStartWorkingTreeReview?: (repoPath: string, mode: WorkingTreeMode) => void;
+  onStartInboxPrReview?: (item: InboxPrItem) => void;
   onOpenRun: (runId: string) => void;
   onResumeRun: (run: ReviewRun) => void;
   onDeleteRun: (runId: string) => void;
@@ -73,7 +83,7 @@ interface WelcomeSetupProps {
 const LAUNCHPAD_PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
 
 const CLI_SETUP_COMMANDS: Record<
-  'gh' | 'claude' | 'codex',
+  'gh' | 'claude' | 'codex' | 'prism-cli',
   { title: string; command: string; note: string }
 > = {
   gh: {
@@ -90,7 +100,18 @@ const CLI_SETUP_COMMANDS: Record<
     title: 'Cài đặt OpenAI Codex CLI (dùng gói ChatGPT/Codex Sub của bạn)',
     command: 'npm i -g @openai/codex',
     note: 'Chạy `codex` lần đầu để đăng nhập bằng tài khoản ChatGPT Plus/Pro.'
+  },
+  'prism-cli': {
+    title: 'Cài đặt Terminal CLI (prism .) & Skill Claude Code (/prism-review)',
+    command: 'node packages/engine/dist/cli.js install-cli',
+    note: 'Chạy từ thư mục PrismReview để cài lệnh `prism .`, `prism pr <số>` vào PATH và đăng ký skill `/prism-review` cho Claude Code.'
   }
+};
+
+const INBOX_ROLE_PRIORITY: Record<InboxPrItem['role'], number> = {
+  'review-requested': 0,
+  authored: 1,
+  'local-repo': 2
 };
 
 function sumRecordValues(obj?: Record<string, number>): number {
@@ -119,6 +140,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   recentRuns,
   onStartDemo,
   onStartPrReview,
+  onStartWorkingTreeReview,
+  onStartInboxPrReview,
   onOpenRun,
   onResumeRun,
   onDeleteRun,
@@ -127,18 +150,25 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 }) => {
   const [pathInput, setPathInput] = useState(repoPath);
   const [selectedPr, setSelectedPr] = useState<PrSummary | null>(null);
-  const [sourceTab, setSourceTab] = useState<'prs' | 'branches'>('prs');
+  const [sourceTab, setSourceTab] = useState<'prs' | 'branches' | 'working-tree'>('prs');
+  const [workingTreeMode, setWorkingTreeMode] = useState<WorkingTreeMode>('all');
   const [baseBranch, setBaseBranch] = useState('main');
   const [headBranch, setHeadBranch] = useState('');
   const [prSearch, setPrSearch] = useState('');
   const [runSearch, setRunSearch] = useState('');
   const [runScope, setRunScope] = useState<'all' | 'repo'>('all');
+  const [rightTab, setRightTab] = useState<'recent' | 'inbox'>('recent');
+  const [inboxData, setInboxData] = useState<InboxResponse | null>(null);
+  const [loadingInbox, setLoadingInbox] = useState(false);
+  const [inboxError, setInboxError] = useState<string | null>(null);
+  const [inboxSearch, setInboxSearch] = useState('');
   const [browseHint, setBrowseHint] = useState<string | null>(null);
-  const [setupPopover, setSetupPopover] = useState<'gh' | 'claude' | 'codex' | null>(null);
+  const [setupPopover, setSetupPopover] = useState<'gh' | 'claude' | 'codex' | 'prism-cli' | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const pathInputRef = useRef<HTMLInputElement | null>(null);
   const setupPopoverRef = useRef<HTMLDivElement | null>(null);
+  const inboxReqSeqRef = useRef(0);
 
   useEffect(() => {
     setPathInput(repoPath);
@@ -159,6 +189,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     if (!repoInfo) return;
     setSelectedPr(repoInfo.prs[0] ?? null);
     setPrSearch('');
+    setWorkingTreeMode('all');
     if (repoInfo.branches.length > 0) {
       const preferredBase =
         repoInfo.branches.find((b) => b === 'main' || b === 'master' || b === 'develop') ??
@@ -170,12 +201,63 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           : repoInfo.branches.find((b) => b !== preferredBase) ?? repoInfo.currentBranch ?? preferredBase
       );
     }
-    if (repoInfo.prs.length === 0 && repoInfo.branches.length > 0) {
-      setSourceTab('branches');
-    } else if (repoInfo.prs.length > 0) {
+    if (repoInfo.prs.length > 0) {
       setSourceTab('prs');
+    } else if ((repoInfo.workingTree?.totalFiles ?? 0) > 0) {
+      setSourceTab('working-tree');
+    } else if (repoInfo.branches.length > 0) {
+      setSourceTab('branches');
     }
   }, [repoInfo]);
+
+  const fetchInbox = useCallback(async () => {
+    if (engineOffline) return;
+    const seq = ++inboxReqSeqRef.current;
+    setLoadingInbox(true);
+    setInboxError(null);
+    try {
+      const uniquePaths = Array.from(
+        new Set([...(repoPath ? [repoPath] : []), ...recentRepos].filter(Boolean))
+      );
+      const res = await apiClient.getInbox(uniquePaths);
+      if (seq === inboxReqSeqRef.current) {
+        setInboxData(res);
+      }
+    } catch (err) {
+      if (seq === inboxReqSeqRef.current) {
+        setInboxError(
+          err instanceof Error ? err.message : 'Không thể tải danh sách PR Inbox từ Engine.'
+        );
+      }
+    } finally {
+      if (seq === inboxReqSeqRef.current) {
+        setLoadingInbox(false);
+      }
+    }
+  }, [engineOffline, recentRepos, repoPath]);
+
+  const handleSelectRightTab = (next: 'recent' | 'inbox') => {
+    setRightTab(next);
+    if (next === 'inbox') {
+      void fetchInbox();
+    }
+  };
+
+  const handleReviewInboxItem = (item: InboxPrItem) => {
+    if (onStartInboxPrReview) {
+      onStartInboxPrReview(item);
+      return;
+    }
+    if (item.localRepoPath) {
+      onStartPrReview({
+        repoPath: item.localRepoPath,
+        prNumber: item.number,
+        baseRef: item.baseRef,
+        headRef: item.headRef,
+        provider
+      });
+    }
+  };
 
   const handleBrowseFolder = async () => {
     setBrowseHint(null);
@@ -244,11 +326,46 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     });
   }, [recentRuns, runSearch, runScope, repoPath]);
 
+  const filteredInboxItems = useMemo(() => {
+    const items = inboxData?.items ?? [];
+    const sorted = [...items].sort((a, b) => {
+      const roleDiff = INBOX_ROLE_PRIORITY[a.role] - INBOX_ROLE_PRIORITY[b.role];
+      if (roleDiff !== 0) return roleDiff;
+      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+    });
+    const q = inboxSearch.trim().toLowerCase();
+    if (!q) return sorted;
+    return sorted.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        item.repoFullName.toLowerCase().includes(q) ||
+        item.author.toLowerCase().includes(q) ||
+        item.headRef.toLowerCase().includes(q) ||
+        `#${item.number}`.includes(q) ||
+        String(item.number).includes(q)
+    );
+  }, [inboxData, inboxSearch]);
+
+  const workingTree = repoInfo?.workingTree;
+  const workingTreeTotal = workingTree?.totalFiles ?? 0;
+  const workingTreeModeCount = useMemo(() => {
+    if (!workingTree) return 0;
+    if (workingTreeMode === 'staged') return workingTree.stagedFiles;
+    if (workingTreeMode === 'unstaged') {
+      return workingTree.unstagedFiles + workingTree.untrackedFiles;
+    }
+    return workingTree.totalFiles;
+  }, [workingTree, workingTreeMode]);
+
   const handleCopyCliCmd = async (cmd: string) => {
-    await navigator.clipboard.writeText(cmd);
-    setCopiedCmd(true);
-    onNotify('success', 'Đã copy lệnh cài đặt vào Clipboard');
-    window.setTimeout(() => setCopiedCmd(false), 1800);
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCmd(true);
+      onNotify('success', 'Đã copy lệnh cài đặt vào Clipboard');
+      window.setTimeout(() => setCopiedCmd(false), 1800);
+    } catch {
+      onNotify('error', 'Không thể copy vào Clipboard', cmd);
+    }
   };
 
   return (
@@ -322,6 +439,19 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 ready={true}
               />
             )}
+            <button
+              type="button"
+              onClick={() => setSetupPopover((v) => (v === 'prism-cli' ? null : 'prism-cli'))}
+              title="Cài đặt Terminal CLI (prism .) & Skill Claude Code /prism-review"
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+                setupPopover === 'prism-cli'
+                  ? 'bg-violet-500/20 text-violet-700 dark:text-violet-200'
+                  : 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300'
+              }`}
+            >
+              <span className="font-bold opacity-80">&gt;_</span>
+              <span>CLI: prism .</span>
+            </button>
 
             {setupPopover && (
               <div className="prism-modal animate-fade-slide-up absolute top-10 z-40 w-[380px] max-w-[92vw] rounded-xl p-3.5 text-left">
@@ -529,11 +659,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               </div>
             )}
 
-            {/* Loaded Repo PRs & Branches */}
+            {/* Loaded Repo PRs, Branches & Working Tree */}
             {repoInfo ? (
               <div className="mt-4 flex flex-1 flex-col">
-                <div className="flex items-center justify-between pb-2.5">
-                  <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => setSourceTab('prs')}
@@ -560,6 +690,27 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     >
                       <GitBranch className="h-3.5 w-3.5" />
                       So sánh nhánh Local
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSourceTab('working-tree')}
+                      className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                        sourceTab === 'working-tree'
+                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      <FileDiff className="h-3.5 w-3.5" />
+                      Chưa commit
+                      <span
+                        className={`rounded-full px-1.5 font-mono text-[10px] tabular-nums ${
+                          workingTreeTotal > 0
+                            ? 'bg-amber-500/18 font-semibold text-amber-700 dark:text-amber-300'
+                            : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
+                        }`}
+                      >
+                        {workingTreeTotal}
+                      </span>
                     </button>
                   </div>
 
@@ -669,7 +820,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       để review trực tiếp từ Git!
                     </div>
                   )
-                ) : (
+                ) : sourceTab === 'branches' ? (
                   <div className="mt-3 grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] font-medium text-[var(--text-muted)]">
@@ -704,6 +855,122 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       </select>
                     </div>
                   </div>
+                ) : workingTreeTotal === 0 || !workingTree ? (
+                  <div className="mt-3 flex flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 px-4 py-7 text-center">
+                    <CheckCircle2 className="h-6 w-6 text-emerald-600/80 dark:text-emerald-400/80" />
+                    <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
+                      Working tree sạch — chưa có thay đổi local nào.
+                    </p>
+                    <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                      Mọi chỉnh sửa chưa commit trên nhánh{' '}
+                      <code className="font-mono text-[var(--text-secondary)]">
+                        {repoInfo.currentBranch}
+                      </code>{' '}
+                      sẽ hiện ngay tại đây để bạn review trước khi commit/push.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="mt-2 flex flex-col gap-3">
+                    {/* Breakdown chips */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums ${
+                            workingTree.stagedFiles > 0
+                              ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-muted)]'
+                          }`}
+                        >
+                          Staged ({workingTree.stagedFiles})
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums ${
+                            workingTree.unstagedFiles > 0
+                              ? 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
+                              : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-muted)]'
+                          }`}
+                        >
+                          Unstaged ({workingTree.unstagedFiles})
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums ${
+                            workingTree.untrackedFiles > 0
+                              ? 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
+                              : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-muted)]'
+                          }`}
+                        >
+                          Untracked ({workingTree.untrackedFiles})
+                        </span>
+                      </div>
+                      <span className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                        {repoInfo.currentBranch}
+                      </span>
+                    </div>
+
+                    {/* Sample changed files list */}
+                    {workingTree.sampleFiles.length > 0 && (
+                      <div className="max-h-36 overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/55 p-2.5">
+                        <div className="flex flex-col gap-1">
+                          {workingTree.sampleFiles.map((fp) => (
+                            <div
+                              key={fp}
+                              className="flex items-center gap-2 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
+                              title={fp}
+                            >
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500/80" />
+                              <span className="min-w-0 truncate">{fp}</span>
+                            </div>
+                          ))}
+                          {workingTree.totalFiles > workingTree.sampleFiles.length && (
+                            <div className="px-1.5 pt-1 text-[10.5px] text-[var(--text-muted)]">
+                              + {workingTree.totalFiles - workingTree.sampleFiles.length} file khác đang thay đổi...
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Segmented Working Tree Mode Picker */}
+                    <div className="flex flex-col gap-1.5">
+                      <div className="inline-flex flex-wrap items-center gap-1 self-start rounded-xl bg-[var(--bg-surface-2)]/80 p-1">
+                        {(
+                          [
+                            ['all', 'Tất cả chưa commit', workingTree.totalFiles],
+                            ['staged', 'Chỉ Staged', workingTree.stagedFiles],
+                            [
+                              'unstaged',
+                              'Chỉ Unstaged',
+                              workingTree.unstagedFiles + workingTree.untrackedFiles
+                            ]
+                          ] as const
+                        ).map(([mode, label, count]) => {
+                          const active = workingTreeMode === mode;
+                          return (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => setWorkingTreeMode(mode)}
+                              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                active
+                                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              <span>{label}</span>
+                              <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                                ({count})
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {workingTreeModeCount === 0 && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                          Không có thay đổi nào ở phạm vi này — hãy chọn “Tất cả chưa commit” hoặc stage file trước.
+                        </p>
+                      )}
+                    </div>
+                  </div>
                 )}
 
                 {/* Start Review Action Bar */}
@@ -714,39 +981,59 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       {PROVIDER_META[provider].label}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    disabled={
-                      starting ||
-                      (sourceTab === 'prs' ? !selectedPr : !baseBranch || !headBranch)
-                    }
-                    onClick={() => {
-                      if (sourceTab === 'prs' && selectedPr) {
-                        onStartPrReview({
-                          repoPath,
-                          prNumber: selectedPr.number,
-                          baseRef: selectedPr.baseRef,
-                          headRef: selectedPr.headRef,
-                          provider
-                        });
-                      } else {
-                        onStartPrReview({
-                          repoPath,
-                          baseRef: baseBranch,
-                          headRef: headBranch,
-                          provider
-                        });
+                  {sourceTab === 'working-tree' ? (
+                    <button
+                      type="button"
+                      disabled={starting || engineOffline || workingTreeModeCount === 0}
+                      onClick={() => {
+                        onStartWorkingTreeReview?.(repoPath, workingTreeMode);
+                      }}
+                      className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                    >
+                      {starting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FileDiff className="h-3.5 w-3.5" />
+                      )}
+                      <span>Review thay đổi chưa commit</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={
+                        starting ||
+                        engineOffline ||
+                        (sourceTab === 'prs' ? !selectedPr : !baseBranch || !headBranch)
                       }
-                    }}
-                    className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
-                  >
-                    {starting ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                    )}
-                    Bắt đầu Review
-                  </button>
+                      onClick={() => {
+                        if (sourceTab === 'prs' && selectedPr) {
+                          onStartPrReview({
+                            repoPath,
+                            prNumber: selectedPr.number,
+                            baseRef: selectedPr.baseRef,
+                            headRef: selectedPr.headRef,
+                            provider
+                          });
+                        } else {
+                          onStartPrReview({
+                            repoPath,
+                            baseRef: baseBranch,
+                            headRef: headBranch,
+                            provider
+                          });
+                        }
+                      }}
+                      className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                    >
+                      {starting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                      )}
+                      Bắt đầu Review
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -762,226 +1049,466 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             )}
           </section>
 
-          {/* Recent Runs History (5 cols) */}
+          {/* Recent Runs History & Multi-PR Inbox (5 cols) */}
           <section className="prism-card flex flex-col rounded-2xl p-5 lg:col-span-5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <History className="h-4 w-4 text-violet-700 dark:text-violet-300" />
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                  Phiên Review gần đây
-                </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
+                <button
+                  type="button"
+                  onClick={() => handleSelectRightTab('recent')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    rightTab === 'recent'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <History className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+                  <span>Phiên gần đây</span>
+                  <span className="rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
+                    {recentRuns.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectRightTab('inbox')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    rightTab === 'inbox'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Inbox className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
+                  <span>Inbox PR</span>
+                  {inboxData !== null && (
+                    <span
+                      className={`rounded-full px-1.5 font-mono text-[10px] tabular-nums ${
+                        inboxData.items.length > 0
+                          ? 'bg-violet-500/18 text-violet-700 dark:text-violet-300'
+                          : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {inboxData.items.length}
+                    </span>
+                  )}
+                </button>
               </div>
-              {repoPath ? (
-                <div className="inline-flex rounded-lg bg-[var(--bg-surface-2)] p-0.5 text-[10.5px]">
-                  <button
-                    type="button"
-                    onClick={() => setRunScope('all')}
-                    className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
-                      runScope === 'all'
-                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    Tất cả
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRunScope('repo')}
-                    className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
-                      runScope === 'repo'
-                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    Repo này
-                  </button>
-                </div>
+
+              {rightTab === 'recent' ? (
+                repoPath ? (
+                  <div className="inline-flex rounded-lg bg-[var(--bg-surface-2)] p-0.5 text-[10.5px]">
+                    <button
+                      type="button"
+                      onClick={() => setRunScope('all')}
+                      className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                        runScope === 'all'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      Tất cả
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRunScope('repo')}
+                      className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                        runScope === 'repo'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      Repo này
+                    </button>
+                  </div>
+                ) : null
               ) : (
-                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                  {recentRuns.length} phiên
-                </span>
+                <button
+                  type="button"
+                  disabled={loadingInbox || engineOffline}
+                  onClick={() => void fetchInbox()}
+                  title="Làm mới danh sách PR từ GitHub & repo local"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105 disabled:opacity-45"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingInbox ? 'animate-spin' : ''}`} />
+                </button>
               )}
             </div>
 
-            {recentRuns.length > 0 && (
-              <div className="relative mt-2.5">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-                <input
-                  type="text"
-                  value={runSearch}
-                  onChange={(e) => setRunSearch(e.target.value)}
-                  placeholder="Tìm lịch sử theo repo, #PR, tiêu đề..."
-                  className="w-full rounded-lg bg-[var(--bg-surface-2)]/75 py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
-                />
-                {runSearch.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setRunSearch('')}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
+            {rightTab === 'recent' ? (
+              <>
+                {recentRuns.length > 0 && (
+                  <div className="relative mt-2.5">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                    <input
+                      type="text"
+                      value={runSearch}
+                      onChange={(e) => setRunSearch(e.target.value)}
+                      placeholder="Tìm lịch sử theo repo, #PR, tiêu đề..."
+                      className="w-full rounded-lg bg-[var(--bg-surface-2)]/75 py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                    />
+                    {runSearch.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setRunSearch('')}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 )}
-              </div>
-            )}
 
-            {recentRuns.length === 0 ? (
-              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
-                <Sparkles className="h-6 w-6 text-[var(--text-muted)]/60" />
-                <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
-                  Chưa có lịch sử review
-                </p>
-                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                  Bấm nút chạy Demo ở trên để xem toàn bộ Cockpit hoạt động ngay lập tức.
-                </p>
-              </div>
-            ) : filteredRuns.length === 0 ? (
-              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
-                <p className="text-xs font-medium text-[var(--text-secondary)]">
-                  Không có phiên review khớp bộ lọc
-                </p>
-                {runScope === 'repo' && (
-                  <button
-                    type="button"
-                    onClick={() => setRunScope('all')}
-                    className="mt-1.5 text-[11px] font-medium text-violet-700 hover:underline dark:text-violet-300"
-                  >
-                    Xem tất cả repo ({recentRuns.length})
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="mt-3 flex max-h-[340px] flex-col gap-2 overflow-y-auto pr-1">
-                {filteredRuns.map((run) => {
-                  const score = run.summary?.healthScore ?? 0;
-                  const scoreMeta = healthScoreColor(score);
-                  const isPaused = run.status === 'paused-rate-limit';
-                  const totalFindings =
-                    run.findings.length ||
-                    sumRecordValues(run.summary?.countsBySeverity) ||
-                    sumRecordValues(run.summary?.countsByCategory) ||
-                    sumRecordValues(run.summary?.countsByDecision);
-                  const circumference = 2 * Math.PI * 14;
-                  const dashOffset = circumference * (1 - Math.max(0, Math.min(100, score)) / 100);
+                {recentRuns.length === 0 ? (
+                  <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
+                    <Sparkles className="h-6 w-6 text-[var(--text-muted)]/60" />
+                    <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
+                      Chưa có lịch sử review
+                    </p>
+                    <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                      Bấm nút chạy Demo ở trên để xem toàn bộ Cockpit hoạt động ngay lập tức.
+                    </p>
+                  </div>
+                ) : filteredRuns.length === 0 ? (
+                  <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
+                    <p className="text-xs font-medium text-[var(--text-secondary)]">
+                      Không có phiên review khớp bộ lọc
+                    </p>
+                    {runScope === 'repo' && (
+                      <button
+                        type="button"
+                        onClick={() => setRunScope('all')}
+                        className="mt-1.5 text-[11px] font-medium text-violet-700 hover:underline dark:text-violet-300"
+                      >
+                        Xem tất cả repo ({recentRuns.length})
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="mt-3 flex max-h-[340px] flex-col gap-2 overflow-y-auto pr-1">
+                    {filteredRuns.map((run) => {
+                      const score = run.summary?.healthScore ?? 0;
+                      const scoreMeta = healthScoreColor(score);
+                      const isPaused = run.status === 'paused-rate-limit';
+                      const totalFindings =
+                        run.findings.length ||
+                        sumRecordValues(run.summary?.countsBySeverity) ||
+                        sumRecordValues(run.summary?.countsByCategory) ||
+                        sumRecordValues(run.summary?.countsByDecision);
+                      const circumference = 2 * Math.PI * 14;
+                      const dashOffset = circumference * (1 - Math.max(0, Math.min(100, score)) / 100);
 
-                  return (
-                    <div
-                      key={run.id}
-                      onClick={() => onOpenRun(run.id)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          onOpenRun(run.id);
-                        }
-                      }}
-                      className="group flex cursor-pointer items-center gap-3 rounded-xl bg-[var(--bg-surface-2)]/55 p-3 transition-all hover:bg-[var(--bg-surface-2)]"
-                    >
-                      {/* Mini SVG Health Ring */}
-                      <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
-                        <svg className="h-9 w-9 -rotate-90" viewBox="0 0 36 36">
-                          <circle
-                            cx="18"
-                            cy="18"
-                            r="14"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="3"
-                            className="text-[var(--bg-surface)]"
-                          />
-                          <circle
-                            cx="18"
-                            cy="18"
-                            r="14"
-                            fill="none"
-                            stroke={scoreMeta.stroke}
-                            strokeWidth="3"
-                            strokeDasharray={circumference}
-                            strokeDashoffset={dashOffset}
-                            strokeLinecap="round"
-                          />
-                        </svg>
-                        <span className="absolute font-mono text-[10px] font-bold tabular-nums text-[var(--text-primary)]">
-                          {score}
-                        </span>
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                            {run.pr.number ? `#${run.pr.number} ` : ''}
-                            {run.pr.title}
-                          </span>
-                        </div>
-                        {/* Single-line metadata — zero orphan dot wrapping */}
-                        <div className="mt-1 flex flex-nowrap items-center gap-1 overflow-hidden text-[10px] text-[var(--text-muted)]">
-                          <span className="min-w-0 truncate font-mono" title={run.repoName}>
-                            {run.repoName}
-                          </span>
-                          <span className="shrink-0">·</span>
-                          <span className="shrink-0 whitespace-nowrap tabular-nums">
-                            {run.summary.totalFiles}f
-                          </span>
-                          <span className="shrink-0">·</span>
-                          <span className="shrink-0 whitespace-nowrap tabular-nums">
-                            {totalFindings} lỗi
-                          </span>
-                          <span className="shrink-0">·</span>
-                          <span className="shrink-0 whitespace-nowrap">
-                            {formatRelativeTime(run.startedAt)}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {isPaused ? (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onResumeRun(run);
-                            }}
-                            className="inline-flex items-center gap-1 rounded-lg bg-amber-500/16 px-2 py-1 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            Tiếp tục
-                          </button>
-                        ) : (
-                          <span
-                            className={`whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                              run.status === 'completed'
-                                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                                : run.status === 'running'
-                                  ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                                  : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
-                            }`}
-                          >
-                            {run.status === 'completed'
-                              ? 'Hoàn tất'
-                              : run.status === 'running'
-                                ? 'Đang chạy'
-                                : run.status === 'cancelled'
-                                  ? 'Đã hủy'
-                                  : 'Lỗi'}
-                          </span>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteRun(run.id);
+                      return (
+                        <div
+                          key={run.id}
+                          onClick={() => onOpenRun(run.id)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onOpenRun(run.id);
+                            }
                           }}
-                          title="Xóa phiên review khỏi lịch sử"
-                          className="rounded-lg p-1 text-[var(--text-muted)] opacity-0 transition-all hover:bg-rose-500/15 hover:text-rose-700 group-hover:opacity-100 focus:opacity-100 dark:hover:text-rose-300"
+                          className="group flex cursor-pointer items-center gap-3 rounded-xl bg-[var(--bg-surface-2)]/55 p-3 transition-all hover:bg-[var(--bg-surface-2)]"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                          {/* Mini SVG Health Gauge */}
+                          <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
+                            <svg className="h-9 w-9 -rotate-90" viewBox="0 0 36 36">
+                              <circle
+                                cx="18"
+                                cy="18"
+                                r="14"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="3"
+                                className="text-[var(--bg-surface)]"
+                              />
+                              <circle
+                                cx="18"
+                                cy="18"
+                                r="14"
+                                fill="none"
+                                stroke={scoreMeta.stroke}
+                                strokeWidth="3"
+                                strokeDasharray={circumference}
+                                strokeDashoffset={dashOffset}
+                                strokeLinecap="round"
+                              />
+                            </svg>
+                            <span className="absolute font-mono text-[10px] font-bold tabular-nums text-[var(--text-primary)]">
+                              {score}
+                            </span>
+                          </div>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                {run.pr.number ? `#${run.pr.number} ` : ''}
+                                {run.pr.title}
+                              </span>
+                            </div>
+                            {/* Single-line metadata — zero orphan dot wrapping */}
+                            <div className="mt-1 flex flex-nowrap items-center gap-1 overflow-hidden text-[10px] text-[var(--text-muted)]">
+                              <span className="min-w-0 truncate font-mono" title={run.repoName}>
+                                {run.repoName}
+                              </span>
+                              <span className="shrink-0">·</span>
+                              <span className="shrink-0 whitespace-nowrap tabular-nums">
+                                {run.summary.totalFiles}f
+                              </span>
+                              <span className="shrink-0">·</span>
+                              <span className="shrink-0 whitespace-nowrap tabular-nums">
+                                {totalFindings} lỗi
+                              </span>
+                              <span className="shrink-0">·</span>
+                              <span className="shrink-0 whitespace-nowrap">
+                                {formatRelativeTime(run.startedAt)}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {isPaused ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onResumeRun(run);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-amber-500/16 px-2 py-1 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Tiếp tục
+                              </button>
+                            ) : (
+                              <span
+                                className={`whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                  run.status === 'completed'
+                                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                    : run.status === 'running'
+                                      ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                                      : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                                }`}
+                              >
+                                {run.status === 'completed'
+                                  ? 'Hoàn tất'
+                                  : run.status === 'running'
+                                    ? 'Đang chạy'
+                                    : run.status === 'cancelled'
+                                      ? 'Đã hủy'
+                                      : 'Lỗi'}
+                              </span>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteRun(run.id);
+                              }}
+                              title="Xóa phiên review khỏi lịch sử"
+                              className="rounded-lg p-1 text-[var(--text-muted)] opacity-0 transition-all hover:bg-rose-500/15 hover:text-rose-700 group-hover:opacity-100 focus:opacity-100 dark:hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="mt-2.5 flex flex-1 flex-col">
+                {inboxData && inboxData.items.length > 0 && (
+                  <div className="relative mb-2.5">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                    <input
+                      type="text"
+                      value={inboxSearch}
+                      onChange={(e) => setInboxSearch(e.target.value)}
+                      placeholder="Lọc Inbox theo repo, #PR, tác giả..."
+                      className="w-full rounded-lg bg-[var(--bg-surface-2)]/75 py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                    />
+                    {inboxSearch.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setInboxSearch('')}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {inboxData && !inboxData.ghAuthenticated && (
+                  <div className="mb-2.5 flex items-center justify-between gap-2 rounded-xl bg-amber-500/12 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+                    <span>
+                      GitHub CLI (<code className="font-mono">gh</code>) chưa đăng nhập — đăng nhập để gom toàn bộ PR chờ bạn review.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSetupPopover('gh')}
+                      className="shrink-0 rounded-md bg-amber-500/20 px-2 py-0.5 text-[10.5px] font-semibold hover:bg-amber-500/30"
+                    >
+                      Hướng dẫn
+                    </button>
+                  </div>
+                )}
+
+                {(inboxError || inboxData?.error) && (
+                  <div className="mb-2.5 flex items-center justify-between gap-2 rounded-xl bg-rose-500/12 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
+                    <span className="min-w-0 flex-1">{inboxError || inboxData?.error}</span>
+                    <button
+                      type="button"
+                      onClick={() => void fetchInbox()}
+                      className="shrink-0 rounded-md bg-rose-500/18 px-2 py-0.5 text-[10.5px] font-semibold hover:bg-rose-500/28"
+                    >
+                      Thử lại
+                    </button>
+                  </div>
+                )}
+
+                {loadingInbox && !inboxData ? (
+                  <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
+                    <Loader2 className="h-5 w-5 animate-spin text-violet-600 dark:text-violet-400" />
+                    <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
+                      Đang gom Inbox PR từ GitHub &amp; các repo gần đây...
+                    </p>
+                  </div>
+                ) : filteredInboxItems.length === 0 ? (
+                  <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 p-6 text-center">
+                    <Inbox className="h-6 w-6 text-[var(--text-muted)]/60" />
+                    <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
+                      {inboxSearch.trim()
+                        ? `Không có PR nào khớp “${inboxSearch}”`
+                        : 'Inbox PR hiện đang trống'}
+                    </p>
+                    <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                      {inboxSearch.trim()
+                        ? 'Thử xóa từ khóa tìm kiếm để xem toàn bộ PR.'
+                        : 'Các PR chờ bạn review hoặc PR mở trên các repo gần đây sẽ xuất hiện tại đây.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex max-h-[340px] flex-col gap-2 overflow-y-auto pr-1">
+                    {filteredInboxItems.map((item) => {
+                      const ciMeta =
+                        item.ciStatus === 'passing'
+                          ? {
+                              label: '✓ CI xanh',
+                              cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                            }
+                          : item.ciStatus === 'failing'
+                            ? {
+                                label: '✕ CI lỗi',
+                                cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                              }
+                            : item.ciStatus === 'pending'
+                              ? {
+                                  label: '● Đang chạy',
+                                  cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                                }
+                              : null;
+
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex flex-col gap-2 rounded-xl bg-[var(--bg-surface-2)]/55 p-3 transition-all hover:bg-[var(--bg-surface-2)]"
+                        >
+                          {/* Top row: Role badge + Repo slug + #PR */}
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {item.role === 'review-requested' ? (
+                                <span className="shrink-0 rounded-full bg-violet-500/16 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                                  Chờ bạn review
+                                </span>
+                              ) : item.role === 'authored' ? (
+                                <span className="shrink-0 rounded-full bg-sky-500/14 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                  PR của bạn
+                                </span>
+                              ) : (
+                                <span className="shrink-0 rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                                  Repo local
+                                </span>
+                              )}
+                              {item.isDraft && (
+                                <span className="shrink-0 rounded-full bg-slate-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-600 dark:text-slate-300">
+                                  Draft
+                                </span>
+                              )}
+                              <span
+                                className="min-w-0 truncate font-mono text-[10.5px] text-[var(--text-muted)]"
+                                title={item.repoFullName}
+                              >
+                                {item.repoFullName}
+                              </span>
+                            </div>
+                            <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-violet-700 dark:text-violet-300">
+                              #{item.number}
+                            </span>
+                          </div>
+
+                          {/* Title */}
+                          <div
+                            className="truncate text-xs font-semibold text-[var(--text-primary)]"
+                            title={item.title}
+                          >
+                            {item.title}
+                          </div>
+
+                          {/* Bottom metadata + 1-click CTA */}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+                              <span className="truncate">@{item.author}</span>
+                              {ciMeta && (
+                                <span
+                                  className={`whitespace-nowrap rounded-full px-1.5 py-0 text-[10px] font-medium ${ciMeta.cls}`}
+                                >
+                                  {ciMeta.label}
+                                </span>
+                              )}
+                              <span className="whitespace-nowrap font-mono text-[10px] tabular-nums">
+                                <span className="text-emerald-700 dark:text-emerald-400">
+                                  +{item.additions}
+                                </span>{' '}
+                                <span className="text-rose-700 dark:text-rose-400">
+                                  -{item.deletions}
+                                </span>
+                                <span className="ml-1 text-[var(--text-secondary)]">
+                                  {item.changedFiles}f
+                                </span>
+                              </span>
+                            </div>
+
+                            {item.localRepoPath ? (
+                              <button
+                                type="button"
+                                disabled={starting || engineOffline}
+                                onClick={() => handleReviewInboxItem(item)}
+                                title={`Mở review trực tiếp từ ${item.localRepoPath}`}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-violet-500/16 px-2.5 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/26 disabled:opacity-45 dark:text-violet-300"
+                              >
+                                <span>Review ngay</span>
+                                <ArrowRight className="h-3 w-3" />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void openExternalUrl(item.url)}
+                                title="Repo chưa thêm trên máy — mở trên GitHub"
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
+                              >
+                                <span>Mở trên GitHub</span>
+                                <ExternalLink className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </section>

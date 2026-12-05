@@ -1,4 +1,5 @@
 import { execFile as execFileCb, spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -9,6 +10,8 @@ import type {
   GitHubPublishResult,
   GitHubReviewComment,
   PrSummary,
+  WorkingTreeMode,
+  WorkingTreeStatus,
 } from '@prism/shared';
 
 const execFile = promisify(execFileCb);
@@ -221,6 +224,88 @@ export async function getRepoName(repoPath: string): Promise<string> {
 
 const MAX_LOCAL_BRANCHES = 15;
 const LOCAL_BRANCH_CONCURRENCY = 6;
+const UNTRACKED_MAX_BYTES = 512 * 1024;
+const BINARY_CHECK_BYTES = 4096;
+const UNTRACKED_CONCURRENCY = 8;
+
+function stripGitQuotes(rawPath: string): string {
+  let cleaned = rawPath.trim();
+  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  return cleaned.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function normalizePorcelainPath(rawPath: string): string {
+  let cleaned = rawPath.trim();
+  const arrowIdx = cleaned.lastIndexOf(' -> ');
+  if (arrowIdx !== -1) {
+    cleaned = cleaned.slice(arrowIdx + 4).trim();
+  }
+  return stripGitQuotes(cleaned);
+}
+
+export async function getWorkingTreeStatus(repoPath: string): Promise<WorkingTreeStatus> {
+  try {
+    const res = await safeExec(
+      'git',
+      ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall'],
+      { cwd: repoPath, timeoutMs: 8000 },
+    );
+    if (!res.ok || !res.stdout) {
+      return {
+        hasChanges: false,
+        stagedFiles: 0,
+        unstagedFiles: 0,
+        untrackedFiles: 0,
+        totalFiles: 0,
+        sampleFiles: [],
+      };
+    }
+
+    let stagedFiles = 0;
+    let unstagedFiles = 0;
+    let untrackedFiles = 0;
+    const seenFiles = new Set<string>();
+
+    for (const line of res.stdout.split(/\r?\n/)) {
+      if (line.length < 4) continue;
+      const x = line[0];
+      const y = line[1];
+      if (x === '!' && y === '!') continue;
+
+      const filePath = normalizePorcelainPath(line.slice(3));
+      if (!filePath) continue;
+
+      if (x === '?' && y === '?') {
+        untrackedFiles++;
+      } else {
+        if (x !== ' ' && x !== '?') stagedFiles++;
+        if (y !== ' ' && y !== '?') unstagedFiles++;
+      }
+      seenFiles.add(filePath);
+    }
+
+    const totalFiles = seenFiles.size;
+    return {
+      hasChanges: totalFiles > 0,
+      stagedFiles,
+      unstagedFiles,
+      untrackedFiles,
+      totalFiles,
+      sampleFiles: Array.from(seenFiles).slice(0, 8),
+    };
+  } catch {
+    return {
+      hasChanges: false,
+      stagedFiles: 0,
+      unstagedFiles: 0,
+      untrackedFiles: 0,
+      totalFiles: 0,
+      sampleFiles: [],
+    };
+  }
+}
 
 export async function getRepoInfo(repoPath: string): Promise<{
   repoName: string;
@@ -228,7 +313,10 @@ export async function getRepoInfo(repoPath: string): Promise<{
   prs: PrSummary[];
   branches: string[];
   remoteUrl?: string;
+  workingTree: WorkingTreeStatus;
 }> {
+  const workingTreePromise = getWorkingTreeStatus(repoPath);
+
   const [branchRes, remoteRes, allBranchesRes] = await Promise.all([
     safeExec('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoPath }),
     safeExec('git', ['config', '--get', 'remote.origin.url'], { cwd: repoPath }),
@@ -333,12 +421,15 @@ export async function getRepoInfo(repoPath: string): Promise<{
     prs.push(...localPrs);
   }
 
+  const workingTree = await workingTreePromise;
+
   return {
     repoName,
     currentBranch,
     prs,
     branches,
     remoteUrl,
+    workingTree,
   };
 }
 
@@ -507,6 +598,199 @@ export async function fetchPrDiff(
   };
 
   return { pr, rawDiff };
+}
+
+function isExcludedUntrackedPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  return (
+    normalized.startsWith('node_modules/') ||
+    normalized.includes('/node_modules/') ||
+    normalized.startsWith('dist/') ||
+    normalized.includes('/dist/') ||
+    normalized.startsWith('.angular/') ||
+    normalized.includes('/.angular/')
+  );
+}
+
+function isBinaryBuffer(buf: Buffer): boolean {
+  const checkLen = Math.min(buf.length, BINARY_CHECK_BYTES);
+  for (let i = 0; i < checkLen; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function buildSyntheticNewFileDiff(relPath: string, content: string): string {
+  const normalizedPath = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const header = [
+    `diff --git a/${normalizedPath} b/${normalizedPath}`,
+    'new file mode 100644',
+    '--- /dev/null',
+    `+++ b/${normalizedPath}`,
+  ];
+
+  if (content.length === 0) {
+    return `${header.join('\n')}\n`;
+  }
+
+  const normalizedContent = content.replace(/\r\n/g, '\n');
+  const lines = normalizedContent.endsWith('\n')
+    ? normalizedContent.slice(0, -1).split('\n')
+    : normalizedContent.split('\n');
+
+  const bodyLines = lines.map((line) => `+${line}`);
+  return `${[...header, `@@ -0,0 +1,${lines.length} @@`, ...bodyLines].join('\n')}\n`;
+}
+
+async function synthesizeUntrackedDiffs(repoPath: string): Promise<string> {
+  const lsRes = await safeExec(
+    'git',
+    ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard'],
+    { cwd: repoPath, timeoutMs: 10_000, maxBuffer: DIFF_MAX_BUFFER },
+  );
+  if (!lsRes.ok || !lsRes.stdout.trim()) return '';
+
+  const relPaths = lsRes.stdout
+    .split(/\r?\n/)
+    .map((line) => stripGitQuotes(line))
+    .filter((rel) => rel.length > 0 && !isExcludedUntrackedPath(rel));
+
+  if (relPaths.length === 0) return '';
+
+  const resolvedRoot = path.resolve(repoPath);
+  const blocks = new Array<string | null>(relPaths.length).fill(null);
+  let cursor = 0;
+  const workerCount = Math.min(UNTRACKED_CONCURRENCY, relPaths.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < relPaths.length) {
+        const idx = cursor++;
+        const rel = relPaths[idx];
+        const absPath = path.resolve(resolvedRoot, rel);
+        if (absPath !== resolvedRoot && !absPath.startsWith(`${resolvedRoot}${path.sep}`)) {
+          continue;
+        }
+        try {
+          const stat = await fs.stat(absPath);
+          if (!stat.isFile() || stat.size > UNTRACKED_MAX_BYTES) continue;
+          const buf = await fs.readFile(absPath);
+          if (buf.length > UNTRACKED_MAX_BYTES || isBinaryBuffer(buf)) continue;
+          blocks[idx] = buildSyntheticNewFileDiff(rel, buf.toString('utf8'));
+        } catch {
+          // Skip unreadable or vanished files gracefully
+        }
+      }
+    }),
+  );
+
+  return blocks.filter((b): b is string => b !== null).join('');
+}
+
+function joinDiffChunks(chunks: string[]): string {
+  return chunks
+    .filter((c) => c.length > 0)
+    .map((c) => (c.endsWith('\n') ? c : `${c}\n`))
+    .join('');
+}
+
+export async function fetchWorkingTreeDiff(
+  repoPath: string,
+  mode: WorkingTreeMode = 'all',
+): Promise<{ pr: PrSummary; diffText: string }> {
+  const [branchRes, authorRes] = await Promise.all([
+    safeExec('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoPath }),
+    safeExec('git', ['config', 'user.name'], { cwd: repoPath }),
+  ]);
+
+  let currentBranch = branchRes.ok ? branchRes.stdout.trim() : '';
+  if (!currentBranch) {
+    const symRes = await safeExec('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: repoPath });
+    currentBranch = symRes.ok && symRes.stdout.trim() ? symRes.stdout.trim() : 'HEAD';
+  }
+  const author = authorRes.ok && authorRes.stdout.trim() ? authorRes.stdout.trim() : 'local';
+
+  let diffText = '';
+  const diffExecOpts = {
+    cwd: repoPath,
+    timeoutMs: 30_000,
+    maxBuffer: DIFF_MAX_BUFFER,
+  };
+
+  if (mode === 'staged') {
+    const stagedRes = await safeExec(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff', '--cached', '--unified=3', '--no-color'],
+      diffExecOpts,
+    );
+    diffText = stagedRes.ok ? stagedRes.stdout : '';
+  } else if (mode === 'unstaged') {
+    const [unstagedRes, untrackedDiff] = await Promise.all([
+      safeExec(
+        'git',
+        ['-c', 'core.quotepath=false', 'diff', '--unified=3', '--no-color'],
+        diffExecOpts,
+      ),
+      synthesizeUntrackedDiffs(repoPath),
+    ]);
+    diffText = joinDiffChunks([unstagedRes.ok ? unstagedRes.stdout : '', untrackedDiff]);
+  } else {
+    const [headDiffRes, untrackedDiff] = await Promise.all([
+      safeExec(
+        'git',
+        ['-c', 'core.quotepath=false', 'diff', 'HEAD', '--unified=3', '--no-color'],
+        diffExecOpts,
+      ),
+      synthesizeUntrackedDiffs(repoPath),
+    ]);
+
+    if (headDiffRes.ok) {
+      diffText = joinDiffChunks([headDiffRes.stdout, untrackedDiff]);
+    } else {
+      const [cachedRes, unstagedRes] = await Promise.all([
+        safeExec(
+          'git',
+          ['-c', 'core.quotepath=false', 'diff', '--cached', '--unified=3', '--no-color'],
+          diffExecOpts,
+        ),
+        safeExec(
+          'git',
+          ['-c', 'core.quotepath=false', 'diff', '--unified=3', '--no-color'],
+          diffExecOpts,
+        ),
+      ]);
+      diffText = joinDiffChunks([
+        cachedRes.ok ? cachedRes.stdout : '',
+        unstagedRes.ok ? unstagedRes.stdout : '',
+        untrackedDiff,
+      ]);
+    }
+  }
+
+  const stats = countDiffStatsFromRaw(diffText);
+  const title =
+    mode === 'staged'
+      ? 'Thay đổi đã stage (Staged Diff)'
+      : mode === 'unstaged'
+        ? 'Thay đổi chưa stage (Unstaged Diff)'
+        : 'Thay đổi chưa commit (Working Tree)';
+
+  const pr: PrSummary = {
+    id: `working-tree-${mode}`,
+    source: 'working-tree',
+    title,
+    author,
+    baseRef: 'HEAD',
+    headRef: `${currentBranch} (working tree)`,
+    state: 'LOCAL',
+    additions: stats.additions,
+    deletions: stats.deletions,
+    changedFiles: stats.changedFiles,
+    updatedAt: new Date().toISOString(),
+    labels: ['working-tree', mode],
+  };
+
+  return { pr, diffText };
 }
 
 async function resolveOwnerRepo(repoPath: string): Promise<string> {

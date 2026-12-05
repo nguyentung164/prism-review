@@ -22,6 +22,8 @@ import {
   type FindingSeverity,
   type FixPromptOptions,
   type GitHubPublishRequest,
+  type ImportRepoRulesRequest,
+  type LaunchTarget,
   type ReviewProvider,
   type ReviewRule,
   type StartReviewRequest,
@@ -31,7 +33,12 @@ import {
 import { generateFixPrompt } from './ai/fix-prompt.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
 import { scanRepoDNA } from './analyzer/index.js';
-import { detectEnvironment, getRepoInfo, publishGitHubReview } from './git/index.js';
+import {
+  detectEnvironment,
+  fetchMultiPrInbox,
+  getRepoInfo,
+  publishGitHubReview
+} from './git/index.js';
 import { ReviewPipelineManager } from './pipeline.js';
 import { dryRunRule } from './rules/dry-run.js';
 import {
@@ -45,6 +52,7 @@ import {
   saveSuppressionsBatch,
   type SuppressionInput
 } from './rules/loader.js';
+import { discoverRepoInstructions, importRepoRules } from './rules/repo-guidelines.js';
 import { getDb, type PrismDatabase } from './storage/db.js';
 
 const gzipAsync = promisify(zlib.gzip);
@@ -92,6 +100,7 @@ function setCorsHeaders(res: ServerResponse): void {
 
 const GZIP_MIN_BYTES = 8 * 1024;
 const MAX_FILE_SLICE_BYTES = 10 * 1024 * 1024;
+const LAUNCH_TARGET_TTL_MS = 2 * 60 * 1000;
 const VALID_SEVERITIES = new Set<FindingSeverity>(['critical', 'high', 'medium', 'low', 'info']);
 
 function buildSuppressionInputForFinding(
@@ -208,6 +217,7 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
 } {
   const pipeline = new ReviewPipelineManager(db);
   let cachedEnv: { status: EnvironmentStatus; at: number } | null = null;
+  let pendingLaunchTarget: { target: LaunchTarget; storedAt: number } | null = null;
 
   const server = http.createServer(async (req, res) => {
     setCorsHeaders(res);
@@ -376,6 +386,85 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
         const dna = await scanRepoDNA(body.repoPath);
         db.saveRepoDNA(dna);
         await replyJson(200, dna);
+        return;
+      }
+
+      // ── GET /api/rules/discover?repoPath=... ───────────────────────────
+      if (method === 'GET' && pathname === '/api/rules/discover') {
+        const repoPath = url.searchParams.get('repoPath');
+        if (!repoPath) {
+          await replyError(400, 'Query parameter repoPath is required');
+          return;
+        }
+        const discovered = await discoverRepoInstructions(repoPath);
+        await replyJson(200, discovered);
+        return;
+      }
+
+      // ── POST /api/rules/import-repo ────────────────────────────────────
+      if (method === 'POST' && pathname === '/api/rules/import-repo') {
+        const body = await readJsonBody<Partial<ImportRepoRulesRequest>>(req);
+        if (!body.repoPath) {
+          await replyError(400, 'repoPath is required');
+          return;
+        }
+        const imported = await importRepoRules({
+          repoPath: body.repoPath,
+          filePaths: body.filePaths,
+          provider: body.provider,
+          save: body.save
+        });
+        await replyJson(200, imported);
+        return;
+      }
+
+      // ── GET /api/inbox?repoPaths=... ───────────────────────────────────
+      if (method === 'GET' && pathname === '/api/inbox') {
+        const repoPaths: string[] = [];
+        for (const raw of [
+          ...url.searchParams.getAll('repoPaths'),
+          ...url.searchParams.getAll('repoPath')
+        ]) {
+          for (const part of raw.split(',')) {
+            const trimmed = part.trim();
+            if (trimmed) repoPaths.push(trimmed);
+          }
+        }
+        const inbox = await fetchMultiPrInbox(repoPaths);
+        await replyJson(200, inbox);
+        return;
+      }
+
+      // ── POST /api/launch-target (CLI -> Desktop handoff) ───────────────
+      if (method === 'POST' && pathname === '/api/launch-target') {
+        const body = await readJsonBody<Partial<LaunchTarget>>(req);
+        if (!body.repoPath || typeof body.repoPath !== 'string' || !body.repoPath.trim()) {
+          await replyError(400, 'repoPath is required');
+          return;
+        }
+        const target: LaunchTarget = {
+          repoPath: body.repoPath.trim(),
+          ...(typeof body.prNumber === 'number' ? { prNumber: body.prNumber } : {}),
+          ...(body.workingTreeMode ? { workingTreeMode: body.workingTreeMode } : {}),
+          ...(body.baseRef ? { baseRef: body.baseRef } : {}),
+          ...(body.headRef ? { headRef: body.headRef } : {}),
+          createdAt: body.createdAt || new Date().toISOString()
+        };
+        pendingLaunchTarget = { target, storedAt: Date.now() };
+        await replyJson(200, { ok: true, target });
+        return;
+      }
+
+      // ── GET /api/launch-target (consume once, 2-minute TTL) ────────────
+      if (method === 'GET' && pathname === '/api/launch-target') {
+        if (!pendingLaunchTarget) {
+          await replyJson(200, null);
+          return;
+        }
+        const expired = Date.now() - pendingLaunchTarget.storedAt > LAUNCH_TARGET_TTL_MS;
+        const target = expired ? null : pendingLaunchTarget.target;
+        pendingLaunchTarget = null;
+        await replyJson(200, target);
         return;
       }
 

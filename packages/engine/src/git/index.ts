@@ -2,7 +2,9 @@ export {
   detectEnvironment,
   getRepoName,
   getRepoInfo,
+  getWorkingTreeStatus,
   fetchPrDiff,
+  fetchWorkingTreeDiff,
   getHeadCommitSha,
   getChangedFilesBetween,
   fetchGitHubPrComments,
@@ -10,6 +12,8 @@ export {
   formatFindingForGitHubComment,
   publishGitHubReview,
 } from './github.js';
+
+export { fetchMultiPrInbox } from './inbox.js';
 
 export {
   classifyAngularFileRole,

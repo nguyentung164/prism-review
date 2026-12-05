@@ -14,22 +14,30 @@ import type {
   EnvironmentStatus,
   Finding,
   FindingDecision,
+  InboxPrItem,
+  LaunchTarget,
+  ReadingChapterId,
   ReviewProvider,
   ReviewRun,
   ScanProgressEvent,
-  SuppressionScope
+  SuppressionScope,
+  WorkingTreeMode
 } from '@prism/shared';
 import {
   apiClient,
   isFullReviewRun,
+  openExternalUrl,
   subscribeRunStream,
+  takeTauriLaunchArgs,
   type RepoInfoResponse,
   type RunUpdatePayload
 } from './api/client';
 import {
   countByTab,
   countPendingByTab,
+  inferUnitChapter,
   matchesFilterTab,
+  READING_CHAPTER_ORDER,
   RISK_META,
   sortFindingsDeterministic,
   type ReviewFilterTab
@@ -38,7 +46,7 @@ import { TitleBar } from './components/TitleBar';
 import { WelcomeSetup } from './components/WelcomeSetup';
 import { ScanProgressOverlay } from './components/ScanProgressOverlay';
 import { ReviewSummaryBar } from './components/ReviewSummaryBar';
-import { UnitSidebar } from './components/UnitSidebar';
+import { UnitSidebar, type SidebarGroupMode } from './components/UnitSidebar';
 import { DiffWorkspace } from './components/DiffWorkspace';
 import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
 import { ToastHost, type ToastAction, type ToastItem } from './components/ToastHost';
@@ -76,6 +84,18 @@ interface PersistedRunState {
   reviewedUnitIds: string[];
   diffViewMode: 'unified' | 'split';
   focusMode: boolean;
+  groupMode?: SidebarGroupMode;
+}
+
+function isSidebarGroupMode(value: unknown): value is SidebarGroupMode {
+  return value === 'risk' || value === 'cluster' || value === 'chapters';
+}
+
+function inferWorkingTreeMode(pr: ReviewRun['pr']): WorkingTreeMode | undefined {
+  if (pr.source !== 'working-tree') return undefined;
+  if (pr.id === 'working-tree-staged') return 'staged';
+  if (pr.id === 'working-tree-unstaged') return 'unstaged';
+  return 'all';
 }
 
 function loadSavedRepos(): string[] {
@@ -115,7 +135,11 @@ function loadRunState(runId: string): Partial<PersistedRunState> | null {
   try {
     const raw = localStorage.getItem(`prism-run-state:${runId}`);
     if (!raw) return null;
-    return JSON.parse(raw) as Partial<PersistedRunState>;
+    const parsed = JSON.parse(raw) as Partial<PersistedRunState>;
+    if (parsed.groupMode !== undefined && !isSidebarGroupMode(parsed.groupMode)) {
+      delete parsed.groupMode;
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -172,9 +196,12 @@ export const App: React.FC = () => {
 
   // Environment & Engine state
   const [envStatus, setEnvStatus] = useState<EnvironmentStatus | null>(null);
+  const [engineConnected, setEngineConnected] = useState(false);
   const [engineOffline, setEngineOffline] = useState(false);
   const [provider, setProvider] = useState<ReviewProvider>('ast-only');
   const userChoseProviderRef = useRef(false);
+  const providerRef = useRef<ReviewProvider>(provider);
+  providerRef.current = provider;
 
   // Repo explorer state
   const [repoPath, setRepoPath] = useState<string>('');
@@ -196,6 +223,9 @@ export const App: React.FC = () => {
 
   const streamUnsubRef = useRef<(() => void) | null>(null);
   const restoredRunRef = useRef(false);
+  const checkingLaunchTargetRef = useRef(false);
+  const lastHandledLaunchRef = useRef<{ signature: string; at: number } | null>(null);
+  const prevEngineConnectedRef = useRef(false);
   const inFlightRunFetchRef = useRef<string | null>(null);
   const pendingRunRefetchRef = useRef<string | null>(null);
   const dismissedRunningOverlayRef = useRef(false);
@@ -211,7 +241,7 @@ export const App: React.FC = () => {
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [focusedFindingId, setFocusedFindingId] = useState<string | null>(null);
-  const [groupMode, setGroupMode] = useState<'risk' | 'cluster'>('risk');
+  const [groupMode, setGroupMode] = useState<SidebarGroupMode>('risk');
   const [sidebarSearch, setSidebarSearch] = useState('');
   const deferredSidebarSearch = useDeferredValue(sidebarSearch);
   const [onlyWithFindings, setOnlyWithFindings] = useState(false);
@@ -325,6 +355,9 @@ export const App: React.FC = () => {
     setReviewedUnitIds(new Set(saved?.reviewedUnitIds ?? []));
     setDiffViewMode(saved?.diffViewMode ?? 'unified');
     setFocusMode(Boolean(saved?.focusMode));
+    if (isSidebarGroupMode(saved?.groupMode)) {
+      setGroupMode(saved.groupMode);
+    }
     setCardsCollapsed(false);
     setOnlyHighSeverity(false);
     setOnlyChangedSincePrevRun(false);
@@ -522,27 +555,17 @@ export const App: React.FC = () => {
     }
 
     if (!connected) {
+      setEngineConnected(false);
       setEngineOffline(true);
       return;
     }
 
     setEngineOffline(false);
-    // Fire runs + health + restore in parallel immediately after sub-1ms ping!
+    setEngineConnected(true);
+    // Fire runs + health in parallel immediately after sub-1ms ping!
     void loadHealthBackground();
     void refreshRuns();
-
-    if (!restoredRunRef.current) {
-      restoredRunRef.current = true;
-      try {
-        const savedRunId = localStorage.getItem(ACTIVE_RUN_ID_KEY);
-        if (savedRunId) {
-          void attachToRun(savedRunId, true);
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }, [attachToRun, loadHealthBackground, refreshRuns]);
+  }, [loadHealthBackground, refreshRuns]);
 
   useEffect(() => {
     void bootEngine();
@@ -577,7 +600,8 @@ export const App: React.FC = () => {
         activeTab,
         reviewedUnitIds: Array.from(reviewedUnitIds),
         diffViewMode,
-        focusMode
+        focusMode,
+        groupMode
       });
     }, 300);
     return () => window.clearTimeout(timer);
@@ -589,7 +613,8 @@ export const App: React.FC = () => {
     activeTab,
     reviewedUnitIds,
     diffViewMode,
-    focusMode
+    focusMode,
+    groupMode
   ]);
 
   // Pane drag-resize handlers
@@ -722,23 +747,35 @@ export const App: React.FC = () => {
       prNumber?: number;
       baseRef?: string;
       headRef?: string;
+      workingTreeMode?: WorkingTreeMode;
       provider: ReviewProvider;
+      progressMessage?: string;
     }) => {
+      const trimmedRepo = opts.repoPath.trim();
       setStartingRun(true);
       setDismissedRunningOverlay(false);
+      if (trimmedRepo) {
+        setRepoPath(trimmedRepo);
+        setRecentRepos((prev) => saveRecentRepo(trimmedRepo, prev));
+      }
       setScanProgress({
         runId: 'pending',
         stage: 'fetching-pr',
         percent: 6,
-        message: 'Đang kéo diff và khởi chạy pipeline phân tích...',
+        message:
+          opts.progressMessage ??
+          (opts.workingTreeMode
+            ? 'Đang quét thay đổi Working Tree chưa commit...'
+            : 'Đang kéo diff và khởi chạy pipeline phân tích...'),
         timestamp: new Date().toISOString()
       });
       try {
         const { runId } = await apiClient.startReview({
-          repoPath: opts.repoPath,
+          repoPath: trimmedRepo,
           prNumber: opts.prNumber,
           baseRef: opts.baseRef,
           headRef: opts.headRef,
+          workingTreeMode: opts.workingTreeMode,
           provider: opts.provider,
           smartScope: true
         });
@@ -758,23 +795,164 @@ export const App: React.FC = () => {
     [attachToRun, notify]
   );
 
+  const handleStartWorkingTreeReview = useCallback(
+    async (targetRepoPath: string, mode: WorkingTreeMode) => {
+      const modeLabel =
+        mode === 'staged'
+          ? 'Staged changes'
+          : mode === 'unstaged'
+            ? 'Unstaged changes'
+            : 'toàn bộ Working Tree';
+      await handleStartPrReview({
+        repoPath: targetRepoPath,
+        workingTreeMode: mode,
+        provider,
+        progressMessage: `Đang quét ${modeLabel} chưa commit...`
+      });
+    },
+    [handleStartPrReview, provider]
+  );
+
+  const handleStartInboxPrReview = useCallback(
+    async (item: InboxPrItem) => {
+      if (item.localRepoPath) {
+        await handleStartPrReview({
+          repoPath: item.localRepoPath,
+          prNumber: item.number,
+          provider,
+          progressMessage: `Đang nạp PR #${item.number} (${item.repoFullName})...`
+        });
+        return;
+      }
+      if (item.url) {
+        void openExternalUrl(item.url);
+      }
+      notify(
+        'info',
+        `Chưa có thư mục local cho ${item.repoFullName}`,
+        'Hãy nạp thư mục Git repo trên máy trước để review trực tiếp trong Cockpit.'
+      );
+    },
+    [handleStartPrReview, notify, provider]
+  );
+
+  // CLI `prism .` & Tauri Deep-Link LaunchTarget handoff (concurrent-safe)
+  const checkPendingLaunchTarget = useCallback(async (): Promise<boolean> => {
+    if (!engineConnected || checkingLaunchTargetRef.current) return false;
+    checkingLaunchTargetRef.current = true;
+    try {
+      let target: LaunchTarget | null = null;
+      try {
+        target = await takeTauriLaunchArgs();
+      } catch {
+        target = null;
+      }
+      if (!target) {
+        try {
+          target = await apiClient.consumeLaunchTarget();
+        } catch {
+          target = null;
+        }
+      }
+      if (!target?.repoPath) {
+        return false;
+      }
+
+      const normalizedRepo = target.repoPath.trim();
+      if (!normalizedRepo) {
+        return false;
+      }
+
+      const signature = JSON.stringify({
+        repoPath: normalizedRepo,
+        prNumber: target.prNumber ?? null,
+        workingTreeMode: target.workingTreeMode ?? null,
+        baseRef: target.baseRef ?? null,
+        headRef: target.headRef ?? null
+      });
+      const prev = lastHandledLaunchRef.current;
+      if (prev && prev.signature === signature && Date.now() - prev.at < 8000) {
+        return false;
+      }
+      lastHandledLaunchRef.current = { signature, at: Date.now() };
+
+      setRepoPath(normalizedRepo);
+      setRecentRepos((current) => saveRecentRepo(normalizedRepo, current));
+      const repoLabel =
+        normalizedRepo.replace(/\/+$/, '').split('/').pop() || normalizedRepo;
+      notify('info', `Mở từ CLI: ${repoLabel}`);
+
+      await handleStartPrReview({
+        repoPath: normalizedRepo,
+        prNumber: target.prNumber,
+        workingTreeMode: target.workingTreeMode,
+        baseRef: target.baseRef,
+        headRef: target.headRef,
+        provider: providerRef.current
+      });
+      return true;
+    } finally {
+      checkingLaunchTargetRef.current = false;
+    }
+  }, [engineConnected, handleStartPrReview, notify]);
+
+  // Run pending CLI LaunchTarget handoff once when engine connects; otherwise restore last active run
+  useEffect(() => {
+    const wasConnected = prevEngineConnectedRef.current;
+    prevEngineConnectedRef.current = engineConnected;
+    if (!engineConnected || wasConnected) return;
+
+    void (async () => {
+      const launched = await checkPendingLaunchTarget();
+      if (launched) {
+        restoredRunRef.current = true;
+        return;
+      }
+      if (!restoredRunRef.current) {
+        restoredRunRef.current = true;
+        try {
+          const savedRunId = localStorage.getItem(ACTIVE_RUN_ID_KEY);
+          if (savedRunId) {
+            void attachToRun(savedRunId, true);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    })();
+  }, [engineConnected, checkPendingLaunchTarget, attachToRun]);
+
+  // Check for new CLI LaunchTarget whenever window regains focus (e.g. `prism .` while app is already open)
+  useEffect(() => {
+    if (!engineConnected) return;
+    const onFocus = () => {
+      void checkPendingLaunchTarget();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [engineConnected, checkPendingLaunchTarget]);
+
   const handleRescanRun = useCallback(async () => {
     if (!activeRun || rescanning) return;
+    const workingTreeMode = inferWorkingTreeMode(activeRun.pr);
     setRescanning(true);
     setDismissedRunningOverlay(false);
     setScanProgress({
       runId: 'pending',
       stage: 'fetching-pr',
       percent: 6,
-      message: 'Đang quét lại PR & đối chiếu Delta với phiên trước...',
+      message: workingTreeMode
+        ? 'Đang quét lại Working Tree & đối chiếu Delta với phiên trước...'
+        : 'Đang quét lại PR & đối chiếu Delta với phiên trước...',
       timestamp: new Date().toISOString()
     });
     try {
       const { runId } = await apiClient.startReview({
         repoPath: activeRun.repoPath,
-        prNumber: activeRun.pr.number,
-        baseRef: activeRun.pr.baseRef,
-        headRef: activeRun.pr.headRef,
+        prNumber: workingTreeMode ? undefined : activeRun.pr.number,
+        baseRef: workingTreeMode ? undefined : activeRun.pr.baseRef,
+        headRef: workingTreeMode ? undefined : activeRun.pr.headRef,
+        workingTreeMode,
         provider,
         smartScope: true
       });
@@ -793,6 +971,7 @@ export const App: React.FC = () => {
 
   const handleResumeRun = useCallback(
     async (run: ReviewRun) => {
+      const workingTreeMode = inferWorkingTreeMode(run.pr);
       setStartingRun(true);
       setDismissedRunningOverlay(false);
       setScanProgress({
@@ -805,9 +984,10 @@ export const App: React.FC = () => {
       try {
         const { runId } = await apiClient.startReview({
           repoPath: run.repoPath,
-          prNumber: run.pr.number,
-          baseRef: run.pr.baseRef,
-          headRef: run.pr.headRef,
+          prNumber: workingTreeMode ? undefined : run.pr.number,
+          baseRef: workingTreeMode ? undefined : run.pr.baseRef,
+          headRef: workingTreeMode ? undefined : run.pr.headRef,
+          workingTreeMode,
           provider: run.provider,
           resumeRunId: run.id,
           smartScope: true
@@ -1038,6 +1218,26 @@ export const App: React.FC = () => {
         if (bCount !== aCount) return bCount - aCount;
         return b.riskScore - a.riskScore;
       });
+
+    if (groupMode === 'chapters') {
+      const buckets = new Map<ReadingChapterId, AngularUnit[]>();
+      for (const u of baseSorted) {
+        const chapterId = inferUnitChapter(u);
+        const arr = buckets.get(chapterId) ?? [];
+        arr.push(u);
+        buckets.set(chapterId, arr);
+      }
+      return READING_CHAPTER_ORDER.flatMap((chapterId) => {
+        const chapterUnits = buckets.get(chapterId);
+        if (!chapterUnits || chapterUnits.length === 0) return [];
+        return [...chapterUnits].sort((a, b) => {
+          const orderA = a.readingOrder ?? Number.MAX_SAFE_INTEGER;
+          const orderB = b.readingOrder ?? Number.MAX_SAFE_INTEGER;
+          if (orderA !== orderB) return orderA - orderB;
+          return b.riskScore - a.riskScore || a.name.localeCompare(b.name);
+        });
+      });
+    }
 
     if (groupMode !== 'cluster') {
       return baseSorted;
@@ -2132,6 +2332,8 @@ export const App: React.FC = () => {
           recentRuns={recentRuns}
           onStartDemo={(p) => void handleStartDemo(p)}
           onStartPrReview={(opts) => void handleStartPrReview(opts)}
+          onStartWorkingTreeReview={(path, mode) => void handleStartWorkingTreeReview(path, mode)}
+          onStartInboxPrReview={(item) => void handleStartInboxPrReview(item)}
           onOpenRun={(id) => void attachToRun(id)}
           onResumeRun={(run) => void handleResumeRun(run)}
           onDeleteRun={(id) => void handleDeleteRun(id)}

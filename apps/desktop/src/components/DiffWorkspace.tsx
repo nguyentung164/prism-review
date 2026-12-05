@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertOctagon,
   AlertTriangle,
+  ArrowLeftRight,
   ArrowRight,
   BookPlus,
   Check,
@@ -48,6 +49,7 @@ import type {
   FindingDecision,
   FindingSeverity,
   GitHubReviewComment,
+  MovedCodeBlock,
   ParsedFileDiff,
   ReviewProvider,
   SuppressionScope
@@ -120,6 +122,63 @@ interface SplitRow {
   right: { line: DiffLine; tokens: SyntaxToken[] } | null;
   anchorKeys: string[];
   lineNumbers: number[];
+}
+
+interface MovedBlockMatch {
+  block: MovedCodeBlock;
+  blockIdx: number;
+  side: 'old' | 'new';
+}
+
+function findMovedBlockForLine(line: DiffLine, blocks: MovedCodeBlock[]): MovedBlockMatch | null {
+  if (blocks.length === 0) return null;
+  if (line.type === 'del' && line.oldLineNumber !== null) {
+    const ln = line.oldLineNumber;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (ln >= b.oldStartLine && ln <= b.oldEndLine) {
+        return { block: b, blockIdx: i, side: 'old' };
+      }
+    }
+  } else if (line.type === 'add' && line.newLineNumber !== null) {
+    const ln = line.newLineNumber;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (ln >= b.newStartLine && ln <= b.newEndLine) {
+        return { block: b, blockIdx: i, side: 'new' };
+      }
+    }
+  }
+  return null;
+}
+
+function findMovedBlockForSplitRow(
+  row: SplitRow,
+  blocks: MovedCodeBlock[]
+): MovedBlockMatch | null {
+  if (blocks.length === 0) return null;
+  if (row.left && !row.right) {
+    return findMovedBlockForLine(row.left.line, blocks);
+  }
+  if (row.right && !row.left) {
+    return findMovedBlockForLine(row.right.line, blocks);
+  }
+  if (row.left && row.right && row.left.line.type === 'del' && row.right.line.type === 'add') {
+    const lm = findMovedBlockForLine(row.left.line, blocks);
+    const rm = findMovedBlockForLine(row.right.line, blocks);
+    if (lm && rm && lm.blockIdx === rm.blockIdx) {
+      return rm;
+    }
+  }
+  return null;
+}
+
+function makeMovedBlockToggleKey(
+  filePath: string,
+  blockIdx: number,
+  side: 'old' | 'new'
+): string {
+  return `${filePath}:moved:${blockIdx}:${side}`;
 }
 
 function buildSplitRows(lines: DiffLine[], tokenRows: SyntaxToken[][]): SplitRow[] {
@@ -212,6 +271,8 @@ export interface DiffWorkspaceProps {
   onToggleFocusMode: () => void;
   cardsCollapsed: boolean;
   onToggleCardsCollapsed: () => void;
+  semanticDiff?: boolean;
+  onToggleSemanticDiff?: () => void;
   highlightLineRequest?: { filePath: string; line: number; seq: number } | null;
   onOpenBlastRadius: () => void;
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
@@ -262,6 +323,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     onToggleFocusMode,
     cardsCollapsed,
     onToggleCardsCollapsed,
+    semanticDiff: semanticDiffProp,
+    onToggleSemanticDiff,
     highlightLineRequest,
     onOpenBlastRadius,
     onPeekFile,
@@ -293,8 +356,20 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       {}
     );
     const [expandedResolvedIds, setExpandedResolvedIds] = useState<Record<string, boolean>>({});
+    const [internalSemanticDiff, setInternalSemanticDiff] = useState<boolean>(true);
+    const [expandedFormatHunks, setExpandedFormatHunks] = useState<Record<string, boolean>>({});
+    const [expandedMovedBlocks, setExpandedMovedBlocks] = useState<Record<string, boolean>>({});
     const [tempHighlightLine, setTempHighlightLine] = useState<number | null>(null);
     const [visibleLineCap, setVisibleLineCap] = useState<number>(INITIAL_LINE_CAP);
+
+    const semanticDiffEnabled = semanticDiffProp ?? internalSemanticDiff;
+    const handleToggleSemanticDiff = useCallback(() => {
+      if (onToggleSemanticDiff) {
+        onToggleSemanticDiff();
+      } else {
+        setInternalSemanticDiff((v) => !v);
+      }
+    }, [onToggleSemanticDiff]);
 
     // Human inline comment composer state
     const [commentComposer, setCommentComposer] = useState<{
@@ -337,6 +412,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       setExpandedCleanHunks({});
       setExpandedCleanRanges({});
       setExpandedLineAccordions({});
+      setExpandedFormatHunks({});
+      setExpandedMovedBlocks({});
       setCommentComposer(null);
       setVisibleLineCap(INITIAL_LINE_CAP);
     }, [unit?.id, selectedFilePath]);
@@ -349,6 +426,28 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       }
       return unit.files[0];
     }, [unit, selectedFilePath]);
+
+    const movedBlocks = useMemo<MovedCodeBlock[]>(
+      () => activeFile?.movedBlocks ?? [],
+      [activeFile]
+    );
+
+    const formatOnlyHunkSet = useMemo(
+      () => new Set<number>(activeFile?.formatOnlyHunkIndices ?? []),
+      [activeFile]
+    );
+
+    const hasSemanticNoise = movedBlocks.length > 0 || formatOnlyHunkSet.size > 0;
+
+    const allMovedBlocksVisible = useMemo(() => {
+      if (!activeFile || movedBlocks.length === 0) return false;
+      if (!semanticDiffEnabled) return true;
+      return movedBlocks.every(
+        (_, idx) =>
+          Boolean(expandedMovedBlocks[makeMovedBlockToggleKey(activeFile.path, idx, 'old')]) &&
+          Boolean(expandedMovedBlocks[makeMovedBlockToggleKey(activeFile.path, idx, 'new')])
+      );
+    }, [activeFile, movedBlocks, semanticDiffEnabled, expandedMovedBlocks]);
 
     // Pre-tokenize ALL lines of activeFile ONCE per activeFile change (60fps triage!)
     const tokenizedHunks = useMemo<SyntaxToken[][][]>(() => {
@@ -1273,6 +1372,26 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               <WrapText className="h-3 w-3" />
             </button>
 
+            {/* Semantic Diff Toggle (Only shown when file has moved blocks or format-only hunks!) */}
+            {hasSemanticNoise && (
+              <button
+                type="button"
+                onClick={handleToggleSemanticDiff}
+                title={
+                  semanticDiffEnabled
+                    ? `Semantic Diff đang bật (${formatOnlyHunkSet.size} hunk chỉ đổi format, ${movedBlocks.length} khối di chuyển) — bấm để xem diff gốc`
+                    : `Semantic Diff đang tắt — bấm để ẩn ${formatOnlyHunkSet.size} hunk đổi format & thu gọn ${movedBlocks.length} khối di chuyển`
+                }
+                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                  semanticDiffEnabled
+                    ? 'bg-cyan-500/16 text-cyan-700 hover:bg-cyan-500/24 dark:text-cyan-300'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <ArrowLeftRight className="h-3 w-3" />
+              </button>
+            )}
+
             {/* Icon-Only Focus Mode & Collapse Cards (Hidden when file has 0 findings!) */}
             {fileFindings.length > 0 && (
               <>
@@ -1425,6 +1544,81 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             </div>
           ) : (
             <div className="min-w-full pb-14 font-mono text-[12px] leading-[1.6]">
+              {/* Compact Semantic Diff Banner for Moved Code Blocks */}
+              {movedBlocks.length > 0 && (
+                <div
+                  style={stickyStyle}
+                  className="sticky left-0 z-10 px-3 pb-1 pt-2 font-sans"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-indigo-500/[0.09] px-3 py-1.5 text-[11px] text-indigo-800 dark:bg-cyan-500/[0.10] dark:text-cyan-200">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <span className="inline-flex shrink-0 items-center gap-1 font-semibold">
+                        <span aria-hidden="true">⇄</span>
+                        <span>
+                          Phát hiện {movedBlocks.length} khối code chỉ di chuyển vị trí (không đổi logic):
+                        </span>
+                      </span>
+                      {movedBlocks.map((block, bIdx) => {
+                        const oldKey = makeMovedBlockToggleKey(activeFile.path, bIdx, 'old');
+                        const newKey = makeMovedBlockToggleKey(activeFile.path, bIdx, 'new');
+                        const isBlockShown =
+                          !semanticDiffEnabled ||
+                          Boolean(expandedMovedBlocks[newKey] && expandedMovedBlocks[oldKey]);
+                        return (
+                          <button
+                            key={`${block.symbolName}-${block.oldStartLine}-${block.newStartLine}-${bIdx}`}
+                            type="button"
+                            onClick={() => {
+                              const nextVal = !isBlockShown;
+                              setExpandedMovedBlocks((prev) => ({
+                                ...prev,
+                                [oldKey]: nextVal,
+                                [newKey]: nextVal
+                              }));
+                              if (!nextVal && !semanticDiffEnabled) {
+                                handleToggleSemanticDiff();
+                              }
+                            }}
+                            title={`Bấm để ${isBlockShown ? 'thu gọn' : 'xem chi tiết'} ${block.symbolName} (dòng ${block.oldStartLine}→${block.newStartLine}, giống ${Math.round(block.similarity * 100)}%)`}
+                            className="inline-flex items-center gap-1 rounded-md bg-indigo-500/12 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 transition-colors hover:bg-indigo-500/20 dark:bg-cyan-500/14 dark:text-cyan-200 dark:hover:bg-cyan-500/24"
+                          >
+                            <span className="font-semibold">{block.symbolName}</span>
+                            <span className="tabular-nums opacity-85">
+                              (dòng {block.oldStartLine}→{block.newStartLine}, {block.lineCount} dòng)
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next: Record<string, boolean> = { ...expandedMovedBlocks };
+                        if (allMovedBlocksVisible) {
+                          movedBlocks.forEach((_, idx) => {
+                            next[makeMovedBlockToggleKey(activeFile.path, idx, 'old')] = false;
+                            next[makeMovedBlockToggleKey(activeFile.path, idx, 'new')] = false;
+                          });
+                          setExpandedMovedBlocks(next);
+                          if (!semanticDiffEnabled) {
+                            handleToggleSemanticDiff();
+                          }
+                        } else {
+                          movedBlocks.forEach((_, idx) => {
+                            next[makeMovedBlockToggleKey(activeFile.path, idx, 'old')] = true;
+                            next[makeMovedBlockToggleKey(activeFile.path, idx, 'new')] = true;
+                          });
+                          setExpandedMovedBlocks(next);
+                        }
+                      }}
+                      className="shrink-0 rounded-md bg-indigo-500/16 px-2 py-0.5 text-[10.5px] font-semibold text-indigo-700 transition-colors hover:bg-indigo-500/24 dark:bg-cyan-500/18 dark:text-cyan-200 dark:hover:bg-cyan-500/28"
+                    >
+                      {allMovedBlocksVisible ? 'Ẩn' : 'Hiện'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Banner if Focus Mode hid clean hunks */}
               {focusMode && hiddenCleanHunkIndices.size > 0 && (
                 <div
@@ -1458,6 +1652,79 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 // Chunked large-file line cap enforcement
                 if (isLargeFile && cumulativeLinesRendered >= effectiveLineCap) {
                   return null;
+                }
+
+                // Semantic Diff: Format-only hunk check (only collapse when 0 findings & 0 unresolved threads!)
+                const hunkHasFindingsOrThreads = hunk.lines.some((line) => {
+                  const rKey = line.newLineNumber !== null ? `R:${line.newLineNumber}` : '';
+                  const lKey = line.oldLineNumber !== null ? `L:${line.oldLineNumber}` : '';
+                  return (
+                    (rKey &&
+                      (lineFindingsMap.has(rKey) ||
+                        (lineGithubCommentsMap.get(rKey)?.some((c) => !c.isResolved) ?? false))) ||
+                    (lKey &&
+                      line.type === 'del' &&
+                      (lineFindingsMap.has(lKey) ||
+                        (lineGithubCommentsMap.get(lKey)?.some((c) => !c.isResolved) ?? false)))
+                  );
+                });
+                const formatHunkKey = `${activeFile.path}:${hIdx}`;
+                const isFormatOnlyHunk =
+                  formatOnlyHunkSet.has(hIdx) && !hunkHasFindingsOrThreads;
+                const isFormatHunkCollapsed =
+                  semanticDiffEnabled &&
+                  isFormatOnlyHunk &&
+                  !expandedFormatHunks[formatHunkKey];
+
+                if (isFormatHunkCollapsed) {
+                  let addCount = 0;
+                  let delCount = 0;
+                  for (const l of hunk.lines) {
+                    if (l.type === 'add') addCount++;
+                    else if (l.type === 'del') delCount++;
+                  }
+                  cumulativeLinesRendered += 1;
+                  return (
+                    <div
+                      key={`fmt-hunk-${hunk.header}-${hIdx}`}
+                      style={stickyStyle}
+                      className="sticky left-0 z-10 my-1 px-3 font-sans"
+                    >
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)]/85 px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span aria-hidden="true" className="shrink-0">✨</span>
+                          <span className="truncate">
+                            Đã ẩn hunk chỉ đổi format / khoảng trắng{' '}
+                            <span className="font-mono text-[10.5px] tabular-nums">
+                              (
+                              <span className="text-emerald-700 dark:text-emerald-400">
+                                +{addCount}
+                              </span>{' '}
+                              <span className="text-rose-700 dark:text-rose-400">
+                                -{delCount}
+                              </span>
+                              )
+                            </span>
+                          </span>
+                          <span className="hidden truncate font-mono text-[10px] text-[var(--text-muted)] lg:inline">
+                            {hunk.header.startsWith('@@') ? hunk.header : `@@ ${hunk.header}`}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedFormatHunks((prev) => ({
+                              ...prev,
+                              [formatHunkKey]: true
+                            }))
+                          }
+                          className="shrink-0 rounded-md bg-cyan-500/14 px-2 py-0.5 text-[10.5px] font-semibold text-cyan-700 transition-colors hover:bg-cyan-500/22 dark:text-cyan-300"
+                        >
+                          Hiện diff gốc
+                        </button>
+                      </div>
+                    </div>
+                  );
                 }
 
                 const remainingBudget = isLargeFile
@@ -1495,11 +1762,29 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     return anchored;
                   });
 
-                  type SplitSegment =
+                  type RawSplitSegment =
                     | { kind: 'row'; idx: number }
                     | { kind: 'folded'; startIdx: number; endIdx: number };
 
-                  const splitSegments: SplitSegment[] = [];
+                  type SplitSegment =
+                    | RawSplitSegment
+                    | {
+                        kind: 'moved-collapsed';
+                        block: MovedCodeBlock;
+                        blockIdx: number;
+                        side: 'old' | 'new';
+                        startIdx: number;
+                        endIdx: number;
+                      }
+                    | {
+                        kind: 'moved-expanded';
+                        block: MovedCodeBlock;
+                        blockIdx: number;
+                        side: 'old' | 'new';
+                        indices: number[];
+                      };
+
+                  const rawSplitSegments: RawSplitSegment[] = [];
                   if (focusMode && splitFindingRowIndices.length > 0) {
                     const visibleMask = new Array<boolean>(rows.length).fill(false);
                     for (const fi of splitFindingRowIndices) {
@@ -1510,7 +1795,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     let cursor = 0;
                     while (cursor < rows.length) {
                       if (visibleMask[cursor]) {
-                        splitSegments.push({ kind: 'row', idx: cursor });
+                        rawSplitSegments.push({ kind: 'row', idx: cursor });
                         cursor++;
                       } else {
                         const startIdx = cursor;
@@ -1519,18 +1804,129 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         const rangeKey = `split:${activeFile.path}:${hIdx}:${startIdx}-${endIdx}`;
                         if (endIdx - startIdx + 1 <= 2 || expandedCleanRanges[rangeKey]) {
                           for (let k = startIdx; k <= endIdx; k++) {
-                            splitSegments.push({ kind: 'row', idx: k });
+                            rawSplitSegments.push({ kind: 'row', idx: k });
                           }
                         } else {
-                          splitSegments.push({ kind: 'folded', startIdx, endIdx });
+                          rawSplitSegments.push({ kind: 'folded', startIdx, endIdx });
                         }
                       }
                     }
                   } else {
                     for (let k = 0; k < rows.length; k++) {
-                      splitSegments.push({ kind: 'row', idx: k });
+                      rawSplitSegments.push({ kind: 'row', idx: k });
                     }
                   }
+
+                  const splitSegments: SplitSegment[] = [];
+                  if (semanticDiffEnabled && movedBlocks.length > 0) {
+                    let sIdx = 0;
+                    while (sIdx < rawSplitSegments.length) {
+                      const cur = rawSplitSegments[sIdx];
+                      if (cur.kind !== 'row') {
+                        splitSegments.push(cur);
+                        sIdx++;
+                        continue;
+                      }
+                      const match = findMovedBlockForSplitRow(rows[cur.idx], movedBlocks);
+                      if (!match) {
+                        splitSegments.push(cur);
+                        sIdx++;
+                        continue;
+                      }
+                      const runIndices: number[] = [cur.idx];
+                      sIdx++;
+                      while (sIdx < rawSplitSegments.length) {
+                        const nextSeg = rawSplitSegments[sIdx];
+                        if (nextSeg.kind !== 'row') break;
+                        const nextMatch = findMovedBlockForSplitRow(rows[nextSeg.idx], movedBlocks);
+                        if (
+                          !nextMatch ||
+                          nextMatch.blockIdx !== match.blockIdx ||
+                          nextMatch.side !== match.side
+                        ) {
+                          break;
+                        }
+                        runIndices.push(nextSeg.idx);
+                        sIdx++;
+                      }
+                      const hasInteractive = runIndices.some((rIdx) => {
+                        const row = rows[rIdx];
+                        const rowKey = `split-${hIdx}-${rIdx}`;
+                        return (
+                          splitFindingsPerRow[rIdx].length > 0 ||
+                          (splitGithubPerRow[rIdx]?.some((c) => !c.isResolved) ?? false) ||
+                          (commentComposer !== null && commentComposer.rowKey === rowKey) ||
+                          (tempHighlightLine !== null && row.lineNumbers.includes(tempHighlightLine))
+                        );
+                      });
+                      if (hasInteractive) {
+                        for (const rIdx of runIndices) {
+                          splitSegments.push({ kind: 'row', idx: rIdx });
+                        }
+                      } else {
+                        const movedKey = makeMovedBlockToggleKey(
+                          activeFile.path,
+                          match.blockIdx,
+                          match.side
+                        );
+                        if (expandedMovedBlocks[movedKey]) {
+                          splitSegments.push({
+                            kind: 'moved-expanded',
+                            block: match.block,
+                            blockIdx: match.blockIdx,
+                            side: match.side,
+                            indices: runIndices
+                          });
+                        } else {
+                          splitSegments.push({
+                            kind: 'moved-collapsed',
+                            block: match.block,
+                            blockIdx: match.blockIdx,
+                            side: match.side,
+                            startIdx: runIndices[0],
+                            endIdx: runIndices[runIndices.length - 1]
+                          });
+                        }
+                      }
+                    }
+                  } else {
+                    splitSegments.push(...rawSplitSegments);
+                  }
+
+                  const renderSplitRowByIdx = (rIdx: number) => {
+                    const row = rows[rIdx];
+                    const rowKey = `split-${hIdx}-${rIdx}`;
+                    const anchored = splitFindingsPerRow[rIdx];
+                    const anchoredGh = splitGithubPerRow[rIdx] ?? [];
+                    const anchorLine =
+                      row.right?.line.newLineNumber ?? row.left?.line.oldLineNumber ?? 0;
+                    const isLineHighlighted =
+                      tempHighlightLine !== null && row.lineNumbers.includes(tempHighlightLine);
+
+                    return (
+                      <React.Fragment key={rowKey}>
+                        <SplitDiffLineRow
+                          row={row}
+                          rowKey={rowKey}
+                          highlighted={isLineHighlighted}
+                          primaryLine={anchorLine}
+                          wrapLines={wrapLines}
+                          onStartComment={handleStartComment}
+                        />
+                        {commentComposer && commentComposer.rowKey === rowKey && (
+                          <InlineCommentComposer
+                            line={commentComposer.line}
+                            side={commentComposer.side}
+                            stickyStyle={stickyStyle}
+                            onSubmit={handleSubmitComment}
+                            onCancel={handleCancelComment}
+                          />
+                        )}
+                        {renderGithubThreadCluster(rowKey, anchoredGh)}
+                        {renderFindingCluster(rowKey, anchorLine, anchored)}
+                      </React.Fragment>
+                    );
+                  };
 
                   return (
                     <div
@@ -1539,11 +1935,25 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     >
                       <div
                         style={stickyStyle}
-                        className="diff-hunk-row sticky left-0 z-10 flex items-center gap-2 px-4 py-1 text-[11px] font-medium"
+                        className="diff-hunk-row sticky left-0 z-10 flex items-center justify-between gap-2 px-4 py-1 text-[11px] font-medium"
                       >
                         <span>
                           {hunk.header.startsWith('@@') ? hunk.header : `@@ ${hunk.header}`}
                         </span>
+                        {semanticDiffEnabled && isFormatOnlyHunk && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedFormatHunks((prev) => ({
+                                ...prev,
+                                [formatHunkKey]: false
+                              }))
+                            }
+                            className="rounded px-1.5 py-0 font-sans text-[10px] font-semibold text-cyan-700 transition-colors hover:bg-cyan-500/15 dark:text-cyan-300"
+                          >
+                            Ẩn lại hunk format
+                          </button>
+                        )}
                       </div>
 
                       {splitSegments.map((seg) => {
@@ -1570,45 +1980,114 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                           );
                         }
 
-                        const rIdx = seg.idx;
-                        const row = rows[rIdx];
-                        const rowKey = `split-${hIdx}-${rIdx}`;
-                        const anchored = splitFindingsPerRow[rIdx];
-                        const anchoredGh = splitGithubPerRow[rIdx] ?? [];
-                        const anchorLine =
-                          row.right?.line.newLineNumber ?? row.left?.line.oldLineNumber ?? 0;
-                        const isLineHighlighted =
-                          tempHighlightLine !== null && row.lineNumbers.includes(tempHighlightLine);
+                        if (seg.kind === 'moved-collapsed') {
+                          const movedKey = makeMovedBlockToggleKey(
+                            activeFile.path,
+                            seg.blockIdx,
+                            seg.side
+                          );
+                          return (
+                            <div
+                              key={`moved-split-${hIdx}-${seg.startIdx}-${movedKey}`}
+                              style={stickyStyle}
+                              className="sticky left-0 z-10 my-1 px-3 font-sans"
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedMovedBlocks((prev) => ({
+                                    ...prev,
+                                    [movedKey]: true
+                                  }))
+                                }
+                                className="flex w-full items-center justify-between gap-2 rounded-lg bg-indigo-500/[0.11] px-3 py-1.5 text-left text-[11px] text-indigo-700 transition-colors hover:bg-indigo-500/[0.17] dark:bg-cyan-500/[0.12] dark:text-cyan-200 dark:hover:bg-cyan-500/[0.18]"
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <span aria-hidden="true" className="shrink-0 font-semibold">
+                                    ⇄
+                                  </span>
+                                  <span className="truncate">
+                                    <span className="font-mono font-semibold">
+                                      {seg.block.symbolName}
+                                    </span>
+                                    {' — chỉ di chuyển từ dòng '}
+                                    <span className="font-mono tabular-nums">
+                                      {seg.block.oldStartLine}
+                                    </span>
+                                    {' → '}
+                                    <span className="font-mono tabular-nums">
+                                      {seg.block.newStartLine}
+                                    </span>
+                                    {' ('}
+                                    <span className="font-mono tabular-nums">
+                                      {seg.block.lineCount}
+                                    </span>
+                                    {' dòng, giống '}
+                                    <span className="font-mono tabular-nums">
+                                      {Math.round(seg.block.similarity * 100)}%
+                                    </span>
+                                    {')'}
+                                  </span>
+                                  <span className="hidden shrink-0 rounded bg-indigo-500/14 px-1.5 py-0 font-mono text-[9.5px] font-medium text-indigo-700 dark:bg-cyan-500/16 dark:text-cyan-300 sm:inline">
+                                    {seg.side === 'old' ? 'vị trí cũ' : 'vị trí mới'}
+                                  </span>
+                                </div>
+                                <span className="shrink-0 rounded-md bg-indigo-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-indigo-700 dark:bg-cyan-500/18 dark:text-cyan-200">
+                                  Xem chi tiết
+                                </span>
+                              </button>
+                            </div>
+                          );
+                        }
 
-                        return (
-                          <React.Fragment key={rowKey}>
-                            <SplitDiffLineRow
-                              row={row}
-                              rowKey={rowKey}
-                              highlighted={isLineHighlighted}
-                              primaryLine={anchorLine}
-                              wrapLines={wrapLines}
-                              onStartComment={handleStartComment}
-                            />
-                            {commentComposer && commentComposer.rowKey === rowKey && (
-                              <InlineCommentComposer
-                                line={commentComposer.line}
-                                side={commentComposer.side}
-                                stickyStyle={stickyStyle}
-                                onSubmit={handleSubmitComment}
-                                onCancel={handleCancelComment}
-                              />
-                            )}
-                            {renderGithubThreadCluster(rowKey, anchoredGh)}
-                            {renderFindingCluster(rowKey, anchorLine, anchored)}
-                          </React.Fragment>
-                        );
+                        if (seg.kind === 'moved-expanded') {
+                          const movedKey = makeMovedBlockToggleKey(
+                            activeFile.path,
+                            seg.blockIdx,
+                            seg.side
+                          );
+                          return (
+                            <React.Fragment key={`moved-exp-split-${hIdx}-${seg.indices[0]}-${movedKey}`}>
+                              <div
+                                style={stickyStyle}
+                                className="sticky left-0 z-10 mt-1 px-3 font-sans"
+                              >
+                                <div className="flex items-center justify-between gap-2 rounded-t-lg bg-indigo-500/[0.08] px-3 py-1 text-[10.5px] text-indigo-700 dark:bg-cyan-500/[0.09] dark:text-cyan-300">
+                                  <span className="truncate">
+                                    ⇄ <span className="font-mono font-semibold">{seg.block.symbolName}</span>{' '}
+                                    — chỉ di chuyển từ dòng{' '}
+                                    <span className="font-mono tabular-nums">
+                                      {seg.block.oldStartLine} → {seg.block.newStartLine}
+                                    </span>{' '}
+                                    ({seg.block.lineCount} dòng, giống{' '}
+                                    {Math.round(seg.block.similarity * 100)}%)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedMovedBlocks((prev) => ({
+                                        ...prev,
+                                        [movedKey]: false
+                                      }))
+                                    }
+                                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold transition-colors hover:bg-indigo-500/16 dark:hover:bg-cyan-500/16"
+                                  >
+                                    Thu gọn
+                                  </button>
+                                </div>
+                              </div>
+                              {seg.indices.map(renderSplitRowByIdx)}
+                            </React.Fragment>
+                          );
+                        }
+
+                        return renderSplitRowByIdx(seg.idx);
                       })}
                     </div>
                   );
                 }
 
-                // Unified Diff Mode (with Focus Mode ±4 line folding & large-file cap)
+                // Unified Diff Mode (with Focus Mode ±4 line folding, Semantic Diff & large-file cap)
                 const linesToRender =
                   hunk.lines.length > remainingBudget
                     ? hunk.lines.slice(0, remainingBudget)
@@ -1647,11 +2126,29 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   return anchored;
                 });
 
-                type UnifiedSegment =
+                type RawUnifiedSegment =
                   | { kind: 'line'; idx: number }
                   | { kind: 'folded'; startIdx: number; endIdx: number };
 
-                const segments: UnifiedSegment[] = [];
+                type UnifiedSegment =
+                  | RawUnifiedSegment
+                  | {
+                      kind: 'moved-collapsed';
+                      block: MovedCodeBlock;
+                      blockIdx: number;
+                      side: 'old' | 'new';
+                      startIdx: number;
+                      endIdx: number;
+                    }
+                  | {
+                      kind: 'moved-expanded';
+                      block: MovedCodeBlock;
+                      blockIdx: number;
+                      side: 'old' | 'new';
+                      indices: number[];
+                    };
+
+                const rawSegments: RawUnifiedSegment[] = [];
                 if (focusMode && findingLineIndices.length > 0) {
                   const visibleMask = new Array<boolean>(linesToRender.length).fill(false);
                   for (const fi of findingLineIndices) {
@@ -1662,7 +2159,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   let cursor = 0;
                   while (cursor < linesToRender.length) {
                     if (visibleMask[cursor]) {
-                      segments.push({ kind: 'line', idx: cursor });
+                      rawSegments.push({ kind: 'line', idx: cursor });
                       cursor++;
                     } else {
                       const startIdx = cursor;
@@ -1671,18 +2168,135 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       const rangeKey = `${activeFile.path}:${hIdx}:${startIdx}-${endIdx}`;
                       if (endIdx - startIdx + 1 <= 2 || expandedCleanRanges[rangeKey]) {
                         for (let k = startIdx; k <= endIdx; k++) {
-                          segments.push({ kind: 'line', idx: k });
+                          rawSegments.push({ kind: 'line', idx: k });
                         }
                       } else {
-                        segments.push({ kind: 'folded', startIdx, endIdx });
+                        rawSegments.push({ kind: 'folded', startIdx, endIdx });
                       }
                     }
                   }
                 } else {
                   for (let k = 0; k < linesToRender.length; k++) {
-                    segments.push({ kind: 'line', idx: k });
+                    rawSegments.push({ kind: 'line', idx: k });
                   }
                 }
+
+                const segments: UnifiedSegment[] = [];
+                if (semanticDiffEnabled && movedBlocks.length > 0) {
+                  let sIdx = 0;
+                  while (sIdx < rawSegments.length) {
+                    const cur = rawSegments[sIdx];
+                    if (cur.kind !== 'line') {
+                      segments.push(cur);
+                      sIdx++;
+                      continue;
+                    }
+                    const match = findMovedBlockForLine(linesToRender[cur.idx], movedBlocks);
+                    if (!match) {
+                      segments.push(cur);
+                      sIdx++;
+                      continue;
+                    }
+                    const runIndices: number[] = [cur.idx];
+                    sIdx++;
+                    while (sIdx < rawSegments.length) {
+                      const nextSeg = rawSegments[sIdx];
+                      if (nextSeg.kind !== 'line') break;
+                      const nextMatch = findMovedBlockForLine(
+                        linesToRender[nextSeg.idx],
+                        movedBlocks
+                      );
+                      if (
+                        !nextMatch ||
+                        nextMatch.blockIdx !== match.blockIdx ||
+                        nextMatch.side !== match.side
+                      ) {
+                        break;
+                      }
+                      runIndices.push(nextSeg.idx);
+                      sIdx++;
+                    }
+                    const hasInteractive = runIndices.some((lIdx) => {
+                      const line = linesToRender[lIdx];
+                      const rowKey = `uni-${hIdx}-${lIdx}`;
+                      return (
+                        lineFindingsPerIdx[lIdx].length > 0 ||
+                        (lineGithubPerIdx[lIdx]?.some((c) => !c.isResolved) ?? false) ||
+                        (commentComposer !== null && commentComposer.rowKey === rowKey) ||
+                        (tempHighlightLine !== null &&
+                          (line.newLineNumber === tempHighlightLine ||
+                            line.oldLineNumber === tempHighlightLine))
+                      );
+                    });
+                    if (hasInteractive) {
+                      for (const lIdx of runIndices) {
+                        segments.push({ kind: 'line', idx: lIdx });
+                      }
+                    } else {
+                      const movedKey = makeMovedBlockToggleKey(
+                        activeFile.path,
+                        match.blockIdx,
+                        match.side
+                      );
+                      if (expandedMovedBlocks[movedKey]) {
+                        segments.push({
+                          kind: 'moved-expanded',
+                          block: match.block,
+                          blockIdx: match.blockIdx,
+                          side: match.side,
+                          indices: runIndices
+                        });
+                      } else {
+                        segments.push({
+                          kind: 'moved-collapsed',
+                          block: match.block,
+                          blockIdx: match.blockIdx,
+                          side: match.side,
+                          startIdx: runIndices[0],
+                          endIdx: runIndices[runIndices.length - 1]
+                        });
+                      }
+                    }
+                  }
+                } else {
+                  segments.push(...rawSegments);
+                }
+
+                const renderUnifiedLineByIdx = (lIdx: number) => {
+                  const line = linesToRender[lIdx];
+                  const rowKey = `uni-${hIdx}-${lIdx}`;
+                  const anchored = lineFindingsPerIdx[lIdx];
+                  const anchoredGh = lineGithubPerIdx[lIdx] ?? [];
+                  const anchorLine = line.newLineNumber ?? line.oldLineNumber ?? 0;
+                  const isLineHighlighted =
+                    tempHighlightLine !== null &&
+                    (line.newLineNumber === tempHighlightLine ||
+                      line.oldLineNumber === tempHighlightLine);
+
+                  return (
+                    <React.Fragment key={rowKey}>
+                      <UnifiedDiffLineRow
+                        line={line}
+                        rowKey={rowKey}
+                        tokens={lineTokensList[lIdx] ?? []}
+                        highlighted={isLineHighlighted}
+                        wrapLines={wrapLines}
+                        onStartComment={handleStartComment}
+                      />
+                      {commentComposer && commentComposer.rowKey === rowKey && (
+                        <InlineCommentComposer
+                          line={commentComposer.line}
+                          side={commentComposer.side}
+                          stickyStyle={stickyStyle}
+                          onSubmit={handleSubmitComment}
+                          onCancel={handleCancelComment}
+                        />
+                      )}
+                      {renderGithubThreadCluster(rowKey, anchoredGh)}
+                      {renderFindingCluster(rowKey, anchorLine, anchored)}
+                    </React.Fragment>
+                  );
+                };
 
                 return (
                   <div
@@ -1691,11 +2305,25 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   >
                     <div
                       style={stickyStyle}
-                      className="diff-hunk-row sticky left-0 z-10 flex items-center gap-2 px-4 py-1 text-[11px] font-medium"
+                      className="diff-hunk-row sticky left-0 z-10 flex items-center justify-between gap-2 px-4 py-1 text-[11px] font-medium"
                     >
                       <span>
                         {hunk.header.startsWith('@@') ? hunk.header : `@@ ${hunk.header}`}
                       </span>
+                      {semanticDiffEnabled && isFormatOnlyHunk && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedFormatHunks((prev) => ({
+                              ...prev,
+                              [formatHunkKey]: false
+                            }))
+                          }
+                          className="rounded px-1.5 py-0 font-sans text-[10px] font-semibold text-cyan-700 transition-colors hover:bg-cyan-500/15 dark:text-cyan-300"
+                        >
+                          Ẩn lại hunk format
+                        </button>
+                      )}
                     </div>
 
                     {segments.map((seg) => {
@@ -1722,40 +2350,108 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         );
                       }
 
-                      const lIdx = seg.idx;
-                      const line = linesToRender[lIdx];
-                      const rowKey = `uni-${hIdx}-${lIdx}`;
-                      const anchored = lineFindingsPerIdx[lIdx];
-                      const anchoredGh = lineGithubPerIdx[lIdx] ?? [];
-                      const anchorLine = line.newLineNumber ?? line.oldLineNumber ?? 0;
-                      const isLineHighlighted =
-                        tempHighlightLine !== null &&
-                        (line.newLineNumber === tempHighlightLine ||
-                          line.oldLineNumber === tempHighlightLine);
+                      if (seg.kind === 'moved-collapsed') {
+                        const movedKey = makeMovedBlockToggleKey(
+                          activeFile.path,
+                          seg.blockIdx,
+                          seg.side
+                        );
+                        return (
+                          <div
+                            key={`moved-uni-${hIdx}-${seg.startIdx}-${movedKey}`}
+                            style={stickyStyle}
+                            className="sticky left-0 z-10 my-1 px-3 font-sans"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedMovedBlocks((prev) => ({
+                                  ...prev,
+                                  [movedKey]: true
+                                }))
+                              }
+                              className="flex w-full items-center justify-between gap-2 rounded-lg bg-indigo-500/[0.11] px-3 py-1.5 text-left text-[11px] text-indigo-700 transition-colors hover:bg-indigo-500/[0.17] dark:bg-cyan-500/[0.12] dark:text-cyan-200 dark:hover:bg-cyan-500/[0.18]"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span aria-hidden="true" className="shrink-0 font-semibold">
+                                  ⇄
+                                </span>
+                                <span className="truncate">
+                                  <span className="font-mono font-semibold">
+                                    {seg.block.symbolName}
+                                  </span>
+                                  {' — chỉ di chuyển từ dòng '}
+                                  <span className="font-mono tabular-nums">
+                                    {seg.block.oldStartLine}
+                                  </span>
+                                  {' → '}
+                                  <span className="font-mono tabular-nums">
+                                    {seg.block.newStartLine}
+                                  </span>
+                                  {' ('}
+                                  <span className="font-mono tabular-nums">
+                                    {seg.block.lineCount}
+                                  </span>
+                                  {' dòng, giống '}
+                                  <span className="font-mono tabular-nums">
+                                    {Math.round(seg.block.similarity * 100)}%
+                                  </span>
+                                  {')'}
+                                </span>
+                                <span className="hidden shrink-0 rounded bg-indigo-500/14 px-1.5 py-0 font-mono text-[9.5px] font-medium text-indigo-700 dark:bg-cyan-500/16 dark:text-cyan-300 sm:inline">
+                                  {seg.side === 'old' ? 'vị trí cũ' : 'vị trí mới'}
+                                </span>
+                              </div>
+                              <span className="shrink-0 rounded-md bg-indigo-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-indigo-700 dark:bg-cyan-500/18 dark:text-cyan-200">
+                                Xem chi tiết
+                              </span>
+                            </button>
+                          </div>
+                        );
+                      }
 
-                      return (
-                        <React.Fragment key={rowKey}>
-                          <UnifiedDiffLineRow
-                            line={line}
-                            rowKey={rowKey}
-                            tokens={lineTokensList[lIdx] ?? []}
-                            highlighted={isLineHighlighted}
-                            wrapLines={wrapLines}
-                            onStartComment={handleStartComment}
-                          />
-                          {commentComposer && commentComposer.rowKey === rowKey && (
-                            <InlineCommentComposer
-                              line={commentComposer.line}
-                              side={commentComposer.side}
-                              stickyStyle={stickyStyle}
-                              onSubmit={handleSubmitComment}
-                              onCancel={handleCancelComment}
-                            />
-                          )}
-                          {renderGithubThreadCluster(rowKey, anchoredGh)}
-                          {renderFindingCluster(rowKey, anchorLine, anchored)}
-                        </React.Fragment>
-                      );
+                      if (seg.kind === 'moved-expanded') {
+                        const movedKey = makeMovedBlockToggleKey(
+                          activeFile.path,
+                          seg.blockIdx,
+                          seg.side
+                        );
+                        return (
+                          <React.Fragment key={`moved-exp-uni-${hIdx}-${seg.indices[0]}-${movedKey}`}>
+                            <div
+                              style={stickyStyle}
+                              className="sticky left-0 z-10 mt-1 px-3 font-sans"
+                            >
+                              <div className="flex items-center justify-between gap-2 rounded-t-lg bg-indigo-500/[0.08] px-3 py-1 text-[10.5px] text-indigo-700 dark:bg-cyan-500/[0.09] dark:text-cyan-300">
+                                <span className="truncate">
+                                  ⇄ <span className="font-mono font-semibold">{seg.block.symbolName}</span>{' '}
+                                  — chỉ di chuyển từ dòng{' '}
+                                  <span className="font-mono tabular-nums">
+                                    {seg.block.oldStartLine} → {seg.block.newStartLine}
+                                  </span>{' '}
+                                  ({seg.block.lineCount} dòng, giống{' '}
+                                  {Math.round(seg.block.similarity * 100)}%)
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedMovedBlocks((prev) => ({
+                                      ...prev,
+                                      [movedKey]: false
+                                    }))
+                                  }
+                                  className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold transition-colors hover:bg-indigo-500/16 dark:hover:bg-cyan-500/16"
+                                >
+                                  Thu gọn
+                                </button>
+                              </div>
+                            </div>
+                            {seg.indices.map(renderUnifiedLineByIdx)}
+                          </React.Fragment>
+                        );
+                      }
+
+                      return renderUnifiedLineByIdx(seg.idx);
                     })}
                   </div>
                 );
@@ -2158,8 +2854,11 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
       return () => window.removeEventListener('mousedown', onDocClick);
     }, [moreOpen]);
 
-    const sourceMeta = SOURCE_META[finding.source];
-    const severityMeta = SEVERITY_META[finding.severity];
+    const sourceMeta = SOURCE_META[finding.source] ?? SOURCE_META['ast-100'];
+    const severityMeta = SEVERITY_META[finding.severity] ?? SEVERITY_META.medium;
+    const isAstGrepRule =
+      finding.ruleId.startsWith('ast-grep') ||
+      finding.ruleName.toLowerCase().includes('ast-grep');
     const isResolved = finding.decision !== 'pending';
     const isAccepted = finding.decision === 'accepted';
     const isDismissed = finding.decision === 'dismissed' || finding.decision === 'false-positive';
@@ -2313,6 +3012,16 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             {finding.source !== 'human' && (
               <span className="font-mono text-[10px] text-[var(--text-muted)]">
                 {finding.ruleId}
+              </span>
+            )}
+
+            {/* ast-grep Structural Engine Indicator */}
+            {isAstGrepRule && (
+              <span
+                className="rounded-md bg-cyan-500/14 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-700 dark:text-cyan-300"
+                title="Quy tắc khớp cấu trúc AST (ast-grep)"
+              >
+                ast-grep
               </span>
             )}
 

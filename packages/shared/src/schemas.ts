@@ -100,7 +100,7 @@ export const COMPILE_RULE_SCHEMA = {
         description: { type: 'string' },
         engine: {
           type: 'string',
-          enum: ['ast-regex', 'structure', 'ai-scoped']
+          enum: ['ast-regex', 'ast-grep', 'structure', 'ai-scoped']
         },
         category: {
           type: 'string',
@@ -119,6 +119,11 @@ export const COMPILE_RULE_SCHEMA = {
           items: { type: 'string' }
         },
         pattern: { type: 'string' },
+        astGrepLanguage: {
+          type: 'string',
+          enum: ['typescript', 'tsx', 'html', 'css']
+        },
+        fixPattern: { type: 'string' },
         allowedPaths: {
           type: 'array',
           items: { type: 'string' }

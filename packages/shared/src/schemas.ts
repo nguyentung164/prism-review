@@ -25,6 +25,7 @@ export const AI_REVIEW_BATCH_SCHEMA = {
           'title',
           'message',
           'suggestion',
+          'evidenceQuote',
           'confidence'
         ],
         properties: {
@@ -64,6 +65,10 @@ export const AI_REVIEW_BATCH_SCHEMA = {
           suggestion: {
             type: 'string',
             description: 'Concrete fix or replacement code snippet / shared file to import.'
+          },
+          evidenceQuote: {
+            type: 'string',
+            description: 'Exact verbatim substring (>= 8 chars) copied directly from the offending line in the provided diff hunk.'
           },
           confidence: {
             type: 'number',
@@ -109,7 +114,19 @@ export const COMPILE_RULE_SCHEMA = {
           type: 'array',
           items: { type: 'string' }
         },
+        excludeGlobs: {
+          type: 'array',
+          items: { type: 'string' }
+        },
         pattern: { type: 'string' },
+        allowedPaths: {
+          type: 'array',
+          items: { type: 'string' }
+        },
+        disallowedPaths: {
+          type: 'array',
+          items: { type: 'string' }
+        },
         triggers: {
           type: 'array',
           items: { type: 'string' }

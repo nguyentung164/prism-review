@@ -7,14 +7,80 @@ import type {
   ParsedFileDiff,
   RepoAsset,
   RepoDNA,
+  ReviewRule,
 } from '@prism/shared';
+import { matchesRuleGlobs, stripInlineIgnoredFindings } from '../rules/loader.js';
 import {
   extractAssetsFromSource,
   getOrParseSourceFile,
   splitIdentifierTokens,
 } from './repo-dna.js';
 
-const TRIVIAL_LITERALS = new Set(['', '0', '1', '-1', 'true', 'false', 'null', 'undefined']);
+const TRIVIAL_LITERALS = new Set([
+  '',
+  '0',
+  '1',
+  '-1',
+  'true',
+  'false',
+  'null',
+  'undefined',
+  'active',
+  'inactive',
+  'pending',
+  'error',
+  'success',
+  'failed',
+  'loading',
+  'idle',
+  'open',
+  'closed',
+  'enabled',
+  'disabled',
+  'yes',
+  'no',
+  'default',
+  'none',
+  'all',
+  'other',
+  'unknown',
+  'draft',
+  'done',
+  'created',
+  'updated',
+  'deleted',
+  'asc',
+  'desc',
+  'get',
+  'post',
+  'put',
+  'patch',
+  'delete',
+]);
+
+function isDomainSpecificLiteral(raw: string): boolean {
+  const trimmed = raw.trim();
+  // Multi-word / compound tokens (snake_case, kebab-case, paths, namespaces, spaces)
+  if (/[_\-/.:\s]/.test(trimmed) && trimmed.length >= 5) return true;
+  // HTTP status codes (e.g. 401, 403, 404, 409, 429, 500)
+  if (/^[1-5]\d{2}$/.test(trimmed)) return true;
+  // Longer non-trivial domain enum words (e.g. CANCELLED, REFUNDED, SHIPPING)
+  if (trimmed.length >= 7) return true;
+  return false;
+}
+
+function calibrateDuplicateConfidence(match: DuplicateMatch): number {
+  switch (match.matchType) {
+    case 'exact-name':
+      return 0.95;
+    case 'value-overlap':
+      return Number(Math.min(0.95, Math.max(0.72, match.similarity)).toFixed(2));
+    case 'structural':
+      return Number(Math.min(0.88, Math.max(0.70, match.similarity)).toFixed(2));
+    case 'semantic':
+      return Number(Math.min(0.85, match.similarity * 0.85).toFixed(2));
+  }
+}
 
 const NOISE_PREFIX_RE = /^(my|local|temp|tmp|new|custom|app|feature|comp)_?/i;
 
@@ -175,10 +241,14 @@ function evaluateCandidate(
       }
       const coverageOfNew = overlap.length / newVals.size;
       const minCoverage = overlap.length / Math.min(newVals.size, existingVals.size);
-      if (overlap.length >= 2 && (coverageOfNew >= 0.5 || minCoverage >= 0.5)) {
-        const similarity = Number(
-          Math.min(0.99, Math.max(coverageOfNew, minCoverage)).toFixed(2),
-        );
+      const overlapRatio = Math.max(coverageOfNew, minCoverage);
+      const hasStrongThreePlus = overlap.length >= 3 && overlapRatio >= 0.5;
+      const hasDomainSpecificTwo =
+        overlap.length >= 2 &&
+        overlapRatio >= 0.75 &&
+        overlap.some((v) => isDomainSpecificLiteral(v));
+      if (hasStrongThreePlus || hasDomainSpecificTwo) {
+        const similarity = Number(Math.min(0.99, overlapRatio).toFixed(2));
         return {
           newSymbol: newAsset.name,
           newKind: newAsset.kind,
@@ -262,12 +332,15 @@ function buildDuplicateFinding(
   runId: string,
   unitId: string,
   contentLines: string[],
+  rule?: ReviewRule,
 ): Finding {
   const isConstOrEnum = match.newKind === 'constant' || match.newKind === 'enum';
   const ruleId = isConstOrEnum ? 'dna-duplicate-constant' : 'dna-duplicate-helper';
-  const ruleName = isConstOrEnum
-    ? 'Trùng file/biến Constant đã có trong repo chung'
-    : 'Tự viết lại Helper / Pipe / Model đã có sẵn';
+  const ruleName =
+    rule?.name ??
+    (isConstOrEnum
+      ? 'Trùng file/biến Constant đã có trong repo chung'
+      : 'Tự viết lại Helper / Pipe / Model đã có sẵn');
 
   const importPath = computeImportPath(match.newFilePath, match.existingAsset.filePath);
   const pct = Math.round(match.similarity * 100);
@@ -298,7 +371,7 @@ function buildDuplicateFinding(
     line: match.newLine,
     side: 'RIGHT',
     category: 'duplicate',
-    severity: isConstOrEnum ? 'high' : 'medium',
+    severity: rule?.severity ?? (isConstOrEnum ? 'high' : 'medium'),
     source: 'repo-dna',
     ruleId,
     ruleName,
@@ -309,7 +382,8 @@ function buildDuplicateFinding(
     duplicateMatch: match,
     decision: 'pending',
     verified: true,
-    confidence: 1.0,
+    confidence: calibrateDuplicateConfidence(match),
+    ...(rule?.mode === 'shadow' ? { shadow: true } : {}),
   };
 }
 
@@ -450,9 +524,15 @@ export function detectDuplicateAssets(
   runId: string,
   unitByFile: Map<string, string>,
   sourceFileCache?: Map<string, ts.SourceFile>,
+  rules?: ReviewRule[],
 ): { matches: DuplicateMatch[]; findings: Finding[] } {
   const matches: DuplicateMatch[] = [];
   const findings: Finding[] = [];
+  const ruleById = new Map<string, ReviewRule>((rules ?? []).map((r) => [r.id, r]));
+  const filesByPath = new Map<string, ParsedFileDiff>();
+  for (const f of files) {
+    filesByPath.set(f.path.replace(/\\/g, '/').replace(/^\.\//, ''), f);
+  }
 
   // Consider existing assets in RepoDNA (exclude files newly added in this same PR)
   const addedPathsInPr = new Set(
@@ -523,11 +603,18 @@ export function detectDuplicateAssets(
       }
 
       if (bestMatch) {
+        const isConstOrEnum = bestMatch.newKind === 'constant' || bestMatch.newKind === 'enum';
+        const dupRuleId = isConstOrEnum ? 'dna-duplicate-constant' : 'dna-duplicate-helper';
+        const dupRule = ruleById.get(dupRuleId);
+        if (dupRule) {
+          if (!dupRule.enabled) continue;
+          if (!matchesRuleGlobs(file.path, dupRule.globs ?? [], dupRule.excludeGlobs)) continue;
+        }
         matches.push(bestMatch);
-        findings.push(buildDuplicateFinding(bestMatch, runId, unitId, contentLines));
+        findings.push(buildDuplicateFinding(bestMatch, runId, unitId, contentLines, dupRule));
       }
     }
   }
 
-  return { matches, findings };
+  return { matches, findings: stripInlineIgnoredFindings(findings, filesByPath) };
 }

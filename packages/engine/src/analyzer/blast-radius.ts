@@ -323,6 +323,15 @@ async function runFsFallbackScan(
   );
 }
 
+export function sortBlastRadiusCallers(callers: BlastRadiusCaller[]): BlastRadiusCaller[] {
+  return [...callers].sort((a, b) => {
+    const aBrokenExt = !a.inPr && Boolean(a.compilerBroken) ? 0 : !a.inPr ? 1 : 2;
+    const bBrokenExt = !b.inPr && Boolean(b.compilerBroken) ? 0 : !b.inPr ? 1 : 2;
+    if (aBrokenExt !== bBrokenExt) return aBrokenExt - bBrokenExt;
+    return a.filePath.localeCompare(b.filePath);
+  });
+}
+
 export async function computeBlastRadius(
   repoPath: string,
   units: AngularUnit[],

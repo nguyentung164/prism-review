@@ -20,7 +20,8 @@ import type {
   ReviewRun
 } from '@prism/shared';
 import { apiClient, openExternalUrl } from '../api/client';
-import { fileBasename, SEVERITY_META } from '../utils/format';
+import { computeMergeReadiness, fileBasename, SEVERITY_META } from '../utils/format';
+import { MergeReadinessStrip } from './MergeReadinessStrip';
 
 interface ExportActionModalProps {
   open: boolean;
@@ -62,14 +63,21 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   const [copied, setCopied] = useState(false);
 
   const acceptedFindings = useMemo(
-    () => (run ? run.findings.filter((f) => f.decision === 'accepted') : []),
+    () => (run ? run.findings.filter((f) => f.decision === 'accepted' && !f.shadow) : []),
+    [run]
+  );
+
+  const shadowAcceptedCount = useMemo(
+    () => (run ? run.findings.filter((f) => f.decision === 'accepted' && Boolean(f.shadow)).length : 0),
     [run]
   );
 
   const pendingFindings = useMemo(
-    () => (run ? run.findings.filter((f) => f.decision === 'pending') : []),
+    () => (run ? run.findings.filter((f) => f.decision === 'pending' && !f.shadow) : []),
     [run]
   );
+
+  const mergeGate = useMemo(() => (run ? computeMergeReadiness(run) : null), [run]);
 
   const acceptedCountBySeverity = useMemo(() => {
     const counts: Record<FindingSeverity, number> = {
@@ -93,6 +101,11 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   const githubFindings = useMemo(
     () => severityFilteredFindings.filter((f) => !excludedIds.has(f.id)),
     [severityFilteredFindings, excludedIds]
+  );
+
+  const suggestionCount = useMemo(
+    () => githubFindings.filter((f) => Boolean(f.githubSuggestion)).length,
+    [githubFindings]
   );
 
   // Reset modal state & smart default tab/severity filter when modal opens
@@ -314,6 +327,9 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5">
           {tab === 'github' ? (
             <div className="flex flex-col gap-4">
+              {/* Merge Readiness Gate */}
+              {mergeGate && <MergeReadinessStrip gate={mergeGate} compact />}
+
               {/* Smart Severity Filter Chips (Styled Buttons — Zero Native Checkboxes) */}
               {acceptedFindings.length > 0 && (
                 <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]/55 p-3">
@@ -448,6 +464,11 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                                 <span className="min-w-0 flex-1 truncate font-medium">
                                   {f.title}
                                 </span>
+                                {f.githubSuggestion && (
+                                  <span className="shrink-0 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                    1-click
+                                  </span>
+                                )}
                               </button>
                             );
                           })}
@@ -525,10 +546,23 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                       </button>
                     )}
                   </div>
-                  <span className="font-mono text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
-                    {githubFindings.length} / {acceptedFindings.length} inline comments sẽ đẩy
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {suggestionCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
+                        <Sparkles className="h-2.5 w-2.5" />
+                        {suggestionCount} gợi ý 1-click Commit
+                      </span>
+                    )}
+                    <span className="font-mono text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
+                      {githubFindings.length} / {acceptedFindings.length} inline comments sẽ đẩy
+                    </span>
+                  </div>
                 </div>
+                {shadowAcceptedCount > 0 && (
+                  <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">
+                    Đã tự động loại trừ {shadowAcceptedCount} nhận xét ở chế độ Shadow khỏi danh sách đẩy GitHub.
+                  </p>
+                )}
                 <textarea
                   rows={5}
                   value={summaryBody}

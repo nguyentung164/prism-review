@@ -8,6 +8,7 @@ import {
   EyeOff,
   Flame,
   FolderTree,
+  History,
   Search,
   Sparkles,
   VolumeX,
@@ -41,6 +42,10 @@ interface UnitSidebarProps {
   onToggleOnlyHighSeverity: () => void;
   hideReviewed: boolean;
   onToggleHideReviewed: () => void;
+  changedFilesCount: number;
+  changedFilesSet?: Set<string>;
+  onlyChangedSincePrevRun: boolean;
+  onToggleOnlyChangedSincePrevRun: () => void;
   reviewedUnitIds: Set<string>;
   onSelectUnit: (unitId: string, filePath?: string) => void;
 }
@@ -64,6 +69,10 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     onToggleOnlyHighSeverity,
     hideReviewed,
     onToggleHideReviewed,
+    changedFilesCount,
+    changedFilesSet,
+    onlyChangedSincePrevRun,
+    onToggleOnlyChangedSincePrevRun,
     reviewedUnitIds,
     onSelectUnit
   }) => {
@@ -151,6 +160,11 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       const risk = RISK_META[unit.riskTier];
       const hasCritical = pendingFindings.some((f) => f.severity === 'critical');
       const hasDuplicate = pendingFindings.some((f) => f.category === 'duplicate');
+      const displayedFiles =
+        onlyChangedSincePrevRun && changedFilesSet && changedFilesSet.size > 0
+          ? unit.files.filter((f) => changedFilesSet.has(f.path))
+          : unit.files;
+      const roleFiles = displayedFiles.length > 0 ? displayedFiles : unit.files;
 
       return (
         <button
@@ -202,7 +216,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
           {/* Calm Neutral Mini Role Pills + Diff Stats */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1">
-              {unit.files.slice(0, 4).map((f) => (
+              {roleFiles.slice(0, 4).map((f) => (
                 <span
                   key={f.path}
                   className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1 py-0 font-mono text-[9px] font-medium text-[var(--text-muted)]"
@@ -210,9 +224,9 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                   {shortRolePill(f.role, f.path)}
                 </span>
               ))}
-              {unit.files.length > 4 && (
+              {roleFiles.length > 4 && (
                 <span className="font-mono text-[9px] text-[var(--text-muted)]">
-                  +{unit.files.length - 4}
+                  +{roleFiles.length - 4}
                 </span>
               )}
             </div>
@@ -324,6 +338,21 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                 <EyeOff className="h-2.5 w-2.5" />
                 Ẩn xem
               </button>
+              {changedFilesCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onToggleOnlyChangedSincePrevRun}
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition-colors ${
+                    onlyChangedSincePrevRun
+                      ? 'border-violet-500/50 bg-violet-500/18 text-violet-700 dark:text-violet-300'
+                      : 'border-violet-500/25 bg-violet-500/[0.06] text-violet-700/80 hover:bg-violet-500/14 dark:text-violet-300/85'
+                  }`}
+                  title={`Chỉ hiển thị ${changedFilesCount} file mới sửa từ vòng review trước`}
+                >
+                  <History className="h-2.5 w-2.5" />
+                  Chỉ mới sửa
+                </button>
+              )}
             </div>
             <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
               {orderedUnits.length}/{activeUnitsCount}

@@ -14,9 +14,13 @@ import type {
   BatchFindingUpdateResponse,
   CreateManualFindingResponse,
   DeleteManualFindingResponse,
+  DryRunRuleResponse,
+  FalsePositiveSuppression,
   FileSliceResponse,
   FixPromptResult,
-  ReviewRun
+  ReviewRule,
+  ReviewRun,
+  RulePrecisionStats
 } from '@prism/shared';
 
 async function waitForCompletion(
@@ -133,13 +137,24 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
     expect(ruleIds.has('ts-explicit-any-or-ignore')).toBe(true);
     expect(ruleIds.has('scss-hardcoded-hex')).toBe(true);
 
-    // 5. Blast Radius catches external callers outside the PR for BaseApiService
+    // 5. Blast Radius + Real TypeScript Compiler Ground-Truth Verification
+    expect(completedRun.compilerCheck?.ran).toBe(true);
+    expect(completedRun.compilerCheck?.tool).toBe('tsc');
+    expect(completedRun.compilerCheck?.brokenExternalCallers).toBeGreaterThanOrEqual(4);
+    expect(completedRun.headCommitSha).toMatch(/^[0-9a-f]{40}$/i);
+
     const baseApiUnit = completedRun.units.find((u) =>
       u.files.some((f) => f.path.endsWith('base-api.service.ts'))
     );
     expect(baseApiUnit).toBeDefined();
     expect(baseApiUnit!.blastRadius.length).toBeGreaterThanOrEqual(4);
     expect(baseApiUnit!.blastRadius.some((c) => !c.inPr)).toBe(true);
+    const brokenBaseApiCallers = baseApiUnit!.blastRadius.filter(
+      (c) => !c.inPr && c.compilerBroken && c.compilerCode === 'TS2554'
+    );
+    expect(brokenBaseApiCallers.length).toBeGreaterThanOrEqual(1);
+    // Compiler-broken external callers are prioritized at the top of blastRadius
+    expect(baseApiUnit!.blastRadius[0]?.compilerBroken).toBe(true);
   }, 30_000);
 
   it('persists finding decisions in SQLite and generates a structured Vietnamese Fix Prompt', () => {
@@ -330,7 +345,155 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
       expect(sseText).toContain(`"runId":"${completedRun.id}"`);
       expect(sseText).toContain('"partial":false');
 
-      // Second demo review computes Incremental Re-Review Delta & carries over dismissed decisions
+      // POST /api/rules/dry-run: ReDoS guard + testbench + live PR match count
+      const redosRes = await fetch(`${handle.url}/api/rules/dry-run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: demoInfo.repoPath,
+          runId: completedRun.id,
+          rule: {
+            id: 'test-redos',
+            name: 'Unsafe ReDoS Rule',
+            description: 'Catastrophic backtracking test',
+            enabled: true,
+            engine: 'ast-regex',
+            category: 'ast',
+            severity: 'high',
+            globs: ['**/*.ts'],
+            pattern: '(\\w+)+$',
+            source: 'project'
+          } satisfies ReviewRule
+        })
+      });
+      expect(redosRes.status).toBe(200);
+      const redosJson = (await redosRes.json()) as DryRunRuleResponse;
+      expect(redosJson.regexSafe).toBe(false);
+      expect(redosJson.regexWarning).toBeTruthy();
+
+      const validDryRunRes = await fetch(`${handle.url}/api/rules/dry-run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: demoInfo.repoPath,
+          runId: completedRun.id,
+          rule: {
+            id: 'test-no-localstorage',
+            name: 'Ban direct localStorage',
+            description: 'Disallow localStorage.setItem in app services',
+            enabled: true,
+            engine: 'ast-regex',
+            category: 'security',
+            severity: 'high',
+            globs: ['**/*.ts'],
+            pattern: 'localStorage\\.setItem\\(',
+            source: 'project'
+          } satisfies ReviewRule,
+          mustMatch: ["localStorage.setItem('auth_token', token);"],
+          mustNotMatch: ["tokenStorage.save('auth_token', token);"]
+        })
+      });
+      expect(validDryRunRes.status).toBe(200);
+      const validDryRunJson = (await validDryRunRes.json()) as DryRunRuleResponse;
+      expect(validDryRunJson.regexSafe).toBe(true);
+      expect(validDryRunJson.testResults).toHaveLength(2);
+      expect(validDryRunJson.testResults.every((r) => r.passed)).toBe(true);
+      expect(validDryRunJson.prMatchCount).toBeGreaterThanOrEqual(2);
+      expect(validDryRunJson.prMatches.some((m) => m.filePath.includes('crm-sync.service.ts'))).toBe(true);
+
+      // Scoped false-positive suppression ('folder') + Undo cleanup when reverted back to 'pending'
+      const fpTarget = fetchedRun.findings.find(
+        (f) => f.decision === 'pending' && !batchTargets.some((b) => b.id === f.id)
+      )!;
+      expect(fpTarget).toBeDefined();
+
+      const markFpRes = await fetch(
+        `${handle.url}/api/runs/${completedRun.id}/findings/${encodeURIComponent(fpTarget.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            decision: 'false-positive',
+            suppressionScope: 'folder',
+            falsePositiveReason: 'Folder exempted during Wave 2 E2E test'
+          })
+        }
+      );
+      expect(markFpRes.status).toBe(200);
+
+      const rulesAfterFpRes = await fetch(
+        `${handle.url}/api/rules?repoPath=${encodeURIComponent(demoInfo.repoPath)}`
+      );
+      expect(rulesAfterFpRes.status).toBe(200);
+      const rulesAfterFp = (await rulesAfterFpRes.json()) as {
+        rules: ReviewRule[];
+        suppressions: FalsePositiveSuppression[];
+        stats: Record<string, RulePrecisionStats>;
+      };
+      const expectedFolderPattern = `${path.posix.dirname(fpTarget.filePath)}/**`;
+      expect(
+        rulesAfterFp.suppressions.some(
+          (s) =>
+            s.ruleId === fpTarget.ruleId &&
+            s.scope === 'folder' &&
+            s.filePattern === expectedFolderPattern
+        )
+      ).toBe(true);
+      expect(rulesAfterFp.stats).toBeDefined();
+      expect(rulesAfterFp.stats[fpTarget.ruleId]?.falsePositives).toBeGreaterThanOrEqual(1);
+      const totalAcceptedStats = Object.values(rulesAfterFp.stats).reduce(
+        (sum, s) => sum + s.accepted,
+        0
+      );
+      const totalDismissedStats = Object.values(rulesAfterFp.stats).reduce(
+        (sum, s) => sum + s.dismissed,
+        0
+      );
+      expect(totalAcceptedStats).toBeGreaterThanOrEqual(2);
+      expect(totalDismissedStats).toBeGreaterThanOrEqual(5);
+
+      // Undo false-positive back to 'pending' removes matching suppression cleanly
+      const undoFpRes = await fetch(
+        `${handle.url}/api/runs/${completedRun.id}/findings/${encodeURIComponent(fpTarget.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ decision: 'pending' })
+        }
+      );
+      expect(undoFpRes.status).toBe(200);
+
+      const rulesAfterUndoRes = await fetch(
+        `${handle.url}/api/rules?repoPath=${encodeURIComponent(demoInfo.repoPath)}`
+      );
+      const rulesAfterUndo = (await rulesAfterUndoRes.json()) as {
+        suppressions: FalsePositiveSuppression[];
+      };
+      expect(
+        rulesAfterUndo.suppressions.some(
+          (s) =>
+            s.ruleId === fpTarget.ruleId &&
+            s.scope === 'folder' &&
+            s.filePattern === expectedFolderPattern
+        )
+      ).toBe(false);
+
+      // Create a persistent human comment so Round 2 Incremental Re-Review carries it over
+      const carryManualRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/findings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          unitId: targetUnit.id,
+          filePath: targetFile.path,
+          line: 15,
+          severity: 'medium',
+          title: 'Ghi chú carry-over qua Round 2',
+          message: 'Kiểm tra xử lý error state khi API timeout.'
+        })
+      });
+      expect(carryManualRes.status).toBe(200);
+
+      // Second demo review computes Incremental Re-Review Delta & carries over dismissed + human comments
       const demoRes = await fetch(`${handle.url}/api/runs/demo`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -347,7 +510,16 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
       expect(demoRun.deltaSummary!.fixed).toBe(0);
       expect(demoRun.deltaSummary!.added).toBe(0);
       expect(demoRun.deltaSummary!.carriedOverDismissed).toBe(5);
+      expect(demoRun.deltaSummary!.carriedOverHuman).toBeGreaterThanOrEqual(1);
       expect(demoRun.summary.countsByDecision.dismissed).toBe(5);
+      expect(
+        demoRun.findings.some(
+          (f) =>
+            f.source === 'human' &&
+            f.title === 'Ghi chú carry-over qua Round 2' &&
+            f.carriedOverStatus === 'unchanged'
+        )
+      ).toBe(true);
 
       // DELETE /api/runs/:runId deletes run cleanly from SQLite
       const deleteRunRes = await fetch(`${handle.url}/api/runs/${demoRun.id}`, {

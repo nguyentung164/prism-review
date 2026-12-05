@@ -12,7 +12,8 @@ import type {
   FindingSeverity,
   RepoDNA,
   ReviewRun,
-  ReviewRunSummary
+  ReviewRunSummary,
+  RulePrecisionStats
 } from '@prism/shared';
 
 export interface FindingPatch {
@@ -50,6 +51,9 @@ interface PreparedStatements {
   listRunsByRepo: StatementSync;
   listRunsAll: StatementSync;
   backfillDecision: StatementSync;
+  getLegacyNullDecisionRunIds: StatementSync;
+  updateDecisionTelemetry: StatementSync;
+  getRulePrecisionStatsByRepo: StatementSync;
   getCompletedRunsByRepo: StatementSync;
   deleteRun: StatementSync;
   deleteCheckpointsForRun: StatementSync;
@@ -125,6 +129,7 @@ function buildRunSummaryProjection(run: ReviewRun): ReviewRun {
     duplicates: [],
     checkpoints: [],
     ...(run.previousRunId !== undefined ? { previousRunId: run.previousRunId } : {}),
+    ...(run.headCommitSha !== undefined ? { headCommitSha: run.headCommitSha } : {}),
     ...(run.deltaSummary !== undefined ? { deltaSummary: run.deltaSummary } : {}),
     ...(run.error !== undefined ? { error: run.error } : {})
   };
@@ -142,6 +147,7 @@ export function computeHealthScore(
   let weightedPenalty = 0;
 
   for (const f of findings) {
+    if (f.shadow === true) continue;
     const decision = decisionOverrides?.get(f.id)?.decision ?? f.decision;
     if (decision === 'dismissed' || decision === 'false-positive') continue;
 
@@ -306,6 +312,9 @@ export class PrismDatabase {
         decision TEXT NOT NULL,
         edited_message TEXT,
         updated_at TEXT NOT NULL,
+        repo_path TEXT,
+        rule_id TEXT,
+        source TEXT,
         PRIMARY KEY (run_id, finding_id)
       );
 
@@ -342,6 +351,24 @@ export class PrismDatabase {
     if (!cols.some((c) => c.name === 'summary_json')) {
       this.db.exec(`ALTER TABLE review_runs ADD COLUMN summary_json TEXT;`);
     }
+
+    // Safe migration for pre-existing DBs created before rule telemetry columns were added
+    const fdCols = this.db
+      .prepare(`PRAGMA table_info(finding_decisions)`)
+      .all() as Array<{ name: string }>;
+    if (!fdCols.some((c) => c.name === 'repo_path')) {
+      this.db.exec(`ALTER TABLE finding_decisions ADD COLUMN repo_path TEXT;`);
+    }
+    if (!fdCols.some((c) => c.name === 'rule_id')) {
+      this.db.exec(`ALTER TABLE finding_decisions ADD COLUMN rule_id TEXT;`);
+    }
+    if (!fdCols.some((c) => c.name === 'source')) {
+      this.db.exec(`ALTER TABLE finding_decisions ADD COLUMN source TEXT;`);
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_finding_decisions_repo_rule
+        ON finding_decisions(repo_path, rule_id);
+    `);
   }
 
   private initPreparedStatements(): void {
@@ -362,12 +389,17 @@ export class PrismDatabase {
       `),
       clearDecisionsForRun: this.db.prepare(`DELETE FROM finding_decisions WHERE run_id = ?`),
       upsertDecision: this.db.prepare(`
-        INSERT INTO finding_decisions (run_id, finding_id, decision, edited_message, updated_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO finding_decisions (
+          run_id, finding_id, decision, edited_message, updated_at, repo_path, rule_id, source
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id, finding_id) DO UPDATE SET
           decision = excluded.decision,
           edited_message = excluded.edited_message,
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at,
+          repo_path = COALESCE(excluded.repo_path, finding_decisions.repo_path),
+          rule_id = COALESCE(excluded.rule_id, finding_decisions.rule_id),
+          source = COALESCE(excluded.source, finding_decisions.source)
       `),
       deleteDecision: this.db.prepare(
         `DELETE FROM finding_decisions WHERE run_id = ? AND finding_id = ?`
@@ -411,8 +443,32 @@ export class PrismDatabase {
         LIMIT ?
       `),
       backfillDecision: this.db.prepare(`
-        INSERT OR IGNORE INTO finding_decisions (run_id, finding_id, decision, edited_message, updated_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT OR IGNORE INTO finding_decisions (
+          run_id, finding_id, decision, edited_message, updated_at, repo_path, rule_id, source
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      getLegacyNullDecisionRunIds: this.db.prepare(`
+        SELECT DISTINCT run_id
+        FROM finding_decisions
+        WHERE rule_id IS NULL OR repo_path IS NULL
+      `),
+      updateDecisionTelemetry: this.db.prepare(`
+        UPDATE finding_decisions
+        SET repo_path = ?, rule_id = ?, source = ?
+        WHERE run_id = ? AND finding_id = ?
+      `),
+      getRulePrecisionStatsByRepo: this.db.prepare(`
+        SELECT
+          rule_id,
+          SUM(CASE WHEN decision = 'accepted' THEN 1 ELSE 0 END) AS accepted,
+          SUM(CASE WHEN decision = 'dismissed' THEN 1 ELSE 0 END) AS dismissed,
+          SUM(CASE WHEN decision = 'false-positive' THEN 1 ELSE 0 END) AS false_positives
+        FROM finding_decisions
+        WHERE repo_path = ?
+          AND rule_id IS NOT NULL
+          AND decision IN ('accepted', 'dismissed', 'false-positive')
+        GROUP BY rule_id
       `),
       getCompletedRunsByRepo: this.db.prepare(`
         SELECT id, summary_json
@@ -646,7 +702,10 @@ export class PrismDatabase {
             f.id,
             f.decision,
             f.editedMessage ?? null,
-            nowIso
+            nowIso,
+            stripped.repoPath,
+            f.ruleId ?? null,
+            f.source ?? null
           );
         }
       }
@@ -660,7 +719,10 @@ export class PrismDatabase {
               mf.id,
               mf.decision,
               mf.editedMessage ?? null,
-              nowIso
+              nowIso,
+              stripped.repoPath,
+              mf.ruleId ?? null,
+              mf.source ?? null
             );
           }
         }
@@ -848,7 +910,10 @@ export class PrismDatabase {
                 f.id,
                 f.decision,
                 f.editedMessage ?? null,
-                nowIso
+                nowIso,
+                normalizeRepoPath(full.repoPath),
+                f.ruleId ?? null,
+                f.source ?? null
               );
             }
           }
@@ -927,6 +992,95 @@ export class PrismDatabase {
     return deleted;
   }
 
+  public getManualFindings(runId: string): Finding[] {
+    return this.loadManualFindings(runId);
+  }
+
+  public getFindingDecision(runId: string, findingId: string): FindingDecision | null {
+    const existingRow = this.stmts.getDecision.get(runId, findingId) as DecisionRow | undefined;
+    if (existingRow) {
+      return existingRow.decision as FindingDecision;
+    }
+    const loaded = this.loadRunMetaAndSummary(runId);
+    const baseFinding = loaded?.meta.findingsById.get(findingId);
+    return baseFinding ? baseFinding.decision : null;
+  }
+
+  public getRulePrecisionStats(repoPath: string): Record<string, RulePrecisionStats> {
+    const normalized = normalizeRepoPath(repoPath);
+
+    // Lazily backfill any legacy finding_decisions rows missing rule_id or repo_path
+    const legacyRuns = this.stmts.getLegacyNullDecisionRunIds.all() as Array<{ run_id: string }>;
+    if (legacyRuns.length > 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const { run_id: legacyRunId } of legacyRuns) {
+          const dataRow = this.stmts.getRunData.get(legacyRunId) as { data_json: string } | undefined;
+          if (!dataRow) continue;
+          let fullRun: ReviewRun;
+          try {
+            fullRun = JSON.parse(dataRow.data_json) as ReviewRun;
+          } catch {
+            continue;
+          }
+          const runRepoPath = normalizeRepoPath(fullRun.repoPath);
+          const allFindings = this.mergeFindingsWithManual(
+            fullRun.findings ?? [],
+            this.loadManualFindings(legacyRunId)
+          );
+          const byId = new Map<string, Finding>(allFindings.map((f) => [f.id, f]));
+          const decRows = this.stmts.getDecisionsForRun.all(legacyRunId) as unknown as DecisionRow[];
+          for (const dr of decRows) {
+            const matched = byId.get(dr.finding_id);
+            this.stmts.updateDecisionTelemetry.run(
+              runRepoPath,
+              matched?.ruleId ?? null,
+              matched?.source ?? null,
+              legacyRunId,
+              dr.finding_id
+            );
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    const rows = this.stmts.getRulePrecisionStatsByRepo.all(normalized) as Array<{
+      rule_id: string;
+      accepted: number | null;
+      dismissed: number | null;
+      false_positives: number | null;
+    }>;
+
+    const stats: Record<string, RulePrecisionStats> = {};
+    for (const row of rows) {
+      if (!row.rule_id) continue;
+      const accepted = Number(row.accepted ?? 0);
+      const dismissed = Number(row.dismissed ?? 0);
+      const falsePositives = Number(row.false_positives ?? 0);
+      const total = accepted + dismissed + falsePositives;
+      const precision = total > 0 ? accepted / total : null;
+      const noisy = total >= 5 && precision !== null && precision < 0.6;
+      const suggestDisable = total >= 10 && precision !== null && precision < 0.35;
+
+      stats[row.rule_id] = {
+        ruleId: row.rule_id,
+        accepted,
+        dismissed,
+        falsePositives,
+        total,
+        precision,
+        noisy,
+        suggestDisable
+      };
+    }
+
+    return stats;
+  }
+
   public addManualFinding(runId: string, finding: Finding): ReviewRunSummary | null {
     const loaded = this.loadRunMetaAndSummary(runId);
     if (!loaded) return null;
@@ -946,7 +1100,10 @@ export class PrismDatabase {
           finding.id,
           finding.decision,
           finding.editedMessage ?? null,
-          nowIso
+          nowIso,
+          normalizeRepoPath(summaryProjection.repoPath),
+          finding.ruleId ?? null,
+          finding.source ?? null
         );
       }
 
@@ -1063,7 +1220,10 @@ export class PrismDatabase {
         findingId,
         nextDecision,
         nextEditedMessage ?? null,
-        nowIso
+        nowIso,
+        normalizeRepoPath(summaryProjection.repoPath),
+        baseFinding.ruleId ?? null,
+        baseFinding.source ?? null
       );
 
       const decisionMap = this.loadDecisionMap(runId);
@@ -1130,7 +1290,10 @@ export class PrismDatabase {
           item.findingId,
           nextDecision,
           nextEditedMessage ?? null,
-          nowIso
+          nowIso,
+          normalizeRepoPath(summaryProjection.repoPath),
+          baseFinding.ruleId ?? null,
+          baseFinding.source ?? null
         );
 
         decisionMap.set(item.findingId, {

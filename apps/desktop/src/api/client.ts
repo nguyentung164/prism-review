@@ -8,6 +8,8 @@ import {
   type CreateManualFindingRequest,
   type CreateManualFindingResponse,
   type DeleteManualFindingResponse,
+  type DryRunRuleRequest,
+  type DryRunRuleResponse,
   type EnvironmentStatus,
   type FalsePositiveSuppression,
   type FileSliceResponse,
@@ -23,8 +25,10 @@ import {
   type ReviewRule,
   type ReviewRun,
   type ReviewRunSummary,
+  type RulePrecisionStats,
   type ScanProgressEvent,
   type StartReviewRequest,
+  type SuppressionScope,
   type UnitAiReviewRequest,
   type UnitAiReviewResponse
 } from '@prism/shared';
@@ -51,6 +55,7 @@ export interface RepoInfoResponse {
 export interface RulesListResponse {
   rules: ReviewRule[];
   suppressions: FalsePositiveSuppression[];
+  stats?: Record<string, RulePrecisionStats>;
 }
 
 export class ApiError extends Error {
@@ -168,6 +173,19 @@ export const apiClient = {
     return request<RulesListResponse>(
       `${API_ROUTES.RULES_LIST}${encodeQuery({ repoPath })}`
     );
+  },
+
+  getRules(repoPath: string): Promise<RulesListResponse> {
+    return request<RulesListResponse>(
+      `${API_ROUTES.RULES_LIST}${encodeQuery({ repoPath })}`
+    );
+  },
+
+  dryRunRule(payload: DryRunRuleRequest): Promise<DryRunRuleResponse> {
+    return request<DryRunRuleResponse>(API_ROUTES.RULES_DRY_RUN, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
   },
 
   saveRule(repoPath: string, rule: ReviewRule): Promise<{ rules: ReviewRule[] }> {
@@ -300,6 +318,7 @@ export const apiClient = {
       decision?: FindingDecision;
       editedMessage?: string;
       falsePositiveReason?: string;
+      suppressionScope?: SuppressionScope;
     }
   ): Promise<Finding> {
     return request<Finding>(

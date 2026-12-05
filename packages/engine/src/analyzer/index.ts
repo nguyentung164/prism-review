@@ -3,4 +3,5 @@ export { scanRepoDNA, extractAssetsFromSource, getOrParseSourceFile } from './re
 export { detectDuplicateAssets } from './duplicate-detector.js';
 export { analyzeConsistencyDrift } from './consistency-drift.js';
 export { runAngularAstRules } from './angular-ast-rules.js';
-export { computeBlastRadius } from './blast-radius.js';
+export { computeBlastRadius, sortBlastRadiusCallers } from './blast-radius.js';
+export { runCompilerCheck } from './compiler-check.js';

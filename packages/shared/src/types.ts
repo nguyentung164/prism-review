@@ -118,6 +118,10 @@ export interface BlastRadiusCaller {
   symbol: string;
   snippet: string;
   inPr: boolean;
+  /** True when real tsc / ngc compiler check confirmed a build error at/near this caller */
+  compilerBroken?: boolean;
+  compilerCode?: string;
+  compilerMessage?: string;
 }
 
 export interface AngularUnit {
@@ -309,6 +313,18 @@ export interface Finding {
   editedMessage?: string;
   verified: boolean;
   confidence: number; // 0..1 (AST rules = 1.0)
+  /** True if emitted by a rule in shadow mode (excluded from health score & default GitHub export) */
+  shadow?: boolean;
+  /** Exact verbatim code snippet verified against the diff hunk */
+  evidenceQuote?: string;
+  /** Native GitHub ```suggestion replacement block for 1-click commit */
+  githubSuggestion?: {
+    startLine?: number;
+    endLine: number;
+    replacement: string;
+  };
+  /** Status for carried-over manual human comments across Incremental Re-Review rounds */
+  carriedOverStatus?: 'line-changed' | 'unchanged';
 }
 
 export type RuleEngineKind =
@@ -328,25 +344,124 @@ export interface ReviewRule {
   category: FindingCategory;
   severity: FindingSeverity;
   globs: string[];
+  /** Optional exclude glob patterns (e.g. legacy folders or spec files) */
+  excludeGlobs?: string[];
+  /** 'enforce' (default) or 'shadow' (observe precision without impacting score/export) */
+  mode?: 'enforce' | 'shadow';
   /** Optional regex/AST pattern for custom deterministic rules */
   pattern?: string;
+  /** Deterministic path rules when engine === 'structure' */
+  allowedPaths?: string[];
+  disallowedPaths?: string[];
   /** Trigger keywords/imports to decide whether to invoke an AI-scoped rule */
   triggers?: string[];
   /** Focused instruction passed to Claude/Codex CLI when engine === 'ai-scoped' */
   promptInstruction?: string;
   goodExample?: string;
   badExample?: string;
+  /** Unit-test samples validated before saving */
+  mustMatch?: string[];
+  mustNotMatch?: string[];
   source: 'builtin' | 'project' | 'learned';
   createdAt?: string;
 }
+
+export type SuppressionScope = 'line' | 'file' | 'folder' | 'repo';
 
 export interface FalsePositiveSuppression {
   id: string;
   ruleId: string;
   filePattern: string;
   symbolOrSnippet?: string;
+  scope?: SuppressionScope;
   reason: string;
   createdAt: string;
+}
+
+export interface RulePrecisionStats {
+  ruleId: string;
+  accepted: number;
+  dismissed: number;
+  falsePositives: number;
+  total: number;
+  /** accepted / (accepted + dismissed + falsePositives), null if total === 0 */
+  precision: number | null;
+  /** True when total >= 5 and precision < 0.60 */
+  noisy: boolean;
+  /** True when total >= 10 and precision < 0.35 */
+  suggestDisable: boolean;
+}
+
+export interface DryRunRuleRequest {
+  repoPath: string;
+  rule: ReviewRule;
+  runId?: string;
+  mustMatch?: string[];
+  mustNotMatch?: string[];
+}
+
+export interface DryRunRuleTestResult {
+  kind: 'must-match' | 'must-not-match';
+  sample: string;
+  passed: boolean;
+  matchedSnippet?: string;
+}
+
+export interface DryRunRuleMatch {
+  filePath: string;
+  line: number;
+  snippet: string;
+}
+
+export interface DryRunRuleResponse {
+  regexSafe: boolean;
+  regexWarning?: string;
+  testResults: DryRunRuleTestResult[];
+  prMatchCount: number;
+  prMatches: DryRunRuleMatch[];
+  warning?: string;
+}
+
+export interface GitHubReviewComment {
+  id: string;
+  threadId?: string;
+  filePath: string;
+  line: number;
+  author: string;
+  body: string;
+  createdAt: string;
+  isResolved: boolean;
+  isOutdated?: boolean;
+  url?: string;
+  replies?: Array<{
+    author: string;
+    body: string;
+    createdAt: string;
+  }>;
+}
+
+export interface CompilerCheckSummary {
+  ran: boolean;
+  tool: 'tsc' | 'ngc' | 'none';
+  durationMs: number;
+  totalErrors: number;
+  brokenExternalCallers: number;
+  error?: string;
+}
+
+export interface MergeReadinessCheck {
+  id: string;
+  label: string;
+  passed: boolean;
+  blocking: boolean;
+  detail: string;
+  count: number;
+}
+
+export interface MergeReadinessGate {
+  ready: boolean;
+  blockingFailed: number;
+  checks: MergeReadinessCheck[];
 }
 
 // ----------------------------------------------------------------------------
@@ -403,12 +518,21 @@ export interface ReviewRun {
   checkpoints: BatchCheckpoint[];
   /** Previous run id for the same repo + PR/branch (Incremental Re-Review) */
   previousRunId?: string;
+  /** Head commit SHA when this run was scanned (for True Round-2 Diff) */
+  headCommitSha?: string;
+  /** File paths changed between previousRunId.headCommitSha and current headCommitSha */
+  changedFilesSincePrevRun?: string[];
+  /** Synced existing GitHub PR review comments & threads (anti-duplicate + read replies) */
+  githubComments?: GitHubReviewComment[];
+  /** Real tsc / ngc compiler ground-truth verification summary */
+  compilerCheck?: CompilerCheckSummary;
   /** Delta comparison against previousRunId */
   deltaSummary?: {
     fixed: number;
     persisted: number;
     added: number;
     carriedOverDismissed: number;
+    carriedOverHuman?: number;
   };
   error?: string;
 }
@@ -501,6 +625,7 @@ export interface BatchFindingUpdateItem {
   decision?: FindingDecision;
   editedMessage?: string;
   falsePositiveReason?: string;
+  suppressionScope?: SuppressionScope;
 }
 
 export interface BatchFindingUpdateRequest {
@@ -553,6 +678,8 @@ export interface UnitAiReviewRequest {
   provider: 'claude-cli' | 'codex-cli' | 'both';
   claudeModel?: string;
   codexModel?: string;
+  /** Optional 1-line Tech Lead focus instruction for this unit deep-dive */
+  customFocus?: string;
 }
 
 export interface UnitAiReviewResponse {

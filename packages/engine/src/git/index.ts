@@ -3,6 +3,11 @@ export {
   getRepoName,
   getRepoInfo,
   fetchPrDiff,
+  getHeadCommitSha,
+  getChangedFilesBetween,
+  fetchGitHubPrComments,
+  isDuplicateGitHubComment,
+  formatFindingForGitHubComment,
   publishGitHubReview,
 } from './github.js';
 

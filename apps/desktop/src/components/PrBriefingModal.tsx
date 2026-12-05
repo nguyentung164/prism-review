@@ -12,7 +12,8 @@ import {
   X
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
-import { fileBasename, healthScoreColor, RISK_META } from '../utils/format';
+import { computeMergeReadiness, fileBasename, healthScoreColor, RISK_META } from '../utils/format';
+import { MergeReadinessStrip } from './MergeReadinessStrip';
 
 interface PrBriefingModalProps {
   open: boolean;
@@ -145,6 +146,8 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     [run]
   );
 
+  const mergeGate = useMemo(() => (run ? computeMergeReadiness(run) : null), [run]);
+
   if (!open || !run) return null;
 
   const score = Math.max(0, Math.min(100, Math.round(run.summary.healthScore)));
@@ -213,6 +216,9 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 space-y-5 overflow-y-auto p-5">
+          {/* 0. Merge Readiness Gate */}
+          {mergeGate && <MergeReadinessStrip gate={mergeGate} />}
+
           {/* 1. Feature Clusters Grid */}
           <section>
             <div className="mb-2.5 flex items-center justify-between">

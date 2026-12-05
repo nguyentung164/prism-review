@@ -110,6 +110,30 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     globs: ['**/*.html'],
     source: 'builtin'
   },
+  {
+    id: 'drift-change-detection',
+    name: 'Lệch chuẩn Change Detection Strategy (Default vs OnPush)',
+    description:
+      'Phát hiện component dùng Default change detection trong khi chuẩn repo/PR dùng ChangeDetectionStrategy.OnPush.',
+    enabled: true,
+    engine: 'consistency',
+    category: 'consistency',
+    severity: 'medium',
+    globs: ['**/*.component.ts'],
+    source: 'builtin'
+  },
+  {
+    id: 'drift-http-layer',
+    name: 'Lệch chuẩn gọi API (HttpClient trực tiếp vs BaseApiService)',
+    description:
+      'Phát hiện file gọi HttpClient trực tiếp trong khi dự án đã có BaseApiService làm tầng gọi HTTP thống nhất.',
+    enabled: true,
+    engine: 'consistency',
+    category: 'consistency',
+    severity: 'medium',
+    globs: ['**/*.ts'],
+    source: 'builtin'
+  },
 
   // ── 4. Deterministic Angular & TypeScript AST Rules (100% precision) ─────
   {

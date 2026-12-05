@@ -16,7 +16,8 @@ import type {
   FindingDecision,
   ReviewProvider,
   ReviewRun,
-  ScanProgressEvent
+  ScanProgressEvent,
+  SuppressionScope
 } from '@prism/shared';
 import {
   apiClient,
@@ -216,6 +217,7 @@ export const App: React.FC = () => {
   const [onlyWithFindings, setOnlyWithFindings] = useState(false);
   const [onlyHighSeverity, setOnlyHighSeverity] = useState(false);
   const [hideReviewed, setHideReviewed] = useState(false);
+  const [onlyChangedSincePrevRun, setOnlyChangedSincePrevRun] = useState(false);
   const [reviewedUnitIds, setReviewedUnitIds] = useState<Set<string>>(() => new Set());
   const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split'>('unified');
   const [focusMode, setFocusMode] = useState(false);
@@ -325,6 +327,7 @@ export const App: React.FC = () => {
     setFocusMode(Boolean(saved?.focusMode));
     setCardsCollapsed(false);
     setOnlyHighSeverity(false);
+    setOnlyChangedSincePrevRun(false);
 
     if (saved?.selectedUnitId && run.units.some((u) => u.id === saved.selectedUnitId)) {
       const unit = run.units.find((u) => u.id === saved.selectedUnitId)!;
@@ -962,18 +965,36 @@ export const App: React.FC = () => {
     return count;
   }, [reviewableUnits, reviewedUnitIds]);
 
+  const changedFilesSincePrevSet = useMemo(
+    () => new Set(activeRun?.changedFilesSincePrevRun ?? []),
+    [activeRun?.changedFilesSincePrevRun]
+  );
+
   const selectedUnit = useMemo(
     () => activeRun?.units.find((u) => u.id === selectedUnitId) ?? null,
     [activeRun, selectedUnitId]
   );
 
+  const effectiveSelectedUnit = useMemo(() => {
+    if (!selectedUnit) return null;
+    if (!onlyChangedSincePrevRun || changedFilesSincePrevSet.size === 0) {
+      return selectedUnit;
+    }
+    const filteredFiles = selectedUnit.files.filter((f) => changedFilesSincePrevSet.has(f.path));
+    if (filteredFiles.length === 0) return selectedUnit;
+    return {
+      ...selectedUnit,
+      files: filteredFiles
+    };
+  }, [selectedUnit, onlyChangedSincePrevRun, changedFilesSincePrevSet]);
+
   const effectiveFilePath = useMemo(() => {
-    if (!selectedUnit || selectedUnit.files.length === 0) return null;
-    if (selectedFilePath && selectedUnit.files.some((f) => f.path === selectedFilePath)) {
+    if (!effectiveSelectedUnit || effectiveSelectedUnit.files.length === 0) return null;
+    if (selectedFilePath && effectiveSelectedUnit.files.some((f) => f.path === selectedFilePath)) {
       return selectedFilePath;
     }
-    return selectedUnit.files[0]?.path ?? null;
-  }, [selectedUnit, selectedFilePath]);
+    return effectiveSelectedUnit.files[0]?.path ?? null;
+  }, [effectiveSelectedUnit, selectedFilePath]);
 
   // Exact visible ordered units matching UnitSidebar (with useDeferredValue for zero-lag typing!)
   const visibleOrderedUnits = useMemo(() => {
@@ -992,6 +1013,13 @@ export const App: React.FC = () => {
           return false;
         }
         if (hideReviewed && reviewedUnitIds.has(u.id)) return false;
+        if (
+          onlyChangedSincePrevRun &&
+          changedFilesSincePrevSet.size > 0 &&
+          !u.files.some((f) => changedFilesSincePrevSet.has(f.path))
+        ) {
+          return false;
+        }
         if (!q) return true;
         return (
           u.name.toLowerCase().includes(q) ||
@@ -1034,6 +1062,8 @@ export const App: React.FC = () => {
     onlyWithFindings,
     onlyHighSeverity,
     hideReviewed,
+    onlyChangedSincePrevRun,
+    changedFilesSincePrevSet,
     reviewedUnitIds,
     groupMode
   ]);
@@ -1301,6 +1331,7 @@ export const App: React.FC = () => {
         decision?: FindingDecision;
         editedMessage?: string;
         falsePositiveReason?: string;
+        suppressionScope?: SuppressionScope;
       },
       options?: { silentUndo?: boolean }
     ) => {
@@ -1489,14 +1520,19 @@ export const App: React.FC = () => {
 
   // FEATURE 2: On-Demand AI Deep-Dive per Unit (`✨ Soi AI`)
   const handleReviewUnitWithAi = useCallback(
-    async (unitId: string, chosenProvider: 'claude-cli' | 'codex-cli' | 'both') => {
+    async (
+      unitId: string,
+      chosenProvider: 'claude-cli' | 'codex-cli' | 'both',
+      customFocus?: string
+    ) => {
       if (!activeRun || aiReviewingUnitId) return;
       const runId = activeRun.id;
       const targetUnit = activeRun.units.find((u) => u.id === unitId);
       setAiReviewingUnitId(unitId);
       try {
         const res = await apiClient.reviewUnitWithAi(runId, unitId, {
-          provider: chosenProvider
+          provider: chosenProvider,
+          customFocus: customFocus?.trim() || undefined
         });
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
@@ -1759,12 +1795,19 @@ export const App: React.FC = () => {
 
       setSelectedUnitId(targetUnit.id);
       setSelectedFilePath(filePath);
+      if (
+        onlyChangedSincePrevRun &&
+        changedFilesSincePrevSet.size > 0 &&
+        !changedFilesSincePrevSet.has(filePath)
+      ) {
+        setOnlyChangedSincePrevRun(false);
+      }
 
       if (line && line > 0) {
         setHighlightLineRequest({ filePath, line, seq: Date.now() });
       }
     },
-    [activeRun, activeTab, onlyHighSeverity]
+    [activeRun, activeTab, onlyHighSeverity, onlyChangedSincePrevRun, changedFilesSincePrevSet]
   );
 
   const handleJumpToDiffLine = useCallback(
@@ -1843,6 +1886,10 @@ export const App: React.FC = () => {
 
   const handleToggleHideReviewed = useCallback(() => {
     setHideReviewed((v) => !v);
+  }, []);
+
+  const handleToggleOnlyChangedSincePrevRun = useCallback(() => {
+    setOnlyChangedSincePrevRun((v) => !v);
   }, []);
 
   const handleToggleFocusMode = useCallback(() => {
@@ -2134,6 +2181,10 @@ export const App: React.FC = () => {
                   onToggleOnlyHighSeverity={handleToggleOnlyHighSeverity}
                   hideReviewed={hideReviewed}
                   onToggleHideReviewed={handleToggleHideReviewed}
+                  changedFilesCount={changedFilesSincePrevSet.size}
+                  changedFilesSet={changedFilesSincePrevSet}
+                  onlyChangedSincePrevRun={onlyChangedSincePrevRun}
+                  onToggleOnlyChangedSincePrevRun={handleToggleOnlyChangedSincePrevRun}
                   reviewedUnitIds={reviewedUnitIds}
                   onSelectUnit={handleSelectUnit}
                 />
@@ -2151,10 +2202,11 @@ export const App: React.FC = () => {
             {/* Center Pane: Triplet File Tabs + Unified/Split Diff + Inline Finding Cards */}
             <DiffWorkspace
               repoPath={activeRun.repoPath}
-              unit={selectedUnit}
+              unit={effectiveSelectedUnit}
               selectedFilePath={effectiveFilePath}
               onSelectFilePath={setSelectedFilePath}
               findings={activeRun.findings}
+              githubComments={activeRun.githubComments}
               activeTab={activeTab}
               onlyHighSeverity={onlyHighSeverity}
               focusedFindingId={focusedFindingId}
@@ -2238,6 +2290,7 @@ export const App: React.FC = () => {
           <RuleStudioModal
             open={ruleStudioOpen}
             repoPath={activeRun?.repoPath || repoPath || '.'}
+            activeRunId={activeRun?.id}
             initialPrompt={ruleStudioDraft.prompt}
             initialSampleCode={ruleStudioDraft.sample}
             onClose={() => setRuleStudioOpen(false)}

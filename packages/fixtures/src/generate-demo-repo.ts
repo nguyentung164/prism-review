@@ -17,6 +17,7 @@ export interface DemoRepoResult {
 
 const BASE_BRANCH = 'main';
 const HEAD_BRANCH = 'feature/mega-checkout-and-crm';
+const FIXTURE_VERSION = 'v2-wave2-tsconfig-rxjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,7 +55,14 @@ function hasValidDemoRepo(repoPath: string): boolean {
   if (!fs.existsSync(path.join(repoPath, '.git'))) {
     return false;
   }
+  if (!fs.existsSync(path.join(repoPath, 'tsconfig.json'))) {
+    return false;
+  }
+  const versionPath = path.join(repoPath, '.git', 'prism-fixture-version');
   try {
+    if (!fs.existsSync(versionPath) || fs.readFileSync(versionPath, 'utf8').trim() !== FIXTURE_VERSION) {
+      return false;
+    }
     runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${BASE_BRANCH}`]);
     runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${HEAD_BRANCH}`]);
     return true;
@@ -348,20 +356,16 @@ Synthetic enterprise Angular 19 repository used by PrismReview to benchmark:
       {
         compileOnSave: false,
         compilerOptions: {
+          strict: false,
           target: 'ES2022',
-          module: 'ES2022',
+          module: 'ESNext',
           moduleResolution: 'bundler',
-          strict: true,
-          noImplicitOverride: true,
-          noPropertyAccessFromIndexSignature: true,
-          noImplicitReturns: true,
+          experimentalDecorators: true,
+          noEmit: true,
           skipLibCheck: true,
         },
-        angularCompilerOptions: {
-          strictInjectionParameters: true,
-          strictInputAccessModifiers: true,
-          strictTemplates: true,
-        },
+        include: ['src/**/*.ts'],
+        exclude: ['node_modules', 'dist'],
       },
       null,
       2,
@@ -1115,6 +1119,7 @@ export class ${className} implements OnInit {
   records$ = new BehaviorSubject<any[]>([]);
   selectedDetail: any = null;
   searchTerm: any = '';
+  totalCount = 0;
 
   constructor(
     private http: HttpClient,
@@ -1122,6 +1127,9 @@ export class ${className} implements OnInit {
   ) {}
 
   ngOnInit(): void {
+    this.records$.subscribe((rows) => {
+      this.totalCount = rows.length;
+    });
 ${nestedBlock}
   }
 
@@ -1970,6 +1978,8 @@ export async function ensureDemoAngularRepo(
       GIT_COMMITTER_DATE: '2026-12-05T16:20:00+07:00',
     },
   );
+
+  fs.writeFileSync(path.join(repoPath, '.git', 'prism-fixture-version'), `${FIXTURE_VERSION}\n`, 'utf8');
 
   const fileCount = countChangedFiles(repoPath);
 

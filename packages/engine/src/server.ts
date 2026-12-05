@@ -12,6 +12,7 @@ import {
   type CreateManualFindingRequest,
   type CreateManualFindingResponse,
   type DeleteManualFindingResponse,
+  type DryRunRuleRequest,
   type EnvironmentStatus,
   type FalsePositiveSuppression,
   type FileSliceLine,
@@ -24,6 +25,7 @@ import {
   type ReviewProvider,
   type ReviewRule,
   type StartReviewRequest,
+  type SuppressionScope,
   type UnitAiReviewRequest
 } from '@prism/shared';
 import { generateFixPrompt } from './ai/fix-prompt.js';
@@ -31,11 +33,13 @@ import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
 import { scanRepoDNA } from './analyzer/index.js';
 import { detectEnvironment, getRepoInfo, publishGitHubReview } from './git/index.js';
 import { ReviewPipelineManager } from './pipeline.js';
+import { dryRunRule } from './rules/dry-run.js';
 import {
   deleteRule,
   deleteSuppression,
   loadEffectiveRules,
   loadSuppressions,
+  removeMatchingSuppression,
   saveRule,
   saveSuppression,
   saveSuppressionsBatch,
@@ -89,6 +93,41 @@ function setCorsHeaders(res: ServerResponse): void {
 const GZIP_MIN_BYTES = 8 * 1024;
 const MAX_FILE_SLICE_BYTES = 10 * 1024 * 1024;
 const VALID_SEVERITIES = new Set<FindingSeverity>(['critical', 'high', 'medium', 'low', 'info']);
+
+function buildSuppressionInputForFinding(
+  finding: Finding,
+  suppressionScope?: SuppressionScope,
+  reason?: string
+): SuppressionInput {
+  const scope: SuppressionScope = suppressionScope ?? 'line';
+  const normFilePath = finding.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+
+  let filePattern: string;
+  let symbolOrSnippet: string | undefined;
+
+  if (scope === 'repo') {
+    filePattern = '**';
+  } else if (scope === 'folder') {
+    const dir = path.posix.dirname(normFilePath);
+    filePattern = dir && dir !== '.' ? `${dir}/**` : '**';
+  } else if (scope === 'file') {
+    filePattern = normFilePath;
+  } else {
+    filePattern = normFilePath;
+    symbolOrSnippet =
+      finding.duplicateMatch?.newSymbol ??
+      finding.codeSnippet?.trim().slice(0, 80) ??
+      undefined;
+  }
+
+  return {
+    ruleId: finding.ruleId,
+    filePattern,
+    ...(symbolOrSnippet ? { symbolOrSnippet } : {}),
+    scope,
+    reason: reason?.trim() || 'Marked as false positive during review'
+  };
+}
 
 function acceptsGzip(req?: IncomingMessage): boolean {
   const header = req?.headers['accept-encoding'];
@@ -349,7 +388,30 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
         }
         const rules = loadEffectiveRules(repoPath);
         const suppressions = loadSuppressions(repoPath);
-        await replyJson(200, { rules, suppressions });
+        const stats = db.getRulePrecisionStats(repoPath);
+        await replyJson(200, { rules, suppressions, stats });
+        return;
+      }
+
+      // ── POST /api/rules/dry-run ────────────────────────────────────────
+      if (method === 'POST' && pathname === '/api/rules/dry-run') {
+        const body = await readJsonBody<Partial<DryRunRuleRequest>>(req);
+        if (!body.rule) {
+          await replyError(400, 'rule is required');
+          return;
+        }
+        const run = body.runId ? db.getRun(body.runId) : null;
+        const result = dryRunRule(
+          {
+            repoPath: body.repoPath || run?.repoPath || process.cwd(),
+            rule: body.rule,
+            runId: body.runId,
+            mustMatch: body.mustMatch,
+            mustNotMatch: body.mustNotMatch
+          },
+          run
+        );
+        await replyJson(200, result);
         return;
       }
 
@@ -589,7 +651,8 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
           const result = await pipeline.reviewSingleUnitWithAi(runId, unitId, {
             provider,
             claudeModel: body.claudeModel,
-            codexModel: body.codexModel
+            codexModel: body.codexModel,
+            customFocus: body.customFocus
           });
           await replyJson(200, result);
         } catch (err) {
@@ -664,36 +727,52 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
           return;
         }
 
+        // Snapshot prior decisions so we can clean up suppressions when reverting away from false-positive
+        const prevDecisions = new Map<string, FindingDecision | null>();
+        for (const item of body.updates) {
+          if (item?.findingId) {
+            prevDecisions.set(item.findingId, db.getFindingDecision(runId, item.findingId));
+          }
+        }
+
         const result = db.batchUpdateFindingDecisions(runId, body.updates);
         if (!result) {
           await replyError(404, `Run ${runId} not found`);
           return;
         }
 
-        // Batch auto-save FalsePositiveSuppression in a single file read/write
-        const fpItems = body.updates.filter((item) => item?.decision === 'false-positive');
-        if (fpItems.length > 0) {
-          const repoPath = db.getRunRepoPath(runId);
-          if (repoPath) {
-            const updatedById = new Map(result.updated.map((f) => [f.id, f]));
-            const supInputs: SuppressionInput[] = [];
-            for (const item of fpItems) {
-              const updatedFinding = updatedById.get(item.findingId);
-              if (!updatedFinding) continue;
-              supInputs.push({
-                ruleId: updatedFinding.ruleId,
-                filePattern: updatedFinding.filePath,
-                symbolOrSnippet:
-                  updatedFinding.duplicateMatch?.newSymbol ??
-                  updatedFinding.codeSnippet?.trim().slice(0, 80) ??
-                  undefined,
-                reason:
-                  item.falsePositiveReason?.trim() || 'Marked as false positive during review'
-              });
+        // Batch auto-save / undo FalsePositiveSuppression in .review-rules/suppressions.json
+        const repoPath = db.getRunRepoPath(runId);
+        if (repoPath) {
+          const updatedById = new Map(result.updated.map((f) => [f.id, f]));
+          const supInputs: SuppressionInput[] = [];
+          for (const item of body.updates) {
+            if (!item?.findingId) continue;
+            const updatedFinding = updatedById.get(item.findingId);
+            if (!updatedFinding) continue;
+
+            if (item.decision === 'false-positive') {
+              supInputs.push(
+                buildSuppressionInputForFinding(
+                  updatedFinding,
+                  item.suppressionScope,
+                  item.falsePositiveReason
+                )
+              );
+            } else if (
+              item.decision !== undefined &&
+              prevDecisions.get(item.findingId) === 'false-positive'
+            ) {
+              removeMatchingSuppression(
+                repoPath,
+                updatedFinding.ruleId,
+                updatedFinding.filePath,
+                updatedFinding.duplicateMatch?.newSymbol ?? updatedFinding.codeSnippet
+              );
             }
-            if (supInputs.length > 0) {
-              saveSuppressionsBatch(repoPath, supInputs);
-            }
+          }
+          if (supInputs.length > 0) {
+            saveSuppressionsBatch(repoPath, supInputs);
           }
         }
 
@@ -724,7 +803,10 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
           decision?: FindingDecision;
           editedMessage?: string;
           falsePositiveReason?: string;
+          suppressionScope?: SuppressionScope;
         }>(req);
+
+        const prevDecision = db.getFindingDecision(runId, findingId);
 
         const updated = db.updateFindingDecision(runId, findingId, {
           decision: body.decision,
@@ -736,19 +818,28 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
           return;
         }
 
-        // Auto-learn false positive suppression into .review-rules/suppressions.json
-        if (body.decision === 'false-positive') {
-          const repoPath = db.getRunRepoPath(runId);
-          if (repoPath) {
-            saveSuppression(repoPath, {
-              ruleId: updated.ruleId,
-              filePattern: updated.filePath,
-              symbolOrSnippet:
-                updated.duplicateMatch?.newSymbol ??
-                updated.codeSnippet?.trim().slice(0, 80) ??
-                undefined,
-              reason: body.falsePositiveReason?.trim() || 'Marked as false positive during review'
-            });
+        // Auto-learn scoped false positive suppression or clean up on Undo
+        const repoPath = db.getRunRepoPath(runId);
+        if (repoPath) {
+          if (body.decision === 'false-positive') {
+            saveSuppression(
+              repoPath,
+              buildSuppressionInputForFinding(
+                updated,
+                body.suppressionScope,
+                body.falsePositiveReason
+              )
+            );
+          } else if (
+            body.decision !== undefined &&
+            prevDecision === 'false-positive'
+          ) {
+            removeMatchingSuppression(
+              repoPath,
+              updated.ruleId,
+              updated.filePath,
+              updated.duplicateMatch?.newSymbol ?? updated.codeSnippet
+            );
           }
         }
 
@@ -780,7 +871,7 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
         const targetFindings =
           body.findingIds && body.findingIds.length > 0
             ? run.findings.filter((f) => body.findingIds!.includes(f.id))
-            : run.findings.filter((f) => f.decision === 'accepted');
+            : run.findings.filter((f) => f.decision === 'accepted' && !f.shadow);
 
         const summaryBody =
           body.summaryBody?.trim() ||
@@ -792,22 +883,16 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
             `- **Duplicates:** ${run.summary.countsByCategory.duplicate} | **Structure:** ${run.summary.countsByCategory.structure} | **Consistency:** ${run.summary.countsByCategory.consistency} | **AST:** ${run.summary.countsByCategory.ast} | **AI/Security:** ${run.summary.countsByCategory['ai-logic'] + run.summary.countsByCategory.security}`
           ].join('\n');
 
-        const comments = targetFindings.map((f) => {
-          const text = f.editedMessage?.trim() || f.message;
-          const suggestionBlock = f.suggestion ? `\n\n**Suggestion:**\n${f.suggestion}` : '';
-          return {
-            path: f.filePath,
-            line: f.line,
-            side: f.side,
-            body: `**[${f.severity.toUpperCase()}] ${f.title}** (\`${f.ruleId}\`)\n\n${text}${suggestionBlock}`
-          };
-        });
-
-        const publishResult = await publishGitHubReview(run.repoPath, run.pr.number, {
-          mode: body.mode ?? 'pending-draft',
-          summaryBody,
-          comments
-        });
+        const publishResult = await publishGitHubReview(
+          run.repoPath,
+          run.pr.number,
+          {
+            mode: body.mode ?? 'pending-draft',
+            summaryBody
+          },
+          targetFindings,
+          run.githubComments
+        );
 
         await replyJson(200, publishResult);
         return;

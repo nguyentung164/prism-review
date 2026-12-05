@@ -6,6 +6,7 @@ import {
   DEFAULT_REVIEW_RULES,
   type FalsePositiveSuppression,
   type Finding,
+  type ParsedFileDiff,
   type ReviewRule
 } from '@prism/shared';
 
@@ -78,6 +79,39 @@ export function matchesGlobs(filePath: string, globs: string[]): boolean {
   const matchedNegative = negatives.some((pattern) => getLoaderMinimatch(pattern).match(normalized));
 
   return !matchedNegative;
+}
+
+function matchesSinglePathOrGlob(normalizedPath: string, rawPattern: string): boolean {
+  const cleaned = rawPattern.trim().replace(/^!/, '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!cleaned) return false;
+  if (cleaned === '*' || cleaned === '**/*' || cleaned === '**') return true;
+  if (cleaned === normalizedPath) return true;
+  const trimmedDir = cleaned.replace(/\/\*\*$/, '').replace(/\/+$/, '');
+  if (
+    trimmedDir.length > 0 &&
+    !/[*?[\]{}]/.test(trimmedDir) &&
+    (normalizedPath === trimmedDir || normalizedPath.startsWith(`${trimmedDir}/`))
+  ) {
+    return true;
+  }
+  return getLoaderMinimatch(cleaned).match(normalizedPath);
+}
+
+export function matchesRuleGlobs(
+  filePath: string,
+  globs: string[],
+  excludeGlobs?: string[]
+): boolean {
+  if (!matchesGlobs(filePath, globs)) return false;
+  if (!excludeGlobs || excludeGlobs.length === 0) return true;
+
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  for (const excl of excludeGlobs) {
+    if (matchesSinglePathOrGlob(normalized, excl)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function loadCustomRules(repoPath: string): ReviewRule[] {
@@ -187,6 +221,24 @@ export type SuppressionInput = Omit<FalsePositiveSuppression, 'id' | 'createdAt'
   createdAt?: string;
 };
 
+function normalizeSnippetForMatch(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function snippetsMatch(a: string, b: string): boolean {
+  const normA = normalizeSnippetForMatch(a);
+  const normB = normalizeSnippetForMatch(b);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  if (normA.includes(normB) || (normA.length >= 8 && normB.includes(normA))) return true;
+  const tightA = normA.replace(/\s+/g, '');
+  const tightB = normB.replace(/\s+/g, '');
+  if (tightA.length >= 8 && tightB.length >= 8) {
+    if (tightA === tightB || tightA.includes(tightB) || tightB.includes(tightA)) return true;
+  }
+  return false;
+}
+
 export function saveSuppressionsBatch(
   repoPath: string,
   inputs: SuppressionInput[]
@@ -195,14 +247,24 @@ export function saveSuppressionsBatch(
   if (inputs.length === 0) return existing;
 
   const seen = new Set(
-    existing.map((s) => `${s.ruleId}\0${s.filePattern}\0${s.symbolOrSnippet ?? ''}`)
+    existing.map(
+      (s) =>
+        `${s.ruleId}\0${s.scope ?? ''}\0${s.filePattern}\0${s.symbolOrSnippet ? normalizeSnippetForMatch(s.symbolOrSnippet) : ''}`
+    )
   );
   let changed = false;
 
   for (const input of inputs) {
-    const normalizedFilePattern = input.filePattern.replace(/\\/g, '/').trim() || '*';
-    const normalizedSymbol = input.symbolOrSnippet?.trim() || undefined;
-    const key = `${input.ruleId}\0${normalizedFilePattern}\0${normalizedSymbol ?? ''}`;
+    const scope = input.scope;
+    const normalizedFilePattern =
+      scope === 'repo'
+        ? '*'
+        : input.filePattern.replace(/\\/g, '/').replace(/^\.\//, '').trim() || '*';
+    const normalizedSymbol =
+      scope === 'repo' || scope === 'folder' || scope === 'file'
+        ? undefined
+        : input.symbolOrSnippet?.trim() || undefined;
+    const key = `${input.ruleId}\0${scope ?? ''}\0${normalizedFilePattern}\0${normalizedSymbol ? normalizeSnippetForMatch(normalizedSymbol) : ''}`;
     if (seen.has(key)) continue;
 
     seen.add(key);
@@ -211,6 +273,7 @@ export function saveSuppressionsBatch(
       ruleId: input.ruleId,
       filePattern: normalizedFilePattern,
       ...(normalizedSymbol ? { symbolOrSnippet: normalizedSymbol } : {}),
+      ...(scope ? { scope } : {}),
       reason: input.reason?.trim() || 'Marked as false positive',
       createdAt: input.createdAt ?? new Date().toISOString()
     });
@@ -237,6 +300,54 @@ export function deleteSuppression(repoPath: string, id: string): FalsePositiveSu
   return filtered;
 }
 
+export function removeMatchingSuppression(
+  repoPath: string,
+  ruleId: string,
+  filePath: string,
+  snippet?: string
+): FalsePositiveSuppression[] {
+  const existing = loadSuppressions(repoPath);
+  if (existing.length === 0) return existing;
+
+  const normPath = filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+  const normSnippet = snippet ? normalizeSnippetForMatch(snippet) : '';
+
+  const filtered = existing.filter((sup) => {
+    if (sup.ruleId !== ruleId) return true;
+
+    const scope = sup.scope;
+    const pattern = sup.filePattern.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+
+    if (scope === 'repo') {
+      return !(pattern === '*' || pattern === '**/*');
+    }
+
+    if (scope === 'folder') {
+      return !matchesSinglePathOrGlob(normPath, pattern);
+    }
+
+    if (scope === 'file') {
+      return !(pattern === normPath || matchesSinglePathOrGlob(normPath, pattern));
+    }
+
+    // 'line' or legacy suppression
+    const fileMatches = pattern === normPath || matchesSinglePathOrGlob(normPath, pattern);
+    if (!fileMatches) return true;
+
+    if (sup.symbolOrSnippet && sup.symbolOrSnippet.trim().length > 0) {
+      if (!normSnippet) return true;
+      return !snippetsMatch(sup.symbolOrSnippet, snippet ?? '');
+    }
+
+    return false;
+  });
+
+  if (filtered.length !== existing.length) {
+    writeJsonFile(getSuppressionsFilePath(repoPath), filtered);
+  }
+  return filtered;
+}
+
 export function isFindingSuppressed(
   finding: Finding,
   suppressions: FalsePositiveSuppression[]
@@ -248,23 +359,47 @@ export function isFindingSuppressed(
     const ruleMatches = sup.ruleId === '*' || sup.ruleId === finding.ruleId;
     if (!ruleMatches) continue;
 
-    const pattern = sup.filePattern.replace(/\\/g, '/').replace(/^\.\//, '');
+    const scope = sup.scope;
+    const pattern = sup.filePattern.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+
+    // Scope: 'repo' -> suppresses matching ruleId across the entire repository
+    if (scope === 'repo') {
+      return true;
+    }
+
+    // Scope: 'folder' -> matches folder prefix or glob, ignores snippet drift
+    if (scope === 'folder') {
+      if (matchesSinglePathOrGlob(normPath, pattern)) {
+        return true;
+      }
+      continue;
+    }
+
+    // Scope: 'file' -> matches exact filePath (or file glob), ignores snippet drift
+    if (scope === 'file') {
+      if (pattern === normPath || matchesSinglePathOrGlob(normPath, pattern)) {
+        return true;
+      }
+      continue;
+    }
+
+    // Scope: 'line' or legacy default
     const fileMatches =
       pattern === '*' ||
       pattern === '**/*' ||
       pattern === normPath ||
-      getLoaderMinimatch(pattern).match(normPath);
+      matchesSinglePathOrGlob(normPath, pattern);
     if (!fileMatches) continue;
 
     if (sup.symbolOrSnippet && sup.symbolOrSnippet.trim().length > 0) {
-      const needle = sup.symbolOrSnippet.trim().toLowerCase();
-      const haystacks = [
+      const rawHaystacks = [
         finding.codeSnippet ?? '',
+        finding.evidenceQuote ?? '',
         finding.title ?? '',
         finding.message ?? '',
         finding.duplicateMatch?.newSymbol ?? ''
       ];
-      const symbolMatches = haystacks.some((h) => h.toLowerCase().includes(needle));
+      const symbolMatches = rawHaystacks.some((h) => snippetsMatch(h, sup.symbolOrSnippet!));
       if (!symbolMatches) continue;
     }
 
@@ -280,4 +415,140 @@ export function applySuppressions(
 ): Finding[] {
   if (!suppressions || suppressions.length === 0) return findings;
   return findings.filter((f) => !isFindingSuppressed(f, suppressions));
+}
+
+function parseIgnoreDirectiveRules(
+  lineText: string,
+  directive: 'prism-ignore-file' | 'prism-ignore-next-line' | 'prism-ignore-line'
+): { matched: boolean; all: boolean; ruleIds: Set<string> } {
+  const re = new RegExp(`\\b${directive}\\b([^\\r\\n]*)`, 'i');
+  const m = lineText.match(re);
+  if (!m) {
+    return { matched: false, all: false, ruleIds: new Set() };
+  }
+
+  // Strip HTML/block comment closings and trailing human rationale after "--"
+  let tail = (m[1] ?? '')
+    .replace(/-->.*$/, '')
+    .replace(/\*\/.*$/, '')
+    .replace(/--.*$/, '')
+    .replace(/^\s*:/, '')
+    .trim();
+
+  if (!tail) {
+    return { matched: true, all: true, ruleIds: new Set() };
+  }
+
+  const tokens = tail
+    .split(/[\s,]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0 && /^[a-zA-Z0-9_*-]+$/.test(t));
+
+  if (tokens.length === 0 || tokens.includes('*')) {
+    return { matched: true, all: true, ruleIds: new Set() };
+  }
+
+  return { matched: true, all: false, ruleIds: new Set(tokens) };
+}
+
+function directiveMatchesRule(
+  parsed: { matched: boolean; all: boolean; ruleIds: Set<string> },
+  ruleId: string
+): boolean {
+  if (!parsed.matched) return false;
+  return parsed.all || parsed.ruleIds.has(ruleId);
+}
+
+function getFileLineLookup(file: ParsedFileDiff): (lineNumber: number) => string | undefined {
+  if (typeof file.newContent === 'string') {
+    const lines = file.newContent.split('\n');
+    return (ln: number) => (ln >= 1 && ln <= lines.length ? lines[ln - 1] : undefined);
+  }
+  const map = new Map<number, string>();
+  for (const hunk of file.hunks) {
+    for (const dl of hunk.lines) {
+      if (dl.newLineNumber !== null) {
+        map.set(dl.newLineNumber, dl.content);
+      }
+    }
+  }
+  return (ln: number) => map.get(ln);
+}
+
+export function stripInlineIgnoredFindings(
+  findings: Finding[],
+  filesByPath: Map<string, ParsedFileDiff>
+): Finding[] {
+  if (findings.length === 0 || filesByPath.size === 0) return findings;
+
+  // Build normalized lookup so paths with/without leading ./ match reliably
+  const lookupCache = new Map<string, (ln: number) => string | undefined>();
+  const fileIgnoreCache = new Map<
+    string,
+    Array<{ matched: boolean; all: boolean; ruleIds: Set<string> }>
+  >();
+
+  const resolveLookup = (filePath: string): ((ln: number) => string | undefined) | null => {
+    const norm = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (lookupCache.has(norm)) return lookupCache.get(norm)!;
+    const file = filesByPath.get(norm) ?? filesByPath.get(filePath);
+    if (!file) return null;
+    const fn = getFileLineLookup(file);
+    lookupCache.set(norm, fn);
+    return fn;
+  };
+
+  return findings.filter((f) => {
+    if (f.source === 'human') return true;
+    const norm = f.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const getLine = resolveLookup(norm);
+    if (!getLine) return true;
+
+    // 1. Check top 5 lines for prism-ignore-file
+    let fileDirectives = fileIgnoreCache.get(norm);
+    if (!fileDirectives) {
+      fileDirectives = [];
+      for (let ln = 1; ln <= 5; ln++) {
+        const text = getLine(ln);
+        if (text && /prism-ignore-file/i.test(text)) {
+          fileDirectives.push(parseIgnoreDirectiveRules(text, 'prism-ignore-file'));
+        }
+      }
+      fileIgnoreCache.set(norm, fileDirectives);
+    }
+    if (fileDirectives.some((d) => directiveMatchesRule(d, f.ruleId))) {
+      return false;
+    }
+
+    // 2. Check target line for prism-ignore-line or prism-ignore-next-line
+    const targetText = getLine(f.line);
+    if (targetText && /prism-ignore-(?:line|next-line)/i.test(targetText)) {
+      if (
+        directiveMatchesRule(parseIgnoreDirectiveRules(targetText, 'prism-ignore-line'), f.ruleId) ||
+        directiveMatchesRule(
+          parseIgnoreDirectiveRules(targetText, 'prism-ignore-next-line'),
+          f.ruleId
+        )
+      ) {
+        return false;
+      }
+    }
+
+    // 3. Check immediately preceding line (line - 1) for prism-ignore-next-line
+    if (f.line > 1) {
+      const prevText = getLine(f.line - 1);
+      if (prevText && /prism-ignore-next-line/i.test(prevText)) {
+        if (
+          directiveMatchesRule(
+            parseIgnoreDirectiveRules(prevText, 'prism-ignore-next-line'),
+            f.ruleId
+          )
+        ) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  });
 }

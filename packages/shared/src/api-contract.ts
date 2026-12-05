@@ -25,6 +25,8 @@ export const API_ROUTES = {
   RULES_DELETE: '/api/rules',
   /** POST CompileRuleRequest -> CompileRuleResponse */
   RULES_COMPILE: '/api/rules/compile',
+  /** POST DryRunRuleRequest -> DryRunRuleResponse */
+  RULES_DRY_RUN: '/api/rules/dry-run',
   /** POST { repoPath, suppression } -> { suppressions: FalsePositiveSuppression[] } */
   SUPPRESSIONS_ADD: '/api/suppressions',
   /** DELETE /api/suppressions/:id?repoPath=... -> { suppressions: FalsePositiveSuppression[] } */

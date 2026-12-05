@@ -4,9 +4,13 @@ import type {
   FindingCategory,
   FindingSeverity,
   FindingSource,
+  MergeReadinessCheck,
+  MergeReadinessGate,
   NoiseReason,
   ReviewProvider,
-  RiskTier
+  ReviewRun,
+  RiskTier,
+  SuppressionScope
 } from '@prism/shared';
 
 export type ReviewFilterTab = 'all' | 'duplicate' | 'structure-drift' | 'ast' | 'ai-security';
@@ -441,4 +445,130 @@ export function parseInlineMarkdown(text: string): InlineMarkdownSegment[] {
     segments.push({ type: 'text', value: text.slice(lastIndex) });
   }
   return segments;
+}
+
+export const SUPPRESSION_SCOPE_META: Record<
+  SuppressionScope,
+  { label: string; shortLabel: string; badgeClass: string; description: string }
+> = {
+  line: {
+    label: 'Dòng này',
+    shortLabel: 'Dòng',
+    badgeClass: 'bg-sky-500/14 text-sky-700 dark:text-sky-300 border-sky-500/25',
+    description: 'Chỉ bỏ qua đúng đoạn code/dòng này'
+  },
+  file: {
+    label: 'File này',
+    shortLabel: 'File',
+    badgeClass: 'bg-violet-500/14 text-violet-700 dark:text-violet-300 border-violet-500/25',
+    description: 'Bỏ qua rule này trên toàn bộ file hiện tại'
+  },
+  folder: {
+    label: 'Thư mục này',
+    shortLabel: 'Thư mục',
+    badgeClass: 'bg-amber-500/14 text-amber-700 dark:text-amber-300 border-amber-500/25',
+    description: 'Bỏ qua rule này cho toàn bộ thư mục chứa file'
+  },
+  repo: {
+    label: 'Toàn repo',
+    shortLabel: 'Toàn repo',
+    badgeClass: 'bg-rose-500/14 text-rose-700 dark:text-rose-300 border-rose-500/25',
+    description: 'Bỏ qua rule này trên toàn dự án'
+  }
+};
+
+/**
+ * Deterministic 4-check Merge Readiness Gate evaluated from live run findings,
+ * compiler ground-truth checks, and synced GitHub PR threads.
+ */
+export function computeMergeReadiness(run: ReviewRun): MergeReadinessGate {
+  const activeFindings = run.findings.filter((f) => !f.shadow);
+
+  // 1. Critical pending findings
+  const criticalPending = activeFindings.filter(
+    (f) => f.decision === 'pending' && f.severity === 'critical'
+  ).length;
+
+  // 2. Compiler ground-truth broken external callers (deduplicated by file:line)
+  const compilerCheck = run.compilerCheck;
+  const compilerRan = Boolean(compilerCheck?.ran);
+  const brokenLocationSet = new Set<string>();
+  for (const u of run.units) {
+    for (const c of u.blastRadius) {
+      if (!c.inPr && c.compilerBroken) {
+        brokenLocationSet.add(`${c.filePath}:${c.line}`);
+      }
+    }
+  }
+  const brokenCallers = compilerRan
+    ? Math.max(compilerCheck?.brokenExternalCallers ?? 0, brokenLocationSet.size)
+    : brokenLocationSet.size;
+  const compilerToolLabel =
+    compilerCheck?.tool && compilerCheck.tool !== 'none' ? compilerCheck.tool : 'tsc';
+
+  // 3. Unresolved GitHub PR threads
+  const ghComments = run.githubComments ?? [];
+  const unresolvedGhThreads = ghComments.filter((c) => !c.isResolved).length;
+
+  // 4. Duplicate shared assets (High / Critical pending)
+  const dupPending = activeFindings.filter(
+    (f) =>
+      f.category === 'duplicate' &&
+      f.decision === 'pending' &&
+      (f.severity === 'critical' || f.severity === 'high')
+  ).length;
+
+  const checks: MergeReadinessCheck[] = [
+    {
+      id: 'critical-pending',
+      label: 'Lỗi Critical đang chờ',
+      passed: criticalPending === 0,
+      blocking: true,
+      count: criticalPending,
+      detail: criticalPending === 0 ? '0 lỗi Critical chờ' : `${criticalPending} lỗi Critical chờ`
+    },
+    {
+      id: 'compiler-broken',
+      label: 'Ảnh hưởng vỡ Compile',
+      passed: compilerRan ? brokenCallers === 0 : brokenCallers === 0,
+      blocking: compilerRan || brokenCallers > 0,
+      count: brokenCallers,
+      detail: compilerRan
+        ? brokenCallers === 0
+          ? `${compilerToolLabel}: 0 caller vỡ`
+          : `${compilerToolLabel}: ${brokenCallers} caller vỡ build`
+        : brokenCallers > 0
+          ? `${brokenCallers} caller vỡ build`
+          : 'Chưa chạy tsc'
+    },
+    {
+      id: 'github-threads',
+      label: 'Thread GitHub mở',
+      passed: unresolvedGhThreads === 0,
+      blocking: ghComments.length > 0,
+      count: unresolvedGhThreads,
+      detail:
+        ghComments.length === 0
+          ? '0 thread mở'
+          : unresolvedGhThreads === 0
+            ? `Đã giải quyết (${ghComments.length})`
+            : `${unresolvedGhThreads} thread đang mở`
+    },
+    {
+      id: 'duplicate-assets',
+      label: 'Trùng lặp tài sản',
+      passed: dupPending === 0,
+      blocking: false,
+      count: dupPending,
+      detail: dupPending === 0 ? '0 trùng lặp High/Crit' : `${dupPending} trùng lặp High/Crit`
+    }
+  ];
+
+  const blockingFailed = checks.filter((c) => c.blocking && !c.passed).length;
+
+  return {
+    ready: blockingFailed === 0,
+    blockingFailed,
+    checks
+  };
 }

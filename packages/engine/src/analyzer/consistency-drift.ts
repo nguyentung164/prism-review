@@ -5,7 +5,9 @@ import type {
   Finding,
   ParsedFileDiff,
   RepoDNA,
+  ReviewRule,
 } from '@prism/shared';
+import { matchesRuleGlobs, stripInlineIgnoredFindings } from '../rules/loader.js';
 import { getOrParseSourceFile } from './repo-dna.js';
 
 interface StyleOccurrence {
@@ -16,6 +18,37 @@ interface StyleOccurrence {
 
 function getLine(sf: ts.SourceFile, node: ts.Node): number {
   return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+}
+
+function getNodeLineRange(sf: ts.SourceFile, node: ts.Node): { start: number; end: number } {
+  const start = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+  const end = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+  return { start, end };
+}
+
+function getAddedLineSet(file: ParsedFileDiff): Set<number> {
+  const set = new Set<number>();
+  for (const h of file.hunks) {
+    for (const l of h.lines) {
+      if (l.type === 'add' && l.newLineNumber !== null) {
+        set.add(l.newLineNumber);
+      }
+    }
+  }
+  return set;
+}
+
+function isRangeTouched(
+  file: ParsedFileDiff,
+  addedLines: Set<number>,
+  startLine: number,
+  endLine = startLine,
+): boolean {
+  if (file.status === 'added') return true;
+  for (let ln = startLine; ln <= endLine; ln++) {
+    if (addedLines.has(ln)) return true;
+  }
+  return false;
 }
 
 function getSnippet(contentLines: string[], line: number): string | undefined {
@@ -68,6 +101,7 @@ function createDriftMetricAndFindings(opts: {
   suggestionTemplate: (outlierLabel: string, canonicalLabel: string) => string;
   runId: string;
   unitByFile: Map<string, string>;
+  rule?: ReviewRule;
 }): { metric: ConsistencyMetric | null; findings: Finding[] } {
   const total = opts.aOccurrences.length + opts.bOccurrences.length;
   if (total === 0) return { metric: null, findings: [] };
@@ -104,7 +138,17 @@ function createDriftMetricAndFindings(opts: {
     driftScore,
   };
 
-  const findings: Finding[] = effectiveOutliers.map((o) => ({
+  if (opts.rule && !opts.rule.enabled) {
+    return { metric, findings: [] };
+  }
+
+  const scopedOutliers = opts.rule
+    ? effectiveOutliers.filter((o) =>
+        matchesRuleGlobs(o.filePath, opts.rule!.globs ?? [], opts.rule!.excludeGlobs),
+      )
+    : effectiveOutliers;
+
+  const findings: Finding[] = scopedOutliers.map((o) => ({
     id: `drift-${opts.id}-${opts.runId}-${o.filePath}-${o.line}`,
     runId: opts.runId,
     unitId: opts.unitByFile.get(o.filePath) ?? o.filePath,
@@ -112,10 +156,10 @@ function createDriftMetricAndFindings(opts: {
     line: o.line,
     side: 'RIGHT',
     category: 'consistency',
-    severity: 'medium',
+    severity: opts.rule?.severity ?? 'medium',
     source: 'ast-100',
     ruleId: opts.ruleId,
-    ruleName: opts.ruleName,
+    ruleName: opts.rule?.name ?? opts.ruleName,
     title: `Lệch chuẩn ${opts.name}: dùng ${outlierLabel} thay vì ${opts.canonicalLabel}`,
     message: `File đang dùng \`${outlierLabel}\` trong khi chuẩn của dự án/PR là \`${opts.canonicalLabel}\` (Repo baseline: ${opts.repoBaseline}). Sự thiếu đồng nhất này thường xuất hiện khi code qua nhiều phiên làm việc khác nhau.`,
     suggestion: opts.suggestionTemplate(outlierLabel, opts.canonicalLabel),
@@ -123,6 +167,7 @@ function createDriftMetricAndFindings(opts: {
     decision: 'pending',
     verified: true,
     confidence: 1.0,
+    ...(opts.rule?.mode === 'shadow' ? { shadow: true } : {}),
   }));
 
   return { metric, findings };
@@ -134,9 +179,15 @@ export function analyzeConsistencyDrift(
   runId: string,
   unitByFile: Map<string, string>,
   sourceFileCache?: Map<string, ts.SourceFile>,
+  rules?: ReviewRule[],
 ): { metrics: ConsistencyMetric[]; findings: Finding[] } {
   const gp = dna.goldenPatterns;
   const stats = gp.stats;
+  const ruleById = new Map<string, ReviewRule>((rules ?? []).map((r) => [r.id, r]));
+  const filesByPath = new Map<string, ParsedFileDiff>();
+  for (const f of files) {
+    filesByPath.set(f.path.replace(/\\/g, '/').replace(/^\.\//, ''), f);
+  }
 
   // Buckets
   const diInject: StyleOccurrence[] = [];
@@ -160,7 +211,9 @@ export function analyzeConsistencyDrift(
     if (file.status === 'deleted' || file.isNoise || file.isBinary) continue;
     if (!file.newContent) continue;
 
-    // HTML templates -> control flow drift
+    const addedLines = getAddedLineSet(file);
+
+    // HTML templates -> control flow drift (only touched lines on modified files)
     if (file.path.endsWith('.html')) {
       const content = file.newContent;
       const lines = content.split('\n');
@@ -168,12 +221,14 @@ export function analyzeConsistencyDrift(
       let legacyLine: number | null = null;
 
       for (let idx = 0; idx < lines.length; idx++) {
+        const lineNum = idx + 1;
+        if (!isRangeTouched(file, addedLines, lineNum)) continue;
         const l = lines[idx];
         if (modernLine === null && /@(if|for|switch)\s*\(/.test(l)) {
-          modernLine = idx + 1;
+          modernLine = lineNum;
         }
         if (legacyLine === null && /\*ng(If|For|Switch)\b/.test(l)) {
-          legacyLine = idx + 1;
+          legacyLine = lineNum;
         }
       }
 
@@ -223,12 +278,14 @@ export function analyzeConsistencyDrift(
           isBaseApiDefinition = true;
         }
 
-        // Check @Component changeDetection
+        // Check @Component changeDetection (only touched decorator on modified files)
         if (ts.canHaveDecorators(node)) {
           const decs = ts.getDecorators(node) ?? [];
           for (const dec of decs) {
             if (!ts.isCallExpression(dec.expression)) continue;
             if (dec.expression.expression.getText(sf) !== 'Component') continue;
+            const range = getNodeLineRange(sf, dec);
+            if (!isRangeTouched(file, addedLines, range.start, range.end)) continue;
             const arg = dec.expression.arguments[0];
             if (arg && ts.isObjectLiteralExpression(arg)) {
               const cdProp = arg.properties.find(
@@ -237,9 +294,9 @@ export function analyzeConsistencyDrift(
                   p.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'changeDetection',
               );
               if (cdProp && ts.isPropertyAssignment(cdProp) && cdProp.initializer.getText(sf).includes('OnPush')) {
-                onPushLine ??= getLine(sf, dec);
+                onPushLine ??= range.start;
               } else {
-                defaultCdLine ??= getLine(sf, dec);
+                defaultCdLine ??= range.start;
               }
             }
           }
@@ -248,6 +305,11 @@ export function analyzeConsistencyDrift(
         // Check constructor DI and direct HttpClient / BaseApiService in constructor
         for (const member of node.members) {
           if (ts.isConstructorDeclaration(member) && member.parameters.length > 0) {
+            const ctorLine = getLine(sf, member);
+            const lastParamEnd = getNodeLineRange(
+              sf,
+              member.parameters[member.parameters.length - 1],
+            ).end;
             const hasDiParam = member.parameters.some(
               (p) =>
                 p.type !== undefined ||
@@ -260,15 +322,17 @@ export function analyzeConsistencyDrift(
                       m.kind === ts.SyntaxKind.ReadonlyKeyword,
                   )),
             );
-            if (hasDiParam) {
-              ctorDiLine ??= getLine(sf, member);
+            if (hasDiParam && isRangeTouched(file, addedLines, ctorLine, lastParamEnd)) {
+              ctorDiLine ??= ctorLine;
             }
             for (const p of member.parameters) {
+              const pRange = getNodeLineRange(sf, p);
+              if (!isRangeTouched(file, addedLines, pRange.start, pRange.end)) continue;
               const typeText = p.type?.getText(sf) ?? '';
               if (typeText === 'HttpClient') {
-                directHttpLine ??= getLine(sf, p);
+                directHttpLine ??= pRange.start;
               } else if (baseApiName && typeText === baseApiName) {
-                baseApiLine ??= getLine(sf, p);
+                baseApiLine ??= pRange.start;
               }
             }
           }
@@ -276,35 +340,41 @@ export function analyzeConsistencyDrift(
       }
 
       if (ts.isCallExpression(node)) {
-        const callee = node.expression.getText(sf);
-        if (callee === 'inject') {
-          injectLine ??= getLine(sf, node);
-          const firstArg = node.arguments[0]?.getText(sf) ?? '';
-          if (firstArg === 'HttpClient') {
-            directHttpLine ??= getLine(sf, node);
-          } else if (baseApiName && firstArg === baseApiName) {
-            baseApiLine ??= getLine(sf, node);
+        const range = getNodeLineRange(sf, node);
+        if (isRangeTouched(file, addedLines, range.start, range.end)) {
+          const callee = node.expression.getText(sf);
+          if (callee === 'inject') {
+            injectLine ??= range.start;
+            const firstArg = node.arguments[0]?.getText(sf) ?? '';
+            if (firstArg === 'HttpClient') {
+              directHttpLine ??= range.start;
+            } else if (baseApiName && firstArg === baseApiName) {
+              baseApiLine ??= range.start;
+            }
+          } else if (
+            callee === 'signal' ||
+            callee === 'computed' ||
+            callee === 'input' ||
+            callee === 'input.required' ||
+            callee === 'model' ||
+            callee === 'linkedSignal'
+          ) {
+            signalLine ??= range.start;
           }
-        } else if (
-          callee === 'signal' ||
-          callee === 'computed' ||
-          callee === 'input' ||
-          callee === 'input.required' ||
-          callee === 'model' ||
-          callee === 'linkedSignal'
-        ) {
-          signalLine ??= getLine(sf, node);
         }
       }
 
       if (ts.isNewExpression(node)) {
-        const exprText = node.expression.getText(sf);
-        if (
-          exprText === 'BehaviorSubject' ||
-          exprText === 'Subject' ||
-          exprText === 'ReplaySubject'
-        ) {
-          subjectLine ??= getLine(sf, node);
+        const range = getNodeLineRange(sf, node);
+        if (isRangeTouched(file, addedLines, range.start, range.end)) {
+          const exprText = node.expression.getText(sf);
+          if (
+            exprText === 'BehaviorSubject' ||
+            exprText === 'Subject' ||
+            exprText === 'ReplaySubject'
+          ) {
+            subjectLine ??= range.start;
+          }
         }
       }
 
@@ -399,6 +469,7 @@ export function analyzeConsistencyDrift(
         : 'Chuyển các lời gọi `inject(...)` sang `constructor(private readonly svc: MyService)` để đồng nhất với repo.',
     runId,
     unitByFile,
+    rule: ruleById.get('drift-di-style'),
   });
   if (diResult.metric) metrics.push(diResult.metric);
   findings.push(...diResult.findings);
@@ -434,6 +505,7 @@ export function analyzeConsistencyDrift(
         : 'Cân nhắc đồng nhất cách quản lý state theo chuẩn RxJS của dự án.',
     runId,
     unitByFile,
+    rule: ruleById.get('drift-state-style'),
   });
   if (stateResult.metric) metrics.push(stateResult.metric);
   findings.push(...stateResult.findings);
@@ -469,6 +541,7 @@ export function analyzeConsistencyDrift(
         : 'Đồng nhất cú pháp template với các file khác trong dự án.',
     runId,
     unitByFile,
+    rule: ruleById.get('drift-template-control-flow'),
   });
   if (cfResult.metric) metrics.push(cfResult.metric);
   findings.push(...cfResult.findings);
@@ -502,6 +575,7 @@ export function analyzeConsistencyDrift(
       'Thêm `changeDetection: ChangeDetectionStrategy.OnPush` vào decorator `@Component({...})` để đồng nhất và tối ưu hiệu năng.',
     runId,
     unitByFile,
+    rule: ruleById.get('drift-change-detection'),
   });
   if (cdResult.metric) metrics.push(cdResult.metric);
   findings.push(...cdResult.findings);
@@ -528,10 +602,11 @@ export function analyzeConsistencyDrift(
         `Inject và sử dụng \`${wrapperLabel}\` thay vì gọi \`HttpClient\` trực tiếp để đảm bảo logging, error handling và auth headers thống nhất.`,
       runId,
       unitByFile,
+      rule: ruleById.get('drift-http-layer'),
     });
     if (httpResult.metric) metrics.push(httpResult.metric);
     findings.push(...httpResult.findings);
   }
 
-  return { metrics, findings };
+  return { metrics, findings: stripInlineIgnoredFindings(findings, filesByPath) };
 }

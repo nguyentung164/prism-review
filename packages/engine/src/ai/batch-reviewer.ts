@@ -3,6 +3,7 @@ import {
   AI_REVIEW_BATCH_SCHEMA,
   type AngularUnit,
   type BatchCheckpoint,
+  type FalsePositiveSuppression,
   type Finding,
   type FindingCategory,
   type FindingSeverity,
@@ -13,7 +14,7 @@ import {
   type ReviewRule,
   type RiskTier
 } from '@prism/shared';
-import { matchesGlobs } from '../rules/loader.js';
+import { matchesRuleGlobs } from '../rules/loader.js';
 import type { PrismDatabase } from '../storage/db.js';
 import { runClaudeStructured } from './claude-cli.js';
 import { runCodexStructured } from './codex-cli.js';
@@ -33,6 +34,7 @@ interface RawAiFinding {
   title: string;
   message: string;
   suggestion: string;
+  evidenceQuote?: string;
   confidence: number;
 }
 
@@ -65,6 +67,10 @@ export interface RunAiBatchesOptions {
   concurrency?: number;
   smartScope?: boolean;
   existingCheckpoints?: BatchCheckpoint[];
+  /** Optional repo false-positive suppressions injected as negative few-shot examples */
+  suppressions?: FalsePositiveSuppression[];
+  /** Optional 1-line Tech Lead priority focus directive (e.g. from deep-dive AI review) */
+  customFocus?: string;
   db: PrismDatabase;
   signal?: AbortSignal;
   onProgress?: (info: {
@@ -317,7 +323,7 @@ function selectRelevantRules(units: AngularUnit[], rules: ReviewRule[]): ReviewR
 
   const matched: ReviewRule[] = [];
   for (const rule of aiRules) {
-    const globMatch = batchFiles.some((f) => matchesGlobs(f.path, rule.globs));
+    const globMatch = batchFiles.some((f) => matchesRuleGlobs(f.path, rule.globs, rule.excludeGlobs));
     if (!globMatch) continue;
 
     if (rule.triggers && rule.triggers.length > 0) {
@@ -330,7 +336,7 @@ function selectRelevantRules(units: AngularUnit[], rules: ReviewRule[]): ReviewR
   // Fallback: if trigger filter excluded all ai-scoped rules, include glob-matching ones
   if (matched.length === 0) {
     for (const rule of aiRules) {
-      if (batchFiles.some((f) => matchesGlobs(f.path, rule.globs))) {
+      if (batchFiles.some((f) => matchesRuleGlobs(f.path, rule.globs, rule.excludeGlobs))) {
         matched.push(rule);
       }
     }
@@ -370,11 +376,28 @@ function selectRelevantDnaAssets(units: AngularUnit[], dna: RepoDNA): RepoAsset[
   return scored.slice(0, 25).map((s) => s.asset);
 }
 
+function selectRecentSuppressions(
+  suppressions: FalsePositiveSuppression[] | undefined,
+  maxCount = 5
+): FalsePositiveSuppression[] {
+  if (!suppressions || suppressions.length === 0) return [];
+  return [...suppressions]
+    .sort((a, b) => {
+      const ta = Date.parse(a.createdAt || '');
+      const tb = Date.parse(b.createdAt || '');
+      if (Number.isFinite(tb) && Number.isFinite(ta)) return tb - ta;
+      return 0;
+    })
+    .slice(0, maxCount);
+}
+
 function buildPrompts(
   batch: AiReviewBatch,
   rules: ReviewRule[],
   dna: RepoDNA,
-  existingFindings: Finding[]
+  existingFindings: Finding[],
+  suppressions?: FalsePositiveSuppression[],
+  customFocus?: string
 ): { systemPrompt: string; userPrompt: string } {
   const systemPrompt = [
     'You are PrismReview, a Principal Angular & TypeScript Code Review Auditor.',
@@ -383,19 +406,29 @@ function buildPrompts(
     '',
     'STRICT VERIFICATION RULES:',
     '1. Report ONLY real, high-signal bugs, security risks, architecture violations, or genuine Repo DNA duplication.',
-    '2. NEVER report formatting, style nitpicks, missing comments, or things already caught in the "ALREADY DETECTED" list.',
+    '2. NEVER report formatting, style nitpicks, missing comments, or things already caught in the "ALREADY DETECTED" list or matching "KNOWN FALSE POSITIVES".',
     '3. EVERY finding MUST reference an exact relative `filePath` from the provided diff and an exact `line` number shown with `L<number>` on the RIGHT side (`+ L...` or `  L...`).',
-    '4. NEVER invent or guess file paths or line numbers. If you have no high-confidence issues, return an empty `findings: []` array.',
-    '5. Write crisp, actionable explanations in Vietnamese (technical terms in English are great) and concrete fix suggestions.',
-    '6. Output MUST strictly match the provided JSON schema.'
+    '4. EVERY finding MUST include `evidenceQuote`: an exact verbatim substring (>= 8 chars) copied directly from that offending line in the provided diff hunk. Findings whose `evidenceQuote` does not appear verbatim in the diff are automatically discarded.',
+    '5. Use ONLY a `ruleId` from the ACTIVE SCOPED REVIEW RULES list, or `"ai-logic"` / `"security"`. NEVER invent arbitrary rule IDs.',
+    '6. NEVER invent or guess file paths or line numbers. If you have no high-confidence issues, return an empty `findings: []` array.',
+    '7. Write crisp, actionable explanations in Vietnamese (technical terms in English are great) and concrete fix suggestions.',
+    '8. Output MUST strictly match the provided JSON schema.'
   ].join('\n');
 
   const gp = dna.goldenPatterns;
   const relevantAssets = selectRelevantDnaAssets(batch.units, dna);
   const batchFilePaths = new Set(batch.units.flatMap((u) => u.files.map((f) => f.path)));
   const alreadyFound = existingFindings.filter((f) => batchFilePaths.has(f.filePath));
+  const recentFalsePositives = selectRecentSuppressions(suppressions, 5);
 
   const sections: string[] = [];
+
+  // 0. Tech Lead Priority Focus (when requested via 1-line AI deep-dive)
+  if (customFocus && customFocus.trim().length > 0) {
+    sections.push(
+      `## TECH LEAD PRIORITY FOCUS\n${customFocus.trim()}\nPrioritize investigating this exact concern thoroughly across all files in this batch while still flagging any critical bugs or security issues.`
+    );
+  }
 
   // 1. Repo DNA context
   sections.push(
@@ -431,6 +464,21 @@ function buildPrompts(
             (r) =>
               `- [${r.id}] (${r.severity}, ${r.category}) ${r.name}: ${r.promptInstruction || r.description}`
           )
+          .join('\n')
+    );
+  }
+
+  // 2b. Negative Few-Shot: Recent Team False Positives
+  if (recentFalsePositives.length > 0) {
+    sections.push(
+      '## KNOWN FALSE POSITIVES (DO NOT FLAG SIMILAR PATTERNS)\n' +
+        recentFalsePositives
+          .map((sup) => {
+            const snippetPart = sup.symbolOrSnippet
+              ? ` | code: \`${sup.symbolOrSnippet.slice(0, 90)}\``
+              : '';
+            return `- [${sup.ruleId}] (${sup.filePattern}${sup.scope ? `, scope=${sup.scope}` : ''})${snippetPart} — Reason: ${sup.reason}`;
+          })
           .join('\n')
     );
   }
@@ -630,6 +678,57 @@ function isDuplicateFindingInBucket(candidate: Finding, sameFileExisting: Findin
   return false;
 }
 
+function normalizeCodeForEvidence(text: string): string {
+  return text
+    .trim()
+    .replace(/^[+-]?\s*(?:L\d+\s*\|\s*)?/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function verifyEvidenceGroundedLine(
+  requestedLine: number,
+  evidenceQuote: string,
+  fileIdx: FileLineIndex
+): number | null {
+  const needle = normalizeCodeForEvidence(evidenceQuote);
+  if (needle.length < 6) {
+    return snapValidDiffLine(requestedLine, fileIdx);
+  }
+
+  const lineMatches = (ln: number): boolean => {
+    const content = fileIdx.lineContent.get(ln);
+    if (!content) return false;
+    return normalizeCodeForEvidence(content).includes(needle);
+  };
+
+  const targetLine = Number.isFinite(requestedLine) && requestedLine >= 1 ? Math.round(requestedLine) : 1;
+
+  // 1. Exact requested line check first
+  if (fileIdx.hunkLines.has(targetLine) && lineMatches(targetLine)) {
+    return targetLine;
+  }
+
+  // 2. Nearest matching ADDED line in the same file
+  const sortedAdded = Array.from(fileIdx.addedLines).sort(
+    (a, b) => Math.abs(a - targetLine) - Math.abs(b - targetLine)
+  );
+  for (const ln of sortedAdded) {
+    if (lineMatches(ln)) return ln;
+  }
+
+  // 3. Nearest matching CONTEXT hunk line in the same file
+  const sortedHunk = Array.from(fileIdx.hunkLines)
+    .filter((ln) => !fileIdx.addedLines.has(ln))
+    .sort((a, b) => Math.abs(a - targetLine) - Math.abs(b - targetLine));
+  for (const ln of sortedHunk) {
+    if (lineMatches(ln)) return ln;
+  }
+
+  // Evidence quote does NOT exist anywhere in this file's diff hunks -> drop hallucination!
+  return null;
+}
+
 export function verifyAndConvertAiFindings(
   rawFindings: RawAiFinding[],
   batch: AiReviewBatch,
@@ -638,7 +737,7 @@ export function verifyAndConvertAiFindings(
   existingFindings: Finding[]
 ): Finding[] {
   const fileIndex = buildBatchFileIndex(batch.units);
-  const ruleNameMap = new Map<string, string>(rules.map((r) => [r.id, r.name]));
+  const activeRuleMap = new Map<string, ReviewRule>(rules.map((r) => [r.id, r]));
   const verified: Finding[] = [];
   const seenByFile = new Map<string, Finding[]>();
   for (const f of existingFindings) {
@@ -653,29 +752,50 @@ export function verifyAndConvertAiFindings(
   for (const raw of rawFindings) {
     if (!raw || typeof raw !== 'object') continue;
     const confidence = typeof raw.confidence === 'number' ? raw.confidence : 0.7;
-    if (confidence < 0.45) continue;
+    if (confidence < 0.55) continue;
 
     const fileIdx = resolveBatchFile(raw.filePath, fileIndex);
     if (!fileIdx) continue; // Discard hallucinated file path
 
-    const snappedLine = snapValidDiffLine(raw.line, fileIdx);
-    if (snappedLine === null) continue; // Discard hallucinated line outside diff
+    const rawEvidence = typeof raw.evidenceQuote === 'string' ? raw.evidenceQuote.trim() : '';
+    const verifiedLine =
+      rawEvidence.length >= 6
+        ? verifyEvidenceGroundedLine(raw.line, rawEvidence, fileIdx)
+        : snapValidDiffLine(raw.line, fileIdx);
+    if (verifiedLine === null) continue; // Discard hallucinated line or fabricated evidenceQuote
 
-    const ruleId = (raw.ruleId || 'ai-logic').trim();
-    const ruleName = ruleNameMap.get(ruleId) ?? batch.auditorName;
-    const snippet = fileIdx.lineContent.get(snappedLine)?.trim();
+    const category = normalizeCategory(raw.category);
+    const candidateRuleId = (raw.ruleId || '').trim();
+    const matchedRule = activeRuleMap.get(candidateRuleId);
+
+    // Whitelist ruleId: normalize unknown hallucinated IDs to 'ai-logic' or 'security'
+    let ruleId: string;
+    if (matchedRule) {
+      // Respect excludeGlobs if the finding belongs to a known scoped rule
+      if (!matchesRuleGlobs(fileIdx.file.path, matchedRule.globs ?? [], matchedRule.excludeGlobs)) {
+        continue;
+      }
+      ruleId = matchedRule.id;
+    } else if (candidateRuleId === 'ai-logic' || candidateRuleId === 'security') {
+      ruleId = candidateRuleId;
+    } else {
+      ruleId = category === 'security' ? 'security' : 'ai-logic';
+    }
+
+    const ruleName = matchedRule?.name ?? batch.auditorName;
+    const snippet = fileIdx.lineContent.get(verifiedLine)?.trim();
 
     const finding: Finding = {
       id: `ai-${crypto.randomBytes(6).toString('hex')}`,
       runId,
       unitId: fileIdx.unitId,
       filePath: fileIdx.file.path,
-      line: snappedLine,
-      ...(typeof raw.endLine === 'number' && raw.endLine >= snappedLine
-        ? { endLine: Math.min(raw.endLine, snappedLine + 30) }
+      line: verifiedLine,
+      ...(typeof raw.endLine === 'number' && raw.endLine >= verifiedLine
+        ? { endLine: Math.min(raw.endLine, verifiedLine + 30) }
         : {}),
       side: 'RIGHT',
-      category: normalizeCategory(raw.category),
+      category,
       severity: normalizeSeverity(raw.severity),
       source: batch.provider,
       ruleId,
@@ -684,6 +804,8 @@ export function verifyAndConvertAiFindings(
       message: String(raw.message || '').trim(),
       suggestion: raw.suggestion ? String(raw.suggestion).trim() : undefined,
       ...(snippet ? { codeSnippet: snippet } : {}),
+      ...(rawEvidence ? { evidenceQuote: rawEvidence } : {}),
+      ...(matchedRule?.mode === 'shadow' ? { shadow: true } : {}),
       decision: 'pending',
       verified: true,
       confidence: Math.max(0, Math.min(1, Number(confidence.toFixed(2))))
@@ -798,10 +920,14 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
 
         try {
           const relevantRules = selectRelevantRules(batch.units, opts.rules);
-          const { systemPrompt, userPrompt } = buildPrompts(batch, relevantRules, opts.dna, [
-            ...opts.existingFindings,
-            ...collectedFindings
-          ]);
+          const { systemPrompt, userPrompt } = buildPrompts(
+            batch,
+            relevantRules,
+            opts.dna,
+            [...opts.existingFindings, ...collectedFindings],
+            opts.suppressions,
+            opts.customFocus
+          );
 
           const callOpts = {
             repoPath: opts.repoPath,

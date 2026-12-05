@@ -5,7 +5,9 @@ import { promisify } from 'node:util';
 import type {
   CliToolStatus,
   EnvironmentStatus,
+  Finding,
   GitHubPublishResult,
+  GitHubReviewComment,
   PrSummary,
 } from '@prism/shared';
 
@@ -556,32 +558,377 @@ function runGhApiWithStdin(
   });
 }
 
+export async function getHeadCommitSha(
+  repoPath: string,
+  ref?: string,
+): Promise<string | undefined> {
+  const targetRef = ref?.trim() || 'HEAD';
+  const res = await safeExec('git', ['rev-parse', targetRef], {
+    cwd: repoPath,
+    timeoutMs: 5000,
+  });
+  if (!res.ok) return undefined;
+  const sha = res.stdout.trim();
+  return /^[0-9a-f]{7,40}$/i.test(sha) ? sha : undefined;
+}
+
+export async function getChangedFilesBetween(
+  repoPath: string,
+  fromSha: string,
+  toSha: string,
+): Promise<string[]> {
+  if (!fromSha?.trim() || !toSha?.trim() || fromSha.trim() === toSha.trim()) {
+    return [];
+  }
+  const res = await safeExec(
+    'git',
+    ['-c', 'core.quotepath=false', 'diff', '--name-only', `${fromSha.trim()}..${toSha.trim()}`],
+    {
+      cwd: repoPath,
+      timeoutMs: 10_000,
+    },
+  );
+  if (!res.ok || !res.stdout.trim()) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/\\/g, '/').replace(/^\.\//, ''))
+    .filter(Boolean);
+}
+
+interface GhGraphqlReviewCommentNode {
+  databaseId?: number | string | null;
+  author?: { login?: string | null } | null;
+  body?: string | null;
+  createdAt?: string | null;
+  url?: string | null;
+}
+
+interface GhGraphqlReviewThreadNode {
+  id?: string | null;
+  isResolved?: boolean | null;
+  isOutdated?: boolean | null;
+  path?: string | null;
+  line?: number | null;
+  originalLine?: number | null;
+  comments?: {
+    nodes?: Array<GhGraphqlReviewCommentNode | null> | null;
+  } | null;
+}
+
+interface GhGraphqlThreadsResponse {
+  data?: {
+    repository?: {
+      pullRequest?: {
+        reviewThreads?: {
+          nodes?: Array<GhGraphqlReviewThreadNode | null> | null;
+        } | null;
+      } | null;
+    } | null;
+  } | null;
+}
+
+interface GhRestPrComment {
+  id: number | string;
+  in_reply_to_id?: number | string | null;
+  path?: string | null;
+  line?: number | null;
+  original_line?: number | null;
+  user?: { login?: string | null } | null;
+  body?: string | null;
+  created_at?: string | null;
+  html_url?: string | null;
+  position?: number | null;
+}
+
+const PR_REVIEW_THREADS_GRAPHQL = `
+query($owner: String!, $name: String!, $pr: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      reviewThreads(first: 100) {
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          originalLine
+          comments(first: 20) {
+            nodes {
+              databaseId
+              author { login }
+              body
+              createdAt
+              url
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`.trim();
+
+export async function fetchGitHubPrComments(
+  repoPath: string,
+  prNumber: number,
+): Promise<GitHubReviewComment[]> {
+  if (!Number.isFinite(prNumber) || prNumber <= 0) return [];
+
+  let ownerRepo: string;
+  try {
+    ownerRepo = await resolveOwnerRepo(repoPath);
+  } catch {
+    return [];
+  }
+
+  const slashIdx = ownerRepo.indexOf('/');
+  if (slashIdx <= 0) return [];
+  const owner = ownerRepo.slice(0, slashIdx);
+  const name = ownerRepo.slice(slashIdx + 1);
+
+  // Primary: GraphQL reviewThreads (preserves isResolved, isOutdated, threadId & nested replies)
+  const gqlRes = await safeExec(
+    'gh',
+    [
+      'api',
+      'graphql',
+      '-f',
+      `query=${PR_REVIEW_THREADS_GRAPHQL}`,
+      '-f',
+      `owner=${owner}`,
+      '-f',
+      `name=${name}`,
+      '-F',
+      `pr=${prNumber}`,
+    ],
+    { cwd: repoPath, timeoutMs: 12_000 },
+  );
+
+  if (gqlRes.ok && gqlRes.stdout.trim()) {
+    try {
+      const parsed = JSON.parse(gqlRes.stdout) as GhGraphqlThreadsResponse;
+      const threadNodes = parsed?.data?.repository?.pullRequest?.reviewThreads?.nodes;
+      if (Array.isArray(threadNodes)) {
+        const mapped: GitHubReviewComment[] = [];
+        for (const thread of threadNodes) {
+          if (!thread) continue;
+          const comments = (thread.comments?.nodes ?? []).filter(
+            (c): c is GhGraphqlReviewCommentNode => Boolean(c),
+          );
+          if (comments.length === 0) continue;
+
+          const root = comments[0];
+          const filePath = (thread.path ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+          if (!filePath) continue;
+
+          const lineRaw = thread.line ?? thread.originalLine ?? 1;
+          const line = Number.isFinite(lineRaw) && Number(lineRaw) >= 1 ? Number(lineRaw) : 1;
+
+          const replies = comments.slice(1).map((c) => ({
+            author: c.author?.login ?? 'unknown',
+            body: c.body ?? '',
+            createdAt: c.createdAt ?? new Date().toISOString(),
+          }));
+
+          mapped.push({
+            id: String(root.databaseId ?? thread.id ?? `${filePath}:${line}`),
+            ...(thread.id ? { threadId: thread.id } : {}),
+            filePath,
+            line,
+            author: root.author?.login ?? 'unknown',
+            body: root.body ?? '',
+            createdAt: root.createdAt ?? new Date().toISOString(),
+            isResolved: Boolean(thread.isResolved),
+            isOutdated: Boolean(thread.isOutdated),
+            ...(root.url ? { url: root.url } : {}),
+            ...(replies.length > 0 ? { replies } : {}),
+          });
+        }
+        return mapped;
+      }
+    } catch {
+      // Fall through to REST fallback
+    }
+  }
+
+  // Fallback: REST pulls/{prNumber}/comments
+  const restRes = await safeExec(
+    'gh',
+    ['api', `repos/${ownerRepo}/pulls/${prNumber}/comments?per_page=100`],
+    { cwd: repoPath, timeoutMs: 12_000 },
+  );
+
+  if (!restRes.ok || !restRes.stdout.trim()) {
+    return [];
+  }
+
+  try {
+    const rawComments = JSON.parse(restRes.stdout) as GhRestPrComment[];
+    if (!Array.isArray(rawComments)) return [];
+
+    const roots = new Map<string, GitHubReviewComment>();
+    const pendingReplies: GhRestPrComment[] = [];
+
+    for (const c of rawComments) {
+      if (c.in_reply_to_id) {
+        pendingReplies.push(c);
+        continue;
+      }
+      const filePath = (c.path ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!filePath) continue;
+      const lineRaw = c.line ?? c.original_line ?? 1;
+      const line = Number.isFinite(lineRaw) && Number(lineRaw) >= 1 ? Number(lineRaw) : 1;
+      const id = String(c.id);
+      roots.set(id, {
+        id,
+        filePath,
+        line,
+        author: c.user?.login ?? 'unknown',
+        body: c.body ?? '',
+        createdAt: c.created_at ?? new Date().toISOString(),
+        isResolved: false,
+        isOutdated: c.position === null,
+        ...(c.html_url ? { url: c.html_url } : {}),
+      });
+    }
+
+    for (const reply of pendingReplies) {
+      const parent = roots.get(String(reply.in_reply_to_id));
+      if (!parent) continue;
+      if (!parent.replies) parent.replies = [];
+      parent.replies.push({
+        author: reply.user?.login ?? 'unknown',
+        body: reply.body ?? '',
+        createdAt: reply.created_at ?? new Date().toISOString(),
+      });
+    }
+
+    return Array.from(roots.values());
+  } catch {
+    return [];
+  }
+}
+
+function normalizeHeadlineWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]+/gu, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 3);
+}
+
+export function isDuplicateGitHubComment(
+  finding: Finding,
+  existingComments: GitHubReviewComment[],
+): boolean {
+  if (!existingComments || existingComments.length === 0) return false;
+  const normFile = finding.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const headlineWords = normalizeHeadlineWords(finding.title || '');
+  const ruleIdLower = (finding.ruleId || '').trim().toLowerCase();
+
+  for (const comment of existingComments) {
+    if (comment.isResolved) continue;
+    const commentPath = comment.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (commentPath !== normFile) continue;
+    if (Math.abs(comment.line - finding.line) > 2) continue;
+
+    const bodyLower = (comment.body || '').toLowerCase();
+    if (ruleIdLower.length > 0 && bodyLower.includes(ruleIdLower)) {
+      return true;
+    }
+
+    if (headlineWords.length > 0) {
+      const commentWordSet = new Set(normalizeHeadlineWords(comment.body || ''));
+      let overlap = 0;
+      for (const word of headlineWords) {
+        if (commentWordSet.has(word)) overlap++;
+      }
+      if (overlap / headlineWords.length >= 0.5) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+interface GitHubReviewCommentPayload {
+  path: string;
+  line: number;
+  side: 'RIGHT' | 'LEFT';
+  body: string;
+  start_line?: number;
+  start_side?: 'RIGHT' | 'LEFT';
+}
+
+export function formatFindingForGitHubComment(finding: Finding): GitHubReviewCommentPayload {
+  const text = finding.editedMessage?.trim() || finding.message;
+  const suggestionBlock = finding.suggestion ? `\n\n**Suggestion:**\n${finding.suggestion}` : '';
+  const ghSuggestionBlock = finding.githubSuggestion
+    ? `\n\n\`\`\`suggestion\n${finding.githubSuggestion.replacement}\n\`\`\``
+    : '';
+
+  const line = finding.githubSuggestion?.endLine ?? finding.line;
+  const payload: GitHubReviewCommentPayload = {
+    path: finding.filePath,
+    line,
+    side: finding.side,
+    body: `**[${finding.severity.toUpperCase()}] ${finding.title}** (\`${finding.ruleId}\`)\n\n${text}${suggestionBlock}${ghSuggestionBlock}`,
+  };
+
+  if (
+    finding.githubSuggestion?.startLine &&
+    finding.githubSuggestion.startLine < line
+  ) {
+    payload.start_line = finding.githubSuggestion.startLine;
+    payload.start_side = finding.side;
+  }
+
+  return payload;
+}
+
 export async function publishGitHubReview(
   repoPath: string,
   prNumber: number,
   req: {
     mode: 'pending-draft' | 'comment' | 'request-changes';
     summaryBody: string;
-    comments: Array<{
-      path: string;
-      line: number;
-      side: 'RIGHT' | 'LEFT';
-      body: string;
-    }>;
+    comments?: GitHubReviewCommentPayload[];
   },
+  findings?: Finding[],
+  existingComments?: GitHubReviewComment[],
 ): Promise<GitHubPublishResult> {
+  let commentsToPost: GitHubReviewCommentPayload[] = [];
+  let skippedDuplicates = 0;
+
+  if (Array.isArray(findings)) {
+    const existing = existingComments ?? [];
+    for (const finding of findings) {
+      if (isDuplicateGitHubComment(finding, existing)) {
+        skippedDuplicates++;
+        continue;
+      }
+      commentsToPost.push(formatFindingForGitHubComment(finding));
+    }
+  } else if (Array.isArray(req.comments)) {
+    commentsToPost = req.comments.map((c) => ({
+      path: c.path,
+      line: c.line,
+      side: c.side,
+      body: c.body,
+      ...(c.start_line !== undefined ? { start_line: c.start_line } : {}),
+      ...(c.start_side !== undefined ? { start_side: c.start_side } : {}),
+    }));
+  }
+
   try {
     const ownerRepo = await resolveOwnerRepo(repoPath);
     const endpoint = `repos/${ownerRepo}/pulls/${prNumber}/reviews`;
 
     const payload: Record<string, unknown> = {
       body: req.summaryBody,
-      comments: req.comments.map((c) => ({
-        path: c.path,
-        line: c.line,
-        side: c.side,
-        body: c.body,
-      })),
+      comments: commentsToPost,
     };
 
     // GitHub creates a PENDING draft review when `event` is omitted!
@@ -596,7 +943,7 @@ export async function publishGitHubReview(
       return {
         success: false,
         postedComments: 0,
-        skippedComments: req.comments.length,
+        skippedComments: skippedDuplicates + commentsToPost.length,
         error: res.stderr.trim() || res.stdout.trim() || 'GitHub API review submission failed',
       };
     }
@@ -612,14 +959,14 @@ export async function publishGitHubReview(
     return {
       success: true,
       reviewUrl,
-      postedComments: req.comments.length,
-      skippedComments: 0,
+      postedComments: commentsToPost.length,
+      skippedComments: skippedDuplicates,
     };
   } catch (err: unknown) {
     return {
       success: false,
       postedComments: 0,
-      skippedComments: req.comments.length,
+      skippedComments: skippedDuplicates + commentsToPost.length,
       error: err instanceof Error ? err.message : String(err),
     };
   }

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   ChevronDown,
@@ -10,11 +11,14 @@ import {
   GitFork,
   Radio,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2
 } from 'lucide-react';
 import type {
   AngularUnit,
+  CompilerCheckSummary,
   ConsistencyMetric,
   DuplicateMatch,
   Finding,
@@ -54,8 +58,30 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     );
 
     const blastCallers = selectedUnit?.blastRadius ?? [];
-    const externalCallers = blastCallers.filter((b) => !b.inPr);
-    const internalCallers = blastCallers.filter((b) => b.inPr);
+    const externalCallers = useMemo(
+      () =>
+        blastCallers
+          .filter((b) => !b.inPr)
+          .sort(
+            (a, b) =>
+              Number(Boolean(b.compilerBroken)) - Number(Boolean(a.compilerBroken)) ||
+              a.filePath.localeCompare(b.filePath) ||
+              a.line - b.line
+          ),
+      [blastCallers]
+    );
+    const internalCallers = useMemo(
+      () =>
+        blastCallers
+          .filter((b) => b.inPr)
+          .sort(
+            (a, b) =>
+              Number(Boolean(b.compilerBroken)) - Number(Boolean(a.compilerBroken)) ||
+              a.filePath.localeCompare(b.filePath) ||
+              a.line - b.line
+          ),
+      [blastCallers]
+    );
 
     const tabs: Array<{
       id: InspectorTab;
@@ -158,6 +184,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
           {activeTab === 'blast' && (
             <BlastRadiusPanel
               unit={selectedUnit}
+              compilerCheck={run.compilerCheck}
               externalCallers={externalCallers}
               internalCallers={internalCallers}
               onJumpToFile={onJumpToFile}
@@ -466,28 +493,62 @@ const GoldenPill: React.FC<{ label: string; value: string }> = ({ label, value }
 
 const BlastRadiusPanel: React.FC<{
   unit: AngularUnit | null;
+  compilerCheck?: CompilerCheckSummary;
   externalCallers: AngularUnit['blastRadius'];
   internalCallers: AngularUnit['blastRadius'];
   onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
-}> = ({ unit, externalCallers, internalCallers, onJumpToFile, onPeekFile }) => {
+}> = ({ unit, compilerCheck, externalCallers, internalCallers, onJumpToFile, onPeekFile }) => {
+  const compilerBanner = compilerCheck?.ran ? (
+    <div
+      className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px] font-semibold ${
+        compilerCheck.brokenExternalCallers > 0
+          ? 'border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+          : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+      }`}
+    >
+      <span className="inline-flex items-center gap-1.5">
+        {compilerCheck.brokenExternalCallers > 0 ? (
+          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+        ) : (
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+        )}
+        <span>
+          {compilerCheck.brokenExternalCallers > 0
+            ? `${compilerCheck.tool === 'none' ? 'tsc/ngc' : compilerCheck.tool}: ${compilerCheck.brokenExternalCallers} caller vỡ build`
+            : `✓ Build sạch (0 caller vỡ)`}
+        </span>
+      </span>
+      <span className="font-mono text-[10px] font-normal opacity-80 tabular-nums">
+        {compilerCheck.tool !== 'none' ? compilerCheck.tool : 'tsc'}
+        {compilerCheck.durationMs > 0 ? ` · ${(compilerCheck.durationMs / 1000).toFixed(1)}s` : ''}
+      </span>
+    </div>
+  ) : null;
+
   if (!unit) {
     return (
-      <EmptyInspector
-        icon={<Radio className="h-6 w-6 text-[var(--text-muted)]" />}
-        title="Chưa chọn Unit"
-        sub="Chọn một Angular Unit để xem phạm vi ảnh hưởng tới các file ngoài PR."
-      />
+      <div className="flex flex-col gap-3">
+        {compilerBanner}
+        <EmptyInspector
+          icon={<Radio className="h-6 w-6 text-[var(--text-muted)]" />}
+          title="Chưa chọn Unit"
+          sub="Chọn một Angular Unit để xem phạm vi ảnh hưởng tới các file ngoài PR."
+        />
+      </div>
     );
   }
 
   if (externalCallers.length === 0 && internalCallers.length === 0) {
     return (
-      <EmptyInspector
-        icon={<Radio className="h-6 w-6 text-emerald-700 dark:text-emerald-400" />}
-        title="Phạm vi ảnh hưởng an toàn"
-        sub={`Không tìm thấy file nào bên ngoài PR đang gọi trực tiếp symbol đã thay đổi trong ${unit.name}.`}
-      />
+      <div className="flex flex-col gap-3">
+        {compilerBanner}
+        <EmptyInspector
+          icon={<Radio className="h-6 w-6 text-emerald-700 dark:text-emerald-400" />}
+          title="Phạm vi ảnh hưởng an toàn"
+          sub={`Không tìm thấy file nào bên ngoài PR đang gọi trực tiếp symbol đã thay đổi trong ${unit.name}.`}
+        />
+      </div>
     );
   }
 
@@ -495,9 +556,12 @@ const BlastRadiusPanel: React.FC<{
   const allCallers = [...externalCallers, ...internalCallers];
   const uniqueSymbols = Array.from(new Set(allCallers.map((c) => c.symbol).filter(Boolean)));
   const sharedSymbol = uniqueSymbols.length === 1 ? uniqueSymbols[0] : null;
+  const brokenExternalCount = externalCallers.filter((c) => c.compilerBroken).length;
 
   return (
     <div className="flex flex-col gap-3">
+      {compilerBanner}
+
       <div className="text-[11px] leading-relaxed text-[var(--text-muted)]">
         Các vị trí đang phụ thuộc vào{' '}
         {sharedSymbol ? (
@@ -513,7 +577,10 @@ const BlastRadiusPanel: React.FC<{
       {externalCallers.length > 0 && (
         <div>
           <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-rose-700 dark:text-rose-300">
-            <span>Ngoài PR (Bấm để xem code)</span>
+            <span>
+              Ngoài PR (Bấm để xem code)
+              {brokenExternalCount > 0 ? ` · ${brokenExternalCount} vỡ build` : ''}
+            </span>
             <span className="font-mono tabular-nums">{externalCallers.length}</span>
           </div>
           <div className="flex flex-col gap-2">
@@ -524,8 +591,26 @@ const BlastRadiusPanel: React.FC<{
                 onClick={() =>
                   onPeekFile(c.filePath, c.line, c.symbol, `Caller ngoài PR của ${unit.name}`)
                 }
-                className="prism-card group w-full rounded-xl border-rose-500/25 p-2.5 text-left transition-all hover:border-rose-500/50 hover:bg-[var(--bg-hover)]"
+                className={`prism-card group w-full rounded-xl p-2.5 text-left transition-all hover:bg-[var(--bg-hover)] ${
+                  c.compilerBroken
+                    ? 'border-rose-500/55 bg-rose-500/[0.06] hover:border-rose-500/80'
+                    : 'border-rose-500/25 hover:border-rose-500/50'
+                }`}
               >
+                {c.compilerBroken && (
+                  <div className="mb-1.5 flex flex-col gap-1">
+                    <span className="inline-flex w-fit items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/18 px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wide text-rose-700 dark:text-rose-200">
+                      <AlertTriangle className="h-2.5 w-2.5" />
+                      LỖI COMPILE{c.compilerCode ? ` · ${c.compilerCode}` : ''}
+                    </span>
+                    {c.compilerMessage && (
+                      <p className="font-mono text-[10px] leading-snug text-rose-700 dark:text-rose-300">
+                        {c.compilerMessage}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between gap-2">
                   <span
                     className="flex min-w-0 items-baseline font-mono text-[11px] font-semibold text-[var(--text-primary)]"

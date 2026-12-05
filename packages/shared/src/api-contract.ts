@@ -64,5 +64,17 @@ export const API_ROUTES = {
   /** POST /api/runs/:runId/publish-github GitHubPublishRequest -> GitHubPublishResult */
   PUBLISH_GITHUB: '/api/runs',
   /** POST /api/runs/:runId/fix-prompt FixPromptOptions -> FixPromptResult */
-  FIX_PROMPT: '/api/runs'
+  FIX_PROMPT: '/api/runs',
+  /** POST /api/runs/:runId/findings/:findingId/apply-fix ApplyLocalFixRequest -> ApplyLocalFixResponse */
+  APPLY_LOCAL_FIX: '/api/runs',
+  /** POST /api/local-patches/:patchId/undo -> UndoLocalFixResponse */
+  UNDO_LOCAL_PATCH: '/api/local-patches',
+  /** GET /api/runs/:runId/architecture-graph -> ArchitectureGraph */
+  ARCHITECTURE_GRAPH: '/api/runs',
+  /** GET /api/editors -> EditorsResponse */
+  EDITORS: '/api/editors',
+  /** POST /api/open-in-editor OpenInEditorRequest -> OpenInEditorResponse */
+  OPEN_IN_EDITOR: '/api/open-in-editor',
+  /** GET /api/watch/working-tree?repoPath=... -> text/event-stream WorkingTreeWatchEvent */
+  WATCH_WORKING_TREE: '/api/watch/working-tree'
 } as const;

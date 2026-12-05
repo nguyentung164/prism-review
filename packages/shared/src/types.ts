@@ -567,6 +567,8 @@ export interface ReviewRun {
   githubComments?: GitHubReviewComment[];
   /** Real tsc / ngc compiler ground-truth verification summary */
   compilerCheck?: CompilerCheckSummary;
+  /** Interactive Blast Radius & Dependency Architecture Graph */
+  architectureGraph?: ArchitectureGraph;
   /** Delta comparison against previousRunId */
   deltaSummary?: {
     fixed: number;
@@ -800,4 +802,149 @@ export interface LaunchTarget {
   baseRef?: string;
   headRef?: string;
   createdAt: string;
+}
+
+// ----------------------------------------------------------------------------
+// WOW #1: 1-Click Apply Local File Fix & Safe Undo
+// ----------------------------------------------------------------------------
+
+export interface ApplyLocalFixRequest {
+  /** Optional custom replacement override (defaults to finding.suggestedCode) */
+  suggestedCode?: string;
+  /** If true, also mark finding decision as 'accepted' */
+  markAccepted?: boolean;
+}
+
+export interface AppliedLocalPatchSummary {
+  patchId: string;
+  findingId: string;
+  filePath: string;
+  line: number;
+  endLine: number;
+  strategy: 'ast-grep' | 'line-replace';
+  beforeSnippet: string;
+  afterSnippet: string;
+  bytesWritten: number;
+  appliedAt: string;
+  canUndo: boolean;
+}
+
+export interface ApplyLocalFixResponse {
+  patch: AppliedLocalPatchSummary;
+  finding?: Finding;
+  summary?: ReviewRunSummary;
+}
+
+export interface UndoLocalFixResponse {
+  patchId: string;
+  findingId: string;
+  filePath: string;
+  restored: boolean;
+  revertedAt: string;
+}
+
+// ----------------------------------------------------------------------------
+// WOW #2: Interactive Blast Radius & Dependency Architecture Graph
+// ----------------------------------------------------------------------------
+
+export type ArchitectureGraphLane = ReadingChapterId | 'external';
+
+export interface ArchitectureGraphNode {
+  id: string;
+  label: string;
+  sublabel: string;
+  lane: ArchitectureGraphLane;
+  unitId?: string;
+  filePath: string;
+  line?: number;
+  riskTier: RiskTier;
+  riskScore: number;
+  findingCount: number;
+  criticalCount: number;
+  fileCount: number;
+  isExternal: boolean;
+  hasCircular: boolean;
+  hasBlastRadius: boolean;
+  hasCrossFeature: boolean;
+  hasDrift: boolean;
+  compilerErrorCount: number;
+  sampleSymbol?: string;
+}
+
+export type ArchitectureGraphEdgeKind =
+  | 'import'
+  | 'circular'
+  | 'blast-radius'
+  | 'cross-feature';
+
+export interface ArchitectureGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  kind: ArchitectureGraphEdgeKind;
+  label?: string;
+  diagnosticCode?: string;
+  bidirectional?: boolean;
+}
+
+export interface ArchitectureGraph {
+  generatedAt: string;
+  nodes: ArchitectureGraphNode[];
+  edges: ArchitectureGraphEdge[];
+  mermaid: string;
+  stats: {
+    totalNodes: number;
+    prNodeCount: number;
+    externalImpactCount: number;
+    importEdgeCount: number;
+    circularEdgeCount: number;
+    blastRadiusEdgeCount: number;
+    crossFeatureEdgeCount: number;
+    omittedPrUnits: number;
+  };
+}
+
+// ----------------------------------------------------------------------------
+// WOW #3: Open in Editor (Cursor / VS Code / Zed) & Live Watch Working Tree
+// ----------------------------------------------------------------------------
+
+export type EditorId = 'cursor' | 'vscode' | 'zed' | 'antigravity' | 'webstorm' | 'default';
+
+export interface DetectedEditor {
+  id: EditorId;
+  label: string;
+  installed: boolean;
+  command?: string;
+}
+
+export interface EditorsResponse {
+  editors: DetectedEditor[];
+  defaultEditor: EditorId;
+}
+
+export interface OpenInEditorRequest {
+  repoPath: string;
+  filePath: string;
+  line?: number;
+  column?: number;
+  editor?: EditorId;
+}
+
+export interface OpenInEditorResponse {
+  opened: boolean;
+  editor: EditorId;
+  editorLabel: string;
+  absolutePath: string;
+  line: number;
+  error?: string;
+}
+
+export interface WorkingTreeWatchEvent {
+  type: 'ready' | 'changed' | 'error';
+  repoPath: string;
+  fingerprint: string;
+  changedFiles: string[];
+  workingTree: WorkingTreeStatus;
+  timestamp: string;
+  error?: string;
 }

@@ -12,11 +12,14 @@ import {
   startServer
 } from '@prism/engine';
 import type {
+  ApplyLocalFixResponse,
+  ArchitectureGraph,
   BatchFindingUpdateResponse,
   CreateManualFindingResponse,
   DeleteManualFindingResponse,
   DiscoverRepoInstructionsResponse,
   DryRunRuleResponse,
+  EditorsResponse,
   FalsePositiveSuppression,
   FileSliceResponse,
   FixPromptResult,
@@ -26,7 +29,9 @@ import type {
   ReadingChapterId,
   ReviewRule,
   ReviewRun,
-  RulePrecisionStats
+  RulePrecisionStats,
+  UndoLocalFixResponse,
+  WorkingTreeWatchEvent
 } from '@prism/shared';
 
 async function waitForCompletion(
@@ -776,6 +781,177 @@ export class OrderListComponent {
       expect(wtRuleIds.has('hygiene-unused-export')).toBe(true);
     } finally {
       fs.rmSync(tempRepo, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('serves WOW features (Architecture Graph, Apply Local Fix + Safe Undo, Editors Detection, Live Watch Working Tree SSE) over HTTP', async () => {
+    const handle = await startServer(0, db);
+    try {
+      // 1. WOW #2 — Architecture Graph
+      const graphRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/architecture-graph`);
+      expect(graphRes.status).toBe(200);
+      const graph = (await graphRes.json()) as ArchitectureGraph;
+      expect(graph.nodes.length).toBeGreaterThan(5);
+      expect(graph.nodes.some((n) => n.isExternal)).toBe(true);
+      expect(graph.edges.some((e) => e.kind === 'blast-radius')).toBe(true);
+      expect(graph.mermaid.startsWith('flowchart LR')).toBe(true);
+      expect(graph.stats.totalNodes).toBe(graph.nodes.length);
+      expect(graph.stats.prNodeCount + graph.stats.externalImpactCount).toBe(graph.nodes.length);
+      expect(graph.stats.externalImpactCount).toBeGreaterThan(0);
+      expect(graph.stats.blastRadiusEdgeCount).toBeGreaterThan(0);
+      expect(
+        graph.stats.importEdgeCount +
+          graph.stats.circularEdgeCount +
+          graph.stats.blastRadiusEdgeCount +
+          graph.stats.crossFeatureEdgeCount
+      ).toBe(graph.edges.length);
+
+      // 2. WOW #1 — Apply Local Fix + Safe Undo (byte-for-byte restore)
+      const latestRunRes = await fetch(`${handle.url}/api/runs/${completedRun.id}`);
+      expect(latestRunRes.status).toBe(200);
+      const latestRun = (await latestRunRes.json()) as ReviewRun;
+
+      const fixableFinding =
+        latestRun.findings.find(
+          (f) =>
+            Boolean(f.githubSuggestion?.replacement) &&
+            fs.existsSync(path.resolve(demoInfo.repoPath, f.filePath))
+        ) ??
+        latestRun.findings.find(
+          (f) =>
+            Boolean((f as { suggestedCode?: string }).suggestedCode || f.suggestion) &&
+            fs.existsSync(path.resolve(demoInfo.repoPath, f.filePath))
+        );
+      expect(fixableFinding).toBeDefined();
+
+      const targetAbsPath = path.resolve(demoInfo.repoPath, fixableFinding!.filePath);
+      const originalContent = fs.readFileSync(targetAbsPath, 'utf8');
+
+      try {
+        const applyRes = await fetch(
+          `${handle.url}/api/runs/${completedRun.id}/findings/${encodeURIComponent(fixableFinding!.id)}/apply-fix`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ markAccepted: true })
+          }
+        );
+        expect(applyRes.status).toBe(200);
+        const applyJson = (await applyRes.json()) as ApplyLocalFixResponse;
+        expect(applyJson.patch.patchId).toBeTruthy();
+        expect(applyJson.patch.canUndo).toBe(true);
+        expect(applyJson.patch.findingId).toBe(fixableFinding!.id);
+        expect(applyJson.finding?.decision).toBe('accepted');
+        expect(applyJson.summary).toBeDefined();
+
+        const patchedContent = fs.readFileSync(targetAbsPath, 'utf8');
+        expect(patchedContent).not.toBe(originalContent);
+
+        const undoRes = await fetch(
+          `${handle.url}/api/local-patches/${encodeURIComponent(applyJson.patch.patchId)}/undo`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+          }
+        );
+        expect(undoRes.status).toBe(200);
+        const undoJson = (await undoRes.json()) as UndoLocalFixResponse;
+        expect(undoJson.restored).toBe(true);
+        expect(undoJson.patchId).toBe(applyJson.patch.patchId);
+
+        const restoredContent = fs.readFileSync(targetAbsPath, 'utf8');
+        expect(restoredContent).toBe(originalContent);
+      } finally {
+        const currentOnDisk = fs.readFileSync(targetAbsPath, 'utf8');
+        if (currentOnDisk !== originalContent) {
+          fs.writeFileSync(targetAbsPath, originalContent, 'utf8');
+        }
+      }
+
+      // 3. WOW #3a — Editors Detection + Open-in-Editor Path Traversal Guard
+      const editorsRes = await fetch(`${handle.url}/api/editors`);
+      expect(editorsRes.status).toBe(200);
+      const editorsJson = (await editorsRes.json()) as EditorsResponse;
+      expect(Array.isArray(editorsJson.editors)).toBe(true);
+      const defaultEntry = editorsJson.editors.find((e) => e.id === 'default');
+      expect(defaultEntry).toBeDefined();
+      expect(defaultEntry!.installed).toBe(true);
+      expect(editorsJson.editors.some((e) => e.id === editorsJson.defaultEditor)).toBe(true);
+
+      const badOpenRes = await fetch(`${handle.url}/api/open-in-editor`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: demoInfo.repoPath,
+          filePath: '../../etc/passwd',
+          line: 1
+        })
+      });
+      expect(badOpenRes.status).toBe(400);
+
+      // 4. WOW #3b — Live Watch Working Tree SSE (receives 'ready' event and aborts cleanly)
+      const controller = new AbortController();
+      const abortTimer = setTimeout(() => controller.abort(), 10_000);
+      abortTimer.unref();
+      let readyEvent: WorkingTreeWatchEvent | null = null;
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+      try {
+        const watchRes = await fetch(
+          `${handle.url}/api/watch/working-tree?repoPath=${encodeURIComponent(demoInfo.repoPath)}`,
+          { signal: controller.signal }
+        );
+        expect(watchRes.status).toBe(200);
+        expect(watchRes.headers.get('content-type')).toContain('text/event-stream');
+        expect(watchRes.body).not.toBeNull();
+
+        reader = watchRes.body!.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!readyEvent) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+
+          for (const frame of frames) {
+            const lines = frame.split('\n');
+            let eventName = '';
+            let dataPayload = '';
+            for (const line of lines) {
+              if (line.startsWith('event:')) {
+                eventName = line.slice('event:'.length).trim();
+              } else if (line.startsWith('data:')) {
+                dataPayload += line.slice('data:'.length).trim();
+              }
+            }
+            if (eventName === 'ready' && dataPayload) {
+              readyEvent = JSON.parse(dataPayload) as WorkingTreeWatchEvent;
+              break;
+            }
+          }
+        }
+      } finally {
+        clearTimeout(abortTimer);
+        if (reader) {
+          await reader.cancel().catch(() => {});
+        }
+        controller.abort();
+      }
+
+      expect(readyEvent).not.toBeNull();
+      expect(readyEvent!.type).toBe('ready');
+      expect(typeof readyEvent!.fingerprint).toBe('string');
+      expect(readyEvent!.fingerprint.length).toBeGreaterThan(0);
+      expect(readyEvent!.workingTree).toBeDefined();
+      expect(typeof readyEvent!.workingTree.hasChanges).toBe('boolean');
+      expect(typeof readyEvent!.workingTree.totalFiles).toBe('number');
+    } finally {
+      await handle.close();
     }
   }, 30_000);
 });

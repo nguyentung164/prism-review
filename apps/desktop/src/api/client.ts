@@ -1,6 +1,9 @@
 import {
   API_ROUTES,
   DEFAULT_ENGINE_URL,
+  type ApplyLocalFixRequest,
+  type ApplyLocalFixResponse,
+  type ArchitectureGraph,
   type BatchFindingUpdateItem,
   type BatchFindingUpdateResponse,
   type CompileRuleRequest,
@@ -11,6 +14,7 @@ import {
   type DiscoverRepoInstructionsResponse,
   type DryRunRuleRequest,
   type DryRunRuleResponse,
+  type EditorsResponse,
   type EnvironmentStatus,
   type FalsePositiveSuppression,
   type FileSliceResponse,
@@ -24,6 +28,8 @@ import {
   type ImportRepoRulesResponse,
   type InboxResponse,
   type LaunchTarget,
+  type OpenInEditorRequest,
+  type OpenInEditorResponse,
   type PrSummary,
   type RepoDNA,
   type ReviewProvider,
@@ -34,9 +40,11 @@ import {
   type ScanProgressEvent,
   type StartReviewRequest,
   type SuppressionScope,
+  type UndoLocalFixResponse,
   type UnitAiReviewRequest,
   type UnitAiReviewResponse,
-  type WorkingTreeStatus
+  type WorkingTreeStatus,
+  type WorkingTreeWatchEvent
 } from '@prism/shared';
 
 export function isTauri(): boolean {
@@ -403,6 +411,58 @@ export const apiClient = {
         body: JSON.stringify({ ...payload, runId })
       }
     );
+  },
+
+  applyLocalFix(
+    runId: string,
+    findingId: string,
+    req?: ApplyLocalFixRequest
+  ): Promise<ApplyLocalFixResponse> {
+    return request<ApplyLocalFixResponse>(
+      `${API_ROUTES.APPLY_LOCAL_FIX}/${encodeURIComponent(runId)}/findings/${encodeURIComponent(findingId)}/apply-fix`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req ?? {})
+      }
+    );
+  },
+
+  undoLocalPatch(
+    patchId: string,
+    opts?: { force?: boolean }
+  ): Promise<UndoLocalFixResponse> {
+    return request<UndoLocalFixResponse>(
+      `${API_ROUTES.UNDO_LOCAL_PATCH}/${encodeURIComponent(patchId)}/undo`,
+      {
+        method: 'POST',
+        body: JSON.stringify(opts ?? {})
+      }
+    );
+  },
+
+  getArchitectureGraph(runId: string): Promise<ArchitectureGraph> {
+    return request<ArchitectureGraph>(
+      `${API_ROUTES.ARCHITECTURE_GRAPH}/${encodeURIComponent(runId)}/architecture-graph`
+    );
+  },
+
+  getEditors(): Promise<EditorsResponse> {
+    return request<EditorsResponse>(API_ROUTES.EDITORS);
+  },
+
+  openInEditor(req: OpenInEditorRequest): Promise<OpenInEditorResponse> {
+    return request<OpenInEditorResponse>(API_ROUTES.OPEN_IN_EDITOR, {
+      method: 'POST',
+      body: JSON.stringify(req)
+    });
+  },
+
+  subscribeWorkingTreeWatch(
+    repoPath: string,
+    onEvent: (event: WorkingTreeWatchEvent) => void,
+    onError?: () => void
+  ): () => void {
+    return subscribeWorkingTreeWatch(repoPath, onEvent, onError);
   }
 };
 
@@ -578,6 +638,67 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
   }
 
   return cleanup;
+}
+
+/**
+ * Subscribe to SSE stream `/api/watch/working-tree?repoPath=...` for real-time local working-tree changes.
+ */
+export function subscribeWorkingTreeWatch(
+  repoPath: string,
+  onEvent: (event: WorkingTreeWatchEvent) => void,
+  onError?: () => void
+): () => void {
+  const url = `${ENGINE_URL}${API_ROUTES.WATCH_WORKING_TREE}?repoPath=${encodeURIComponent(repoPath)}`;
+  let closed = false;
+  let es: EventSource | null = null;
+
+  const parseAndEmit = (ev: Event): boolean => {
+    if (closed) return true;
+    const raw = (ev as MessageEvent<string>).data;
+    if (typeof raw !== 'string' || !raw) return false;
+    try {
+      const parsed = JSON.parse(raw) as WorkingTreeWatchEvent;
+      if (parsed && typeof parsed === 'object' && 'type' in parsed) {
+        onEvent(parsed);
+        return true;
+      }
+    } catch {
+      // ignore malformed payloads
+    }
+    return false;
+  };
+
+  try {
+    es = new EventSource(url);
+    es.addEventListener('ready', (ev) => {
+      parseAndEmit(ev);
+    });
+    es.addEventListener('changed', (ev) => {
+      parseAndEmit(ev);
+    });
+    es.addEventListener('error', (ev) => {
+      if (closed) return;
+      if (!parseAndEmit(ev)) {
+        onError?.();
+      }
+    });
+    es.onmessage = (ev) => {
+      parseAndEmit(ev);
+    };
+  } catch {
+    onError?.();
+    return () => {
+      closed = true;
+    };
+  }
+
+  return () => {
+    closed = true;
+    if (es) {
+      es.close();
+      es = null;
+    }
+  };
 }
 
 /**

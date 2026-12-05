@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import {
   DEFAULT_ENGINE_PORT,
+  type ApplyLocalFixRequest,
+  type ApplyLocalFixResponse,
   type BatchFindingUpdateRequest,
   type CompileRuleRequest,
   type CreateManualFindingRequest,
@@ -24,6 +26,7 @@ import {
   type GitHubPublishRequest,
   type ImportRepoRulesRequest,
   type LaunchTarget,
+  type OpenInEditorRequest,
   type ReviewProvider,
   type ReviewRule,
   type StartReviewRequest,
@@ -32,12 +35,16 @@ import {
 } from '@prism/shared';
 import { generateFixPrompt } from './ai/fix-prompt.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
-import { scanRepoDNA } from './analyzer/index.js';
+import { buildArchitectureGraph, scanRepoDNA } from './analyzer/index.js';
 import {
   detectEnvironment,
+  detectInstalledEditors,
   fetchMultiPrInbox,
   getRepoInfo,
-  publishGitHubReview
+  openInEditor,
+  publishGitHubReview,
+  startWorkingTreeWatch,
+  type WorkingTreeWatcherHandle
 } from './git/index.js';
 import { ReviewPipelineManager } from './pipeline.js';
 import { dryRunRule } from './rules/dry-run.js';
@@ -52,6 +59,7 @@ import {
   saveSuppressionsBatch,
   type SuppressionInput
 } from './rules/loader.js';
+import { applyFindingFixToLocalFile, undoLocalPatch } from './rules/local-patch.js';
 import { discoverRepoInstructions, importRepoRules } from './rules/repo-guidelines.js';
 import { getDb, type PrismDatabase } from './storage/db.js';
 
@@ -211,11 +219,14 @@ export interface PrismServerHandle {
   close: () => Promise<void>;
 }
 
+const serverWatchCleanups = new WeakMap<http.Server, Set<() => void>>();
+
 export function createPrismServer(db: PrismDatabase = getDb()): {
   server: http.Server;
   pipeline: ReviewPipelineManager;
 } {
   const pipeline = new ReviewPipelineManager(db);
+  const activeWatchCleanups = new Set<() => void>();
   let cachedEnv: { status: EnvironmentStatus; at: number } | null = null;
   let pendingLaunchTarget: { target: LaunchTarget; storedAt: number } | null = null;
 
@@ -579,6 +590,154 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
         return;
       }
 
+      // ── GET /api/editors ───────────────────────────────────────────────
+      if (method === 'GET' && pathname === '/api/editors') {
+        const editors = await detectInstalledEditors();
+        await replyJson(200, editors);
+        return;
+      }
+
+      // ── POST /api/open-in-editor ───────────────────────────────────────
+      if (method === 'POST' && pathname === '/api/open-in-editor') {
+        let body: Partial<OpenInEditorRequest>;
+        try {
+          body = await readJsonBody<Partial<OpenInEditorRequest>>(req);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        if (
+          typeof body.repoPath !== 'string' ||
+          body.repoPath.trim().length === 0 ||
+          body.repoPath.includes('\0')
+        ) {
+          await replyError(400, 'repoPath is required');
+          return;
+        }
+        if (
+          typeof body.filePath !== 'string' ||
+          body.filePath.trim().length === 0 ||
+          body.filePath.includes('\0')
+        ) {
+          await replyError(400, 'filePath is required');
+          return;
+        }
+
+        const result = await openInEditor({
+          repoPath: body.repoPath,
+          filePath: body.filePath,
+          line: body.line,
+          column: body.column,
+          editor: body.editor
+        });
+        if (!result.opened && !result.absolutePath) {
+          await replyError(400, result.error || 'Invalid repoPath or filePath');
+          return;
+        }
+        await replyJson(200, result);
+        return;
+      }
+
+      // ── GET /api/watch/working-tree?repoPath=... (SSE) ─────────────────
+      if (method === 'GET' && pathname === '/api/watch/working-tree') {
+        const repoPath = url.searchParams.get('repoPath');
+        if (!repoPath || !repoPath.trim() || repoPath.includes('\0')) {
+          await replyError(400, 'Query parameter repoPath is required');
+          return;
+        }
+        const resolvedRepoPath = path.resolve(repoPath);
+        try {
+          const stat = await fs.stat(resolvedRepoPath);
+          if (!stat.isDirectory()) {
+            await replyError(400, `repoPath is not a directory: ${repoPath}`);
+            return;
+          }
+        } catch {
+          await replyError(400, `repoPath does not exist or is not a directory: ${repoPath}`);
+          return;
+        }
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With'
+        });
+        res.flushHeaders?.();
+
+        let closed = false;
+        let watcherHandle: WorkingTreeWatcherHandle | null = null;
+
+        const keepAlive = setInterval(() => {
+          if (!closed && !res.writableEnded) {
+            res.write(': keepalive\n\n');
+          }
+        }, 20_000);
+        keepAlive.unref();
+
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          clearInterval(keepAlive);
+          if (watcherHandle) {
+            try {
+              watcherHandle.close();
+            } catch {
+              // ignore watcher close errors
+            }
+            watcherHandle = null;
+          }
+          activeWatchCleanups.delete(cleanup);
+          if (!res.writableEnded) {
+            res.end();
+          }
+        };
+
+        activeWatchCleanups.add(cleanup);
+        watcherHandle = startWorkingTreeWatch(resolvedRepoPath, (ev) => {
+          if (closed || res.writableEnded) return;
+          res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+        });
+
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        return;
+      }
+
+      // ── POST /api/local-patches/:patchId/undo ──────────────────────────
+      const undoPatchMatch = pathname.match(/^\/api\/local-patches\/([^/]+)\/undo$/);
+      if (method === 'POST' && undoPatchMatch) {
+        const patchId = decodeURIComponent(undoPatchMatch[1]);
+        let body: { force?: boolean };
+        try {
+          body = await readJsonBody<{ force?: boolean }>(req);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        try {
+          const result = await undoLocalPatch(patchId, { force: Boolean(body?.force) });
+          await replyJson(200, result);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const lower = msg.toLowerCase();
+          if (lower.includes('not found') || lower.includes('không tồn tại')) {
+            await replyError(404, msg);
+          } else if (
+            lower.includes('changed externally') ||
+            lower.includes('chỉnh sửa bên ngoài') ||
+            lower.includes('bị xóa hoặc di chuyển')
+          ) {
+            await replyError(409, msg);
+          } else {
+            await replyError(400, msg);
+          }
+        }
+        return;
+      }
+
       // ── GET /api/runs ──────────────────────────────────────────────────
       if (method === 'GET' && pathname === '/api/runs') {
         const repoPath = url.searchParams.get('repoPath') || undefined;
@@ -869,6 +1028,71 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
         return;
       }
 
+      // ── POST /api/runs/:runId/findings/:findingId/apply-fix ────────────
+      const applyFixMatch = pathname.match(/^\/api\/runs\/([^/]+)\/findings\/([^/]+)\/apply-fix$/);
+      if (method === 'POST' && applyFixMatch) {
+        const runId = decodeURIComponent(applyFixMatch[1]);
+        const findingId = decodeURIComponent(applyFixMatch[2]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const finding = run.findings.find((f) => f.id === findingId);
+        if (!finding) {
+          await replyError(404, `Finding ${findingId} in run ${runId} not found`);
+          return;
+        }
+
+        let body: Partial<ApplyLocalFixRequest>;
+        try {
+          body = await readJsonBody<Partial<ApplyLocalFixRequest>>(req);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        if (body?.suggestedCode !== undefined && typeof body.suggestedCode !== 'string') {
+          await replyError(400, 'suggestedCode must be a string when provided');
+          return;
+        }
+
+        const rules = loadEffectiveRules(run.repoPath);
+        const rule = rules.find((r) => r.id === finding.ruleId);
+
+        let patch;
+        try {
+          patch = await applyFindingFixToLocalFile({
+            repoPath: run.repoPath,
+            finding,
+            rule,
+            suggestedCodeOverride: body?.suggestedCode
+          });
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+
+        let responseFinding: Finding = finding;
+        let responseSummary = run.summary;
+        if (body?.markAccepted !== false && finding.decision !== 'accepted') {
+          const updatedFinding = db.updateFindingDecision(runId, findingId, {
+            decision: 'accepted'
+          });
+          if (updatedFinding) {
+            responseFinding = updatedFinding;
+            responseSummary = db.getRunStatusAndSummary(runId)?.summary ?? run.summary;
+          }
+        }
+
+        const resp: ApplyLocalFixResponse = {
+          patch,
+          finding: responseFinding,
+          summary: responseSummary
+        };
+        await replyJson(200, resp);
+        return;
+      }
+
       // ── DELETE /api/runs/:runId/findings/:findingId ────────────────────
       const findingItemMatch = pathname.match(/^\/api\/runs\/([^/]+)\/findings\/([^/]+)$/);
       if (method === 'DELETE' && findingItemMatch) {
@@ -1007,6 +1231,26 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
         return;
       }
 
+      // ── GET /api/runs/:runId/architecture-graph ────────────────────────
+      const archGraphMatch = pathname.match(/^\/api\/runs\/([^/]+)\/architecture-graph$/);
+      if (method === 'GET' && archGraphMatch) {
+        const runId = decodeURIComponent(archGraphMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        if (run.architectureGraph && url.searchParams.get('refresh') !== '1') {
+          await replyJson(200, run.architectureGraph);
+          return;
+        }
+        const graph = buildArchitectureGraph(run);
+        run.architectureGraph = graph;
+        db.saveRun(run);
+        await replyJson(200, graph);
+        return;
+      }
+
       // ── GET /api/runs/:runId & DELETE /api/runs/:runId ─────────────────
       const runDetailMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
       if (runDetailMatch) {
@@ -1041,6 +1285,13 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
     }
   });
 
+  serverWatchCleanups.set(server, activeWatchCleanups);
+  server.on('close', () => {
+    for (const cleanup of [...activeWatchCleanups]) {
+      cleanup();
+    }
+  });
+
   return { server, pipeline };
 }
 
@@ -1072,6 +1323,12 @@ export async function startServer(
     pipeline,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        const cleanups = serverWatchCleanups.get(server);
+        if (cleanups) {
+          for (const cleanup of [...cleanups]) {
+            cleanup();
+          }
+        }
         server.close((err) => (err ? reject(err) : resolve()));
       })
   };

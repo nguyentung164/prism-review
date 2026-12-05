@@ -21,10 +21,23 @@ interface CodePeekModalProps {
   subtitle?: string;
   onClose: () => void;
   onCopySuccess: (label: string) => void;
+  onOpenInEditor?: (filePath: string, line?: number) => void;
+  editorLabel?: string;
 }
 
 export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
-  ({ open, repoPath, filePath, line, title, subtitle, onClose, onCopySuccess }) => {
+  ({
+    open,
+    repoPath,
+    filePath,
+    line,
+    title,
+    subtitle,
+    onClose,
+    onCopySuccess,
+    onOpenInEditor,
+    editorLabel
+  }) => {
     const [slice, setSlice] = useState<FileSliceResponse | null>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -68,9 +81,15 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
 
     if (!open || !filePath) return null;
 
-    const handleOpenVsCode = () => {
-      const targetPath = slice?.absolutePath || filePath;
+    const resolvedEditorLabel = editorLabel || 'VS Code';
+
+    const handleOpenInEditor = () => {
       const targetLine = slice?.highlightLine || line || 1;
+      if (onOpenInEditor) {
+        onOpenInEditor(filePath, targetLine);
+        return;
+      }
+      const targetPath = slice?.absolutePath || filePath;
       const normalized = targetPath.startsWith('/') ? targetPath : `/${targetPath}`;
       void openExternalUrl(`vscode://file${encodeURI(normalized)}:${targetLine}`);
     };
@@ -125,13 +144,13 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
               </button>
               <button
                 type="button"
-                onClick={handleOpenVsCode}
-                disabled={!slice && loading}
+                onClick={handleOpenInEditor}
+                disabled={!onOpenInEditor && !slice && loading}
                 className="inline-flex items-center gap-1 rounded-lg bg-sky-500/14 px-2.5 py-1.5 text-[11px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/22 disabled:opacity-50 dark:text-sky-300"
-                title="Mở vị trí này trong Visual Studio Code"
+                title={`Mở vị trí này trong ${resolvedEditorLabel}`}
               >
                 <ExternalLink className="h-3 w-3" />
-                Mở trong VS Code
+                Mở trong {resolvedEditorLabel}
               </button>
               <button
                 type="button"

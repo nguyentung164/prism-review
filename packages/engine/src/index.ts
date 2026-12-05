@@ -2,6 +2,12 @@ export * from './storage/db.js';
 export * from './rules/loader.js';
 export * from './rules/dry-run.js';
 export * from './rules/repo-guidelines.js';
+export {
+  applyFindingFixToLocalFile,
+  undoLocalPatch,
+  listLocalPatchesForRun,
+  clearLocalPatchesForTests,
+} from './rules/local-patch.js';
 export * from './ai/provider.js';
 export * from './ai/claude-cli.js';
 export * from './ai/codex-cli.js';

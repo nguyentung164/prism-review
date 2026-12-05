@@ -4,14 +4,17 @@ import {
   CheckCheck,
   Code2,
   Columns2,
+  ExternalLink,
   FileCode2,
   Filter,
   HelpCircle,
   Home,
   Map as MapIcon,
   Moon,
+  Network,
   PanelLeft,
   PanelRight,
+  Radio,
   Search,
   Send,
   Sparkles,
@@ -53,6 +56,11 @@ interface CommandPaletteProps {
   onToggleDiffViewMode: () => void;
   onToggleFocusMode: () => void;
   onGoHome: () => void;
+  onOpenArchitectureGraph?: () => void;
+  onToggleLiveWatch?: () => void;
+  liveWatchActive?: boolean;
+  onOpenCurrentInEditor?: () => void;
+  editorLabel?: string;
 }
 
 function renderHighlightedSnippet(snippet: string, query: string): React.ReactNode {
@@ -92,7 +100,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onToggleInspector,
   onToggleDiffViewMode,
   onToggleFocusMode,
-  onGoHome
+  onGoHome,
+  onOpenArchitectureGraph,
+  onToggleLiveWatch,
+  liveWatchActive = false,
+  onOpenCurrentInEditor,
+  editorLabel
 }) => {
   const [mode, setMode] = useState<CommandPaletteMode>(initialMode);
   const [query, setQuery] = useState('');
@@ -187,7 +200,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     ];
 
     if (run) {
-      actions.unshift(
+      const runActions: CommandItem[] = [
         {
           id: 'act-briefing',
           group: 'Hành động nhanh',
@@ -195,7 +208,51 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           hint: 'Briefing',
           icon: <MapIcon className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
           run: onOpenBriefing
-        },
+        }
+      ];
+
+      if (onOpenArchitectureGraph) {
+        runActions.push({
+          id: 'act-architecture-graph',
+          group: 'Hành động nhanh',
+          label: 'Mở Sơ đồ Kiến trúc & Blast Radius (G)',
+          hint: 'Phím G',
+          icon: <Network className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
+          run: onOpenArchitectureGraph
+        });
+      }
+
+      if (onToggleLiveWatch) {
+        runActions.push({
+          id: 'act-live-watch',
+          group: 'Hành động nhanh',
+          label: 'Bật / Tắt Live Watch Working Tree',
+          hint: liveWatchActive ? 'Đang bật' : 'Đang tắt',
+          icon: (
+            <Radio
+              className={`h-3.5 w-3.5 ${
+                liveWatchActive
+                  ? 'text-emerald-700 dark:text-emerald-300'
+                  : 'text-[var(--text-secondary)]'
+              }`}
+            />
+          ),
+          run: onToggleLiveWatch
+        });
+      }
+
+      if (onOpenCurrentInEditor) {
+        runActions.push({
+          id: 'act-open-in-editor',
+          group: 'Hành động nhanh',
+          label: `Mở file / lỗi hiện tại trong ${editorLabel || 'Editor'} (O)`,
+          hint: 'Phím O',
+          icon: <ExternalLink className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
+          run: onOpenCurrentInEditor
+        });
+      }
+
+      runActions.push(
         {
           id: 'act-accept-ast',
           group: 'Hành động nhanh',
@@ -253,6 +310,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           run: onToggleInspector
         }
       );
+
+      actions.unshift(...runActions);
 
       // Filter tabs
       const filterTabs: Array<[ReviewFilterTab, string, string]> = [
@@ -315,7 +374,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onToggleInspector,
     onToggleDiffViewMode,
     onToggleFocusMode,
-    onGoHome
+    onGoHome,
+    onOpenArchitectureGraph,
+    onToggleLiveWatch,
+    liveWatchActive,
+    onOpenCurrentInEditor,
+    editorLabel
   ]);
 
   useEffect(() => {

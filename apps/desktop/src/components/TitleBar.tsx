@@ -1,19 +1,28 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpenCheck,
+  Check,
   ChevronDown,
+  Code2,
   Command,
   GitPullRequest,
   HelpCircle,
   Loader2,
   Moon,
+  Network,
   PanelLeft,
   PanelRight,
   RefreshCw,
   Send,
   Sun
 } from 'lucide-react';
-import type { EnvironmentStatus, ReviewProvider, ReviewRun } from '@prism/shared';
+import type {
+  DetectedEditor,
+  EditorId,
+  EnvironmentStatus,
+  ReviewProvider,
+  ReviewRun
+} from '@prism/shared';
 import { isTauri } from '../api/client';
 import { PROVIDER_META } from '../utils/format';
 
@@ -39,6 +48,16 @@ interface TitleBarProps {
   onOpenCommandPalette: () => void;
   onOpenShortcutsHelp: () => void;
   onOpenExportModal: () => void;
+  onOpenArchitectureGraph?: () => void;
+  graphAlertCount?: number;
+  liveWatchAvailable?: boolean;
+  liveWatchActive?: boolean;
+  liveWatchRefreshing?: boolean;
+  liveWatchResolvedDelta?: number;
+  onToggleLiveWatch?: () => void;
+  editors?: DetectedEditor[];
+  selectedEditor?: EditorId;
+  onSelectEditor?: (editor: EditorId) => void;
 }
 
 const PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
@@ -111,22 +130,45 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenRuleStudio,
     onOpenCommandPalette,
     onOpenShortcutsHelp,
-    onOpenExportModal
+    onOpenExportModal,
+    onOpenArchitectureGraph,
+    graphAlertCount = 0,
+    liveWatchAvailable = false,
+    liveWatchActive = false,
+    liveWatchRefreshing = false,
+    liveWatchResolvedDelta = 0,
+    onToggleLiveWatch,
+    editors,
+    selectedEditor,
+    onSelectEditor
   }) => {
     const [providerOpen, setProviderOpen] = useState(false);
+    const [editorOpen, setEditorOpen] = useState(false);
     const dropdownRef = useRef<HTMLDivElement | null>(null);
+    const editorDropdownRef = useRef<HTMLDivElement | null>(null);
     const inTauri = isTauri();
 
     useEffect(() => {
-      if (!providerOpen) return;
+      if (!providerOpen && !editorOpen) return;
       const onDocClick = (e: MouseEvent) => {
-        if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        const target = e.target as Node;
+        if (providerOpen && dropdownRef.current && !dropdownRef.current.contains(target)) {
           setProviderOpen(false);
+        }
+        if (editorOpen && editorDropdownRef.current && !editorDropdownRef.current.contains(target)) {
+          setEditorOpen(false);
         }
       };
       window.addEventListener('mousedown', onDocClick);
       return () => window.removeEventListener('mousedown', onDocClick);
-    }, [providerOpen]);
+    }, [providerOpen, editorOpen]);
+
+    const installedEditors = editors ? editors.filter((e) => e.installed) : [];
+    const showEditorSelector = installedEditors.length > 1 && Boolean(onSelectEditor);
+    const currentEditorLabel =
+      installedEditors.find((e) => e.id === selectedEditor)?.label ??
+      installedEditors[0]?.label ??
+      'Editor';
 
     const currentProviderMeta = PROVIDER_META[provider];
 
@@ -183,12 +225,63 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   </span>
                 ) : null}
                 <span
-                  className="max-w-[210px] truncate font-medium text-[var(--text-primary)]"
+                  className="max-w-[165px] truncate font-medium text-[var(--text-primary)] xl:max-w-[210px]"
                   title={activeRun.pr.title}
                 >
                   {activeRun.pr.title}
                 </span>
               </div>
+
+              {onOpenArchitectureGraph && (
+                <button
+                  type="button"
+                  onClick={onOpenArchitectureGraph}
+                  title="Sơ đồ Kiến trúc & Blast Radius (phím G)"
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                >
+                  <Network className="h-3 w-3 text-violet-700 dark:text-violet-300" />
+                  <span className="hidden md:inline">Sơ đồ</span>
+                  {graphAlertCount > 0 && (
+                    <span className="rounded-full bg-rose-500/16 px-1.5 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
+                      {graphAlertCount}
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {liveWatchAvailable && onToggleLiveWatch && (
+                <button
+                  type="button"
+                  onClick={onToggleLiveWatch}
+                  title={
+                    liveWatchActive
+                      ? 'Live Watch đang bật — tự động quét lại Working Tree khi lưu file (bấm để tắt)'
+                      : 'Bật Live Watch — tự động quét lại Working Tree theo thời gian thực khi lưu file'
+                  }
+                  className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
+                    liveWatchActive
+                      ? 'bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {liveWatchActive && liveWatchRefreshing ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : liveWatchActive ? (
+                    <span className="relative flex h-2 w-2 shrink-0">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                    </span>
+                  ) : (
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--text-muted)]/60" />
+                  )}
+                  <span className="whitespace-nowrap">Live Watch</span>
+                  {liveWatchActive && liveWatchResolvedDelta > 0 && (
+                    <span className="rounded-full bg-emerald-500/22 px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums text-emerald-800 dark:text-emerald-200">
+                      -{liveWatchResolvedDelta} lỗi
+                    </span>
+                  )}
+                </button>
+              )}
 
               {canRescan && (
                 <button
@@ -328,6 +421,53 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           >
             <HelpCircle className="h-3.5 w-3.5" />
           </button>
+
+          {/* Compact Preferred Editor Selector (when multiple editors installed) */}
+          {showEditorSelector && onSelectEditor && (
+            <div className="relative" ref={editorDropdownRef} data-no-drag>
+              <button
+                type="button"
+                onClick={() => setEditorOpen((v) => !v)}
+                className="flex h-7 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                title={`Editor mặc định khi mở file (phím O): ${currentEditorLabel}`}
+              >
+                <Code2 className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
+                <span className="hidden xl:inline whitespace-nowrap">{currentEditorLabel}</span>
+                <ChevronDown className="h-2.5 w-2.5 text-[var(--text-muted)]" />
+              </button>
+
+              {editorOpen && (
+                <div className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 w-52 rounded-xl p-1.5">
+                  <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Mở code bằng Editor (O)
+                  </div>
+                  {installedEditors.map((ed) => {
+                    const isSelected = ed.id === selectedEditor;
+                    return (
+                      <button
+                        key={ed.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectEditor(ed.id);
+                          setEditorOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                          isSelected
+                            ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span className="truncate">{ed.label}</span>
+                        {isSelected && (
+                          <Check className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Theme Toggle */}
           <button

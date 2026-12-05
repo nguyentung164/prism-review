@@ -31,17 +31,20 @@ import {
   MessageSquarePlus,
   MoreHorizontal,
   Plus,
+  RotateCcw,
   Rows3,
   ShieldCheck,
   Sparkles,
   Trash2,
   User,
+  Wand2,
   WrapText,
   X,
   XCircle
 } from 'lucide-react';
 import type {
   AngularUnit,
+  AppliedLocalPatchSummary,
   CreateManualFindingRequest,
   DiffLine,
   EnvironmentStatus,
@@ -88,6 +91,29 @@ function loadPreferredEditor(): 'vscode' | 'cursor' {
   } catch {
     return 'vscode';
   }
+}
+
+function hasApplicableLocalFix(finding: Finding): boolean {
+  if (finding.githubSuggestion !== undefined) return true;
+  const withSuggestedCode = finding as Finding & { suggestedCode?: unknown };
+  if (
+    typeof withSuggestedCode.suggestedCode === 'string' &&
+    withSuggestedCode.suggestedCode.trim().length > 0
+  ) {
+    return true;
+  }
+  if (finding.suggestion) {
+    const s = finding.suggestion.trim();
+    if (/```[\s\S]+?```/.test(s)) return true;
+    if (
+      /^(import|export|const|let|var|return|this\.|@|<|readonly\b|private\b|public\b|protected\b)/.test(
+        s
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function renderInlineMarkdown(text: string): React.ReactNode {
@@ -292,6 +318,13 @@ export interface DiffWorkspaceProps {
   onCreateRuleFromFinding: (finding: Finding) => void;
   onCopySuccess: (label: string) => void;
   batchBusy: boolean;
+  appliedPatches?: Record<string, AppliedLocalPatchSummary>;
+  applyingFindingId?: string | null;
+  undoingPatchId?: string | null;
+  onApplyLocalFix?: (finding: Finding) => void;
+  onUndoLocalPatch?: (patchId: string, findingId: string) => void;
+  onOpenInEditor?: (filePath: string, line?: number) => void;
+  editorLabel?: string;
 }
 
 export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
@@ -335,7 +368,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     onAcceptFilePending,
     onCreateRuleFromFinding,
     onCopySuccess,
-    batchBusy
+    batchBusy,
+    appliedPatches,
+    applyingFindingId,
+    undoingPatchId,
+    onApplyLocalFix,
+    onUndoLocalPatch,
+    onOpenInEditor,
+    editorLabel
   }) => {
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const aiPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -918,6 +958,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 );
               }
 
+              const appliedPatch = appliedPatches?.[finding.id];
               return (
                 <InlineFindingCard
                   key={finding.id}
@@ -935,6 +976,15 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   onPeekFile={onPeekFile}
                   onCreateRule={onCreateRuleFromFinding}
                   onCopySuccess={onCopySuccess}
+                  appliedPatch={appliedPatch}
+                  isApplyingFix={applyingFindingId === finding.id}
+                  isUndoingPatch={Boolean(
+                    appliedPatch && undoingPatchId === appliedPatch.patchId
+                  )}
+                  onApplyLocalFix={onApplyLocalFix}
+                  onUndoLocalPatch={onUndoLocalPatch}
+                  onOpenInEditor={onOpenInEditor}
+                  editorLabel={editorLabel}
                 />
               );
             })}
@@ -1427,57 +1477,76 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               </>
             )}
 
-            {/* Open in VS Code / Cursor with Tiny Editor Switcher */}
-            <div className="relative inline-flex h-6 items-center gap-0.5 rounded-md bg-[var(--bg-surface)] p-0.5" ref={editorMenuRef}>
+            {/* Open in Editor (Backend-wired 1-Click Button or Legacy Switcher Fallback) */}
+            {onOpenInEditor ? (
               <button
                 type="button"
-                onClick={() => handleOpenInEditor()}
-                title={`Mở file này trong ${preferredEditor === 'cursor' ? 'Cursor' : 'VS Code'}`}
-                className="flex h-5 items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                onClick={() => {
+                  const firstFindingLine =
+                    fileFindings.find((f) => f.id === focusedFindingId)?.line ??
+                    fileFindings[0]?.line ??
+                    activeFile.hunks[0]?.newStart ??
+                    1;
+                  onOpenInEditor(activeFile.path, Math.max(1, firstFindingLine || 1));
+                }}
+                title="Mở file này trong Editor (phím O)"
+                className="inline-flex h-6 items-center gap-1 rounded-md bg-sky-500/14 px-2 text-[10.5px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/22 dark:text-sky-300"
               >
-                <Code2 className="h-3 w-3 text-sky-700 dark:text-sky-300" />
-                <span className="hidden 2xl:inline">
-                  {preferredEditor === 'cursor' ? 'Cursor' : 'VS Code'}
-                </span>
+                <ExternalLink className="h-3 w-3 shrink-0" />
+                <span className="whitespace-nowrap">Mở {editorLabel || 'Editor'}</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setEditorMenuOpen((v) => !v)}
-                title="Đổi trình soạn thảo (VS Code / Cursor)"
-                className="flex h-5 items-center rounded px-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <ChevronDown className="h-2.5 w-2.5" />
-              </button>
+            ) : (
+              <div className="relative inline-flex h-6 items-center gap-0.5 rounded-md bg-[var(--bg-surface)] p-0.5" ref={editorMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => handleOpenInEditor()}
+                  title={`Mở file này trong ${preferredEditor === 'cursor' ? 'Cursor' : 'VS Code'}`}
+                  className="flex h-5 items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Code2 className="h-3 w-3 text-sky-700 dark:text-sky-300" />
+                  <span className="hidden 2xl:inline">
+                    {preferredEditor === 'cursor' ? 'Cursor' : 'VS Code'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditorMenuOpen((v) => !v)}
+                  title="Đổi trình soạn thảo (VS Code / Cursor)"
+                  className="flex h-5 items-center rounded px-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <ChevronDown className="h-2.5 w-2.5" />
+                </button>
 
-              {editorMenuOpen && (
-                <div className="prism-modal animate-fade-slide-up absolute right-0 top-7 z-40 w-36 rounded-lg p-1">
-                  <button
-                    type="button"
-                    onClick={() => selectEditor('vscode')}
-                    className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-[var(--bg-hover)] ${
-                      preferredEditor === 'vscode'
-                        ? 'font-semibold text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    <span>VS Code</span>
-                    {preferredEditor === 'vscode' && <Check className="h-3 w-3 text-emerald-500" />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => selectEditor('cursor')}
-                    className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-[var(--bg-hover)] ${
-                      preferredEditor === 'cursor'
-                        ? 'font-semibold text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    <span>Cursor</span>
-                    {preferredEditor === 'cursor' && <Check className="h-3 w-3 text-emerald-500" />}
-                  </button>
-                </div>
-              )}
-            </div>
+                {editorMenuOpen && (
+                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-7 z-40 w-36 rounded-lg p-1">
+                    <button
+                      type="button"
+                      onClick={() => selectEditor('vscode')}
+                      className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-[var(--bg-hover)] ${
+                        preferredEditor === 'vscode'
+                          ? 'font-semibold text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      <span>VS Code</span>
+                      {preferredEditor === 'vscode' && <Check className="h-3 w-3 text-emerald-500" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => selectEditor('cursor')}
+                      className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-[var(--bg-hover)] ${
+                        preferredEditor === 'cursor'
+                          ? 'font-semibold text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      <span>Cursor</span>
+                      {preferredEditor === 'cursor' && <Check className="h-3 w-3 text-emerald-500" />}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -1493,25 +1562,37 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   Nhận xét cấp file ({topFindings.length})
                 </div>
-                {topFindings.map((finding) => (
-                  <InlineFindingCard
-                    key={finding.id}
-                    finding={finding}
-                    focused={finding.id === focusedFindingId}
-                    isAnchored={false}
-                    manualExpanded={Boolean(expandedResolvedIds[finding.id])}
-                    onToggleExpand={handleToggleResolvedExpanded}
-                    sameRulePendingCount={pendingByRuleId.get(finding.ruleId) ?? 0}
-                    batchBusy={batchBusy}
-                    onFocus={onFocusFinding}
-                    onUpdate={onUpdateFinding}
-                    onDeleteManual={onDeleteManualFinding}
-                    onBatchUpdateRule={onBatchUpdateRule}
-                    onPeekFile={onPeekFile}
-                    onCreateRule={onCreateRuleFromFinding}
-                    onCopySuccess={onCopySuccess}
-                  />
-                ))}
+                {topFindings.map((finding) => {
+                  const appliedPatch = appliedPatches?.[finding.id];
+                  return (
+                    <InlineFindingCard
+                      key={finding.id}
+                      finding={finding}
+                      focused={finding.id === focusedFindingId}
+                      isAnchored={false}
+                      manualExpanded={Boolean(expandedResolvedIds[finding.id])}
+                      onToggleExpand={handleToggleResolvedExpanded}
+                      sameRulePendingCount={pendingByRuleId.get(finding.ruleId) ?? 0}
+                      batchBusy={batchBusy}
+                      onFocus={onFocusFinding}
+                      onUpdate={onUpdateFinding}
+                      onDeleteManual={onDeleteManualFinding}
+                      onBatchUpdateRule={onBatchUpdateRule}
+                      onPeekFile={onPeekFile}
+                      onCreateRule={onCreateRuleFromFinding}
+                      onCopySuccess={onCopySuccess}
+                      appliedPatch={appliedPatch}
+                      isApplyingFix={applyingFindingId === finding.id}
+                      isUndoingPatch={Boolean(
+                        appliedPatch && undoingPatchId === appliedPatch.patchId
+                      )}
+                      onApplyLocalFix={onApplyLocalFix}
+                      onUndoLocalPatch={onUndoLocalPatch}
+                      onOpenInEditor={onOpenInEditor}
+                      editorLabel={editorLabel}
+                    />
+                  );
+                })}
               </div>
             </div>
           )}
@@ -2811,6 +2892,13 @@ interface InlineFindingCardProps {
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onCreateRule: (finding: Finding) => void;
   onCopySuccess: (label: string) => void;
+  appliedPatch?: AppliedLocalPatchSummary;
+  isApplyingFix?: boolean;
+  isUndoingPatch?: boolean;
+  onApplyLocalFix?: (finding: Finding) => void;
+  onUndoLocalPatch?: (patchId: string, findingId: string) => void;
+  onOpenInEditor?: (filePath: string, line?: number) => void;
+  editorLabel?: string;
 }
 
 const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
@@ -2828,7 +2916,14 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     onBatchUpdateRule,
     onPeekFile,
     onCreateRule,
-    onCopySuccess
+    onCopySuccess,
+    appliedPatch,
+    isApplyingFix,
+    isUndoingPatch,
+    onApplyLocalFix,
+    onUndoLocalPatch,
+    onOpenInEditor,
+    editorLabel
   }) => {
     const [editing, setEditing] = useState(false);
     const [draftMsg, setDraftMsg] = useState(finding.editedMessage ?? finding.message);
@@ -2937,9 +3032,37 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             )}
           </div>
 
-          <span className="shrink-0 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
-            Mở rộng
-          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {appliedPatch && (
+              <>
+                <span className="inline-flex items-center rounded-full bg-emerald-500/18 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  ✓ Đã ghi file
+                </span>
+                {onUndoLocalPatch && appliedPatch.canUndo !== false && (
+                  <button
+                    type="button"
+                    disabled={isUndoingPatch}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onUndoLocalPatch(appliedPatch.patchId, finding.id);
+                    }}
+                    title="Hoàn tác thay đổi vừa ghi vào file local"
+                    className="inline-flex items-center gap-1 rounded-full bg-amber-500/14 px-2 py-0.5 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/24 disabled:opacity-50 dark:text-amber-300"
+                  >
+                    {isUndoingPatch ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-2.5 w-2.5" />
+                    )}
+                    <span>Hoàn tác</span>
+                  </button>
+                )}
+              </>
+            )}
+            <span className="text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
+              Mở rộng
+            </span>
+          </div>
         </div>
       );
     }
@@ -2961,6 +3084,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     const dup = finding.duplicateMatch;
     const rawSuggestion = finding.suggestion || finding.githubSuggestion?.replacement || '';
     const cleanedSuggestion = rawSuggestion ? stripCodeFences(rawSuggestion) : '';
+    const canApplyLocalFix = hasApplicableLocalFix(finding);
     const hideCategoryPill =
       (finding.category === 'ast' && finding.source === 'ast-100') || finding.source === 'human';
 
@@ -3051,10 +3175,24 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             )}
           </div>
 
-          <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
             {/* Show line number ONLY on unanchored file-level cards */}
             {!isAnchored && finding.line > 0 && (
               <span className="font-mono tabular-nums">Dòng {finding.line}</span>
+            )}
+            {onOpenInEditor && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenInEditor(finding.filePath, Math.max(1, finding.line || 1));
+                }}
+                title={`Mở ${fileBasename(finding.filePath)} dòng ${Math.max(1, finding.line || 1)} trong ${editorLabel || 'Editor'}`}
+                className="inline-flex items-center gap-1 rounded-md bg-sky-500/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 transition-colors hover:bg-sky-500/22 dark:text-sky-300"
+              >
+                <ExternalLink className="h-2.5 w-2.5" />
+                <span>{finding.line > 0 ? `Mở dòng ${finding.line}` : `Mở ${editorLabel || 'Editor'}`}</span>
+              </button>
             )}
             {isAccepted && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
@@ -3429,6 +3567,55 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               )}
             </button>
 
+            {/* 1-Click Apply Local Fix + Inline Undo */}
+            {appliedPatch ? (
+              <div className="inline-flex items-center gap-1.5">
+                <span
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/18 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
+                  title={`Đã ghi bản sửa vào ${appliedPatch.filePath} (dòng ${appliedPatch.line})`}
+                >
+                  ✓ Đã ghi file
+                </span>
+                {onUndoLocalPatch && appliedPatch.canUndo !== false && (
+                  <button
+                    type="button"
+                    disabled={isUndoingPatch}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onUndoLocalPatch(appliedPatch.patchId, finding.id);
+                    }}
+                    title="Hoàn tác thay đổi vừa ghi vào file local"
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500/14 px-2.5 py-1 text-[11px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/24 disabled:opacity-50 dark:text-amber-300"
+                  >
+                    {isUndoingPatch ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    )}
+                    <span>Hoàn tác (Undo)</span>
+                  </button>
+                )}
+              </div>
+            ) : canApplyLocalFix && onApplyLocalFix ? (
+              <button
+                type="button"
+                disabled={isApplyingFix || busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onApplyLocalFix(finding);
+                }}
+                title="Áp dụng bản sửa trực tiếp vào file trên máy (có thể hoàn tác 1-click)"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/24 disabled:opacity-50 dark:text-emerald-300"
+              >
+                {isApplyingFix ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5" />
+                )}
+                <span>{isApplyingFix ? 'Đang ghi file...' : 'Áp dụng sửa file'}</span>
+              </button>
+            ) : null}
+
             {finding.decision === 'pending' && sameRulePendingCount >= 2 && (
               <button
                 type="button"
@@ -3491,7 +3678,56 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   </button>
                 )}
 
-                {finding.decision === 'pending' && sameRulePendingCount >= 2 && (
+                {/* 1-Click Apply Local Fix + Inline Undo */}
+            {appliedPatch ? (
+              <div className="inline-flex items-center gap-1.5">
+                <span
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/18 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
+                  title={`Đã ghi bản sửa vào ${appliedPatch.filePath} (dòng ${appliedPatch.line})`}
+                >
+                  ✓ Đã ghi file
+                </span>
+                {onUndoLocalPatch && appliedPatch.canUndo !== false && (
+                  <button
+                    type="button"
+                    disabled={isUndoingPatch}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onUndoLocalPatch(appliedPatch.patchId, finding.id);
+                    }}
+                    title="Hoàn tác thay đổi vừa ghi vào file local"
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500/14 px-2.5 py-1 text-[11px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/24 disabled:opacity-50 dark:text-amber-300"
+                  >
+                    {isUndoingPatch ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    )}
+                    <span>Hoàn tác (Undo)</span>
+                  </button>
+                )}
+              </div>
+            ) : canApplyLocalFix && onApplyLocalFix ? (
+              <button
+                type="button"
+                disabled={isApplyingFix || busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onApplyLocalFix(finding);
+                }}
+                title="Áp dụng bản sửa trực tiếp vào file trên máy (có thể hoàn tác 1-click)"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/24 disabled:opacity-50 dark:text-emerald-300"
+              >
+                {isApplyingFix ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5" />
+                )}
+                <span>{isApplyingFix ? 'Đang ghi file...' : 'Áp dụng sửa file'}</span>
+              </button>
+            ) : null}
+
+            {finding.decision === 'pending' && sameRulePendingCount >= 2 && (
                   <button
                     type="button"
                     disabled={batchBusy}

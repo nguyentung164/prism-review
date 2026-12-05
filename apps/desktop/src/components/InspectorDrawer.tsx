@@ -6,18 +6,23 @@ import {
   ChevronDown,
   ChevronUp,
   Dna,
+  ExternalLink,
   Eye,
   FileCode2,
   GitFork,
+  Loader2,
   Radio,
+  RotateCcw,
   Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Trash2
+  Trash2,
+  Wand2
 } from 'lucide-react';
 import type {
   AngularUnit,
+  AppliedLocalPatchSummary,
   CompilerCheckSummary,
   ConsistencyMetric,
   DuplicateMatch,
@@ -25,6 +30,29 @@ import type {
   ReviewRun
 } from '@prism/shared';
 import { fileBasename, parseInlineMarkdown, SEVERITY_META, SOURCE_META } from '../utils/format';
+
+function hasApplicableLocalFix(finding: Finding): boolean {
+  if (finding.githubSuggestion !== undefined) return true;
+  const withSuggestedCode = finding as Finding & { suggestedCode?: unknown };
+  if (
+    typeof withSuggestedCode.suggestedCode === 'string' &&
+    withSuggestedCode.suggestedCode.trim().length > 0
+  ) {
+    return true;
+  }
+  if (finding.suggestion) {
+    const s = finding.suggestion.trim();
+    if (/```[\s\S]+?```/.test(s)) return true;
+    if (
+      /^(import|export|const|let|var|return|this\.|@|<|readonly\b|private\b|public\b|protected\b)/.test(
+        s
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export type InspectorTab = 'drift' | 'dna' | 'blast' | 'accepted';
 
@@ -38,6 +66,13 @@ interface InspectorDrawerProps {
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onUnacceptFinding: (findingId: string) => void;
   onOpenExport: (initialTab: 'github' | 'prompt') => void;
+  appliedPatches?: Record<string, AppliedLocalPatchSummary>;
+  applyingFindingId?: string | null;
+  undoingPatchId?: string | null;
+  onApplyLocalFix?: (finding: Finding) => void;
+  onUndoLocalPatch?: (patchId: string, findingId: string) => void;
+  onOpenInEditor?: (filePath: string, line?: number) => void;
+  editorLabel?: string;
 }
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
@@ -50,7 +85,14 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     onJumpToFile,
     onPeekFile,
     onUnacceptFinding,
-    onOpenExport
+    onOpenExport,
+    appliedPatches,
+    applyingFindingId,
+    undoingPatchId,
+    onApplyLocalFix,
+    onUndoLocalPatch,
+    onOpenInEditor,
+    editorLabel
   }) => {
     const acceptedFindings = useMemo(
       () => run.findings.filter((f) => f.decision === 'accepted'),
@@ -189,6 +231,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
               internalCallers={internalCallers}
               onJumpToFile={onJumpToFile}
               onPeekFile={onPeekFile}
+              onOpenInEditor={onOpenInEditor}
+              editorLabel={editorLabel}
             />
           )}
 
@@ -198,6 +242,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
               onUnaccept={onUnacceptFinding}
               onJumpToFile={onJumpToFile}
               onOpenExport={onOpenExport}
+              appliedPatches={appliedPatches}
+              applyingFindingId={applyingFindingId}
+              undoingPatchId={undoingPatchId}
+              onApplyLocalFix={onApplyLocalFix}
+              onUndoLocalPatch={onUndoLocalPatch}
+              onOpenInEditor={onOpenInEditor}
+              editorLabel={editorLabel}
             />
           )}
         </div>
@@ -498,7 +549,18 @@ const BlastRadiusPanel: React.FC<{
   internalCallers: AngularUnit['blastRadius'];
   onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
-}> = ({ unit, compilerCheck, externalCallers, internalCallers, onJumpToFile, onPeekFile }) => {
+  onOpenInEditor?: (filePath: string, line?: number) => void;
+  editorLabel?: string;
+}> = ({
+  unit,
+  compilerCheck,
+  externalCallers,
+  internalCallers,
+  onJumpToFile,
+  onPeekFile,
+  onOpenInEditor,
+  editorLabel
+}) => {
   const compilerBanner = compilerCheck?.ran ? (
     <div
       className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px] font-semibold ${
@@ -585,13 +647,20 @@ const BlastRadiusPanel: React.FC<{
           </div>
           <div className="flex flex-col gap-2">
             {externalCallers.map((c, idx) => (
-              <button
+              <div
                 key={`${c.filePath}-${c.line}-${idx}`}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() =>
                   onPeekFile(c.filePath, c.line, c.symbol, `Caller ngoài PR của ${unit.name}`)
                 }
-                className={`group w-full rounded-xl p-2.5 text-left transition-all ${
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onPeekFile(c.filePath, c.line, c.symbol, `Caller ngoài PR của ${unit.name}`);
+                  }
+                }}
+                className={`group w-full cursor-pointer rounded-xl p-2.5 text-left transition-all ${
                   c.compilerBroken
                     ? 'bg-rose-500/12 hover:bg-rose-500/18'
                     : 'prism-card hover:bg-[var(--bg-surface-2)]/70'
@@ -619,16 +688,32 @@ const BlastRadiusPanel: React.FC<{
                     <span className="min-w-0 truncate">{fileBasename(c.filePath)}</span>
                     <span className="shrink-0 text-[var(--text-muted)]">:{c.line}</span>
                   </span>
-                  {sharedSymbol ? (
-                    <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-rose-700 opacity-75 group-hover:opacity-100 dark:text-rose-300">
-                      <Eye className="h-3 w-3" />
-                      Xem
-                    </span>
-                  ) : (
-                    <span className="shrink-0 whitespace-nowrap rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-rose-700 dark:text-rose-300">
-                      {c.symbol}
-                    </span>
-                  )}
+                  <div className="flex shrink-0 items-center gap-1">
+                    {sharedSymbol ? (
+                      <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-rose-700 opacity-75 group-hover:opacity-100 dark:text-rose-300">
+                        <Eye className="h-3 w-3" />
+                        Xem
+                      </span>
+                    ) : (
+                      <span className="shrink-0 whitespace-nowrap rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-rose-700 dark:text-rose-300">
+                        {c.symbol}
+                      </span>
+                    )}
+                    {onOpenInEditor && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenInEditor(c.filePath, Math.max(1, c.line || 1));
+                        }}
+                        title={`Mở trong ${editorLabel || 'Editor'} (${fileBasename(c.filePath)}:${c.line})`}
+                        aria-label={`Mở ${fileBasename(c.filePath)} dòng ${c.line} trong ${editorLabel || 'Editor'}`}
+                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/14 text-sky-700 transition-colors hover:bg-sky-500/24 dark:text-sky-300"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
                   {c.filePath}
@@ -636,7 +721,7 @@ const BlastRadiusPanel: React.FC<{
                 <pre className="mt-1.5 overflow-x-auto rounded-md bg-[var(--bg-code)] px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]">
                   {c.snippet}
                 </pre>
-              </button>
+              </div>
             ))}
           </div>
         </div>
@@ -687,7 +772,26 @@ const AcceptedQueuePanel: React.FC<{
   onUnaccept: (findingId: string) => void;
   onJumpToFile: (filePath: string, findingId: string) => void;
   onOpenExport: (initialTab: 'github' | 'prompt') => void;
-}> = ({ accepted, onUnaccept, onJumpToFile, onOpenExport }) => (
+  appliedPatches?: Record<string, AppliedLocalPatchSummary>;
+  applyingFindingId?: string | null;
+  undoingPatchId?: string | null;
+  onApplyLocalFix?: (finding: Finding) => void;
+  onUndoLocalPatch?: (patchId: string, findingId: string) => void;
+  onOpenInEditor?: (filePath: string, line?: number) => void;
+  editorLabel?: string;
+}> = ({
+  accepted,
+  onUnaccept,
+  onJumpToFile,
+  onOpenExport,
+  appliedPatches,
+  applyingFindingId,
+  undoingPatchId,
+  onApplyLocalFix,
+  onUndoLocalPatch,
+  onOpenInEditor,
+  editorLabel
+}) => (
   <div className="flex flex-col gap-3">
     {accepted.length === 0 ? (
       <EmptyInspector
@@ -720,51 +824,79 @@ const AcceptedQueuePanel: React.FC<{
           {accepted.map((f) => {
             const sev = SEVERITY_META[f.severity];
             const src = SOURCE_META[f.source];
+            const patch = appliedPatches?.[f.id];
+            const canApplyFix = hasApplicableLocalFix(f) && Boolean(onApplyLocalFix);
+            const isApplying = applyingFindingId === f.id;
+            const isUndoing = Boolean(patch && undoingPatchId === patch.patchId);
+            const resolvedEditorLabel = editorLabel || 'Editor';
+
             return (
               <div
                 key={f.id}
                 className="prism-card group rounded-xl p-2.5 transition-colors hover:bg-[var(--bg-surface-2)]/70"
               >
-                <div className="flex items-start justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onJumpToFile(f.filePath, f.id)}
-                    className="min-w-0 flex-1 text-left"
-                  >
+                <div className="flex items-start justify-between gap-1.5">
+                  <div className="min-w-0 flex-1">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${sev.dotClass}`} />
-                      <span
-                        className="flex min-w-0 items-baseline font-mono text-[10px] text-[var(--text-muted)]"
+                      <button
+                        type="button"
+                        onClick={() => onJumpToFile(f.filePath, f.id)}
+                        className="flex min-w-0 items-center gap-1.5 text-left"
                         title={`${f.filePath}:${f.line}`}
                       >
-                        <span className="min-w-0 truncate">{fileBasename(f.filePath)}</span>
-                        <span className="shrink-0">:{f.line}</span>
-                      </span>
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${sev.dotClass}`} />
+                        <span className="flex min-w-0 items-baseline font-mono text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+                          <span className="min-w-0 truncate">{fileBasename(f.filePath)}</span>
+                          <span className="shrink-0">:{f.line}</span>
+                        </span>
+                      </button>
                       <span
                         className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0 font-mono text-[9px] font-medium ${src.badgeClass}`}
                       >
                         {src.shortLabel}
                       </span>
-                    </div>
-                    <div className="mt-1 line-clamp-2 text-xs font-medium text-[var(--text-primary)]">
-                      {parseInlineMarkdown(f.title).map((seg, i) =>
-                        seg.type === 'code' ? (
-                          <code
-                            key={i}
-                            className="mx-0.5 rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[10.5px]"
-                          >
-                            {seg.value}
-                          </code>
-                        ) : seg.type === 'bold' ? (
-                          <strong key={i} className="font-semibold">
-                            {seg.value}
-                          </strong>
-                        ) : (
-                          <React.Fragment key={i}>{seg.value}</React.Fragment>
-                        )
+                      {onOpenInEditor && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenInEditor(f.filePath, Math.max(1, f.line || 1));
+                          }}
+                          title={`Mở trong ${resolvedEditorLabel} (${fileBasename(f.filePath)}:${f.line})`}
+                          aria-label={`Mở trong ${resolvedEditorLabel}`}
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/12 text-sky-700 transition-colors hover:bg-sky-500/22 dark:text-sky-300"
+                        >
+                          <ExternalLink className="h-2.5 w-2.5" />
+                        </button>
                       )}
                     </div>
-                  </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onJumpToFile(f.filePath, f.id)}
+                      className="mt-1 block w-full text-left"
+                    >
+                      <div className="line-clamp-2 text-xs font-medium text-[var(--text-primary)]">
+                        {parseInlineMarkdown(f.title).map((seg, i) =>
+                          seg.type === 'code' ? (
+                            <code
+                              key={i}
+                              className="mx-0.5 rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[10.5px]"
+                            >
+                              {seg.value}
+                            </code>
+                          ) : seg.type === 'bold' ? (
+                            <strong key={i} className="font-semibold">
+                              {seg.value}
+                            </strong>
+                          ) : (
+                            <React.Fragment key={i}>{seg.value}</React.Fragment>
+                          )
+                        )}
+                      </div>
+                    </button>
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => onUnaccept(f.id)}
@@ -774,6 +906,59 @@ const AcceptedQueuePanel: React.FC<{
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
                 </div>
+
+                {/* 1-Click Local Fix & Inline Undo Bar */}
+                {(patch || canApplyFix) && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {patch ? (
+                      <>
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full bg-emerald-500/16 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                          title={`Đã ghi sửa vào ${patch.filePath} dòng ${patch.line}`}
+                        >
+                          ✓ Đã sửa file local
+                        </span>
+                        {onUndoLocalPatch && patch.canUndo !== false && (
+                          <button
+                            type="button"
+                            disabled={isUndoing}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUndoLocalPatch(patch.patchId, f.id);
+                            }}
+                            title="Hoàn tác bản sửa vừa ghi vào file local"
+                            className="inline-flex items-center gap-1 rounded-full bg-amber-500/14 px-2 py-0.5 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/24 disabled:opacity-50 dark:text-amber-300"
+                          >
+                            {isUndoing ? (
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                            ) : (
+                              <RotateCcw className="h-2.5 w-2.5" />
+                            )}
+                            <span>Hoàn tác</span>
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isApplying}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onApplyLocalFix?.(f);
+                        }}
+                        title="Áp dụng bản sửa trực tiếp vào file trên máy (có thể hoàn tác)"
+                        className="inline-flex items-center gap-1 rounded-full bg-emerald-500/14 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/24 disabled:opacity-50 dark:text-emerald-300"
+                      >
+                        {isApplying ? (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="h-2.5 w-2.5" />
+                        )}
+                        <span>{isApplying ? 'Đang áp dụng...' : 'Áp dụng sửa file'}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}

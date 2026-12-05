@@ -12,6 +12,8 @@ const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
   { keys: ['a', 'd'], label: 'Chấp nhận / Bỏ qua thẻ lỗi đang chọn (có Hoàn tác 5s)' },
   { keys: ['v'], label: 'Đánh dấu hoặc bỏ đánh dấu “Đã xem” cho nhóm hiện tại' },
   { keys: ['c'], label: 'Ẩn / Hiện nhanh toàn bộ thẻ lỗi để đọc code thuần' },
+  { keys: ['G'], label: 'Mở Sơ đồ Kiến trúc & Blast Radius' },
+  { keys: ['O'], label: 'Mở lỗi / file hiện tại trong Editor (Cursor / VS Code / Zed)' },
   { keys: ['[', ']'], label: 'Thu gọn / Mở rộng danh sách bên trái & Inspector bên phải' },
   { keys: ['1', '–', '5'], label: 'Chuyển nhanh 5 tab lọc (Tất cả → AI & Thủ công)' },
   { keys: ['⌘', 'K'], label: 'Mở bảng lệnh nhanh & nhảy tới bất kỳ Unit nào' },

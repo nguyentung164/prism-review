@@ -27,6 +27,7 @@ import {
   analyzeConsistencyDrift,
   analyzeSemanticDiff,
   assignReadingOrder,
+  buildArchitectureGraph,
   computeBlastRadius,
   detectDuplicateAssets,
   groupIntoAngularUnits,
@@ -329,6 +330,14 @@ function isRuleEnabled(ruleId: string, rules: ReviewRule[]): boolean {
   return found ? found.enabled : true;
 }
 
+function buildArchitectureGraphSafe(run: ReviewRun): ReviewRun['architectureGraph'] {
+  try {
+    return buildArchitectureGraph(run);
+  } catch {
+    return run.architectureGraph;
+  }
+}
+
 export class ReviewPipelineManager extends EventEmitter {
   private readonly db: PrismDatabase;
   private readonly activeControllers = new Map<string, AbortController>();
@@ -514,6 +523,7 @@ export class ReviewPipelineManager extends EventEmitter {
       summary: updatedSummary,
       checkpoints: [...run.checkpoints, ...aiResult.checkpoints]
     };
+    updatedRun.architectureGraph = buildArchitectureGraphSafe(updatedRun);
 
     const persisted = this.persistRun(updatedRun);
     this.emitRunUpdated(persisted);
@@ -1007,6 +1017,8 @@ export class ReviewPipelineManager extends EventEmitter {
 
       // Streaming Review: emit partial run-updated before AI batches start so Desktop enters cockpit immediately
       if (req.provider !== 'ast-only') {
+        run.architectureGraph = buildArchitectureGraphSafe(run);
+        persistedDeterministic = this.persistRun(run);
         this.emitRunUpdated(persistedDeterministic);
       }
 
@@ -1106,6 +1118,7 @@ export class ReviewPipelineManager extends EventEmitter {
           run.error =
             aiResult.rateLimitError ??
             'Subscription rate limit reached. Click Resume once quota resets.';
+          run.architectureGraph = buildArchitectureGraphSafe(run);
           const persistedPaused = this.persistRun(run);
           this.emitProgress({
             runId,
@@ -1135,6 +1148,7 @@ export class ReviewPipelineManager extends EventEmitter {
       run.status = 'completed';
       run.completedAt = new Date().toISOString();
       run.error = undefined;
+      run.architectureGraph = buildArchitectureGraphSafe(run);
       const persistedDone = this.persistRun(run);
 
       this.emitProgress({

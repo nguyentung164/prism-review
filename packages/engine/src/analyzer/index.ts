@@ -20,3 +20,4 @@ export {
   type AstGrepLanguageKey,
   type AstGrepMatch
 } from './ast-grep-runner.js';
+export { buildArchitectureGraph } from './architecture-graph.js';

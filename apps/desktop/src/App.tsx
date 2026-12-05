@@ -9,8 +9,11 @@ import React, {
 } from 'react';
 import type {
   AngularUnit,
+  AppliedLocalPatchSummary,
   BatchFindingUpdateItem,
   CreateManualFindingRequest,
+  DetectedEditor,
+  EditorId,
   EnvironmentStatus,
   Finding,
   FindingDecision,
@@ -35,6 +38,7 @@ import {
 import {
   countByTab,
   countPendingByTab,
+  fileBasename,
   inferUnitChapter,
   matchesFilterTab,
   READING_CHAPTER_ORDER,
@@ -76,6 +80,7 @@ const RECENT_REPOS_KEY = 'prism-recent-repos';
 const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
 const SIDEBAR_WIDTH_KEY = 'prism-sidebar-width';
 const INSPECTOR_WIDTH_KEY = 'prism-inspector-width';
+const EDITOR_PREF_KEY = 'prism.editor';
 
 interface PersistedRunState {
   selectedUnitId: string | null;
@@ -92,10 +97,22 @@ function isSidebarGroupMode(value: unknown): value is SidebarGroupMode {
 }
 
 function inferWorkingTreeMode(pr: ReviewRun['pr']): WorkingTreeMode | undefined {
-  if (pr.source !== 'working-tree') return undefined;
-  if (pr.id === 'working-tree-staged') return 'staged';
-  if (pr.id === 'working-tree-unstaged') return 'unstaged';
-  return 'all';
+  if (pr.source === 'working-tree') {
+    if (pr.id === 'working-tree-staged') return 'staged';
+    if (pr.id === 'working-tree-unstaged') return 'unstaged';
+    return 'all';
+  }
+  if (
+    pr.baseRef === 'HEAD' ||
+    pr.headRef === 'WORKING_TREE' ||
+    pr.title.includes('Working Tree') ||
+    pr.title.includes('Uncommitted') ||
+    pr.title.includes('Staged')
+  ) {
+    if (pr.title.includes('Staged')) return 'staged';
+    return 'all';
+  }
+  return undefined;
 }
 
 function loadSavedRepos(): string[] {
@@ -293,8 +310,57 @@ export const App: React.FC = () => {
     mode: CommandPaletteMode;
   }>({ open: false, mode: 'all' });
   const [briefingOpen, setBriefingOpen] = useState(false);
+  const [briefingInitialTab, setBriefingInitialTab] = useState<'overview' | 'graph'>('overview');
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  // WOW #1: Apply Local Fix & Safe Undo state
+  const [appliedPatches, setAppliedPatches] = useState<Record<string, AppliedLocalPatchSummary>>({});
+  const [applyingFindingId, setApplyingFindingId] = useState<string | null>(null);
+  const [undoingPatchId, setUndoingPatchId] = useState<string | null>(null);
+  const prevActiveRepoPathRef = useRef<string | null>(null);
+
+  // WOW #3A: Detected Editors & Preferred Editor persistence
+  const [editors, setEditors] = useState<DetectedEditor[]>([]);
+  const [selectedEditor, setSelectedEditor] = useState<EditorId>('default');
+  const loadedEditorsRef = useRef(false);
+
+  // WOW #3B: Live Watch Working Tree auto-refresh state
+  const [liveWatchActive, setLiveWatchActive] = useState(false);
+  const [liveWatchRefreshing, setLiveWatchRefreshing] = useState(false);
+  const [liveWatchResolvedDelta, setLiveWatchResolvedDelta] = useState(0);
+  const liveWatchBaselineFindingsRef = useRef<number | null>(null);
+  const liveWatchRefreshingRef = useRef(false);
+  const rescanningRef = useRef(false);
+  const liveWatchScanUnsubRef = useRef<(() => void) | null>(null);
+  const liveWatchDebounceRef = useRef<number | null>(null);
+  const selectedUnitIdRef = useRef<string | null>(null);
+  const selectedFilePathRef = useRef<string | null>(null);
+  const activeRunRef = useRef<ReviewRun | null>(null);
+  const activeTabRef = useRef<ReviewFilterTab>(activeTab);
+  const onlyHighSeverityRef = useRef(onlyHighSeverity);
+
+  liveWatchRefreshingRef.current = liveWatchRefreshing;
+  rescanningRef.current = rescanning;
+  selectedUnitIdRef.current = selectedUnitId;
+  selectedFilePathRef.current = selectedFilePath;
+  activeRunRef.current = activeRun;
+  activeTabRef.current = activeTab;
+  onlyHighSeverityRef.current = onlyHighSeverity;
+
+  const editorLabel = useMemo(
+    () => editors.find((e) => e.id === selectedEditor)?.label ?? 'Editor',
+    [editors, selectedEditor]
+  );
+
+  const handleSelectEditor = useCallback((editor: EditorId) => {
+    setSelectedEditor(editor);
+    try {
+      localStorage.setItem(EDITOR_PREF_KEY, editor);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const handleChangeProvider = useCallback((p: ReviewProvider) => {
     userChoseProviderRef.current = true;
@@ -580,11 +646,50 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [engineOffline, bootEngine]);
 
-  // Cleanup SSE on unmount
+  // Load available editors once when engine connects
+  useEffect(() => {
+    if (!engineConnected || loadedEditorsRef.current) return;
+    loadedEditorsRef.current = true;
+    void apiClient
+      .getEditors()
+      .then((res) => {
+        setEditors(res.editors);
+        let saved: EditorId | null = null;
+        try {
+          const raw = localStorage.getItem(EDITOR_PREF_KEY);
+          if (raw) saved = raw as EditorId;
+        } catch {
+          // ignore
+        }
+        const savedInstalled =
+          saved !== null && res.editors.some((e) => e.id === saved && e.installed);
+        setSelectedEditor(savedInstalled ? saved! : res.defaultEditor);
+      })
+      .catch(() => {
+        loadedEditorsRef.current = false;
+      });
+  }, [engineConnected]);
+
+  // Clear applied local patches when switching to a different repository
+  useEffect(() => {
+    const nextRepo = activeRun?.repoPath ?? null;
+    if (prevActiveRepoPathRef.current && nextRepo !== prevActiveRepoPathRef.current) {
+      setAppliedPatches({});
+    }
+    prevActiveRepoPathRef.current = nextRepo;
+  }, [activeRun?.repoPath]);
+
+  // Cleanup SSE & Live Watch streams on unmount
   useEffect(() => {
     return () => {
       streamUnsubRef.current?.();
       streamUnsubRef.current = null;
+      liveWatchScanUnsubRef.current?.();
+      liveWatchScanUnsubRef.current = null;
+      if (liveWatchDebounceRef.current !== null) {
+        window.clearTimeout(liveWatchDebounceRef.current);
+        liveWatchDebounceRef.current = null;
+      }
     };
   }, []);
 
@@ -713,6 +818,9 @@ export const App: React.FC = () => {
     async (chosenProvider: ReviewProvider) => {
       setStartingRun(true);
       setDismissedRunningOverlay(false);
+      setLiveWatchActive(false);
+      setLiveWatchResolvedDelta(0);
+      liveWatchBaselineFindingsRef.current = null;
       setScanProgress({
         runId: 'pending',
         stage: 'fetching-pr',
@@ -754,6 +862,9 @@ export const App: React.FC = () => {
       const trimmedRepo = opts.repoPath.trim();
       setStartingRun(true);
       setDismissedRunningOverlay(false);
+      setLiveWatchActive(Boolean(opts.workingTreeMode));
+      setLiveWatchResolvedDelta(0);
+      liveWatchBaselineFindingsRef.current = null;
       if (trimmedRepo) {
         setRepoPath(trimmedRepo);
         setRecentRepos((prev) => saveRecentRepo(trimmedRepo, prev));
@@ -1035,6 +1146,12 @@ export const App: React.FC = () => {
   const handleCancelScan = useCallback(async () => {
     streamUnsubRef.current?.();
     streamUnsubRef.current = null;
+    liveWatchScanUnsubRef.current?.();
+    liveWatchScanUnsubRef.current = null;
+    if (liveWatchDebounceRef.current !== null) {
+      window.clearTimeout(liveWatchDebounceRef.current);
+      liveWatchDebounceRef.current = null;
+    }
     if (activeRun?.id && activeRun.status === 'running') {
       try {
         await apiClient.cancelRun(activeRun.id);
@@ -1045,6 +1162,11 @@ export const App: React.FC = () => {
     setActiveRun(null);
     setScanProgress(null);
     setDismissedRunningOverlay(false);
+    setLiveWatchActive(false);
+    setLiveWatchRefreshing(false);
+    setLiveWatchResolvedDelta(0);
+    liveWatchBaselineFindingsRef.current = null;
+    setAppliedPatches({});
     try {
       localStorage.removeItem(ACTIVE_RUN_ID_KEY);
     } catch {
@@ -1081,9 +1203,20 @@ export const App: React.FC = () => {
   const handleGoHome = useCallback(() => {
     streamUnsubRef.current?.();
     streamUnsubRef.current = null;
+    liveWatchScanUnsubRef.current?.();
+    liveWatchScanUnsubRef.current = null;
+    if (liveWatchDebounceRef.current !== null) {
+      window.clearTimeout(liveWatchDebounceRef.current);
+      liveWatchDebounceRef.current = null;
+    }
     setActiveRun(null);
     setScanProgress(null);
     setDismissedRunningOverlay(false);
+    setLiveWatchActive(false);
+    setLiveWatchRefreshing(false);
+    setLiveWatchResolvedDelta(0);
+    liveWatchBaselineFindingsRef.current = null;
+    setAppliedPatches({});
     try {
       localStorage.removeItem(ACTIVE_RUN_ID_KEY);
     } catch {
@@ -2104,7 +2237,370 @@ export const App: React.FC = () => {
     setDiffViewMode((m) => (m === 'unified' ? 'split' : 'unified'));
   }, []);
 
-  // Global keyboard shortcuts (⌘K, ⌘⇧F, ?, 1-5, j/k, n/p, a/d, v, c, [, ], Esc)
+  const handleOpenBriefingOverview = useCallback(() => {
+    setBriefingInitialTab('overview');
+    setBriefingOpen(true);
+  }, []);
+
+  const handleOpenArchitectureGraph = useCallback(() => {
+    setBriefingInitialTab('graph');
+    setBriefingOpen(true);
+  }, []);
+
+  const graphAlertCount = useMemo(() => {
+    if (!activeRun) return 0;
+    if (activeRun.architectureGraph) {
+      return (
+        activeRun.architectureGraph.stats.externalImpactCount +
+        activeRun.architectureGraph.stats.circularEdgeCount
+      );
+    }
+    const extFiles = new Set<string>();
+    for (const u of activeRun.units) {
+      for (const c of u.blastRadius) {
+        if (!c.inPr) extFiles.add(c.filePath);
+      }
+    }
+    return extFiles.size;
+  }, [activeRun]);
+
+  // WOW #1: Safe Undo for applied local file patches
+  const handleUndoLocalPatch = useCallback(
+    async (patchId: string, findingId: string) => {
+      if (undoingPatchId) return;
+      setUndoingPatchId(patchId);
+      try {
+        await apiClient.undoLocalPatch(patchId);
+        setAppliedPatches((prev) => {
+          if (!(findingId in prev)) return prev;
+          const next = { ...prev };
+          delete next[findingId];
+          return next;
+        });
+        notify('info', 'Đã hoàn tác file về nguyên trạng');
+      } catch (err) {
+        notify(
+          'error',
+          'Không thể hoàn tác bản sửa',
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setUndoingPatchId(null);
+      }
+    },
+    [undoingPatchId, notify]
+  );
+
+  // WOW #1: 1-Click Apply Local Fix directly to repository file + Undo toast
+  const handleApplyLocalFix = useCallback(
+    async (finding: Finding) => {
+      if (!activeRun || applyingFindingId) return;
+      const runId = activeRun.id;
+      setApplyingFindingId(finding.id);
+      try {
+        const res = await apiClient.applyLocalFix(runId, finding.id, { markAccepted: true });
+        setAppliedPatches((prev) => ({ ...prev, [finding.id]: res.patch }));
+        if (res.finding || res.summary) {
+          setActiveRun((prev) => {
+            if (!prev || prev.id !== runId) return prev;
+            return {
+              ...prev,
+              summary: res.summary ?? prev.summary,
+              findings: res.finding
+                ? prev.findings.map((f) => (f.id === finding.id ? res.finding! : f))
+                : prev.findings
+            };
+          });
+        }
+        notify(
+          'success',
+          `Đã ghi bản sửa vào ${fileBasename(finding.filePath)}:${finding.line}`,
+          'Bấm Hoàn tác (Undo) nếu muốn khôi phục file về nguyên trạng.',
+          {
+            durationMs: 7000,
+            action: {
+              label: 'Hoàn tác (Undo)',
+              onClick: () => {
+                void handleUndoLocalPatch(res.patch.patchId, finding.id);
+              }
+            }
+          }
+        );
+      } catch (err) {
+        notify(
+          'error',
+          'Không thể ghi bản sửa vào file local',
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setApplyingFindingId(null);
+      }
+    },
+    [activeRun, applyingFindingId, handleUndoLocalPatch, notify]
+  );
+
+  // WOW #3A: Open file/line in detected preferred Editor (Cursor / VS Code / Zed / ...)
+  const handleOpenInEditor = useCallback(
+    async (filePath: string, line?: number) => {
+      const targetRepo = activeRun?.repoPath || repoPath;
+      if (!targetRepo || !filePath) return;
+      try {
+        const res = await apiClient.openInEditor({
+          repoPath: targetRepo,
+          filePath,
+          line: Math.max(1, line ?? 1),
+          editor: selectedEditor
+        });
+        if (!res.opened) {
+          notify('error', `Không thể mở trong ${res.editorLabel || editorLabel}`, res.error);
+          return;
+        }
+        notify(
+          'info',
+          `Đã mở trong ${res.editorLabel || editorLabel}`,
+          `${fileBasename(filePath)}:${res.line}`,
+          { durationMs: 2200 }
+        );
+      } catch (err) {
+        notify(
+          'error',
+          `Không thể mở trong ${editorLabel}`,
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    },
+    [activeRun?.repoPath, repoPath, selectedEditor, editorLabel, notify]
+  );
+
+  const handleOpenCurrentInEditor = useCallback(() => {
+    if (!activeRun) return;
+    const focused =
+      (focusedFindingId ? activeRun.findings.find((f) => f.id === focusedFindingId) : undefined) ??
+      (selectedUnit
+        ? activeRun.findings.find((f) => f.unitId === selectedUnit.id && f.decision === 'pending')
+        : undefined);
+    if (focused) {
+      void handleOpenInEditor(focused.filePath, focused.line);
+      return;
+    }
+    const targetFile = effectiveFilePath ?? selectedUnit?.files[0]?.path;
+    if (targetFile) {
+      void handleOpenInEditor(targetFile, 1);
+    }
+  }, [activeRun, focusedFindingId, selectedUnit, effectiveFilePath, handleOpenInEditor]);
+
+  // WOW #3B: Live Watch Working Tree toggle + real-time incremental auto-refresh
+  const handleToggleLiveWatch = useCallback(() => {
+    if (!activeRun?.repoPath) return;
+    if (liveWatchActive) {
+      setLiveWatchActive(false);
+      setLiveWatchRefreshing(false);
+      setLiveWatchResolvedDelta(0);
+      liveWatchBaselineFindingsRef.current = null;
+      liveWatchScanUnsubRef.current?.();
+      liveWatchScanUnsubRef.current = null;
+      if (liveWatchDebounceRef.current !== null) {
+        window.clearTimeout(liveWatchDebounceRef.current);
+        liveWatchDebounceRef.current = null;
+      }
+      notify('info', 'Đã tắt Live Watch', undefined, { durationMs: 2200 });
+      return;
+    }
+    liveWatchBaselineFindingsRef.current = activeRun.findings.filter(
+      (f) => f.decision === 'pending'
+    ).length;
+    setLiveWatchResolvedDelta(0);
+    setLiveWatchActive(true);
+    notify(
+      'info',
+      'Live Watch đã bật',
+      'Tự động quét lại Working Tree theo thời gian thực khi bạn lưu file.',
+      { durationMs: 2800 }
+    );
+  }, [activeRun, liveWatchActive, notify]);
+
+  const backgroundScanning = Boolean(
+    activeRun && activeRun.status === 'running' && dismissedRunningOverlay
+  );
+
+  const watchRepoPath =
+    liveWatchActive && !backgroundScanning && activeRunStatus !== 'running'
+      ? activeRun?.repoPath || null
+      : null;
+
+  useEffect(() => {
+    if (!watchRepoPath) return;
+
+    if (liveWatchBaselineFindingsRef.current === null && activeRunRef.current) {
+      liveWatchBaselineFindingsRef.current = activeRunRef.current.findings.filter(
+        (f) => f.decision === 'pending'
+      ).length;
+    }
+
+    let unmounted = false;
+
+    const triggerSilentRefresh = async () => {
+      if (unmounted || liveWatchRefreshingRef.current || rescanningRef.current) return;
+      const currentRun = activeRunRef.current;
+      if (!currentRun || currentRun.repoPath !== watchRepoPath) return;
+
+      liveWatchRefreshingRef.current = true;
+      setLiveWatchRefreshing(true);
+
+      const mode = inferWorkingTreeMode(currentRun.pr) ?? 'all';
+      try {
+        const { runId } = await apiClient.startReview({
+          repoPath: watchRepoPath,
+          workingTreeMode: mode,
+          provider: 'ast-only',
+          smartScope: true
+        });
+        if (unmounted) {
+          liveWatchRefreshingRef.current = false;
+          setLiveWatchRefreshing(false);
+          return;
+        }
+
+        let handledTerminal = false;
+        const finishRefresh = (nextRun: ReviewRun | null) => {
+          if (handledTerminal) return;
+          handledTerminal = true;
+          liveWatchScanUnsubRef.current?.();
+          liveWatchScanUnsubRef.current = null;
+          liveWatchRefreshingRef.current = false;
+          if (!unmounted) {
+            setLiveWatchRefreshing(false);
+          }
+          if (unmounted || !nextRun || nextRun.status !== 'completed') return;
+
+          const prevUnitId = selectedUnitIdRef.current;
+          const prevFilePath = selectedFilePathRef.current;
+
+          setActiveRun(nextRun);
+          try {
+            localStorage.setItem(ACTIVE_RUN_ID_KEY, nextRun.id);
+          } catch {
+            // ignore
+          }
+
+          // Preserve current unit / matching file path smoothly across live refreshes
+          const unitMatchingFile = prevFilePath
+            ? nextRun.units.find((u) => u.files.some((f) => f.path === prevFilePath))
+            : undefined;
+          const unitMatchingId = prevUnitId
+            ? nextRun.units.find((u) => u.id === prevUnitId)
+            : undefined;
+
+          if (unitMatchingFile && prevFilePath) {
+            setSelectedUnitId(unitMatchingFile.id);
+            setSelectedFilePath(prevFilePath);
+          } else if (unitMatchingId) {
+            setSelectedUnitId(unitMatchingId.id);
+            setSelectedFilePath(
+              pickSmartFileForUnit(
+                unitMatchingId,
+                nextRun.findings,
+                activeTabRef.current,
+                onlyHighSeverityRef.current
+              )
+            );
+          } else {
+            const firstUnit =
+              nextRun.units.find(
+                (u) => u.riskTier !== 'noise' && !u.files.every((f) => f.isNoise)
+              ) ?? nextRun.units[0] ?? null;
+            setSelectedUnitId(firstUnit?.id ?? null);
+            setSelectedFilePath(
+              pickSmartFileForUnit(
+                firstUnit,
+                nextRun.findings,
+                activeTabRef.current,
+                onlyHighSeverityRef.current
+              )
+            );
+          }
+
+          const newPendingCount = nextRun.findings.filter((f) => f.decision === 'pending').length;
+          if (liveWatchBaselineFindingsRef.current === null) {
+            liveWatchBaselineFindingsRef.current = newPendingCount;
+          }
+          const delta = liveWatchBaselineFindingsRef.current - newPendingCount;
+          if (delta > 0) {
+            setLiveWatchResolvedDelta(delta);
+            notify(
+              'success',
+              `Live Watch: Đã cập nhật diff · Giảm ${delta} lỗi!`,
+              `Còn ${newPendingCount} lỗi đang chờ xử lý trên ${nextRun.summary.logicalUnits} nhóm.`,
+              { durationMs: 4200 }
+            );
+          } else {
+            setLiveWatchResolvedDelta(0);
+            notify(
+              'info',
+              'Live Watch: Đã cập nhật diff',
+              `${nextRun.findings.length} vấn đề trên ${nextRun.summary.logicalUnits} nhóm.`,
+              { durationMs: 2600 }
+            );
+          }
+          void refreshRuns();
+        };
+
+        liveWatchScanUnsubRef.current?.();
+        liveWatchScanUnsubRef.current = subscribeRunStream(runId, {
+          onProgress: () => {
+            // Silent incremental refresh in background
+          },
+          onRunUpdated: (payload: RunUpdatePayload) => {
+            if (handledTerminal) return;
+            if (isFullReviewRun(payload)) {
+              if (payload.status !== 'running') {
+                finishRefresh(payload);
+              }
+            } else if (payload.status !== 'running') {
+              void apiClient
+                .getRun(payload.runId || runId)
+                .then((full) => finishRefresh(full))
+                .catch(() => finishRefresh(null));
+            }
+          },
+          onError: () => {
+            // Stream fallback polling handles transient errors automatically
+          }
+        });
+      } catch {
+        liveWatchRefreshingRef.current = false;
+        if (!unmounted) {
+          setLiveWatchRefreshing(false);
+        }
+      }
+    };
+
+    const unsubWatch = apiClient.subscribeWorkingTreeWatch(watchRepoPath, (ev) => {
+      if (unmounted || ev.type !== 'changed') return;
+      if (liveWatchDebounceRef.current !== null) {
+        window.clearTimeout(liveWatchDebounceRef.current);
+      }
+      liveWatchDebounceRef.current = window.setTimeout(() => {
+        liveWatchDebounceRef.current = null;
+        void triggerSilentRefresh();
+      }, 350);
+    });
+
+    return () => {
+      unmounted = true;
+      unsubWatch();
+      if (liveWatchDebounceRef.current !== null) {
+        window.clearTimeout(liveWatchDebounceRef.current);
+        liveWatchDebounceRef.current = null;
+      }
+      liveWatchScanUnsubRef.current?.();
+      liveWatchScanUnsubRef.current = null;
+      liveWatchRefreshingRef.current = false;
+      setLiveWatchRefreshing(false);
+    };
+  }, [watchRepoPath, notify, refreshRuns]);
+
+  // Global keyboard shortcuts (⌘K, ⌘⇧F, ?, 1-5, j/k, n/p, a/d, v, c, g, o, [, ], Esc)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -2214,6 +2710,18 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        handleOpenArchitectureGraph();
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        handleOpenCurrentInEditor();
+        return;
+      }
+
       if (e.key === '[') {
         e.preventDefault();
         setShowSidebar((v) => !v);
@@ -2250,6 +2758,8 @@ export const App: React.FC = () => {
     exportModal.open,
     focusedFindingId,
     handleChangeTab,
+    handleOpenArchitectureGraph,
+    handleOpenCurrentInEditor,
     handleStepFinding,
     handleStepUnit,
     handleToggleUnitReviewed,
@@ -2258,10 +2768,6 @@ export const App: React.FC = () => {
     selectedUnitId,
     shortcutsHelpOpen
   ]);
-
-  const backgroundScanning = Boolean(
-    activeRun && activeRun.status === 'running' && dismissedRunningOverlay
-  );
 
   const showScanOverlay =
     (!dismissedRunningOverlay && (Boolean(scanProgress) || activeRun?.status === 'running')) ||
@@ -2296,6 +2802,16 @@ export const App: React.FC = () => {
         onOpenCommandPalette={() => setCommandState({ open: true, mode: 'all' })}
         onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
         onOpenExportModal={() => setExportModal({ open: true, tab: 'github' })}
+        onOpenArchitectureGraph={handleOpenArchitectureGraph}
+        graphAlertCount={graphAlertCount}
+        liveWatchAvailable={Boolean(activeRun?.repoPath)}
+        liveWatchActive={liveWatchActive}
+        liveWatchRefreshing={liveWatchRefreshing}
+        liveWatchResolvedDelta={liveWatchResolvedDelta}
+        onToggleLiveWatch={handleToggleLiveWatch}
+        editors={editors}
+        selectedEditor={selectedEditor}
+        onSelectEditor={handleSelectEditor}
       />
 
       {/* Main Content Stage: Launchpad | Scan Progress | 3-Pane Cockpit */}
@@ -2354,7 +2870,7 @@ export const App: React.FC = () => {
             totalReviewableUnits={reviewableUnits.length}
             resolvedFindingsCount={resolvedFindingsCount}
             totalFindingsCount={activeRun.findings.length}
-            onOpenBriefing={() => setBriefingOpen(true)}
+            onOpenBriefing={handleOpenBriefingOverview}
             onAcceptAllAstHigh={handleAcceptAllAstHigh}
             onAcceptTabPending={handleAcceptTabPending}
             batchBusy={batchBusy}
@@ -2443,6 +2959,13 @@ export const App: React.FC = () => {
               onCreateRuleFromFinding={handleCreateRuleFromFinding}
               onCopySuccess={handleCopySuccess}
               batchBusy={batchBusy}
+              appliedPatches={appliedPatches}
+              applyingFindingId={applyingFindingId}
+              undoingPatchId={undoingPatchId}
+              onApplyLocalFix={handleApplyLocalFix}
+              onUndoLocalPatch={handleUndoLocalPatch}
+              onOpenInEditor={handleOpenInEditor}
+              editorLabel={editorLabel}
             />
 
             {/* Right Pane: Drag-Resizable Collapsible Contextual Inspector */}
@@ -2466,6 +2989,13 @@ export const App: React.FC = () => {
                   onPeekFile={handlePeekFile}
                   onUnacceptFinding={handleUnacceptFinding}
                   onOpenExport={handleOpenExport}
+                  appliedPatches={appliedPatches}
+                  applyingFindingId={applyingFindingId}
+                  undoingPatchId={undoingPatchId}
+                  onApplyLocalFix={handleApplyLocalFix}
+                  onUndoLocalPatch={handleUndoLocalPatch}
+                  onOpenInEditor={handleOpenInEditor}
+                  editorLabel={editorLabel}
                 />
               </>
             )}
@@ -2485,6 +3015,8 @@ export const App: React.FC = () => {
             subtitle={codePeek.subtitle}
             onClose={() => setCodePeek((prev) => ({ ...prev, open: false }))}
             onCopySuccess={handleCopySuccess}
+            onOpenInEditor={handleOpenInEditor}
+            editorLabel={editorLabel}
           />
         )}
 
@@ -2521,7 +3053,12 @@ export const App: React.FC = () => {
             onJumpToDiffLine={handleJumpToDiffLine}
             onSelectTab={handleChangeTab}
             onAcceptAllAstHigh={handleAcceptAllAstHigh}
-            onOpenBriefing={() => setBriefingOpen(true)}
+            onOpenBriefing={handleOpenBriefingOverview}
+            onOpenArchitectureGraph={handleOpenArchitectureGraph}
+            onToggleLiveWatch={activeRun?.repoPath ? handleToggleLiveWatch : undefined}
+            liveWatchActive={liveWatchActive}
+            onOpenCurrentInEditor={handleOpenCurrentInEditor}
+            editorLabel={editorLabel}
             onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
             onOpenRuleStudio={() => {
               setRuleStudioDraft({});
@@ -2541,10 +3078,14 @@ export const App: React.FC = () => {
           <PrBriefingModal
             open={briefingOpen}
             run={activeRun}
+            initialTab={briefingInitialTab}
             onClose={() => setBriefingOpen(false)}
             onSelectCluster={handleSelectClusterFromBriefing}
             onSelectUnit={(id) => handleSelectUnit(id)}
             onJumpToFile={(fp) => handleJumpToFile(fp)}
+            onPeekExternalFile={handlePeekFile}
+            onOpenInEditor={handleOpenInEditor}
+            editorLabel={editorLabel}
           />
         )}
 

@@ -18,3 +18,8 @@ export * from './pipeline.js';
 export * from './server.js';
 export * from './git/index.js';
 export * from './analyzer/index.js';
+export * from './testing/pr-test-planner.js';
+export * from './testing/playwright-runner.js';
+export * from './testing/self-healer.js';
+export * from './testing/visual-diff.js';
+export * from './mcp/mcp-server.js';

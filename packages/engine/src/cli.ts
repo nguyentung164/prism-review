@@ -13,10 +13,14 @@ import {
   type WorkingTreeMode
 } from '@prism/shared';
 import { generateFixPrompt } from './ai/fix-prompt.js';
-import { scanRepoDNA } from './analyzer/index.js';
+import { buildArchifyBundle, scanRepoDNA } from './analyzer/index.js';
+import { startPrismMcpStdioServer } from './mcp/mcp-server.js';
 import { ReviewPipelineManager } from './pipeline.js';
 import { startServer } from './server.js';
 import { closeDb, getDb } from './storage/db.js';
+import { runPrRuntimeVerification } from './testing/playwright-runner.js';
+import { generatePrTestPlan } from './testing/pr-test-planner.js';
+import { analyzePrSelfHealing } from './testing/self-healer.js';
 
 interface DemoRepoModule {
   ensureDemoAngularRepo: (opts?: { force?: boolean }) => Promise<{
@@ -75,6 +79,9 @@ Usage:
   prism serve [--port ${DEFAULT_ENGINE_PORT}]
       Start the local HTTP + SSE API server.
 
+  prism mcp
+      Start the PrismReview MCP Server over stdio (JSON-RPC 2.0) for Claude Code, Cursor & Codex.
+
   prism dna <repoPath>
       Scan repository DNA (shared constants, utils, models & Golden Patterns) and cache in SQLite.
 
@@ -114,7 +121,7 @@ const PURE_BOOLEAN_FLAGS = new Set([
 
 const WORKING_TREE_MODES = new Set<WorkingTreeMode>(['all', 'staged', 'unstaged']);
 
-const KNOWN_COMMANDS = new Set(['serve', 'dna', 'review', 'demo', 'open', 'install-cli']);
+const KNOWN_COMMANDS = new Set(['serve', 'mcp', 'dna', 'review', 'demo', 'open', 'install-cli']);
 
 function parseFlags(args: string[]): { positionals: string[]; flags: Map<string, string | boolean> } {
   const positionals: string[] = [];
@@ -542,6 +549,20 @@ async function main(): Promise<void> {
 
   if (command === 'install-cli') {
     handleInstallCliCommand(flags);
+    return;
+  }
+
+  if (command === 'mcp') {
+    startPrismMcpStdioServer({
+      buildArchifyBundle,
+      generatePrTestPlan,
+      runPrRuntimeVerification: (run, request, plan) => {
+        const effectivePlan =
+          plan ?? generatePrTestPlan(run, { baseUrl: request?.baseUrl });
+        return runPrRuntimeVerification(run, effectivePlan, request);
+      },
+      analyzeSelfHealing: analyzePrSelfHealing
+    });
     return;
   }
 

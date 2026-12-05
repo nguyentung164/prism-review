@@ -9,6 +9,8 @@ import {
   DEFAULT_ENGINE_PORT,
   type ApplyLocalFixRequest,
   type ApplyLocalFixResponse,
+  type ApplySelfHealingRequest,
+  type ApplySelfHealingResponse,
   type BatchFindingUpdateRequest,
   type CompileRuleRequest,
   type CreateManualFindingRequest,
@@ -29,13 +31,20 @@ import {
   type OpenInEditorRequest,
   type ReviewProvider,
   type ReviewRule,
+  type RunPrVerificationRequest,
   type StartReviewRequest,
   type SuppressionScope,
-  type UnitAiReviewRequest
+  type UnitAiReviewRequest,
+  type VisualRegressionRequest
 } from '@prism/shared';
 import { generateFixPrompt } from './ai/fix-prompt.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
-import { buildArchitectureGraph, scanRepoDNA } from './analyzer/index.js';
+import {
+  buildArchifyBundle,
+  buildArchitectureGraph,
+  exportArchifyStandaloneHtml,
+  scanRepoDNA
+} from './analyzer/index.js';
 import {
   detectEnvironment,
   detectInstalledEditors,
@@ -46,6 +55,7 @@ import {
   startWorkingTreeWatch,
   type WorkingTreeWatcherHandle
 } from './git/index.js';
+import { getMcpConfigSnippet } from './mcp/mcp-server.js';
 import { ReviewPipelineManager } from './pipeline.js';
 import { dryRunRule } from './rules/dry-run.js';
 import {
@@ -62,6 +72,10 @@ import {
 import { applyFindingFixToLocalFile, undoLocalPatch } from './rules/local-patch.js';
 import { discoverRepoInstructions, importRepoRules } from './rules/repo-guidelines.js';
 import { getDb, type PrismDatabase } from './storage/db.js';
+import { runPrRuntimeVerification } from './testing/playwright-runner.js';
+import { generatePrTestPlan } from './testing/pr-test-planner.js';
+import { analyzePrSelfHealing, applySelfHealingProposal } from './testing/self-healer.js';
+import { runVisualRegressionDiff } from './testing/visual-diff.js';
 
 const gzipAsync = promisify(zlib.gzip);
 
@@ -594,6 +608,12 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
       if (method === 'GET' && pathname === '/api/editors') {
         const editors = await detectInstalledEditors();
         await replyJson(200, editors);
+        return;
+      }
+
+      // ── GET /api/mcp/config ────────────────────────────────────────────
+      if (method === 'GET' && pathname === '/api/mcp/config') {
+        await replyJson(200, getMcpConfigSnippet());
         return;
       }
 
@@ -1248,6 +1268,148 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
         run.architectureGraph = graph;
         db.saveRun(run);
         await replyJson(200, graph);
+        return;
+      }
+
+      // ── GET /api/runs/:runId/archify/export-html ───────────────────────
+      // MUST be checked BEFORE /api/runs/:runId/archify
+      const archifyExportMatch = pathname.match(/^\/api\/runs\/([^/]+)\/archify\/export-html$/);
+      if (method === 'GET' && archifyExportMatch) {
+        const runId = decodeURIComponent(archifyExportMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const bundle = buildArchifyBundle(run);
+        const exported = exportArchifyStandaloneHtml(bundle);
+        await replyJson(200, exported);
+        return;
+      }
+
+      // ── GET /api/runs/:runId/archify ───────────────────────────────────
+      const archifyMatch = pathname.match(/^\/api\/runs\/([^/]+)\/archify$/);
+      if (method === 'GET' && archifyMatch) {
+        const runId = decodeURIComponent(archifyMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const bundle = buildArchifyBundle(run);
+        await replyJson(200, bundle);
+        return;
+      }
+
+      // ── POST /api/runs/:runId/test-plan ────────────────────────────────
+      const testPlanMatch = pathname.match(/^\/api\/runs\/([^/]+)\/test-plan$/);
+      if (method === 'POST' && testPlanMatch) {
+        const runId = decodeURIComponent(testPlanMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        let body: { baseUrl?: string };
+        try {
+          body = await readJsonBody<{ baseUrl?: string }>(req);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        const plan = generatePrTestPlan(run, { baseUrl: body?.baseUrl });
+        await replyJson(200, plan);
+        return;
+      }
+
+      // ── POST /api/runs/:runId/verify-runtime ───────────────────────────
+      const verifyRuntimeMatch = pathname.match(/^\/api\/runs\/([^/]+)\/verify-runtime$/);
+      if (method === 'POST' && verifyRuntimeMatch) {
+        const runId = decodeURIComponent(verifyRuntimeMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        let body: RunPrVerificationRequest;
+        try {
+          body = await readJsonBody<RunPrVerificationRequest>(req);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        const plan = generatePrTestPlan(run, { baseUrl: body?.baseUrl });
+        const result = await runPrRuntimeVerification(run, plan, body);
+        await replyJson(200, result);
+        return;
+      }
+
+      // ── POST /api/runs/:runId/self-healing/apply ───────────────────────
+      // MUST be checked BEFORE /api/runs/:runId/self-healing
+      const selfHealApplyMatch = pathname.match(/^\/api\/runs\/([^/]+)\/self-healing\/apply$/);
+      if (method === 'POST' && selfHealApplyMatch) {
+        const runId = decodeURIComponent(selfHealApplyMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        let body: Partial<ApplySelfHealingRequest>;
+        try {
+          body = await readJsonBody<Partial<ApplySelfHealingRequest>>(req);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        if (!body?.proposal) {
+          await replyError(400, 'proposal is required');
+          return;
+        }
+        try {
+          const patch = await applySelfHealingProposal(run.repoPath, body.proposal);
+          const resp: ApplySelfHealingResponse = {
+            patch,
+            proposalId: body.proposal.id
+          };
+          await replyJson(200, resp);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+
+      // ── GET /api/runs/:runId/self-healing ──────────────────────────────
+      const selfHealMatch = pathname.match(/^\/api\/runs\/([^/]+)\/self-healing$/);
+      if (method === 'GET' && selfHealMatch) {
+        const runId = decodeURIComponent(selfHealMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const report = await analyzePrSelfHealing(run);
+        await replyJson(200, report);
+        return;
+      }
+
+      // ── POST /api/runs/:runId/visual-diff ──────────────────────────────
+      const visualDiffMatch = pathname.match(/^\/api\/runs\/([^/]+)\/visual-diff$/);
+      if (method === 'POST' && visualDiffMatch) {
+        const runId = decodeURIComponent(visualDiffMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        let body: VisualRegressionRequest;
+        try {
+          body = await readJsonBody<VisualRegressionRequest>(req);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        const report = await runVisualRegressionDiff(run, body);
+        await replyJson(200, report);
         return;
       }
 

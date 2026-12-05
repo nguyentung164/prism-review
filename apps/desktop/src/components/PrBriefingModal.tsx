@@ -13,8 +13,8 @@ import {
   Radio,
   X
 } from 'lucide-react';
-import { API_ROUTES, type ArchitectureGraph, type ReviewRun } from '@prism/shared';
-import { ENGINE_URL } from '../api/client';
+import type { ArchifyDiagramBundle, ArchitectureGraph, ReviewRun } from '@prism/shared';
+import { apiClient } from '../api/client';
 import { computeMergeReadiness, fileBasename, healthScoreColor, RISK_META } from '../utils/format';
 import { ArchitectureGraphView } from './ArchitectureGraphView';
 import { MergeReadinessStrip } from './MergeReadinessStrip';
@@ -49,6 +49,10 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     runId: string;
     graph: ArchitectureGraph;
   } | null>(null);
+  const [fetchedArchifyBundle, setFetchedArchifyBundle] = useState<{
+    runId: string;
+    bundle: ArchifyDiagramBundle;
+  } | null>(null);
   const [graphLoading, setGraphLoading] = useState(false);
 
   // Sync active tab with initialTab whenever modal opens
@@ -58,33 +62,38 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     }
   }, [open, initialTab]);
 
-  // Lazily fetch architecture graph from engine when opening Graph tab on a legacy run
+  // Lazily fetch Archify Pro Multi-Diagram Bundle when opening Graph/Archify tab
   useEffect(() => {
     if (!open || !run || activeTab !== 'graph') return;
-    if (run.architectureGraph) return;
-    if (fetchedGraph?.runId === run.id) return;
+    if (fetchedArchifyBundle?.runId === run.id) return;
 
-    const controller = new AbortController();
     let cancelled = false;
     setGraphLoading(true);
 
-    const url = `${ENGINE_URL}${API_ROUTES.ARCHITECTURE_GRAPH}/${encodeURIComponent(run.id)}/architecture-graph`;
-    fetch(url, { signal: controller.signal })
-      .then(async (res) => {
-        if (!res.ok) return null;
-        const data = (await res.json()) as ArchitectureGraph;
-        if (data && Array.isArray(data.nodes) && Array.isArray(data.edges)) {
-          return data;
-        }
-        return null;
-      })
-      .then((data) => {
-        if (!cancelled && data) {
-          setFetchedGraph({ runId: run.id, graph: data });
+    apiClient
+      .getArchifyBundle(run.id)
+      .then((bundle) => {
+        if (
+          !cancelled &&
+          bundle &&
+          bundle.architecture &&
+          Array.isArray(bundle.architecture.nodes)
+        ) {
+          setFetchedArchifyBundle({ runId: run.id, bundle });
+          setFetchedGraph({ runId: run.id, graph: bundle.architecture });
         }
       })
-      .catch(() => {
-        // Gracefully degrade to client-side synthesized fallback in ArchitectureGraphView
+      .catch(async () => {
+        // Fallback: if older engine doesn't serve /archify yet, try /architecture-graph
+        if (cancelled || run.architectureGraph || fetchedGraph?.runId === run.id) return;
+        try {
+          const data = await apiClient.getArchitectureGraph(run.id);
+          if (!cancelled && data && Array.isArray(data.nodes) && Array.isArray(data.edges)) {
+            setFetchedGraph({ runId: run.id, graph: data });
+          }
+        } catch {
+          // Gracefully degrade to client-side synthesized fallback in ArchitectureGraphView
+        }
       })
       .finally(() => {
         if (!cancelled) {
@@ -94,16 +103,22 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
 
     return () => {
       cancelled = true;
-      controller.abort();
     };
-  }, [open, run, activeTab, fetchedGraph?.runId]);
+  }, [open, run, activeTab, fetchedArchifyBundle?.runId, fetchedGraph?.runId]);
+
+  const resolvedArchifyBundle = useMemo<ArchifyDiagramBundle | null>(() => {
+    if (!run) return null;
+    if (fetchedArchifyBundle?.runId === run.id) return fetchedArchifyBundle.bundle;
+    return null;
+  }, [run, fetchedArchifyBundle]);
 
   const resolvedGraph = useMemo<ArchitectureGraph | null>(() => {
     if (!run) return null;
+    if (resolvedArchifyBundle?.architecture) return resolvedArchifyBundle.architecture;
     if (run.architectureGraph) return run.architectureGraph;
     if (fetchedGraph?.runId === run.id) return fetchedGraph.graph;
     return null;
-  }, [run, fetchedGraph]);
+  }, [run, resolvedArchifyBundle, fetchedGraph]);
 
   const graphAlertBadgeCount = useMemo(() => {
     if (!run) return 0;
@@ -331,7 +346,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                 }`}
               >
                 <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                <span>Sơ đồ Kiến trúc &amp; Blast Radius</span>
+                <span>Archify Studio · Kiến trúc &amp; Blast Radius</span>
                 {graphAlertBadgeCount > 0 && (
                   <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
                     {graphAlertBadgeCount}
@@ -348,6 +363,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
             <ArchitectureGraphView
               run={run}
               graph={resolvedGraph}
+              archifyBundle={resolvedArchifyBundle}
               loading={graphLoading}
               editorLabel={editorLabel}
               onSelectUnit={(unitId) => {

@@ -3,6 +3,10 @@ import {
   DEFAULT_ENGINE_URL,
   type ApplyLocalFixRequest,
   type ApplyLocalFixResponse,
+  type ApplySelfHealingRequest,
+  type ApplySelfHealingResponse,
+  type ArchifyDiagramBundle,
+  type ArchifyExportHtmlResponse,
   type ArchitectureGraph,
   type BatchFindingUpdateItem,
   type BatchFindingUpdateResponse,
@@ -28,21 +32,28 @@ import {
   type ImportRepoRulesResponse,
   type InboxResponse,
   type LaunchTarget,
+  type McpConfigResponse,
   type OpenInEditorRequest,
   type OpenInEditorResponse,
+  type PrRuntimeVerificationRun,
   type PrSummary,
+  type PrTestPlan,
   type RepoDNA,
   type ReviewProvider,
   type ReviewRule,
   type ReviewRun,
   type ReviewRunSummary,
   type RulePrecisionStats,
+  type RunPrVerificationRequest,
   type ScanProgressEvent,
+  type SelfHealingReport,
   type StartReviewRequest,
   type SuppressionScope,
   type UndoLocalFixResponse,
   type UnitAiReviewRequest,
   type UnitAiReviewResponse,
+  type VisualRegressionReport,
+  type VisualRegressionRequest,
   type WorkingTreeStatus,
   type WorkingTreeWatchEvent
 } from '@prism/shared';
@@ -444,6 +455,77 @@ export const apiClient = {
     return request<ArchitectureGraph>(
       `${API_ROUTES.ARCHITECTURE_GRAPH}/${encodeURIComponent(runId)}/architecture-graph`
     );
+  },
+
+  getArchifyBundle(runId: string): Promise<ArchifyDiagramBundle> {
+    return request<ArchifyDiagramBundle>(
+      `${API_ROUTES.ARCHIFY_BUNDLE}/${encodeURIComponent(runId)}/archify`
+    );
+  },
+
+  exportArchifyHtml(runId: string): Promise<ArchifyExportHtmlResponse> {
+    return request<ArchifyExportHtmlResponse>(
+      `${API_ROUTES.ARCHIFY_EXPORT_HTML}/${encodeURIComponent(runId)}/archify/export-html`
+    );
+  },
+
+  generateTestPlan(runId: string, opts?: { baseUrl?: string }): Promise<PrTestPlan> {
+    return request<PrTestPlan>(
+      `${API_ROUTES.TEST_PLAN}/${encodeURIComponent(runId)}/test-plan`,
+      {
+        method: 'POST',
+        body: JSON.stringify(opts ?? {})
+      }
+    );
+  },
+
+  runRuntimeVerification(
+    runId: string,
+    req?: RunPrVerificationRequest
+  ): Promise<PrRuntimeVerificationRun> {
+    return request<PrRuntimeVerificationRun>(
+      `${API_ROUTES.VERIFY_RUNTIME}/${encodeURIComponent(runId)}/verify-runtime`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req ?? {})
+      }
+    );
+  },
+
+  analyzeSelfHealing(runId: string): Promise<SelfHealingReport> {
+    return request<SelfHealingReport>(
+      `${API_ROUTES.SELF_HEALING}/${encodeURIComponent(runId)}/self-healing`
+    );
+  },
+
+  applySelfHealing(
+    runId: string,
+    req: ApplySelfHealingRequest
+  ): Promise<ApplySelfHealingResponse> {
+    return request<ApplySelfHealingResponse>(
+      `${API_ROUTES.SELF_HEALING_APPLY}/${encodeURIComponent(runId)}/self-healing/apply`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req)
+      }
+    );
+  },
+
+  runVisualRegression(
+    runId: string,
+    req?: VisualRegressionRequest
+  ): Promise<VisualRegressionReport> {
+    return request<VisualRegressionReport>(
+      `${API_ROUTES.VISUAL_DIFF}/${encodeURIComponent(runId)}/visual-diff`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req ?? {})
+      }
+    );
+  },
+
+  getMcpConfig(): Promise<McpConfigResponse> {
+    return request<McpConfigResponse>(API_ROUTES.MCP_CONFIG);
   },
 
   getEditors(): Promise<EditorsResponse> {

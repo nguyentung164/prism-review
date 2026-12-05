@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileCode2,
   Filter,
+  FlaskConical,
   HelpCircle,
   Home,
   Map as MapIcon,
@@ -14,14 +15,18 @@ import {
   Network,
   PanelLeft,
   PanelRight,
+  Plug,
   Radio,
+  ScanEye,
   Search,
   Send,
   Sparkles,
-  Sun
+  Sun,
+  Wand2
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
 import { fileBasename, RISK_META, type ReviewFilterTab } from '../utils/format';
+import type { VerificationStudioTab } from './VerificationStudioModal';
 
 interface CommandItem {
   id: string;
@@ -57,6 +62,7 @@ interface CommandPaletteProps {
   onToggleFocusMode: () => void;
   onGoHome: () => void;
   onOpenArchitectureGraph?: () => void;
+  onOpenVerificationStudio?: (tab?: VerificationStudioTab) => void;
   onToggleLiveWatch?: () => void;
   liveWatchActive?: boolean;
   onOpenCurrentInEditor?: () => void;
@@ -102,6 +108,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onToggleFocusMode,
   onGoHome,
   onOpenArchitectureGraph,
+  onOpenVerificationStudio,
   onToggleLiveWatch,
   liveWatchActive = false,
   onOpenCurrentInEditor,
@@ -220,6 +227,43 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           icon: <Network className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
           run: onOpenArchitectureGraph
         });
+      }
+
+      if (onOpenVerificationStudio) {
+        runActions.push(
+          {
+            id: 'act-verification-e2e',
+            group: 'Hành động nhanh',
+            label: 'Mở TestSprite · Chạy Chromium E2E (T)',
+            hint: 'Phím T',
+            icon: <FlaskConical className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
+            run: () => onOpenVerificationStudio('e2e')
+          },
+          {
+            id: 'act-verification-self-healing',
+            group: 'Hành động nhanh',
+            label: 'Mở Autify · Tự chữa Selector bị gãy',
+            hint: 'Autify',
+            icon: <Wand2 className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />,
+            run: () => onOpenVerificationStudio('self-healing')
+          },
+          {
+            id: 'act-verification-visual-diff',
+            group: 'Hành động nhanh',
+            label: 'Mở Visual Diff · So sánh Trước ↔ Sau',
+            hint: 'Visual',
+            icon: <ScanEye className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
+            run: () => onOpenVerificationStudio('visual-diff')
+          },
+          {
+            id: 'act-verification-mcp',
+            group: 'Hành động nhanh',
+            label: 'Mở MCP Server · Cấu hình Claude Code / Cursor / Codex',
+            hint: 'MCP',
+            icon: <Plug className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
+            run: () => onOpenVerificationStudio('mcp')
+          }
+        );
       }
 
       if (onToggleLiveWatch) {
@@ -376,6 +420,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onToggleFocusMode,
     onGoHome,
     onOpenArchitectureGraph,
+    onOpenVerificationStudio,
     onToggleLiveWatch,
     liveWatchActive,
     onOpenCurrentInEditor,

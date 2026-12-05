@@ -948,3 +948,355 @@ export interface WorkingTreeWatchEvent {
   timestamp: string;
   error?: string;
 }
+
+// ----------------------------------------------------------------------------
+// GROUP A — Archify Pro (Deterministic JSON-IR Multi-Diagram & HTML Export)
+// ----------------------------------------------------------------------------
+
+export type ArchifyDiagramKind = 'architecture' | 'sequence' | 'before-after';
+
+export interface ArchifyValidationIssue {
+  code: string;
+  severity: 'warning' | 'info';
+  message: string;
+  resolvedByLayout?: boolean;
+}
+
+export interface ArchifySequenceParticipant {
+  id: string;
+  label: string;
+  sublabel: string;
+  role: 'ui' | 'route' | 'service' | 'api' | 'state' | 'external';
+  filePath?: string;
+  unitId?: string;
+  riskTier: RiskTier;
+}
+
+export interface ArchifySequenceStep {
+  id: string;
+  order: number;
+  fromId: string;
+  toId: string;
+  label: string;
+  detail?: string;
+  kind: 'call' | 'http' | 'signal' | 'broken' | 'circular';
+  filePath?: string;
+  line?: number;
+  diagnosticCode?: string;
+}
+
+export interface ArchifyBeforeAfterItem {
+  id: string;
+  label: string;
+  sublabel: string;
+  status: 'added' | 'modified' | 'removed' | 'broken-external' | 'circular';
+  chapter: ArchitectureGraphLane;
+  filePath: string;
+  unitId?: string;
+  beforeSummary: string;
+  afterSummary: string;
+  deltaLines: { added: number; removed: number };
+  findingCount: number;
+  isExternal?: boolean;
+}
+
+export interface ArchifyDiagramBundle {
+  generatedAt: string;
+  runId: string;
+  prTitle: string;
+  repoName: string;
+  architecture: ArchitectureGraph;
+  sequence: {
+    participants: ArchifySequenceParticipant[];
+    steps: ArchifySequenceStep[];
+    mermaid: string;
+  };
+  beforeAfter: {
+    items: ArchifyBeforeAfterItem[];
+    summary: {
+      added: number;
+      modified: number;
+      removed: number;
+      brokenExternal: number;
+      circularPairs: number;
+    };
+    mermaid: string;
+  };
+  validation: {
+    valid: boolean;
+    score: number;
+    edgeCrossingsEstimate: number;
+    labelOverlapCount: number;
+    issues: ArchifyValidationIssue[];
+  };
+}
+
+export interface ArchifyExportHtmlResponse {
+  html: string;
+  filename: string;
+  sizeBytes: number;
+}
+
+// ----------------------------------------------------------------------------
+// GROUP B — Local TestSprite (PR Test Planner, Playwright Verifier & MCP)
+// ----------------------------------------------------------------------------
+
+export type PrTestCaseCategory =
+  | 'route-smoke'
+  | 'component-interaction'
+  | 'api-contract'
+  | 'console-health'
+  | 'visual-check';
+
+export interface PrTestCaseAssertion {
+  kind:
+    | 'visible'
+    | 'text'
+    | 'no-console-error'
+    | 'no-page-error'
+    | 'no-5xx'
+    | 'selector-exists'
+    | 'url-matches';
+  target?: string;
+  expected?: string;
+  description: string;
+}
+
+export interface PrTestCaseStep {
+  action: 'goto' | 'click' | 'fill' | 'wait' | 'assert' | 'screenshot';
+  selector?: string;
+  value?: string;
+  label: string;
+}
+
+export interface PrTestCase {
+  id: string;
+  title: string;
+  description: string;
+  category: PrTestCaseCategory;
+  priority: 'critical' | 'high' | 'medium';
+  routePath: string;
+  sourceUnitId?: string;
+  sourceFilePath: string;
+  relatedFindingIds: string[];
+  steps: PrTestCaseStep[];
+  assertions: PrTestCaseAssertion[];
+  playwrightCode: string;
+}
+
+export interface DetectedPrRoute {
+  path: string;
+  componentName?: string;
+  filePath: string;
+  changedInPr: boolean;
+}
+
+export interface PrTestPlan {
+  id: string;
+  runId: string;
+  repoPath: string;
+  generatedAt: string;
+  baseUrl: string;
+  detectedFramework: 'angular' | 'react' | 'vue' | 'vite' | 'generic';
+  detectedRoutes: DetectedPrRoute[];
+  testCases: PrTestCase[];
+  fullPlaywrightSpec: string;
+}
+
+export interface RuntimeStepTrace {
+  stepIndex: number;
+  label: string;
+  status: 'passed' | 'failed' | 'healed';
+  durationMs: number;
+  error?: string;
+  healedSelector?: string;
+  screenshotDataUrl?: string;
+}
+
+export interface RuntimeDiagnosticEvent {
+  kind:
+    | 'console-error'
+    | 'page-error'
+    | 'network-error'
+    | 'assertion-failed'
+    | 'selector-broken';
+  message: string;
+  url?: string;
+  statusCode?: number;
+  selector?: string;
+  filePath?: string;
+  line?: number;
+}
+
+export interface PrTestCaseResult {
+  testCaseId: string;
+  title: string;
+  routePath: string;
+  status: 'passed' | 'failed' | 'healed' | 'skipped';
+  durationMs: number;
+  steps: RuntimeStepTrace[];
+  diagnostics: RuntimeDiagnosticEvent[];
+  rootCause?: {
+    layer: 'ui-dom' | 'client-runtime' | 'api-network' | 'selector-drift' | 'unknown';
+    summary: string;
+    suggestedFix: string;
+    probableFilePath?: string;
+  };
+  finalScreenshotDataUrl?: string;
+  healedSelectors: SelfHealingProposal[];
+}
+
+export interface RunPrVerificationRequest {
+  /** Optional live local dev server URL (e.g. http://localhost:4200). If omitted, runs PR Sandbox in real headless Chromium. */
+  baseUrl?: string;
+  /** Optional subset of testCaseIds from PrTestPlan */
+  testCaseIds?: string[];
+  /** Enable Autify-style automatic selector healing during execution (default true) */
+  enableSelfHealing?: boolean;
+  /** Viewport preset width x height */
+  viewport?: { width: number; height: number };
+}
+
+export interface PrRuntimeVerificationRun {
+  id: string;
+  runId: string;
+  planId: string;
+  baseUrl: string;
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  browserInfo: {
+    name: string;
+    executablePath?: string;
+    mode: 'chromium-live' | 'chromium-sandbox';
+  };
+  status: 'passed' | 'failed' | 'healed' | 'error';
+  totals: {
+    total: number;
+    passed: number;
+    healed: number;
+    failed: number;
+    consoleErrors: number;
+    networkErrors: number;
+  };
+  results: PrTestCaseResult[];
+  agentFeedbackPrompt: string;
+  error?: string;
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  category: 'review' | 'archify' | 'testsprite' | 'autify';
+}
+
+export interface McpConfigResponse {
+  serverName: string;
+  command: string;
+  args: string[];
+  claudeCodeJson: string;
+  cursorJson: string;
+  codexToml: string;
+  tools: McpToolInfo[];
+}
+
+// ----------------------------------------------------------------------------
+// GROUP C — Autify Self-Healing Locators & Visual Regression Before/After
+// ----------------------------------------------------------------------------
+
+export type SelfHealingStrategy =
+  | 'data-testid'
+  | 'aria-role'
+  | 'label-text'
+  | 'css-similarity'
+  | 'pr-diff-rename';
+
+export interface SelfHealingProposal {
+  id: string;
+  specFilePath: string;
+  specLine: number;
+  specEndLine?: number;
+  originalSelector: string;
+  healedSelector: string;
+  strategy: SelfHealingStrategy;
+  confidence: number;
+  reason: string;
+  sourceTemplateFile?: string;
+  sourceTemplateLine?: number;
+  beforeSpecLine: string;
+  afterSpecLine: string;
+  canAutoPatch: boolean;
+  appliedPatchId?: string;
+}
+
+export interface SelfHealingReport {
+  generatedAt: string;
+  runId: string;
+  scannedSpecFiles: number;
+  brokenSelectorsFound: number;
+  proposals: SelfHealingProposal[];
+}
+
+export interface ApplySelfHealingRequest {
+  proposal: SelfHealingProposal;
+}
+
+export interface ApplySelfHealingResponse {
+  patch: AppliedLocalPatchSummary;
+  proposalId: string;
+}
+
+export interface VisualRegressionRequest {
+  /** Optional base (before) live URL */
+  baseUrl?: string;
+  /** Optional head (after) live URL */
+  headUrl?: string;
+  /** Routes to capture (defaults to PR detected routes) */
+  routes?: string[];
+  /** Theme to render in sandbox mode */
+  theme?: 'dark' | 'light';
+  /** Viewport dimensions (default 1280x760) */
+  viewport?: { width: number; height: number };
+}
+
+export interface VisualDiffRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  label: string;
+}
+
+export interface VisualDiffEntry {
+  id: string;
+  label: string;
+  routePath: string;
+  viewport: { width: number; height: number };
+  theme: 'dark' | 'light';
+  beforeDataUrl: string;
+  afterDataUrl: string;
+  diffDataUrl: string;
+  diffPixels: number;
+  totalPixels: number;
+  diffPercent: number;
+  status: 'identical' | 'minor-shift' | 'regression-alert';
+  sourceFilePath?: string;
+  changedRegions: VisualDiffRegion[];
+}
+
+export interface VisualRegressionReport {
+  id: string;
+  runId: string;
+  generatedAt: string;
+  mode: 'live-url' | 'chromium-sandbox';
+  baseUrl?: string;
+  headUrl?: string;
+  entries: VisualDiffEntry[];
+  summary: {
+    totalViews: number;
+    identical: number;
+    minorShift: number;
+    regressionAlerts: number;
+    maxDiffPercent: number;
+  };
+}

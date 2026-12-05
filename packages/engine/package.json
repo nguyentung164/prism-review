@@ -21,10 +21,14 @@
     "@ast-grep/napi": "^0.51.3",
     "@prism/shared": "workspace:*",
     "minimatch": "^10.0.1",
+    "pixelmatch": "^8.0.0",
+    "playwright-core": "^1.65.2",
+    "pngjs": "^7.0.0",
     "typescript": "^5.8.3"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",
+    "@types/pngjs": "^6.0.5",
     "tsx": "^4.19.3",
     "vitest": "^3.1.1"
   }

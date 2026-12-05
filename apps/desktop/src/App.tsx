@@ -55,6 +55,7 @@ import { DiffWorkspace } from './components/DiffWorkspace';
 import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
 import { ToastHost, type ToastAction, type ToastItem } from './components/ToastHost';
 import type { CommandPaletteMode } from './components/CommandPalette';
+import type { VerificationStudioTab } from './components/VerificationStudioModal';
 
 // Code-split modals with React.lazy for lean initial bundle & instant cold start
 const RuleStudioModal = React.lazy(() =>
@@ -74,6 +75,11 @@ const PrBriefingModal = React.lazy(() =>
 );
 const ShortcutsHelpModal = React.lazy(() =>
   import('./components/ShortcutsHelpModal').then((m) => ({ default: m.ShortcutsHelpModal }))
+);
+const VerificationStudioModal = React.lazy(() =>
+  import('./components/VerificationStudioModal').then((m) => ({
+    default: m.VerificationStudioModal
+  }))
 );
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
@@ -311,6 +317,10 @@ export const App: React.FC = () => {
   }>({ open: false, mode: 'all' });
   const [briefingOpen, setBriefingOpen] = useState(false);
   const [briefingInitialTab, setBriefingInitialTab] = useState<'overview' | 'graph'>('overview');
+  const [verificationOpen, setVerificationOpen] = useState(false);
+  const [verificationInitialTab, setVerificationInitialTab] =
+    useState<VerificationStudioTab>('e2e');
+  const [verificationMounted, setVerificationMounted] = useState(false);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -1162,6 +1172,7 @@ export const App: React.FC = () => {
     setActiveRun(null);
     setScanProgress(null);
     setDismissedRunningOverlay(false);
+    setVerificationOpen(false);
     setLiveWatchActive(false);
     setLiveWatchRefreshing(false);
     setLiveWatchResolvedDelta(0);
@@ -1212,6 +1223,7 @@ export const App: React.FC = () => {
     setActiveRun(null);
     setScanProgress(null);
     setDismissedRunningOverlay(false);
+    setVerificationOpen(false);
     setLiveWatchActive(false);
     setLiveWatchRefreshing(false);
     setLiveWatchResolvedDelta(0);
@@ -2247,6 +2259,29 @@ export const App: React.FC = () => {
     setBriefingOpen(true);
   }, []);
 
+  const handleOpenVerificationStudio = useCallback((tab: VerificationStudioTab = 'e2e') => {
+    setVerificationMounted(true);
+    setVerificationInitialTab(tab);
+    setVerificationOpen(true);
+  }, []);
+
+  const handleVerificationNotify = useCallback(
+    (toast: {
+      kind: 'success' | 'error' | 'info';
+      title: string;
+      description?: string;
+      action?: { label: string; onClick: () => void };
+    }) => {
+      notify(
+        toast.kind,
+        toast.title,
+        toast.description,
+        toast.action ? { action: toast.action } : undefined
+      );
+    },
+    [notify]
+  );
+
   const graphAlertCount = useMemo(() => {
     if (!activeRun) return 0;
     if (activeRun.architectureGraph) {
@@ -2600,7 +2635,7 @@ export const App: React.FC = () => {
     };
   }, [watchRepoPath, notify, refreshRuns]);
 
-  // Global keyboard shortcuts (⌘K, ⌘⇧F, ?, 1-5, j/k, n/p, a/d, v, c, g, o, [, ], Esc)
+  // Global keyboard shortcuts (⌘K, ⌘⇧F, ?, 1-5, j/k, n/p, a/d, v, c, g, t, o, [, ], Esc)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -2620,8 +2655,9 @@ export const App: React.FC = () => {
       if (e.key === 'Escape') {
         if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
         else if (shortcutsHelpOpen) setShortcutsHelpOpen(false);
-        else if (briefingOpen) setBriefingOpen(false);
         else if (commandState.open) setCommandState((prev) => ({ ...prev, open: false }));
+        else if (verificationOpen) setVerificationOpen(false);
+        else if (briefingOpen) setBriefingOpen(false);
         else if (ruleStudioOpen) setRuleStudioOpen(false);
         else if (exportModal.open) setExportModal((prev) => ({ ...prev, open: false }));
         return;
@@ -2643,7 +2679,8 @@ export const App: React.FC = () => {
         !ruleStudioOpen &&
         !exportModal.open &&
         !codePeek.open &&
-        !briefingOpen
+        !briefingOpen &&
+        !verificationOpen
       ) {
         e.preventDefault();
         setShortcutsHelpOpen((v) => !v);
@@ -2656,6 +2693,7 @@ export const App: React.FC = () => {
         exportModal.open ||
         codePeek.open ||
         briefingOpen ||
+        verificationOpen ||
         shortcutsHelpOpen ||
         !activeRun
       ) {
@@ -2716,6 +2754,12 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        handleOpenVerificationStudio('e2e');
+        return;
+      }
+
       if (e.key.toLowerCase() === 'o') {
         e.preventDefault();
         handleOpenCurrentInEditor();
@@ -2760,13 +2804,15 @@ export const App: React.FC = () => {
     handleChangeTab,
     handleOpenArchitectureGraph,
     handleOpenCurrentInEditor,
+    handleOpenVerificationStudio,
     handleStepFinding,
     handleStepUnit,
     handleToggleUnitReviewed,
     handleUpdateFinding,
     ruleStudioOpen,
     selectedUnitId,
-    shortcutsHelpOpen
+    shortcutsHelpOpen,
+    verificationOpen
   ]);
 
   const showScanOverlay =
@@ -2804,6 +2850,7 @@ export const App: React.FC = () => {
         onOpenExportModal={() => setExportModal({ open: true, tab: 'github' })}
         onOpenArchitectureGraph={handleOpenArchitectureGraph}
         graphAlertCount={graphAlertCount}
+        onOpenVerificationStudio={handleOpenVerificationStudio}
         liveWatchAvailable={Boolean(activeRun?.repoPath)}
         liveWatchActive={liveWatchActive}
         liveWatchRefreshing={liveWatchRefreshing}
@@ -3055,6 +3102,7 @@ export const App: React.FC = () => {
             onAcceptAllAstHigh={handleAcceptAllAstHigh}
             onOpenBriefing={handleOpenBriefingOverview}
             onOpenArchitectureGraph={handleOpenArchitectureGraph}
+            onOpenVerificationStudio={handleOpenVerificationStudio}
             onToggleLiveWatch={activeRun?.repoPath ? handleToggleLiveWatch : undefined}
             liveWatchActive={liveWatchActive}
             onOpenCurrentInEditor={handleOpenCurrentInEditor}
@@ -3093,6 +3141,23 @@ export const App: React.FC = () => {
           <ShortcutsHelpModal
             open={shortcutsHelpOpen}
             onClose={() => setShortcutsHelpOpen(false)}
+          />
+        )}
+
+        {verificationMounted && (
+          <VerificationStudioModal
+            open={verificationOpen}
+            run={activeRun}
+            theme={theme}
+            initialTab={verificationInitialTab}
+            editorLabel={editorLabel}
+            onClose={() => setVerificationOpen(false)}
+            onOpenInEditor={handleOpenInEditor}
+            onJumpToFile={(filePath) => {
+              setVerificationOpen(false);
+              handleJumpToFile(filePath);
+            }}
+            onNotify={handleVerificationNotify}
           />
         )}
       </Suspense>

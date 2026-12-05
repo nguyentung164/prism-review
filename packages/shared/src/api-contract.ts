@@ -76,5 +76,21 @@ export const API_ROUTES = {
   /** POST /api/open-in-editor OpenInEditorRequest -> OpenInEditorResponse */
   OPEN_IN_EDITOR: '/api/open-in-editor',
   /** GET /api/watch/working-tree?repoPath=... -> text/event-stream WorkingTreeWatchEvent */
-  WATCH_WORKING_TREE: '/api/watch/working-tree'
+  WATCH_WORKING_TREE: '/api/watch/working-tree',
+  /** GET /api/runs/:runId/archify -> ArchifyDiagramBundle */
+  ARCHIFY_BUNDLE: '/api/runs',
+  /** GET /api/runs/:runId/archify/export-html -> ArchifyExportHtmlResponse */
+  ARCHIFY_EXPORT_HTML: '/api/runs',
+  /** POST /api/runs/:runId/test-plan -> PrTestPlan */
+  TEST_PLAN: '/api/runs',
+  /** POST /api/runs/:runId/verify-runtime RunPrVerificationRequest -> PrRuntimeVerificationRun */
+  VERIFY_RUNTIME: '/api/runs',
+  /** GET /api/runs/:runId/self-healing -> SelfHealingReport */
+  SELF_HEALING: '/api/runs',
+  /** POST /api/runs/:runId/self-healing/apply ApplySelfHealingRequest -> ApplySelfHealingResponse */
+  SELF_HEALING_APPLY: '/api/runs',
+  /** POST /api/runs/:runId/visual-diff VisualRegressionRequest -> VisualRegressionReport */
+  VISUAL_DIFF: '/api/runs',
+  /** GET /api/mcp/config -> McpConfigResponse */
+  MCP_CONFIG: '/api/mcp/config'
 } as const;

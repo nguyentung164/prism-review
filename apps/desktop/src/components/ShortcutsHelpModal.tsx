@@ -13,6 +13,10 @@ const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
   { keys: ['v'], label: 'Đánh dấu hoặc bỏ đánh dấu “Đã xem” cho nhóm hiện tại' },
   { keys: ['c'], label: 'Ẩn / Hiện nhanh toàn bộ thẻ lỗi để đọc code thuần' },
   { keys: ['G'], label: 'Mở Sơ đồ Kiến trúc & Blast Radius' },
+  {
+    keys: ['T'],
+    label: 'Mở Trung tâm Xác minh Runtime (TestSprite E2E, Autify, Visual Diff & MCP)'
+  },
   { keys: ['O'], label: 'Mở lỗi / file hiện tại trong Editor (Cursor / VS Code / Zed)' },
   { keys: ['[', ']'], label: 'Thu gọn / Mở rộng danh sách bên trái & Inspector bên phải' },
   { keys: ['1', '–', '5'], label: 'Chuyển nhanh 5 tab lọc (Tất cả → AI & Thủ công)' },

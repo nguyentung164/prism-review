@@ -9,10 +9,14 @@ import {
   ReviewPipelineManager,
   compileNaturalLanguageRule,
   generateFixPrompt,
+  handleMcpJsonRpcRequest,
   startServer
 } from '@prism/engine';
 import type {
   ApplyLocalFixResponse,
+  ApplySelfHealingResponse,
+  ArchifyDiagramBundle,
+  ArchifyExportHtmlResponse,
   ArchitectureGraph,
   BatchFindingUpdateResponse,
   CreateManualFindingResponse,
@@ -26,11 +30,16 @@ import type {
   ImportRepoRulesResponse,
   InboxResponse,
   LaunchTarget,
+  McpConfigResponse,
+  PrRuntimeVerificationRun,
+  PrTestPlan,
   ReadingChapterId,
   ReviewRule,
   ReviewRun,
   RulePrecisionStats,
+  SelfHealingReport,
   UndoLocalFixResponse,
+  VisualRegressionReport,
   WorkingTreeWatchEvent
 } from '@prism/shared';
 
@@ -954,4 +963,183 @@ export class OrderListComponent {
       await handle.close();
     }
   }, 30_000);
+
+  it('serves Triple Power Suites (Archify Pro, Local TestSprite + MCP Server, Autify Self-Healing & Pixelmatch Visual Diff) E2E', async () => {
+    const handle = await startServer(0, db);
+    try {
+      // 1. Archify Pro — Multi-Diagram Bundle & Standalone Interactive HTML Export
+      const archifyRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/archify`);
+      expect(archifyRes.status).toBe(200);
+      const archify = (await archifyRes.json()) as ArchifyDiagramBundle;
+      expect(archify.runId).toBe(completedRun.id);
+      expect(archify.architecture.nodes.length).toBeGreaterThan(0);
+      expect(archify.sequence.participants.length).toBeGreaterThanOrEqual(3);
+      expect(archify.sequence.steps.length).toBeGreaterThanOrEqual(3);
+      expect(archify.beforeAfter.items.length).toBeGreaterThanOrEqual(5);
+      expect(archify.validation.score).toBeGreaterThan(0);
+
+      const archifyExportRes = await fetch(
+        `${handle.url}/api/runs/${completedRun.id}/archify/export-html`
+      );
+      expect(archifyExportRes.status).toBe(200);
+      const archifyExport = (await archifyExportRes.json()) as ArchifyExportHtmlResponse;
+      expect(archifyExport.html).toContain('<!DOCTYPE html>');
+      expect(archifyExport.sizeBytes).toBeGreaterThan(10_000);
+      expect(archifyExport.filename.endsWith('.html')).toBe(true);
+
+      // 2. Local TestSprite — PR Test Plan + Real Headless Chromium Verification (Sandbox Mode)
+      const testPlanRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/test-plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      expect(testPlanRes.status).toBe(200);
+      const testPlan = (await testPlanRes.json()) as PrTestPlan;
+      expect(testPlan.runId).toBe(completedRun.id);
+      expect(testPlan.detectedRoutes.length).toBeGreaterThanOrEqual(1);
+      expect(testPlan.testCases.length).toBeGreaterThanOrEqual(3);
+      expect(testPlan.fullPlaywrightSpec.trim().length).toBeGreaterThan(0);
+
+      const verifyRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/verify-runtime`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          testCaseIds: testPlan.testCases.slice(0, 2).map((tc) => tc.id),
+          enableSelfHealing: true
+        })
+      });
+      expect(verifyRes.status).toBe(200);
+      const verifyRun = (await verifyRes.json()) as PrRuntimeVerificationRun;
+      expect(verifyRun.browserInfo.mode).toBe('chromium-sandbox');
+      expect(verifyRun.totals.total).toBeGreaterThanOrEqual(1);
+      expect(verifyRun.results.length).toBeGreaterThanOrEqual(1);
+      expect(verifyRun.results[0]?.finalScreenshotDataUrl?.startsWith('data:image/png;base64,')).toBe(
+        true
+      );
+      expect(verifyRun.agentFeedbackPrompt.trim().length).toBeGreaterThan(0);
+
+      // 3. PrismReview MCP Server — Config Endpoint + JSON-RPC 2.0 initialize & tools/list
+      const mcpConfigRes = await fetch(`${handle.url}/api/mcp/config`);
+      expect(mcpConfigRes.status).toBe(200);
+      const mcpConfig = (await mcpConfigRes.json()) as McpConfigResponse;
+      expect(mcpConfig.tools).toHaveLength(7);
+      expect(mcpConfig.claudeCodeJson.trim().length).toBeGreaterThan(0);
+      expect(mcpConfig.cursorJson.trim().length).toBeGreaterThan(0);
+      expect(mcpConfig.codexToml.trim().length).toBeGreaterThan(0);
+
+      const initResp = (await handleMcpJsonRpcRequest({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {}
+      })) as {
+        jsonrpc: string;
+        id: number;
+        result?: { protocolVersion?: string; serverInfo?: { name?: string } };
+      };
+      expect(initResp.jsonrpc).toBe('2.0');
+      expect(initResp.id).toBe(1);
+      expect(initResp.result?.protocolVersion).toBeTruthy();
+      expect(initResp.result?.serverInfo?.name).toBe('prism-review');
+
+      const toolsListResp = (await handleMcpJsonRpcRequest({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/list',
+        params: {}
+      })) as {
+        jsonrpc: string;
+        id: number;
+        result?: { tools?: Array<{ name: string }> };
+      };
+      expect(toolsListResp.jsonrpc).toBe('2.0');
+      expect(toolsListResp.id).toBe(2);
+      expect(toolsListResp.result?.tools).toHaveLength(7);
+
+      // 4. Autify Self-Healing — Detect Broken Selectors in e2e/checkout.e2e.spec.ts + Atomic Patch & Safe Undo
+      const selfHealRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/self-healing`);
+      expect(selfHealRes.status).toBe(200);
+      const selfHealReport = (await selfHealRes.json()) as SelfHealingReport;
+      expect(selfHealReport.proposals.length).toBeGreaterThanOrEqual(1);
+      const checkoutProposal = selfHealReport.proposals.find(
+        (p) => p.specFilePath === 'e2e/checkout.e2e.spec.ts'
+      );
+      expect(checkoutProposal).toBeDefined();
+
+      const specAbsPath = path.resolve(demoInfo.repoPath, checkoutProposal!.specFilePath);
+      const originalSpecContent = fs.readFileSync(specAbsPath, 'utf8');
+      let appliedPatchId: string | null = null;
+
+      try {
+        const applyHealRes = await fetch(
+          `${handle.url}/api/runs/${completedRun.id}/self-healing/apply`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ proposal: checkoutProposal })
+          }
+        );
+        expect(applyHealRes.status).toBe(200);
+        const applyHealJson = (await applyHealRes.json()) as ApplySelfHealingResponse;
+        expect(applyHealJson.proposalId).toBe(checkoutProposal!.id);
+        expect(applyHealJson.patch.patchId).toBeTruthy();
+        expect(applyHealJson.patch.canUndo).toBe(true);
+        appliedPatchId = applyHealJson.patch.patchId;
+
+        const patchedSpecContent = fs.readFileSync(specAbsPath, 'utf8');
+        expect(patchedSpecContent).toContain(checkoutProposal!.healedSelector);
+        expect(patchedSpecContent).not.toBe(originalSpecContent);
+
+        const undoHealRes = await fetch(
+          `${handle.url}/api/local-patches/${encodeURIComponent(appliedPatchId)}/undo`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+          }
+        );
+        expect(undoHealRes.status).toBe(200);
+        const undoHealJson = (await undoHealRes.json()) as UndoLocalFixResponse;
+        expect(undoHealJson.restored).toBe(true);
+        expect(undoHealJson.patchId).toBe(appliedPatchId);
+        appliedPatchId = null;
+
+        const restoredSpecContent = fs.readFileSync(specAbsPath, 'utf8');
+        expect(restoredSpecContent).toBe(originalSpecContent);
+      } finally {
+        if (appliedPatchId) {
+          await fetch(
+            `${handle.url}/api/local-patches/${encodeURIComponent(appliedPatchId)}/undo`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ force: true })
+            }
+          ).catch(() => {});
+        }
+        const currentOnDisk = fs.readFileSync(specAbsPath, 'utf8');
+        if (currentOnDisk !== originalSpecContent) {
+          fs.writeFileSync(specAbsPath, originalSpecContent, 'utf8');
+        }
+      }
+
+      // 5. Autify Visual Regression — Real Headless Chromium + Pixelmatch
+      const visualDiffRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/visual-diff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ theme: 'dark' })
+      });
+      expect(visualDiffRes.status).toBe(200);
+      const visualDiff = (await visualDiffRes.json()) as VisualRegressionReport;
+      expect(visualDiff.entries.length).toBeGreaterThanOrEqual(1);
+      const firstEntry = visualDiff.entries[0]!;
+      expect(firstEntry.beforeDataUrl.startsWith('data:image/png;base64,')).toBe(true);
+      expect(firstEntry.afterDataUrl.startsWith('data:image/png;base64,')).toBe(true);
+      expect(firstEntry.diffDataUrl.startsWith('data:image/png;base64,')).toBe(true);
+      expect(typeof firstEntry.diffPercent).toBe('number');
+      expect(firstEntry.diffPercent).toBeGreaterThanOrEqual(0);
+    } finally {
+      await handle.close();
+    }
+  }, 45_000);
 });

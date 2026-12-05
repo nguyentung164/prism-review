@@ -17,7 +17,7 @@ export interface DemoRepoResult {
 
 const BASE_BRANCH = 'main';
 const HEAD_BRANCH = 'feature/mega-checkout-and-crm';
-const FIXTURE_VERSION = 'v3-wave3-7features-showcase-r2';
+const FIXTURE_VERSION = 'v4-triple-wow-archify-testsprite-autify';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -948,6 +948,67 @@ export class FulfillmentReportService {
 }
 `,
   );
+
+  // ---- Existing Checkout Shell baseline + E2E spec (for Autify Self-Healing Showcase) ----
+  buildCleanComponentTriplet(repoRoot, 'checkout', 'checkout-shell', '/checkout/session', 'Checkout');
+  writeRepoFile(
+    repoRoot,
+    'src/app/features/checkout/components/checkout-shell/checkout-shell.component.html',
+    `<section class="checkout-shell surface-card">
+  <header class="checkout-shell__header">
+    <h2>{{ heading() }}</h2>
+    <span class="badge-paid">{{ paidCount() }} paid</span>
+  </header>
+
+  @if (loading()) {
+    <div class="skeleton-row">Loading Checkout Shell...</div>
+  } @else {
+    <ul class="checkout-shell__list">
+      @for (item of items(); track item.id) {
+        <li class="checkout-shell__item">
+          <span class="label">{{ item.label }}</span>
+          <span class="amount">{{ item.amountVnd | currencyVnd }}</span>
+        </li>
+      } @empty {
+        <li class="empty-state">No records available</li>
+      }
+    </ul>
+    <div class="checkout-shell__coupon">
+      <input type="text" name="couponCode" placeholder="Enter promo code" />
+      <button type="button" class="btn-coupon" data-testid="coupon-apply-btn">Apply Coupon</button>
+    </div>
+    <footer class="checkout-shell__footer">
+      <span>Total</span>
+      <strong>{{ totalVnd() | currencyVnd }}</strong>
+      <button type="button" class="btn-submit" data-testid="checkout-submit-btn">Submit Order</button>
+    </footer>
+  }
+</section>
+`,
+  );
+
+  writeRepoFile(
+    repoRoot,
+    'e2e/checkout.e2e.spec.ts',
+    `import { describe, expect, it } from 'vitest';
+
+interface PlaywrightPage {
+  goto(url: string): Promise<void>;
+  getByTestId(id: string): { click(): Promise<void> };
+  locator(selector: string): { click(): Promise<void> };
+}
+
+describe.skip('Checkout Flow E2E', () => {
+  it('applies promo coupon and submits checkout order', async () => {
+    const page = {} as PlaywrightPage;
+    await page.goto('/checkout');
+    await page.locator('[data-testid="coupon-apply-btn"]').click();
+    await page.getByTestId('checkout-submit-btn').click();
+    expect(page).toBeDefined();
+  });
+});
+`,
+  );
 }
 
 // ----------------------------------------------------------------------------
@@ -1094,6 +1155,94 @@ exports[\`${toPascalCase(baseName)} > should render initial state 1\`] = \`
   for (const [name, endpoint, title] of cleanCheckoutComponents) {
     buildCleanComponentTriplet(repoRoot, 'checkout', name, endpoint, title);
   }
+
+  // Upgrade checkout-shell template & stylesheet: rename data-testid selectors while leaving e2e/checkout.e2e.spec.ts untouched
+  writeRepoFile(
+    repoRoot,
+    'src/app/features/checkout/components/checkout-shell/checkout-shell.component.html',
+    `<section class="checkout-shell surface-card">
+  <header class="checkout-shell__header">
+    <h2>{{ heading() }}</h2>
+    <span class="badge-paid">{{ paidCount() }} paid</span>
+  </header>
+
+  @if (loading()) {
+    <div class="skeleton-row">Loading Checkout Shell...</div>
+  } @else {
+    <ul class="checkout-shell__list">
+      @for (item of items(); track item.id) {
+        <li class="checkout-shell__item">
+          <span class="label">{{ item.label }}</span>
+          <span class="amount">{{ item.amountVnd | currencyVnd }}</span>
+        </li>
+      } @empty {
+        <li class="empty-state">No records available</li>
+      }
+    </ul>
+    <div class="checkout-shell__coupon">
+      <input type="text" name="couponCode" placeholder="Enter promo code" />
+      <button type="button" class="btn-coupon" data-testid="promo-code-apply-btn">Apply Promo Code</button>
+    </div>
+    <footer class="checkout-shell__footer">
+      <span>Total</span>
+      <strong>{{ totalVnd() | currencyVnd }}</strong>
+      <button type="button" class="btn-submit" data-testid="checkout-confirm-order-btn">Confirm Order</button>
+    </footer>
+  }
+</section>
+`,
+  );
+
+  writeRepoFile(
+    repoRoot,
+    'src/app/features/checkout/components/checkout-shell/checkout-shell.component.scss',
+    `.checkout-shell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+
+  &__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--text-primary);
+  }
+
+  &__list {
+    display: grid;
+    gap: var(--space-2);
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  &__item {
+    display: flex;
+    justify-content: space-between;
+    color: var(--text-secondary);
+  }
+
+  &__coupon {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  &__footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid var(--border-subtle);
+    padding-top: var(--space-2);
+    color: var(--text-primary);
+  }
+}
+`,
+  );
 }
 
 // ----------------------------------------------------------------------------

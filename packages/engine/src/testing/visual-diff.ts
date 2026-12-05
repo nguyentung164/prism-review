@@ -1,0 +1,1572 @@
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
+import type {
+  AngularUnit,
+  Finding,
+  ReviewRun,
+  VisualDiffEntry,
+  VisualDiffRegion,
+  VisualRegressionReport,
+  VisualRegressionRequest,
+} from '@prism/shared';
+import pixelmatch from 'pixelmatch';
+import { chromium, type Browser, type Page } from 'playwright-core';
+import { PNG } from 'pngjs';
+
+// ============================================================================
+// Pixel-Level Visual Regression Diff Engine (Headless Chromium + pngjs + pixelmatch)
+// ============================================================================
+
+const DEFAULT_VIEWPORT = { width: 1120, height: 680 } as const;
+const MAX_LIVE_ROUTES = 4;
+const MAX_SANDBOX_UNITS = 3;
+const MAX_DIFF_REGIONS = 4;
+const TILE_SIZE = 32;
+const MIN_TILE_DIFF_PIXELS = 8;
+const DIFF_COLOR: [number, number, number] = [244, 63, 94];
+const DIFF_COLOR_ALT: [number, number, number] = [245, 158, 11];
+
+const CHROME_CANDIDATE_PATHS = [
+  // macOS
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+  '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+  // Linux
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/snap/bin/chromium',
+  '/usr/bin/brave-browser',
+  '/usr/bin/microsoft-edge',
+  // Windows
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+];
+
+function detectChromiumExecutable(): string {
+  const envCandidates = [
+    process.env.PRISM_CHROME_PATH,
+    process.env.CHROME_PATH,
+    process.env.CHROMIUM_PATH,
+  ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+
+  for (const candidate of [...envCandidates, ...CHROME_CANDIDATE_PATHS]) {
+    try {
+      if (fsSync.existsSync(candidate) && fsSync.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Ignore inaccessible candidate
+    }
+  }
+
+  try {
+    const pwBundled = chromium.executablePath();
+    if (pwBundled && fsSync.existsSync(pwBundled)) {
+      return pwBundled;
+    }
+  } catch {
+    // Ignore if Playwright browser binary is not installed
+  }
+
+  throw new Error(
+    'Không tìm thấy trình duyệt Chrome/Chromium trên máy. Vui lòng cài Google Chrome/Chromium hoặc thiết lập biến môi trường PRISM_CHROME_PATH.',
+  );
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function normalizeViewport(reqViewport?: { width: number; height: number }): {
+  width: number;
+  height: number;
+} {
+  if (!reqViewport) {
+    return { ...DEFAULT_VIEWPORT };
+  }
+  const width = Number.isFinite(reqViewport.width)
+    ? clamp(Math.round(reqViewport.width), 320, 1920)
+    : DEFAULT_VIEWPORT.width;
+  const height = Number.isFinite(reqViewport.height)
+    ? clamp(Math.round(reqViewport.height), 240, 1200)
+    : DEFAULT_VIEWPORT.height;
+  return { width, height };
+}
+
+function isValidHttpUrl(raw?: string): raw is string {
+  if (!raw || raw.trim().length === 0) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+async function isUrlReachable(rawUrl: string): Promise<boolean> {
+  try {
+    const res = await fetch(rawUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(3500),
+    });
+    return res.status < 599;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeRoutePath(route: string): string {
+  const trimmed = route.trim();
+  if (!trimmed) return '/';
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
+function joinBaseAndRoute(baseUrl: string, routePath: string): string {
+  const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+  const cleanRoute = routePath.replace(/^\/+/, '');
+  return new URL(cleanRoute, normalizedBase).toString();
+}
+
+function inferRouteFromUnit(unit: AngularUnit): string {
+  const cluster = (unit.featureCluster || 'app')
+    .toLowerCase()
+    .replace(/[^a-z0-9/-]+/g, '-')
+    .replace(/^\/+|\/+$/g, '');
+  const slug = unit.name
+    .replace(/Component$/i, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+
+  if (!slug || slug === cluster) {
+    return `/${cluster || 'overview'}`;
+  }
+  return `/${cluster}/${slug}`;
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// ============================================================================
+// Real Pixel Diff Pipeline (pngjs + pixelmatch + Tile Clustering)
+// ============================================================================
+
+function normalizePngDimensions(
+  png: PNG,
+  targetWidth: number,
+  targetHeight: number,
+  theme: 'dark' | 'light',
+): PNG {
+  if (png.width === targetWidth && png.height === targetHeight) {
+    return png;
+  }
+  const out = new PNG({ width: targetWidth, height: targetHeight });
+  const bgR = theme === 'dark' ? 11 : 248;
+  const bgG = theme === 'dark' ? 15 : 250;
+  const bgB = theme === 'dark' ? 25 : 252;
+  for (let i = 0; i < out.data.length; i += 4) {
+    out.data[i] = bgR;
+    out.data[i + 1] = bgG;
+    out.data[i + 2] = bgB;
+    out.data[i + 3] = 255;
+  }
+  const copyW = Math.min(png.width, targetWidth);
+  const copyH = Math.min(png.height, targetHeight);
+  PNG.bitblt(png, out, 0, 0, copyW, copyH, 0, 0);
+  return out;
+}
+
+interface ActiveTile {
+  tx: number;
+  ty: number;
+  count: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+interface RawClusterBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  diffCount: number;
+}
+
+function labelRegionFromGeometry(
+  box: RawClusterBox,
+  width: number,
+  height: number,
+  index: number,
+): string {
+  const cx = (box.minX + box.maxX) / 2;
+  const cy = (box.minY + box.maxY) / 2;
+  const boxW = Math.max(1, box.maxX - box.minX);
+  const boxH = Math.max(1, box.maxY - box.minY);
+  const areaPct = Number((((boxW * boxH) / Math.max(1, width * height)) * 100).toFixed(1));
+
+  if (cy < height * 0.16) {
+    return `Header / Top Navigation (${areaPct}% viewport)`;
+  }
+  if (cy > height * 0.82) {
+    return `Action Bar / Footer Controls (${areaPct}% viewport)`;
+  }
+  if (cx < width * 0.24 && boxW < width * 0.35) {
+    return `Sidebar / Navigation Panel (${areaPct}% viewport)`;
+  }
+  if (cx > width * 0.68 && boxW < width * 0.42) {
+    return `Summary / Inspector Panel (${areaPct}% viewport)`;
+  }
+  if (boxW > width * 0.48 && boxH > height * 0.22) {
+    return `Primary Content Surface (${areaPct}% viewport)`;
+  }
+  return `UI Region #${index + 1} (${boxW}×${boxH}px)`;
+}
+
+function extractChangedRegions(
+  beforePng: PNG,
+  afterPng: PNG,
+  diffPng: PNG,
+  width: number,
+  height: number,
+): VisualDiffRegion[] {
+  const cols = Math.ceil(width / TILE_SIZE);
+  const rows = Math.ceil(height / TILE_SIZE);
+  const tiles = new Map<string, ActiveTile>();
+
+  const bData = beforePng.data;
+  const aData = afterPng.data;
+  const dData = diffPng.data;
+
+  for (let y = 0; y < height; y++) {
+    const ty = Math.floor(y / TILE_SIZE);
+    const rowOffset = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = (rowOffset + x) * 4;
+      const dr = dData[idx];
+      const dg = dData[idx + 1];
+      const db = dData[idx + 2];
+      const da = dData[idx + 3];
+
+      const isMarkedDiff =
+        da === 255 &&
+        ((dr === DIFF_COLOR[0] && dg === DIFF_COLOR[1] && db === DIFF_COLOR[2]) ||
+          (dr === DIFF_COLOR_ALT[0] && dg === DIFF_COLOR_ALT[1] && db === DIFF_COLOR_ALT[2]));
+
+      if (!isMarkedDiff) continue;
+      if (
+        bData[idx] === aData[idx] &&
+        bData[idx + 1] === aData[idx + 1] &&
+        bData[idx + 2] === aData[idx + 2] &&
+        bData[idx + 3] === aData[idx + 3]
+      ) {
+        continue;
+      }
+
+      const tx = Math.floor(x / TILE_SIZE);
+      const key = `${tx}:${ty}`;
+      const existing = tiles.get(key);
+      if (existing) {
+        existing.count++;
+        if (x < existing.minX) existing.minX = x;
+        if (y < existing.minY) existing.minY = y;
+        if (x > existing.maxX) existing.maxX = x;
+        if (y > existing.maxY) existing.maxY = y;
+      } else {
+        tiles.set(key, {
+          tx,
+          ty,
+          count: 1,
+          minX: x,
+          minY: y,
+          maxX: x,
+          maxY: y,
+        });
+      }
+    }
+  }
+
+  // Retain tiles exceeding anti-aliasing noise floor
+  const activeTiles = new Map<string, ActiveTile>();
+  for (const [key, tile] of tiles) {
+    if (tile.count >= MIN_TILE_DIFF_PIXELS) {
+      activeTiles.set(key, tile);
+    }
+  }
+  if (activeTiles.size === 0 && tiles.size > 0) {
+    for (const [key, tile] of tiles) {
+      activeTiles.set(key, tile);
+    }
+  }
+
+  // BFS cluster connected active tiles (8-neighborhood)
+  const visited = new Set<string>();
+  const clusters: RawClusterBox[] = [];
+
+  for (const [startKey, startTile] of activeTiles) {
+    if (visited.has(startKey)) continue;
+    const queue: ActiveTile[] = [startTile];
+    visited.add(startKey);
+
+    let minX = startTile.minX;
+    let minY = startTile.minY;
+    let maxX = startTile.maxX;
+    let maxY = startTile.maxY;
+    let diffCount = 0;
+
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      diffCount += curr.count;
+      if (curr.minX < minX) minX = curr.minX;
+      if (curr.minY < minY) minY = curr.minY;
+      if (curr.maxX > maxX) maxX = curr.maxX;
+      if (curr.maxY > maxY) maxY = curr.maxY;
+
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = curr.tx + dx;
+          const ny = curr.ty + dy;
+          if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+          const nKey = `${nx}:${ny}`;
+          if (visited.has(nKey)) continue;
+          const neighbor = activeTiles.get(nKey);
+          if (!neighbor) continue;
+          visited.add(nKey);
+          queue.push(neighbor);
+        }
+      }
+    }
+
+    clusters.push({ minX, minY, maxX, maxY, diffCount });
+  }
+
+  // Merge nearby boxes (within 20px) to produce clean UI-level highlight rectangles
+  const MERGE_GAP = 20;
+  let merged = true;
+  while (merged && clusters.length > 1) {
+    merged = false;
+    outer: for (let i = 0; i < clusters.length; i++) {
+      for (let j = i + 1; j < clusters.length; j++) {
+        const a = clusters[i];
+        const b = clusters[j];
+        const overlapX = a.minX - MERGE_GAP <= b.maxX && b.minX - MERGE_GAP <= a.maxX;
+        const overlapY = a.minY - MERGE_GAP <= b.maxY && b.minY - MERGE_GAP <= a.maxY;
+        if (overlapX && overlapY) {
+          clusters[i] = {
+            minX: Math.min(a.minX, b.minX),
+            minY: Math.min(a.minY, b.minY),
+            maxX: Math.max(a.maxX, b.maxX),
+            maxY: Math.max(a.maxY, b.maxY),
+            diffCount: a.diffCount + b.diffCount,
+          };
+          clusters.splice(j, 1);
+          merged = true;
+          break outer;
+        }
+      }
+    }
+  }
+
+  clusters.sort((a, b) => b.diffCount - a.diffCount);
+
+  const PADDING = 6;
+  return clusters.slice(0, MAX_DIFF_REGIONS).map((box, index) => {
+    const x = clamp(box.minX - PADDING, 0, Math.max(0, width - 1));
+    const y = clamp(box.minY - PADDING, 0, Math.max(0, height - 1));
+    const maxX = clamp(box.maxX + PADDING, x + 1, width);
+    const maxY = clamp(box.maxY + PADDING, y + 1, height);
+    return {
+      x,
+      y,
+      width: Math.max(1, maxX - x),
+      height: Math.max(1, maxY - y),
+      label: labelRegionFromGeometry(box, width, height, index),
+    };
+  });
+}
+
+function computePixelDiffEntry(params: {
+  id: string;
+  label: string;
+  routePath: string;
+  theme: 'dark' | 'light';
+  beforeBuf: Buffer;
+  afterBuf: Buffer;
+  sourceFilePath?: string;
+}): VisualDiffEntry {
+  const rawBefore = PNG.sync.read(params.beforeBuf);
+  const rawAfter = PNG.sync.read(params.afterBuf);
+
+  const width = Math.max(rawBefore.width, rawAfter.width);
+  const height = Math.max(rawBefore.height, rawAfter.height);
+
+  const beforePng = normalizePngDimensions(rawBefore, width, height, params.theme);
+  const afterPng = normalizePngDimensions(rawAfter, width, height, params.theme);
+  const diffPng = new PNG({ width, height });
+
+  const diffPixels = pixelmatch(beforePng.data, afterPng.data, diffPng.data, width, height, {
+    threshold: 0.14,
+    diffColor: DIFF_COLOR,
+    diffColorAlt: DIFF_COLOR_ALT,
+    alpha: 0.18,
+  });
+
+  const totalPixels = width * height;
+  const diffPercent =
+    totalPixels > 0 ? Number(((diffPixels / totalPixels) * 100).toFixed(2)) : 0;
+
+  const status: VisualDiffEntry['status'] =
+    diffPercent < 0.05 ? 'identical' : diffPercent < 3.5 ? 'minor-shift' : 'regression-alert';
+
+  const changedRegions =
+    diffPixels > 0 ? extractChangedRegions(beforePng, afterPng, diffPng, width, height) : [];
+
+  const finalBeforeBuf =
+    rawBefore.width === width && rawBefore.height === height
+      ? params.beforeBuf
+      : PNG.sync.write(beforePng);
+  const finalAfterBuf =
+    rawAfter.width === width && rawAfter.height === height
+      ? params.afterBuf
+      : PNG.sync.write(afterPng);
+  const diffBuf = PNG.sync.write(diffPng);
+
+  return {
+    id: params.id,
+    label: params.label,
+    routePath: params.routePath,
+    viewport: { width, height },
+    theme: params.theme,
+    beforeDataUrl: `data:image/png;base64,${finalBeforeBuf.toString('base64')}`,
+    afterDataUrl: `data:image/png;base64,${finalAfterBuf.toString('base64')}`,
+    diffDataUrl: `data:image/png;base64,${diffBuf.toString('base64')}`,
+    diffPixels,
+    totalPixels,
+    diffPercent,
+    status,
+    sourceFilePath: params.sourceFilePath,
+    changedRegions,
+  };
+}
+
+// ============================================================================
+// Mode B: PR Diff UI Snapshot Extractor & Realistic Sandbox HTML Builder
+// ============================================================================
+
+interface ExtractedUiSurface {
+  headings: string[];
+  buttons: string[];
+  badges: string[];
+  tableColumns: string[];
+  fields: Array<{ label: string; value: string }>;
+  testIds: string[];
+  hexColors: string[];
+  usesDesignTokens: boolean;
+  hasInnerHtml: boolean;
+  isTableView: boolean;
+  isSummaryAside: boolean;
+  addedLineCount: number;
+  deletedLineCount: number;
+}
+
+function extractSurfaceFromLines(
+  htmlLines: string[],
+  styleLines: string[],
+  unitName: string,
+): ExtractedUiSurface {
+  const htmlJoined = htmlLines.join('\n');
+  const styleJoined = styleLines.join('\n');
+
+  const headings: string[] = [];
+  const hRe = /<h[1-6]\b[^>]*>([^<]+)<\/h[1-6]>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = hRe.exec(htmlJoined)) !== null) {
+    const text = m[1].replace(/\{\{[^}]+\}\}/g, '').trim();
+    if (text && !headings.includes(text)) headings.push(text);
+  }
+
+  const buttons: string[] = [];
+  const btnRe = /<(?:button|a)\b[^>]*>([^<]+)<\/(?:button|a)>/gi;
+  while ((m = btnRe.exec(htmlJoined)) !== null) {
+    const text = m[1].replace(/\{\{[^}]+\}\}/g, '').trim();
+    if (text && text.length <= 42 && !buttons.includes(text)) buttons.push(text);
+  }
+
+  const badges: string[] = [];
+  const badgeRe = /<span\b[^>]*class="[^"]*(?:badge|pill|chip|tag|status)[^"]*"[^>]*>([^<]+)<\/span>/gi;
+  while ((m = badgeRe.exec(htmlJoined)) !== null) {
+    const text = m[1].replace(/\{\{[^}]+\}\}/g, '12').trim();
+    if (text && !badges.includes(text)) badges.push(text);
+  }
+
+  const tableColumns: string[] = [];
+  const thRe = /<th\b[^>]*>([^<]+)<\/th>/gi;
+  while ((m = thRe.exec(htmlJoined)) !== null) {
+    const text = m[1].trim();
+    if (text && !tableColumns.includes(text)) tableColumns.push(text);
+  }
+
+  const fields: Array<{ label: string; value: string }> = [];
+  const fieldRe = /<(?:p|div|li|span|strong)\b[^>]*class="([^"]+)"[^>]*>([^<]+)<\/(?:p|div|li|span|strong)>/gi;
+  while ((m = fieldRe.exec(htmlJoined)) !== null) {
+    const cls = m[1].trim();
+    const rawText = m[2]
+      .replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_all, expr: string) => sampleValueForExpression(expr))
+      .trim();
+    if (rawText && fields.length < 6) {
+      const colonIdx = rawText.indexOf(':');
+      if (colonIdx > 0 && colonIdx < 24) {
+        fields.push({
+          label: rawText.slice(0, colonIdx).trim(),
+          value: rawText.slice(colonIdx + 1).trim(),
+        });
+      } else {
+        fields.push({
+          label: cls.split(/\s+/)[0].replace(/[-_]+/g, ' '),
+          value: rawText,
+        });
+      }
+    }
+  }
+
+  const testIds: string[] = [];
+  const tidRe = /\b(?:data-testid|data-cy|data-test)\s*=\s*["']([^"']+)["']/g;
+  while ((m = tidRe.exec(htmlJoined)) !== null) {
+    if (!testIds.includes(m[1])) testIds.push(m[1]);
+  }
+
+  const hexColors: string[] = [];
+  const hexRe = /#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g;
+  while ((m = hexRe.exec(styleJoined)) !== null) {
+    const hex = m[0].toLowerCase();
+    if (!hexColors.includes(hex)) hexColors.push(hex);
+  }
+
+  const usesDesignTokens = /var\(--[a-z0-9-]+\)/i.test(styleJoined);
+  const hasInnerHtml = /\[innerHTML\]|dangerouslySetInnerHTML/i.test(htmlJoined);
+  const isTableView =
+    /<table\b/i.test(htmlJoined) || tableColumns.length >= 2 || /table/i.test(unitName);
+  const isSummaryAside =
+    /<aside\b/i.test(htmlJoined) || /summary|checkout|cart|payment/i.test(unitName);
+
+  return {
+    headings,
+    buttons,
+    badges,
+    tableColumns,
+    fields,
+    testIds,
+    hexColors,
+    usesDesignTokens,
+    hasInnerHtml,
+    isTableView,
+    isSummaryAside,
+    addedLineCount: 0,
+    deletedLineCount: 0,
+  };
+}
+
+function sampleValueForExpression(expr: string): string {
+  const lower = expr.toLowerCase();
+  if (lower.includes('total') || lower.includes('amount') || lower.includes('price') || lower.includes('vnd')) {
+    return '4.850.000 ₫';
+  }
+  if (lower.includes('status') || lower.includes('state')) return 'PENDING_PAYMENT';
+  if (lower.includes('payment') || lower.includes('method')) return 'VNPAY_QR';
+  if (lower.includes('count')) return '18';
+  if (lower.includes('name') || lower.includes('customer')) return 'Nguyễn Minh Anh';
+  if (lower.includes('company')) return 'Prism Corp';
+  if (lower.includes('tier')) return 'Enterprise';
+  if (lower.includes('email')) return 'lead@prism.dev';
+  return 'Active';
+}
+
+function extractBeforeAndAfterSurfaces(unit: AngularUnit): {
+  before: ExtractedUiSurface;
+  after: ExtractedUiSurface;
+  isBrandNewUnit: boolean;
+  primarySourceFile: string;
+} {
+  const htmlFiles = unit.files.filter(
+    (f) => f.role === 'component-html' || /\.(?:html|tsx|jsx|vue)$/i.test(f.path),
+  );
+  const styleFiles = unit.files.filter(
+    (f) => f.role === 'component-scss' || /\.(?:scss|css|less)$/i.test(f.path),
+  );
+
+  const beforeHtmlLines: string[] = [];
+  const afterHtmlLines: string[] = [];
+  const beforeStyleLines: string[] = [];
+  const afterStyleLines: string[] = [];
+
+  let addedLines = 0;
+  let deletedLines = 0;
+
+  for (const file of htmlFiles) {
+    for (const hunk of file.hunks) {
+      for (const line of hunk.lines) {
+        if (line.type === 'context') {
+          beforeHtmlLines.push(line.content);
+          afterHtmlLines.push(line.content);
+        } else if (line.type === 'del') {
+          beforeHtmlLines.push(line.content);
+          deletedLines++;
+        } else if (line.type === 'add') {
+          afterHtmlLines.push(line.content);
+          addedLines++;
+        }
+      }
+    }
+    if (file.hunks.length === 0 && file.newContent) {
+      afterHtmlLines.push(...file.newContent.split(/\r?\n/));
+    }
+  }
+
+  for (const file of styleFiles) {
+    for (const hunk of file.hunks) {
+      for (const line of hunk.lines) {
+        if (line.type === 'context') {
+          beforeStyleLines.push(line.content);
+          afterStyleLines.push(line.content);
+        } else if (line.type === 'del') {
+          beforeStyleLines.push(line.content);
+          deletedLines++;
+        } else if (line.type === 'add') {
+          afterStyleLines.push(line.content);
+          addedLines++;
+        }
+      }
+    }
+    if (file.hunks.length === 0 && file.newContent) {
+      afterStyleLines.push(...file.newContent.split(/\r?\n/));
+    }
+  }
+
+  const isBrandNewUnit =
+    unit.files.every((f) => f.status === 'added') ||
+    (beforeHtmlLines.length === 0 && beforeStyleLines.length === 0 && addedLines > 0);
+
+  const before = extractSurfaceFromLines(beforeHtmlLines, beforeStyleLines, unit.name);
+  const after = extractSurfaceFromLines(afterHtmlLines, afterStyleLines, unit.name);
+  before.deletedLineCount = deletedLines;
+  after.addedLineCount = addedLines;
+
+  const primarySourceFile =
+    htmlFiles[0]?.path ?? styleFiles[0]?.path ?? unit.files[0]?.path ?? unit.basePath;
+
+  return { before, after, isBrandNewUnit, primarySourceFile };
+}
+
+function buildSandboxHtml(params: {
+  variant: 'before' | 'after';
+  unit: AngularUnit;
+  surface: ExtractedUiSurface;
+  otherSurface: ExtractedUiSurface;
+  isBrandNewUnit: boolean;
+  routePath: string;
+  theme: 'dark' | 'light';
+  viewport: { width: number; height: number };
+  unitFindings: Finding[];
+}): string {
+  const {
+    variant,
+    unit,
+    surface,
+    otherSurface,
+    isBrandNewUnit,
+    routePath,
+    theme,
+    viewport,
+    unitFindings,
+  } = params;
+
+  const isDark = theme === 'dark';
+  const palette = isDark
+    ? {
+        bg: '#0b1020',
+        chromeBg: '#10172a',
+        sidebarBg: '#0e1526',
+        cardBg: '#141d33',
+        cardAltBg: '#18233d',
+        border: '#24314f',
+        text: '#e6edf7',
+        muted: '#8da0c0',
+        accent: '#6366f1',
+        accentSoft: 'rgba(99,102,241,0.16)',
+        success: '#10b981',
+        warn: '#f59e0b',
+        danger: '#f43f5e',
+      }
+    : {
+        bg: '#f4f6fb',
+        chromeBg: '#ffffff',
+        sidebarBg: '#f8fafd',
+        cardBg: '#ffffff',
+        cardAltBg: '#f1f5fb',
+        border: '#dce3f0',
+        text: '#0f172a',
+        muted: '#5b6b84',
+        accent: '#4f46e5',
+        accentSoft: 'rgba(79,70,229,0.10)',
+        success: '#059669',
+        warn: '#d97706',
+        danger: '#e11d48',
+      };
+
+  // Apply real hardcoded hex overrides extracted from the PR stylesheet in the matching variant
+  const hasHardcodedHex = surface.hexColors.length > 0;
+  const surfaceCardBg = hasHardcodedHex ? surface.hexColors[0] : palette.cardBg;
+  const surfaceCardText =
+    hasHardcodedHex && surface.hexColors.length > 1 ? surface.hexColors[1] : palette.text;
+  const surfaceCardBorder =
+    hasHardcodedHex && surface.hexColors.length > 2 ? surface.hexColors[2] : palette.border;
+
+  const titleText =
+    surface.headings[0] ??
+    otherSurface.headings[0] ??
+    unit.name.replace(/Component$/i, '').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+
+  const isTable = surface.isTableView || otherSurface.isTableView;
+  const isSummary = surface.isSummaryAside || otherSurface.isSummaryAside;
+
+  const columns =
+    surface.tableColumns.length > 0
+      ? surface.tableColumns
+      : otherSurface.tableColumns.length > 0 && variant === 'before' && !isBrandNewUnit
+        ? otherSurface.tableColumns.slice(0, Math.max(2, otherSurface.tableColumns.length - 1))
+        : ['Name', 'Owner', 'Status', 'Value'];
+
+  const sampleRows = [
+    ['Nguyễn Minh Anh', 'Prism Enterprise', 'Enterprise', '480.000.000 ₫'],
+    ['Trần Quang Huy', 'Saigon Fintech', 'Growth', '215.000.000 ₫'],
+    ['Lê Thảo Vy', 'VinaCloud SaaS', 'Scale', '340.000.000 ₫'],
+    ['Phạm Đức Anh', 'Mekong Retail', 'Starter', '96.000.000 ₫'],
+  ];
+
+  const primaryButtons =
+    surface.buttons.length > 0
+      ? surface.buttons
+      : variant === 'before'
+        ? ['Continue']
+        : ['Confirm & Save'];
+
+  const badges =
+    surface.badges.length > 0
+      ? surface.badges
+      : variant === 'before'
+        ? ['Baseline v1']
+        : unit.riskTier === 'critical' || unit.riskTier === 'high'
+          ? ['PR Updated', `${unit.riskTier.toUpperCase()} Risk`]
+          : ['PR Updated'];
+
+  const fields =
+    surface.fields.length > 0
+      ? surface.fields
+      : [
+          { label: 'Status', value: 'PENDING_PAYMENT' },
+          { label: 'Method', value: 'VNPAY_QR' },
+          { label: 'Total', value: '4.850.000 ₫' },
+        ];
+
+  const renderMainBody = (): string => {
+    // Brand-new component introduced in this PR: show clean baseline empty/legacy state in Before
+    if (variant === 'before' && isBrandNewUnit) {
+      return `
+        <div class="component-shell baseline-shell">
+          <div class="comp-header">
+            <div>
+              <div class="eyebrow">${escapeHtml(unit.featureCluster.toUpperCase())} MODULE · BASELINE</div>
+              <h1 class="comp-title">${escapeHtml(titleText)}</h1>
+            </div>
+            <div class="pill-row">
+              <span class="pill muted-pill">Legacy View</span>
+            </div>
+          </div>
+          <div class="baseline-placeholder">
+            <div class="placeholder-icon">◻</div>
+            <div class="placeholder-title">Baseline route layout before PR changes</div>
+            <div class="placeholder-sub">Component <code>${escapeHtml(unit.name)}</code> has not yet been mounted on <code>${escapeHtml(routePath)}</code>.</div>
+            <div class="skeleton-bars">
+              <div class="sk-bar w-65"></div>
+              <div class="sk-bar w-90"></div>
+              <div class="sk-bar w-45"></div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (isTable) {
+      const theadCells = columns.map((col) => `<th>${escapeHtml(col)}</th>`).join('');
+      const tbodyRows = sampleRows
+        .map((row) => {
+          const cells = columns
+            .map((_, idx) => `<td>${escapeHtml(row[idx % row.length])}</td>`)
+            .join('');
+          return `<tr>${cells}</tr>`;
+        })
+        .join('');
+
+      return `
+        <div class="component-shell" style="background:${escapeHtml(surfaceCardBg)};color:${escapeHtml(surfaceCardText)};border-color:${escapeHtml(surfaceCardBorder)};">
+          <div class="comp-header">
+            <div>
+              <div class="eyebrow">${escapeHtml(unit.featureCluster.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
+              <h1 class="comp-title" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(titleText)}</h1>
+            </div>
+            <div class="pill-row">
+              ${badges.map((b) => `<span class="pill accent-pill">${escapeHtml(b)}</span>`).join('')}
+              ${hasHardcodedHex ? `<span class="pill warn-pill">Hardcoded ${escapeHtml(surface.hexColors[0])}</span>` : ''}
+            </div>
+          </div>
+          <div class="table-wrap" style="border-color:${escapeHtml(surfaceCardBorder)};">
+            <table class="data-table">
+              <thead><tr>${theadCells}</tr></thead>
+              <tbody>${tbodyRows}</tbody>
+            </table>
+          </div>
+          <div class="comp-footer">
+            <div class="testid-strip">
+              ${surface.testIds.slice(0, 3).map((tid) => `<code class="tid-chip">data-testid="${escapeHtml(tid)}"</code>`).join('')}
+            </div>
+            <div class="action-row">
+              ${primaryButtons.slice(0, 2).map((label, idx) => `<button class="${idx === 0 ? 'btn-primary' : 'btn-ghost'}">${escapeHtml(label)}</button>`).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (isSummary) {
+      return `
+        <div class="split-canvas">
+          <div class="component-shell" style="background:${escapeHtml(surfaceCardBg)};color:${escapeHtml(surfaceCardText)};border-color:${escapeHtml(surfaceCardBorder)};">
+            <div class="comp-header">
+              <div>
+                <div class="eyebrow">${escapeHtml(unit.featureCluster.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
+                <h1 class="comp-title" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(titleText)}</h1>
+              </div>
+              <div class="pill-row">
+                ${badges.map((b) => `<span class="pill accent-pill">${escapeHtml(b)}</span>`).join('')}
+              </div>
+            </div>
+            <div class="kv-grid">
+              ${fields
+                .map(
+                  (f) => `
+                <div class="kv-card" style="border-color:${escapeHtml(surfaceCardBorder)};">
+                  <div class="kv-label">${escapeHtml(f.label)}</div>
+                  <div class="kv-value" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(f.value)}</div>
+                </div>`,
+                )
+                .join('')}
+            </div>
+            <div class="comp-footer">
+              <div class="testid-strip">
+                ${surface.testIds.slice(0, 3).map((tid) => `<code class="tid-chip">data-testid="${escapeHtml(tid)}"</code>`).join('')}
+              </div>
+              <div class="action-row">
+                ${primaryButtons.slice(0, 2).map((label, idx) => `<button class="${idx === 0 ? 'btn-primary' : 'btn-ghost'}">${escapeHtml(label)}</button>`).join('')}
+              </div>
+            </div>
+          </div>
+          <aside class="metric-aside">
+            <div class="aside-title">Component Signals</div>
+            <div class="aside-row"><span>Token Mode</span><strong>${surface.usesDesignTokens ? 'CSS Tokens' : hasHardcodedHex ? 'Hardcoded Hex' : 'Inherited'}</strong></div>
+            <div class="aside-row"><span>Test Anchors</span><strong>${surface.testIds.length}</strong></div>
+            <div class="aside-row"><span>Controls</span><strong>${primaryButtons.length}</strong></div>
+            ${
+              variant === 'after' && unitFindings.length > 0
+                ? `<div class="finding-callout">${unitFindings.length} review finding(s) in unit</div>`
+                : `<div class="aside-row"><span>Diff State</span><strong>${variant === 'before' ? 'Baseline' : 'PR Head'}</strong></div>`
+            }
+          </aside>
+        </div>
+      `;
+    }
+
+    // General UI Component Card
+    return `
+      <div class="component-shell" style="background:${escapeHtml(surfaceCardBg)};color:${escapeHtml(surfaceCardText)};border-color:${escapeHtml(surfaceCardBorder)};">
+        <div class="comp-header">
+          <div>
+            <div class="eyebrow">${escapeHtml(unit.featureCluster.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
+            <h1 class="comp-title" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(titleText)}</h1>
+          </div>
+          <div class="pill-row">
+            ${badges.map((b) => `<span class="pill accent-pill">${escapeHtml(b)}</span>`).join('')}
+            ${surface.hasInnerHtml ? `<span class="pill danger-pill">[innerHTML]</span>` : ''}
+          </div>
+        </div>
+        <div class="kv-grid">
+          ${fields
+            .map(
+              (f) => `
+            <div class="kv-card" style="border-color:${escapeHtml(surfaceCardBorder)};">
+              <div class="kv-label">${escapeHtml(f.label)}</div>
+              <div class="kv-value" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(f.value)}</div>
+            </div>`,
+            )
+            .join('')}
+        </div>
+        <div class="comp-footer">
+          <div class="testid-strip">
+            ${surface.testIds.slice(0, 3).map((tid) => `<code class="tid-chip">data-testid="${escapeHtml(tid)}"</code>`).join('')}
+          </div>
+          <div class="action-row">
+            ${primaryButtons.slice(0, 2).map((label, idx) => `<button class="${idx === 0 ? 'btn-primary' : 'btn-ghost'}">${escapeHtml(label)}</button>`).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+  };
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: ${viewport.width}px;
+    height: ${viewport.height}px;
+    overflow: hidden;
+    background: ${palette.bg};
+    color: ${palette.text};
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app-frame {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+  }
+  .topbar {
+    height: 52px;
+    padding: 0 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: ${palette.chromeBg};
+    border-bottom: 1px solid ${palette.border};
+    flex-shrink: 0;
+  }
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: ${palette.accent};
+  }
+  .brand-name {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .route-pill {
+    font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    color: ${palette.muted};
+    background: ${palette.cardAltBg};
+    border: 1px solid ${palette.border};
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+  .workspace {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 204px 1fr;
+    min-height: 0;
+  }
+  .sidebar {
+    background: ${palette.sidebarBg};
+    border-right: 1px solid ${palette.border};
+    padding: 18px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .nav-heading {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: ${palette.muted};
+    padding: 4px 10px 8px;
+  }
+  .nav-item {
+    font-size: 13px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    color: ${palette.muted};
+  }
+  .nav-item.active {
+    background: ${palette.accentSoft};
+    color: ${palette.accent};
+    font-weight: 600;
+  }
+  .stage {
+    padding: 28px 30px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+  }
+  .split-canvas {
+    display: grid;
+    grid-template-columns: 1fr 228px;
+    gap: 20px;
+    align-items: start;
+  }
+  .component-shell {
+    background: ${palette.cardBg};
+    border: 1px solid ${palette.border};
+    border-radius: 14px;
+    padding: 24px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, ${isDark ? '0.28' : '0.06'});
+  }
+  .comp-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+  .eyebrow {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    color: ${palette.muted};
+    margin-bottom: 6px;
+  }
+  .comp-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .pill-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+  .accent-pill {
+    background: ${palette.accentSoft};
+    color: ${palette.accent};
+  }
+  .muted-pill {
+    background: ${palette.cardAltBg};
+    color: ${palette.muted};
+    border: 1px solid ${palette.border};
+  }
+  .warn-pill {
+    background: rgba(245, 158, 11, 0.16);
+    color: ${palette.warn};
+  }
+  .danger-pill {
+    background: rgba(244, 63, 94, 0.16);
+    color: ${palette.danger};
+  }
+  .table-wrap {
+    border: 1px solid ${palette.border};
+    border-radius: 10px;
+    overflow: hidden;
+    margin-bottom: 20px;
+  }
+  .data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .data-table th {
+    text-align: left;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 11px 14px;
+    opacity: 0.78;
+    border-bottom: 1px solid ${surfaceCardBorder};
+  }
+  .data-table td {
+    padding: 12px 14px;
+    border-bottom: 1px solid ${surfaceCardBorder};
+  }
+  .data-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+  .kv-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 22px;
+  }
+  .kv-card {
+    background: ${isDark ? 'rgba(255,255,255,0.03)' : 'rgba(15,23,42,0.025)'};
+    border: 1px solid ${palette.border};
+    border-radius: 10px;
+    padding: 14px;
+  }
+  .kv-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: ${palette.muted};
+    margin-bottom: 6px;
+  }
+  .kv-value {
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .comp-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 16px;
+    border-top: 1px solid ${surfaceCardBorder};
+  }
+  .testid-strip {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .tid-chip {
+    font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: ${palette.cardAltBg};
+    color: ${palette.muted};
+    border: 1px solid ${palette.border};
+  }
+  .action-row {
+    display: flex;
+    gap: 10px;
+  }
+  .btn-primary {
+    border: none;
+    background: ${palette.accent};
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 9px 16px;
+    border-radius: 8px;
+  }
+  .btn-ghost {
+    border: 1px solid ${palette.border};
+    background: transparent;
+    color: ${surfaceCardText};
+    font-size: 13px;
+    font-weight: 600;
+    padding: 9px 14px;
+    border-radius: 8px;
+  }
+  .metric-aside {
+    background: ${palette.cardBg};
+    border: 1px solid ${palette.border};
+    border-radius: 14px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .aside-title {
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: ${palette.muted};
+  }
+  .aside-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+    color: ${palette.muted};
+  }
+  .aside-row strong {
+    color: ${palette.text};
+  }
+  .finding-callout {
+    margin-top: 4px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    background: rgba(244, 63, 94, 0.14);
+    color: ${palette.danger};
+    border: 1px solid rgba(244, 63, 94, 0.35);
+  }
+  .baseline-placeholder {
+    padding: 36px 24px;
+    border: 1px dashed ${palette.border};
+    border-radius: 12px;
+    text-align: center;
+    background: ${palette.cardAltBg};
+  }
+  .placeholder-icon {
+    font-size: 28px;
+    color: ${palette.muted};
+    margin-bottom: 10px;
+  }
+  .placeholder-title {
+    font-size: 16px;
+    font-weight: 600;
+    margin-bottom: 6px;
+  }
+  .placeholder-sub {
+    font-size: 13px;
+    color: ${palette.muted};
+    margin-bottom: 20px;
+  }
+  .skeleton-bars {
+    max-width: 420px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .sk-bar {
+    height: 10px;
+    border-radius: 6px;
+    background: ${palette.border};
+    opacity: 0.6;
+  }
+  .w-65 { width: 65%; }
+  .w-90 { width: 90%; }
+  .w-45 { width: 45%; }
+</style>
+</head>
+<body>
+  <div class="app-frame">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-dot"></span>
+        <span class="brand-name">${escapeHtml(unit.featureCluster || 'PrismReview Sandbox')}</span>
+      </div>
+      <div class="route-pill">${escapeHtml(routePath)}</div>
+    </header>
+    <div class="workspace">
+      <nav class="sidebar">
+        <div class="nav-heading">WORKSPACE</div>
+        <div class="nav-item">Dashboard</div>
+        <div class="nav-item active">${escapeHtml(unit.name.replace(/Component$/i, ''))}</div>
+        <div class="nav-item">Analytics</div>
+        <div class="nav-item">Settings</div>
+      </nav>
+      <main class="stage">
+        ${renderMainBody()}
+      </main>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+function selectTargetUiUnits(run: ReviewRun, requestedRoutes?: string[]): AngularUnit[] {
+  const nonNoise = run.units.filter((u) => u.riskTier !== 'noise' && u.files.length > 0);
+  if (nonNoise.length === 0) return [];
+
+  const scoreUnit = (u: AngularUnit): number => {
+    const hasTemplate = u.files.some(
+      (f) => f.role === 'component-html' || /\.(?:html|tsx|jsx|vue)$/i.test(f.path),
+    );
+    const hasStyle = u.files.some(
+      (f) => f.role === 'component-scss' || /\.(?:scss|css|less)$/i.test(f.path),
+    );
+    const isComponent = u.kind === 'component-triplet' || u.readingChapter === 'ui-components';
+    const route = inferRouteFromUnit(u).toLowerCase();
+    const routeBoost =
+      requestedRoutes && requestedRoutes.some((r) => route.includes(r.toLowerCase())) ? 120 : 0;
+
+    return (
+      routeBoost +
+      (hasTemplate ? 60 : 0) +
+      (hasStyle ? 35 : 0) +
+      (isComponent ? 30 : 0) +
+      u.riskScore +
+      u.findingCounts.total * 8 +
+      Math.min(40, u.totalAdditions + u.totalDeletions)
+    );
+  };
+
+  return [...nonNoise].sort((a, b) => scoreUnit(b) - scoreUnit(a)).slice(0, MAX_SANDBOX_UNITS);
+}
+
+async function capturePageUrl(page: Page, targetUrl: string): Promise<Buffer> {
+  try {
+    await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 12000 });
+  } catch {
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 12000 });
+  }
+  await page.waitForTimeout(250);
+  return Buffer.from(await page.screenshot({ type: 'png', fullPage: false }));
+}
+
+async function captureHtmlContent(page: Page, html: string): Promise<Buffer> {
+  await page.setContent(html, { waitUntil: 'load', timeout: 10000 });
+  await page.waitForTimeout(80);
+  return Buffer.from(await page.screenshot({ type: 'png', fullPage: false }));
+}
+
+function summarizeReport(entries: VisualDiffEntry[]): VisualRegressionReport['summary'] {
+  let identical = 0;
+  let minorShift = 0;
+  let regressionAlerts = 0;
+  let maxDiffPercent = 0;
+
+  for (const entry of entries) {
+    if (entry.status === 'identical') identical++;
+    else if (entry.status === 'minor-shift') minorShift++;
+    else regressionAlerts++;
+    if (entry.diffPercent > maxDiffPercent) {
+      maxDiffPercent = entry.diffPercent;
+    }
+  }
+
+  return {
+    totalViews: entries.length,
+    identical,
+    minorShift,
+    regressionAlerts,
+    maxDiffPercent: Number(maxDiffPercent.toFixed(2)),
+  };
+}
+
+// ============================================================================
+// Main Exported Entrypoint
+// ============================================================================
+
+export async function runVisualRegressionDiff(
+  run: ReviewRun,
+  req?: VisualRegressionRequest,
+): Promise<VisualRegressionReport> {
+  const viewport = normalizeViewport(req?.viewport);
+  const theme: 'dark' | 'light' = req?.theme === 'light' ? 'light' : 'dark';
+  const executablePath = detectChromiumExecutable();
+
+  const hasBothUrls = isValidHttpUrl(req?.baseUrl) && isValidHttpUrl(req?.headUrl);
+  let useLiveMode = false;
+  if (hasBothUrls && req?.baseUrl && req?.headUrl) {
+    const [baseOk, headOk] = await Promise.all([
+      isUrlReachable(req.baseUrl.trim()),
+      isUrlReachable(req.headUrl.trim()),
+    ]);
+    useLiveMode = baseOk && headOk;
+  }
+
+  const entries: VisualDiffEntry[] = [];
+  let browser: Browser | undefined;
+
+  try {
+    browser = await chromium.launch({
+      executablePath,
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--font-render-hinting=none',
+      ],
+    });
+
+    const context = await browser.newContext({
+      viewport,
+      deviceScaleFactor: 1,
+      colorScheme: theme,
+      reducedMotion: 'reduce',
+    });
+
+    const page = await context.newPage();
+
+    if (useLiveMode && req?.baseUrl && req?.headUrl) {
+      const baseUrl = req.baseUrl.trim();
+      const headUrl = req.headUrl.trim();
+
+      const candidateRoutes =
+        req.routes && req.routes.length > 0
+          ? req.routes.map(normalizeRoutePath)
+          : selectTargetUiUnits(run).map(inferRouteFromUnit);
+
+      const routes = Array.from(
+        new Set(candidateRoutes.length > 0 ? candidateRoutes : ['/']),
+      ).slice(0, MAX_LIVE_ROUTES);
+
+      for (let i = 0; i < routes.length; i++) {
+        const routePath = routes[i];
+        const beforeUrl = joinBaseAndRoute(baseUrl, routePath);
+        const afterUrl = joinBaseAndRoute(headUrl, routePath);
+
+        const beforeBuf = await capturePageUrl(page, beforeUrl);
+        const afterBuf = await capturePageUrl(page, afterUrl);
+
+        entries.push(
+          computePixelDiffEntry({
+            id: `vdiff-live-${i + 1}-${crypto.randomUUID().slice(0, 8)}`,
+            label: routePath === '/' ? 'Home Route (/)' : `Route ${routePath}`,
+            routePath,
+            theme,
+            beforeBuf,
+            afterBuf,
+          }),
+        );
+      }
+
+      return {
+        id: `vreg-${crypto.randomUUID().slice(0, 12)}`,
+        runId: run.id,
+        generatedAt: new Date().toISOString(),
+        mode: 'live-url',
+        baseUrl,
+        headUrl,
+        entries,
+        summary: summarizeReport(entries),
+      };
+    }
+
+    // Mode B: Chromium Sandbox — render Before-PR vs After-PR component previews from actual PR diff
+    const targetUnits = selectTargetUiUnits(run, req?.routes);
+
+    if (targetUnits.length === 0) {
+      const fallbackUnit: AngularUnit = {
+        id: 'pr-overview',
+        name: run.pr.title || 'PR Overview',
+        basePath: run.repoName,
+        featureCluster: run.repoName || 'workspace',
+        kind: 'standalone',
+        riskTier: 'low',
+        riskScore: 10,
+        riskReasons: [],
+        files: [],
+        totalAdditions: run.summary.totalAdditions,
+        totalDeletions: run.summary.totalDeletions,
+        blastRadius: [],
+        findingCounts: { duplicate: 0, structure: 0, consistency: 0, ast: 0, ai: 0, total: 0 },
+      };
+      const emptySurface = extractSurfaceFromLines([], [], fallbackUnit.name);
+      const beforeHtml = buildSandboxHtml({
+        variant: 'before',
+        unit: fallbackUnit,
+        surface: emptySurface,
+        otherSurface: emptySurface,
+        isBrandNewUnit: false,
+        routePath: '/',
+        theme,
+        viewport,
+        unitFindings: [],
+      });
+      const afterHtml = buildSandboxHtml({
+        variant: 'after',
+        unit: fallbackUnit,
+        surface: emptySurface,
+        otherSurface: emptySurface,
+        isBrandNewUnit: false,
+        routePath: '/',
+        theme,
+        viewport,
+        unitFindings: [],
+      });
+      const beforeBuf = await captureHtmlContent(page, beforeHtml);
+      const afterBuf = await captureHtmlContent(page, afterHtml);
+      entries.push(
+        computePixelDiffEntry({
+          id: `vdiff-sandbox-1-${crypto.randomUUID().slice(0, 8)}`,
+          label: fallbackUnit.name,
+          routePath: '/',
+          theme,
+          beforeBuf,
+          afterBuf,
+        }),
+      );
+    } else {
+      for (let i = 0; i < targetUnits.length; i++) {
+        const unit = targetUnits[i];
+        const routePath = inferRouteFromUnit(unit);
+        const { before, after, isBrandNewUnit, primarySourceFile } =
+          extractBeforeAndAfterSurfaces(unit);
+        const unitFindings = run.findings.filter((f) => f.unitId === unit.id);
+
+        const beforeHtml = buildSandboxHtml({
+          variant: 'before',
+          unit,
+          surface: before,
+          otherSurface: after,
+          isBrandNewUnit,
+          routePath,
+          theme,
+          viewport,
+          unitFindings,
+        });
+        const afterHtml = buildSandboxHtml({
+          variant: 'after',
+          unit,
+          surface: after,
+          otherSurface: before,
+          isBrandNewUnit,
+          routePath,
+          theme,
+          viewport,
+          unitFindings,
+        });
+
+        const beforeBuf = await captureHtmlContent(page, beforeHtml);
+        const afterBuf = await captureHtmlContent(page, afterHtml);
+
+        entries.push(
+          computePixelDiffEntry({
+            id: `vdiff-sandbox-${i + 1}-${crypto.randomUUID().slice(0, 8)}`,
+            label: unit.name,
+            routePath,
+            theme,
+            beforeBuf,
+            afterBuf,
+            sourceFilePath: primarySourceFile,
+          }),
+        );
+      }
+    }
+
+    return {
+      id: `vreg-${crypto.randomUUID().slice(0, 12)}`,
+      runId: run.id,
+      generatedAt: new Date().toISOString(),
+      mode: 'chromium-sandbox',
+      entries,
+      summary: summarizeReport(entries),
+    };
+  } finally {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+  }
+}

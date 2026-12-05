@@ -2,25 +2,41 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDownLeft,
+  ArrowRight,
   ArrowUpRight,
   Check,
+  CheckCircle2,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   FileCode2,
   Filter,
   GitBranch,
+  GitCompareArrows,
+  ImageDown,
+  Info,
   Layers,
   Loader2,
   Maximize2,
   Network,
   Radio,
   RefreshCw,
+  Route,
+  Search,
+  ShieldCheck,
+  Workflow,
   X
 } from 'lucide-react';
 import type {
   AngularUnit,
+  ArchifyBeforeAfterItem,
+  ArchifyDiagramBundle,
+  ArchifyDiagramKind,
+  ArchifySequenceParticipant,
+  ArchifySequenceStep,
+  ArchifyValidationIssue,
   ArchitectureGraph,
   ArchitectureGraphEdge,
   ArchitectureGraphEdgeKind,
@@ -29,11 +45,13 @@ import type {
   ReviewRun,
   RiskTier
 } from '@prism/shared';
+import { apiClient } from '../api/client';
 import { fileBasename, inferUnitChapter, RISK_META } from '../utils/format';
 
 export interface ArchitectureGraphViewProps {
   run: ReviewRun;
   graph: ArchitectureGraph | null;
+  archifyBundle?: ArchifyDiagramBundle | null;
   loading?: boolean;
   error?: string | null;
   editorLabel?: string;
@@ -45,6 +63,8 @@ export interface ArchitectureGraphViewProps {
 }
 
 type GraphFilterMode = 'all' | 'risk-focus' | 'circular' | 'blast-radius' | 'cross-feature';
+type SequenceFilterMode = 'all' | 'issues' | 'http' | 'signal';
+type BeforeAfterFilterMode = 'all' | 'broken-external' | 'circular' | 'added' | 'modified' | 'removed';
 type ZoomMode = '70' | '100' | '125' | 'fit';
 
 interface LaneMeta {
@@ -133,7 +153,144 @@ const RISK_HEX: Record<RiskTier, string> = {
   noise: '#64748b'
 };
 
-// Layout geometry constants
+interface SequenceRoleMeta {
+  label: string;
+  accentHex: string;
+  tintHex: string;
+  pillClass: string;
+  order: number;
+}
+
+const SEQUENCE_ROLE_META: Record<ArchifySequenceParticipant['role'], SequenceRoleMeta> = {
+  route: {
+    label: 'Route',
+    accentHex: '#f59e0b',
+    tintHex: 'rgba(245, 158, 11, 0.14)',
+    pillClass: 'bg-amber-500/16 text-amber-700 dark:text-amber-300',
+    order: 0
+  },
+  ui: {
+    label: 'UI',
+    accentHex: '#10b981',
+    tintHex: 'rgba(16, 185, 129, 0.14)',
+    pillClass: 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300',
+    order: 1
+  },
+  service: {
+    label: 'Service',
+    accentHex: '#8b5cf6',
+    tintHex: 'rgba(139, 92, 246, 0.14)',
+    pillClass: 'bg-violet-500/16 text-violet-700 dark:text-violet-300',
+    order: 2
+  },
+  state: {
+    label: 'State',
+    accentHex: '#06b6d4',
+    tintHex: 'rgba(6, 182, 212, 0.14)',
+    pillClass: 'bg-cyan-500/16 text-cyan-700 dark:text-cyan-300',
+    order: 3
+  },
+  api: {
+    label: 'API',
+    accentHex: '#0ea5e9',
+    tintHex: 'rgba(14, 165, 233, 0.14)',
+    pillClass: 'bg-sky-500/16 text-sky-700 dark:text-sky-300',
+    order: 4
+  },
+  external: {
+    label: 'Ngoài PR',
+    accentHex: '#f43f5e',
+    tintHex: 'rgba(244, 63, 94, 0.16)',
+    pillClass: 'bg-rose-500/16 text-rose-700 dark:text-rose-300',
+    order: 5
+  }
+};
+
+const SEQUENCE_STEP_KIND_META: Record<
+  ArchifySequenceStep['kind'],
+  { label: string; colorHex: string; pillClass: string }
+> = {
+  call: {
+    label: 'Gọi hàm / Import',
+    colorHex: '#8b5cf6',
+    pillClass: 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+  },
+  http: {
+    label: 'HTTP / API',
+    colorHex: '#0ea5e9',
+    pillClass: 'bg-sky-500/16 text-sky-700 dark:text-sky-300'
+  },
+  signal: {
+    label: 'Signal / State',
+    colorHex: '#06b6d4',
+    pillClass: 'bg-cyan-500/16 text-cyan-700 dark:text-cyan-300'
+  },
+  broken: {
+    label: 'Vỡ biên dịch',
+    colorHex: '#f43f5e',
+    pillClass: 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
+  },
+  circular: {
+    label: 'Circular ↻',
+    colorHex: '#fb7185',
+    pillClass: 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
+  }
+};
+
+const BEFORE_AFTER_STATUS_META: Record<
+  ArchifyBeforeAfterItem['status'],
+  {
+    label: string;
+    pillClass: string;
+    afterPanelClass: string;
+    arrowClass: string;
+    accentHex: string;
+    order: number;
+  }
+> = {
+  'broken-external': {
+    label: 'Vỡ ngoài PR',
+    pillClass: 'bg-rose-500/18 text-rose-700 dark:text-rose-300',
+    afterPanelClass: 'bg-rose-500/12 text-[var(--text-primary)]',
+    arrowClass: 'bg-rose-500/18 text-rose-700 dark:text-rose-300',
+    accentHex: '#f43f5e',
+    order: 0
+  },
+  circular: {
+    label: 'Circular ↻',
+    pillClass: 'bg-rose-500/16 text-rose-700 dark:text-rose-300',
+    afterPanelClass: 'bg-rose-500/10 text-[var(--text-primary)]',
+    arrowClass: 'bg-rose-500/16 text-rose-700 dark:text-rose-300',
+    accentHex: '#fb7185',
+    order: 1
+  },
+  added: {
+    label: 'Thêm mới',
+    pillClass: 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300',
+    afterPanelClass: 'bg-emerald-500/10 text-[var(--text-primary)]',
+    arrowClass: 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300',
+    accentHex: '#10b981',
+    order: 2
+  },
+  modified: {
+    label: 'Sửa đổi',
+    pillClass: 'bg-amber-500/16 text-amber-700 dark:text-amber-300',
+    afterPanelClass: 'bg-violet-500/10 text-[var(--text-primary)]',
+    arrowClass: 'bg-violet-500/16 text-violet-700 dark:text-violet-300',
+    accentHex: '#8b5cf6',
+    order: 3
+  },
+  removed: {
+    label: 'Đã xóa',
+    pillClass: 'bg-slate-500/16 text-slate-700 dark:text-slate-300',
+    afterPanelClass: 'bg-slate-500/12 text-[var(--text-secondary)]',
+    arrowClass: 'bg-slate-500/16 text-slate-600 dark:text-slate-300',
+    accentHex: '#64748b',
+    order: 4
+  }
+};
+
+// Layout geometry constants (Architecture 6-swimlane SVG)
 const CANVAS_PAD_X = 24;
 const CANVAS_PAD_Y = 20;
 const LANE_W = 248;
@@ -145,6 +302,16 @@ const LANE_PAD_BOTTOM = 18;
 const NODE_W = 224;
 const NODE_H = 74;
 const NODE_GAP_Y = 14;
+
+// Sequence Diagram geometry constants
+const SEQ_PAD_X = 28;
+const SEQ_PAD_Y = 22;
+const SEQ_COL_W = 166;
+const SEQ_COL_GAP = 36;
+const SEQ_HEADER_H = 62;
+const SEQ_FIRST_STEP_Y = SEQ_PAD_Y + SEQ_HEADER_H + 46;
+const SEQ_STEP_H = 62;
+const SEQ_BOTTOM_PAD = 42;
 
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -158,6 +325,15 @@ function sanitizeMermaidId(raw: string): string {
 
 function escapeMermaidLabel(raw: string): string {
   return raw.replace(/"/g, "'").replace(/[\r\n]+/g, ' ');
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function normalizePosixPath(p: string): string {
@@ -189,6 +365,18 @@ function isSharedCluster(cluster: string): boolean {
     lower.startsWith('shared/') ||
     lower.startsWith('core/')
   );
+}
+
+function inferSequenceRole(node: ArchitectureGraphNode): ArchifySequenceParticipant['role'] {
+  if (node.isExternal || node.lane === 'external') return 'external';
+  const hint = `${node.label} ${node.sublabel} ${node.filePath}`.toLowerCase();
+  if (node.lane === 'routing-auth' || /route|guard|auth|interceptor/.test(hint)) return 'route';
+  if (node.lane === 'ui-components' || /component|modal|view|page|widget/.test(hint)) return 'ui';
+  if (/store|state|signal|reducer|selector|facade/.test(hint)) return 'state';
+  if (/http|client|api|endpoint|graphql|contract|dto|model/.test(hint) || node.lane === 'contracts') {
+    return 'api';
+  }
+  return 'service';
 }
 
 /**
@@ -299,7 +487,6 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
         null
       );
     }
-    // Alias imports like @app/..., @shared/...
     const cleaned = specifier
       .replace(/^@app\//, 'src/app/')
       .replace(/^@shared\//, 'src/app/shared/')
@@ -312,7 +499,6 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
       stemToNodeId.get(stripTsExt(`${norm}/index`));
     if (direct) return direct;
 
-    // Suffix match for monorepo/alias paths
     const stripped = stripTsExt(norm);
     for (const [stem, nid] of stemToNodeId.entries()) {
       if (stem.endsWith(`/${stripped}`) || stem === stripped) {
@@ -354,7 +540,6 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
     }
   }
 
-  // Also link in-PR blast radius callers
   const edges: ArchitectureGraphEdge[] = [];
   const edgeIds = new Set<string>();
 
@@ -380,7 +565,6 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
         continue;
       }
 
-      // External Blast Radius node
       const extNorm = normalizePosixPath(caller.filePath);
       const extId = `ext:${extNorm}`;
       let extNode = nodeMap.get(extId);
@@ -430,7 +614,6 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
     }
   }
 
-  // Convert directed PR imports into import / cross-feature / circular edges
   const handledCircularPairs = new Set<string>();
   for (const imp of directedImports.values()) {
     const reverseKey = `${imp.target}->${imp.source}`;
@@ -480,7 +663,6 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
   const blastRadiusEdgeCount = edges.filter((e) => e.kind === 'blast-radius').length;
   const crossFeatureEdgeCount = edges.filter((e) => e.kind === 'cross-feature').length;
 
-  // Build Mermaid LR export
   const mermaidLines: string[] = ['flowchart LR'];
   for (const laneId of LANE_ORDER) {
     const laneNodes = nodes.filter((n) => n.lane === laneId);
@@ -522,6 +704,327 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
       blastRadiusEdgeCount,
       crossFeatureEdgeCount,
       omittedPrUnits
+    }
+  };
+}
+
+/**
+ * Deterministic client-side fallback ArchifyDiagramBundle synthesizer so all 3 Archify Pro
+ * views (Architecture, Sequence, Before/After) and Layout Validation render immediately
+ * without flicker before/if the engine endpoint responds.
+ */
+export function buildFallbackArchifyBundle(
+  run: ReviewRun,
+  archGraph: ArchitectureGraph
+): ArchifyDiagramBundle {
+  // 1. Sequence Diagram IR
+  const degreeMap = new Map<string, number>();
+  for (const e of archGraph.edges) {
+    degreeMap.set(e.source, (degreeMap.get(e.source) ?? 0) + 1);
+    degreeMap.set(e.target, (degreeMap.get(e.target) ?? 0) + 1);
+  }
+
+  const topNodes = [...archGraph.nodes]
+    .sort((a, b) => {
+      const aPri =
+        a.compilerErrorCount * 50 +
+        (a.hasCircular ? 35 : 0) +
+        (a.isExternal ? 30 : 0) +
+        (degreeMap.get(a.id) ?? 0) * 12 +
+        a.riskScore;
+      const bPri =
+        b.compilerErrorCount * 50 +
+        (b.hasCircular ? 35 : 0) +
+        (b.isExternal ? 30 : 0) +
+        (degreeMap.get(b.id) ?? 0) * 12 +
+        b.riskScore;
+      return bPri - aPri;
+    })
+    .slice(0, 8);
+
+  const participants: ArchifySequenceParticipant[] = topNodes
+    .map((n) => ({
+      id: n.id,
+      label: n.label,
+      sublabel: n.sublabel,
+      role: inferSequenceRole(n),
+      filePath: n.filePath,
+      unitId: n.unitId,
+      riskTier: n.riskTier
+    }))
+    .sort(
+      (a, b) =>
+        SEQUENCE_ROLE_META[a.role].order - SEQUENCE_ROLE_META[b.role].order ||
+        a.label.localeCompare(b.label)
+    );
+
+  const participantIdSet = new Set(participants.map((p) => p.id));
+  const nodeById = new Map(archGraph.nodes.map((n) => [n.id, n]));
+
+  const steps: ArchifySequenceStep[] = [];
+  const orderedEdges = [...archGraph.edges]
+    .filter((e) => participantIdSet.has(e.source) && participantIdSet.has(e.target))
+    .sort((a, b) => {
+      const score = (e: ArchitectureGraphEdge) =>
+        e.kind === 'blast-radius' && e.diagnosticCode
+          ? 0
+          : e.kind === 'circular'
+            ? 1
+            : e.kind === 'blast-radius'
+              ? 2
+              : e.kind === 'cross-feature'
+                ? 3
+                : 4;
+      return score(a) - score(b);
+    });
+
+  orderedEdges.slice(0, 18).forEach((e, idx) => {
+    const srcNode = nodeById.get(e.source);
+    const tgtNode = nodeById.get(e.target);
+    const combinedHint = `${e.label ?? ''} ${srcNode?.label ?? ''} ${tgtNode?.label ?? ''}`.toLowerCase();
+
+    let kind: ArchifySequenceStep['kind'] = 'call';
+    if (e.kind === 'circular') {
+      kind = 'circular';
+    } else if (e.kind === 'blast-radius' && e.diagnosticCode) {
+      kind = 'broken';
+    } else if (/http|api|fetch|get|post|put|delete|client|endpoint/.test(combinedHint)) {
+      kind = 'http';
+    } else if (/signal|store|state|emit|subject|obs/.test(combinedHint)) {
+      kind = 'signal';
+    }
+
+    const stepLabel =
+      e.kind === 'circular'
+        ? 'Circular dependency ↻'
+        : e.label
+          ? e.label
+          : e.kind === 'blast-radius'
+            ? `Gọi tới ${tgtNode?.sampleSymbol || tgtNode?.label || 'caller ngoài PR'}`
+            : e.kind === 'cross-feature'
+              ? 'Import chéo feature'
+              : `uses ${tgtNode?.label ?? 'module'}`;
+
+    const detail =
+      kind === 'broken'
+        ? `Thay đổi tại ${srcNode?.label ?? 'PR'} làm vỡ biên dịch (${e.diagnosticCode}) ở file ngoài PR ${tgtNode?.filePath ?? ''}`
+        : kind === 'circular'
+          ? `Phụ thuộc vòng hai chiều giữa ${srcNode?.label ?? ''} và ${tgtNode?.label ?? ''}`
+          : `Luồng tương tác từ ${srcNode?.label ?? ''} sang ${tgtNode?.label ?? ''}`;
+
+    steps.push({
+      id: `seq-${idx + 1}-${e.id}`,
+      order: idx + 1,
+      fromId: e.source,
+      toId: e.target,
+      label: stepLabel,
+      detail,
+      kind,
+      filePath: tgtNode?.isExternal ? tgtNode.filePath : srcNode?.filePath,
+      line: tgtNode?.isExternal ? tgtNode.line : srcNode?.line,
+      diagnosticCode: e.diagnosticCode
+    });
+  });
+
+  const seqMermaid: string[] = ['sequenceDiagram'];
+  for (const p of participants) {
+    seqMermaid.push(
+      `  participant ${sanitizeMermaidId(p.id)} as "${escapeMermaidLabel(p.label)}"`
+    );
+  }
+  for (const s of steps) {
+    const f = sanitizeMermaidId(s.fromId);
+    const t = sanitizeMermaidId(s.toId);
+    const arrow =
+      s.kind === 'broken' ? '--x' : s.kind === 'circular' ? '-->>' : s.kind === 'signal' ? '-->' : '->>';
+    const lbl = s.diagnosticCode ? `[${s.diagnosticCode}] ${s.label}` : s.label;
+    seqMermaid.push(`  ${f}${arrow}${t}: ${escapeMermaidLabel(lbl)}`);
+  }
+
+  // 2. Before ↔ After IR
+  const beforeAfterItems: ArchifyBeforeAfterItem[] = [];
+  const unitById = new Map(run.units.map((u) => [u.id, u]));
+
+  for (const node of archGraph.nodes) {
+    if (node.isExternal) {
+      const brokenEdge = archGraph.edges.find(
+        (e) => e.target === node.id && e.kind === 'blast-radius'
+      );
+      const srcLabel = brokenEdge ? nodeById.get(brokenEdge.source)?.label : undefined;
+      beforeAfterItems.push({
+        id: `ba-${node.id}`,
+        label: node.label,
+        sublabel: node.sublabel,
+        status: 'broken-external',
+        chapter: 'external',
+        filePath: node.filePath,
+        beforeSummary: `Caller ngoài PR gọi ${node.sampleSymbol || srcLabel || 'symbol'} hoạt động bình thường trên ${run.pr.baseRef}.`,
+        afterSummary:
+          node.compilerErrorCount > 0
+            ? `Phát hiện ${node.compilerErrorCount} lỗi biên dịch${brokenEdge?.diagnosticCode ? ` (${brokenEdge.diagnosticCode})` : ''} tại dòng ${node.line ?? 1} do thay đổi trong ${srcLabel || 'PR'}.`
+            : `Chịu ảnh hưởng trực tiếp (Blast Radius) tại dòng ${node.line ?? 1} từ thay đổi của ${srcLabel || 'PR'}.`,
+        deltaLines: { added: 0, removed: 0 },
+        findingCount: node.compilerErrorCount,
+        isExternal: true
+      });
+      continue;
+    }
+
+    const unit = node.unitId ? unitById.get(node.unitId) : undefined;
+    const allAdded = Boolean(unit && unit.files.length > 0 && unit.files.every((f) => f.status === 'added'));
+    const allDeleted = Boolean(unit && unit.files.length > 0 && unit.files.every((f) => f.status === 'deleted'));
+
+    let status: ArchifyBeforeAfterItem['status'] = 'modified';
+    if (node.hasCircular) {
+      status = 'circular';
+    } else if (allAdded) {
+      status = 'added';
+    } else if (allDeleted) {
+      status = 'removed';
+    }
+
+    const addedLines = unit?.totalAdditions ?? 0;
+    const removedLines = unit?.totalDeletions ?? 0;
+
+    beforeAfterItems.push({
+      id: `ba-${node.id}`,
+      label: node.label,
+      sublabel: node.sublabel,
+      status,
+      chapter: node.lane,
+      filePath: node.filePath,
+      unitId: node.unitId,
+      beforeSummary: allAdded
+        ? `Chưa tồn tại trên nhánh ${run.pr.baseRef}.`
+        : `Module hiện hữu thuộc nhóm ${LANE_META[node.lane].shortTitle} (${node.fileCount} file) trên ${run.pr.baseRef}.`,
+      afterSummary: allDeleted
+        ? `Đã gỡ bỏ khỏi codebase (-${removedLines} dòng).`
+        : node.hasCircular
+          ? `Tạo vòng lặp phụ thuộc Circular (+${addedLines}/-${removedLines} dòng, ${node.findingCount} cảnh báo).`
+          : allAdded
+            ? `Thêm mới ${node.fileCount} file (+${addedLines} dòng)${node.findingCount > 0 ? `, ghi nhận ${node.findingCount} lưu ý review` : ''}.`
+            : `Cập nhật ${node.fileCount} file (+${addedLines}/-${removedLines} dòng)${node.findingCount > 0 ? `, ${node.findingCount} cảnh báo` : ''}${node.hasBlastRadius ? ', có Blast Radius ngoài PR' : ''}.`,
+      deltaLines: { added: addedLines, removed: removedLines },
+      findingCount: node.findingCount,
+      isExternal: false
+    });
+  }
+
+  beforeAfterItems.sort(
+    (a, b) =>
+      BEFORE_AFTER_STATUS_META[a.status].order - BEFORE_AFTER_STATUS_META[b.status].order ||
+      b.findingCount - a.findingCount ||
+      b.deltaLines.added + b.deltaLines.removed - (a.deltaLines.added + a.deltaLines.removed)
+  );
+
+  const baSummary = {
+    added: beforeAfterItems.filter((i) => i.status === 'added').length,
+    modified: beforeAfterItems.filter((i) => i.status === 'modified').length,
+    removed: beforeAfterItems.filter((i) => i.status === 'removed').length,
+    brokenExternal: beforeAfterItems.filter((i) => i.status === 'broken-external').length,
+    circularPairs: archGraph.stats.circularEdgeCount
+  };
+
+  const baMermaid: string[] = ['flowchart LR'];
+  baMermaid.push(`  subgraph before["Trước PR (${escapeMermaidLabel(run.pr.baseRef)})"]`);
+  for (const item of beforeAfterItems.slice(0, 12)) {
+    const id = `${sanitizeMermaidId(item.id)}_b`;
+    baMermaid.push(
+      `    ${id}["${escapeMermaidLabel(item.status === 'added' ? `(Chưa có) ${item.label}` : item.label)}"]`
+    );
+  }
+  baMermaid.push('  end');
+  baMermaid.push(`  subgraph after["Sau PR (${escapeMermaidLabel(run.pr.headRef)})"]`);
+  for (const item of beforeAfterItems.slice(0, 12)) {
+    const id = `${sanitizeMermaidId(item.id)}_a`;
+    const tag = BEFORE_AFTER_STATUS_META[item.status].label;
+    baMermaid.push(`    ${id}["${escapeMermaidLabel(`${item.label} [${tag}]`)}"]`);
+  }
+  baMermaid.push('  end');
+  for (const item of beforeAfterItems.slice(0, 12)) {
+    const bId = `${sanitizeMermaidId(item.id)}_b`;
+    const aId = `${sanitizeMermaidId(item.id)}_a`;
+    const arrow =
+      item.status === 'broken-external' || item.status === 'circular' ? '-.->|⚠|' : '-->';
+    baMermaid.push(`  ${bId} ${arrow} ${aId}`);
+  }
+
+  // 3. Deterministic Layout Validation
+  const laneIndexMap = new Map<ArchitectureGraphLane, number>(
+    LANE_ORDER.map((l, idx) => [l, idx])
+  );
+  let multiLaneSpanEdges = 0;
+  let longBlastPills = 0;
+  for (const e of archGraph.edges) {
+    const s = nodeById.get(e.source);
+    const t = nodeById.get(e.target);
+    if (!s || !t) continue;
+    const span = Math.abs((laneIndexMap.get(t.lane) ?? 0) - (laneIndexMap.get(s.lane) ?? 0));
+    if (span > 1) {
+      multiLaneSpanEdges++;
+      if (e.kind === 'blast-radius') longBlastPills++;
+    }
+  }
+
+  const edgeCrossingsEstimate = Math.max(
+    0,
+    Math.round(multiLaneSpanEdges * 0.65 + archGraph.stats.circularEdgeCount * 0.5)
+  );
+  const labelOverlapCount = 0;
+  const issues: ArchifyValidationIssue[] = [];
+
+  if (longBlastPills > 0) {
+    issues.push({
+      code: 'GUTTER_PILL_ROUTING',
+      severity: 'info',
+      message: `${longBlastPills} nhãn Blast Radius xuyên swimlane đã được định vị vào khe trống (gutter) trước node đích để không che thẻ.`,
+      resolvedByLayout: true
+    });
+  }
+  if (archGraph.stats.omittedPrUnits > 0) {
+    issues.push({
+      code: 'NODE_DENSITY_CAP',
+      severity: 'info',
+      message: `Đã tự động gộp ${archGraph.stats.omittedPrUnits} unit rủi ro thấp để giữ mật độ sơ đồ tối ưu.`,
+      resolvedByLayout: true
+    });
+  }
+  if (edgeCrossingsEstimate > 5) {
+    issues.push({
+      code: 'CROSS_LANE_DENSITY',
+      severity: 'warning',
+      message: `Có khoảng ${edgeCrossingsEstimate} giao cắt cạnh xuyên tầng — nên bật "Dò chuỗi đầy đủ" để soi từng tuyến.`,
+      resolvedByLayout: false
+    });
+  }
+
+  const score = Math.max(
+    68,
+    Math.min(100, 100 - Math.min(18, edgeCrossingsEstimate * 2) - labelOverlapCount * 6)
+  );
+
+  return {
+    generatedAt: archGraph.generatedAt,
+    runId: run.id,
+    prTitle: run.pr.title,
+    repoName: run.repoName,
+    architecture: archGraph,
+    sequence: {
+      participants,
+      steps,
+      mermaid: seqMermaid.join('\n')
+    },
+    beforeAfter: {
+      items: beforeAfterItems,
+      summary: baSummary,
+      mermaid: baMermaid.join('\n')
+    },
+    validation: {
+      valid: score >= 75,
+      score,
+      edgeCrossingsEstimate,
+      labelOverlapCount,
+      issues
     }
   };
 }
@@ -649,9 +1152,284 @@ function buildNodeBadges(node: ArchitectureGraphNode): NodeBadge[] {
   return fitted;
 }
 
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function resolveCssVariablesInSvg(svgEl: SVGSVGElement): {
+  markup: string;
+  width: number;
+  height: number;
+  isLight: boolean;
+} {
+  const rootEl = document.documentElement;
+  const isLight = rootEl.classList.contains('light');
+  const computed = window.getComputedStyle(rootEl);
+
+  const varCache: Record<string, string> = {
+    '--bg-canvas': computed.getPropertyValue('--bg-canvas').trim() || (isLight ? '#f1f3f8' : '#08090d'),
+    '--bg-elevated': computed.getPropertyValue('--bg-elevated').trim() || (isLight ? '#e7eaf2' : '#0e1017'),
+    '--bg-surface': computed.getPropertyValue('--bg-surface').trim() || (isLight ? '#ffffff' : '#151822'),
+    '--bg-surface-2': computed.getPropertyValue('--bg-surface-2').trim() || (isLight ? '#e4e8f2' : '#1d2130'),
+    '--text-primary': computed.getPropertyValue('--text-primary').trim() || (isLight ? '#0f172a' : '#f1f3f9'),
+    '--text-secondary': computed.getPropertyValue('--text-secondary').trim() || (isLight ? '#475569' : '#a1a8be'),
+    '--text-muted': computed.getPropertyValue('--text-muted').trim() || (isLight ? '#64748b' : '#8690a8'),
+    '--accent-prism': computed.getPropertyValue('--accent-prism').trim() || (isLight ? '#7c3aed' : '#8b5cf6'),
+    '--accent-cyan': computed.getPropertyValue('--accent-cyan').trim() || (isLight ? '#0891b2' : '#22d3ee')
+  };
+
+  const replaceVars = (val: string): string =>
+    val
+      .replace(/var\((--[a-zA-Z0-9-_]+)\)/g, (_, name: string) => {
+        if (varCache[name]) return varCache[name];
+        const live = computed.getPropertyValue(name).trim();
+        return live || varCache['--text-primary'];
+      })
+      .replace(/\bcurrentColor\b/g, varCache['--text-primary']);
+
+  const clone = svgEl.cloneNode(true) as SVGSVGElement;
+  const vb = svgEl.viewBox.baseVal;
+  const width = Math.max(320, Math.round(vb?.width || svgEl.getBoundingClientRect().width || 960));
+  const height = Math.max(240, Math.round(vb?.height || svgEl.getBoundingClientRect().height || 540));
+
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  clone.setAttribute('width', String(width));
+  clone.setAttribute('height', String(height));
+  clone.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  clone.style.color = varCache['--text-primary'];
+  clone.style.fontFamily =
+    "Inter, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif";
+
+  // Remove SMIL <animate> elements for static raster stability
+  clone.querySelectorAll('animate').forEach((anim) => anim.remove());
+
+  const allNodes = [clone, ...Array.from(clone.querySelectorAll('*'))];
+  for (const el of allNodes) {
+    for (const attr of Array.from(el.attributes)) {
+      if (attr.value.includes('var(') || attr.value.includes('currentColor')) {
+        el.setAttribute(attr.name, replaceVars(attr.value));
+      }
+    }
+  }
+
+  const serializer = new XMLSerializer();
+  return {
+    markup: serializer.serializeToString(clone),
+    width,
+    height,
+    isLight
+  };
+}
+
+function buildBeforeAfterShareSvg(
+  bundle: ArchifyDiagramBundle,
+  items: ArchifyBeforeAfterItem[],
+  isLight: boolean
+): { markup: string; width: number; height: number } {
+  const width = 1040;
+  const visible = items.slice(0, 10);
+  const rowH = 74;
+  const headerH = 128;
+  const height = headerH + Math.max(1, visible.length) * (rowH + 10) + 32;
+
+  const surface = isLight ? '#ffffff' : '#151822';
+  const elevated = isLight ? '#e7eaf2' : '#0e1017';
+  const textPrimary = isLight ? '#0f172a' : '#f1f3f9';
+  const textSecondary = isLight ? '#475569' : '#a1a8be';
+  const textMuted = isLight ? '#64748b' : '#8690a8';
+
+  const kpis = [
+    { label: `+${bundle.beforeAfter.summary.added} Thêm mới`, color: '#10b981', bg: 'rgba(16,185,129,0.14)' },
+    { label: `~${bundle.beforeAfter.summary.modified} Thay đổi`, color: '#8b5cf6', bg: 'rgba(139,92,246,0.14)' },
+    { label: `⚠ ${bundle.beforeAfter.summary.brokenExternal} Vỡ ngoài PR`, color: '#f43f5e', bg: 'rgba(244,63,94,0.16)' },
+    { label: `↻ ${bundle.beforeAfter.summary.circularPairs} Circular`, color: '#fb7185', bg: 'rgba(244,63,94,0.14)' }
+  ];
+
+  const kpiSvg = kpis
+    .map((k, i) => {
+      const x = 28 + i * 248;
+      return `
+        <rect x="${x}" y="68" width="234" height="40" rx="12" fill="${k.bg}" />
+        <text x="${x + 16}" y="93" font-size="13" font-weight="700" fill="${k.color}" font-family="JetBrains Mono, monospace">${escapeHtml(k.label)}</text>
+      `;
+    })
+    .join('');
+
+  const rowsSvg = visible
+    .map((item, idx) => {
+      const y = headerH + idx * (rowH + 10);
+      const meta = BEFORE_AFTER_STATUS_META[item.status];
+      const rightTint =
+        item.status === 'broken-external' || item.status === 'circular'
+          ? 'rgba(244,63,94,0.13)'
+          : item.status === 'added'
+            ? 'rgba(16,185,129,0.12)'
+            : 'rgba(139,92,246,0.12)';
+      return `
+        <g transform="translate(28, ${y})">
+          <rect x="0" y="0" width="984" height="${rowH}" rx="14" fill="${surface}" />
+          <rect x="14" y="12" width="110" height="20" rx="10" fill="${meta.accentHex}" fill-opacity="0.18" />
+          <text x="69" y="25.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="${meta.accentHex}">${escapeHtml(meta.label)}</text>
+          <text x="136" y="26" font-size="12.5" font-weight="700" fill="${textPrimary}">${escapeHtml(truncateText(item.label, 38))}</text>
+          <text x="970" y="25" text-anchor="end" font-size="11" font-weight="700" font-family="JetBrains Mono, monospace" fill="${textMuted}">+${item.deltaLines.added} / -${item.deltaLines.removed}</text>
+          <rect x="14" y="38" width="452" height="26" rx="8" fill="${elevated}" />
+          <text x="24" y="55" font-size="10.5" fill="${textSecondary}">Trước: ${escapeHtml(truncateText(item.beforeSummary, 58))}</text>
+          <text x="492" y="55" text-anchor="middle" font-size="13" font-weight="700" fill="${meta.accentHex}">→</text>
+          <rect x="518" y="38" width="452" height="26" rx="8" fill="${rightTint}" />
+          <text x="528" y="55" font-size="10.5" fill="${textPrimary}">Sau: ${escapeHtml(truncateText(item.afterSummary, 58))}</text>
+        </g>
+      `;
+    })
+    .join('');
+
+  const markup = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif;">
+    <text x="28" y="34" font-size="16" font-weight="700" fill="${textPrimary}">Trước ↔ Sau PR · ${escapeHtml(truncateText(bundle.prTitle, 64))}</text>
+    <text x="28" y="54" font-size="11.5" fill="${textMuted}">${escapeHtml(bundle.repoName)} · Archify Pro Quality ${bundle.validation.score}/100</text>
+    ${kpiSvg}
+    ${rowsSvg}
+  </svg>`;
+
+  return { markup, width, height };
+}
+
+function buildFallbackInteractiveHtml(
+  run: ReviewRun,
+  bundle: ArchifyDiagramBundle,
+  activeSvgMarkup: string | null
+): string {
+  const title = `PrismReview Archify Pro — ${run.pr.number ? `#${run.pr.number} ` : ''}${run.pr.title}`;
+  const isLight = typeof document !== 'undefined' && document.documentElement.classList.contains('light');
+  const bg = isLight ? '#f1f3f8' : '#08090d';
+  const surface = isLight ? '#ffffff' : '#151822';
+  const elevated = isLight ? '#e7eaf2' : '#0e1017';
+  const text = isLight ? '#0f172a' : '#f1f3f9';
+  const muted = isLight ? '#64748b' : '#8690a8';
+
+  const beforeAfterRows = bundle.beforeAfter.items
+    .map(
+      (item) => `
+      <div class="ba-card">
+        <div class="ba-head">
+          <span class="pill" style="background:${BEFORE_AFTER_STATUS_META[item.status].accentHex}28;color:${BEFORE_AFTER_STATUS_META[item.status].accentHex}">${escapeHtml(BEFORE_AFTER_STATUS_META[item.status].label)}</span>
+          <strong>${escapeHtml(item.label)}</strong>
+          <span class="mono muted">${escapeHtml(item.filePath)} (+${item.deltaLines.added}/-${item.deltaLines.removed})</span>
+        </div>
+        <div class="ba-grid">
+          <div class="ba-box"><em>Trước PR</em><p>${escapeHtml(item.beforeSummary)}</p></div>
+          <div class="ba-box after"><em>Sau PR</em><p>${escapeHtml(item.afterSummary)}</p></div>
+        </div>
+      </div>`
+    )
+    .join('\n');
+
+  const sequenceRows = bundle.sequence.steps
+    .map(
+      (s) => `
+      <tr>
+        <td class="mono">${s.order}</td>
+        <td>${escapeHtml(s.kind)}</td>
+        <td>${escapeHtml(s.label)}</td>
+        <td class="mono">${escapeHtml(s.diagnosticCode ?? '—')}</td>
+        <td>${escapeHtml(s.detail ?? '')}</td>
+      </tr>`
+    )
+    .join('\n');
+
+  return `<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(title)}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 28px; background: ${bg}; color: ${text}; font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; }
+    .wrap { max-width: 1220px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    .hero { background: ${surface}; border-radius: 18px; padding: 20px 24px; box-shadow: 0 12px 32px -12px rgba(0,0,0,0.35); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+    .tabs { display: inline-flex; gap: 6px; background: ${elevated}; padding: 6px; border-radius: 14px; }
+    .tab { cursor: pointer; padding: 8px 14px; border-radius: 10px; font-size: 13px; font-weight: 600; color: ${muted}; background: transparent; border: none; }
+    .tab.active { background: ${surface}; color: ${text}; box-shadow: 0 2px 8px rgba(0,0,0,0.15); }
+    .panel { display: none; background: ${surface}; border-radius: 18px; padding: 20px; box-shadow: 0 10px 28px -12px rgba(0,0,0,0.28); overflow: auto; }
+    .panel.active { display: block; }
+    .pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; }
+    .muted { color: ${muted}; }
+    .ba-card { background: ${elevated}; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    .ba-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+    .ba-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .ba-box { background: ${surface}; border-radius: 10px; padding: 10px 12px; font-size: 13px; }
+    .ba-box.after { background: rgba(139,92,246,0.12); }
+    .ba-box em { display: block; font-style: normal; font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: ${muted}; margin-bottom: 4px; }
+    .ba-box p { margin: 0; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 12px; }
+    tr:nth-child(even) { background: ${elevated}; }
+    pre { background: ${elevated}; padding: 14px; border-radius: 12px; overflow: auto; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <div>
+        <div class="mono muted">PrismReview · Archify Pro Studio</div>
+        <h1 style="margin:6px 0 4px;font-size:18px;">${escapeHtml(title)}</h1>
+        <div class="mono muted">${escapeHtml(run.repoName)} · ${escapeHtml(run.pr.headRef)} → ${escapeHtml(run.pr.baseRef)} · Archify Score ${bundle.validation.score}/100</div>
+      </div>
+      <div class="tabs">
+        <button class="tab active" onclick="showTab('arch', this)">Kiến trúc &amp; Blast Radius</button>
+        <button class="tab" onclick="showTab('seq', this)">Luồng Sequence (${bundle.sequence.steps.length})</button>
+        <button class="tab" onclick="showTab('ba', this)">Trước ↔ Sau PR (${bundle.beforeAfter.items.length})</button>
+        <button class="tab" onclick="showTab('mmd', this)">Mermaid Source</button>
+      </div>
+    </div>
+
+    <div id="tab-arch" class="panel active">
+      ${activeSvgMarkup ?? '<p class="muted">Xem Mermaid Source để nhúng sơ đồ kiến trúc.</p>'}
+    </div>
+
+    <div id="tab-seq" class="panel">
+      <table>
+        <thead><tr><th>#</th><th>Loại</th><th>Hành động</th><th>Chẩn đoán</th><th>Chi tiết</th></tr></thead>
+        <tbody>${sequenceRows || '<tr><td colspan="5" class="muted">Không có bước sequence.</td></tr>'}</tbody>
+      </table>
+    </div>
+
+    <div id="tab-ba" class="panel">
+      ${beforeAfterRows || '<p class="muted">Không có mục thay đổi.</p>'}
+    </div>
+
+    <div id="tab-mmd" class="panel">
+      <h3>Architecture Mermaid</h3>
+      <pre class="mono">${escapeHtml(bundle.architecture.mermaid)}</pre>
+      <h3>Sequence Mermaid</h3>
+      <pre class="mono">${escapeHtml(bundle.sequence.mermaid)}</pre>
+      <h3>Before vs After Mermaid</h3>
+      <pre class="mono">${escapeHtml(bundle.beforeAfter.mermaid)}</pre>
+    </div>
+  </div>
+  <script>
+    function showTab(id, btn) {
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.getElementById('tab-' + id).classList.add('active');
+      btn.classList.add('active');
+    }
+  </script>
+</body>
+</html>`;
+}
+
 export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   run,
   graph,
+  archifyBundle = null,
   loading = false,
   error = null,
   editorLabel,
@@ -661,16 +1439,48 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   onOpenInEditor,
   onCopyMermaid
 }) => {
+  // Archify Pro 3-Mode Diagram Switcher
+  const [activeMode, setActiveMode] = useState<ArchifyDiagramKind>('architecture');
+
+  // Architecture mode states
   const [filterMode, setFilterMode] = useState<GraphFilterMode>('all');
   const [zoomMode, setZoomMode] = useState<ZoomMode>('fit');
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [pathTracerEnabled, setPathTracerEnabled] = useState(false);
+
+  // Sequence mode states
+  const [seqFilterMode, setSeqFilterMode] = useState<SequenceFilterMode>('all');
+  const [seqZoomMode, setSeqZoomMode] = useState<ZoomMode>('fit');
+  const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
+  const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
+  const [selectedParticipantId, setSelectedParticipantId] = useState<string | null>(null);
+
+  // Before ↔ After mode states
+  const [beforeAfterFilter, setBeforeAfterFilter] = useState<BeforeAfterFilterMode>('all');
+
+  // Validation popover + Export feedback states
+  const [validationOpen, setValidationOpen] = useState(false);
   const [copiedMermaid, setCopiedMermaid] = useState(false);
+  const [exportingHtml, setExportingHtml] = useState(false);
+  const [exportedHtml, setExportedHtml] = useState(false);
+  const [exportingPng, setExportingPng] = useState(false);
+  const [exportedPng, setExportedPng] = useState(false);
+
+  // Viewport & drag-to-pan
   const [viewportWidth, setViewportWidth] = useState(960);
   const [isPanning, setIsPanning] = useState(false);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const archSvgRef = useRef<SVGSVGElement | null>(null);
+  const seqSvgRef = useRef<SVGSVGElement | null>(null);
+  const validationPopoverRef = useRef<HTMLDivElement | null>(null);
+
   const copyTimerRef = useRef<number | null>(null);
+  const htmlTimerRef = useRef<number | null>(null);
+  const pngTimerRef = useRef<number | null>(null);
+
   const panStateRef = useRef<{
     active: boolean;
     startX: number;
@@ -687,29 +1497,58 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     moved: false
   });
 
-  // Fallback graph synthesis when engine graph isn't present on legacy cached runs
+  // Fallback graph + Archify bundle synthesis (instant zero-flicker rendering)
   const fallbackGraph = useMemo(
-    () => (graph ? null : buildFallbackArchitectureGraph(run)),
-    [graph, run]
+    () => (graph || archifyBundle?.architecture ? null : buildFallbackArchitectureGraph(run)),
+    [graph, archifyBundle?.architecture, run]
   );
-  const effectiveGraph = graph ?? fallbackGraph;
+  const effectiveGraph = archifyBundle?.architecture ?? graph ?? fallbackGraph;
 
-  // Reset selection when run changes
+  const fallbackBundle = useMemo(
+    () =>
+      archifyBundle || !effectiveGraph
+        ? null
+        : buildFallbackArchifyBundle(run, effectiveGraph),
+    [archifyBundle, effectiveGraph, run]
+  );
+  const effectiveBundle = archifyBundle ?? fallbackBundle;
+
+  // Reset selections when run changes
   useEffect(() => {
     setSelectedNodeId(null);
     setHoveredNodeId(null);
+    setSelectedStepId(null);
+    setSelectedParticipantId(null);
+    setHoveredStepId(null);
+    setSearchQuery('');
+    setValidationOpen(false);
   }, [run.id]);
 
-  // Clean up Mermaid copy feedback timer on unmount
+  // Clean up feedback timers on unmount
   useEffect(() => {
     return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (htmlTimerRef.current !== null) window.clearTimeout(htmlTimerRef.current);
+      if (pngTimerRef.current !== null) window.clearTimeout(pngTimerRef.current);
     };
   }, []);
 
-  // Track viewport width for "Fit" zoom mode (re-attaches if canvas mounts after empty filter)
+  // Close validation popover on outside click
+  useEffect(() => {
+    if (!validationOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        validationPopoverRef.current &&
+        !validationPopoverRef.current.contains(e.target as Node)
+      ) {
+        setValidationOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [validationOpen]);
+
+  // Track viewport width for "Fit" zoom mode across architecture & sequence canvases
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -726,12 +1565,17 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     }
     window.addEventListener('resize', measure);
     return () => window.removeEventListener('resize', measure);
-  }, [filterMode, effectiveGraph]);
+  }, [filterMode, seqFilterMode, activeMode, effectiveGraph]);
 
-  // Compute filtered nodes & edges
+  // ---------------------------------------------------------------------------
+  // Mode 1: Architecture & Blast Radius Computation
+  // ---------------------------------------------------------------------------
   const { visibleNodes, visibleEdges } = useMemo(() => {
     if (!effectiveGraph) {
-      return { visibleNodes: [] as ArchitectureGraphNode[], visibleEdges: [] as ArchitectureGraphEdge[] };
+      return {
+        visibleNodes: [] as ArchitectureGraphNode[],
+        visibleEdges: [] as ArchitectureGraphEdge[]
+      };
     }
     const { nodes, edges } = effectiveGraph;
     if (filterMode === 'all') {
@@ -790,7 +1634,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       };
     }
 
-    // 'risk-focus': nodes with circular / blast-radius / cross-feature / critical findings / compiler errors + connected neighbors
+    // 'risk-focus'
     const seedIds = new Set<string>();
     for (const n of nodes) {
       if (
@@ -821,7 +1665,26 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     };
   }, [effectiveGraph, filterMode]);
 
-  // Compute swimlane layout & node coordinates
+  // Live node search matching
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const { searchMatchedNodes, searchMatchedNodeIds } = useMemo(() => {
+    if (!normalizedSearch) {
+      return {
+        searchMatchedNodes: [] as ArchitectureGraphNode[],
+        searchMatchedNodeIds: null as Set<string> | null
+      };
+    }
+    const matched = visibleNodes.filter((n) => {
+      const hay = `${n.label} ${n.sublabel} ${n.filePath} ${n.sampleSymbol ?? ''}`.toLowerCase();
+      return hay.includes(normalizedSearch);
+    });
+    return {
+      searchMatchedNodes: matched,
+      searchMatchedNodeIds: new Set(matched.map((n) => n.id))
+    };
+  }, [visibleNodes, normalizedSearch]);
+
+  // Compute 6-swimlane layout & node coordinates (preserving gutter TS2554 pill routing)
   const layout = useMemo(() => {
     const grouped = new Map<ArchitectureGraphLane, ArchitectureGraphNode[]>();
     for (const laneId of LANE_ORDER) {
@@ -845,7 +1708,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       return false;
     });
 
-    // Sort nodes within each lane: highest risk / compiler errors / circular / blast first
     let maxNodesInLane = 0;
     for (const laneId of activeLaneIds) {
       const list = grouped.get(laneId)!;
@@ -907,11 +1769,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       CANVAS_PAD_X * 2 +
         lanes.length * LANE_W +
         Math.max(0, lanes.length - 1) * LANE_GAP +
-        36 // extra right breathing space for same-lane curved loops
+        36
     );
     const totalHeight = CANVAS_PAD_Y * 2 + laneHeight;
 
-    // Route edges with smooth cubic Bézier geometry
     const pairCounts = new Map<string, number>();
     const pairSeen = new Map<string, number>();
     for (const e of visibleEdges) {
@@ -946,7 +1807,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       let y2: number;
 
       if (src.laneIndex === tgt.laneIndex) {
-        // Same-lane smooth loop on right side of cards
         x1 = src.x + NODE_W;
         y1 = src.y + NODE_H / 2 + spreadOffset;
         x2 = tgt.x + NODE_W;
@@ -958,7 +1818,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         cx2 = x2 + bulge;
         cy2 = y2;
       } else if (src.laneIndex < tgt.laneIndex) {
-        // Left-to-right flow
         x1 = src.x + NODE_W;
         y1 = src.y + NODE_H / 2 + spreadOffset;
         x2 = tgt.x;
@@ -971,7 +1830,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         cx2 = x2 - dx;
         cy2 = y2 + arcLift;
       } else {
-        // Right-to-left (backward / cycle)
         x1 = src.x;
         y1 = src.y + NODE_H / 2 + spreadOffset;
         x2 = tgt.x + NODE_W;
@@ -1032,27 +1890,103 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     };
   }, [visibleNodes, visibleEdges, filterMode, effectiveGraph?.stats.externalImpactCount]);
 
-  // Spotlight upstream/downstream chain for hovered or selected node
+  // Spotlight 1-hop OR Full End-to-End BFS Path Tracer
   const focusNodeId = hoveredNodeId ?? selectedNodeId;
 
-  const { focusedNodeIds, focusedEdgeIds } = useMemo(() => {
+  const { focusedNodeIds, focusedEdgeIds, tracedUpstreamCount, tracedDownstreamCount } = useMemo(() => {
     if (!focusNodeId) {
-      return { focusedNodeIds: null as Set<string> | null, focusedEdgeIds: null as Set<string> | null };
+      return {
+        focusedNodeIds: null as Set<string> | null,
+        focusedEdgeIds: null as Set<string> | null,
+        tracedUpstreamCount: 0,
+        tracedDownstreamCount: 0
+      };
     }
+
     const nIds = new Set<string>([focusNodeId]);
     const eIds = new Set<string>();
+
+    if (!pathTracerEnabled) {
+      let up = 0;
+      let down = 0;
+      for (const item of layout.routedEdges) {
+        const { edge } = item;
+        if (edge.source === focusNodeId || edge.target === focusNodeId) {
+          eIds.add(edge.id);
+          if (edge.target === focusNodeId && edge.source !== focusNodeId) up++;
+          if (edge.source === focusNodeId && edge.target !== focusNodeId) down++;
+          nIds.add(edge.source);
+          nIds.add(edge.target);
+        }
+      }
+      return {
+        focusedNodeIds: nIds,
+        focusedEdgeIds: eIds,
+        tracedUpstreamCount: up,
+        tracedDownstreamCount: down
+      };
+    }
+
+    // Full directed BFS upstream + downstream
+    const outAdj = new Map<string, Array<{ next: string; edgeId: string }>>();
+    const inAdj = new Map<string, Array<{ prev: string; edgeId: string }>>();
+
+    const addEdge = (src: string, tgt: string, edgeId: string) => {
+      const outList = outAdj.get(src) ?? [];
+      outList.push({ next: tgt, edgeId });
+      outAdj.set(src, outList);
+
+      const inList = inAdj.get(tgt) ?? [];
+      inList.push({ prev: src, edgeId });
+      inAdj.set(tgt, inList);
+    };
+
     for (const item of layout.routedEdges) {
       const { edge } = item;
-      if (edge.source === focusNodeId || edge.target === focusNodeId) {
-        eIds.add(edge.id);
-        nIds.add(edge.source);
-        nIds.add(edge.target);
+      addEdge(edge.source, edge.target, edge.id);
+      if (edge.bidirectional) {
+        addEdge(edge.target, edge.source, edge.id);
       }
     }
-    return { focusedNodeIds: nIds, focusedEdgeIds: eIds };
-  }, [focusNodeId, layout.routedEdges]);
 
-  // Selected node details + incoming/outgoing connections
+    // Upstream BFS
+    const visitedUp = new Set<string>([focusNodeId]);
+    const upQueue: string[] = [focusNodeId];
+    while (upQueue.length > 0) {
+      const curr = upQueue.shift()!;
+      for (const entry of inAdj.get(curr) ?? []) {
+        eIds.add(entry.edgeId);
+        nIds.add(entry.prev);
+        if (!visitedUp.has(entry.prev)) {
+          visitedUp.add(entry.prev);
+          upQueue.push(entry.prev);
+        }
+      }
+    }
+
+    // Downstream BFS
+    const visitedDown = new Set<string>([focusNodeId]);
+    const downQueue: string[] = [focusNodeId];
+    while (downQueue.length > 0) {
+      const curr = downQueue.shift()!;
+      for (const entry of outAdj.get(curr) ?? []) {
+        eIds.add(entry.edgeId);
+        nIds.add(entry.next);
+        if (!visitedDown.has(entry.next)) {
+          visitedDown.add(entry.next);
+          downQueue.push(entry.next);
+        }
+      }
+    }
+
+    return {
+      focusedNodeIds: nIds,
+      focusedEdgeIds: eIds,
+      tracedUpstreamCount: Math.max(0, visitedUp.size - 1),
+      tracedDownstreamCount: Math.max(0, visitedDown.size - 1)
+    };
+  }, [focusNodeId, layout.routedEdges, pathTracerEnabled]);
+
   const selectedNodeDetails = useMemo(() => {
     if (!selectedNodeId || !effectiveGraph) return null;
     const node = effectiveGraph.nodes.find((n) => n.id === selectedNodeId);
@@ -1082,7 +2016,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     return { node, incoming, outgoing };
   }, [selectedNodeId, effectiveGraph]);
 
-  // Effective scale factor
   const zoomScale = useMemo(() => {
     if (zoomMode === '70') return 0.7;
     if (zoomMode === '100') return 1;
@@ -1091,7 +2024,122 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     return Math.min(1.06, Math.max(0.55, available / layout.totalWidth));
   }, [zoomMode, viewportWidth, layout.totalWidth]);
 
-  // Drag-to-pan handlers on canvas background
+  // ---------------------------------------------------------------------------
+  // Mode 2: Sequence Diagram Layout & Filtering
+  // ---------------------------------------------------------------------------
+  const sequenceData = useMemo(() => {
+    const rawParticipants = effectiveBundle?.sequence.participants ?? [];
+    const rawSteps = effectiveBundle?.sequence.steps ?? [];
+
+    const filteredSteps = rawSteps.filter((s) => {
+      if (seqFilterMode === 'all') return true;
+      if (seqFilterMode === 'issues') return s.kind === 'broken' || s.kind === 'circular';
+      if (seqFilterMode === 'http') return s.kind === 'http';
+      if (seqFilterMode === 'signal') return s.kind === 'signal';
+      return true;
+    });
+
+    const participantById = new Map(rawParticipants.map((p) => [p.id, p]));
+    const activeIds = new Set<string>();
+    if (seqFilterMode === 'all') {
+      rawParticipants.forEach((p) => activeIds.add(p.id));
+    } else {
+      filteredSteps.forEach((s) => {
+        activeIds.add(s.fromId);
+        activeIds.add(s.toId);
+      });
+    }
+
+    const participants = rawParticipants.filter((p) => activeIds.has(p.id));
+    const colPositions = new Map<string, { x: number; cx: number; index: number }>();
+    participants.forEach((p, idx) => {
+      const x = SEQ_PAD_X + idx * (SEQ_COL_W + SEQ_COL_GAP);
+      colPositions.set(p.id, { x, cx: x + SEQ_COL_W / 2, index: idx });
+    });
+
+    const validSteps = filteredSteps.filter(
+      (s) => colPositions.has(s.fromId) && colPositions.has(s.toId)
+    );
+
+    const totalWidth = Math.max(
+      620,
+      SEQ_PAD_X * 2 +
+        participants.length * SEQ_COL_W +
+        Math.max(0, participants.length - 1) * SEQ_COL_GAP +
+        36
+    );
+    const totalHeight = Math.max(
+      320,
+      SEQ_FIRST_STEP_Y + Math.max(1, validSteps.length) * SEQ_STEP_H + SEQ_BOTTOM_PAD
+    );
+
+    const brokenCount = rawSteps.filter((s) => s.kind === 'broken').length;
+    const circularCountSeq = rawSteps.filter((s) => s.kind === 'circular').length;
+    const httpCount = rawSteps.filter((s) => s.kind === 'http').length;
+    const signalCount = rawSteps.filter((s) => s.kind === 'signal').length;
+
+    return {
+      participants,
+      participantById,
+      colPositions,
+      steps: validSteps,
+      allStepCount: rawSteps.length,
+      brokenCount,
+      circularCount: circularCountSeq,
+      httpCount,
+      signalCount,
+      totalWidth,
+      totalHeight
+    };
+  }, [effectiveBundle?.sequence, seqFilterMode]);
+
+  const seqZoomScale = useMemo(() => {
+    if (seqZoomMode === '70') return 0.7;
+    if (seqZoomMode === '100') return 1;
+    if (seqZoomMode === '125') return 1.25;
+    const available = Math.max(360, viewportWidth - 20);
+    return Math.min(1.06, Math.max(0.58, available / sequenceData.totalWidth));
+  }, [seqZoomMode, viewportWidth, sequenceData.totalWidth]);
+
+  const selectedSequenceStep = useMemo(() => {
+    if (!selectedStepId) return null;
+    const step = sequenceData.steps.find((s) => s.id === selectedStepId);
+    if (!step) return null;
+    return {
+      step,
+      from: sequenceData.participantById.get(step.fromId) ?? null,
+      to: sequenceData.participantById.get(step.toId) ?? null
+    };
+  }, [selectedStepId, sequenceData]);
+
+  const selectedSequenceParticipant = useMemo(() => {
+    if (!selectedParticipantId) return null;
+    const participant = sequenceData.participantById.get(selectedParticipantId);
+    if (!participant) return null;
+    const relatedSteps = sequenceData.steps.filter(
+      (s) => s.fromId === participant.id || s.toId === participant.id
+    );
+    return { participant, relatedSteps };
+  }, [selectedParticipantId, sequenceData]);
+
+  // ---------------------------------------------------------------------------
+  // Mode 3: Before ↔ After Diff Filtering
+  // ---------------------------------------------------------------------------
+  const beforeAfterItems = useMemo(() => {
+    const all = effectiveBundle?.beforeAfter.items ?? [];
+    return all.filter((item) => {
+      if (beforeAfterFilter !== 'all' && item.status !== beforeAfterFilter) return false;
+      if (normalizedSearch) {
+        const hay = `${item.label} ${item.sublabel} ${item.filePath} ${item.beforeSummary} ${item.afterSummary}`.toLowerCase();
+        return hay.includes(normalizedSearch);
+      }
+      return true;
+    });
+  }, [effectiveBundle?.beforeAfter.items, beforeAfterFilter, normalizedSearch]);
+
+  // ---------------------------------------------------------------------------
+  // Canvas Panning & Interactions
+  // ---------------------------------------------------------------------------
   const handleCanvasMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | SVGElement;
@@ -1130,6 +2178,34 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     }
   }, []);
 
+  const scrollNodeIntoView = useCallback(
+    (nodeId: string) => {
+      const pos = layout.nodePosMap.get(nodeId);
+      const container = scrollContainerRef.current;
+      if (!pos || !container) return;
+      const targetX = Math.max(0, (pos.x + NODE_W / 2) * zoomScale - container.clientWidth / 2);
+      const targetY = Math.max(0, (pos.y + NODE_H / 2) * zoomScale - container.clientHeight / 2);
+      container.scrollTo({ left: targetX, top: targetY, behavior: 'smooth' });
+    },
+    [layout.nodePosMap, zoomScale]
+  );
+
+  const handleSearchKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === 'Escape') {
+        setSearchQuery('');
+        return;
+      }
+      if (e.key === 'Enter' && activeMode === 'architecture' && searchMatchedNodes.length > 0) {
+        e.preventDefault();
+        const first = searchMatchedNodes[0];
+        setSelectedNodeId(first.id);
+        scrollNodeIntoView(first.id);
+      }
+    },
+    [activeMode, searchMatchedNodes, scrollNodeIntoView]
+  );
+
   const handleNodeDoubleClick = useCallback(
     (node: ArchitectureGraphNode) => {
       if (node.isExternal) {
@@ -1156,14 +2232,56 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     [onJumpToFile, onOpenInEditor, onPeekExternalFile, onSelectUnit]
   );
 
+  const handleOpenEntity = useCallback(
+    (opts: {
+      filePath?: string;
+      unitId?: string;
+      line?: number;
+      label: string;
+      isExternal?: boolean;
+      subtitle?: string;
+    }) => {
+      if (opts.isExternal && opts.filePath) {
+        if (onPeekExternalFile) {
+          onPeekExternalFile(
+            opts.filePath,
+            opts.line ?? 1,
+            opts.label,
+            opts.subtitle ?? 'File ngoài PR bị ảnh hưởng'
+          );
+          return;
+        }
+        if (onOpenInEditor) {
+          onOpenInEditor(opts.filePath, opts.line ?? 1);
+          return;
+        }
+      }
+      if (opts.unitId) {
+        onSelectUnit(opts.unitId);
+      } else if (opts.filePath) {
+        onJumpToFile(opts.filePath);
+      }
+    },
+    [onJumpToFile, onOpenInEditor, onPeekExternalFile, onSelectUnit]
+  );
+
+  // ---------------------------------------------------------------------------
+  // Export Actions: Copy Mermaid, Xuất HTML, Tải PNG
+  // ---------------------------------------------------------------------------
+  const activeMermaid = useMemo(() => {
+    if (!effectiveBundle) return effectiveGraph?.mermaid ?? '';
+    if (activeMode === 'sequence') return effectiveBundle.sequence.mermaid;
+    if (activeMode === 'before-after') return effectiveBundle.beforeAfter.mermaid;
+    return effectiveBundle.architecture.mermaid;
+  }, [activeMode, effectiveBundle, effectiveGraph?.mermaid]);
+
   const handleCopyMermaid = useCallback(async () => {
-    if (!effectiveGraph?.mermaid) return;
+    if (!activeMermaid) return;
     try {
-      await navigator.clipboard.writeText(effectiveGraph.mermaid);
+      await navigator.clipboard.writeText(activeMermaid);
     } catch {
-      // Fallback copy via temporary textarea if clipboard API is restricted
       const ta = document.createElement('textarea');
-      ta.value = effectiveGraph.mermaid;
+      ta.value = activeMermaid;
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
@@ -1171,22 +2289,168 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       document.execCommand('copy');
       document.body.removeChild(ta);
     }
-    onCopyMermaid?.(effectiveGraph.mermaid);
+    onCopyMermaid?.(activeMermaid);
     setCopiedMermaid(true);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => {
       copyTimerRef.current = null;
       setCopiedMermaid(false);
     }, 2200);
-  }, [effectiveGraph?.mermaid, onCopyMermaid]);
+  }, [activeMermaid, onCopyMermaid]);
+
+  const handleExportHtml = useCallback(async () => {
+    if (!effectiveBundle || exportingHtml) return;
+    setExportingHtml(true);
+    try {
+      let htmlContent: string | null = null;
+      let filename = `archify-${(run.repoName || 'prism').replace(/[^a-zA-Z0-9-_]/g, '_')}-${run.pr.number ? `pr-${run.pr.number}` : run.id.slice(0, 8)}.html`;
+
+      try {
+        const res = await apiClient.exportArchifyHtml(run.id);
+        if (res?.html) {
+          htmlContent = res.html;
+          if (res.filename) filename = res.filename;
+        }
+      } catch {
+        // Fallback to deterministic client-side interactive HTML export
+      }
+
+      if (!htmlContent) {
+        const activeSvg =
+          activeMode === 'sequence'
+            ? seqSvgRef.current
+            : activeMode === 'architecture'
+              ? archSvgRef.current
+              : null;
+        const resolvedSvg = activeSvg ? resolveCssVariablesInSvg(activeSvg).markup : null;
+        htmlContent = buildFallbackInteractiveHtml(run, effectiveBundle, resolvedSvg);
+      }
+
+      const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+      triggerBlobDownload(blob, filename);
+
+      setExportedHtml(true);
+      if (htmlTimerRef.current !== null) window.clearTimeout(htmlTimerRef.current);
+      htmlTimerRef.current = window.setTimeout(() => {
+        htmlTimerRef.current = null;
+        setExportedHtml(false);
+      }, 2400);
+    } finally {
+      setExportingHtml(false);
+    }
+  }, [activeMode, effectiveBundle, exportingHtml, run]);
+
+  const handleExportPng = useCallback(async () => {
+    if (!effectiveBundle || exportingPng) return;
+    setExportingPng(true);
+    try {
+      const isLight = document.documentElement.classList.contains('light');
+      const backdropHex = isLight ? '#f8fafc' : '#0c0e14';
+      const footerTextHex = isLight ? '#475569' : '#94a3b8';
+
+      let svgMarkup: string;
+      let svgW: number;
+      let svgH: number;
+
+      if (activeMode === 'architecture' && archSvgRef.current) {
+        const resolved = resolveCssVariablesInSvg(archSvgRef.current);
+        svgMarkup = resolved.markup;
+        svgW = resolved.width;
+        svgH = resolved.height;
+      } else if (activeMode === 'sequence' && seqSvgRef.current) {
+        const resolved = resolveCssVariablesInSvg(seqSvgRef.current);
+        svgMarkup = resolved.markup;
+        svgW = resolved.width;
+        svgH = resolved.height;
+      } else {
+        const card = buildBeforeAfterShareSvg(effectiveBundle, beforeAfterItems, isLight);
+        svgMarkup = card.markup;
+        svgW = card.width;
+        svgH = card.height;
+      }
+
+      const pad = 28;
+      const footerH = 32;
+      const totalW = svgW + pad * 2;
+      const totalH = svgH + pad * 2 + footerH;
+      const dpr = 2;
+
+      const svgDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+      await new Promise<void>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = totalW * dpr;
+          canvas.height = totalH * dpr;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas context unavailable'));
+            return;
+          }
+          ctx.scale(dpr, dpr);
+          ctx.fillStyle = backdropHex;
+          ctx.fillRect(0, 0, totalW, totalH);
+          ctx.drawImage(img, pad, pad, svgW, svgH);
+
+          // Crisp share-card attribution footer
+          ctx.fillStyle = footerTextHex;
+          ctx.font = '600 11px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+          const modeTitle =
+            activeMode === 'architecture'
+              ? 'Kiến trúc & Blast Radius'
+              : activeMode === 'sequence'
+                ? 'Luồng Sequence'
+                : 'Trước ↔ Sau PR';
+          ctx.fillText(
+            `PrismReview · Archify Pro Studio · ${modeTitle} · ${run.pr.number ? `PR #${run.pr.number}` : run.repoName}`,
+            pad,
+            totalH - 14
+          );
+          ctx.textAlign = 'right';
+          ctx.fillText(
+            `Archify Score ${effectiveBundle.validation.score}/100`,
+            totalW - pad,
+            totalH - 14
+          );
+
+          const filename = `archify-${activeMode}-${(run.repoName || 'prism').replace(/[^a-zA-Z0-9-_]/g, '_')}-${run.pr.number ? `pr-${run.pr.number}` : run.id.slice(0, 8)}.png`;
+
+          canvas.toBlob((blob) => {
+            if (blob) {
+              triggerBlobDownload(blob, filename);
+              resolve();
+            } else {
+              const a = document.createElement('a');
+              a.href = canvas.toDataURL('image/png');
+              a.download = filename;
+              a.click();
+              resolve();
+            }
+          }, 'image/png');
+        };
+        img.onerror = () => reject(new Error('Không thể render SVG sang PNG'));
+        img.src = svgDataUrl;
+      });
+
+      setExportedPng(true);
+      if (pngTimerRef.current !== null) window.clearTimeout(pngTimerRef.current);
+      pngTimerRef.current = window.setTimeout(() => {
+        pngTimerRef.current = null;
+        setExportedPng(false);
+      }, 2400);
+    } catch {
+      // Silently ignore if browser blocks rasterization
+    } finally {
+      setExportingPng(false);
+    }
+  }, [activeMode, beforeAfterItems, effectiveBundle, exportingPng, run]);
 
   const stats = effectiveGraph?.stats;
   const circularCount = stats?.circularEdgeCount ?? 0;
   const blastCount = Math.max(stats?.blastRadiusEdgeCount ?? 0, stats?.externalImpactCount ?? 0);
   const crossCount = stats?.crossFeatureEdgeCount ?? 0;
   const hasExternalImpacts = (stats?.externalImpactCount ?? 0) > 0;
+  const validation = effectiveBundle?.validation ?? null;
 
   // Loading state (only if no fallback graph available yet)
   if (loading && !effectiveGraph) {
@@ -1196,10 +2460,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
           <Loader2 className="h-5 w-5 animate-spin" />
         </div>
         <div className="text-xs font-semibold text-[var(--text-primary)]">
-          Đang phân tích đồ thị kiến trúc &amp; Blast Radius...
+          Đang phân tích Archify Pro Multi-Diagram...
         </div>
         <p className="max-w-sm text-[11px] text-[var(--text-muted)]">
-          Đang dựng 6 swimlane phụ thuộc, phát hiện vòng lặp Circular và các file ngoài PR bị ảnh hưởng.
+          Đang dựng 6 swimlane phụ thuộc, luồng Sequence tương tác và đối chiếu Trước ↔ Sau PR.
         </p>
       </div>
     );
@@ -1216,6 +2480,32 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       </div>
     );
   }
+
+  const modeButtons: Array<{
+    id: ArchifyDiagramKind;
+    label: string;
+    icon: React.ReactNode;
+    count: number;
+  }> = [
+    {
+      id: 'architecture',
+      label: 'Kiến trúc & Blast Radius',
+      icon: <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />,
+      count: stats?.totalNodes ?? 0
+    },
+    {
+      id: 'sequence',
+      label: 'Luồng Sequence',
+      icon: <Workflow className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />,
+      count: sequenceData.allStepCount
+    },
+    {
+      id: 'before-after',
+      label: 'Trước ↔ Sau PR',
+      icon: <GitCompareArrows className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />,
+      count: effectiveBundle?.beforeAfter.items.length ?? 0
+    }
+  ];
 
   const filterButtons: Array<{
     id: GraphFilterMode;
@@ -1258,75 +2548,212 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const scaledW = Math.round(layout.totalWidth * zoomScale);
   const scaledH = Math.round(layout.totalHeight * zoomScale);
 
+  const seqScaledW = Math.round(sequenceData.totalWidth * seqZoomScale);
+  const seqScaledH = Math.round(sequenceData.totalHeight * seqZoomScale);
+
+  const baSummary = effectiveBundle?.beforeAfter.summary ?? {
+    added: 0,
+    modified: 0,
+    removed: 0,
+    brokenExternal: 0,
+    circularPairs: 0
+  };
+
   return (
     <div className="flex flex-col gap-3">
-      {/* Row 1: Filter Segmented Pills + Zoom + Copy Mermaid */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
-          {filterButtons.map((btn) => {
-            const active = filterMode === btn.id;
+      {/* Archify Pro Studio Top Bar: 3-Mode Diagram Switcher + Quality Badge + Export Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-elevated)]/80 p-2">
+        {/* 3-Mode Segmented Pills */}
+        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
+          {modeButtons.map((m) => {
+            const active = activeMode === m.id;
             return (
               <button
-                key={btn.id}
+                key={m.id}
                 type="button"
-                onClick={() => setFilterMode(btn.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                onClick={() => setActiveMode(m.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11.5px] font-semibold transition-all ${
                   active
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <span>{btn.label}</span>
-                {btn.count !== undefined && (
-                  <span
-                    className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
-                      btn.accentPill ??
-                      (active
-                        ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
-                        : 'bg-[var(--bg-surface)]/70 text-[var(--text-muted)]')
-                    }`}
-                  >
-                    {btn.count}
-                  </span>
-                )}
+                {m.icon}
+                <span>{m.label}</span>
+                <span
+                  className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
+                    active
+                      ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                      : 'bg-[var(--bg-surface)]/70 text-[var(--text-muted)]'
+                  }`}
+                >
+                  {m.count}
+                </span>
               </button>
             );
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Zoom segmented control */}
-          <div className="inline-flex items-center gap-0.5 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
-            {zoomButtons.map((zb) => {
-              const active = zoomMode === zb.id;
-              return (
-                <button
-                  key={zb.id}
-                  type="button"
-                  onClick={() => setZoomMode(zb.id)}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[10.5px] font-semibold transition-all tabular-nums ${
-                    active
-                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {zb.id === 'fit' && <Maximize2 className="h-2.5 w-2.5" />}
-                  {zb.label}
-                </button>
-              );
-            })}
-          </div>
+        {/* Right Side: Archify Layout Quality Badge + 1-Click Export Toolbar */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Archify Layout Validator Quality Pill & Popover */}
+          {validation && (
+            <div ref={validationPopoverRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setValidationOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-mono text-[11px] font-bold transition-all tabular-nums ${
+                  validation.score >= 80
+                    ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
+                    : 'bg-amber-500/16 text-amber-700 hover:bg-amber-500/24 dark:text-amber-300'
+                }`}
+                title="Xem báo cáo kiểm định bố cục Archify"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>✓ Archify {validation.score}/100</span>
+              </button>
 
-          {/* Copy Mermaid CTA */}
+              {validationOpen && (
+                <div className="prism-modal animate-fade-slide-up absolute right-0 top-full z-30 mt-2 w-80 rounded-2xl p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                      <ShieldCheck
+                        className={`h-4 w-4 ${
+                          validation.score >= 80
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      />
+                      <span>Archify Layout Validator</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setValidationOpen(false)}
+                      className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Deterministic Metrics */}
+                  <div className="mt-2.5 grid grid-cols-2 gap-2">
+                    <div className="rounded-xl bg-[var(--bg-surface)]/85 px-2.5 py-2">
+                      <div className="text-[10px] text-[var(--text-muted)]">Giao cắt ước tính</div>
+                      <div className="mt-0.5 font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">
+                        {validation.edgeCrossingsEstimate}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[var(--bg-surface)]/85 px-2.5 py-2">
+                      <div className="text-[10px] text-[var(--text-muted)]">Chồng nhãn (Overlap)</div>
+                      <div
+                        className={`mt-0.5 font-mono text-sm font-bold tabular-nums ${
+                          validation.labelOverlapCount === 0
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : 'text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        {validation.labelOverlapCount}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Issues list */}
+                  <div className="mt-2.5 space-y-1.5">
+                    {validation.issues.length === 0 ? (
+                      <div className="flex items-start gap-2 rounded-xl bg-emerald-500/12 p-2.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          Không phát hiện vấn đề bố cục — tất cả swimlane và nhãn đều tách bạch rõ ràng.
+                        </span>
+                      </div>
+                    ) : (
+                      validation.issues.map((issue, idx) => (
+                        <div
+                          key={`${issue.code}-${idx}`}
+                          className="rounded-xl bg-[var(--bg-surface)]/85 p-2.5 text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold text-[var(--text-secondary)]">
+                              {issue.severity === 'warning' ? (
+                                <AlertTriangle className="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                              ) : (
+                                <Info className="h-3 w-3 text-sky-600 dark:text-sky-400" />
+                              )}
+                              {issue.code}
+                            </span>
+                            {issue.resolvedByLayout && (
+                              <span className="rounded-full bg-emerald-500/16 px-2 py-0.5 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                Đã tự căn chỉnh
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">
+                            {issue.message}
+                          </p>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Export HTML */}
+          <button
+            type="button"
+            onClick={() => void handleExportHtml()}
+            disabled={!effectiveBundle || exportingHtml}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-all ${
+              exportedHtml
+                ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
+                : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
+            }`}
+            title="Xuất báo cáo Archify tương tác dạng file .html độc lập"
+          >
+            {exportingHtml ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600 dark:text-violet-300" />
+            ) : exportedHtml ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <Download className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+            )}
+            <span>{exportedHtml ? '✓ Đã tải HTML' : 'Xuất HTML'}</span>
+          </button>
+
+          {/* Export PNG */}
+          <button
+            type="button"
+            onClick={() => void handleExportPng()}
+            disabled={!effectiveBundle || exportingPng}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-all ${
+              exportedPng
+                ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
+                : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
+            }`}
+            title="Tải ảnh PNG độ phân giải 2x Retina của chế độ hiện tại"
+          >
+            {exportingPng ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600 dark:text-violet-300" />
+            ) : exportedPng ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <ImageDown className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+            )}
+            <span>{exportedPng ? '✓ Đã tải PNG' : 'Tải PNG'}</span>
+          </button>
+
+          {/* Copy Mermaid (for current mode) */}
           <button
             type="button"
             onClick={() => void handleCopyMermaid()}
-            disabled={!effectiveGraph?.mermaid}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold transition-all ${
+            disabled={!activeMermaid}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-all ${
               copiedMermaid
                 ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
                 : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
             }`}
+            title="Copy mã Mermaid của chế độ sơ đồ đang mở"
           >
             {copiedMermaid ? (
               <>
@@ -1343,936 +2770,2388 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         </div>
       </div>
 
-      {/* Row 2: Summary Stat Strip + Edge Legend */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/75 px-3 py-2 text-[11px]">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)] tabular-nums">
-            <Network className="h-3 w-3 text-violet-600 dark:text-violet-300" />
-            {stats?.prNodeCount ?? 0} PR node
-          </span>
-          {(stats?.externalImpactCount ?? 0) > 0 && (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/14 px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
-              <Radio className="h-3 w-3 animate-pulse" />
-              {stats?.externalImpactCount} ngoài PR
-            </span>
-          )}
-          {circularCount > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/14 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
-              <RefreshCw className="h-2.5 w-2.5" />
-              {circularCount} vòng lặp
-            </span>
-          )}
-          {(stats?.omittedPrUnits ?? 0) > 0 && (
-            <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-              +{stats?.omittedPrUnits} unit nhỏ được thu gọn
-            </span>
-          )}
-          {loading && (
-            <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              Đang đồng bộ đồ thị chi tiết...
-            </span>
-          )}
-        </div>
-
-        {/* Compact SVG edge legend */}
-        <div className="flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--text-secondary)]">
-          <span className="inline-flex items-center gap-1.5">
-            <svg width="20" height="8" aria-hidden="true">
-              <line
-                x1="1"
-                y1="4"
-                x2="19"
-                y2="4"
-                stroke="currentColor"
-                strokeOpacity="0.45"
-                strokeWidth="1.6"
-              />
-            </svg>
-            <span>Import ({stats?.importEdgeCount ?? 0})</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <svg width="20" height="8" aria-hidden="true">
-              <line x1="1" y1="4" x2="19" y2="4" stroke="#fb7185" strokeWidth="2.2" />
-            </svg>
-            <span className="text-rose-700 dark:text-rose-300">Circular</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <svg width="20" height="8" aria-hidden="true">
-              <line
-                x1="1"
-                y1="4"
-                x2="19"
-                y2="4"
-                stroke="#f59e0b"
-                strokeWidth="2"
-                strokeDasharray="4 3"
-              />
-            </svg>
-            <span className="text-amber-700 dark:text-amber-300">Blast Radius</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <svg width="20" height="8" aria-hidden="true">
-              <line
-                x1="1"
-                y1="4"
-                x2="19"
-                y2="4"
-                stroke="#c084fc"
-                strokeWidth="1.8"
-                strokeDasharray="3 3"
-              />
-            </svg>
-            <span className="text-violet-700 dark:text-violet-300">Import chéo</span>
-          </span>
-        </div>
-      </div>
-
-      {/* Row 3: Interactive Pan/Zoom SVG 6-Swimlane Canvas */}
-      {layout.lanes.length === 0 ? (
-        <div className="flex min-h-[300px] flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-canvas)]/70 p-8 text-center">
-          <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--bg-surface)] text-[var(--text-muted)] shadow-xs">
-            <Filter className="h-4.5 w-4.5" />
-          </div>
-          <div className="text-xs font-semibold text-[var(--text-primary)]">
-            Không có node nào khớp bộ lọc hiện tại
-          </div>
-          <p className="max-w-sm text-[11px] text-[var(--text-muted)]">
-            {filterMode === 'circular'
-              ? 'Tuyệt vời! PR này không phát hiện vòng lặp phụ thuộc (Circular Dependency).'
-              : filterMode === 'blast-radius'
-                ? 'PR này chưa ghi nhận caller ngoài PR bị ảnh hưởng trực tiếp.'
-                : filterMode === 'cross-feature'
-                  ? 'Không phát hiện import chéo giữa các feature cluster độc lập.'
-                  : 'Chuyển về chế độ Tất cả để xem toàn bộ kiến trúc PR.'}
-          </p>
-          {filterMode !== 'all' && (
-            <button
-              type="button"
-              onClick={() => setFilterMode('all')}
-              className="mt-1 rounded-xl bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-surface-2)]"
-            >
-              Xem tất cả ({stats?.totalNodes ?? 0} node)
-            </button>
-          )}
-        </div>
-      ) : (
-        <div
-          ref={scrollContainerRef}
-          onMouseDown={handleCanvasMouseDown}
-          onMouseMove={handleCanvasMouseMove}
-          onMouseUp={stopPanning}
-          onMouseLeave={stopPanning}
-          onClick={(e) => {
-            if (panStateRef.current.moved) return;
-            const target = e.target as HTMLElement | SVGElement;
-            if (!target.closest('[data-graph-node="true"]')) {
-              setSelectedNodeId(null);
-            }
-          }}
-          className={`relative max-h-[54vh] min-h-[340px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
-            isPanning ? 'cursor-grabbing' : 'cursor-grab'
-          }`}
-        >
-          <div
-            className="relative"
-            style={{
-              width: `${Math.max(scaledW, viewportWidth - 2)}px`,
-              height: `${Math.max(scaledH, 340)}px`,
-              display: 'flex',
-              justifyContent: scaledW < viewportWidth - 2 ? 'center' : 'flex-start',
-              alignItems: 'flex-start'
-            }}
-          >
-            <svg
-              width={scaledW}
-              height={scaledH}
-              viewBox={`0 0 ${layout.totalWidth} ${layout.totalHeight}`}
-              className="block shrink-0 text-[var(--text-primary)]"
-              role="img"
-              aria-label="Sơ đồ Kiến trúc và Blast Radius 6 swimlane"
-            >
-              <defs>
-                {/* Precision engineering dot grid */}
-                <pattern
-                  id="prism-arch-dots"
-                  width="20"
-                  height="20"
-                  patternUnits="userSpaceOnUse"
-                >
-                  <circle cx="2" cy="2" r="1" fill="currentColor" fillOpacity="0.065" />
-                </pattern>
-
-                {/* Glow filter for circular & critical broken blast edges */}
-                <filter id="prism-edge-glow" x="-20%" y="-20%" width="140%" height="140%">
-                  <feGaussianBlur stdDeviation="2.4" result="blur" />
-                  <feMerge>
-                    <feMergeNode in="blur" />
-                    <feMergeNode in="SourceGraphic" />
-                  </feMerge>
-                </filter>
-
-                {/* Subtle drop shadow for SVG node cards */}
-                <filter id="prism-node-shadow" x="-12%" y="-12%" width="124%" height="132%">
-                  <feDropShadow
-                    dx="0"
-                    dy="3"
-                    stdDeviation="4.5"
-                    floodColor="#000000"
-                    floodOpacity="0.16"
-                  />
-                </filter>
-
-                {/* Arrowhead markers */}
-                <marker
-                  id="arrow-import"
-                  viewBox="0 0 10 10"
-                  refX="8.5"
-                  refY="5"
-                  markerWidth="6.5"
-                  markerHeight="6.5"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="currentColor" fillOpacity="0.45" />
-                </marker>
-
-                <marker
-                  id="arrow-import-active"
-                  viewBox="0 0 10 10"
-                  refX="8.5"
-                  refY="5"
-                  markerWidth="7"
-                  markerHeight="7"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#8b5cf6" />
-                </marker>
-
-                <marker
-                  id="arrow-circular"
-                  viewBox="0 0 10 10"
-                  refX="8.5"
-                  refY="5"
-                  markerWidth="7"
-                  markerHeight="7"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#fb7185" />
-                </marker>
-
-                <marker
-                  id="arrow-blast"
-                  viewBox="0 0 10 10"
-                  refX="8.5"
-                  refY="5"
-                  markerWidth="7"
-                  markerHeight="7"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#f59e0b" />
-                </marker>
-
-                <marker
-                  id="arrow-blast-broken"
-                  viewBox="0 0 10 10"
-                  refX="8.5"
-                  refY="5"
-                  markerWidth="7.5"
-                  markerHeight="7.5"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#f43f5e" />
-                </marker>
-
-                <marker
-                  id="arrow-cross"
-                  viewBox="0 0 10 10"
-                  refX="8.5"
-                  refY="5"
-                  markerWidth="6.5"
-                  markerHeight="6.5"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#c084fc" />
-                </marker>
-              </defs>
-
-              {/* Canvas dot grid background */}
-              <rect
-                x="0"
-                y="0"
-                width={layout.totalWidth}
-                height={layout.totalHeight}
-                fill="url(#prism-arch-dots)"
-              />
-
-              {/* Layer 1: Swimlane Tonal Columns & Headers */}
-              {layout.lanes.map((lane) => {
-                const showDangerPulse = lane.meta.isExternal && hasExternalImpacts;
+      {/* ===================================================================== */}
+      {/* MODE 1: ARCHITECTURE & BLAST RADIUS (6-SWIMLANE SVG + SEARCH + TRACER) */}
+      {/* ===================================================================== */}
+      {activeMode === 'architecture' && (
+        <>
+          {/* Row 1: Filter Pills + Search + Path Tracer + Zoom */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+              {filterButtons.map((btn) => {
+                const active = filterMode === btn.id;
                 return (
-                  <g key={lane.meta.id}>
-                    {/* Column surface */}
-                    <rect
-                      x={lane.x}
-                      y={lane.y}
-                      width={lane.width}
-                      height={lane.height}
-                      rx="16"
-                      fill={lane.meta.columnTintHex}
-                    />
-                    {/* Column tonal header */}
-                    <rect
-                      x={lane.x}
-                      y={lane.y}
-                      width={lane.width}
-                      height={LANE_HEADER_H}
-                      rx="14"
-                      fill={lane.meta.headerBgHex}
-                    />
-                    {/* Header indicator dot (with pulsing danger halo on external lane) */}
-                    {showDangerPulse ? (
-                      <g>
-                        <circle
-                          cx={lane.x + 18}
-                          cy={lane.y + LANE_HEADER_H / 2}
-                          r="4.5"
-                          fill="#f43f5e"
-                          opacity="0.35"
-                        >
-                          <animate
-                            attributeName="r"
-                            values="4.5;9.5;4.5"
-                            dur="1.9s"
-                            repeatCount="indefinite"
-                          />
-                          <animate
-                            attributeName="opacity"
-                            values="0.55;0.05;0.55"
-                            dur="1.9s"
-                            repeatCount="indefinite"
-                          />
-                        </circle>
-                        <circle
-                          cx={lane.x + 18}
-                          cy={lane.y + LANE_HEADER_H / 2}
-                          r="4"
-                          fill="#f43f5e"
-                        />
-                      </g>
-                    ) : (
-                      <circle
-                        cx={lane.x + 18}
-                        cy={lane.y + LANE_HEADER_H / 2}
-                        r="4"
-                        fill={lane.meta.accentHex}
-                      />
+                  <button
+                    key={btn.id}
+                    type="button"
+                    onClick={() => setFilterMode(btn.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                      active
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <span>{btn.label}</span>
+                    {btn.count !== undefined && (
+                      <span
+                        className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
+                          btn.accentPill ??
+                          (active
+                            ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                            : 'bg-[var(--bg-surface)]/70 text-[var(--text-muted)]')
+                        }`}
+                      >
+                        {btn.count}
+                      </span>
                     )}
-                    {/* Lane title */}
-                    <text
-                      x={lane.x + 30}
-                      y={lane.y + LANE_HEADER_H / 2 + 4}
-                      fontSize="11.5"
-                      fontWeight="600"
-                      fill="var(--text-primary)"
-                    >
-                      {lane.meta.title}
-                    </text>
-                    {/* Lane count capsule */}
-                    <rect
-                      x={lane.x + lane.width - 36}
-                      y={lane.y + LANE_HEADER_H / 2 - 10}
-                      width="24"
-                      height="20"
-                      rx="10"
-                      fill="var(--bg-surface)"
-                      fillOpacity="0.72"
-                    />
-                    <text
-                      x={lane.x + lane.width - 24}
-                      y={lane.y + LANE_HEADER_H / 2 + 3.5}
-                      textAnchor="middle"
-                      fontSize="10"
-                      fontWeight="700"
-                      fontFamily="JetBrains Mono, ui-monospace, monospace"
-                      fill={lane.meta.accentHex}
-                    >
-                      {lane.nodes.length}
-                    </text>
-                  </g>
+                  </button>
                 );
               })}
+            </div>
 
-              {/* Layer 2: Cubic Bézier Dependency & Blast Radius Edges */}
-              <g>
-                {layout.routedEdges.map(({ edge, path, isBrokenBlast }) => {
-                  const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
-                  const isDimmed = Boolean(focusedEdgeIds) && !isFocused;
-
-                  let stroke = 'currentColor';
-                  let strokeWidth = 1.45;
-                  let strokeOpacity = 0.22;
-                  let dashArray: string | undefined;
-                  let markerEnd = 'url(#arrow-import)';
-                  let markerStart: string | undefined;
-                  let filterAttr: string | undefined;
-                  let animateDash = false;
-
-                  if (edge.kind === 'circular') {
-                    stroke = '#fb7185';
-                    strokeWidth = isFocused ? 2.7 : 2.2;
-                    strokeOpacity = isDimmed ? 0.14 : 0.96;
-                    dashArray = '8 4';
-                    markerEnd = 'url(#arrow-circular)';
-                    if (edge.bidirectional) {
-                      markerStart = 'url(#arrow-circular)';
-                    }
-                    filterAttr = isDimmed ? undefined : 'url(#prism-edge-glow)';
-                    animateDash = !isDimmed;
-                  } else if (edge.kind === 'blast-radius') {
-                    stroke = isBrokenBlast ? '#f43f5e' : '#f59e0b';
-                    strokeWidth = isFocused ? 2.5 : isBrokenBlast ? 2.1 : 1.9;
-                    strokeOpacity = isDimmed ? 0.14 : 0.94;
-                    dashArray = '5 4';
-                    markerEnd = isBrokenBlast
-                      ? 'url(#arrow-blast-broken)'
-                      : 'url(#arrow-blast)';
-                    filterAttr =
-                      isBrokenBlast && !isDimmed ? 'url(#prism-edge-glow)' : undefined;
-                    animateDash = (isBrokenBlast || isFocused) && !isDimmed;
-                  } else if (edge.kind === 'cross-feature') {
-                    stroke = '#c084fc';
-                    strokeWidth = isFocused ? 2.3 : 1.8;
-                    strokeOpacity = isDimmed ? 0.12 : 0.86;
-                    dashArray = '3 3';
-                    markerEnd = 'url(#arrow-cross)';
-                  } else {
-                    // import
-                    stroke = isFocused ? '#8b5cf6' : 'currentColor';
-                    strokeWidth = isFocused ? 2.1 : 1.45;
-                    strokeOpacity = isFocused ? 0.85 : isDimmed ? 0.08 : 0.22;
-                    markerEnd = isFocused
-                      ? 'url(#arrow-import-active)'
-                      : 'url(#arrow-import)';
-                  }
-
-                  return (
-                    <path
-                      key={edge.id}
-                      d={path}
-                      fill="none"
-                      stroke={stroke}
-                      strokeWidth={strokeWidth}
-                      strokeOpacity={strokeOpacity}
-                      strokeDasharray={dashArray}
-                      strokeLinecap="round"
-                      markerEnd={markerEnd}
-                      markerStart={markerStart}
-                      filter={filterAttr}
-                      style={{ transition: 'stroke-opacity 150ms ease, stroke-width 150ms ease' }}
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Live Node Search Input */}
+              <div className="flex items-center gap-1.5 rounded-xl bg-[var(--bg-elevated)]/90 px-2.5 py-1.5 transition-colors focus-within:bg-[var(--bg-surface)] focus-within:shadow-xs">
+                <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={handleSearchKeyDown}
+                  placeholder="Tìm node / file..."
+                  aria-label="Tìm node hoặc file trong sơ đồ"
+                  className="w-36 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:w-44"
+                />
+                {normalizedSearch && (
+                  <>
+                    <span className="rounded-full bg-cyan-500/16 px-1.5 py-0 font-mono text-[10px] font-bold text-cyan-700 tabular-nums dark:text-cyan-300">
+                      {searchMatchedNodes.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="Xóa từ khóa tìm kiếm"
+                      className="rounded-md p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
-                      {animateDash && (
-                        <animate
-                          attributeName="stroke-dashoffset"
-                          from="24"
-                          to="0"
-                          dur={edge.kind === 'circular' ? '1.6s' : '2.1s'}
-                          repeatCount="indefinite"
-                        />
-                      )}
-                    </path>
+                      <X className="h-3 w-3" />
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {/* Path Tracer Toggle (Full Upstream + Downstream BFS) */}
+              <button
+                type="button"
+                onClick={() => setPathTracerEnabled((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-all ${
+                  pathTracerEnabled
+                    ? 'bg-violet-500/18 text-violet-700 shadow-xs dark:text-violet-300'
+                    : 'bg-[var(--bg-elevated)]/85 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+                title="Bật để dò toàn bộ chuỗi phụ thuộc Upstream → Downstream xuyên suốt các tầng"
+              >
+                <Route className="h-3.5 w-3.5" />
+                <span>Dò chuỗi đầy đủ</span>
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    pathTracerEnabled ? 'bg-violet-500' : 'bg-[var(--text-muted)]/40'
+                  }`}
+                />
+              </button>
+
+              {/* Zoom segmented control */}
+              <div className="inline-flex items-center gap-0.5 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+                {zoomButtons.map((zb) => {
+                  const active = zoomMode === zb.id;
+                  return (
+                    <button
+                      key={zb.id}
+                      type="button"
+                      onClick={() => setZoomMode(zb.id)}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[10.5px] font-semibold transition-all tabular-nums ${
+                        active
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {zb.id === 'fit' && <Maximize2 className="h-2.5 w-2.5" />}
+                      {zb.label}
+                    </button>
                   );
                 })}
-              </g>
+              </div>
+            </div>
+          </div>
 
-              {/* Layer 3: Interactive Node Cards */}
-              <g>
-                {layout.lanes.flatMap((lane) =>
-                  lane.nodes.map(({ node, x, y }) => {
-                    const isHovered = hoveredNodeId === node.id;
-                    const isSelected = selectedNodeId === node.id;
-                    const isActive = isHovered || isSelected;
-                    const isDimmed =
-                      Boolean(focusedNodeIds) && !focusedNodeIds!.has(node.id);
-                    const riskHex = RISK_HEX[node.riskTier];
-                    const badges = buildNodeBadges(node);
+          {/* Row 2: Summary Stat Strip + Edge Legend */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/75 px-3 py-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)] tabular-nums">
+                <Network className="h-3 w-3 text-violet-600 dark:text-violet-300" />
+                {stats?.prNodeCount ?? 0} PR node
+              </span>
+              {(stats?.externalImpactCount ?? 0) > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/14 px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
+                  <Radio className="h-3 w-3 animate-pulse" />
+                  {stats?.externalImpactCount} ngoài PR
+                </span>
+              )}
+              {circularCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/14 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
+                  <RefreshCw className="h-2.5 w-2.5" />
+                  {circularCount} vòng lặp
+                </span>
+              )}
+              {pathTracerEnabled && focusNodeId && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-violet-500/16 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
+                  <Route className="h-2.5 w-2.5" />
+                  Chuỗi BFS: {tracedUpstreamCount} đầu vào · {tracedDownstreamCount} đầu ra
+                </span>
+              )}
+              {(stats?.omittedPrUnits ?? 0) > 0 && (
+                <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                  +{stats?.omittedPrUnits} unit nhỏ được thu gọn
+                </span>
+              )}
+              {loading && (
+                <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Đang đồng bộ Archify Pro...
+                </span>
+              )}
+            </div>
 
-                    const cardStroke = isSelected
-                      ? '#8b5cf6'
-                      : isHovered
-                        ? riskHex
-                        : node.compilerErrorCount > 0 || node.hasCircular
-                          ? '#f43f5e'
-                          : node.isExternal
-                            ? '#fb7185'
-                            : 'currentColor';
-                    const cardStrokeOpacity = isSelected
-                      ? 0.92
-                      : isHovered
-                        ? 0.78
-                        : node.compilerErrorCount > 0 || node.hasCircular
-                          ? 0.45
-                          : node.isExternal
-                            ? 0.34
-                            : 0.09;
-                    const cardStrokeWidth = isSelected ? 2 : isHovered ? 1.6 : 1;
+            {/* Compact SVG edge legend */}
+            <div className="flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--text-secondary)]">
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="20" height="8" aria-hidden="true">
+                  <line
+                    x1="1"
+                    y1="4"
+                    x2="19"
+                    y2="4"
+                    stroke="currentColor"
+                    strokeOpacity="0.45"
+                    strokeWidth="1.6"
+                  />
+                </svg>
+                <span>Import ({stats?.importEdgeCount ?? 0})</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="20" height="8" aria-hidden="true">
+                  <line x1="1" y1="4" x2="19" y2="4" stroke="#fb7185" strokeWidth="2.2" />
+                </svg>
+                <span className="text-rose-700 dark:text-rose-300">Circular</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="20" height="8" aria-hidden="true">
+                  <line
+                    x1="1"
+                    y1="4"
+                    x2="19"
+                    y2="4"
+                    stroke="#f59e0b"
+                    strokeWidth="2"
+                    strokeDasharray="4 3"
+                  />
+                </svg>
+                <span className="text-amber-700 dark:text-amber-300">Blast Radius</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="20" height="8" aria-hidden="true">
+                  <line
+                    x1="1"
+                    y1="4"
+                    x2="19"
+                    y2="4"
+                    stroke="#c084fc"
+                    strokeWidth="1.8"
+                    strokeDasharray="3 3"
+                  />
+                </svg>
+                <span className="text-violet-700 dark:text-violet-300">Import chéo</span>
+              </span>
+            </div>
+          </div>
 
+          {/* Row 3: Interactive Pan/Zoom SVG 6-Swimlane Canvas */}
+          {layout.lanes.length === 0 ? (
+            <div className="flex min-h-[300px] flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-canvas)]/70 p-8 text-center">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--bg-surface)] text-[var(--text-muted)] shadow-xs">
+                <Filter className="h-4.5 w-4.5" />
+              </div>
+              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                Không có node nào khớp bộ lọc hiện tại
+              </div>
+              <p className="max-w-sm text-[11px] text-[var(--text-muted)]">
+                {filterMode === 'circular'
+                  ? 'Tuyệt vời! PR này không phát hiện vòng lặp phụ thuộc (Circular Dependency).'
+                  : filterMode === 'blast-radius'
+                    ? 'PR này chưa ghi nhận caller ngoài PR bị ảnh hưởng trực tiếp.'
+                    : filterMode === 'cross-feature'
+                      ? 'Không phát hiện import chéo giữa các feature cluster độc lập.'
+                      : 'Chuyển về chế độ Tất cả để xem toàn bộ kiến trúc PR.'}
+              </p>
+              {filterMode !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setFilterMode('all')}
+                  className="mt-1 rounded-xl bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-surface-2)]"
+                >
+                  Xem tất cả ({stats?.totalNodes ?? 0} node)
+                </button>
+              )}
+            </div>
+          ) : (
+            <div
+              ref={scrollContainerRef}
+              onMouseDown={handleCanvasMouseDown}
+              onMouseMove={handleCanvasMouseMove}
+              onMouseUp={stopPanning}
+              onMouseLeave={stopPanning}
+              onClick={(e) => {
+                if (panStateRef.current.moved) return;
+                const target = e.target as HTMLElement | SVGElement;
+                if (!target.closest('[data-graph-node="true"]')) {
+                  setSelectedNodeId(null);
+                }
+              }}
+              className={`relative max-h-[54vh] min-h-[340px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
+                isPanning ? 'cursor-grabbing' : 'cursor-grab'
+              }`}
+            >
+              <div
+                className="relative"
+                style={{
+                  width: `${Math.max(scaledW, viewportWidth - 2)}px`,
+                  height: `${Math.max(scaledH, 340)}px`,
+                  display: 'flex',
+                  justifyContent: scaledW < viewportWidth - 2 ? 'center' : 'flex-start',
+                  alignItems: 'flex-start'
+                }}
+              >
+                <svg
+                  ref={archSvgRef}
+                  width={scaledW}
+                  height={scaledH}
+                  viewBox={`0 0 ${layout.totalWidth} ${layout.totalHeight}`}
+                  className="block shrink-0 text-[var(--text-primary)]"
+                  role="img"
+                  aria-label="Sơ đồ Kiến trúc và Blast Radius 6 swimlane"
+                >
+                  <defs>
+                    {/* Precision engineering dot grid */}
+                    <pattern
+                      id="prism-arch-dots"
+                      width="20"
+                      height="20"
+                      patternUnits="userSpaceOnUse"
+                    >
+                      <circle cx="2" cy="2" r="1" fill="currentColor" fillOpacity="0.065" />
+                    </pattern>
+
+                    {/* Glow filter for circular & critical broken blast edges */}
+                    <filter id="prism-edge-glow" x="-20%" y="-20%" width="140%" height="140%">
+                      <feGaussianBlur stdDeviation="2.4" result="blur" />
+                      <feMerge>
+                        <feMergeNode in="blur" />
+                        <feMergeNode in="SourceGraphic" />
+                      </feMerge>
+                    </filter>
+
+                    {/* Subtle drop shadow for SVG node cards */}
+                    <filter id="prism-node-shadow" x="-12%" y="-12%" width="124%" height="132%">
+                      <feDropShadow
+                        dx="0"
+                        dy="3"
+                        stdDeviation="4.5"
+                        floodColor="#000000"
+                        floodOpacity="0.16"
+                      />
+                    </filter>
+
+                    {/* Arrowhead markers */}
+                    <marker
+                      id="arrow-import"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="6.5"
+                      markerHeight="6.5"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="currentColor" fillOpacity="0.45" />
+                    </marker>
+
+                    <marker
+                      id="arrow-import-active"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#8b5cf6" />
+                    </marker>
+
+                    <marker
+                      id="arrow-circular"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#fb7185" />
+                    </marker>
+
+                    <marker
+                      id="arrow-blast"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#f59e0b" />
+                    </marker>
+
+                    <marker
+                      id="arrow-blast-broken"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7.5"
+                      markerHeight="7.5"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#f43f5e" />
+                    </marker>
+
+                    <marker
+                      id="arrow-cross"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="6.5"
+                      markerHeight="6.5"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#c084fc" />
+                    </marker>
+                  </defs>
+
+                  {/* Canvas dot grid background */}
+                  <rect
+                    x="0"
+                    y="0"
+                    width={layout.totalWidth}
+                    height={layout.totalHeight}
+                    fill="url(#prism-arch-dots)"
+                  />
+
+                  {/* Layer 1: Swimlane Tonal Columns & Headers */}
+                  {layout.lanes.map((lane) => {
+                    const showDangerPulse = lane.meta.isExternal && hasExternalImpacts;
                     return (
-                      <g
-                        key={node.id}
-                        data-graph-node="true"
-                        transform={`translate(${x}, ${y})`}
-                        opacity={isDimmed ? 0.18 : 1}
-                        style={{
-                          cursor: 'pointer',
-                          transition: 'opacity 150ms ease'
-                        }}
-                        onMouseEnter={() => setHoveredNodeId(node.id)}
-                        onMouseLeave={() =>
-                          setHoveredNodeId((cur) => (cur === node.id ? null : cur))
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedNodeId(node.id);
-                        }}
-                        onDoubleClick={(e) => {
-                          e.stopPropagation();
-                          handleNodeDoubleClick(node);
-                        }}
-                      >
-                        <title>
-                          {`${node.label}\n${node.filePath}${node.line ? `:${node.line}` : ''}\nRisk: ${node.riskScore}/100 · ${node.findingCount} lỗi`}
-                        </title>
-
-                        {/* Main rounded card surface */}
+                      <g key={lane.meta.id}>
                         <rect
-                          x="0"
-                          y="0"
-                          width={NODE_W}
-                          height={NODE_H}
-                          rx="12"
-                          fill="var(--bg-surface)"
-                          stroke={cardStroke}
-                          strokeOpacity={cardStrokeOpacity}
-                          strokeWidth={cardStrokeWidth}
-                          filter={isActive ? 'url(#prism-node-shadow)' : undefined}
+                          x={lane.x}
+                          y={lane.y}
+                          width={lane.width}
+                          height={lane.height}
+                          rx="16"
+                          fill={lane.meta.columnTintHex}
                         />
-
-                        {/* Subtle rose tonal wash for external / compiler-broken nodes */}
-                        {(node.isExternal || node.compilerErrorCount > 0) && (
-                          <rect
-                            x="0"
-                            y="0"
-                            width={NODE_W}
-                            height={NODE_H}
-                            rx="12"
-                            fill="#f43f5e"
-                            fillOpacity={node.compilerErrorCount > 0 ? 0.08 : 0.05}
-                            pointerEvents="none"
+                        <rect
+                          x={lane.x}
+                          y={lane.y}
+                          width={lane.width}
+                          height={LANE_HEADER_H}
+                          rx="14"
+                          fill={lane.meta.headerBgHex}
+                        />
+                        {showDangerPulse ? (
+                          <g>
+                            <circle
+                              cx={lane.x + 18}
+                              cy={lane.y + LANE_HEADER_H / 2}
+                              r="4.5"
+                              fill="#f43f5e"
+                              opacity="0.35"
+                            >
+                              <animate
+                                attributeName="r"
+                                values="4.5;9.5;4.5"
+                                dur="1.9s"
+                                repeatCount="indefinite"
+                              />
+                              <animate
+                                attributeName="opacity"
+                                values="0.55;0.05;0.55"
+                                dur="1.9s"
+                                repeatCount="indefinite"
+                              />
+                            </circle>
+                            <circle
+                              cx={lane.x + 18}
+                              cy={lane.y + LANE_HEADER_H / 2}
+                              r="4"
+                              fill="#f43f5e"
+                            />
+                          </g>
+                        ) : (
+                          <circle
+                            cx={lane.x + 18}
+                            cy={lane.y + LANE_HEADER_H / 2}
+                            r="4"
+                            fill={lane.meta.accentHex}
                           />
                         )}
-
-                        {/* Left risk accent bar */}
-                        <rect
-                          x="4"
-                          y="10"
-                          width="3.5"
-                          height={NODE_H - 20}
-                          rx="2"
-                          fill={riskHex}
-                        />
-
-                        {/* Module name (truncated) */}
                         <text
-                          x="15"
-                          y="23"
+                          x={lane.x + 30}
+                          y={lane.y + LANE_HEADER_H / 2 + 4}
                           fontSize="11.5"
                           fontWeight="600"
                           fill="var(--text-primary)"
                         >
-                          {truncateText(node.label, 22)}
+                          {lane.meta.title}
                         </text>
-
-                        {/* Top-right risk score capsule */}
                         <rect
-                          x={NODE_W - 36}
-                          y="10"
-                          width="27"
-                          height="16"
-                          rx="6"
-                          fill={riskHex}
-                          fillOpacity="0.16"
+                          x={lane.x + lane.width - 36}
+                          y={lane.y + LANE_HEADER_H / 2 - 10}
+                          width="24"
+                          height="20"
+                          rx="10"
+                          fill="var(--bg-surface)"
+                          fillOpacity="0.72"
                         />
                         <text
-                          x={NODE_W - 22.5}
-                          y="21.2"
+                          x={lane.x + lane.width - 24}
+                          y={lane.y + LANE_HEADER_H / 2 + 3.5}
+                          textAnchor="middle"
+                          fontSize="10"
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, ui-monospace, monospace"
+                          fill={lane.meta.accentHex}
+                        >
+                          {lane.nodes.length}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* Layer 2: Cubic Bézier Dependency & Blast Radius Edges */}
+                  <g>
+                    {layout.routedEdges.map(({ edge, path, isBrokenBlast }) => {
+                      const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
+                      const touchesSearchMatch = searchMatchedNodeIds
+                        ? searchMatchedNodeIds.has(edge.source) ||
+                          searchMatchedNodeIds.has(edge.target)
+                        : false;
+                      const isDimmed = focusedEdgeIds
+                        ? !isFocused
+                        : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
+
+                      let stroke = 'currentColor';
+                      let strokeWidth = 1.45;
+                      let strokeOpacity = 0.22;
+                      let dashArray: string | undefined;
+                      let markerEnd = 'url(#arrow-import)';
+                      let markerStart: string | undefined;
+                      let filterAttr: string | undefined;
+                      let animateDash = false;
+
+                      if (edge.kind === 'circular') {
+                        stroke = '#fb7185';
+                        strokeWidth = isFocused ? 2.7 : 2.2;
+                        strokeOpacity = isDimmed ? 0.12 : 0.96;
+                        dashArray = '8 4';
+                        markerEnd = 'url(#arrow-circular)';
+                        if (edge.bidirectional) {
+                          markerStart = 'url(#arrow-circular)';
+                        }
+                        filterAttr = isDimmed ? undefined : 'url(#prism-edge-glow)';
+                        animateDash = !isDimmed;
+                      } else if (edge.kind === 'blast-radius') {
+                        stroke = isBrokenBlast ? '#f43f5e' : '#f59e0b';
+                        strokeWidth = isFocused ? 2.5 : isBrokenBlast ? 2.1 : 1.9;
+                        strokeOpacity = isDimmed ? 0.12 : 0.94;
+                        dashArray = '5 4';
+                        markerEnd = isBrokenBlast
+                          ? 'url(#arrow-blast-broken)'
+                          : 'url(#arrow-blast)';
+                        filterAttr =
+                          isBrokenBlast && !isDimmed ? 'url(#prism-edge-glow)' : undefined;
+                        animateDash = (isBrokenBlast || isFocused) && !isDimmed;
+                      } else if (edge.kind === 'cross-feature') {
+                        stroke = '#c084fc';
+                        strokeWidth = isFocused ? 2.3 : 1.8;
+                        strokeOpacity = isDimmed ? 0.1 : 0.86;
+                        dashArray = '3 3';
+                        markerEnd = 'url(#arrow-cross)';
+                      } else {
+                        stroke = isFocused ? '#8b5cf6' : 'currentColor';
+                        strokeWidth = isFocused ? 2.1 : 1.45;
+                        strokeOpacity = isFocused ? 0.85 : isDimmed ? 0.07 : 0.22;
+                        markerEnd = isFocused
+                          ? 'url(#arrow-import-active)'
+                          : 'url(#arrow-import)';
+                      }
+
+                      return (
+                        <path
+                          key={edge.id}
+                          d={path}
+                          fill="none"
+                          stroke={stroke}
+                          strokeWidth={strokeWidth}
+                          strokeOpacity={strokeOpacity}
+                          strokeDasharray={dashArray}
+                          strokeLinecap="round"
+                          markerEnd={markerEnd}
+                          markerStart={markerStart}
+                          filter={filterAttr}
+                          style={{ transition: 'stroke-opacity 150ms ease, stroke-width 150ms ease' }}
+                        >
+                          {animateDash && (
+                            <animate
+                              attributeName="stroke-dashoffset"
+                              from="24"
+                              to="0"
+                              dur={edge.kind === 'circular' ? '1.6s' : '2.1s'}
+                              repeatCount="indefinite"
+                            />
+                          )}
+                        </path>
+                      );
+                    })}
+                  </g>
+
+                  {/* Layer 3: Interactive Node Cards */}
+                  <g>
+                    {layout.lanes.flatMap((lane) =>
+                      lane.nodes.map(({ node, x, y }) => {
+                        const isHovered = hoveredNodeId === node.id;
+                        const isSelected = selectedNodeId === node.id;
+                        const isSearchMatch = Boolean(searchMatchedNodeIds?.has(node.id));
+                        const isActive = isHovered || isSelected || isSearchMatch;
+                        const isDimmed = focusedNodeIds
+                          ? !focusedNodeIds.has(node.id) && !isSearchMatch
+                          : Boolean(searchMatchedNodeIds) && !isSearchMatch;
+                        const riskHex = RISK_HEX[node.riskTier];
+                        const badges = buildNodeBadges(node);
+
+                        const cardStroke = isSelected
+                          ? '#8b5cf6'
+                          : isSearchMatch
+                            ? '#22d3ee'
+                            : isHovered
+                              ? riskHex
+                              : node.compilerErrorCount > 0 || node.hasCircular
+                                ? '#f43f5e'
+                                : node.isExternal
+                                  ? '#fb7185'
+                                  : 'currentColor';
+                        const cardStrokeOpacity = isSelected
+                          ? 0.94
+                          : isSearchMatch
+                            ? 0.92
+                            : isHovered
+                              ? 0.78
+                              : node.compilerErrorCount > 0 || node.hasCircular
+                                ? 0.45
+                                : node.isExternal
+                                  ? 0.34
+                                  : 0.09;
+                        const cardStrokeWidth =
+                          isSelected || isSearchMatch ? 2.1 : isHovered ? 1.6 : 1;
+
+                        return (
+                          <g
+                            key={node.id}
+                            data-graph-node="true"
+                            transform={`translate(${x}, ${y})`}
+                            opacity={isDimmed ? 0.16 : 1}
+                            style={{
+                              cursor: 'pointer',
+                              transition: 'opacity 150ms ease'
+                            }}
+                            onMouseEnter={() => setHoveredNodeId(node.id)}
+                            onMouseLeave={() =>
+                              setHoveredNodeId((cur) => (cur === node.id ? null : cur))
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedNodeId(node.id);
+                            }}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              handleNodeDoubleClick(node);
+                            }}
+                          >
+                            <title>
+                              {`${node.label}\n${node.filePath}${node.line ? `:${node.line}` : ''}\nRisk: ${node.riskScore}/100 · ${node.findingCount} lỗi`}
+                            </title>
+
+                            <rect
+                              x="0"
+                              y="0"
+                              width={NODE_W}
+                              height={NODE_H}
+                              rx="12"
+                              fill="var(--bg-surface)"
+                              stroke={cardStroke}
+                              strokeOpacity={cardStrokeOpacity}
+                              strokeWidth={cardStrokeWidth}
+                              filter={isActive ? 'url(#prism-node-shadow)' : undefined}
+                            />
+
+                            {/* Cyan search match wash */}
+                            {isSearchMatch && (
+                              <rect
+                                x="0"
+                                y="0"
+                                width={NODE_W}
+                                height={NODE_H}
+                                rx="12"
+                                fill="#22d3ee"
+                                fillOpacity="0.09"
+                                pointerEvents="none"
+                              />
+                            )}
+
+                            {/* Subtle rose tonal wash for external / compiler-broken nodes */}
+                            {(node.isExternal || node.compilerErrorCount > 0) && (
+                              <rect
+                                x="0"
+                                y="0"
+                                width={NODE_W}
+                                height={NODE_H}
+                                rx="12"
+                                fill="#f43f5e"
+                                fillOpacity={node.compilerErrorCount > 0 ? 0.08 : 0.05}
+                                pointerEvents="none"
+                              />
+                            )}
+
+                            {/* Left risk accent bar */}
+                            <rect
+                              x="4"
+                              y="10"
+                              width="3.5"
+                              height={NODE_H - 20}
+                              rx="2"
+                              fill={isSearchMatch ? '#22d3ee' : riskHex}
+                            />
+
+                            <text
+                              x="15"
+                              y="23"
+                              fontSize="11.5"
+                              fontWeight="600"
+                              fill="var(--text-primary)"
+                            >
+                              {truncateText(node.label, 22)}
+                            </text>
+
+                            <rect
+                              x={NODE_W - 36}
+                              y="10"
+                              width="27"
+                              height="16"
+                              rx="6"
+                              fill={riskHex}
+                              fillOpacity="0.16"
+                            />
+                            <text
+                              x={NODE_W - 22.5}
+                              y="21.2"
+                              textAnchor="middle"
+                              fontSize="9.5"
+                              fontWeight="700"
+                              fontFamily="JetBrains Mono, ui-monospace, monospace"
+                              fill={riskHex}
+                            >
+                              {node.riskScore}
+                            </text>
+
+                            <text
+                              x="15"
+                              y="39"
+                              fontSize="9.8"
+                              fontFamily="JetBrains Mono, ui-monospace, monospace"
+                              fill="var(--text-muted)"
+                            >
+                              {truncateText(node.sublabel || fileBasename(node.filePath), 29)}
+                            </text>
+
+                            {(() => {
+                              let cursorX = 15;
+                              return badges.map((badge, bi) => {
+                                const bx = cursorX;
+                                cursorX += badge.width + 5;
+                                return (
+                                  <g key={`${node.id}-b-${bi}`}>
+                                    <rect
+                                      x={bx}
+                                      y="49"
+                                      width={badge.width}
+                                      height="17"
+                                      rx="8.5"
+                                      fill={badge.bg}
+                                    />
+                                    <text
+                                      x={bx + badge.width / 2}
+                                      y="60.5"
+                                      textAnchor="middle"
+                                      fontSize="9"
+                                      fontWeight="700"
+                                      fontFamily="JetBrains Mono, ui-monospace, monospace"
+                                      fill={badge.fg}
+                                    >
+                                      {badge.text}
+                                    </text>
+                                  </g>
+                                );
+                              });
+                            })()}
+                          </g>
+                        );
+                      })
+                    )}
+                  </g>
+
+                  {/* Layer 4: Floating Edge Pills (Circular, Diagnostic TS Error in Gutter, Blast Labels) */}
+                  <g pointerEvents="none">
+                    {layout.routedEdges.map(({ edge, labelX, labelY, pillText, isBrokenBlast }) => {
+                      const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
+                      const touchesSearchMatch = searchMatchedNodeIds
+                        ? searchMatchedNodeIds.has(edge.source) ||
+                          searchMatchedNodeIds.has(edge.target)
+                        : false;
+                      const isDimmed = focusedEdgeIds
+                        ? !isFocused
+                        : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
+
+                      const alwaysShow = edge.kind === 'circular' || isBrokenBlast;
+                      const showOnCleanCanvas =
+                        isFocused || alwaysShow || layout.routedEdges.length <= 12;
+                      const effectiveText = showOnCleanCanvas
+                        ? (pillText ??
+                          (isFocused && edge.label ? truncateText(edge.label, 16) : null))
+                        : null;
+                      if (!effectiveText) return null;
+
+                      const pillW = Math.max(46, effectiveText.length * 5.8 + 14);
+                      const pillH = 18;
+                      const bgFill =
+                        edge.kind === 'circular' || isBrokenBlast
+                          ? '#f43f5e'
+                          : edge.kind === 'blast-radius'
+                            ? '#f59e0b'
+                            : '#8b5cf6';
+
+                      return (
+                        <g
+                          key={`lbl-${edge.id}`}
+                          opacity={isDimmed ? 0.14 : 1}
+                          style={{ transition: 'opacity 150ms ease' }}
+                        >
+                          <rect
+                            x={labelX - pillW / 2}
+                            y={labelY - pillH / 2}
+                            width={pillW}
+                            height={pillH}
+                            rx="9"
+                            fill="var(--bg-surface)"
+                          />
+                          <rect
+                            x={labelX - pillW / 2}
+                            y={labelY - pillH / 2}
+                            width={pillW}
+                            height={pillH}
+                            rx="9"
+                            fill={bgFill}
+                            fillOpacity={isBrokenBlast || edge.kind === 'circular' ? 0.92 : 0.2}
+                          />
+                          <text
+                            x={labelX}
+                            y={labelY + 3.2}
+                            textAnchor="middle"
+                            fontSize="9.2"
+                            fontWeight="700"
+                            fontFamily="JetBrains Mono, ui-monospace, monospace"
+                            fill={
+                              isBrokenBlast || edge.kind === 'circular' ? '#ffffff' : bgFill
+                            }
+                          >
+                            {effectiveText}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </g>
+                </svg>
+              </div>
+            </div>
+          )}
+
+          {/* Row 4: Interactive Hint or Selected Node Detail Bar */}
+          {selectedNodeDetails ? (
+            <div className="prism-card animate-fade-slide-up flex flex-col gap-3 rounded-2xl p-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`h-2.5 w-2.5 shrink-0 rounded-full ${RISK_META[selectedNodeDetails.node.riskTier].dotClass}`}
+                    />
+                    <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                      {selectedNodeDetails.node.label}
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold tabular-nums ${RISK_META[selectedNodeDetails.node.riskTier].pillClass}`}
+                    >
+                      Risk {selectedNodeDetails.node.riskScore}
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${LANE_META[selectedNodeDetails.node.lane].pillClass}`}
+                    >
+                      {LANE_META[selectedNodeDetails.node.lane].shortTitle}
+                    </span>
+                    {selectedNodeDetails.node.isExternal && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/16 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
+                        <Radio className="h-2.5 w-2.5" />
+                        Ngoài PR
+                      </span>
+                    )}
+                    {selectedNodeDetails.node.hasCircular && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/16 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
+                        <RefreshCw className="h-2.5 w-2.5" />
+                        Circular
+                      </span>
+                    )}
+                    {selectedNodeDetails.node.compilerErrorCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
+                        <AlertTriangle className="h-2.5 w-2.5" />
+                        {selectedNodeDetails.node.compilerErrorCount} TS Error
+                      </span>
+                    )}
+                    {selectedNodeDetails.node.findingCount > 0 && (
+                      <span className="rounded-full bg-amber-500/16 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                        {selectedNodeDetails.node.findingCount} lỗi
+                        {selectedNodeDetails.node.criticalCount > 0
+                          ? ` (${selectedNodeDetails.node.criticalCount} critical)`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
+                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                    <span className="truncate select-text">
+                      {selectedNodeDetails.node.filePath}
+                      {selectedNodeDetails.node.line ? `:${selectedNodeDetails.node.line}` : ''}
+                    </span>
+                    {selectedNodeDetails.node.sampleSymbol && (
+                      <span className="rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                        symbol: {selectedNodeDetails.node.sampleSymbol}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Direct CTA buttons */}
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  {selectedNodeDetails.node.isExternal ? (
+                    <>
+                      {onPeekExternalFile && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onPeekExternalFile(
+                              selectedNodeDetails.node.filePath,
+                              selectedNodeDetails.node.line ?? 1,
+                              selectedNodeDetails.node.label,
+                              selectedNodeDetails.node.sampleSymbol
+                                ? `Blast Radius · ${selectedNodeDetails.node.sampleSymbol}`
+                                : 'File ngoài PR bị ảnh hưởng'
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500/18 px-3 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 dark:text-rose-300"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>Xem code (Peek)</span>
+                        </button>
+                      )}
+                      {onOpenInEditor && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenInEditor(
+                              selectedNodeDetails.node.filePath,
+                              selectedNodeDetails.node.line ?? 1
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+                          <span>Mở trong {editorLabel || 'Editor'}</span>
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedNodeDetails.node.unitId) {
+                            onSelectUnit(selectedNodeDetails.node.unitId);
+                          } else {
+                            onJumpToFile(selectedNodeDetails.node.filePath);
+                          }
+                        }}
+                        className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold"
+                      >
+                        <Code2 className="h-3.5 w-3.5" />
+                        <span>Mở trong Diff</span>
+                      </button>
+                      {onOpenInEditor && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenInEditor(
+                              selectedNodeDetails.node.filePath,
+                              selectedNodeDetails.node.line
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+                          <span>Mở trong {editorLabel || 'Editor'}</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setSelectedNodeId(null)}
+                    aria-label="Đóng chi tiết node"
+                    className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {(selectedNodeDetails.incoming.length > 0 ||
+                selectedNodeDetails.outgoing.length > 0) && (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="rounded-xl bg-[var(--bg-elevated)]/75 p-2.5">
+                    <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                      <ArrowDownLeft className="h-3 w-3 text-sky-600 dark:text-sky-400" />
+                      <span>Đầu vào / Phụ thuộc từ ({selectedNodeDetails.incoming.length})</span>
+                    </div>
+                    {selectedNodeDetails.incoming.length === 0 ? (
+                      <div className="text-[10.5px] text-[var(--text-muted)]">
+                        Không có kết nối vào
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        {selectedNodeDetails.incoming.slice(0, 6).map(({ edge, peer }) => (
+                          <button
+                            key={`in-${edge.id}-${peer.id}`}
+                            type="button"
+                            onClick={() => setSelectedNodeId(peer.id)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${RISK_META[peer.riskTier].dotClass}`}
+                            />
+                            <span className="max-w-[140px] truncate">{peer.label}</span>
+                            {edge.diagnosticCode && (
+                              <span className="text-rose-600 dark:text-rose-400">
+                                {edge.diagnosticCode}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                        {selectedNodeDetails.incoming.length > 6 && (
+                          <span className="px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                            +{selectedNodeDetails.incoming.length - 6}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-[var(--bg-elevated)]/75 p-2.5">
+                    <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                      <ArrowUpRight className="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                      <span>Đầu ra / Ảnh hưởng tới ({selectedNodeDetails.outgoing.length})</span>
+                    </div>
+                    {selectedNodeDetails.outgoing.length === 0 ? (
+                      <div className="text-[10.5px] text-[var(--text-muted)]">
+                        Không có kết nối ra
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        {selectedNodeDetails.outgoing.slice(0, 6).map(({ edge, peer }) => (
+                          <button
+                            key={`out-${edge.id}-${peer.id}`}
+                            type="button"
+                            onClick={() => setSelectedNodeId(peer.id)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${RISK_META[peer.riskTier].dotClass}`}
+                            />
+                            <span className="max-w-[140px] truncate">{peer.label}</span>
+                            {edge.kind === 'circular' && (
+                              <span className="text-rose-600 dark:text-rose-400">↻</span>
+                            )}
+                            {edge.diagnosticCode && (
+                              <span className="text-rose-600 dark:text-rose-400">
+                                {edge.diagnosticCode}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                        {selectedNodeDetails.outgoing.length > 6 && (
+                          <span className="px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                            +{selectedNodeDetails.outgoing.length - 6}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/65 px-3 py-2 text-[11px] text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1.5">
+                <Layers className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+                {pathTracerEnabled
+                  ? 'Đang bật Dò chuỗi đầy đủ (BFS) · Hover hoặc Click bất kỳ node nào để soi toàn bộ tuyến Upstream → Downstream'
+                  : 'Hover node để soi phụ thuộc trực tiếp · Bật Dò chuỗi đầy đủ để lần toàn tuyến · Gõ tìm kiếm + Enter để chọn nhanh'}
+              </span>
+              <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                <GitBranch className="h-3 w-3" />
+                Kéo nền để di chuyển
+              </span>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ===================================================================== */}
+      {/* MODE 2: INTERACTIVE SEQUENCE / DATA FLOW SVG DIAGRAM                  */}
+      {/* ===================================================================== */}
+      {activeMode === 'sequence' && (
+        <>
+          {/* Sequence Filter + Zoom Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+              {(
+                [
+                  { id: 'all', label: 'Tất cả bước', count: sequenceData.allStepCount },
+                  {
+                    id: 'issues',
+                    label: 'Vỡ & Circular',
+                    count: sequenceData.brokenCount + sequenceData.circularCount,
+                    accent:
+                      sequenceData.brokenCount + sequenceData.circularCount > 0
+                        ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
+                        : undefined
+                  },
+                  {
+                    id: 'http',
+                    label: 'HTTP / API',
+                    count: sequenceData.httpCount,
+                    accent:
+                      sequenceData.httpCount > 0
+                        ? 'bg-sky-500/16 text-sky-700 dark:text-sky-300'
+                        : undefined
+                  },
+                  {
+                    id: 'signal',
+                    label: 'Signal / State',
+                    count: sequenceData.signalCount,
+                    accent:
+                      sequenceData.signalCount > 0
+                        ? 'bg-cyan-500/16 text-cyan-700 dark:text-cyan-300'
+                        : undefined
+                  }
+                ] as const
+              ).map((tab) => {
+                const active = seqFilterMode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setSeqFilterMode(tab.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                      active
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
+                        'accent' in tab && tab.accent
+                          ? tab.accent
+                          : active
+                            ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                            : 'bg-[var(--bg-surface)]/70 text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-0.5 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+                {zoomButtons.map((zb) => {
+                  const active = seqZoomMode === zb.id;
+                  return (
+                    <button
+                      key={zb.id}
+                      type="button"
+                      onClick={() => setSeqZoomMode(zb.id)}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[10.5px] font-semibold transition-all tabular-nums ${
+                        active
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {zb.id === 'fit' && <Maximize2 className="h-2.5 w-2.5" />}
+                      {zb.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Sequence Role Legend */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/75 px-3 py-2 text-[10.5px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(Object.keys(SEQUENCE_ROLE_META) as ArchifySequenceParticipant['role'][]).map(
+                (role) => (
+                  <span
+                    key={role}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-semibold ${SEQUENCE_ROLE_META[role].pillClass}`}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: SEQUENCE_ROLE_META[role].accentHex }}
+                    />
+                    {SEQUENCE_ROLE_META[role].label}
+                  </span>
+                )
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-[var(--text-secondary)]">
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="24" height="10" aria-hidden="true">
+                  <line
+                    x1="1"
+                    y1="5"
+                    x2="18"
+                    y2="5"
+                    stroke="#f43f5e"
+                    strokeWidth="2"
+                    strokeDasharray="4 2.5"
+                  />
+                  <path d="M18 2 L23 8 M23 2 L18 8" stroke="#f43f5e" strokeWidth="1.8" />
+                </svg>
+                <span className="text-rose-700 dark:text-rose-300">Vỡ (-x)</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="20" height="10" aria-hidden="true">
+                  <line
+                    x1="1"
+                    y1="5"
+                    x2="19"
+                    y2="5"
+                    stroke="#0ea5e9"
+                    strokeWidth="2"
+                  />
+                </svg>
+                <span className="text-sky-700 dark:text-sky-300">HTTP / API</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <svg width="20" height="10" aria-hidden="true">
+                  <line
+                    x1="1"
+                    y1="5"
+                    x2="19"
+                    y2="5"
+                    stroke="#06b6d4"
+                    strokeWidth="2"
+                    strokeDasharray="3 3"
+                  />
+                </svg>
+                <span className="text-cyan-700 dark:text-cyan-300">Signal</span>
+              </span>
+            </div>
+          </div>
+
+          {/* Sequence SVG Canvas */}
+          {sequenceData.participants.length === 0 || sequenceData.steps.length === 0 ? (
+            <div className="flex min-h-[300px] flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-canvas)]/70 p-8 text-center">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--bg-surface)] text-[var(--text-muted)] shadow-xs">
+                <Workflow className="h-4.5 w-4.5" />
+              </div>
+              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                Không có bước Sequence nào khớp bộ lọc
+              </div>
+              <p className="max-w-sm text-[11px] text-[var(--text-muted)]">
+                {seqFilterMode !== 'all'
+                  ? 'Thử chuyển lại bộ lọc "Tất cả bước" để xem toàn bộ luồng gọi trong PR.'
+                  : 'PR này chứa các file độc lập chưa có chuỗi gọi hàm liên module rõ ràng.'}
+              </p>
+              {seqFilterMode !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setSeqFilterMode('all')}
+                  className="mt-1 rounded-xl bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]"
+                >
+                  Xem tất cả ({sequenceData.allStepCount} bước)
+                </button>
+              )}
+            </div>
+          ) : (
+            <div
+              ref={scrollContainerRef}
+              onMouseDown={handleCanvasMouseDown}
+              onMouseMove={handleCanvasMouseMove}
+              onMouseUp={stopPanning}
+              onMouseLeave={stopPanning}
+              onClick={(e) => {
+                if (panStateRef.current.moved) return;
+                const target = e.target as HTMLElement | SVGElement;
+                if (!target.closest('[data-graph-node="true"]')) {
+                  setSelectedStepId(null);
+                  setSelectedParticipantId(null);
+                }
+              }}
+              className={`relative max-h-[54vh] min-h-[340px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
+                isPanning ? 'cursor-grabbing' : 'cursor-grab'
+              }`}
+            >
+              <div
+                className="relative"
+                style={{
+                  width: `${Math.max(seqScaledW, viewportWidth - 2)}px`,
+                  height: `${Math.max(seqScaledH, 340)}px`,
+                  display: 'flex',
+                  justifyContent: seqScaledW < viewportWidth - 2 ? 'center' : 'flex-start',
+                  alignItems: 'flex-start'
+                }}
+              >
+                <svg
+                  ref={seqSvgRef}
+                  width={seqScaledW}
+                  height={seqScaledH}
+                  viewBox={`0 0 ${sequenceData.totalWidth} ${sequenceData.totalHeight}`}
+                  className="block shrink-0 text-[var(--text-primary)]"
+                  role="img"
+                  aria-label="Sơ đồ luồng Sequence tương tác"
+                >
+                  <defs>
+                    <pattern
+                      id="prism-seq-dots"
+                      width="20"
+                      height="20"
+                      patternUnits="userSpaceOnUse"
+                    >
+                      <circle cx="2" cy="2" r="1" fill="currentColor" fillOpacity="0.06" />
+                    </pattern>
+
+                    <filter id="seq-edge-glow" x="-20%" y="-40%" width="140%" height="180%">
+                      <feGaussianBlur stdDeviation="2.4" result="blur" />
+                      <feMerge>
+                        <feMergeNode in="blur" />
+                        <feMergeNode in="SourceGraphic" />
+                      </feMerge>
+                    </filter>
+
+                    <filter id="seq-card-shadow" x="-12%" y="-12%" width="124%" height="132%">
+                      <feDropShadow
+                        dx="0"
+                        dy="3"
+                        stdDeviation="4.5"
+                        floodColor="#000000"
+                        floodOpacity="0.16"
+                      />
+                    </filter>
+
+                    <marker
+                      id="seq-arrow-call"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto"
+                    >
+                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#8b5cf6" />
+                    </marker>
+
+                    <marker
+                      id="seq-arrow-http"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto"
+                    >
+                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0ea5e9" />
+                    </marker>
+
+                    <marker
+                      id="seq-arrow-signal"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto"
+                    >
+                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#06b6d4" />
+                    </marker>
+
+                    <marker
+                      id="seq-arrow-circular"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7.5"
+                      markerHeight="7.5"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#fb7185" />
+                    </marker>
+
+                    {/* Red -x cross marker for broken TS2554 sequence steps */}
+                    <marker
+                      id="seq-broken-x"
+                      viewBox="0 0 12 12"
+                      refX="6"
+                      refY="6"
+                      markerWidth="9.5"
+                      markerHeight="9.5"
+                      orient="auto"
+                    >
+                      <path
+                        d="M 2 2 L 10 10 M 10 2 L 2 10"
+                        stroke="#f43f5e"
+                        strokeWidth="2.3"
+                        strokeLinecap="round"
+                      />
+                    </marker>
+                  </defs>
+
+                  <rect
+                    x="0"
+                    y="0"
+                    width={sequenceData.totalWidth}
+                    height={sequenceData.totalHeight}
+                    fill="url(#prism-seq-dots)"
+                  />
+
+                  {/* Layer 1: Participant Vertical Lifelines & Subtle Column Tints */}
+                  {sequenceData.participants.map((p) => {
+                    const pos = sequenceData.colPositions.get(p.id)!;
+                    const roleMeta = SEQUENCE_ROLE_META[p.role];
+                    const activeStep = sequenceData.steps.find(
+                      (s) => s.id === (hoveredStepId ?? selectedStepId)
+                    );
+                    const isParticipantHighlighted =
+                      selectedParticipantId === p.id ||
+                      activeStep?.fromId === p.id ||
+                      activeStep?.toId === p.id;
+                    const lifelineTop = SEQ_PAD_Y + SEQ_HEADER_H + 6;
+                    const lifelineBottom = sequenceData.totalHeight - 18;
+
+                    return (
+                      <g key={`life-${p.id}`}>
+                        {/* Subtle swimlane vertical wash */}
+                        <rect
+                          x={pos.x}
+                          y={SEQ_PAD_Y}
+                          width={SEQ_COL_W}
+                          height={sequenceData.totalHeight - SEQ_PAD_Y - 12}
+                          rx="16"
+                          fill={roleMeta.accentHex}
+                          fillOpacity={isParticipantHighlighted ? 0.065 : 0.025}
+                          style={{ transition: 'fill-opacity 150ms ease' }}
+                        />
+                        {/* Vertical dashed lifeline */}
+                        <line
+                          x1={pos.cx}
+                          y1={lifelineTop}
+                          x2={pos.cx}
+                          y2={lifelineBottom}
+                          stroke={roleMeta.accentHex}
+                          strokeWidth={isParticipantHighlighted ? 2.2 : 1.5}
+                          strokeOpacity={isParticipantHighlighted ? 0.65 : 0.28}
+                          strokeDasharray="5 5"
+                        />
+                      </g>
+                    );
+                  })}
+
+                  {/* Layer 2: Participant Header Cards */}
+                  {sequenceData.participants.map((p) => {
+                    const pos = sequenceData.colPositions.get(p.id)!;
+                    const roleMeta = SEQUENCE_ROLE_META[p.role];
+                    const isSelected = selectedParticipantId === p.id;
+                    const riskHex = RISK_HEX[p.riskTier];
+
+                    return (
+                      <g
+                        key={`hdr-${p.id}`}
+                        data-graph-node="true"
+                        transform={`translate(${pos.x}, ${SEQ_PAD_Y})`}
+                        style={{ cursor: 'pointer' }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedStepId(null);
+                          setSelectedParticipantId(p.id);
+                        }}
+                      >
+                        <title>{`${p.label}\n${p.filePath ?? p.sublabel}`}</title>
+                        <rect
+                          x="0"
+                          y="0"
+                          width={SEQ_COL_W}
+                          height={SEQ_HEADER_H}
+                          rx="13"
+                          fill="var(--bg-surface)"
+                          stroke={isSelected ? roleMeta.accentHex : 'currentColor'}
+                          strokeOpacity={isSelected ? 0.9 : 0.08}
+                          strokeWidth={isSelected ? 2 : 1}
+                          filter="url(#seq-card-shadow)"
+                        />
+                        {/* Top role tint wash */}
+                        <rect
+                          x="0"
+                          y="0"
+                          width={SEQ_COL_W}
+                          height="24"
+                          rx="13"
+                          fill={roleMeta.tintHex}
+                        />
+                        {/* Role dot & badge */}
+                        <circle cx="13" cy="12" r="3.5" fill={roleMeta.accentHex} />
+                        <text
+                          x="22"
+                          y="15.5"
+                          fontSize="9.5"
+                          fontWeight="700"
+                          fill={roleMeta.accentHex}
+                        >
+                          {roleMeta.label}
+                        </text>
+                        {/* Risk indicator dot top-right */}
+                        <circle cx={SEQ_COL_W - 12} cy="12" r="3.2" fill={riskHex} />
+
+                        {/* Participant label */}
+                        <text
+                          x={SEQ_COL_W / 2}
+                          y="40"
+                          textAnchor="middle"
+                          fontSize="11.2"
+                          fontWeight="700"
+                          fill="var(--text-primary)"
+                        >
+                          {truncateText(p.label, 19)}
+                        </text>
+                        <text
+                          x={SEQ_COL_W / 2}
+                          y="53"
+                          textAnchor="middle"
+                          fontSize="9.2"
+                          fontFamily="JetBrains Mono, ui-monospace, monospace"
+                          fill="var(--text-muted)"
+                        >
+                          {truncateText(p.sublabel || fileBasename(p.filePath ?? ''), 22)}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* Layer 3: Ordered Horizontal Sequence Steps */}
+                  {sequenceData.steps.map((step, idx) => {
+                    const fromPos = sequenceData.colPositions.get(step.fromId)!;
+                    const toPos = sequenceData.colPositions.get(step.toId)!;
+                    const y = SEQ_FIRST_STEP_Y + idx * SEQ_STEP_H;
+
+                    const isSelected = selectedStepId === step.id;
+                    const isHovered = hoveredStepId === step.id;
+                    const isFocusedParticipant =
+                      selectedParticipantId !== null &&
+                      (step.fromId === selectedParticipantId ||
+                        step.toId === selectedParticipantId);
+                    const hasFocus =
+                      selectedStepId !== null ||
+                      hoveredStepId !== null ||
+                      selectedParticipantId !== null;
+                    const isHighlighted = isSelected || isHovered || isFocusedParticipant;
+                    const isDimmed = hasFocus && !isHighlighted;
+
+                    const kindMeta = SEQUENCE_STEP_KIND_META[step.kind];
+                    const strokeColor = kindMeta.colorHex;
+                    const isBroken = step.kind === 'broken';
+                    const isCircular = step.kind === 'circular';
+                    const isSelfCall = step.fromId === step.toId;
+
+                    const markerEnd = isBroken
+                      ? 'url(#seq-broken-x)'
+                      : isCircular
+                        ? 'url(#seq-arrow-circular)'
+                        : step.kind === 'http'
+                          ? 'url(#seq-arrow-http)'
+                          : step.kind === 'signal'
+                            ? 'url(#seq-arrow-signal)'
+                            : 'url(#seq-arrow-call)';
+
+                    const dashArray = isBroken
+                      ? '6 4'
+                      : isCircular
+                        ? '7 4'
+                        : step.kind === 'signal'
+                          ? '4 3'
+                          : undefined;
+
+                    const rawLabel = step.diagnosticCode
+                      ? `${step.diagnosticCode} · ${truncateText(step.label, 24)}`
+                      : truncateText(step.label, 30);
+                    const pillW = Math.min(260, Math.max(76, rawLabel.length * 5.9 + 20));
+                    const pillH = 21;
+
+                    if (isSelfCall) {
+                      const loopW = 54;
+                      const loopH = 26;
+                      const pathD = `M ${fromPos.cx} ${y - 6} H ${fromPos.cx + loopW} V ${y + loopH - 6} H ${fromPos.cx + 8}`;
+                      const pillX = fromPos.cx + loopW + 8;
+
+                      return (
+                        <g
+                          key={step.id}
+                          data-graph-node="true"
+                          opacity={isDimmed ? 0.22 : 1}
+                          style={{ cursor: 'pointer', transition: 'opacity 150ms ease' }}
+                          onMouseEnter={() => setHoveredStepId(step.id)}
+                          onMouseLeave={() =>
+                            setHoveredStepId((cur) => (cur === step.id ? null : cur))
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedParticipantId(null);
+                            setSelectedStepId(step.id);
+                          }}
+                        >
+                          <path
+                            d={pathD}
+                            fill="none"
+                            stroke={strokeColor}
+                            strokeWidth={isHighlighted ? 2.6 : 2}
+                            strokeDasharray={dashArray}
+                            markerEnd={markerEnd}
+                            filter={isBroken || isCircular ? 'url(#seq-edge-glow)' : undefined}
+                          />
+                          <circle cx={fromPos.cx} cy={y - 6} r="10" fill={strokeColor} />
+                          <text
+                            x={fromPos.cx}
+                            y={y - 2.5}
+                            textAnchor="middle"
+                            fontSize="9.5"
+                            fontWeight="700"
+                            fontFamily="JetBrains Mono, ui-monospace, monospace"
+                            fill="#ffffff"
+                          >
+                            {step.order}
+                          </text>
+                          <rect
+                            x={pillX}
+                            y={y - 4}
+                            width={pillW}
+                            height={pillH}
+                            rx="10.5"
+                            fill="var(--bg-surface)"
+                          />
+                          <rect
+                            x={pillX}
+                            y={y - 4}
+                            width={pillW}
+                            height={pillH}
+                            rx="10.5"
+                            fill={strokeColor}
+                            fillOpacity={isBroken ? 0.9 : 0.16}
+                          />
+                          <text
+                            x={pillX + pillW / 2}
+                            y={y + 9.5}
+                            textAnchor="middle"
+                            fontSize="9.8"
+                            fontWeight="700"
+                            fontFamily="JetBrains Mono, ui-monospace, monospace"
+                            fill={isBroken ? '#ffffff' : strokeColor}
+                          >
+                            {rawLabel}
+                          </text>
+                        </g>
+                      );
+                    }
+
+                    const dir = toPos.cx > fromPos.cx ? 1 : -1;
+                    const startX = fromPos.cx + dir * 6;
+                    const endX = toPos.cx - dir * (isBroken ? 11 : 8);
+                    const midX = (startX + endX) / 2;
+                    const badgeCircleX = startX + dir * 16;
+                    const hitMinX = Math.min(fromPos.cx, toPos.cx) - 8;
+                    const hitWidth = Math.abs(toPos.cx - fromPos.cx) + 16;
+
+                    return (
+                      <g
+                        key={step.id}
+                        data-graph-node="true"
+                        opacity={isDimmed ? 0.2 : 1}
+                        style={{ cursor: 'pointer', transition: 'opacity 150ms ease' }}
+                        onMouseEnter={() => setHoveredStepId(step.id)}
+                        onMouseLeave={() =>
+                          setHoveredStepId((cur) => (cur === step.id ? null : cur))
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedParticipantId(null);
+                          setSelectedStepId(step.id);
+                        }}
+                      >
+                        <title>{`#${step.order} ${step.label}${step.detail ? `\n${step.detail}` : ''}`}</title>
+
+                        {/* Generous invisible click target */}
+                        <rect
+                          x={hitMinX}
+                          y={y - 30}
+                          width={hitWidth}
+                          height={44}
+                          rx="10"
+                          fill={strokeColor}
+                          fillOpacity={isSelected ? 0.07 : isHovered ? 0.045 : 0}
+                        />
+
+                        {/* Lifeline activation nubs */}
+                        <rect
+                          x={fromPos.cx - 4}
+                          y={y - 10}
+                          width="8"
+                          height="20"
+                          rx="4"
+                          fill={strokeColor}
+                          fillOpacity="0.3"
+                        />
+                        <rect
+                          x={toPos.cx - 4}
+                          y={y - 10}
+                          width="8"
+                          height="20"
+                          rx="4"
+                          fill={strokeColor}
+                          fillOpacity={isBroken ? 0.45 : 0.25}
+                        />
+
+                        {/* Horizontal Sequence Arrow */}
+                        <line
+                          x1={startX}
+                          y1={y}
+                          x2={endX}
+                          y2={y}
+                          stroke={strokeColor}
+                          strokeWidth={isHighlighted ? 2.6 : isBroken || isCircular ? 2.2 : 1.85}
+                          strokeDasharray={dashArray}
+                          strokeLinecap="round"
+                          markerEnd={markerEnd}
+                          markerStart={isCircular ? 'url(#seq-arrow-circular)' : undefined}
+                          filter={
+                            (isBroken || isCircular) && !isDimmed
+                              ? 'url(#seq-edge-glow)'
+                              : undefined
+                          }
+                        >
+                          {(isBroken || isCircular) && !isDimmed && (
+                            <animate
+                              attributeName="stroke-dashoffset"
+                              from="20"
+                              to="0"
+                              dur="1.7s"
+                              repeatCount="indefinite"
+                            />
+                          )}
+                        </line>
+
+                        {/* Numbered step circle */}
+                        <circle
+                          cx={badgeCircleX}
+                          cy={y}
+                          r="10"
+                          fill={strokeColor}
+                          filter={isSelected ? 'url(#seq-card-shadow)' : undefined}
+                        />
+                        <text
+                          x={badgeCircleX}
+                          y={y + 3.4}
                           textAnchor="middle"
                           fontSize="9.5"
                           fontWeight="700"
                           fontFamily="JetBrains Mono, ui-monospace, monospace"
-                          fill={riskHex}
+                          fill="#ffffff"
                         >
-                          {node.riskScore}
+                          {step.order}
                         </text>
 
-                        {/* Sublabel (cluster / folder hint) */}
+                        {/* Crisp Method/API Pill Label centered above the arrow */}
+                        <rect
+                          x={midX - pillW / 2}
+                          y={y - 26}
+                          width={pillW}
+                          height={pillH}
+                          rx="10.5"
+                          fill="var(--bg-surface)"
+                        />
+                        <rect
+                          x={midX - pillW / 2}
+                          y={y - 26}
+                          width={pillW}
+                          height={pillH}
+                          rx="10.5"
+                          fill={strokeColor}
+                          fillOpacity={isBroken || isCircular ? 0.92 : 0.16}
+                        />
                         <text
-                          x="15"
-                          y="39"
+                          x={midX}
+                          y={y - 12}
+                          textAnchor="middle"
                           fontSize="9.8"
+                          fontWeight="700"
                           fontFamily="JetBrains Mono, ui-monospace, monospace"
-                          fill="var(--text-muted)"
+                          fill={isBroken || isCircular ? '#ffffff' : strokeColor}
                         >
-                          {truncateText(node.sublabel || fileBasename(node.filePath), 29)}
+                          {rawLabel}
                         </text>
-
-                        {/* Compact bottom pill badges */}
-                        {(() => {
-                          let cursorX = 15;
-                          return badges.map((badge, bi) => {
-                            const bx = cursorX;
-                            cursorX += badge.width + 5;
-                            return (
-                              <g key={`${node.id}-b-${bi}`}>
-                                <rect
-                                  x={bx}
-                                  y="49"
-                                  width={badge.width}
-                                  height="17"
-                                  rx="8.5"
-                                  fill={badge.bg}
-                                />
-                                <text
-                                  x={bx + badge.width / 2}
-                                  y="60.5"
-                                  textAnchor="middle"
-                                  fontSize="9"
-                                  fontWeight="700"
-                                  fontFamily="JetBrains Mono, ui-monospace, monospace"
-                                  fill={badge.fg}
-                                >
-                                  {badge.text}
-                                </text>
-                              </g>
-                            );
-                          });
-                        })()}
                       </g>
                     );
-                  })
-                )}
-              </g>
-
-              {/* Layer 4: Floating Edge Pills (Circular, Diagnostic TS Error, Blast Labels) */}
-              <g pointerEvents="none">
-                {layout.routedEdges.map(({ edge, labelX, labelY, pillText, isBrokenBlast }) => {
-                  const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
-                  const isDimmed = Boolean(focusedEdgeIds) && !isFocused;
-
-                  // Keep overview ultra-clean: always show Circular & TS diagnostic badges (placed in open gutters),
-                  // and show non-broken symbol pills only when hovered/selected or when graph has few edges.
-                  const alwaysShow = edge.kind === 'circular' || isBrokenBlast;
-                  const showOnCleanCanvas =
-                    isFocused || alwaysShow || layout.routedEdges.length <= 12;
-                  const effectiveText = showOnCleanCanvas
-                    ? (pillText ?? (isFocused && edge.label ? truncateText(edge.label, 16) : null))
-                    : null;
-                  if (!effectiveText) return null;
-
-                  const pillW = Math.max(46, effectiveText.length * 5.8 + 14);
-                  const pillH = 18;
-                  const bgFill =
-                    edge.kind === 'circular' || isBrokenBlast
-                      ? '#f43f5e'
-                      : edge.kind === 'blast-radius'
-                        ? '#f59e0b'
-                        : '#8b5cf6';
-
-                  return (
-                    <g
-                      key={`lbl-${edge.id}`}
-                      opacity={isDimmed ? 0.14 : 1}
-                      style={{ transition: 'opacity 150ms ease' }}
-                    >
-                      <rect
-                        x={labelX - pillW / 2}
-                        y={labelY - pillH / 2}
-                        width={pillW}
-                        height={pillH}
-                        rx="9"
-                        fill="var(--bg-surface)"
-                      />
-                      <rect
-                        x={labelX - pillW / 2}
-                        y={labelY - pillH / 2}
-                        width={pillW}
-                        height={pillH}
-                        rx="9"
-                        fill={bgFill}
-                        fillOpacity={isBrokenBlast || edge.kind === 'circular' ? 0.92 : 0.2}
-                      />
-                      <text
-                        x={labelX}
-                        y={labelY + 3.2}
-                        textAnchor="middle"
-                        fontSize="9.2"
-                        fontWeight="700"
-                        fontFamily="JetBrains Mono, ui-monospace, monospace"
-                        fill={
-                          isBrokenBlast || edge.kind === 'circular'
-                            ? '#ffffff'
-                            : bgFill
-                        }
-                      >
-                        {effectiveText}
-                      </text>
-                    </g>
-                  );
-                })}
-              </g>
-            </svg>
-          </div>
-        </div>
-      )}
-
-      {/* Row 4: Interactive Hint or Selected Node Detail Bar */}
-      {selectedNodeDetails ? (
-        <div className="prism-card animate-fade-slide-up flex flex-col gap-3 rounded-2xl p-3.5">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span
-                  className={`h-2.5 w-2.5 shrink-0 rounded-full ${RISK_META[selectedNodeDetails.node.riskTier].dotClass}`}
-                />
-                <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                  {selectedNodeDetails.node.label}
-                </span>
-                <span
-                  className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold tabular-nums ${RISK_META[selectedNodeDetails.node.riskTier].pillClass}`}
-                >
-                  Risk {selectedNodeDetails.node.riskScore}
-                </span>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${LANE_META[selectedNodeDetails.node.lane].pillClass}`}
-                >
-                  {LANE_META[selectedNodeDetails.node.lane].shortTitle}
-                </span>
-                {selectedNodeDetails.node.isExternal && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/16 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
-                    <Radio className="h-2.5 w-2.5" />
-                    Ngoài PR
-                  </span>
-                )}
-                {selectedNodeDetails.node.hasCircular && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/16 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
-                    <RefreshCw className="h-2.5 w-2.5" />
-                    Circular
-                  </span>
-                )}
-                {selectedNodeDetails.node.compilerErrorCount > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
-                    <AlertTriangle className="h-2.5 w-2.5" />
-                    {selectedNodeDetails.node.compilerErrorCount} TS Error
-                  </span>
-                )}
-                {selectedNodeDetails.node.findingCount > 0 && (
-                  <span className="rounded-full bg-amber-500/16 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                    {selectedNodeDetails.node.findingCount} lỗi
-                    {selectedNodeDetails.node.criticalCount > 0
-                      ? ` (${selectedNodeDetails.node.criticalCount} critical)`
-                      : ''}
-                  </span>
-                )}
-              </div>
-
-              <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
-                <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-                <span className="truncate select-text">
-                  {selectedNodeDetails.node.filePath}
-                  {selectedNodeDetails.node.line ? `:${selectedNodeDetails.node.line}` : ''}
-                </span>
-                {selectedNodeDetails.node.sampleSymbol && (
-                  <span className="rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                    symbol: {selectedNodeDetails.node.sampleSymbol}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Direct CTA buttons */}
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-              {selectedNodeDetails.node.isExternal ? (
-                <>
-                  {onPeekExternalFile && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onPeekExternalFile(
-                          selectedNodeDetails.node.filePath,
-                          selectedNodeDetails.node.line ?? 1,
-                          selectedNodeDetails.node.label,
-                          selectedNodeDetails.node.sampleSymbol
-                            ? `Blast Radius · ${selectedNodeDetails.node.sampleSymbol}`
-                            : 'File ngoài PR bị ảnh hưởng'
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500/18 px-3 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 dark:text-rose-300"
-                    >
-                      <Eye className="h-3.5 w-3.5" />
-                      <span>Xem code (Peek)</span>
-                    </button>
-                  )}
-                  {onOpenInEditor && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenInEditor(
-                          selectedNodeDetails.node.filePath,
-                          selectedNodeDetails.node.line ?? 1
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                      <span>Mở trong {editorLabel || 'Editor'}</span>
-                    </button>
-                  )}
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (selectedNodeDetails.node.unitId) {
-                        onSelectUnit(selectedNodeDetails.node.unitId);
-                      } else {
-                        onJumpToFile(selectedNodeDetails.node.filePath);
-                      }
-                    }}
-                    className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold"
-                  >
-                    <Code2 className="h-3.5 w-3.5" />
-                    <span>Mở trong Diff</span>
-                  </button>
-                  {onOpenInEditor && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenInEditor(
-                          selectedNodeDetails.node.filePath,
-                          selectedNodeDetails.node.line
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                      <span>Mở trong {editorLabel || 'Editor'}</span>
-                    </button>
-                  )}
-                </>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setSelectedNodeId(null)}
-                aria-label="Đóng chi tiết node"
-                className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Connected Incoming & Outgoing Chains */}
-          {(selectedNodeDetails.incoming.length > 0 ||
-            selectedNodeDetails.outgoing.length > 0) && (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div className="rounded-xl bg-[var(--bg-elevated)]/75 p-2.5">
-                <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
-                  <ArrowDownLeft className="h-3 w-3 text-sky-600 dark:text-sky-400" />
-                  <span>Đầu vào / Phụ thuộc từ ({selectedNodeDetails.incoming.length})</span>
-                </div>
-                {selectedNodeDetails.incoming.length === 0 ? (
-                  <div className="text-[10.5px] text-[var(--text-muted)]">Không có kết nối vào</div>
-                ) : (
-                  <div className="flex flex-wrap gap-1">
-                    {selectedNodeDetails.incoming.slice(0, 6).map(({ edge, peer }) => (
-                      <button
-                        key={`in-${edge.id}-${peer.id}`}
-                        type="button"
-                        onClick={() => setSelectedNodeId(peer.id)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-hover)]"
-                      >
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${RISK_META[peer.riskTier].dotClass}`}
-                        />
-                        <span className="max-w-[140px] truncate">{peer.label}</span>
-                        {edge.diagnosticCode && (
-                          <span className="text-rose-600 dark:text-rose-400">
-                            {edge.diagnosticCode}
-                          </span>
-                        )}
-                      </button>
-                    ))}
-                    {selectedNodeDetails.incoming.length > 6 && (
-                      <span className="px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                        +{selectedNodeDetails.incoming.length - 6}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div className="rounded-xl bg-[var(--bg-elevated)]/75 p-2.5">
-                <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
-                  <ArrowUpRight className="h-3 w-3 text-amber-600 dark:text-amber-400" />
-                  <span>Đầu ra / Ảnh hưởng tới ({selectedNodeDetails.outgoing.length})</span>
-                </div>
-                {selectedNodeDetails.outgoing.length === 0 ? (
-                  <div className="text-[10.5px] text-[var(--text-muted)]">Không có kết nối ra</div>
-                ) : (
-                  <div className="flex flex-wrap gap-1">
-                    {selectedNodeDetails.outgoing.slice(0, 6).map(({ edge, peer }) => (
-                      <button
-                        key={`out-${edge.id}-${peer.id}`}
-                        type="button"
-                        onClick={() => setSelectedNodeId(peer.id)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-hover)]"
-                      >
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${RISK_META[peer.riskTier].dotClass}`}
-                        />
-                        <span className="max-w-[140px] truncate">{peer.label}</span>
-                        {edge.kind === 'circular' && (
-                          <span className="text-rose-600 dark:text-rose-400">↻</span>
-                        )}
-                        {edge.diagnosticCode && (
-                          <span className="text-rose-600 dark:text-rose-400">
-                            {edge.diagnosticCode}
-                          </span>
-                        )}
-                      </button>
-                    ))}
-                    {selectedNodeDetails.outgoing.length > 6 && (
-                      <span className="px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                        +{selectedNodeDetails.outgoing.length - 6}
-                      </span>
-                    )}
-                  </div>
-                )}
+                  })}
+                </svg>
               </div>
             </div>
           )}
-        </div>
-      ) : (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/65 px-3 py-2 text-[11px] text-[var(--text-muted)]">
-          <span className="inline-flex items-center gap-1.5">
-            <Layers className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-            Hover bất kỳ node nào để soi chuỗi phụ thuộc trực tiếp · Click để xem chi tiết · Double-click để nhảy ngay tới code
-          </span>
-          <span className="inline-flex items-center gap-1 font-mono text-[10px]">
-            <GitBranch className="h-3 w-3" />
-            Kéo nền để di chuyển
-          </span>
+
+          {/* Sequence Bottom Detail Bar (Selected Step or Participant) */}
+          {selectedSequenceStep ? (
+            <div className="prism-card animate-fade-slide-up flex flex-wrap items-start justify-between gap-3 rounded-2xl p-3.5">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[10px] font-bold text-white"
+                    style={{
+                      backgroundColor:
+                        SEQUENCE_STEP_KIND_META[selectedSequenceStep.step.kind].colorHex
+                    }}
+                  >
+                    {selectedSequenceStep.step.order}
+                  </span>
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    {selectedSequenceStep.step.label}
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      SEQUENCE_STEP_KIND_META[selectedSequenceStep.step.kind].pillClass
+                    }`}
+                  >
+                    {SEQUENCE_STEP_KIND_META[selectedSequenceStep.step.kind].label}
+                  </span>
+                  {selectedSequenceStep.step.diagnosticCode && (
+                    <span className="rounded-full bg-rose-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-700 dark:text-rose-300">
+                      {selectedSequenceStep.step.diagnosticCode}
+                    </span>
+                  )}
+                </div>
+
+                {selectedSequenceStep.from && selectedSequenceStep.to && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span
+                      className={`rounded-lg px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
+                        SEQUENCE_ROLE_META[selectedSequenceStep.from.role].pillClass
+                      }`}
+                    >
+                      {selectedSequenceStep.from.label}
+                    </span>
+                    <ArrowRight className="h-3 w-3 text-[var(--text-muted)]" />
+                    <span
+                      className={`rounded-lg px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
+                        SEQUENCE_ROLE_META[selectedSequenceStep.to.role].pillClass
+                      }`}
+                    >
+                      {selectedSequenceStep.to.label}
+                    </span>
+                  </div>
+                )}
+
+                {selectedSequenceStep.step.detail && (
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                    {selectedSequenceStep.step.detail}
+                  </p>
+                )}
+
+                {(selectedSequenceStep.step.filePath ||
+                  selectedSequenceStep.from?.filePath ||
+                  selectedSequenceStep.to?.filePath) && (
+                  <div className="mt-1 flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                    <FileCode2 className="h-3 w-3 shrink-0" />
+                    <span className="truncate select-text">
+                      {selectedSequenceStep.step.filePath ??
+                        selectedSequenceStep.to?.filePath ??
+                        selectedSequenceStep.from?.filePath}
+                      {selectedSequenceStep.step.line
+                        ? `:${selectedSequenceStep.step.line}`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {(() => {
+                  const targetIsExternal = selectedSequenceStep.to?.role === 'external';
+                  const targetFile =
+                    selectedSequenceStep.step.filePath ??
+                    selectedSequenceStep.to?.filePath ??
+                    selectedSequenceStep.from?.filePath;
+                  const targetUnit = targetIsExternal
+                    ? undefined
+                    : (selectedSequenceStep.from?.unitId ?? selectedSequenceStep.to?.unitId);
+                  return (
+                    <>
+                      {(targetUnit || targetFile) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenEntity({
+                              filePath: targetFile,
+                              unitId: targetUnit,
+                              line: selectedSequenceStep.step.line,
+                              label: selectedSequenceStep.step.label,
+                              isExternal: targetIsExternal,
+                              subtitle: selectedSequenceStep.step.diagnosticCode
+                                ? `Sequence · ${selectedSequenceStep.step.diagnosticCode}`
+                                : 'Sequence caller ngoài PR'
+                            })
+                          }
+                          className={
+                            targetIsExternal
+                              ? 'inline-flex items-center gap-1.5 rounded-xl bg-rose-500/18 px-3 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 dark:text-rose-300'
+                              : 'prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold'
+                          }
+                        >
+                          {targetIsExternal ? (
+                            <>
+                              <Eye className="h-3.5 w-3.5" />
+                              <span>Xem code (Peek)</span>
+                            </>
+                          ) : (
+                            <>
+                              <Code2 className="h-3.5 w-3.5" />
+                              <span>Mở trong Diff</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                      {onOpenInEditor && targetFile && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenInEditor(targetFile, selectedSequenceStep.step.line ?? 1)
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+                          <span>Mở trong {editorLabel || 'Editor'}</span>
+                        </button>
+                      )}
+                    </>
+                  );
+                })()}
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedStepId(null)}
+                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : selectedSequenceParticipant ? (
+            <div className="prism-card animate-fade-slide-up flex flex-wrap items-start justify-between gap-3 rounded-2xl p-3.5">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      SEQUENCE_ROLE_META[selectedSequenceParticipant.participant.role].pillClass
+                    }`}
+                  >
+                    {SEQUENCE_ROLE_META[selectedSequenceParticipant.participant.role].label}
+                  </span>
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    {selectedSequenceParticipant.participant.label}
+                  </span>
+                  <span className="rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] tabular-nums">
+                    {selectedSequenceParticipant.relatedSteps.length} tương tác
+                  </span>
+                </div>
+                {selectedSequenceParticipant.participant.filePath && (
+                  <div className="mt-1 flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                    <FileCode2 className="h-3 w-3 shrink-0" />
+                    <span className="truncate select-text">
+                      {selectedSequenceParticipant.participant.filePath}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {(selectedSequenceParticipant.participant.unitId ||
+                  selectedSequenceParticipant.participant.filePath) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleOpenEntity({
+                        filePath: selectedSequenceParticipant.participant.filePath,
+                        unitId: selectedSequenceParticipant.participant.unitId,
+                        label: selectedSequenceParticipant.participant.label,
+                        isExternal: selectedSequenceParticipant.participant.role === 'external'
+                      })
+                    }
+                    className={
+                      selectedSequenceParticipant.participant.role === 'external'
+                        ? 'inline-flex items-center gap-1.5 rounded-xl bg-rose-500/18 px-3 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 dark:text-rose-300'
+                        : 'prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold'
+                    }
+                  >
+                    {selectedSequenceParticipant.participant.role === 'external' ? (
+                      <>
+                        <Eye className="h-3.5 w-3.5" />
+                        <span>Xem code (Peek)</span>
+                      </>
+                    ) : (
+                      <>
+                        <Code2 className="h-3.5 w-3.5" />
+                        <span>Mở trong Diff</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                {onOpenInEditor && selectedSequenceParticipant.participant.filePath && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenInEditor(selectedSequenceParticipant.participant.filePath!, 1)
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+                    <span>Mở trong {editorLabel || 'Editor'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSelectedParticipantId(null)}
+                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/65 px-3 py-2 text-[11px] text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1.5">
+                <Workflow className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />
+                Click bất kỳ bước mũi tên hoặc thẻ participant nào để xem chi tiết luồng &amp; nhảy thẳng tới Diff / Editor
+              </span>
+              <span className="font-mono text-[10px]">
+                {sequenceData.participants.length} thành phần · {sequenceData.steps.length} bước
+              </span>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ===================================================================== */}
+      {/* MODE 3: BEFORE ↔ AFTER PR SIDE-BY-SIDE COMPARISON STUDIO              */}
+      {/* ===================================================================== */}
+      {activeMode === 'before-after' && (
+        <div className="flex flex-col gap-3">
+          {/* Summary KPI Strip */}
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <button
+              type="button"
+              onClick={() =>
+                setBeforeAfterFilter((cur) => (cur === 'added' ? 'all' : 'added'))
+              }
+              className={`flex flex-col items-start gap-1 rounded-2xl p-3 text-left transition-all ${
+                beforeAfterFilter === 'added'
+                  ? 'bg-emerald-500/22 shadow-xs'
+                  : 'bg-emerald-500/12 hover:bg-emerald-500/18'
+              }`}
+            >
+              <span className="font-mono text-base font-bold text-emerald-700 tabular-nums dark:text-emerald-300">
+                +{baSummary.added}
+              </span>
+              <span className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-200">
+                Thêm mới
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setBeforeAfterFilter((cur) => (cur === 'modified' ? 'all' : 'modified'))
+              }
+              className={`flex flex-col items-start gap-1 rounded-2xl p-3 text-left transition-all ${
+                beforeAfterFilter === 'modified'
+                  ? 'bg-violet-500/22 shadow-xs'
+                  : 'bg-violet-500/12 hover:bg-violet-500/18'
+              }`}
+            >
+              <div className="flex items-baseline gap-2">
+                <span className="font-mono text-base font-bold text-violet-700 tabular-nums dark:text-violet-300">
+                  ~{baSummary.modified}
+                </span>
+                {baSummary.removed > 0 && (
+                  <span className="font-mono text-[10.5px] font-semibold text-[var(--text-muted)] tabular-nums">
+                    (-{baSummary.removed} xóa)
+                  </span>
+                )}
+              </div>
+              <span className="text-[11px] font-semibold text-violet-800 dark:text-violet-200">
+                Thay đổi
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setBeforeAfterFilter((cur) =>
+                  cur === 'broken-external' ? 'all' : 'broken-external'
+                )
+              }
+              className={`flex flex-col items-start gap-1 rounded-2xl p-3 text-left transition-all ${
+                beforeAfterFilter === 'broken-external'
+                  ? 'bg-rose-500/24 shadow-xs'
+                  : 'bg-rose-500/12 hover:bg-rose-500/18'
+              }`}
+            >
+              <span className="font-mono text-base font-bold text-rose-700 tabular-nums dark:text-rose-300">
+                ⚠ {baSummary.brokenExternal}
+              </span>
+              <span className="text-[11px] font-semibold text-rose-800 dark:text-rose-200">
+                Vỡ ngoài PR
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setBeforeAfterFilter((cur) => (cur === 'circular' ? 'all' : 'circular'))
+              }
+              className={`flex flex-col items-start gap-1 rounded-2xl p-3 text-left transition-all ${
+                beforeAfterFilter === 'circular'
+                  ? 'bg-amber-500/24 shadow-xs'
+                  : 'bg-amber-500/12 hover:bg-amber-500/18'
+              }`}
+            >
+              <span className="font-mono text-base font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                ↻ {baSummary.circularPairs}
+              </span>
+              <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+                Vòng lặp Circular
+              </span>
+            </button>
+          </div>
+
+          {/* Filter Pills + Quick Search */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+              {(
+                [
+                  {
+                    id: 'all' as const,
+                    label: 'Tất cả',
+                    count: effectiveBundle?.beforeAfter.items.length ?? 0
+                  },
+                  {
+                    id: 'broken-external' as const,
+                    label: 'Vỡ ngoài PR',
+                    count: baSummary.brokenExternal,
+                    accent:
+                      baSummary.brokenExternal > 0
+                        ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
+                        : undefined
+                  },
+                  {
+                    id: 'circular' as const,
+                    label: 'Circular',
+                    count: (effectiveBundle?.beforeAfter.items ?? []).filter(
+                      (i) => i.status === 'circular'
+                    ).length,
+                    accent:
+                      baSummary.circularPairs > 0
+                        ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
+                        : undefined
+                  },
+                  {
+                    id: 'added' as const,
+                    label: 'Thêm mới',
+                    count: baSummary.added,
+                    accent:
+                      baSummary.added > 0
+                        ? 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300'
+                        : undefined
+                  },
+                  {
+                    id: 'modified' as const,
+                    label: 'Sửa đổi',
+                    count: baSummary.modified
+                  },
+                  ...(baSummary.removed > 0
+                    ? [
+                        {
+                          id: 'removed' as const,
+                          label: 'Đã xóa',
+                          count: baSummary.removed
+                        }
+                      ]
+                    : [])
+                ] as Array<{
+                  id: BeforeAfterFilterMode;
+                  label: string;
+                  count: number;
+                  accent?: string;
+                }>
+              ).map((pill) => {
+                const active = beforeAfterFilter === pill.id;
+                return (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    onClick={() => setBeforeAfterFilter(pill.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                      active
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <span>{pill.label}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
+                        pill.accent ??
+                        (active
+                          ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                          : 'bg-[var(--bg-surface)]/70 text-[var(--text-muted)]')
+                      }`}
+                    >
+                      {pill.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded-xl bg-[var(--bg-elevated)]/90 px-2.5 py-1.5 focus-within:bg-[var(--bg-surface)] focus-within:shadow-xs">
+              <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={handleSearchKeyDown}
+                placeholder="Lọc theo module / file..."
+                className="w-40 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:w-52"
+              />
+              {normalizedSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="rounded-md p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 2-Column Side-by-Side Comparison Cards */}
+          {beforeAfterItems.length === 0 ? (
+            <div className="flex min-h-[260px] flex-col items-center justify-center gap-2 rounded-2xl bg-[var(--bg-canvas)]/70 p-8 text-center">
+              <GitCompareArrows className="h-6 w-6 text-[var(--text-muted)]" />
+              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                Không có mục đối chiếu nào khớp bộ lọc hiện tại
+              </div>
+              {beforeAfterFilter !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setBeforeAfterFilter('all')}
+                  className="mt-1 rounded-xl bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]"
+                >
+                  Xem tất cả thay đổi
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="flex max-h-[54vh] flex-col gap-2.5 overflow-y-auto pr-0.5">
+              {beforeAfterItems.map((item) => {
+                const statusMeta = BEFORE_AFTER_STATUS_META[item.status];
+                const chapterMeta = LANE_META[item.chapter] ?? LANE_META['config-tests'];
+
+                return (
+                  <div
+                    key={item.id}
+                    className="prism-card flex flex-col gap-2.5 rounded-2xl p-3.5"
+                  >
+                    {/* Card Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${statusMeta.pillClass}`}
+                        >
+                          {statusMeta.label}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${chapterMeta.pillClass}`}
+                        >
+                          {chapterMeta.shortTitle}
+                        </span>
+                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          {item.label}
+                        </span>
+                        <span className="hidden truncate font-mono text-[10.5px] text-[var(--text-muted)] sm:inline">
+                          {item.filePath}
+                        </span>
+                      </div>
+
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {(item.deltaLines.added > 0 || item.deltaLines.removed > 0) && (
+                          <span className="rounded-lg bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums">
+                            <span className="text-emerald-700 dark:text-emerald-400">
+                              +{item.deltaLines.added}
+                            </span>{' '}
+                            <span className="text-rose-700 dark:text-rose-400">
+                              -{item.deltaLines.removed}
+                            </span>
+                          </span>
+                        )}
+                        {item.findingCount > 0 && (
+                          <span className="rounded-full bg-amber-500/16 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                            {item.findingCount} cảnh báo
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenEntity({
+                              filePath: item.filePath,
+                              unitId: item.unitId,
+                              label: item.label,
+                              isExternal: item.isExternal || item.status === 'broken-external',
+                              subtitle: `Trước ↔ Sau PR · ${statusMeta.label}`
+                            })
+                          }
+                          className={
+                            item.isExternal || item.status === 'broken-external'
+                              ? 'inline-flex items-center gap-1 rounded-xl bg-rose-500/16 px-2.5 py-1 text-[10.5px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-300'
+                              : 'inline-flex items-center gap-1 rounded-xl bg-violet-500/14 px-2.5 py-1 text-[10.5px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300'
+                          }
+                        >
+                          {item.isExternal || item.status === 'broken-external' ? (
+                            <>
+                              <Eye className="h-3 w-3" />
+                              <span>Peek</span>
+                            </>
+                          ) : (
+                            <>
+                              <Code2 className="h-3 w-3" />
+                              <span>Mở Diff</span>
+                            </>
+                          )}
+                        </button>
+
+                        {onOpenInEditor && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenInEditor(item.filePath, 1)}
+                            className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <ExternalLink className="h-3 w-3 text-violet-600 dark:text-violet-300" />
+                            <span>Mở Editor</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Side-by-Side Before -> After Panels */}
+                    <div className="grid grid-cols-1 items-center gap-2 md:grid-cols-[1fr_auto_1fr]">
+                      {/* Left: Trước PR */}
+                      <div className="h-full rounded-xl bg-[var(--bg-elevated)]/80 px-3 py-2.5">
+                        <div className="mb-1 flex items-center justify-between text-[10px] font-bold tracking-wide text-[var(--text-muted)] uppercase">
+                          <span>Trước PR</span>
+                          <span className="font-mono font-normal normal-case">
+                            {run.pr.baseRef}
+                          </span>
+                        </div>
+                        <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                          {item.beforeSummary}
+                        </p>
+                      </div>
+
+                      {/* Center Arrow */}
+                      <div className="flex items-center justify-center">
+                        <span
+                          className={`flex h-7 w-7 items-center justify-center rounded-full ${statusMeta.arrowClass}`}
+                        >
+                          <ArrowRight className="h-3.5 w-3.5 rotate-90 md:rotate-0" />
+                        </span>
+                      </div>
+
+                      {/* Right: Sau PR */}
+                      <div className={`h-full rounded-xl px-3 py-2.5 ${statusMeta.afterPanelClass}`}>
+                        <div className="mb-1 flex items-center justify-between text-[10px] font-bold tracking-wide uppercase opacity-80">
+                          <span>Sau PR</span>
+                          <span className="font-mono font-normal normal-case">
+                            {run.pr.headRef}
+                          </span>
+                        </div>
+                        <p className="text-[11.5px] leading-relaxed">{item.afterSummary}</p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
     </div>

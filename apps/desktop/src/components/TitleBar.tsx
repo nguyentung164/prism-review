@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Code2,
   Command,
+  FlaskConical,
   GitPullRequest,
   HelpCircle,
   Loader2,
@@ -25,6 +26,7 @@ import type {
 } from '@prism/shared';
 import { isTauri } from '../api/client';
 import { PROVIDER_META } from '../utils/format';
+import type { VerificationStudioTab } from './VerificationStudioModal';
 
 interface TitleBarProps {
   theme: 'dark' | 'light';
@@ -50,6 +52,8 @@ interface TitleBarProps {
   onOpenExportModal: () => void;
   onOpenArchitectureGraph?: () => void;
   graphAlertCount?: number;
+  onOpenVerificationStudio?: (tab?: VerificationStudioTab) => void;
+  brokenSelectorCount?: number;
   liveWatchAvailable?: boolean;
   liveWatchActive?: boolean;
   liveWatchRefreshing?: boolean;
@@ -133,6 +137,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenExportModal,
     onOpenArchitectureGraph,
     graphAlertCount = 0,
+    onOpenVerificationStudio,
+    brokenSelectorCount = 0,
     liveWatchAvailable = false,
     liveWatchActive = false,
     liveWatchRefreshing = false,
@@ -245,6 +251,26 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     <span className="rounded-full bg-rose-500/16 px-1.5 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
                       {graphAlertCount}
                     </span>
+                  )}
+                </button>
+              )}
+
+              {onOpenVerificationStudio && (
+                <button
+                  type="button"
+                  onClick={() => onOpenVerificationStudio('e2e')}
+                  title="Trung tâm Xác minh E2E, Tự chữa Selector, Visual Diff & MCP (phím T)"
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg bg-cyan-500/12 px-2 text-[11px] font-medium text-cyan-800 transition-colors hover:bg-cyan-500/20 dark:bg-cyan-500/15 dark:text-cyan-200 dark:hover:bg-cyan-500/24"
+                >
+                  <FlaskConical className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
+                  <span className="hidden whitespace-nowrap md:inline">
+                    Kiểm thử<span className="hidden xl:inline"> AI</span>
+                  </span>
+                  {brokenSelectorCount > 0 && (
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500 dark:bg-amber-400"
+                      aria-label={`${brokenSelectorCount} selector bị gãy`}
+                    />
                   )}
                 </button>
               )}

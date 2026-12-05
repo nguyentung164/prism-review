@@ -368,6 +368,14 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               type="text"
               value={search}
               onChange={(e) => onChangeSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (search) onChangeSearch('');
+                  e.currentTarget.blur();
+                }
+              }}
               placeholder="Tìm component, service, file..."
               className="w-full rounded-lg bg-[var(--bg-canvas)] py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface)] focus:outline-none"
             />

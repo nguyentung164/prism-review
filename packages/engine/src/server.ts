@@ -556,12 +556,15 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
           await replyError(400, 'naturalLanguage is required');
           return;
         }
-        const compiled = await compileNaturalLanguageRule({
-          repoPath: body.repoPath || process.cwd(),
-          naturalLanguage: body.naturalLanguage,
-          sampleCode: body.sampleCode,
-          provider: body.provider ?? 'heuristic'
-        });
+        const compiled = await compileNaturalLanguageRule(
+          {
+            repoPath: body.repoPath || process.cwd(),
+            naturalLanguage: body.naturalLanguage,
+            sampleCode: body.sampleCode,
+            provider: body.provider ?? 'heuristic'
+          },
+          db
+        );
         await replyJson(200, compiled);
         return;
       }
@@ -741,11 +744,16 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
         // Case 3: Demo mode — reuse latest persisted demo run units for exact cache-aware estimate when available
         if (body.mode === 'demo') {
           const runs = db.listRuns();
-          const demoMeta = runs.find(
-            (r) =>
-              r.repoName.toLowerCase().includes('prism-demo') ||
-              r.repoPath.toLowerCase().includes('prism-demo')
-          );
+          const demoMeta = runs.find((r) => {
+            const name = r.repoName.toLowerCase();
+            const rp = r.repoPath.toLowerCase();
+            return (
+              name.includes('demo-angular-repo') ||
+              name.includes('prism-demo') ||
+              rp.includes('demo-angular-repo') ||
+              rp.includes('prism-demo')
+            );
+          });
           if (demoMeta) {
             const demoRun = db.getRun(demoMeta.id);
             if (demoRun && demoRun.units.length > 0) {

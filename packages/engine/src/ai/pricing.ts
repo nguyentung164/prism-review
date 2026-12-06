@@ -17,6 +17,10 @@ export const DEFAULT_USD_TO_VND_RATE = 25_500;
 export const LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE = 14_000;
 export const LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX = 4_500;
 
+/** Measured base CLI harness overhead tokens that remain even with lean flags (system prompt + structured output harness) */
+export const BASE_CLI_HARNESS_TOKENS_CLAUDE = 1_100;
+export const BASE_CLI_HARNESS_TOKENS_CODEX = 18_500;
+
 export function createDefaultAiBudgetSettings(): AiBudgetSettings {
   return {
     monthlyLimitUsd: 25,
@@ -410,14 +414,28 @@ export function estimateQuickAiCost(
   const perBatchOutput = Math.min(1_900, Math.max(480, Math.round((scopedUnits / Math.max(1, baseBatchesSingle)) * 340)));
 
   const claudeIn =
-    claudeBatches * (optBatchInput + (leanCli ? 0 : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE));
-  const codexIn =
-    codexBatches * (optBatchInput + (leanCli ? 0 : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX));
+    claudeBatches *
+    (optBatchInput +
+      BASE_CLI_HARNESS_TOKENS_CLAUDE +
+      (leanCli ? 0 : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE));
+  // Codex keeps ~18.5K base harness on batch 1, with ~75% prompt-cache discount on subsequent batches
+  const codexFreshIn =
+    codexBatches > 0
+      ? optBatchInput * codexBatches +
+        BASE_CLI_HARNESS_TOKENS_CODEX +
+        Math.max(0, codexBatches - 1) * Math.round(BASE_CLI_HARNESS_TOKENS_CODEX * 0.25) +
+        (leanCli ? 0 : codexBatches * LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX)
+      : 0;
+  const codexCacheReadIn =
+    codexBatches > 1 ? (codexBatches - 1) * Math.round(BASE_CLI_HARNESS_TOKENS_CODEX * 0.75) : 0;
+  const codexIn = codexFreshIn;
   const claudeOut = claudeBatches * perBatchOutput;
   const codexOut = codexBatches * perBatchOutput;
 
-  const claudeUnoptIn = claudeBatches * (rawBatchInput + LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE);
-  const codexUnoptIn = codexBatches * (rawBatchInput + LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX);
+  const claudeUnoptIn =
+    claudeBatches * (rawBatchInput + BASE_CLI_HARNESS_TOKENS_CLAUDE + LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE);
+  const codexUnoptIn =
+    codexBatches * (rawBatchInput + BASE_CLI_HARNESS_TOKENS_CODEX + LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX);
 
   const inputTokens = claudeIn + codexIn;
   const outputTokens = claudeOut + codexOut;
@@ -430,7 +448,7 @@ export function estimateQuickAiCost(
       : 0;
   const codexCost =
     codexBatches > 0
-      ? calculateCostUsd('codex-cli', req.codexModel, codexIn, codexOut, 0, settings)
+      ? calculateCostUsd('codex-cli', req.codexModel, codexIn, codexOut, codexCacheReadIn, settings)
       : 0;
   const costUsd = Number((claudeCost + codexCost).toFixed(4));
 

@@ -22,6 +22,8 @@ import type { PrismDatabase } from '../storage/db.js';
 import { runClaudeStructured } from './claude-cli.js';
 import { runCodexStructured } from './codex-cli.js';
 import {
+  BASE_CLI_HARNESS_TOKENS_CLAUDE,
+  BASE_CLI_HARNESS_TOKENS_CODEX,
   calculateCostUsd,
   createEmptyAiUsage,
   estimateTokensFromText,
@@ -1070,6 +1072,7 @@ export function estimateUnitsAiCost(params: {
   let savedCostUsd = 0;
   let cachedUnits = 0;
   let liveBatches = 0;
+  let liveCodexBatches = 0;
   let scopedUnits = 0;
 
   for (const batch of rawBatches) {
@@ -1146,16 +1149,37 @@ export function estimateUnitsAiCost(params: {
       batch.provider === 'claude-cli'
         ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
         : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX;
+    const isCodex = batch.provider === 'codex-cli';
+    const baseHarnessFresh = isCodex
+      ? liveCodexBatches === 0
+        ? BASE_CLI_HARNESS_TOKENS_CODEX
+        : Math.round(BASE_CLI_HARNESS_TOKENS_CODEX * 0.25)
+      : BASE_CLI_HARNESS_TOKENS_CLAUDE;
+    const baseHarnessCacheRead =
+      isCodex && liveCodexBatches > 0 ? Math.round(BASE_CLI_HARNESS_TOKENS_CODEX * 0.75) : 0;
+    if (isCodex) liveCodexBatches++;
+
     const semanticSavedTok = Math.round(strippedChars / 3.7);
 
-    const actualBatchIn = leanCli ? batchInTok : batchInTok + cliOverhead;
-    const unoptBatchIn = batchInTok + cliOverhead + semanticSavedTok;
+    const actualBatchIn = (leanCli ? batchInTok : batchInTok + cliOverhead) + baseHarnessFresh;
+    const unoptBatchIn =
+      batchInTok +
+      cliOverhead +
+      semanticSavedTok +
+      (isCodex ? BASE_CLI_HARNESS_TOKENS_CODEX : BASE_CLI_HARNESS_TOKENS_CLAUDE);
 
     inputTokens += actualBatchIn;
     outputTokens += batchOutTok;
     unoptimizedInputTokens += unoptBatchIn;
 
-    const batchCost = calculateCostUsd(batch.provider, model, actualBatchIn, batchOutTok, 0, settings);
+    const batchCost = calculateCostUsd(
+      batch.provider,
+      model,
+      actualBatchIn,
+      batchOutTok,
+      baseHarnessCacheRead,
+      settings
+    );
     const unoptBatchCost = calculateCostUsd(
       batch.provider,
       model,

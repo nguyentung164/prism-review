@@ -10,8 +10,15 @@ import {
 } from '@prism/shared';
 import { validateAstGrepPattern } from '../analyzer/ast-grep-runner.js';
 import { checkRegexSafety } from '../rules/dry-run.js';
+import type { PrismDatabase } from '../storage/db.js';
 import { runClaudeStructured } from './claude-cli.js';
 import { runCodexStructured } from './codex-cli.js';
+import {
+  calculateCostUsd,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
+  resolveModelRates
+} from './pricing.js';
 
 interface CompiledRulePayload {
   explanation: string;
@@ -653,7 +660,8 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
 }
 
 export async function compileNaturalLanguageRule(
-  req: CompileRuleRequest
+  req: CompileRuleRequest,
+  db?: PrismDatabase
 ): Promise<CompileRuleResponse> {
   if (!req.naturalLanguage || !req.naturalLanguage.trim()) {
     throw new Error('naturalLanguage rule text is required');
@@ -686,11 +694,15 @@ export async function compileNaturalLanguageRule(
   ].join('\n');
 
   try {
+    const budgetSettings = db?.getAiBudgetSettings();
+    const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
     const callOpts = {
       repoPath: req.repoPath,
       systemPrompt,
       userPrompt,
       schema: COMPILE_RULE_SCHEMA as unknown as Record<string, unknown>,
+      effort: 'low' as const,
+      leanCliFlags,
       timeoutMs: 90_000
     };
 
@@ -698,6 +710,56 @@ export async function compileNaturalLanguageRule(
       req.provider === 'claude-cli'
         ? await runClaudeStructured<CompiledRulePayload>(callOpts)
         : await runCodexStructured<CompiledRulePayload>(callOpts);
+
+    if (db && budgetSettings) {
+      const rates = resolveModelRates(req.provider, res.usage.model, budgetSettings);
+      const claudeCustomizedRates =
+        req.provider === 'claude-cli' &&
+        (budgetSettings.accounts.claude.inputPricePer1M !== 3.0 ||
+          budgetSettings.accounts.claude.outputPricePer1M !== 15.0);
+      const costUsd =
+        !claudeCustomizedRates &&
+        typeof res.usage.costUsd === 'number' &&
+        Number.isFinite(res.usage.costUsd)
+          ? Number(res.usage.costUsd.toFixed(6))
+          : calculateCostUsd(
+              req.provider,
+              res.usage.model,
+              res.usage.inputTokens,
+              res.usage.outputTokens,
+              res.usage.cacheReadTokens,
+              budgetSettings
+            );
+      const savedTok = leanCliFlags
+        ? req.provider === 'claude-cli'
+          ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
+          : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX
+        : 0;
+      const savedCostUsd = calculateCostUsd(
+        req.provider,
+        rates.modelLabel,
+        savedTok,
+        0,
+        0,
+        budgetSettings
+      );
+      db.recordAiUsage({
+        id: `usage-rule-${crypto.randomBytes(6).toString('hex')}`,
+        runId: 'rule-studio',
+        batchId: 'compile-rule',
+        repoName: req.repoPath.split(/[/\\]/).filter(Boolean).pop() || 'repo',
+        provider: req.provider,
+        model: rates.modelLabel,
+        inputTokens: res.usage.inputTokens,
+        outputTokens: res.usage.outputTokens,
+        cacheReadTokens: res.usage.cacheReadTokens,
+        savedInputTokens: savedTok,
+        costUsd,
+        savedCostUsd,
+        cached: false,
+        createdAt: new Date().toISOString()
+      });
+    }
 
     const payload = res.data;
     if (!payload?.rule?.name || !payload?.rule?.id) {

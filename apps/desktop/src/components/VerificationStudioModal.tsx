@@ -56,6 +56,8 @@ import type {
   VisualRegressionReport
 } from '@prism/shared';
 import { apiClient } from '../api/client';
+import { McpOneClickInstaller } from './McpOneClickInstaller';
+import { VerificationPowerPanel } from './VerificationPowerPanel';
 
 export type VerificationStudioTab = 'e2e' | 'self-healing' | 'visual-diff' | 'mcp';
 
@@ -349,6 +351,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [planError, setPlanError] = useState<string | null>(null);
   const [devServerUrl, setDevServerUrl] = useState('');
+  const [selectedAuthProfileId, setSelectedAuthProfileId] = useState<string | null>(null);
+  const [prdMarkdown, setPrdMarkdown] = useState('');
+  const [includeBackendApi, setIncludeBackendApi] = useState(false);
+  const [apiBaseUrl, setApiBaseUrl] = useState('');
   const [enableSelfHealing, setEnableSelfHealing] = useState(true);
   const [runningE2e, setRunningE2e] = useState(false);
   const [runningSingleTestId, setRunningSingleTestId] = useState<string | null>(null);
@@ -843,6 +849,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       const result = (await apiClient.runRuntimeVerification(originRunId, {
         baseUrl: requestBaseUrl,
         enableSelfHealing,
+        ...(selectedAuthProfileId ? { authProfileId: selectedAuthProfileId } : {}),
+        ...(prdMarkdown.trim() ? { prdMarkdown: prdMarkdown.trim() } : {}),
+        ...(includeBackendApi ? { includeBackendApi: true } : {}),
+        ...(apiBaseUrl.trim() ? { apiBaseUrl: apiBaseUrl.trim() } : {}),
         ...(testCaseIds && testCaseIds.length > 0 ? { testCaseIds } : {})
       })) as VerificationRunWithFallback;
 
@@ -1577,6 +1587,41 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           />
                         </span>
                       </button>
+
+                      {/* Verification Engine v2 Power Panel (Dev Servers, Auth, PRD, Backend API, Auto-Heal Loop, Export) */}
+                      {run && (
+                        <div className="w-full pt-1">
+                          <VerificationPowerPanel
+                            run={run}
+                            liveBaseUrl={devServerUrl}
+                            onSelectBaseUrl={setDevServerUrl}
+                            selectedAuthProfileId={selectedAuthProfileId}
+                            onSelectAuthProfileId={setSelectedAuthProfileId}
+                            prdMarkdown={prdMarkdown}
+                            onChangePrdMarkdown={setPrdMarkdown}
+                            includeBackendApi={includeBackendApi}
+                            onToggleIncludeBackendApi={setIncludeBackendApi}
+                            apiBaseUrl={apiBaseUrl}
+                            onChangeApiBaseUrl={setApiBaseUrl}
+                            onPlanGenerated={(plan) => {
+                              setTestPlan(plan);
+                              setSelectedTestCaseId(plan.testCases[0]?.id ?? null);
+                              if (runId) testPlanCacheRef.current.set(runId, plan);
+                            }}
+                            onVerificationUpdated={(nextVerification) => {
+                              setVerification(nextVerification as VerificationRunWithFallback);
+                              if (runId) {
+                                setBoundedCache(
+                                  verificationCacheRef.current,
+                                  runId,
+                                  nextVerification as VerificationRunWithFallback
+                                );
+                              }
+                            }}
+                            onNotify={onNotify}
+                          />
+                        </div>
+                      )}
 
                       {/* Primary Run Chromium E2E CTA */}
                       <button
@@ -3439,6 +3484,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                * ================================================================= */}
               {activeTab === 'mcp' && (
                 <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 sm:p-5">
+                  {/* 1-Click MCP IDE Auto-Installer (Cursor / Claude Code / Codex / Windsurf / VS Code) */}
+                  <McpOneClickInstaller onNotify={onNotify} />
+
                   {/* Visual 4-Step Closed-Loop Pipeline Banner */}
                   <div className="prism-aura shrink-0 rounded-2xl bg-[var(--bg-surface)]/95 p-3.5 shadow-xs">
                     <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -3465,7 +3513,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       <PipelineStepCard
                         step="02"
                         title="prism mcp (stdio)"
-                        subtitle="Gọi trực tiếp 7 công cụ xác minh nội bộ qua giao thức MCP"
+                        subtitle="Gọi trực tiếp 9 công cụ xác minh nội bộ qua giao thức MCP"
                         toneClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
                       />
                       <PipelineStepCard

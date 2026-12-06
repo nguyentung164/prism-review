@@ -1131,6 +1131,10 @@ export interface PrTestPlan {
   detectedRoutes: DetectedPrRoute[];
   testCases: PrTestCase[];
   fullPlaywrightSpec: string;
+  /** Optional PRD/Intent specification synthesized before business-flow test generation */
+  standardizedPrd?: StandardizedPrd;
+  /** Number of test cases promoted automatically from Regression Memory */
+  regressionCaseCount?: number;
 }
 
 export interface RuntimeStepTrace {
@@ -1185,6 +1189,16 @@ export interface RunPrVerificationRequest {
   enableSelfHealing?: boolean;
   /** Viewport preset width x height */
   viewport?: { width: number; height: number };
+  /** Optional saved encrypted Playwright storageState profile ID for authenticated testing */
+  authProfileId?: string;
+  /** Optional user-provided PRD / acceptance criteria markdown for intent-driven verification */
+  prdMarkdown?: string;
+  /** Also execute real Backend API functional, auth & negative payload checks */
+  includeBackendApi?: boolean;
+  /** Optional separate backend API base URL (defaults to baseUrl when omitted) */
+  apiBaseUrl?: string;
+  /** Optional Bearer token override for Backend API happy-path checks */
+  bearerToken?: string;
 }
 
 export interface PrRuntimeVerificationRun {
@@ -1212,6 +1226,14 @@ export interface PrRuntimeVerificationRun {
   results: PrTestCaseResult[];
   agentFeedbackPrompt: string;
   error?: string;
+  /** Optional Backend API functional & security check report executed alongside FE E2E */
+  apiReport?: BackendApiVerificationReport;
+  /** Authenticated profile metadata if verification ran with saved storageState */
+  authProfileUsed?: {
+    id: string;
+    name: string;
+    role?: string;
+  };
 }
 
 export interface McpToolInfo {
@@ -2002,3 +2024,220 @@ export type CompanionMobileSyncEvent =
       unreadCount: number;
       ts: number;
     };
+
+// ============================================================================
+// Verification Engine v2 — Auth Profiles, PRD Intent Planner, Backend API
+// Runner, Closed-Loop Verify-Heal, 1-Click MCP Installer, Export & CI/Benchmark
+// ============================================================================
+
+export interface VerificationAuthProfile {
+  id: string;
+  repoPath: string;
+  name: string;
+  role: string;
+  baseUrl: string;
+  cookieCount: number;
+  originCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CaptureAuthProfileRequest {
+  repoPath: string;
+  name: string;
+  role?: string;
+  loginUrl: string;
+  timeoutSeconds?: number;
+}
+
+export interface DetectedDevServer {
+  url: string;
+  port: number;
+  framework?: 'angular' | 'react' | 'vue' | 'vite' | 'next' | 'node' | 'generic';
+  statusCode: number;
+  title?: string;
+  responsiveMs: number;
+}
+
+export interface StandardizedPrdFeature {
+  id: string;
+  title: string;
+  userGoal: string;
+  acceptanceCriteria: string[];
+  edgeCases: string[];
+  relatedRoutes: string[];
+  relatedEndpoints: string[];
+  priority: 'p0' | 'p1' | 'p2';
+}
+
+export interface StandardizedPrd {
+  id: string;
+  runId: string;
+  generatedAt: string;
+  source: 'user-prd' | 'inferred-code' | 'hybrid';
+  providerUsed: 'deterministic' | 'claude-cli' | 'codex-cli';
+  productSummary: string;
+  features: StandardizedPrdFeature[];
+  rawPrdMarkdown?: string;
+}
+
+export interface GenerateIntentTestPlanRequest {
+  baseUrl?: string;
+  prdMarkdown?: string;
+  useAi?: boolean;
+  provider?: 'claude-cli' | 'codex-cli';
+  includeRegressionMemory?: boolean;
+}
+
+export type BackendApiTestKind =
+  | 'happy-path'
+  | 'missing-auth'
+  | 'invalid-role'
+  | 'bad-payload'
+  | 'schema-contract';
+
+export interface BackendApiTestCaseResult {
+  id: string;
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  endpoint: string;
+  url: string;
+  kind: BackendApiTestKind;
+  title: string;
+  expectedStatus: number[];
+  actualStatus: number | null;
+  status: 'passed' | 'failed' | 'skipped';
+  durationMs: number;
+  responsePreview?: string;
+  schemaViolations: string[];
+  error?: string;
+  probableFilePath?: string;
+}
+
+export interface BackendApiVerificationReport {
+  id: string;
+  runId: string;
+  apiBaseUrl: string;
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  status: 'passed' | 'failed' | 'skipped';
+  totals: {
+    total: number;
+    passed: number;
+    failed: number;
+    skipped: number;
+  };
+  results: BackendApiTestCaseResult[];
+  agentFeedbackPrompt: string;
+}
+
+export interface VerificationHealIteration {
+  iteration: number;
+  startedAt: string;
+  completedAt: string;
+  failedBefore: number;
+  failedAfter: number;
+  tscPassed: boolean;
+  fixedTestIds: string[];
+  remainingTestIds: string[];
+  changedFiles: string[];
+  summary: string;
+}
+
+export interface VerificationHealLoopRequest {
+  baseUrl?: string;
+  authProfileId?: string;
+  prdMarkdown?: string;
+  includeBackendApi?: boolean;
+  apiBaseUrl?: string;
+  bearerToken?: string;
+  provider?: 'claude-cli' | 'codex-cli' | 'auto';
+  maxIterations?: number;
+}
+
+export interface VerificationHealLoopResult {
+  id: string;
+  runId: string;
+  sessionId?: string;
+  status: 'converged' | 'improved' | 'no-change' | 'failed';
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  baselinePassRate: number;
+  finalPassRate: number;
+  iterations: VerificationHealIteration[];
+  filePatches: HealerFilePatch[];
+  finalVerification?: PrRuntimeVerificationRun;
+  summary: string;
+  error?: string;
+}
+
+export type McpClientId = 'cursor' | 'claude-code' | 'codex' | 'windsurf' | 'vscode';
+
+export interface McpInstallTargetStatus {
+  client: McpClientId;
+  label: string;
+  configPath: string;
+  detected: boolean;
+  installed: boolean;
+  error?: string;
+}
+
+export interface McpInstallResponse {
+  ok: boolean;
+  client: McpClientId;
+  configPath: string;
+  action: 'installed' | 'updated' | 'already-configured';
+  backupPath?: string;
+  message: string;
+}
+
+export interface ExportPlaywrightSpecRequest {
+  outputPath?: string;
+  overwrite?: boolean;
+  includeApiTests?: boolean;
+  onlyPassedOrHealed?: boolean;
+}
+
+export interface ExportPlaywrightSpecResponse {
+  ok: boolean;
+  relativePath: string;
+  absolutePath: string;
+  testCount: number;
+  bytesWritten: number;
+}
+
+export interface RegressionMemoryEntry {
+  id: string;
+  repoPath: string;
+  moduleKey: string;
+  routePath: string;
+  title: string;
+  category: PrTestCaseCategory;
+  caughtBugSummary: string;
+  steps: PrTestCaseStep[];
+  assertions: PrTestCaseAssertion[];
+  timesCaught: number;
+  lastCaughtAt: string;
+  sourceRunId: string;
+}
+
+export interface VerificationBenchmarkCase {
+  id: string;
+  name: string;
+  baselinePassRate: number;
+  finalPassRate: number;
+  healedCount: number;
+  durationMs: number;
+  passed: boolean;
+}
+
+export interface VerificationBenchmarkReport {
+  generatedAt: string;
+  repoPath: string;
+  cases: VerificationBenchmarkCase[];
+  avgBaselinePassRate: number;
+  avgFinalPassRate: number;
+  deltaPct: number;
+  avgDurationMs: number;
+}

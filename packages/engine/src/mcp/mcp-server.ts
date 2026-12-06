@@ -32,6 +32,8 @@ import { ReviewPipelineManager } from '../pipeline.js';
 import { loadEffectiveRules } from '../rules/loader.js';
 import { applyFindingFixToLocalFile, undoLocalPatch } from '../rules/local-patch.js';
 import { closeDb, getDb, type PrismDatabase } from '../storage/db.js';
+import { generateIntentDrivenTestPlan } from '../testing/prd-intent-planner.js';
+import { exportPlaywrightSpecToRepo } from '../testing/spec-exporter.js';
 
 // ============================================================================
 // Constants & Protocol Metadata
@@ -160,6 +162,18 @@ export const PRISM_MCP_TOOLS: McpToolInfo[] = [
     description:
       'Apply a PrismReview finding fix (or custom replacement) atomically to the local file on disk and return a patchId for safe undo. Pass undoPatchId to safely revert a prior patch.',
     category: 'review',
+  },
+  {
+    name: 'prism_verify_business_flow',
+    description:
+      'Run PRD/Intent-driven business-flow E2E verification + Regression Memory + optional authenticated Playwright session & Backend API security/contract checks in one closed-loop call.',
+    category: 'testsprite',
+  },
+  {
+    name: 'prism_export_playwright_spec',
+    description:
+      'Export a standalone, vendor-free @playwright/test .spec.ts regression file (with healed selectors and optional API contract tests) directly into the Git repository.',
+    category: 'testsprite',
   },
 ];
 
@@ -339,6 +353,23 @@ const MCP_TOOL_DEFINITIONS: McpToolSchema[] = [
           default: false,
           description: 'Include raw base64 PNG screenshot data URLs in the JSON payload (omitted by default to keep agent context compact).',
         },
+        authProfileId: {
+          type: 'string',
+          description: 'Optional saved encrypted Playwright storageState profile ID for authenticated routes.',
+        },
+        prdMarkdown: {
+          type: 'string',
+          description: 'Optional PRD / acceptance criteria markdown for intent-driven business flow test generation.',
+        },
+        includeBackendApi: {
+          type: 'boolean',
+          default: false,
+          description: 'Also run real Backend API functional, auth (401/403), bad-payload (400/422), and DTO schema contract checks.',
+        },
+        apiBaseUrl: {
+          type: 'string',
+          description: 'Optional separate backend API base URL (defaults to baseUrl).',
+        },
       },
       additionalProperties: false,
     },
@@ -397,6 +428,41 @@ const MCP_TOOL_DEFINITIONS: McpToolSchema[] = [
           default: false,
           description: 'Force revert even if the file changed externally after the patch was applied.',
         },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'prism_verify_business_flow',
+    description: TOOL_DESCRIPTIONS.get('prism_verify_business_flow')!,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'PrismReview run ID.' },
+        repoPath: { type: 'string', description: 'Repository path used to locate the latest review run if runId is omitted.' },
+        baseUrl: { type: 'string', description: 'Live local frontend dev server URL (e.g. http://localhost:4200).' },
+        prdMarkdown: { type: 'string', description: 'PRD, Jira ticket, or acceptance criteria markdown.' },
+        authProfileId: { type: 'string', description: 'Optional saved encrypted auth session profile ID.' },
+        includeBackendApi: { type: 'boolean', default: true, description: 'Include Backend API functional, auth & negative payload checks.' },
+        apiBaseUrl: { type: 'string', description: 'Optional separate backend API base URL.' },
+        bearerToken: { type: 'string', description: 'Optional Bearer token for Backend API happy-path checks.' },
+        enableSelfHealing: { type: 'boolean', default: true },
+        includeScreenshots: { type: 'boolean', default: false },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'prism_export_playwright_spec',
+    description: TOOL_DESCRIPTIONS.get('prism_export_playwright_spec')!,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'PrismReview run ID.' },
+        repoPath: { type: 'string', description: 'Repository path used to locate the latest review run if runId is omitted.' },
+        outputPath: { type: 'string', description: 'Relative path inside repository (e.g. tests/prism-review/pr-42.spec.ts).' },
+        overwrite: { type: 'boolean', default: true },
+        includeApiTests: { type: 'boolean', default: true },
       },
       additionalProperties: false,
     },
@@ -1381,16 +1447,31 @@ async function executeMcpTool(
         }
       }
 
+      const authProfileId = readOptionalString(args, 'authProfileId');
+      const prdMarkdown = readOptionalString(args, 'prdMarkdown');
+      const includeBackendApi = readOptionalBoolean(args, 'includeBackendApi') ?? false;
+      const apiBaseUrl = readOptionalString(args, 'apiBaseUrl');
+
       const verifyReq: RunPrVerificationRequest = {
         ...(baseUrl ? { baseUrl } : {}),
         ...(testCaseIds && testCaseIds.length > 0 ? { testCaseIds } : {}),
         enableSelfHealing,
         ...(viewport ? { viewport } : {}),
+        ...(authProfileId ? { authProfileId } : {}),
+        ...(prdMarkdown ? { prdMarkdown } : {}),
+        ...(includeBackendApi ? { includeBackendApi } : {}),
+        ...(apiBaseUrl ? { apiBaseUrl } : {}),
       };
 
-      const plan = extensions?.generatePrTestPlan
-        ? await extensions.generatePrTestPlan(run, { baseUrl: baseUrl ?? 'http://localhost:4200' })
-        : buildFallbackPrTestPlan(run, baseUrl ?? 'http://localhost:4200');
+      const plan = prdMarkdown
+        ? await generateIntentDrivenTestPlan(run, {
+            baseUrl: baseUrl ?? 'http://localhost:4200',
+            prdMarkdown,
+            includeRegressionMemory: true,
+          })
+        : extensions?.generatePrTestPlan
+          ? await extensions.generatePrTestPlan(run, { baseUrl: baseUrl ?? 'http://localhost:4200' })
+          : buildFallbackPrTestPlan(run, baseUrl ?? 'http://localhost:4200');
 
       if (extensions?.runPrRuntimeVerification) {
         const verified = await extensions.runPrRuntimeVerification(run, verifyReq, plan);
@@ -1428,6 +1509,62 @@ async function executeMcpTool(
         error: 'Playwright runtime verifier extension (runPrRuntimeVerification) is not configured.',
       };
       return fallbackRun;
+    }
+
+    case 'prism_verify_business_flow': {
+      const run = await resolveReviewRun(args, extensions);
+      const baseUrl = readOptionalString(args, 'baseUrl');
+      const prdMarkdown = readOptionalString(args, 'prdMarkdown');
+      const authProfileId = readOptionalString(args, 'authProfileId');
+      const includeBackendApi = readOptionalBoolean(args, 'includeBackendApi') ?? true;
+      const apiBaseUrl = readOptionalString(args, 'apiBaseUrl');
+      const bearerToken = readOptionalString(args, 'bearerToken');
+      const enableSelfHealing = readOptionalBoolean(args, 'enableSelfHealing') ?? true;
+      const includeScreenshots = readOptionalBoolean(args, 'includeScreenshots') ?? false;
+
+      const plan = await generateIntentDrivenTestPlan(run, {
+        baseUrl: baseUrl ?? 'http://localhost:4200',
+        prdMarkdown,
+        includeRegressionMemory: true,
+      });
+
+      const verifyReq: RunPrVerificationRequest = {
+        ...(baseUrl ? { baseUrl } : {}),
+        enableSelfHealing,
+        ...(authProfileId ? { authProfileId } : {}),
+        ...(prdMarkdown ? { prdMarkdown } : {}),
+        includeBackendApi,
+        ...(apiBaseUrl ? { apiBaseUrl } : {}),
+        ...(bearerToken ? { bearerToken } : {}),
+      };
+
+      if (extensions?.runPrRuntimeVerification) {
+        const verified = await extensions.runPrRuntimeVerification(run, verifyReq, plan);
+        return {
+          standardizedPrd: plan.standardizedPrd,
+          regressionCaseCount: plan.regressionCaseCount ?? 0,
+          verification: compactVerificationRunForMcp(verified, includeScreenshots),
+        };
+      }
+      return {
+        standardizedPrd: plan.standardizedPrd,
+        regressionCaseCount: plan.regressionCaseCount ?? 0,
+        testPlan: plan,
+        note: 'Playwright runtime verifier extension is not wired; returning intent-driven PrTestPlan.',
+      };
+    }
+
+    case 'prism_export_playwright_spec': {
+      const run = await resolveReviewRun(args, extensions);
+      const outputPath = readOptionalString(args, 'outputPath');
+      const overwrite = readOptionalBoolean(args, 'overwrite') ?? true;
+      const includeApiTests = readOptionalBoolean(args, 'includeApiTests') ?? true;
+      const plan = await generateIntentDrivenTestPlan(run, { includeRegressionMemory: true });
+      return await exportPlaywrightSpecToRepo(run, plan, {
+        outputPath,
+        overwrite,
+        includeApiTests,
+      });
     }
 
     case 'prism_self_heal_selectors': {

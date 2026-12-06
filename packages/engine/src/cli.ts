@@ -14,11 +14,14 @@ import {
 } from '@prism/shared';
 import { generateFixPrompt } from './ai/fix-prompt.js';
 import { buildArchifyBundle, scanRepoDNA } from './analyzer/index.js';
+import { installMcpForClient } from './mcp/mcp-installer.js';
 import { startPrismMcpStdioServer } from './mcp/mcp-server.js';
 import { ReviewPipelineManager } from './pipeline.js';
 import { startServer } from './server.js';
 import { closeDb, getDb } from './storage/db.js';
+import { runLocalVerificationBenchmark } from './testing/benchmark-runner.js';
 import { runPrRuntimeVerification } from './testing/playwright-runner.js';
+import { generateIntentDrivenTestPlan } from './testing/prd-intent-planner.js';
 import { generatePrTestPlan } from './testing/pr-test-planner.js';
 import { analyzePrSelfHealing } from './testing/self-healer.js';
 
@@ -97,6 +100,15 @@ Usage:
 
   prism serve [--port ${DEFAULT_ENGINE_PORT}]
       Start the local HTTP + SSE API server.
+
+  prism ci [repoPath] [--base main] [--head HEAD] [--pr <num>] [--fail-on critical|high|medium] [--verify-url <url>] [--prd <file>] [--api-url <url>] [--json]
+      Run headless CI/CD PR review + optional PRD-driven E2E/API gate (exit code 0=pass, 1=fail).
+
+  prism benchmark [repoPath] [--json]
+      Run deterministic local verification benchmark measuring baseline vs healed pass rate.
+
+  prism install-mcp <cursor|claude-code|codex|windsurf|vscode>
+      One-click install PrismReview MCP Server into your IDE or AI coding CLI.
 
   prism mcp
       Start the PrismReview MCP Server over stdio (JSON-RPC 2.0) for Claude Code, Cursor & Codex.
@@ -639,6 +651,160 @@ async function main(): Promise<void> {
 
   if (command === 'install-cli') {
     handleInstallCliCommand(flags);
+    return;
+  }
+
+  if (command === 'install-mcp') {
+    const client = positionals[0] as 'cursor' | 'claude-code' | 'codex' | 'windsurf' | 'vscode' | undefined;
+    const valid = new Set(['cursor', 'claude-code', 'codex', 'windsurf', 'vscode']);
+    if (!client || !valid.has(client)) {
+      console.error('Usage: prism install-mcp <cursor|claude-code|codex|windsurf|vscode>');
+      process.exitCode = 1;
+      return;
+    }
+    const res = installMcpForClient(client);
+    console.log(`[PrismReview MCP] ${res.action.toUpperCase()} (${res.client}): ${res.configPath}`);
+    if (res.backupPath) console.log(`  Backup: ${res.backupPath}`);
+    console.log(`  ${res.message}`);
+    return;
+  }
+
+  if (command === 'benchmark') {
+    const repoPath = path.resolve(expandHome(positionals[0] || process.cwd()));
+    const report = await runLocalVerificationBenchmark(repoPath);
+    if (flags.get('json') === true) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(`\nPrismReview Local Verification Benchmark (${report.repoPath})`);
+    console.log(
+      `  Baseline: ${report.avgBaselinePassRate}% -> Final: ${report.avgFinalPassRate}% (+${report.deltaPct}%) · Avg ${report.avgDurationMs}ms\n`
+    );
+    for (const c of report.cases) {
+      console.log(
+        `  ${c.passed ? '✓' : '✗'} ${c.name}: ${c.baselinePassRate}% -> ${c.finalPassRate}% (healed=${c.healedCount}, ${c.durationMs}ms)`
+      );
+    }
+    return;
+  }
+
+  if (command === 'ci') {
+    const repoPath = path.resolve(expandHome(positionals[0] || process.cwd()));
+    const prRaw = flags.get('pr');
+    const prNumber = typeof prRaw === 'string' && Number.isFinite(Number(prRaw)) ? Number(prRaw) : undefined;
+    const baseRef = typeof flags.get('base') === 'string' ? (flags.get('base') as string) : undefined;
+    const headRef = typeof flags.get('head') === 'string' ? (flags.get('head') as string) : undefined;
+    const provider =
+      typeof flags.get('provider') === 'string'
+        ? (flags.get('provider') as ReviewProvider)
+        : 'ast-only';
+    const failOn =
+      typeof flags.get('fail-on') === 'string'
+        ? (flags.get('fail-on') as 'critical' | 'high' | 'medium')
+        : 'critical';
+    const verifyUrl =
+      typeof flags.get('verify-url') === 'string' ? (flags.get('verify-url') as string) : undefined;
+    const apiUrl =
+      typeof flags.get('api-url') === 'string' ? (flags.get('api-url') as string) : undefined;
+    const prdFile = typeof flags.get('prd') === 'string' ? (flags.get('prd') as string) : undefined;
+    const prdMarkdown =
+      prdFile && fs.existsSync(path.resolve(expandHome(prdFile)))
+        ? fs.readFileSync(path.resolve(expandHome(prdFile)), 'utf8')
+        : undefined;
+
+    const db = getDb();
+    try {
+      const pipeline = new ReviewPipelineManager(db);
+      const { runId } = await pipeline.startReview({
+        repoPath,
+        prNumber,
+        baseRef: prNumber ? undefined : baseRef ?? 'main',
+        headRef: prNumber ? undefined : headRef ?? 'HEAD',
+        provider
+      });
+      await new Promise<void>((resolve) => {
+        const unsub = pipeline.subscribe(runId, (ev) => {
+          if (ev.stage === 'completed' || ev.stage === 'error' || ev.stage === 'paused-rate-limit') {
+            unsub();
+            resolve();
+          }
+        });
+        const snap = db.getRun(runId);
+        if (
+          snap &&
+          (snap.status === 'completed' ||
+            snap.status === 'failed' ||
+            snap.status === 'cancelled' ||
+            snap.status === 'paused-rate-limit')
+        ) {
+          unsub();
+          resolve();
+        }
+      });
+
+      const run = db.getRun(runId);
+      if (!run) {
+        console.error(`Error: CI review run ${runId} failed to produce results.`);
+        process.exitCode = 1;
+        return;
+      }
+
+      let verification: Awaited<ReturnType<typeof runPrRuntimeVerification>> | undefined;
+      if (verifyUrl || apiUrl) {
+        const plan = await generateIntentDrivenTestPlan(run, {
+          baseUrl: verifyUrl,
+          prdMarkdown,
+          includeRegressionMemory: true
+        });
+        verification = await runPrRuntimeVerification(run, plan, {
+          baseUrl: verifyUrl,
+          prdMarkdown,
+          includeBackendApi: Boolean(apiUrl || verifyUrl),
+          apiBaseUrl: apiUrl ?? verifyUrl
+        });
+      }
+
+      const counts = run.summary?.countsBySeverity ?? { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+      const violatedFindings =
+        failOn === 'medium'
+          ? counts.critical + counts.high + counts.medium
+          : failOn === 'high'
+            ? counts.critical + counts.high
+            : counts.critical;
+      const runtimeFailed = verification?.status === 'failed' || verification?.status === 'error';
+      const passed = violatedFindings === 0 && !runtimeFailed;
+
+      if (flags.get('json') === true) {
+        console.log(
+          JSON.stringify(
+            {
+              passed,
+              runId: run.id,
+              healthScore: run.summary?.healthScore ?? 100,
+              countsBySeverity: counts,
+              failOn,
+              verification: verification
+                ? { status: verification.status, totals: verification.totals, apiReport: verification.apiReport }
+                : undefined
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        console.log(
+          `\n[PrismReview CI] ${passed ? 'PASS' : 'FAIL'} · Health ${run.summary?.healthScore ?? 100}/100 · Critical=${counts.critical} High=${counts.high} Medium=${counts.medium}`
+        );
+        if (verification) {
+          console.log(
+            `[PrismReview CI] Runtime E2E: ${verification.status.toUpperCase()} (${verification.totals.passed}/${verification.totals.total} passed, ${verification.totals.healed} healed, ${verification.totals.failed} failed)`
+          );
+        }
+      }
+      process.exitCode = passed ? 0 : 1;
+    } finally {
+      closeDb();
+    }
     return;
   }
 

@@ -17,8 +17,10 @@ import {
   type AutopilotConfig,
   type AutopilotEvent,
   type AutopilotStatusResponse,
+  type BackendApiVerificationReport,
   type BatchFindingUpdateItem,
   type BatchFindingUpdateResponse,
+  type CaptureAuthProfileRequest,
   type CompanionPairingOffer,
   type CompanionPermissionMode,
   type CompanionRealtimeEvent,
@@ -30,11 +32,14 @@ import {
   type CrossExamReport,
   type CrossExamRequest,
   type DeleteManualFindingResponse,
+  type DetectedDevServer,
   type DiscoverRepoInstructionsResponse,
   type DryRunRuleRequest,
   type DryRunRuleResponse,
   type EditorsResponse,
   type EnvironmentStatus,
+  type ExportPlaywrightSpecRequest,
+  type ExportPlaywrightSpecResponse,
   type FalsePositiveSuppression,
   type FileSliceResponse,
   type Finding,
@@ -42,13 +47,17 @@ import {
   type FixPromptOptions,
   type FixPromptResult,
   type FullStackMonorepoReport,
+  type GenerateIntentTestPlanRequest,
   type GitHubPublishRequest,
   type GitHubPublishResult,
   type ImportRepoRulesRequest,
   type ImportRepoRulesResponse,
   type InboxResponse,
   type LaunchTarget,
+  type McpClientId,
   type McpConfigResponse,
+  type McpInstallResponse,
+  type McpInstallTargetStatus,
   type OpenInEditorRequest,
   type OpenInEditorResponse,
   type PrHealerRequest,
@@ -57,6 +66,7 @@ import {
   type PrSummary,
   type PrTestPlan,
   type PrWalkthroughBundle,
+  type RegressionMemoryEntry,
   type RepoDNA,
   type ReviewProvider,
   type ReviewRule,
@@ -73,6 +83,10 @@ import {
   type UndoLocalFixResponse,
   type UnitAiReviewRequest,
   type UnitAiReviewResponse,
+  type VerificationAuthProfile,
+  type VerificationBenchmarkReport,
+  type VerificationHealLoopRequest,
+  type VerificationHealLoopResult,
   type VisualRegressionReport,
   type VisualRegressionRequest,
   type WorkingTreeStatus,
@@ -1010,6 +1024,115 @@ export const apiClient = {
 
   subscribeCompanionEvents(onEvent: (event: CompanionRealtimeEvent) => void): () => void {
     return subscribeCompanionEvents(onEvent);
+  },
+
+  // Verification Engine v2 — Auth Profiles, Dev Servers, PRD Intent Plan, Backend API, Heal Loop, Export & 1-Click MCP
+  detectDevServers(): Promise<{ servers: DetectedDevServer[] }> {
+    return request<{ servers: DetectedDevServer[] }>('/api/verification/dev-servers');
+  },
+
+  listAuthProfiles(repoPath: string): Promise<{ profiles: VerificationAuthProfile[] }> {
+    return request<{ profiles: VerificationAuthProfile[] }>(
+      `/api/verification/auth-profiles?repoPath=${encodeURIComponent(repoPath)}`
+    );
+  },
+
+  captureAuthProfile(
+    payload: CaptureAuthProfileRequest
+  ): Promise<{ profile: VerificationAuthProfile }> {
+    return request<{ profile: VerificationAuthProfile }>('/api/verification/auth-profiles/capture', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  deleteAuthProfile(profileId: string): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(
+      `/api/verification/auth-profiles/${encodeURIComponent(profileId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  generateIntentTestPlan(
+    runId: string,
+    payload: GenerateIntentTestPlanRequest
+  ): Promise<PrTestPlan> {
+    return request<PrTestPlan>(`/api/runs/${encodeURIComponent(runId)}/prd-plan`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  runBackendApiVerification(
+    runId: string,
+    payload: { apiBaseUrl: string; authProfileId?: string; bearerToken?: string }
+  ): Promise<BackendApiVerificationReport> {
+    return request<BackendApiVerificationReport>(
+      `/api/runs/${encodeURIComponent(runId)}/api-verify`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
+  },
+
+  runVerificationHealLoop(
+    runId: string,
+    payload: VerificationHealLoopRequest
+  ): Promise<VerificationHealLoopResult> {
+    return request<VerificationHealLoopResult>(
+      `/api/runs/${encodeURIComponent(runId)}/heal-loop`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
+  },
+
+  applyVerificationHealPatches(
+    loopId: string
+  ): Promise<{ appliedFiles: string[]; backupId: string }> {
+    return request<{ appliedFiles: string[]; backupId: string }>(
+      `/api/verification/heal-loop/${encodeURIComponent(loopId)}/apply`,
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+  },
+
+  exportPlaywrightSpec(
+    runId: string,
+    payload: ExportPlaywrightSpecRequest
+  ): Promise<ExportPlaywrightSpecResponse> {
+    return request<ExportPlaywrightSpecResponse>(
+      `/api/runs/${encodeURIComponent(runId)}/export-spec`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
+  },
+
+  listRegressionMemory(repoPath: string): Promise<{ entries: RegressionMemoryEntry[] }> {
+    return request<{ entries: RegressionMemoryEntry[] }>(
+      `/api/verification/regression-memory?repoPath=${encodeURIComponent(repoPath)}`
+    );
+  },
+
+  runVerificationBenchmark(repoPath: string): Promise<VerificationBenchmarkReport> {
+    return request<VerificationBenchmarkReport>('/api/verification/benchmark', {
+      method: 'POST',
+      body: JSON.stringify({ repoPath })
+    });
+  },
+
+  getMcpInstallStatuses(): Promise<{ targets: McpInstallTargetStatus[] }> {
+    return request<{ targets: McpInstallTargetStatus[] }>('/api/mcp/status');
+  },
+
+  installMcpClient(client: McpClientId): Promise<McpInstallResponse> {
+    return request<McpInstallResponse>('/api/mcp/install', {
+      method: 'POST',
+      body: JSON.stringify({ client })
+    });
   }
 };
 

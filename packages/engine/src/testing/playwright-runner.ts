@@ -30,6 +30,9 @@ import type {
   SelfHealingProposal,
   SelfHealingStrategy,
 } from '@prism/shared';
+import { runBackendApiVerification } from './api-runner.js';
+import { loadAuthStorageState } from './auth-profiles.js';
+import { recordVerificationRegressions } from './regression-memory.js';
 import { findSpecFileMatchForSelector } from './self-healer.js';
 
 // ============================================================================
@@ -2885,6 +2888,32 @@ export async function runPrRuntimeVerification(
   // 3. Extract PR diff data-testid rename hints for Autify-style self-healing
   const renameHints = extractRenamedTestIds(run);
 
+  // 3b. Load encrypted Playwright storageState if an authProfileId was specified
+  const loadedAuth = req?.authProfileId
+    ? await loadAuthStorageState(req.authProfileId).catch(() => null)
+    : null;
+  const playwrightStorageState = loadedAuth
+    ? {
+        cookies: loadedAuth.storageState.cookies.map((c) => ({
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path,
+          expires: typeof c.expires === 'number' ? c.expires : -1,
+          httpOnly: Boolean(c.httpOnly),
+          secure: Boolean(c.secure),
+          sameSite: c.sameSite ?? ('Lax' as const),
+        })),
+        origins: loadedAuth.storageState.origins.map((o) => ({
+          origin: o.origin,
+          localStorage: o.localStorage.map((entry) => ({
+            name: entry.name,
+            value: entry.value,
+          })),
+        })),
+      }
+    : undefined;
+
   let browser: Browser | null = null;
 
   try {
@@ -2963,6 +2992,7 @@ export async function runPrRuntimeVerification(
             viewport,
             colorScheme: sandboxTheme,
             ignoreHTTPSErrors: true,
+            ...(playwrightStorageState ? { storageState: playwrightStorageState } : {}),
           });
           results[idx] = await executeTestCaseInContext({
             context,
@@ -3018,11 +3048,29 @@ export async function runPrRuntimeVerification(
       ),
     };
 
+    // Optional Backend API Functional & Security verification alongside FE E2E
+    let apiReport: PrRuntimeVerificationRun['apiReport'];
+    const targetApiUrl = req?.apiBaseUrl?.trim() || (liveReachable ? effectiveBaseUrl : '');
+    if (req?.includeBackendApi && targetApiUrl) {
+      const cookieHeader = loadedAuth?.storageState.cookies.length
+        ? loadedAuth.storageState.cookies.map((c) => `${c.name}=${c.value}`).join('; ')
+        : undefined;
+      apiReport = await runBackendApiVerification(run, {
+        apiBaseUrl: targetApiUrl,
+        cookieHeader,
+        bearerToken: req.bearerToken,
+      }).catch(() => undefined);
+    }
+
     const overallStatus: PrRuntimeVerificationRun['status'] =
-      totals.failed > 0 ? 'failed' : totals.healed > 0 ? 'healed' : 'passed';
+      totals.failed > 0 || apiReport?.status === 'failed'
+        ? 'failed'
+        : totals.healed > 0
+          ? 'healed'
+          : 'passed';
 
     const completedAt = new Date().toISOString();
-    const agentFeedbackPrompt = buildAgentFeedbackPrompt(run, plan, {
+    const feFeedbackPrompt = buildAgentFeedbackPrompt(run, plan, {
       mode,
       browserName: detectedBrowser.name,
       baseUrl: effectiveBaseUrl,
@@ -3031,8 +3079,12 @@ export async function runPrRuntimeVerification(
       results,
       fallbackReason,
     });
+    const agentFeedbackPrompt =
+      apiReport && apiReport.status === 'failed' && apiReport.agentFeedbackPrompt
+        ? `${feFeedbackPrompt}\n\n---\n\n${apiReport.agentFeedbackPrompt}`
+        : feFeedbackPrompt;
 
-    return {
+    const finalVerification: PrRuntimeVerificationRun & { fallbackReason?: string } = {
       id: verificationId,
       runId: run.id,
       planId: plan.id,
@@ -3049,8 +3101,29 @@ export async function runPrRuntimeVerification(
       totals,
       results,
       agentFeedbackPrompt,
+      ...(apiReport ? { apiReport } : {}),
+      ...(loadedAuth
+        ? {
+            authProfileUsed: {
+              id: loadedAuth.profile.id,
+              name: loadedAuth.profile.name,
+              role: loadedAuth.profile.role,
+            },
+          }
+        : {}),
       ...(fallbackReason ? { fallbackReason } : {}),
     };
+
+    // Persist any newly caught runtime bugs into Regression Memory for future PR runs
+    if (mode === 'chromium-live' && (totals.failed > 0 || totals.healed > 0)) {
+      try {
+        recordVerificationRegressions(run, plan, finalVerification);
+      } catch {
+        // Non-fatal regression memory write failure
+      }
+    }
+
+    return finalVerification;
   } finally {
     if (browser) {
       await browser.close().catch(() => {});

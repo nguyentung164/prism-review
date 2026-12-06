@@ -77,7 +77,24 @@ import {
   type WorkingTreeWatcherHandle
 } from './git/index.js';
 import { CompanionBridgeManager } from './companion/companion-bridge.js';
+import { detectMcpClientStatuses, installMcpForClient } from './mcp/mcp-installer.js';
 import { getMcpConfigSnippet } from './mcp/mcp-server.js';
+import { runBackendApiVerification } from './testing/api-runner.js';
+import {
+  captureAuthProfileInteractive,
+  deleteAuthProfile,
+  detectRunningDevServers,
+  listAuthProfiles,
+  loadAuthStorageState
+} from './testing/auth-profiles.js';
+import { runLocalVerificationBenchmark } from './testing/benchmark-runner.js';
+import { generateIntentDrivenTestPlan } from './testing/prd-intent-planner.js';
+import { listRegressionMemory } from './testing/regression-memory.js';
+import { exportPlaywrightSpecToRepo } from './testing/spec-exporter.js';
+import {
+  applyVerificationHealLoopPatches,
+  runVerificationHealLoop
+} from './testing/verify-heal-loop.js';
 import { ReviewPipelineManager } from './pipeline.js';
 import { checkRegexSafety, dryRunRule } from './rules/dry-run.js';
 import {
@@ -1464,6 +1481,100 @@ export function createPrismServer(
         return;
       }
 
+      // ── GET /api/mcp/status & POST /api/mcp/install (1-Click IDE MCP) ──
+      if (!isCompanion && method === 'GET' && pathname === '/api/mcp/status') {
+        await replyJson(200, { targets: detectMcpClientStatuses() });
+        return;
+      }
+      if (!isCompanion && method === 'POST' && pathname === '/api/mcp/install') {
+        const body = await readJsonBody<{ client?: string }>(req);
+        const validClients = new Set(['cursor', 'claude-code', 'codex', 'windsurf', 'vscode']);
+        if (!body?.client || !validClients.has(body.client)) {
+          await replyError(400, 'Invalid client: must be cursor, claude-code, codex, windsurf, or vscode');
+          return;
+        }
+        try {
+          const result = installMcpForClient(
+            body.client as 'cursor' | 'claude-code' | 'codex' | 'windsurf' | 'vscode'
+          );
+          await replyJson(200, result);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+
+      // ── Verification v2 Global Routes (Dev Servers, Auth Profiles, Regression, Benchmark) ──
+      if (!isCompanion && pathname.startsWith('/api/verification/')) {
+        if (method === 'GET' && pathname === '/api/verification/dev-servers') {
+          const servers = await detectRunningDevServers();
+          await replyJson(200, { servers });
+          return;
+        }
+        if (method === 'GET' && pathname === '/api/verification/auth-profiles') {
+          const repoPath = url.searchParams.get('repoPath') || undefined;
+          const profiles = await listAuthProfiles(repoPath);
+          await replyJson(200, { profiles });
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/verification/auth-profiles/capture') {
+          const body = await readJsonBody<{
+            repoPath?: string;
+            name?: string;
+            role?: string;
+            loginUrl?: string;
+            timeoutSeconds?: number;
+          }>(req);
+          if (!body?.repoPath?.trim() || !body?.name?.trim() || !body?.loginUrl?.trim()) {
+            await replyError(400, 'repoPath, name, and loginUrl are required');
+            return;
+          }
+          try {
+            const profile = await captureAuthProfileInteractive({
+              repoPath: body.repoPath,
+              name: body.name,
+              role: body.role,
+              loginUrl: body.loginUrl,
+              timeoutSeconds: body.timeoutSeconds
+            });
+            await replyJson(200, { profile });
+          } catch (err) {
+            await replyError(400, err instanceof Error ? err.message : String(err));
+          }
+          return;
+        }
+        const delAuthMatch = pathname.match(/^\/api\/verification\/auth-profiles\/([^/]+)$/);
+        if (method === 'DELETE' && delAuthMatch) {
+          const profileId = safeDecodeParam(delAuthMatch[1]);
+          const deleted = await deleteAuthProfile(profileId);
+          await replyJson(200, { deleted });
+          return;
+        }
+        if (method === 'GET' && pathname === '/api/verification/regression-memory') {
+          const repoPath = url.searchParams.get('repoPath') || undefined;
+          const entries = listRegressionMemory(repoPath);
+          await replyJson(200, { entries });
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/verification/benchmark') {
+          const body = await readJsonBody<{ repoPath?: string }>(req);
+          const report = await runLocalVerificationBenchmark(body?.repoPath || process.cwd());
+          await replyJson(200, report);
+          return;
+        }
+        const applyLoopMatch = pathname.match(/^\/api\/verification\/heal-loop\/([^/]+)\/apply$/);
+        if (method === 'POST' && applyLoopMatch) {
+          const loopId = safeDecodeParam(applyLoopMatch[1]);
+          try {
+            const applied = await applyVerificationHealLoopPatches(loopId);
+            await replyJson(200, applied);
+          } catch (err) {
+            await replyError(400, err instanceof Error ? err.message : String(err));
+          }
+          return;
+        }
+      }
+
       // ── POST /api/open-in-editor ───────────────────────────────────────
       if (method === 'POST' && pathname === '/api/open-in-editor') {
         const body = await readJsonBody<Partial<OpenInEditorRequest>>(req);
@@ -2408,9 +2519,129 @@ export function createPrismServer(
           return;
         }
         const body = await readJsonBody<RunPrVerificationRequest>(req);
-        const plan = generatePrTestPlan(run, { baseUrl: body?.baseUrl });
+        const plan = body?.prdMarkdown?.trim()
+          ? await generateIntentDrivenTestPlan(run, {
+              baseUrl: body.baseUrl,
+              prdMarkdown: body.prdMarkdown,
+              includeRegressionMemory: true
+            })
+          : generatePrTestPlan(run, { baseUrl: body?.baseUrl });
         const result = await runPrRuntimeVerification(run, plan, body);
         await replyJson(200, result);
+        return;
+      }
+
+      // ── POST /api/runs/:runId/prd-plan ─────────────────────────────────
+      const prdPlanMatch = pathname.match(/^\/api\/runs\/([^/]+)\/prd-plan$/);
+      if (!isCompanion && method === 'POST' && prdPlanMatch) {
+        const runId = safeDecodeParam(prdPlanMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const body = await readJsonBody<{
+          baseUrl?: string;
+          prdMarkdown?: string;
+          useAi?: boolean;
+          provider?: 'claude-cli' | 'codex-cli';
+          includeRegressionMemory?: boolean;
+        }>(req);
+        const plan = await generateIntentDrivenTestPlan(run, body ?? {});
+        await replyJson(200, plan);
+        return;
+      }
+
+      // ── POST /api/runs/:runId/api-verify ───────────────────────────────
+      const apiVerifyMatch = pathname.match(/^\/api\/runs\/([^/]+)\/api-verify$/);
+      if (!isCompanion && method === 'POST' && apiVerifyMatch) {
+        const runId = safeDecodeParam(apiVerifyMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const body = await readJsonBody<{
+          apiBaseUrl?: string;
+          authProfileId?: string;
+          bearerToken?: string;
+        }>(req);
+        if (!body?.apiBaseUrl?.trim()) {
+          await replyError(400, 'apiBaseUrl is required');
+          return;
+        }
+        try {
+          const loaded = body.authProfileId
+            ? await loadAuthStorageState(body.authProfileId).catch(() => null)
+            : null;
+          const cookieHeader = loaded?.storageState.cookies.length
+            ? loaded.storageState.cookies.map((c) => `${c.name}=${c.value}`).join('; ')
+            : undefined;
+          const report = await runBackendApiVerification(run, {
+            apiBaseUrl: body.apiBaseUrl,
+            cookieHeader,
+            bearerToken: body.bearerToken
+          });
+          await replyJson(200, report);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+
+      // ── POST /api/runs/:runId/heal-loop ────────────────────────────────
+      const healLoopMatch = pathname.match(/^\/api\/runs\/([^/]+)\/heal-loop$/);
+      if (!isCompanion && method === 'POST' && healLoopMatch) {
+        const runId = safeDecodeParam(healLoopMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const body = await readJsonBody<{
+          baseUrl?: string;
+          authProfileId?: string;
+          prdMarkdown?: string;
+          includeBackendApi?: boolean;
+          apiBaseUrl?: string;
+          bearerToken?: string;
+          provider?: 'claude-cli' | 'codex-cli' | 'auto';
+          maxIterations?: number;
+        }>(req);
+        const result = await runVerificationHealLoop(run, body ?? {}, {
+          generatePlan: (r, baseUrl, prdMarkdown) =>
+            generateIntentDrivenTestPlan(r, {
+              baseUrl,
+              prdMarkdown,
+              includeRegressionMemory: true
+            })
+        });
+        await replyJson(200, result);
+        return;
+      }
+
+      // ── POST /api/runs/:runId/export-spec ──────────────────────────────
+      const exportSpecMatch = pathname.match(/^\/api\/runs\/([^/]+)\/export-spec$/);
+      if (!isCompanion && method === 'POST' && exportSpecMatch) {
+        const runId = safeDecodeParam(exportSpecMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const body = await readJsonBody<{
+          outputPath?: string;
+          overwrite?: boolean;
+          includeApiTests?: boolean;
+          onlyPassedOrHealed?: boolean;
+        }>(req);
+        try {
+          const plan = await generateIntentDrivenTestPlan(run, { includeRegressionMemory: true });
+          const exported = await exportPlaywrightSpecToRepo(run, plan, body ?? {});
+          await replyJson(200, exported);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+        }
         return;
       }
 

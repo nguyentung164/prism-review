@@ -21,6 +21,7 @@ import {
   type BatchFindingUpdateResponse,
   type CompanionPairingOffer,
   type CompanionPermissionMode,
+  type CompanionRealtimeEvent,
   type CompanionStatusResponse,
   type CompileRuleRequest,
   type CompileRuleResponse,
@@ -1005,6 +1006,10 @@ export const apiClient = {
     onError?: () => void
   ): () => void {
     return subscribeWorkingTreeWatch(repoPath, onEvent, onError);
+  },
+
+  subscribeCompanionEvents(onEvent: (event: CompanionRealtimeEvent) => void): () => void {
+    return subscribeCompanionEvents(onEvent);
   }
 };
 
@@ -1272,6 +1277,89 @@ export function subscribeWorkingTreeWatch(
 
   return () => {
     closed = true;
+    if (es) {
+      es.close();
+      es = null;
+    }
+  };
+}
+
+/**
+ * Subscribe to real-time Remote Companion SSE stream `/api/companion/stream`
+ * for instant device pairing notifications, live device list updates, and mobile triage sync.
+ */
+export function subscribeCompanionEvents(
+  onEvent: (event: CompanionRealtimeEvent) => void
+): () => void {
+  let closed = false;
+  let es: EventSource | null = null;
+  let retryTimer: number | null = null;
+  let retryDelayMs = 1500;
+
+  const parseAndEmit = (ev: Event) => {
+    if (closed) return;
+    const raw = (ev as MessageEvent<string>).data;
+    if (typeof raw !== 'string' || !raw) return;
+    try {
+      const parsed = JSON.parse(raw) as CompanionRealtimeEvent;
+      if (parsed && typeof parsed === 'object' && 'type' in parsed) {
+        onEvent(parsed);
+      }
+    } catch {
+      // ignore malformed payloads
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (closed || retryTimer !== null) return;
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      retryDelayMs = Math.min(retryDelayMs * 1.5, 10_000);
+      void openStream();
+    }, retryDelayMs);
+  };
+
+  const openStream = async () => {
+    if (closed) return;
+    const token = await getEngineAuthToken();
+    if (closed) return;
+    const base = `${ENGINE_URL}/api/companion/stream`;
+    const authedUrl = token ? `${base}?token=${encodeURIComponent(token)}` : base;
+    try {
+      es?.close();
+      es = new EventSource(authedUrl);
+      es.onopen = () => {
+        retryDelayMs = 1500;
+      };
+      for (const name of [
+        'snapshot',
+        'device_paired',
+        'device_revoked',
+        'device_activity',
+        'status_changed'
+      ]) {
+        es.addEventListener(name, parseAndEmit);
+      }
+      es.onmessage = parseAndEmit;
+      es.onerror = () => {
+        if (closed) return;
+        es?.close();
+        es = null;
+        scheduleReconnect();
+      };
+    } catch {
+      scheduleReconnect();
+    }
+  };
+
+  void openStream();
+
+  return () => {
+    closed = true;
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (es) {
       es.close();
       es = null;

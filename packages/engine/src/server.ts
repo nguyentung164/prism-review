@@ -732,6 +732,46 @@ export function createPrismServer(
 
       // ── Remote Companion Bridge Admin Routes (Desktop loopback ONLY) ───
       if (!isCompanion && pathname.startsWith('/api/companion')) {
+        if (method === 'GET' && pathname === '/api/companion/stream') {
+          const allowedOrigin = getAllowedRequestOrigin(req);
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            Vary: 'Origin',
+            'X-Accel-Buffering': 'no',
+            ...(allowedOrigin
+              ? {
+                  'Access-Control-Allow-Origin': allowedOrigin,
+                  'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+                  'Access-Control-Allow-Headers':
+                    'Content-Type, Authorization, X-Requested-With, X-Prism-Token'
+                }
+              : {})
+          });
+          res.flushHeaders?.();
+
+          const sendEvent = (eventName: string, payload: unknown) => {
+            if (res.writableEnded || res.destroyed) return;
+            res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+          };
+          sendEvent('snapshot', { type: 'snapshot', status: companionBridge.getStatus() });
+          const unsubscribe = companionBridge.subscribe((ev) => {
+            sendEvent(ev.type, ev);
+          });
+          const heartbeat = setInterval(() => {
+            if (res.writableEnded || res.destroyed) {
+              clearInterval(heartbeat);
+              return;
+            }
+            res.write(': ping\n\n');
+          }, 25_000);
+          req.on('close', () => {
+            clearInterval(heartbeat);
+            unsubscribe();
+          });
+          return;
+        }
         if (method === 'GET' && pathname === '/api/companion/status') {
           await replyJson(200, companionBridge.getStatus());
           return;
@@ -1834,6 +1874,12 @@ export function createPrismServer(
         }
 
         const resp: CreateManualFindingResponse = { finding, summary };
+        if (companionDevice) {
+          companionBridge.notifyDeviceActivity(companionDevice, 'finding_created', {
+            runId,
+            findingId: finding.id
+          });
+        }
         await replyJson(200, resp);
         return;
       }
@@ -1940,6 +1986,13 @@ export function createPrismServer(
               }
             }
           }
+        }
+
+        if (companionDevice) {
+          companionBridge.notifyDeviceActivity(companionDevice, 'findings_batch_updated', {
+            runId,
+            count: body.updates.length
+          });
         }
 
         await replyJson(200, result);
@@ -2118,6 +2171,14 @@ export function createPrismServer(
           }
         }
 
+        if (companionDevice) {
+          companionBridge.notifyDeviceActivity(companionDevice, 'finding_updated', {
+            runId,
+            findingId,
+            decision: body.decision
+          });
+        }
+
         // Return both `{ finding, summary, suppressionId? }` and backward-compatible top-level Finding fields
         await replyJson(200, {
           ...updatedPair.finding,
@@ -2195,6 +2256,10 @@ export function createPrismServer(
             run.githubComments = refreshedComments;
             db.saveRun(run);
           }
+        }
+
+        if (companionDevice && publishResult.success) {
+          companionBridge.notifyDeviceActivity(companionDevice, 'github_published', { runId });
         }
 
         await replyJson(200, publishResult);

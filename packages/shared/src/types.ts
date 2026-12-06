@@ -1943,3 +1943,38 @@ export interface CompanionVerifyResponse {
   device: CompanionPairedDevice;
   engineVersion: string;
 }
+
+export type CompanionRealtimeEvent =
+  | {
+      type: 'snapshot';
+      status: CompanionStatusResponse;
+    }
+  | {
+      type: 'device_paired';
+      device: CompanionPairedDevice;
+      status: CompanionStatusResponse;
+    }
+  | {
+      type: 'device_revoked';
+      deviceId?: string;
+      revokedCount: number;
+      status: CompanionStatusResponse;
+    }
+  | {
+      type: 'device_activity';
+      device: CompanionPairedDevice;
+      action:
+        | 'finding_updated'
+        | 'findings_batch_updated'
+        | 'finding_created'
+        | 'github_published';
+      runId?: string;
+      findingId?: string;
+      decision?: FindingDecision;
+      count?: number;
+      status: CompanionStatusResponse;
+    }
+  | {
+      type: 'status_changed';
+      status: CompanionStatusResponse;
+    };

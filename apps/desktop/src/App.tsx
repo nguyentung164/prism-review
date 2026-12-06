@@ -17,6 +17,8 @@ import type {
   AutopilotConfig,
   AutopilotStatusResponse,
   BatchFindingUpdateItem,
+  CompanionPairedDevice,
+  CompanionStatusResponse,
   CreateManualFindingRequest,
   CrossExamReport,
   CrossExamRequest,
@@ -602,6 +604,12 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [companionPairingOpen, setCompanionPairingOpen] = useState(false);
+  const [companionStatus, setCompanionStatus] = useState<CompanionStatusResponse | null>(null);
+  const [recentlyPairedDevice, setRecentlyPairedDevice] = useState<CompanionPairedDevice | null>(
+    null
+  );
+  const companionPairingOpenRef = useRef(false);
+  companionPairingOpenRef.current = companionPairingOpen;
 
   // WOW #1: Apply Local Fix & Safe Undo state
   const [appliedPatches, setAppliedPatches] = useState<Record<string, AppliedLocalPatchSummary>>({});
@@ -732,6 +740,77 @@ export const App: React.FC = () => {
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  // Subscribe to real-time Remote Companion Bridge events (pairing notifications + live mobile triage sync)
+  useEffect(() => {
+    let active = true;
+
+    void apiClient
+      .getCompanionStatus()
+      .then((initial) => {
+        if (active) setCompanionStatus(initial);
+      })
+      .catch(() => {});
+
+    const formatDecisionVerb = (decision?: FindingDecision) => {
+      if (decision === 'accepted') return 'đã chấp nhận 1 lỗi';
+      if (decision === 'dismissed') return 'đã bỏ qua 1 lỗi';
+      if (decision === 'false-positive') return 'đã đánh dấu dương tính giả 1 lỗi';
+      if (decision === 'pending') return 'đã đặt lại trạng thái 1 lỗi';
+      return 'đã cập nhật 1 lỗi';
+    };
+
+    const unsub = apiClient.subscribeCompanionEvents((ev) => {
+      if (!active) return;
+      setCompanionStatus(ev.status);
+
+      if (ev.type === 'device_paired') {
+        setRecentlyPairedDevice(ev.device);
+        const modeLabel =
+          ev.device.permissionMode === 'triage-only' ? 'Chỉ Triage' : 'Toàn quyền';
+        const ipPart = ev.device.remoteIp ? ` · ${ev.device.remoteIp}` : '';
+        notify(
+          'success',
+          `Đã ghép đôi ${ev.device.deviceName}!`,
+          `${ev.device.platform.toUpperCase()}${ipPart} · Chế độ ${modeLabel}`,
+          {
+            durationMs: 6500,
+            action: !companionPairingOpenRef.current
+              ? {
+                  label: 'Quản lý',
+                  onClick: () => setCompanionPairingOpen(true)
+                }
+              : undefined
+          }
+        );
+      } else if (ev.type === 'device_activity') {
+        const desc =
+          ev.action === 'finding_updated'
+            ? `${ev.device.deviceName} ${formatDecisionVerb(ev.decision)}`
+            : ev.action === 'findings_batch_updated'
+              ? `${ev.device.deviceName} đã cập nhật ${ev.count ?? 1} lỗi`
+              : ev.action === 'finding_created'
+                ? `${ev.device.deviceName} vừa thêm một nhận xét mới`
+                : `${ev.device.deviceName} vừa xuất Draft Review lên GitHub`;
+        notify('info', 'Đồng bộ từ Mobile Companion', desc, { durationMs: 3600 });
+
+        if (ev.runId && activeRunRef.current?.id === ev.runId) {
+          void apiClient
+            .getRun(ev.runId)
+            .then((freshRun) => {
+              if (!active || activeRunRef.current?.id !== ev.runId) return;
+              setActiveRun(freshRun);
+            })
+            .catch(() => {});
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [notify]);
 
   const handleCheckUpdate = useCallback(async () => {
     if (checkingUpdate) return;
@@ -4659,6 +4738,15 @@ export const App: React.FC = () => {
         checkingUpdate={checkingUpdate}
         onCopyDiagnostics={() => void handleCopyDiagnostics()}
         onOpenCompanionPairing={() => setCompanionPairingOpen(true)}
+        companionRunning={Boolean(companionStatus?.running)}
+        companionDeviceCount={companionStatus?.devices.length ?? 0}
+        companionDeviceSummary={
+          companionStatus && companionStatus.devices.length > 0
+            ? `Mobile Companion (${companionStatus.devices.length}): ${companionStatus.devices
+                .map((d) => `${d.deviceName}${d.remoteIp ? ` (${d.remoteIp})` : ''}`)
+                .join(', ')}`
+            : undefined
+        }
       />
 
       {/* Main Content Stage: Launchpad | Scan Progress | 3-Pane Cockpit */}
@@ -5198,7 +5286,13 @@ export const App: React.FC = () => {
         {companionPairingOpen && (
           <CompanionPairingModal
             isOpen={companionPairingOpen}
-            onClose={() => setCompanionPairingOpen(false)}
+            onClose={() => {
+              setCompanionPairingOpen(false);
+              setRecentlyPairedDevice(null);
+            }}
+            liveStatus={companionStatus}
+            recentlyPairedDevice={recentlyPairedDevice}
+            onStatusChange={setCompanionStatus}
             onNotify={notify}
           />
         )}

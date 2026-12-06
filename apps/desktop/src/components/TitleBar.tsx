@@ -103,6 +103,9 @@ interface TitleBarProps {
   checkingUpdate?: boolean;
   onCopyDiagnostics?: () => void;
   onOpenCompanionPairing?: () => void;
+  companionRunning?: boolean;
+  companionDeviceCount?: number;
+  companionDeviceSummary?: string;
 }
 
 const PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
@@ -208,7 +211,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onCheckUpdate,
     checkingUpdate = false,
     onCopyDiagnostics,
-    onOpenCompanionPairing
+    onOpenCompanionPairing,
+    companionRunning = false,
+    companionDeviceCount = 0,
+    companionDeviceSummary
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [aiStudioOpen, setAiStudioOpen] = useState(false);
@@ -899,6 +905,39 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </>
           )}
 
+          {/* Live Remote Companion Indicator Pill (shown when Bridge is active or mobile devices paired) */}
+          {onOpenCompanionPairing && (companionRunning || companionDeviceCount > 0) && (
+            <button
+              type="button"
+              onClick={onOpenCompanionPairing}
+              className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium transition-colors ${
+                companionDeviceCount > 0
+                  ? 'bg-emerald-500/14 text-emerald-800 hover:bg-emerald-500/22 dark:text-emerald-200'
+                  : 'bg-violet-500/14 text-violet-800 hover:bg-violet-500/22 dark:text-violet-200'
+              }`}
+              title={
+                companionDeviceSummary ||
+                (companionDeviceCount > 0
+                  ? `${companionDeviceCount} thiết bị di động đã ghép đôi với PrismReview`
+                  : 'Remote Companion Bridge đang bật — bấm để xem mã QR ghép đôi')
+              }
+            >
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  companionDeviceCount > 0
+                    ? 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.85)]'
+                    : 'bg-violet-500'
+                }`}
+              />
+              <Smartphone className="h-3.5 w-3.5 shrink-0" />
+              {companionDeviceCount > 0 && (
+                <span className="font-mono text-[10.5px] font-bold tabular-nums">
+                  {companionDeviceCount}
+                </span>
+              )}
+            </button>
+          )}
+
           {/* 1. Compact Command Palette & Direct Guide Hub Triggers */}
           <button
             type="button"
@@ -1289,8 +1328,20 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                               Ghép đôi Mobile (iOS / Android)
                             </span>
                           </span>
-                          <span className="shrink-0 rounded-md bg-violet-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
-                            QR
+                          <span
+                            className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                              companionDeviceCount > 0
+                                ? 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300'
+                                : companionRunning
+                                  ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
+                                  : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
+                            }`}
+                          >
+                            {companionDeviceCount > 0
+                              ? `${companionDeviceCount} thiết bị`
+                              : companionRunning
+                                ? 'Đang bật'
+                                : 'QR'}
                           </span>
                         </button>
                       )}

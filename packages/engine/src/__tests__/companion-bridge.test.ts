@@ -8,6 +8,7 @@ import type {
   CompanionStatusResponse,
   CompanionVerifyResponse
 } from '@prism/shared';
+import { isRouteAllowedForCompanion } from '../companion/companion-bridge.js';
 import { PrismDatabase, startServer, type PrismServerHandle } from '../index.js';
 
 describe('Remote Companion Bridge — QR Pairing, Per-Device Tokens & Triage-Only Boundary', () => {
@@ -189,5 +190,111 @@ describe('Remote Companion Bridge — QR Pairing, Per-Device Tokens & Triage-Onl
     const disabledStatus = (await disableRes.json()) as CompanionStatusResponse;
     expect(disabledStatus.running).toBe(false);
     expect(disabledStatus.enabled).toBe(false);
+  });
+
+  it('streams real-time device_paired & device_revoked events over /api/companion/stream SSE and blocks stream remotely', async () => {
+    expect(isRouteAllowedForCompanion('GET', '/api/companion/stream', 'full')).toBe(false);
+
+    const enableRes = await fetch(`${handle.url}/api/companion/enable`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Prism-Token': DESKTOP_TOKEN
+      },
+      body: JSON.stringify({ port: 0, permissionMode: 'triage-only' })
+    });
+    expect(enableRes.status).toBe(200);
+    const enabled = (await enableRes.json()) as CompanionStatusResponse;
+    const bridgeUrl = `http://127.0.0.1:${enabled.port}`;
+
+    const ac = new AbortController();
+    const sseRes = await fetch(
+      `${handle.url}/api/companion/stream?token=${encodeURIComponent(DESKTOP_TOKEN)}`,
+      { signal: ac.signal }
+    );
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    const readNextEvent = async (): Promise<{ type: string; [k: string]: unknown }> => {
+      while (true) {
+        const sep = buf.indexOf('\n\n');
+        if (sep !== -1) {
+          const block = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          const dataLine = block
+            .split('\n')
+            .find((l) => l.startsWith('data: '));
+          if (dataLine) {
+            return JSON.parse(dataLine.slice(6)) as { type: string; [k: string]: unknown };
+          }
+          continue;
+        }
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error('SSE stream ended prematurely');
+        buf += decoder.decode(chunk.value, { stream: true });
+      }
+    };
+
+    try {
+      const snap = await readNextEvent();
+      expect(snap.type).toBe('snapshot');
+
+      // Generate QR offer -> emits status_changed
+      const offerRes = await fetch(`${handle.url}/api/companion/pairing-code`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Prism-Token': DESKTOP_TOKEN
+        },
+        body: JSON.stringify({ permissionMode: 'triage-only' })
+      });
+      const offer = (await offerRes.json()) as CompanionPairingOffer;
+      const statusEv = await readNextEvent();
+      expect(statusEv.type).toBe('status_changed');
+
+      // Pair from mobile -> must IMMEDIATELY emit device_paired with consumed activePairing=null
+      const pairRes = await fetch(`${bridgeUrl}/api/companion/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nonce: offer.nonce,
+          code: offer.code,
+          deviceName: 'iPhone Realtime SSE',
+          platform: 'ios'
+        })
+      });
+      expect(pairRes.status).toBe(200);
+      const paired = (await pairRes.json()) as CompanionPairResponse;
+
+      const pairedEv = await readNextEvent();
+      expect(pairedEv.type).toBe('device_paired');
+      const pairedStatus = pairedEv.status as CompanionStatusResponse;
+      expect(pairedStatus.activePairing).toBeNull();
+      expect(pairedStatus.devices.some((d) => d.id === paired.device.id)).toBe(true);
+
+      // Remote companion must be blocked (403) from Desktop-only SSE stream
+      const remoteStream = await fetch(`${bridgeUrl}/api/companion/stream`, {
+        headers: { 'X-Prism-Companion-Token': paired.token }
+      });
+      expect(remoteStream.status).toBe(403);
+
+      // Revoke device -> emits device_revoked
+      await fetch(
+        `${handle.url}/api/companion/devices/${encodeURIComponent(paired.device.id)}`,
+        {
+          method: 'DELETE',
+          headers: { 'X-Prism-Token': DESKTOP_TOKEN }
+        }
+      );
+      const revokedEv = await readNextEvent();
+      expect(revokedEv.type).toBe('device_revoked');
+      expect((revokedEv.status as CompanionStatusResponse).devices.length).toBe(0);
+    } finally {
+      ac.abort();
+      await reader.cancel().catch(() => {});
+    }
   });
 });

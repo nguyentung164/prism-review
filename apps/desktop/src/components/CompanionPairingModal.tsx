@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   Copy,
   Globe,
   Loader2,
@@ -15,6 +16,7 @@ import {
   X
 } from 'lucide-react';
 import type {
+  CompanionPairedDevice,
   CompanionPairingOffer,
   CompanionPermissionMode,
   CompanionStatusResponse
@@ -24,49 +26,107 @@ import { apiClient } from '../api/client';
 interface CompanionPairingModalProps {
   isOpen: boolean;
   onClose: () => void;
+  liveStatus?: CompanionStatusResponse | null;
+  recentlyPairedDevice?: CompanionPairedDevice | null;
+  onStatusChange?: (status: CompanionStatusResponse) => void;
   onNotify?: (kind: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
 export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
   isOpen,
   onClose,
+  liveStatus,
+  recentlyPairedDevice,
+  onStatusChange,
   onNotify
 }) => {
-  const [status, setStatus] = useState<CompanionStatusResponse | null>(null);
-  const [offer, setOffer] = useState<CompanionPairingOffer | null>(null);
+  const [status, setStatus] = useState<CompanionStatusResponse | null>(() => liveStatus ?? null);
+  const [offer, setOffer] = useState<CompanionPairingOffer | null>(
+    () => liveStatus?.activePairing ?? null
+  );
+  const [pairedBannerDevice, setPairedBannerDevice] = useState<CompanionPairedDevice | null>(null);
   const [loading, setLoading] = useState(false);
   const [toggling, setToggling] = useState(false);
   const [generatingQr, setGeneratingQr] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const knownDeviceIdsRef = useRef<Set<string> | null>(null);
 
-  const loadStatus = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await apiClient.getCompanionStatus();
-      setStatus(next);
-      if (next.activePairing) {
-        setOffer(next.activePairing);
+  const applyStatusSnapshot = useCallback(
+    (next: CompanionStatusResponse) => {
+      const prevIds = knownDeviceIdsRef.current;
+      if (prevIds) {
+        const newlyPaired = next.devices.find((d) => !prevIds.has(d.id));
+        if (newlyPaired) {
+          setPairedBannerDevice(newlyPaired);
+        }
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
+      knownDeviceIdsRef.current = new Set(next.devices.map((d) => d.id));
+      setStatus(next);
+      setOffer(next.activePairing ?? null);
+      onStatusChange?.(next);
+    },
+    [onStatusChange]
+  );
+
+  const loadStatus = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        const next = await apiClient.getCompanionStatus();
+        applyStatusSnapshot(next);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [applyStatusSnapshot]
+  );
+
+  useEffect(() => {
+    if (!isOpen) {
+      knownDeviceIdsRef.current = null;
+      setPairedBannerDevice(null);
+      return;
     }
-  }, []);
+    void loadStatus(false);
+  }, [isOpen, loadStatus]);
+
+  // Apply real-time SSE snapshots pushed from App.tsx immediately
+  useEffect(() => {
+    if (!isOpen || !liveStatus) return;
+    applyStatusSnapshot(liveStatus);
+  }, [isOpen, liveStatus, applyStatusSnapshot]);
+
+  // Highlight newly paired device pushed via SSE while modal is open
+  useEffect(() => {
+    if (!isOpen || !recentlyPairedDevice) return;
+    setPairedBannerDevice(recentlyPairedDevice);
+  }, [isOpen, recentlyPairedDevice]);
+
+  // Lightweight fallback poll while open & waiting for pairing so UI never goes stale
+  useEffect(() => {
+    if (!isOpen || !status?.running) return;
+    const poll = window.setInterval(() => {
+      void loadStatus(true);
+    }, 2500);
+    return () => window.clearInterval(poll);
+  }, [isOpen, status?.running, loadStatus]);
 
   useEffect(() => {
     if (!isOpen) return;
-    void loadStatus();
-  }, [isOpen, loadStatus]);
-
-  useEffect(() => {
-    if (!isOpen || !offer) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [isOpen, offer]);
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -138,9 +198,10 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
       const nextOffer = await apiClient.createCompanionPairingCode({
         permissionMode: status?.permissionMode ?? 'triage-only'
       });
+      setPairedBannerDevice(null);
       setOffer(nextOffer);
       const nextStatus = await apiClient.getCompanionStatus();
-      setStatus(nextStatus);
+      applyStatusSnapshot(nextStatus);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -307,6 +368,34 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
             </button>
           </div>
 
+          {/* Live Pairing Success Banner */}
+          {pairedBannerDevice && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-emerald-500/14 px-4 py-3 text-emerald-800 dark:text-emerald-200">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-500" />
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-semibold">
+                    Đã ghép đôi thành công với {pairedBannerDevice.deviceName}!
+                  </div>
+                  <div className="text-[11px] opacity-85">
+                    {pairedBannerDevice.platform.toUpperCase()}
+                    {pairedBannerDevice.remoteIp ? ` · ${pairedBannerDevice.remoteIp}` : ''} · Chế độ{' '}
+                    {pairedBannerDevice.permissionMode === 'triage-only' ? 'Triage-Only' : 'Full Control'}.
+                    Mọi thao tác duyệt lỗi từ điện thoại sẽ đồng bộ trực tiếp về máy tính này.
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={generatingQr}
+                onClick={() => void handleGenerateQr()}
+                className="shrink-0 rounded-lg bg-emerald-500/18 px-2.5 py-1.5 text-[11px] font-semibold transition-colors hover:bg-emerald-500/26"
+              >
+                Tạo mã cho máy khác
+              </button>
+            </div>
+          )}
+
           {/* QR Code + Pairing PIN + Detected LAN / Tailscale Addresses */}
           {status?.running && (
             <div className="grid grid-cols-1 gap-4 rounded-xl bg-[var(--bg-elevated)] p-4 sm:grid-cols-[200px_1fr]">
@@ -451,52 +540,74 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
               </div>
             ) : (
               <div className="space-y-1.5">
-                {status.devices.map((dev) => (
-                  <div
-                    key={dev.id}
-                    className="flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-surface)] px-3 py-2 shadow-[var(--shadow-card)]"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      {dev.platform === 'ipados' ? (
-                        <Tablet className="h-4 w-4 shrink-0 text-violet-500" />
-                      ) : (
-                        <Smartphone className="h-4 w-4 shrink-0 text-violet-500" />
-                      )}
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                            {dev.deviceName}
-                          </span>
-                          <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-muted)]">
-                            {dev.platform}
-                          </span>
+                {status.devices.map((dev) => {
+                  const lastSeenMs = Date.parse(dev.lastSeenAt) || 0;
+                  const isActiveRecently = nowMs - lastSeenMs < 120_000;
+                  const isNewlyPaired = pairedBannerDevice?.id === dev.id;
+                  return (
+                    <div
+                      key={dev.id}
+                      className={`flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 shadow-[var(--shadow-card)] transition-colors ${
+                        isNewlyPaired ? 'bg-emerald-500/12' : 'bg-[var(--bg-surface)]'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="relative shrink-0">
+                          {dev.platform === 'ipados' ? (
+                            <Tablet className="h-4 w-4 text-violet-500" />
+                          ) : (
+                            <Smartphone className="h-4 w-4 text-violet-500" />
+                          )}
                           <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                              dev.permissionMode === 'triage-only'
-                                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                            className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ${
+                              isActiveRecently
+                                ? 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.8)]'
+                                : 'bg-slate-400'
                             }`}
-                          >
-                            {dev.permissionMode === 'triage-only' ? 'Triage-Only' : 'Full'}
-                          </span>
+                          />
                         </div>
-                        <div className="text-[10.5px] text-[var(--text-muted)]">
-                          Hoạt động gần nhất: {new Date(dev.lastSeenAt).toLocaleString('vi-VN')}
-                          {dev.remoteIp ? ` · ${dev.remoteIp}` : ''}
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                              {dev.deviceName}
+                            </span>
+                            {isNewlyPaired && (
+                              <span className="rounded bg-emerald-500/18 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                Vừa ghép đôi
+                              </span>
+                            )}
+                            <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-muted)]">
+                              {dev.platform}
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                dev.permissionMode === 'triage-only'
+                                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                  : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                              }`}
+                            >
+                              {dev.permissionMode === 'triage-only' ? 'Triage-Only' : 'Full'}
+                            </span>
+                          </div>
+                          <div className="text-[10.5px] text-[var(--text-muted)]">
+                            {isActiveRecently ? 'Đang kết nối · ' : ''}
+                            Hoạt động gần nhất: {new Date(dev.lastSeenAt).toLocaleString('vi-VN')}
+                            {dev.remoteIp ? ` · ${dev.remoteIp}` : ''}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <button
-                      type="button"
-                      onClick={() => void handleRevokeDevice(dev.id)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/12 dark:text-rose-400"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>Thu hồi</span>
-                    </button>
-                  </div>
-                ))}
+                      <button
+                        type="button"
+                        onClick={() => void handleRevokeDevice(dev.id)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/12 dark:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Thu hồi</span>
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

@@ -15,7 +15,9 @@ import {
   type CompanionPairRequest,
   type CompanionPairResponse,
   type CompanionPermissionMode,
-  type CompanionStatusResponse
+  type CompanionRealtimeEvent,
+  type CompanionStatusResponse,
+  type FindingDecision
 } from '@prism/shared';
 
 interface StoredCompanionDevice extends CompanionPairedDevice {
@@ -165,6 +167,7 @@ export function isRouteAllowedForCompanion(
   // Companion admin endpoints are strictly Desktop-loopback only
   if (
     pathname === '/api/companion/status' ||
+    pathname === '/api/companion/stream' ||
     pathname === '/api/companion/enable' ||
     pathname === '/api/companion/disable' ||
     pathname === '/api/companion/pairing-code' ||
@@ -244,6 +247,8 @@ export class CompanionBridgeManager {
   private activePairing: ActivePairingInternal | null = null;
   private server: http.Server | null = null;
   private actualPort: number;
+  private readonly listeners = new Set<(event: CompanionRealtimeEvent) => void>();
+  private lastSeenPersistAtMs = 0;
 
   constructor(options: CompanionBridgeOptions) {
     this.statePath =
@@ -311,6 +316,46 @@ export class CompanionBridgeManager {
     }
   }
 
+  public subscribe(listener: (event: CompanionRealtimeEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: CompanionRealtimeEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate individual listener errors
+      }
+    }
+  }
+
+  public notifyDeviceActivity(
+    device: CompanionPairedDevice,
+    action: 'finding_updated' | 'findings_batch_updated' | 'finding_created' | 'github_published',
+    meta?: { runId?: string; findingId?: string; decision?: FindingDecision; count?: number }
+  ): void {
+    const now = new Date().toISOString();
+    const stored = this.state.devices.find((d) => d.id === device.id);
+    if (stored) {
+      stored.lastSeenAt = now;
+      this.persistState();
+    }
+    this.emit({
+      type: 'device_activity',
+      device: { ...device, lastSeenAt: now },
+      action,
+      runId: meta?.runId,
+      findingId: meta?.findingId,
+      decision: meta?.decision,
+      count: meta?.count,
+      status: this.getStatus()
+    });
+  }
+
   public isRunning(): boolean {
     return Boolean(this.server && this.server.listening);
   }
@@ -350,7 +395,9 @@ export class CompanionBridgeManager {
     if (this.server && this.server.listening && targetPort === this.actualPort) {
       this.state.enabled = true;
       this.persistState();
-      return this.getStatus();
+      const next = this.getStatus();
+      this.emit({ type: 'status_changed', status: next });
+      return next;
     }
 
     if (this.server) {
@@ -379,7 +426,9 @@ export class CompanionBridgeManager {
     console.log(
       `[PrismReview Companion] Remote bridge listening on 0.0.0.0:${this.actualPort} (mode=${this.state.permissionMode})`
     );
-    return this.getStatus();
+    const next = this.getStatus();
+    this.emit({ type: 'status_changed', status: next });
+    return next;
   }
 
   public async disable(): Promise<CompanionStatusResponse> {
@@ -387,7 +436,9 @@ export class CompanionBridgeManager {
     this.state.enabled = false;
     await this.stopServerOnly();
     this.persistState();
-    return this.getStatus();
+    const next = this.getStatus();
+    this.emit({ type: 'status_changed', status: next });
+    return next;
   }
 
   public async close(): Promise<void> {
@@ -454,6 +505,7 @@ export class CompanionBridgeManager {
       failedAttempts: 0
     };
 
+    this.emit({ type: 'status_changed', status: this.getStatus() });
     return offer;
   }
 
@@ -540,6 +592,11 @@ export class CompanionBridgeManager {
     this.persistState();
 
     const { tokenHash: _hash, ...publicDevice } = stored;
+    this.emit({
+      type: 'device_paired',
+      device: publicDevice,
+      status: this.getStatus()
+    });
     return {
       ok: true,
       response: {
@@ -552,13 +609,28 @@ export class CompanionBridgeManager {
     };
   }
 
-  public verifyDeviceToken(rawToken: string | undefined): CompanionPairedDevice | null {
+  public verifyDeviceToken(
+    rawToken: string | undefined,
+    remoteIp?: string
+  ): CompanionPairedDevice | null {
     if (!rawToken || rawToken.trim().length < 32) return null;
     const candidateHash = hashToken(rawToken.trim());
     for (const dev of this.state.devices) {
       if (timingSafeEqualsStr(candidateHash, dev.tokenHash)) {
-        dev.lastSeenAt = new Date().toISOString();
+        const nowMs = Date.now();
+        const prevSeenMs = Date.parse(dev.lastSeenAt) || 0;
+        const cleanIp = remoteIp?.replace(/^::ffff:/, '');
+        const ipChanged = Boolean(cleanIp && cleanIp !== dev.remoteIp);
+        if (cleanIp) dev.remoteIp = cleanIp;
+        dev.lastSeenAt = new Date(nowMs).toISOString();
+        if (ipChanged || nowMs - this.lastSeenPersistAtMs > 15_000) {
+          this.lastSeenPersistAtMs = nowMs;
+          this.persistState();
+        }
         const { tokenHash: _hash, ...publicDevice } = dev;
+        if (ipChanged || nowMs - prevSeenMs > 10_000) {
+          this.emit({ type: 'status_changed', status: this.getStatus() });
+        }
         return publicDevice;
       }
     }
@@ -570,6 +642,12 @@ export class CompanionBridgeManager {
     this.state.devices = this.state.devices.filter((d) => d.id !== deviceId);
     if (this.state.devices.length !== before) {
       this.persistState();
+      this.emit({
+        type: 'device_revoked',
+        deviceId,
+        revokedCount: 1,
+        status: this.getStatus()
+      });
       return true;
     }
     return false;
@@ -580,6 +658,11 @@ export class CompanionBridgeManager {
     this.state.devices = [];
     this.activePairing = null;
     this.persistState();
+    this.emit({
+      type: 'device_revoked',
+      revokedCount: count,
+      status: this.getStatus()
+    });
     return count;
   }
 
@@ -729,7 +812,7 @@ export class CompanionBridgeManager {
       url.searchParams.get('companionToken') ??
       undefined;
 
-    const device = this.verifyDeviceToken(rawToken);
+    const device = this.verifyDeviceToken(rawToken, req.socket.remoteAddress);
     if (!device) {
       this.sendCompanionJson(req, res, 401, {
         error: 'Thiếu hoặc sai token thiết bị Companion. Hãy quét lại mã QR trên PrismReview Desktop.'

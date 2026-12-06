@@ -1889,6 +1889,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [pathTracerEnabled, setPathTracerEnabled] = useState(false);
+  const [calmEdges, setCalmEdges] = useState(true);
 
   // Sequence mode states
   const [seqFilterMode, setSeqFilterMode] = useState<SequenceFilterMode>('all');
@@ -2609,7 +2610,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         edge.kind === 'circular' ||
         isBrokenBlast ||
         Boolean(edge.isApiContractBridge && edge.contractDrift);
-      const showOnCleanCanvas = isFocused || alwaysShow || layout.routedEdges.length <= 12;
+      const showOnCleanCanvas =
+        isFocused || alwaysShow || (!calmEdges && layout.routedEdges.length <= 12);
       const effectiveText = showOnCleanCanvas
         ? (pillText ?? (isFocused && edge.label ? truncateText(edge.label, 14) : null))
         : null;
@@ -2736,7 +2738,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     }
 
     return pills;
-  }, [layout.routedEdges, layout.nodePosMap, focusedEdgeIds, searchMatchedNodeIds, svgPalette]);
+  }, [layout.routedEdges, layout.nodePosMap, focusedEdgeIds, searchMatchedNodeIds, svgPalette, calmEdges]);
 
   const zoomScale = useMemo(() => {
     if (zoomMode === '70') return 0.7;
@@ -3707,6 +3709,31 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                 )}
               </div>
 
+              {/* Calm Edges Toggle (Dims non-critical edges to ~20% until hover/select) */}
+              <button
+                type="button"
+                aria-pressed={calmEdges}
+                onClick={() => setCalmEdges((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-all ${
+                  calmEdges
+                    ? 'bg-emerald-500/15 text-emerald-700 shadow-xs dark:text-emerald-300'
+                    : 'bg-[var(--bg-canvas)]/65 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+                title={
+                  calmEdges
+                    ? 'Đang bật chế độ thoáng dây: hạ mờ dây thường (~20%), giữ sáng lỗi TS & Circular; di chuột hoặc bấm node để soi 100% — bấm để hiện đậm tất cả dây'
+                    : 'Đang hiện đậm tất cả dây nối — bấm để bật chế độ thoáng dây'
+                }
+              >
+                <Eye className="h-3.5 w-3.5" />
+                <span>{calmEdges ? 'Thoáng dây' : 'Hiện đủ dây'}</span>
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    calmEdges ? 'bg-emerald-500' : 'bg-[var(--text-muted)]/40'
+                  }`}
+                />
+              </button>
+
               {/* Path Tracer Toggle (Full Upstream + Downstream BFS) */}
               <button
                 type="button"
@@ -4027,6 +4054,9 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         ? !isFocused
                         : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
 
+                      const isIdleCalm =
+                        calmEdges && !focusedEdgeIds && !searchMatchedNodeIds;
+
                       let stroke = 'currentColor';
                       let strokeWidth = 1.45;
                       let strokeOpacity = 0.22;
@@ -4037,8 +4067,16 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
                       if (edge.isApiContractBridge) {
                         stroke = edge.contractDrift ? '#f43f5e' : '#06b6d4';
-                        strokeWidth = isFocused ? 2.6 : edge.contractDrift ? 2.2 : 1.95;
-                        strokeOpacity = isDimmed ? 0.14 : 0.94;
+                        strokeWidth = isFocused ? 2.6 : edge.contractDrift ? 2.2 : 1.85;
+                        strokeOpacity = isDimmed
+                          ? 0.12
+                          : isFocused
+                            ? 0.98
+                            : edge.contractDrift
+                              ? 0.96
+                              : isIdleCalm
+                                ? 0.26
+                                : 0.92;
                         dashArray = '6 3';
                         markerEnd = edge.contractDrift
                           ? 'url(#arrow-contract-drift)'
@@ -4056,8 +4094,16 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         showHalo = !isDimmed;
                       } else if (edge.kind === 'blast-radius') {
                         stroke = isBrokenBlast ? '#f43f5e' : '#f59e0b';
-                        strokeWidth = isFocused ? 2.5 : isBrokenBlast ? 2.1 : 1.9;
-                        strokeOpacity = isDimmed ? 0.12 : 0.94;
+                        strokeWidth = isFocused ? 2.5 : isBrokenBlast ? 2.15 : isIdleCalm ? 1.55 : 1.9;
+                        strokeOpacity = isDimmed
+                          ? 0.1
+                          : isFocused
+                            ? 0.98
+                            : isBrokenBlast
+                              ? 0.96
+                              : isIdleCalm
+                                ? 0.24
+                                : 0.92;
                         dashArray = '5 4';
                         markerEnd = isBrokenBlast
                           ? 'url(#arrow-blast-broken)'
@@ -4065,14 +4111,26 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         showHalo = isBrokenBlast && !isDimmed;
                       } else if (edge.kind === 'cross-feature') {
                         stroke = '#c084fc';
-                        strokeWidth = isFocused ? 2.3 : 1.8;
-                        strokeOpacity = isDimmed ? 0.1 : 0.86;
+                        strokeWidth = isFocused ? 2.3 : isIdleCalm ? 1.45 : 1.8;
+                        strokeOpacity = isDimmed
+                          ? 0.08
+                          : isFocused
+                            ? 0.94
+                            : isIdleCalm
+                              ? 0.22
+                              : 0.86;
                         dashArray = '3 3';
                         markerEnd = 'url(#arrow-cross)';
                       } else {
                         stroke = isFocused ? '#8b5cf6' : 'currentColor';
-                        strokeWidth = isFocused ? 2.1 : 1.45;
-                        strokeOpacity = isFocused ? 0.85 : isDimmed ? 0.07 : 0.22;
+                        strokeWidth = isFocused ? 2.15 : 1.35;
+                        strokeOpacity = isFocused
+                          ? 0.92
+                          : isDimmed
+                            ? 0.06
+                            : isIdleCalm
+                              ? 0.15
+                              : 0.24;
                         markerEnd = isFocused
                           ? 'url(#arrow-import-active)'
                           : 'url(#arrow-import)';
@@ -4157,7 +4215,9 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                                 ? 0.45
                                 : node.isExternal
                                   ? 0.34
-                                  : 0.09;
+                                  : isLight
+                                    ? 0.14
+                                    : 0.09;
                         const cardStrokeWidth =
                           isSelected || isSearchMatch ? 2.1 : isHovered ? 1.6 : 1;
 
@@ -4300,9 +4360,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             <text
                               x="15"
                               y="39"
-                              fontSize="9.8"
+                              fontSize="10"
+                              fontWeight={isLight ? '500' : '400'}
                               fontFamily="JetBrains Mono, ui-monospace, monospace"
-                              fill="var(--text-muted)"
+                              fill={isLight ? 'var(--text-secondary)' : 'var(--text-muted)'}
                             >
                               {truncateText(node.sublabel || fileBasename(node.filePath), 29)}
                             </text>

@@ -1,0 +1,11 @@
+(function () {
+  try {
+    var saved = localStorage.getItem('prism-theme');
+    var theme = saved === 'light' ? 'light' : 'dark';
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.classList.toggle('light', theme === 'light');
+    document.documentElement.dataset.theme = theme;
+  } catch (_e) {
+    // ignore storage errors
+  }
+})();

@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   Check,
   CheckCheck,
+  ChevronDown,
   ChevronRight,
   Coins,
   Copy,
@@ -14,12 +15,15 @@ import {
   Minimize2,
   Radar,
   RotateCw,
+  Scale,
   Sparkles,
   Unplug,
+  Wand2,
   X
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
 import {
+  formatCompactDiffStat,
   formatCompactTokens,
   formatUsd,
   formatVnd,
@@ -28,6 +32,20 @@ import {
   type ReviewFilterTab
 } from '../utils/format';
 import type { VerificationStudioTab } from './VerificationStudioModal';
+
+const PRIORITY_STRIP_COLLAPSED_KEY = 'prism-priority-strip-collapsed';
+
+function loadPriorityStripCollapsed(): boolean {
+  try {
+    const stored = localStorage.getItem(PRIORITY_STRIP_COLLAPSED_KEY);
+    if (stored === '0' || stored === 'false') return false;
+    if (stored === '1' || stored === 'true') return true;
+  } catch {
+    // ignore storage errors
+  }
+  // Default collapsed into compact badge on main summary bar to maximize code viewport height
+  return true;
+}
 
 interface ReviewSummaryBarProps {
   run: ReviewRun;
@@ -54,6 +72,8 @@ interface ReviewSummaryBarProps {
   usdToVndRate?: number;
   onOpenAiBudget?: () => void;
   onOpenWalkthrough?: () => void;
+  onOpenCrossExam?: () => void;
+  onOpenPrHealer?: () => void;
 }
 
 const TAB_VISUALS: Record<
@@ -112,13 +132,22 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     brokenSelectorCount = 0,
     usdToVndRate = 25_500,
     onOpenAiBudget,
-    onOpenWalkthrough
+    onOpenWalkthrough,
+    onOpenCrossExam,
+    onOpenPrHealer
   }) => {
-    const [priorityDismissed, setPriorityDismissed] = useState(false);
+    const [priorityCollapsed, setPriorityCollapsed] = useState<boolean>(() =>
+      loadPriorityStripCollapsed()
+    );
 
-    useEffect(() => {
-      setPriorityDismissed(false);
-    }, [run.id]);
+    const handleSetPriorityCollapsed = (next: boolean) => {
+      setPriorityCollapsed(next);
+      try {
+        localStorage.setItem(PRIORITY_STRIP_COLLAPSED_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+    };
 
     const { summary, deltaSummary } = run;
     const score = Math.max(0, Math.min(100, Math.round(summary.healthScore)));
@@ -170,16 +199,22 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     const showSlopChip = Boolean(run.slopRadar && slopScore >= 25 && onOpenWalkthrough);
     const contractDriftCount = run.fullstackReport?.contractDriftCount ?? 0;
     const showContractDriftChip = Boolean(contractDriftCount > 0 && onOpenArchitectureGraph);
+    const pendingCriticalCount = run.findings.filter(
+      (f) => !f.shadow && f.decision === 'pending' && f.severity === 'critical'
+    ).length;
 
-    const showPriorityStrip =
-      !zenMode &&
-      !priorityDismissed &&
-      (externalBlastCount > 0 ||
-        brokenSelectorCount > 0 ||
-        circularCount > 0 ||
-        showSlopChip ||
-        showContractDriftChip ||
-        Boolean(aiUsage?.budgetNotice && onOpenAiBudget));
+    const priorityItemCount =
+      (externalBlastCount > 0 ? 1 : 0) +
+      (brokenSelectorCount > 0 ? 1 : 0) +
+      (circularCount > 0 ? 1 : 0) +
+      (showSlopChip ? 1 : 0) +
+      (showContractDriftChip ? 1 : 0) +
+      (aiUsage?.budgetNotice && onOpenAiBudget ? 1 : 0);
+
+    const hasSeverePriority =
+      externalBlastCount > 0 || circularCount > 0 || showContractDriftChip;
+
+    const showPriorityStrip = !zenMode && !priorityCollapsed && priorityItemCount > 0;
 
     return (
       <div className="flex shrink-0 flex-col">
@@ -223,10 +258,10 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 </div>
                 <div className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
                   <span className="text-emerald-700 dark:text-emerald-400">
-                    +{summary.totalAdditions}
+                    +{formatCompactDiffStat(summary.totalAdditions)}
                   </span>{' '}
                   <span className="text-rose-700 dark:text-rose-400">
-                    -{summary.totalDeletions}
+                    -{formatCompactDiffStat(summary.totalDeletions)}
                   </span>
                 </div>
               </div>
@@ -310,6 +345,47 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 ) : (
                   <span className="whitespace-nowrap">0 tok · $0</span>
                 )}
+              </button>
+            )}
+
+            {/* Collapsible Priority Alert Toggle Pill (remembers open/collapsed state across runs) */}
+            {!zenMode && priorityItemCount > 0 && (
+              <button
+                type="button"
+                aria-expanded={!priorityCollapsed}
+                onClick={() => handleSetPriorityCollapsed(!priorityCollapsed)}
+                title={
+                  priorityCollapsed
+                    ? `Mở dải Ưu tiên trước (${priorityItemCount} cảnh báo quan trọng)`
+                    : 'Thu gọn dải Ưu tiên trước để tăng diện tích xem code'
+                }
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-semibold transition-colors ${
+                  hasSeverePriority
+                    ? 'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:bg-rose-500/18 dark:text-rose-300'
+                    : 'bg-amber-500/14 text-amber-800 hover:bg-amber-500/22 dark:bg-amber-500/18 dark:text-amber-300'
+                }`}
+              >
+                <AlertTriangle className="h-3 w-3 shrink-0" />
+                <span className="whitespace-nowrap">Ưu tiên</span>
+                <span className="font-mono text-[10px] tabular-nums">({priorityItemCount})</span>
+                <ChevronDown
+                  className={`h-3 w-3 shrink-0 transition-transform ${
+                    priorityCollapsed ? '' : 'rotate-180'
+                  }`}
+                />
+              </button>
+            )}
+
+            {/* Contextual AI Studio Quick-Action when Critical pending findings exist */}
+            {!zenMode && pendingCriticalCount > 0 && onOpenCrossExam && (
+              <button
+                type="button"
+                onClick={onOpenCrossExam}
+                title={`Có ${pendingCriticalCount} lỗi Nghiêm trọng đang chờ — mở Thẩm phán AI để thẩm định chéo Claude × Codex`}
+                className="hidden shrink-0 items-center gap-1 rounded-full bg-rose-500/12 px-2 py-1 text-[10.5px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/20 dark:bg-rose-500/16 dark:text-rose-300 xl:inline-flex"
+              >
+                <Scale className="h-3 w-3 shrink-0" />
+                <span className="whitespace-nowrap">Thẩm phán AI</span>
               </button>
             )}
 
@@ -541,13 +617,27 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                   <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
                 </button>
               )}
+              {pendingCriticalCount > 0 && onOpenPrHealer && (
+                <button
+                  type="button"
+                  onClick={onOpenPrHealer}
+                  title={`Có ${pendingCriticalCount} lỗi Nghiêm trọng — mở Tự chữa PR (PR Healer) để sinh patch & chạy verify tự động`}
+                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-sky-500/14 px-2.5 text-[11px] font-medium text-sky-800 transition-colors hover:bg-sky-500/22 dark:bg-sky-500/16 dark:text-sky-300 dark:hover:bg-sky-500/24"
+                >
+                  <Wand2 className="h-3 w-3 shrink-0" />
+                  <span className="whitespace-nowrap">
+                    Tự chữa PR ({pendingCriticalCount} Critical)
+                  </span>
+                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
+                </button>
+              )}
             </div>
 
             <button
               type="button"
-              onClick={() => setPriorityDismissed(true)}
-              title="Ẩn thanh gợi ý ưu tiên cho PR này"
-              aria-label="Ẩn thanh gợi ý ưu tiên"
+              onClick={() => handleSetPriorityCollapsed(true)}
+              title="Thu gọn dải Ưu tiên trước (bấm pill Ưu tiên trên thanh tóm tắt để mở lại)"
+              aria-label="Thu gọn dải gợi ý ưu tiên"
               className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-3 w-3" />

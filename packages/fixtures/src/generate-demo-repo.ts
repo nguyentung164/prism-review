@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,6 +24,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 function getDefaultTargetDir(): string {
+  const envDir = process.env.PRISM_DEMO_REPO_DIR?.trim();
+  if (envDir) return path.resolve(envDir);
+  // Never write demo fixtures inside a read-only macOS .app bundle (breaks code signature / fails EROFS)
+  if (__dirname.includes('.app/Contents/Resources') || __dirname.includes('fixtures-pkg')) {
+    return path.join(os.homedir(), '.prismreview', 'demo-angular-repo');
+  }
   return path.resolve(__dirname, '../demo-angular-repo');
 }
 

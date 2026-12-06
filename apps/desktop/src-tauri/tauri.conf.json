@@ -27,18 +27,49 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: http://127.0.0.1:47891; connect-src 'self' http://127.0.0.1:47891 http://localhost:47891 https://api.github.com https://github.com https://objects.githubusercontent.com;"
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["app"],
+    "targets": ["app", "dmg"],
+    "createUpdaterArtifacts": false,
+    "resources": {
+      "resources/engine": "engine"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.png"
-    ]
+    ],
+    "macOS": {
+      "entitlements": "entitlements.plist",
+      "hardenedRuntime": true,
+      "minimumSystemVersion": "13.0",
+      "dmg": {
+        "windowSize": {
+          "width": 660,
+          "height": 420
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 195
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 195
+        }
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/nguyentung164/prism-review/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJFQUQyOEJEOUE4QkVGMkMKUldRczc0dWF2U2l0dmt3QVhlcEJLUnFkR3J0ZnpGa1FkM042YUh1VmtTYnlnRm5mMzRpc1NTZlQK"
+    }
   }
 }

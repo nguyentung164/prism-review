@@ -103,6 +103,55 @@ export const ENGINE_URL: string =
   (import.meta.env.VITE_ENGINE_URL as string | undefined)?.replace(/\/+$/, '') ||
   DEFAULT_ENGINE_URL;
 
+let cachedEngineAuthToken: string | null | undefined = undefined;
+let engineAuthTokenPromise: Promise<string | null> | null = null;
+
+export async function getEngineAuthToken(): Promise<string | null> {
+  if (cachedEngineAuthToken !== undefined) return cachedEngineAuthToken;
+  if (!isTauri()) {
+    cachedEngineAuthToken = null;
+    return null;
+  }
+  if (!engineAuthTokenPromise) {
+    engineAuthTokenPromise = import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke<string | null>('get_engine_auth_token'))
+      .then((tok) => {
+        const clean = typeof tok === 'string' && tok.trim().length > 0 ? tok.trim() : null;
+        cachedEngineAuthToken = clean;
+        return clean;
+      })
+      .catch(() => {
+        cachedEngineAuthToken = null;
+        return null;
+      })
+      .finally(() => {
+        engineAuthTokenPromise = null;
+      });
+  }
+  return engineAuthTokenPromise;
+}
+
+export interface DesktopDiagnosticsReport {
+  appVersion: string;
+  platform: string;
+  arch: string;
+  engineUrl: string;
+  engineReachable: boolean;
+  engineSource: string;
+  logPath: string;
+  logTail: string;
+}
+
+export async function getDesktopDiagnosticsReport(): Promise<DesktopDiagnosticsReport | null> {
+  if (!isTauri()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<DesktopDiagnosticsReport>('get_diagnostics_report');
+  } catch {
+    return null;
+  }
+}
+
 export interface RepoInfoResponse {
   repoName: string;
   currentBranch: string;
@@ -133,12 +182,14 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = await getEngineAuthToken();
   let response: Response;
   try {
     response = await fetch(`${ENGINE_URL}${path}`, {
       ...init,
       headers: {
         'Content-Type': 'application/json',
+        ...(token ? { 'X-Prism-Token': token } : {}),
         ...(init?.headers ?? {})
       }
     });
@@ -1058,46 +1109,53 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
     }
   };
 
-  try {
-    source = new EventSource(url);
+  const openEventSource = async () => {
+    const token = await getEngineAuthToken();
+    if (closed) return;
+    const authedUrl = token ? `${url}?token=${encodeURIComponent(token)}` : url;
+    try {
+      source = new EventSource(authedUrl);
 
-    source.onopen = () => {
-      if (closed) return;
-      pollAttempts = 0;
-      stopPolling();
-    };
+      source.onopen = () => {
+        if (closed) return;
+        pollAttempts = 0;
+        stopPolling();
+      };
 
-    source.addEventListener('progress', (ev) => {
-      stopPolling();
-      handlePayload((ev as MessageEvent<string>).data, 'progress');
-    });
+      source.addEventListener('progress', (ev) => {
+        stopPolling();
+        handlePayload((ev as MessageEvent<string>).data, 'progress');
+      });
 
-    source.addEventListener('run-updated', (ev) => {
-      stopPolling();
-      handlePayload((ev as MessageEvent<string>).data, 'run-updated');
-    });
+      source.addEventListener('run-updated', (ev) => {
+        stopPolling();
+        handlePayload((ev as MessageEvent<string>).data, 'run-updated');
+      });
 
-    source.onmessage = (ev) => {
-      stopPolling();
-      handlePayload(ev.data as string);
-    };
+      source.onmessage = (ev) => {
+        stopPolling();
+        handlePayload(ev.data as string);
+      };
 
-    source.onerror = () => {
-      if (closed || receivedTerminalUpdate) return;
-      // Fallback lightweight poll while SSE reconnects or finishes (capped by MAX_POLL_ATTEMPTS)
-      if (pollTimer === null && pollAttempts < MAX_POLL_ATTEMPTS) {
-        pollTimer = window.setInterval(() => {
-          void fetchLatestRun();
-        }, 1800);
-      }
-      handlers.onError?.(new Error('SSE stream tạm gián đoạn, đang đồng bộ lại...'));
-    };
-  } catch (err) {
-    handlers.onError?.(err instanceof Error ? err : new Error('Không mở được SSE stream'));
-    pollTimer = window.setInterval(() => {
-      void fetchLatestRun();
-    }, 1500);
-  }
+      source.onerror = () => {
+        if (closed || receivedTerminalUpdate) return;
+        // Fallback lightweight poll while SSE reconnects or finishes (capped by MAX_POLL_ATTEMPTS)
+        if (pollTimer === null && pollAttempts < MAX_POLL_ATTEMPTS) {
+          pollTimer = window.setInterval(() => {
+            void fetchLatestRun();
+          }, 1800);
+        }
+        handlers.onError?.(new Error('SSE stream tạm gián đoạn, đang đồng bộ lại...'));
+      };
+    } catch (err) {
+      handlers.onError?.(err instanceof Error ? err : new Error('Không mở được SSE stream'));
+      pollTimer = window.setInterval(() => {
+        void fetchLatestRun();
+      }, 1500);
+    }
+  };
+
+  void openEventSource();
 
   return cleanup;
 }
@@ -1130,29 +1188,33 @@ export function subscribeWorkingTreeWatch(
     return false;
   };
 
-  try {
-    es = new EventSource(url);
-    es.addEventListener('ready', (ev) => {
-      parseAndEmit(ev);
-    });
-    es.addEventListener('changed', (ev) => {
-      parseAndEmit(ev);
-    });
-    es.addEventListener('error', (ev) => {
-      if (closed) return;
-      if (!parseAndEmit(ev)) {
-        onError?.();
-      }
-    });
-    es.onmessage = (ev) => {
-      parseAndEmit(ev);
-    };
-  } catch {
-    onError?.();
-    return () => {
-      closed = true;
-    };
-  }
+  const openWatch = async () => {
+    const token = await getEngineAuthToken();
+    if (closed) return;
+    const authedUrl = token ? `${url}&token=${encodeURIComponent(token)}` : url;
+    try {
+      es = new EventSource(authedUrl);
+      es.addEventListener('ready', (ev) => {
+        parseAndEmit(ev);
+      });
+      es.addEventListener('changed', (ev) => {
+        parseAndEmit(ev);
+      });
+      es.addEventListener('error', (ev) => {
+        if (closed) return;
+        if (!parseAndEmit(ev)) {
+          onError?.();
+        }
+      });
+      es.onmessage = (ev) => {
+        parseAndEmit(ev);
+      };
+    } catch {
+      onError?.();
+    }
+  };
+
+  void openWatch();
 
   return () => {
     closed = true;

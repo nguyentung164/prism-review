@@ -823,6 +823,23 @@ export function formatCompactTokens(tokens: number): string {
   return String(n);
 }
 
+/**
+ * Formats large line addition/deletion stats cleanly (e.g. 3004994 -> "3.0M", 2620 -> "2.6k")
+ * while keeping exact numbers for small/medium diffs (< 10,000 lines).
+ */
+export function formatCompactDiffStat(lines: number): string {
+  const n = Math.max(0, Math.round(Number.isFinite(lines) ? lines : 0));
+  if (n >= 999_500) {
+    const millions = n / 1_000_000;
+    return `${millions.toFixed(millions >= 10 ? 0 : 1)}M`;
+  }
+  if (n >= 10_000) {
+    const thousands = n / 1_000;
+    return `${thousands.toFixed(thousands >= 100 ? 0 : 1)}k`;
+  }
+  return String(n);
+}
+
 export function formatUsd(usd: number): string {
   const n = Math.max(0, Number.isFinite(usd) ? usd : 0);
   if (n === 0) return '$0.00';

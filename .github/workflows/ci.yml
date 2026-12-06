@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-macos:
+    name: Typecheck, Build, Tests, Cargo & Desktop E2E
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck workspace
+        run: pnpm typecheck
+
+      - name: Build workspace packages & frontend
+        run: pnpm build
+
+      - name: Verify offline fonts & CSP-clean HTML
+        run: |
+          if grep -q "fonts.googleapis.com" apps/desktop/dist/index.html; then
+            echo "ERROR: Built index.html still references Google Fonts CDN!"
+            exit 1
+          fi
+          if grep -qE "<script(?![^>]*src=)" apps/desktop/dist/index.html; then
+            echo "ERROR: Built index.html contains an inline <script> tag!"
+            exit 1
+          fi
+
+      - name: Run unit & security tests
+        run: pnpm test
+
+      - name: Check Tauri Rust backend
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Run Desktop UI E2E smoke tests
+        env:
+          CI: 'true'
+        run: pnpm test:e2e

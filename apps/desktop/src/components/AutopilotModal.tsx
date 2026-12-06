@@ -462,32 +462,49 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   </span>
                 </div>
 
-                {currentRepoPath && (
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={isCurrentRepoWatched || loading || busyAction === 'add-current-repo'}
-                    onClick={() =>
-                      void runAction('add-current-repo', () => onAddRepo(currentRepoPath))
-                    }
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
-                      isCurrentRepoWatched
-                        ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-violet-500/15 text-violet-700 hover:bg-violet-500/22 dark:text-violet-300'
-                    }`}
+                    disabled={loading || busyAction === 'pick-folder'}
+                    onClick={() => void handleBrowseFolder()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105 disabled:opacity-45"
+                    title="Chọn thư mục repository bằng macOS Finder"
                   >
-                    {isCurrentRepoWatched ? (
-                      <>
-                        <Check className="h-3 w-3" />
-                        Đang theo dõi repo hiện tại
-                      </>
+                    {busyAction === 'pick-folder' ? (
+                      <Loader2 className="h-3 w-3 animate-spin text-violet-700 dark:text-violet-300" />
                     ) : (
-                      <>
-                        <Plus className="h-3 w-3" />
-                        Theo dõi repo hiện tại
-                      </>
+                      <FolderOpen className="h-3 w-3 text-violet-700 dark:text-violet-300" />
                     )}
+                    <span>Chọn thư mục</span>
                   </button>
-                )}
+
+                  {currentRepoPath && (
+                    <button
+                      type="button"
+                      disabled={isCurrentRepoWatched || loading || busyAction === 'add-current-repo'}
+                      onClick={() =>
+                        void runAction('add-current-repo', () => onAddRepo(currentRepoPath))
+                      }
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                        isCurrentRepoWatched
+                          ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-violet-500/15 text-violet-700 hover:bg-violet-500/22 dark:text-violet-300'
+                      }`}
+                    >
+                      {isCurrentRepoWatched ? (
+                        <>
+                          <Check className="h-3 w-3" />
+                          Đang theo dõi repo hiện tại
+                        </>
+                      ) : (
+                        <>
+                          <Plus className="h-3 w-3" />
+                          Theo dõi repo hiện tại
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {repos.length === 0 ? (
@@ -572,22 +589,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 </div>
               )}
 
-              {/* Native macOS folder picker + manual path add */}
+              {/* Full-width manual path input + Add button */}
               <form onSubmit={(e) => void handleManualAddRepo(e)} className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={loading || busyAction === 'pick-folder'}
-                  onClick={() => void handleBrowseFolder()}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105 disabled:opacity-45"
-                  title="Chọn thư mục repository bằng macOS Finder"
-                >
-                  {busyAction === 'pick-folder' ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-700 dark:text-violet-300" />
-                  ) : (
-                    <FolderOpen className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
-                  )}
-                  <span>Chọn thư mục</span>
-                </button>
                 <input
                   ref={manualInputRef}
                   type="text"
@@ -596,13 +599,13 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     setManualRepoInput(e.target.value);
                     if (browseHint) setBrowseHint(null);
                   }}
-                  placeholder="/đường/dẫn/tới/repo-local..."
+                  placeholder="Dán đường dẫn repo (/Users/.../repo)"
                   className="min-w-0 flex-1 rounded-xl bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-violet-500/40"
                 />
                 <button
                   type="submit"
                   disabled={!manualRepoInput.trim() || busyAction === 'add-manual-repo'}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105 disabled:opacity-45"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105 disabled:opacity-45"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Thêm

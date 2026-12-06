@@ -15,6 +15,7 @@ import {
   MinusCircle,
   Radio,
   RotateCcw,
+  Scale,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -95,6 +96,8 @@ interface InspectorDrawerProps {
   onUndoLocalPatch?: (patchId: string, findingId: string) => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
+  onOpenCrossExam?: () => void;
+  onOpenPrHealer?: () => void;
 }
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
@@ -114,10 +117,19 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     onApplyLocalFix,
     onUndoLocalPatch,
     onOpenInEditor,
-    editorLabel
+    editorLabel,
+    onOpenCrossExam,
+    onOpenPrHealer
   }) => {
     const acceptedFindings = useMemo(
       () => run.findings.filter((f) => !f.shadow && f.decision === 'accepted'),
+      [run.findings]
+    );
+    const pendingCriticalCount = useMemo(
+      () =>
+        run.findings.filter(
+          (f) => !f.shadow && f.decision === 'pending' && f.severity === 'critical'
+        ).length,
       [run.findings]
     );
 
@@ -236,6 +248,45 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
             );
           })}
         </div>
+
+        {/* Contextual AI Quick-Suggestion when Critical pending findings or broken compiler callers exist */}
+        {(pendingCriticalCount > 0 || (run.compilerCheck?.brokenExternalCallers ?? 0) > 0) &&
+          (onOpenCrossExam || onOpenPrHealer) && (
+            <div className="mx-2 mb-1 flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-rose-500/10 px-2.5 py-1.5">
+              <div className="flex min-w-0 items-center gap-1.5 text-[10.5px] font-semibold text-rose-700 dark:text-rose-300">
+                <AlertTriangle className="h-3 w-3 shrink-0" />
+                <span className="truncate">
+                  {pendingCriticalCount > 0
+                    ? `${pendingCriticalCount} lỗi Critical`
+                    : `${run.compilerCheck?.brokenExternalCallers ?? 0} vỡ build`}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                {onOpenCrossExam && (
+                  <button
+                    type="button"
+                    onClick={onOpenCrossExam}
+                    title="Mở Thẩm phán AI (Claude × Codex) để thẩm định sâu các lỗi Nghiêm trọng"
+                    className="inline-flex items-center gap-1 rounded-md bg-violet-500/16 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/26 dark:text-violet-300"
+                  >
+                    <Scale className="h-2.5 w-2.5" />
+                    <span>Thẩm phán</span>
+                  </button>
+                )}
+                {onOpenPrHealer && (
+                  <button
+                    type="button"
+                    onClick={onOpenPrHealer}
+                    title="Mở Tự chữa PR (PR Healer) để sinh patch & tự kiểm thử"
+                    className="inline-flex items-center gap-1 rounded-md bg-sky-500/16 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/26 dark:text-sky-300"
+                  >
+                    <Wand2 className="h-2.5 w-2.5" />
+                    <span>Tự chữa</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
         {/* Tab Content */}
         <div className="flex-1 overflow-y-auto p-3.5">

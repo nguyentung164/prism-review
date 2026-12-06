@@ -126,6 +126,7 @@ interface DemoRepoModule {
 
 async function loadDemoFixturesModule(): Promise<DemoRepoModule> {
   const candidates = [
+    new URL('../fixtures-pkg/dist/index.js', import.meta.url).href,
     '@prism/fixtures',
     new URL('../../fixtures/dist/index.js', import.meta.url).href,
     new URL('../../fixtures/src/index.ts', import.meta.url).href
@@ -206,8 +207,28 @@ function setCorsHeaders(res: ServerResponse, req?: IncomingMessage): void {
   if (allowedOrigin) {
     res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Requested-With, X-Prism-Token'
+    );
   }
+}
+
+function verifyEngineAuthToken(
+  req: IncomingMessage,
+  url: URL,
+  expectedToken: string | undefined
+): boolean {
+  if (!expectedToken) return true;
+  const headerRaw = req.headers['x-prism-token'];
+  const headerToken = Array.isArray(headerRaw) ? headerRaw[0] : headerRaw;
+  const queryToken = url.searchParams.get('token') ?? undefined;
+  const provided = (headerToken ?? queryToken ?? '').trim();
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expectedToken, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 function safeDecodeParam(raw: string): string {
@@ -561,6 +582,7 @@ export interface CreatePrismServerOptions {
   port?: number;
   autopilotConfigPath?: string;
   enableOsNotifications?: boolean;
+  authToken?: string;
 }
 
 function isTempDbPath(dbPath: string): boolean {
@@ -611,6 +633,8 @@ export function createPrismServer(
     enableOsNotifications
   });
   const activeWatchCleanups = new Set<() => void>();
+  const expectedAuthToken =
+    (options.authToken ?? process.env.PRISM_ENGINE_TOKEN ?? '').trim() || undefined;
   let cachedEnv: { status: EnvironmentStatus; at: number } | null = null;
   let pendingLaunchTarget: { target: LaunchTarget; storedAt: number } | null = null;
 
@@ -662,11 +686,21 @@ export function createPrismServer(
 
       // ── GET /api/ping (<1ms liveness probe, zero subprocesses) ─────────
       if (method === 'GET' && pathname === '/api/ping') {
-        const body = JSON.stringify({ ok: true, ts: Date.now() });
+        const body = JSON.stringify({
+          ok: true,
+          ts: Date.now(),
+          authRequired: Boolean(expectedAuthToken)
+        });
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Content-Length', Buffer.byteLength(body));
         res.end(body);
+        return;
+      }
+
+      // Per-session authentication guard when launched by desktop app with PRISM_ENGINE_TOKEN
+      if (expectedAuthToken && !verifyEngineAuthToken(req, url, expectedAuthToken)) {
+        await replyError(401, 'Unauthorized: missing or invalid PrismReview engine token');
         return;
       }
 
@@ -1374,7 +1408,7 @@ export function createPrismServer(
             ? {
                 'Access-Control-Allow-Origin': allowedOrigin,
                 'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-                'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With'
+                'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Prism-Token'
               }
             : {})
         });
@@ -1536,7 +1570,7 @@ export function createPrismServer(
             ? {
                 'Access-Control-Allow-Origin': allowedOrigin,
                 'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-                'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With'
+                'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Prism-Token'
               }
             : {})
         });
@@ -2906,7 +2940,8 @@ export function createPrismServer(
 
 export async function startServer(
   port: number = Number(process.env.PRISM_PORT || DEFAULT_ENGINE_PORT),
-  db: PrismDatabase = getDb()
+  db: PrismDatabase = getDb(),
+  serverOptions?: Omit<CreatePrismServerOptions, 'port'>
 ): Promise<PrismServerHandle> {
   const recoveredRuns = db.recoverOrphanRunningRuns();
   if (recoveredRuns > 0) {
@@ -2917,7 +2952,8 @@ export async function startServer(
   const isEphemeral = port === 0 || isTempDbPath(db.dbPath);
   const { server, pipeline, autopilot } = createPrismServer(db, {
     port,
-    enableOsNotifications: process.platform === 'darwin' && port !== 0 && !isEphemeral
+    enableOsNotifications: process.platform === 'darwin' && port !== 0 && !isEphemeral,
+    ...serverOptions
   });
 
   if (autopilot.getStatus().config.enabled && !autopilot.getStatus().running) {

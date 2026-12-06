@@ -4,12 +4,14 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
   Coins,
   Copy,
   Cpu,
   Dna,
   ExternalLink,
   FileDiff,
+  FolderGit2,
   FolderOpen,
   GitBranch,
   GitPullRequest,
@@ -45,6 +47,7 @@ import {
   type RepoInfoResponse
 } from '../api/client';
 import {
+  formatCompactDiffStat,
   formatCompactTokens,
   formatRelativeTime,
   formatUsd,
@@ -186,6 +189,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   engineOffline,
   onRetryHealth,
   provider,
+  onChangeProvider,
   repoPath,
   recentRepos,
   repoInfo,
@@ -227,12 +231,14 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   const [inboxSearch, setInboxSearch] = useState('');
   const [browseHint, setBrowseHint] = useState<string | null>(null);
   const [setupPopover, setSetupPopover] = useState<'gh' | 'claude' | 'codex' | 'prism-cli' | null>(null);
+  const [providerMenuOpen, setProviderMenuOpen] = useState(false);
   const [copiedCmdKey, setCopiedCmdKey] = useState<string | null>(null);
   const [costEstimate, setCostEstimate] = useState<AiEstimateResponse | null>(null);
   const [loadingEstimate, setLoadingEstimate] = useState(false);
 
   const pathInputRef = useRef<HTMLInputElement | null>(null);
   const setupPopoverRef = useRef<HTMLDivElement | null>(null);
+  const providerMenuRef = useRef<HTMLDivElement | null>(null);
   const inboxReqSeqRef = useRef(0);
   const estimateSeqRef = useRef(0);
   const loadedRepoKeyRef = useRef<string | null>(null);
@@ -261,6 +267,27 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
       window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [setupPopover]);
+
+  useEffect(() => {
+    if (!providerMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (providerMenuRef.current && !providerMenuRef.current.contains(e.target as Node)) {
+        setProviderMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setProviderMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [providerMenuOpen]);
 
   // Reset PR/branch selection ONLY when switching to a different repository (NOT on Repo DNA refresh — S1-C1-15)
   useEffect(() => {
@@ -1054,12 +1081,37 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                           filteredPrs.map((pr) => {
                             const isSelected = selectedPr?.id === pr.id;
                             const isLocalBranchPr = pr.source !== 'github-pr';
+                            const totalDiffLines = pr.additions + pr.deletions;
+                            const isHugeDiff = totalDiffLines >= 50_000;
+                            const triggerDirectReview = () => {
+                              if (starting || engineOffline) return;
+                              setSelectedPr(pr);
+                              onStartPrReview({
+                                repoPath,
+                                prNumber: pr.number,
+                                baseRef: pr.baseRef,
+                                headRef: pr.headRef,
+                                provider
+                              });
+                            };
                             return (
-                              <button
+                              <div
                                 key={pr.id}
-                                type="button"
+                                role="button"
+                                tabIndex={0}
                                 onClick={() => setSelectedPr(pr)}
-                                className={`flex items-start justify-between gap-3 rounded-xl p-3 text-left transition-all ${
+                                onDoubleClick={triggerDirectReview}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                                    e.preventDefault();
+                                    triggerDirectReview();
+                                  } else if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    setSelectedPr(pr);
+                                  }
+                                }}
+                                title="Bấm để chọn · Nhấn đúp để bắt đầu Review ngay"
+                                className={`group flex cursor-pointer items-center justify-between gap-3 rounded-xl p-3 text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/50 ${
                                   isSelected
                                     ? 'bg-[var(--bg-active)]'
                                     : 'bg-[var(--bg-surface-2)]/55 hover:bg-[var(--bg-surface-2)]'
@@ -1079,6 +1131,15 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                     <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
                                       {pr.title}
                                     </span>
+                                    {isHugeDiff && (
+                                      <span
+                                        className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-amber-500/16 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-800 dark:text-amber-300"
+                                        title={`Diff rất lớn (+${pr.additions.toLocaleString('en-US')} / -${pr.deletions.toLocaleString('en-US')} dòng) — kiểm tra có dính thư mục build/dist/vendor không`}
+                                      >
+                                        <AlertTriangle className="h-2.5 w-2.5" />
+                                        <span>Nhánh lớn</span>
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="mt-1 flex flex-nowrap items-center gap-1.5 overflow-hidden text-[11px] text-[var(--text-muted)]">
                                     <span className="shrink-0">@{pr.author}</span>
@@ -1092,20 +1153,43 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                     </span>
                                   </div>
                                 </div>
-                                <div className="flex shrink-0 flex-col items-end gap-1 font-mono text-[11px] tabular-nums">
-                                  <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                                    {pr.changedFiles} files
-                                  </span>
-                                  <div>
-                                    <span className="text-emerald-700 dark:text-emerald-400">
-                                      +{pr.additions}
-                                    </span>{' '}
-                                    <span className="text-rose-700 dark:text-rose-400">
-                                      -{pr.deletions}
+                                <div className="flex shrink-0 items-center gap-2.5">
+                                  <div
+                                    className="flex flex-col items-end gap-1 font-mono text-[11px] tabular-nums"
+                                    title={`+${pr.additions.toLocaleString('en-US')} / -${pr.deletions.toLocaleString('en-US')} dòng · ${pr.changedFiles} file`}
+                                  >
+                                    <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                                      {pr.changedFiles} files
                                     </span>
+                                    <div>
+                                      <span className="text-emerald-700 dark:text-emerald-400">
+                                        +{formatCompactDiffStat(pr.additions)}
+                                      </span>{' '}
+                                      <span className="text-rose-700 dark:text-rose-400">
+                                        -{formatCompactDiffStat(pr.deletions)}
+                                      </span>
+                                    </div>
                                   </div>
+
+                                  <button
+                                    type="button"
+                                    disabled={starting || engineOffline}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      triggerDirectReview();
+                                    }}
+                                    title="Mở Review ngay cho PR/nhánh này"
+                                    className={`inline-flex shrink-0 items-center gap-1 rounded-lg bg-violet-500/16 px-2.5 py-1.5 text-[11px] font-semibold text-violet-700 transition-all hover:bg-violet-500/26 disabled:opacity-45 dark:text-violet-300 ${
+                                      isSelected
+                                        ? 'opacity-100'
+                                        : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                    }`}
+                                  >
+                                    <span>Review</span>
+                                    <ArrowRight className="h-3 w-3" />
+                                  </button>
                                 </div>
-                              </button>
+                              </div>
                             );
                           })
                         )}
@@ -1361,14 +1445,94 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   )}
 
                   <div className="flex items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                      <span className={`h-2 w-2 shrink-0 rounded-full ${PROVIDER_META[provider].dotClass}`} />
-                      <span className="shrink-0">Động cơ:</span>
-                      <span className="truncate font-medium text-[var(--text-primary)]">
-                        {PROVIDER_META[provider].label}
-                      </span>
-                      {loadingEstimate && (
-                        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
+                    {/* Inline Clickable AI Engine Switcher */}
+                    <div className="relative min-w-0" ref={providerMenuRef}>
+                      <button
+                        type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={providerMenuOpen}
+                        onClick={() => setProviderMenuOpen((v) => !v)}
+                        title="Bấm để đổi nhanh động cơ phân tích AI ngay tại đây"
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-[var(--bg-surface-2)]/75 px-2.5 py-1.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                      >
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${PROVIDER_META[provider].dotClass}`}
+                        />
+                        <span className="shrink-0">Động cơ:</span>
+                        <span className="truncate font-semibold text-[var(--text-primary)]">
+                          {PROVIDER_META[provider].label}
+                        </span>
+                        {loadingEstimate ? (
+                          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
+                        ) : (
+                          <ChevronDown
+                            className={`h-3 w-3 shrink-0 text-[var(--text-muted)] transition-transform ${
+                              providerMenuOpen ? 'rotate-180' : ''
+                            }`}
+                          />
+                        )}
+                      </button>
+
+                      {providerMenuOpen && (
+                        <div
+                          role="menu"
+                          className="prism-modal animate-fade-slide-up absolute bottom-full left-0 z-40 mb-1.5 w-72 rounded-xl p-1.5"
+                        >
+                          <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                            Chọn động cơ phân tích
+                          </div>
+                          {(['ast-only', 'claude-cli', 'codex-cli', 'both'] as ReviewProvider[]).map(
+                            (p) => {
+                              const meta = PROVIDER_META[p];
+                              const active = provider === p;
+                              const unavailable =
+                                (p === 'claude-cli' && envStatus && !claudeReady) ||
+                                (p === 'codex-cli' && envStatus && !codexReady) ||
+                                (p === 'both' && envStatus && (!claudeReady || !codexReady));
+                              return (
+                                <button
+                                  key={p}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={active}
+                                  disabled={Boolean(unavailable)}
+                                  onClick={() => {
+                                    onChangeProvider(p);
+                                    setProviderMenuOpen(false);
+                                  }}
+                                  className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                                    unavailable
+                                      ? 'cursor-not-allowed opacity-50'
+                                      : active
+                                        ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
+                                        : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                                  }`}
+                                >
+                                  <div className="flex min-w-0 items-start gap-2">
+                                    <span
+                                      className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="truncate text-[11.5px] font-semibold">
+                                        {meta.label}
+                                      </div>
+                                      <div className="truncate text-[10px] text-[var(--text-muted)]">
+                                        {meta.description}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  {unavailable ? (
+                                    <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-700 dark:text-amber-300">
+                                      Chưa cài
+                                    </span>
+                                  ) : active ? (
+                                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                                  ) : null}
+                                </button>
+                              );
+                            }
+                          )}
+                        </div>
                       )}
                     </div>
                   {sourceTab === 'working-tree' ? (
@@ -1476,6 +1640,109 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   <span>Nạp ngay</span>
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
+              </div>
+            ) : recentRepos.length > 0 ? (
+              <div className="mt-4 flex flex-1 flex-col gap-3 rounded-xl bg-[var(--bg-surface-2)]/35 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                    <FolderGit2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+                    <span>Repo gần đây</span>
+                    <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] tabular-nums">
+                      {recentRepos.length}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    Bấm một thẻ để nạp ngay PR, nhánh &amp; thay đổi chưa commit
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {recentRepos.slice(0, 6).map((rp) => {
+                    const key = normalizeRepoPathKey(rp);
+                    const name = rp.split('/').filter(Boolean).pop() || rp;
+                    const latestRun = recentRuns.find(
+                      (r) => normalizeRepoPathKey(r.repoPath) === key
+                    );
+                    const openInboxPrCount =
+                      inboxData?.items.filter(
+                        (it) => it.localRepoPath && normalizeRepoPathKey(it.localRepoPath) === key
+                      ).length ?? 0;
+
+                    return (
+                      <button
+                        key={rp}
+                        type="button"
+                        disabled={loadingRepo || engineOffline}
+                        onClick={() => {
+                          setBrowseHint(null);
+                          setPathInput(rp);
+                          onLoadRepo(rp);
+                        }}
+                        className="group flex flex-col gap-1.5 rounded-xl bg-[var(--bg-surface)] p-3 text-left shadow-[var(--shadow-card)] transition-all hover:bg-[var(--bg-surface-2)]/85 disabled:cursor-not-allowed disabled:opacity-45"
+                        title={rp}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                            <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                              {name}
+                            </span>
+                          </div>
+                          {openInboxPrCount > 0 ? (
+                            <span className="shrink-0 rounded-full bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
+                              {openInboxPrCount} PR mở
+                            </span>
+                          ) : latestRun ? (
+                            <span className="shrink-0 rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
+                              {latestRun.summary.totalFiles} file
+                            </span>
+                          ) : (
+                            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:text-violet-700 dark:group-hover:text-violet-300" />
+                          )}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                          {rp}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[10.5px] text-[var(--text-secondary)]">
+                          {latestRun ? (
+                            <>
+                              <span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-[10px]">
+                                <GitBranch className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                                <span className="truncate">{latestRun.pr.headRef}</span>
+                              </span>
+                              <span className="shrink-0 whitespace-nowrap text-[10px] text-[var(--text-muted)]">
+                                {formatRelativeTime(latestRun.completedAt || latestRun.startedAt)}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-[10px] text-[var(--text-muted)]">
+                              Chưa có phiên gần đây · Bấm để mở
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {costEstimate && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenAiBudget?.()}
+                    className="mt-auto inline-flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-[var(--bg-surface)] px-3 py-2 text-[11px] text-[var(--text-secondary)] shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                    title={costEstimate.note}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Coins className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                      <span>Dự kiến PR mẫu ({PROVIDER_META[provider].shortLabel}):</span>
+                    </span>
+                    <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
+                      {provider === 'ast-only'
+                        ? '0 tok · $0.00'
+                        : `~${formatCompactTokens(costEstimate.totalTokens)} tok · ${formatUsd(costEstimate.costUsd)} (≈ ${formatVnd(costEstimate.costVnd)})`}
+                    </span>
+                  </button>
+                )}
               </div>
             ) : (
               <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
@@ -1961,12 +2228,15 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                               {(item.additions > 0 ||
                                 item.deletions > 0 ||
                                 item.changedFiles > 0) && (
-                                <span className="whitespace-nowrap font-mono text-[10px] tabular-nums">
+                                <span
+                                  className="whitespace-nowrap font-mono text-[10px] tabular-nums"
+                                  title={`+${item.additions.toLocaleString('en-US')} / -${item.deletions.toLocaleString('en-US')} dòng · ${item.changedFiles} file`}
+                                >
                                   <span className="text-emerald-700 dark:text-emerald-400">
-                                    +{item.additions}
+                                    +{formatCompactDiffStat(item.additions)}
                                   </span>{' '}
                                   <span className="text-rose-700 dark:text-rose-400">
-                                    -{item.deletions}
+                                    -{formatCompactDiffStat(item.deletions)}
                                   </span>
                                   <span className="ml-1 text-[var(--text-secondary)]">
                                     {item.changedFiles}f

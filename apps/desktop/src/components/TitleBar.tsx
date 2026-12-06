@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpenCheck,
   Brain,
+  Bug,
   Check,
   ChevronDown,
   Code2,
   Command,
+  Download,
   FileDiff,
   FlaskConical,
   GitPullRequest,
@@ -93,6 +95,9 @@ interface TitleBarProps {
   onOpenAutopilot?: () => void;
   autopilotEnabled?: boolean;
   autopilotUnread?: number;
+  onCheckUpdate?: () => void;
+  checkingUpdate?: boolean;
+  onCopyDiagnostics?: () => void;
 }
 
 const PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
@@ -194,7 +199,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenTeamMemory,
     onOpenAutopilot,
     autopilotEnabled = false,
-    autopilotUnread = 0
+    autopilotUnread = 0,
+    onCheckUpdate,
+    checkingUpdate = false,
+    onCopyDiagnostics
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [aiStudioOpen, setAiStudioOpen] = useState(false);
@@ -842,7 +850,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             {settingsOpen && (
               <div
                 data-prism-popover="true"
-                className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 flex w-80 flex-col gap-2 rounded-2xl p-2 shadow-xl"
+                className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 flex max-h-[calc(100vh-4rem)] w-80 flex-col gap-2 overflow-y-auto rounded-2xl p-2 shadow-xl"
               >
                 {/* Section 1: Động cơ AI mặc định */}
                 <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
@@ -1138,6 +1146,68 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                           ]
                         </kbd>
                       </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Section 5: Hệ thống, Cập nhật & Chẩn đoán */}
+                {(onCheckUpdate || onCopyDiagnostics) && (
+                  <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
+                    <div className="flex items-center justify-between px-1.5 pb-1 pt-0.5">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        Hệ thống &amp; Chẩn đoán
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                        v0.1.0
+                      </span>
+                    </div>
+                    <div className="space-y-0.5">
+                      {onCheckUpdate && (
+                        <button
+                          type="button"
+                          disabled={checkingUpdate}
+                          onClick={() => {
+                            onCheckUpdate();
+                            setSettingsOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            {checkingUpdate ? (
+                              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-700 dark:text-emerald-300" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-300" />
+                            )}
+                            <span className="truncate font-medium text-[var(--text-primary)]">
+                              {checkingUpdate ? 'Đang kiểm tra cập nhật…' : 'Kiểm tra cập nhật'}
+                            </span>
+                          </span>
+                          <span className="shrink-0 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                            Auto
+                          </span>
+                        </button>
+                      )}
+
+                      {onCopyDiagnostics && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onCopyDiagnostics();
+                            setSettingsOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Bug className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
+                            <span className="truncate font-medium text-[var(--text-primary)]">
+                              Sao chép báo cáo lỗi (Diagnostics)
+                            </span>
+                          </span>
+                          <span className="shrink-0 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                            Log
+                          </span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}

@@ -373,6 +373,8 @@ export interface DiffWorkspaceProps {
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
   onOpenAiBudget?: () => void;
+  onOpenCrossExam?: () => void;
+  onOpenPrHealer?: () => void;
 }
 
 export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
@@ -425,7 +427,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     onUndoLocalPatch,
     onOpenInEditor,
     editorLabel,
-    onOpenAiBudget
+    onOpenAiBudget,
+    onOpenCrossExam,
+    onOpenPrHealer
   }) => {
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const aiPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -1128,6 +1132,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   onUndoLocalPatch={onUndoLocalPatch}
                   onOpenInEditor={onOpenInEditor}
                   editorLabel={editorLabel}
+                  onOpenCrossExam={onOpenCrossExam}
+                  onOpenPrHealer={onOpenPrHealer}
                 />
               );
             })}
@@ -1165,89 +1171,154 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         data-tour="diff-workspace"
         className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]"
       >
-        {/* Unit Header Bar — Strictly 2 Sleek Lines Max */}
-        <div className="shrink-0 bg-[var(--bg-elevated)] px-3.5 pb-2 pt-2">
-          {/* Line 1: Unit Identity + Risk Popover + External Callers + Prev/Next + Soi AI + Reviewed & Next */}
+        {/* Unified 1-Row Unit + Triplet File Tabs + Actions Header (saves ~36px vertical code space) */}
+        <div className="shrink-0 bg-[var(--bg-elevated)] px-3.5 py-1.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
-              <h2 className="truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
-                {unit.name}
-              </h2>
-              <span className="hidden shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] xl:inline-flex">
-                <FolderGit2 className="h-2.5 w-2.5 text-violet-700 dark:text-violet-300" />
-                {unit.featureCluster}
-              </span>
-
-              {/* Risk Badge with Popover for riskReasons */}
-              <div className="relative shrink-0" ref={riskPopoverRef}>
-                <button
-                  type="button"
-                  aria-expanded={riskPopoverOpen}
-                  aria-haspopup="dialog"
-                  onClick={() => setRiskPopoverOpen((v) => !v)}
-                  onMouseEnter={() => {
-                    if (unit.riskReasons.length > 0) setRiskPopoverOpen(true);
-                  }}
-                  onMouseLeave={() => setRiskPopoverOpen(false)}
-                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
-                  title={
-                    unit.riskReasons.length > 0
-                      ? unit.riskReasons.join(' • ')
-                      : `Điểm rủi ro: ${unit.riskScore}/100`
-                  }
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div className="flex min-w-0 shrink items-center gap-1.5">
+                <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
+                <h2
+                  className="max-w-[200px] truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)] xl:max-w-[260px]"
+                  title={unit.name}
                 >
-                  {risk.label} · {unit.riskScore}
-                </button>
+                  {unit.name}
+                </h2>
+                <span className="hidden shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] 2xl:inline-flex">
+                  <FolderGit2 className="h-2.5 w-2.5 text-violet-700 dark:text-violet-300" />
+                  {unit.featureCluster}
+                </span>
 
-                {riskPopoverOpen && unit.riskReasons.length > 0 && (
-                  <div
-                    data-prism-popover="true"
-                    onMouseEnter={() => setRiskPopoverOpen(true)}
+                {/* Risk Badge with Popover for riskReasons */}
+                <div className="relative shrink-0" ref={riskPopoverRef}>
+                  <button
+                    type="button"
+                    aria-expanded={riskPopoverOpen}
+                    aria-haspopup="dialog"
+                    onClick={() => setRiskPopoverOpen((v) => !v)}
+                    onMouseEnter={() => {
+                      if (unit.riskReasons.length > 0) setRiskPopoverOpen(true);
+                    }}
                     onMouseLeave={() => setRiskPopoverOpen(false)}
-                    className="prism-modal animate-fade-slide-up absolute left-0 top-7 z-40 w-72 rounded-xl p-2.5 text-left"
+                    className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
+                    title={
+                      unit.riskReasons.length > 0
+                        ? unit.riskReasons.join(' • ')
+                        : `Điểm rủi ro: ${unit.riskScore}/100`
+                    }
                   >
-                    <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      Lý do đánh giá rủi ro ({unit.riskReasons.length})
+                    {risk.label} · {unit.riskScore}
+                  </button>
+
+                  {riskPopoverOpen && unit.riskReasons.length > 0 && (
+                    <div
+                      data-prism-popover="true"
+                      onMouseEnter={() => setRiskPopoverOpen(true)}
+                      onMouseLeave={() => setRiskPopoverOpen(false)}
+                      className="prism-modal animate-fade-slide-up absolute left-0 top-7 z-40 w-72 rounded-xl p-2.5 text-left"
+                    >
+                      <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        Lý do đánh giá rủi ro ({unit.riskReasons.length})
+                      </div>
+                      <ul className="flex flex-col gap-1">
+                        {unit.riskReasons.map((reason, idx) => (
+                          <li
+                            key={`${reason}-${idx}`}
+                            className="flex items-start gap-1.5 text-[11px] leading-snug text-[var(--text-secondary)]"
+                          >
+                            <span
+                              className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${risk.dotClass}`}
+                            />
+                            <span>{reason}</span>
+                          </li>
+                        ))}
+                      </ul>
                     </div>
-                    <ul className="flex flex-col gap-1">
-                      {unit.riskReasons.map((reason, idx) => (
-                        <li
-                          key={`${reason}-${idx}`}
-                          className="flex items-start gap-1.5 text-[11px] leading-snug text-[var(--text-secondary)]"
-                        >
-                          <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${risk.dotClass}`} />
-                          <span>{reason}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
+                  )}
+                </div>
+
+                {/* Clickable External Blast Radius Warning Badge */}
+                {externalCallerCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onOpenBlastRadius}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                      brokenExternalCallerCount > 0
+                        ? 'bg-rose-500/20 text-rose-700 hover:bg-rose-500/28 dark:text-rose-200'
+                        : 'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:text-rose-300'
+                    }`}
+                    title={
+                      brokenExternalCallerCount > 0
+                        ? `Compiler xác nhận ${brokenExternalCallerCount} caller ngoài PR vỡ build! Bấm để mở tab Ảnh hưởng.`
+                        : 'Bấm để mở tab Ảnh hưởng (Blast Radius) xem các caller ngoài PR'
+                    }
+                  >
+                    <AlertTriangle className="h-3 w-3" />
+                    <span className="whitespace-nowrap">
+                      {brokenExternalCallerCount > 0
+                        ? `${brokenExternalCallerCount} vỡ build · ${externalCallerCount} ngoài PR`
+                        : `${externalCallerCount} ngoài PR`}
+                    </span>
+                  </button>
                 )}
               </div>
 
-              {/* Clickable External Blast Radius Warning Badge */}
-              {externalCallerCount > 0 && (
-                <button
-                  type="button"
-                  onClick={onOpenBlastRadius}
-                  className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
-                    brokenExternalCallerCount > 0
-                      ? 'bg-rose-500/20 text-rose-700 hover:bg-rose-500/28 dark:text-rose-200'
-                      : 'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:text-rose-300'
-                  }`}
-                  title={
-                    brokenExternalCallerCount > 0
-                      ? `Compiler xác nhận ${brokenExternalCallerCount} caller ngoài PR vỡ build! Bấm để mở tab Ảnh hưởng.`
-                      : 'Bấm để mở tab Ảnh hưởng (Blast Radius) xem các caller ngoài PR'
-                  }
-                >
-                  <AlertTriangle className="h-3 w-3" />
-                  <span className="whitespace-nowrap">
-                    {brokenExternalCallerCount > 0
-                      ? `${brokenExternalCallerCount} vỡ build · ${externalCallerCount} ngoài PR`
-                      : `${externalCallerCount} ngoài PR`}
-                  </span>
-                </button>
+              {/* Inline Divider + Scrollable Triplet File Tabs (merged into Line 1) */}
+              {unit.files.length > 0 && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="h-4 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
+                  />
+                  <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+                    {unit.files.map((file) => {
+                      const isActive = file.path === activeFile.path;
+                      const stats = fileStatsMap.get(file.path) ?? { total: 0, pending: 0 };
+                      const drained = stats.total > 0 && stats.pending === 0;
+                      const baseName = fileBasename(file.path);
+                      const tabLabel =
+                        unit.kind === 'component-triplet' && baseName.includes('.component.')
+                          ? `.${baseName.split('.component.')[1]}`
+                          : baseName;
+
+                      return (
+                        <button
+                          key={file.path}
+                          type="button"
+                          onClick={() => onSelectFilePath(file.path)}
+                          className={`group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition-all ${
+                            isActive
+                              ? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-xs'
+                              : 'bg-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                          }`}
+                          title={file.path}
+                        >
+                          <span className="max-w-[150px] truncate font-mono text-[11px]">
+                            {tabLabel}
+                          </span>
+                          <span className="font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]">
+                            <span className="text-emerald-700 dark:text-emerald-400">
+                              +{file.additions}
+                            </span>
+                            {file.deletions > 0 && (
+                              <span className="ml-0.5 text-rose-700 dark:text-rose-400">
+                                -{file.deletions}
+                              </span>
+                            )}
+                          </span>
+                          {stats.pending > 0 ? (
+                            <span className="rounded-full bg-amber-500/18 px-1.5 py-0 font-mono text-[9.5px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                              {stats.pending}
+                            </span>
+                          ) : drained ? (
+                            <span className="inline-flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-emerald-500/15 px-0.5 text-emerald-700 dark:text-emerald-300">
+                              <Check className="h-2.5 w-2.5 stroke-[3]" />
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
               )}
             </div>
 
@@ -1515,50 +1586,6 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 )}
               </div>
             </div>
-          </div>
-
-          {/* Line 2: Triplet File Tabs */}
-          <div className="mt-2 flex items-center gap-1 overflow-x-auto">
-            {unit.files.map((file) => {
-              const isActive = file.path === activeFile.path;
-              const stats = fileStatsMap.get(file.path) ?? { total: 0, pending: 0 };
-              const drained = stats.total > 0 && stats.pending === 0;
-              const tabLabel =
-                unit.kind === 'component-triplet' && fileBasename(file.path).includes('.component.')
-                  ? `component.${fileBasename(file.path).split('.component.')[1]}`
-                  : fileBasename(file.path);
-
-              return (
-                <button
-                  key={file.path}
-                  type="button"
-                  onClick={() => onSelectFilePath(file.path)}
-                  className={`group flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition-all ${
-                    isActive
-                      ? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-sm'
-                      : 'bg-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
-                  }`}
-                  title={file.path}
-                >
-                  <span className="max-w-[180px] truncate font-mono text-[11px]">{tabLabel}</span>
-                  <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                    <span className="text-emerald-700 dark:text-emerald-400">+{file.additions}</span>
-                    {file.deletions > 0 && (
-                      <span className="ml-0.5 text-rose-700 dark:text-rose-400">-{file.deletions}</span>
-                    )}
-                  </span>
-                  {stats.pending > 0 ? (
-                    <span className="ml-0.5 rounded-full bg-amber-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                      {stats.pending}
-                    </span>
-                  ) : drained ? (
-                    <span className="ml-0.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-emerald-700 dark:text-emerald-300">
-                      <Check className="h-2.5 w-2.5 stroke-[3]" />
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
           </div>
         </div>
 
@@ -1904,6 +1931,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         onUndoLocalPatch={onUndoLocalPatch}
                         onOpenInEditor={onOpenInEditor}
                         editorLabel={editorLabel}
+                        onOpenCrossExam={onOpenCrossExam}
+                        onOpenPrHealer={onOpenPrHealer}
                       />
                     );
                   })}
@@ -3292,6 +3321,8 @@ interface InlineFindingCardProps {
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
   onOpenAiBudget?: () => void;
+  onOpenCrossExam?: () => void;
+  onOpenPrHealer?: () => void;
 }
 
 const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
@@ -3317,7 +3348,9 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     onUndoLocalPatch,
     onOpenInEditor,
     editorLabel,
-    onOpenAiBudget
+    onOpenAiBudget,
+    onOpenCrossExam,
+    onOpenPrHealer
   }) => {
     const [editing, setEditing] = useState(false);
     const [draftMsg, setDraftMsg] = useState(finding.editedMessage?.trim() || finding.message);
@@ -4142,6 +4175,40 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                 <CheckCheck className="h-3.5 w-3.5" />
                 <span>Chốt cả {sameRulePendingCount} cùng rule</span>
               </button>
+            )}
+
+            {/* Contextual AI Studio Discovery for Critical Findings */}
+            {finding.severity === 'critical' && finding.decision === 'pending' && (
+              <>
+                {onOpenCrossExam && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenCrossExam();
+                    }}
+                    title="Mở Thẩm phán AI (Claude × Codex) để thẩm định sâu lỗi Nghiêm trọng này"
+                    className="inline-flex items-center gap-1 rounded-lg bg-violet-500/12 px-2 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
+                  >
+                    <Scale className="h-3 w-3" />
+                    <span>Thẩm phán AI</span>
+                  </button>
+                )}
+                {onOpenPrHealer && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenPrHealer();
+                    }}
+                    title="Mở Tự chữa PR (PR Healer) để sinh patch sửa lỗi & tự chạy kiểm thử"
+                    className="inline-flex items-center gap-1 rounded-lg bg-sky-500/12 px-2 py-1 text-[11px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/22 dark:text-sky-300"
+                  >
+                    <Wand2 className="h-3 w-3" />
+                    <span>Tự chữa PR</span>
+                  </button>
+                )}
+              </>
             )}
           </div>
 

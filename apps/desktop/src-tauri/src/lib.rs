@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::env;
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -22,9 +23,15 @@ const TRAY_MENU_OPEN_AUTOPILOT: &str = "tray_open_autopilot";
 const TRAY_MENU_QUIT: &str = "tray_quit";
 const TRAY_POLL_INTERVAL_SECS: u64 = 30;
 const HTTP_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
+const ENGINE_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 struct EngineProcessState {
     child: Mutex<Option<Child>>,
+}
+
+struct EngineAuthState {
+    token: Mutex<Option<String>>,
+    source: Mutex<String>,
 }
 
 struct LaunchArgsState {
@@ -36,9 +43,102 @@ struct AutopilotPollerState {
     poll_in_flight: Arc<AtomicBool>,
 }
 
+fn generate_engine_token() -> String {
+    let mut bytes = [0u8; 32];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            let mut out = String::with_capacity(64);
+            for b in bytes {
+                out.push_str(&format!("{:02x}", b));
+            }
+            return out;
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{:032x}{:08x}", nanos, std::process::id())
+}
+
+fn engine_log_path() -> PathBuf {
+    if let Ok(home) = env::var("HOME") {
+        PathBuf::from(home).join("Library/Logs/PrismReview/engine.log")
+    } else {
+        env::temp_dir().join("prismreview-engine.log")
+    }
+}
+
+fn open_engine_log_file() -> Option<File> {
+    let log_path = engine_log_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > ENGINE_LOG_MAX_BYTES {
+            let _ = fs::write(&log_path, b"");
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()?;
+    let _ = writeln!(
+        file,
+        "\n--- [PrismReview Engine Session Start: {}] ---",
+        current_iso_timestamp()
+    );
+    Some(file)
+}
+
+fn read_engine_log_tail(max_lines: usize) -> String {
+    let log_path = engine_log_path();
+    let Ok(content) = fs::read_to_string(&log_path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+fn current_engine_token(app_handle: &tauri::AppHandle) -> Option<String> {
+    app_handle
+        .try_state::<EngineAuthState>()
+        .and_then(|s| s.token.lock().ok().and_then(|g| g.clone()))
+}
+
 #[tauri::command]
 fn get_engine_url() -> String {
     ENGINE_URL.to_string()
+}
+
+#[tauri::command]
+fn get_engine_auth_token(state: tauri::State<'_, EngineAuthState>) -> Option<String> {
+    state.token.lock().ok().and_then(|guard| guard.clone())
+}
+
+#[tauri::command]
+fn get_diagnostics_report(
+    app: tauri::AppHandle,
+    auth_state: tauri::State<'_, EngineAuthState>,
+) -> serde_json::Value {
+    let engine_source = auth_state
+        .source
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "unknown".to_string());
+    serde_json::json!({
+        "appVersion": app.package_info().version.to_string(),
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "engineUrl": ENGINE_URL,
+        "engineReachable": is_engine_reachable(),
+        "engineSource": engine_source,
+        "logPath": engine_log_path().to_string_lossy().to_string(),
+        "logTail": read_engine_log_tail(120),
+    })
 }
 
 #[tauri::command]
@@ -123,15 +223,24 @@ fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn http_engine_request(method: &str, path: &str, timeout_secs: u64) -> Option<String> {
+fn http_engine_request(
+    method: &str,
+    path: &str,
+    timeout_secs: u64,
+    auth_token: Option<&str>,
+) -> Option<String> {
     let addr: SocketAddr = format!("{}:{}", ENGINE_HOST, ENGINE_PORT).parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
     let io_timeout = Some(Duration::from_secs(timeout_secs));
     let _ = stream.set_read_timeout(io_timeout);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
+    let token_header = match auth_token {
+        Some(t) if !t.trim().is_empty() => format!("X-Prism-Token: {}\r\n", t.trim()),
+        _ => String::new(),
+    };
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {ENGINE_HOST}:{ENGINE_PORT}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {ENGINE_HOST}:{ENGINE_PORT}\r\n{token_header}Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).ok()?;
 
@@ -177,7 +286,9 @@ fn http_engine_request(method: &str, path: &str, timeout_secs: u64) -> Option<St
 }
 
 fn sync_tray_from_engine(app_handle: &tauri::AppHandle) {
-    let Some(body) = http_engine_request("GET", "/api/autopilot/status", 5) else {
+    let token = current_engine_token(app_handle);
+    let Some(body) = http_engine_request("GET", "/api/autopilot/status", 5, token.as_deref())
+    else {
         return;
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
@@ -280,7 +391,13 @@ fn setup_autopilot_tray(app: &tauri::App) -> tauri::Result<()> {
                         let _ = thread::Builder::new()
                             .name("prism-autopilot-manual-poll".to_string())
                             .spawn(move || {
-                                let _ = http_engine_request("POST", "/api/autopilot/poll", 25);
+                                let token = current_engine_token(&handle);
+                                let _ = http_engine_request(
+                                    "POST",
+                                    "/api/autopilot/poll",
+                                    25,
+                                    token.as_deref(),
+                                );
                                 sync_tray_from_engine(&handle);
                                 in_flight.store(false, Ordering::SeqCst);
                             });
@@ -649,48 +766,85 @@ fn find_workspace_root(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
-fn spawn_engine_server(app: &tauri::App) -> Option<Child> {
+fn attach_engine_stdio(cmd: &mut Command) {
+    if let Some(log_file) = open_engine_log_file() {
+        if let Ok(err_file) = log_file.try_clone() {
+            cmd.stdout(Stdio::from(log_file));
+            cmd.stderr(Stdio::from(err_file));
+            return;
+        }
+    }
+    cmd.stdout(Stdio::inherit());
+    cmd.stderr(Stdio::inherit());
+}
+
+fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, String)> {
     let resource_dir = app.path().resource_dir().ok();
     let enriched_path = build_enriched_path();
+    let demo_repo_dir = env::var("HOME")
+        .map(|h| PathBuf::from(h).join(".prismreview/demo-angular-repo"))
+        .unwrap_or_else(|_| env::temp_dir().join("prismreview-demo-angular-repo"));
 
-    // 1. Check bundled resource server.js directly (if packaged inside .app Resources)
+    // 1. Prefer self-contained bundled engine inside .app/Contents/Resources/engine
     if let Some(ref res_dir) = resource_dir {
-        let bundled_server = res_dir.join("engine/dist/server.js");
+        let engine_dir = res_dir.join("engine");
+        let bundled_server = engine_dir.join("dist/server.js");
         if bundled_server.is_file() {
-            let node_bin = resolve_executable("node", &enriched_path);
-            if let Ok(child) = Command::new(&node_bin)
-                .arg(&bundled_server)
+            let bundled_node = engine_dir.join("bin/node");
+            let (node_bin, source_label) = if bundled_node.is_file() {
+                (
+                    bundled_node.to_string_lossy().to_string(),
+                    "bundled-node-22".to_string(),
+                )
+            } else {
+                (
+                    resolve_executable("node", &enriched_path),
+                    "bundled-engine-system-node".to_string(),
+                )
+            };
+
+            let mut cmd = Command::new(&node_bin);
+            cmd.arg(&bundled_server)
+                .current_dir(&engine_dir)
                 .env("PATH", &enriched_path)
                 .env("PRISM_PORT", ENGINE_PORT.to_string())
                 .env("PORT", ENGINE_PORT.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()
-            {
-                return Some(child);
+                .env("PRISM_ENGINE_TOKEN", auth_token)
+                .env("PRISM_DEMO_REPO_DIR", &demo_repo_dir)
+                .env("NODE_NO_WARNINGS", "1")
+                .stdin(Stdio::null());
+            attach_engine_stdio(&mut cmd);
+
+            match cmd.spawn() {
+                Ok(child) => return Some((child, source_label)),
+                Err(err) => {
+                    eprintln!(
+                        "[PrismReview] Failed to spawn bundled engine ({}): {}",
+                        node_bin, err
+                    );
+                }
             }
         }
     }
 
-    // 2. Locate monorepo workspace root
+    // 2. Dev fallback: locate monorepo workspace root
     let workspace_root = find_workspace_root(resource_dir)?;
     let dist_server = workspace_root.join("packages/engine/dist/server.js");
 
     if dist_server.is_file() {
         let node_bin = resolve_executable("node", &enriched_path);
-        match Command::new(&node_bin)
-            .arg(&dist_server)
+        let mut cmd = Command::new(&node_bin);
+        cmd.arg(&dist_server)
             .current_dir(&workspace_root)
             .env("PATH", &enriched_path)
             .env("PRISM_PORT", ENGINE_PORT.to_string())
             .env("PORT", ENGINE_PORT.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
-            Ok(child) => return Some(child),
+            .env("PRISM_ENGINE_TOKEN", auth_token)
+            .env("NODE_NO_WARNINGS", "1")
+            .stdin(Stdio::null());
+        attach_engine_stdio(&mut cmd);
+        match cmd.spawn() {
+            Ok(child) => return Some((child, "workspace-node".to_string())),
             Err(err) => {
                 eprintln!("[PrismReview] Failed to spawn node engine server: {}", err);
             }
@@ -699,18 +853,17 @@ fn spawn_engine_server(app: &tauri::App) -> Option<Child> {
 
     // 3. Fallback to `pnpm --filter @prism/engine serve`
     let pnpm_bin = resolve_executable("pnpm", &enriched_path);
-    match Command::new(&pnpm_bin)
-        .args(["--filter", "@prism/engine", "serve"])
+    let mut cmd = Command::new(&pnpm_bin);
+    cmd.args(["--filter", "@prism/engine", "serve"])
         .current_dir(&workspace_root)
         .env("PATH", &enriched_path)
         .env("PRISM_PORT", ENGINE_PORT.to_string())
         .env("PORT", ENGINE_PORT.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
-        Ok(child) => Some(child),
+        .env("PRISM_ENGINE_TOKEN", auth_token)
+        .stdin(Stdio::null());
+    attach_engine_stdio(&mut cmd);
+    match cmd.spawn() {
+        Ok(child) => Some((child, "workspace-pnpm".to_string())),
         Err(err) => {
             eprintln!("[PrismReview] Failed to spawn pnpm engine server: {}", err);
             None
@@ -737,8 +890,14 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(EngineProcessState {
             child: Mutex::new(None),
+        })
+        .manage(EngineAuthState {
+            token: Mutex::new(None),
+            source: Mutex::new("initializing".to_string()),
         })
         .manage(LaunchArgsState {
             initial_target: Mutex::new(initial_launch_target),
@@ -749,17 +908,31 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_url,
+            get_engine_auth_token,
+            get_diagnostics_report,
             take_launch_args,
             update_tray_badge
         ])
         .setup(|app| {
+            let auth_state = app.state::<EngineAuthState>();
             if !is_engine_reachable() {
-                if let Some(child) = spawn_engine_server(app) {
+                let session_token = generate_engine_token();
+                if let Some((child, source_label)) = spawn_engine_server(app, &session_token) {
+                    if let Ok(mut tok_guard) = auth_state.token.lock() {
+                        *tok_guard = Some(session_token);
+                    }
+                    if let Ok(mut src_guard) = auth_state.source.lock() {
+                        *src_guard = source_label;
+                    }
                     let state = app.state::<EngineProcessState>();
                     if let Ok(mut guard) = state.child.lock() {
                         *guard = Some(child);
                     };
+                } else if let Ok(mut src_guard) = auth_state.source.lock() {
+                    *src_guard = "spawn-failed".to_string();
                 }
+            } else if let Ok(mut src_guard) = auth_state.source.lock() {
+                *src_guard = "external-existing".to_string();
             }
             if let Err(err) = setup_autopilot_tray(app) {
                 eprintln!("[PrismReview] Failed to initialize Menu Bar tray icon: {}", err);

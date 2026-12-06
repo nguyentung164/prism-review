@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowLeft,
   ArrowRight,
   Dna,
   FolderGit2,
@@ -11,14 +10,24 @@ import {
   LayoutGrid,
   Map as MapIcon,
   Network,
+  Play,
   Radio,
   X
 } from 'lucide-react';
-import type { ArchifyDiagramBundle, ArchitectureGraph, ReviewRun } from '@prism/shared';
+import type {
+  AiSlopRadarReport,
+  ArchifyDiagramBundle,
+  ArchitectureGraph,
+  PrWalkthroughBundle,
+  ReviewRun
+} from '@prism/shared';
 import { apiClient } from '../api/client';
 import { computeMergeReadiness, fileBasename, healthScoreColor, RISK_META } from '../utils/format';
 import { ArchitectureGraphView } from './ArchitectureGraphView';
 import { MergeReadinessStrip } from './MergeReadinessStrip';
+import { PrWalkthroughModal } from './PrWalkthroughModal';
+
+export type PrBriefingTab = 'overview' | 'graph' | 'walkthrough';
 
 export interface PrBriefingModalProps {
   open: boolean;
@@ -26,12 +35,18 @@ export interface PrBriefingModalProps {
   onClose: () => void;
   onSelectCluster: (clusterName: string) => void;
   onSelectUnit: (unitId: string) => void;
-  onJumpToFile: (filePath: string) => void;
-  initialTab?: 'overview' | 'graph';
+  onJumpToFile: (filePath: string, line?: number) => void;
+  initialTab?: PrBriefingTab;
   embedded?: boolean;
   onPeekExternalFile?: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
+  walkthroughBundle?: PrWalkthroughBundle | null;
+  walkthroughSlopRadar?: AiSlopRadarReport | null;
+  walkthroughLoading?: boolean;
+  walkthroughError?: string | null;
+  onEnsureWalkthrough?: () => void;
+  onRefreshWalkthrough?: () => void;
 }
 
 function normalizeJumpFilePath(rawPath: string): string {
@@ -49,9 +64,15 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   embedded = false,
   onPeekExternalFile,
   onOpenInEditor,
-  editorLabel
+  editorLabel,
+  walkthroughBundle = null,
+  walkthroughSlopRadar = null,
+  walkthroughLoading = false,
+  walkthroughError = null,
+  onEnsureWalkthrough,
+  onRefreshWalkthrough
 }) => {
-  const [activeTab, setActiveTab] = useState<'overview' | 'graph'>(initialTab);
+  const [activeTab, setActiveTab] = useState<PrBriefingTab>(initialTab);
   const [showAllDuplicates, setShowAllDuplicates] = useState(false);
   const [fetchedGraph, setFetchedGraph] = useState<{
     runId: string;
@@ -82,8 +103,8 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   const archifyFailedRevRef = useRef<string | null>(null);
 
   const handleNormalizedJumpToFile = useCallback(
-    (filePath: string) => {
-      onJumpToFile(normalizeJumpFilePath(filePath));
+    (filePath: string, line?: number) => {
+      onJumpToFile(normalizeJumpFilePath(filePath), line);
     },
     [onJumpToFile]
   );
@@ -94,6 +115,13 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
       setActiveTab(initialTab);
     }
   }, [open, initialTab]);
+
+  // Lazily load 60s PR Walkthrough & AI Slop Radar when switching to Tab 3
+  useEffect(() => {
+    if (open && activeTab === 'walkthrough') {
+      onEnsureWalkthrough?.();
+    }
+  }, [open, activeTab, onEnsureWalkthrough]);
 
   // Reset local modal state cleanly when run.id changes or run revision mutates (e.g. AI completion / finding edit)
   useEffect(() => {
@@ -370,101 +398,24 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
 
   const score = Math.max(0, Math.min(100, Math.round(run.summary.healthScore)));
   const scoreMeta = healthScoreColor(score);
+  const slopScore = (walkthroughSlopRadar ?? run.slopRadar)?.overallSlopScore ?? null;
 
   const contentNode = (
     <>
-      {/* Header */}
-      <div
-        className={
-          embedded
-            ? 'flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-elevated)]/70 px-5 py-2.5 sm:px-6'
-            : 'flex flex-col gap-3 bg-[var(--bg-elevated)]/65 px-5 py-4'
-        }
-      >
-        <div
-          className={
-            embedded
-              ? 'flex min-w-0 flex-1 items-center gap-3'
-              : 'flex items-start justify-between gap-4'
-          }
-        >
-          {embedded && (
-            <>
-              <button
-                type="button"
-                onClick={onClose}
-                title="Quay lại trang Code Diff (ESC)"
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>Code Diff</span>
-              </button>
-              <span
-                aria-hidden="true"
-                className="h-4 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
-              />
-            </>
-          )}
-
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-700 dark:text-cyan-300">
-              <MapIcon className="h-4 w-4" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-2">
-                <h2 className="min-w-0 truncate text-sm font-semibold text-[var(--text-primary)]">
-                  Bản đồ PR: {run.pr.number ? `#${run.pr.number} ` : ''}
-                  {run.pr.title}
-                </h2>
-                <span
-                  className={`shrink-0 rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${scoreMeta.text}`}
-                >
-                  Điểm {score}/100 · {scoreMeta.label}
-                </span>
-              </div>
-              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                <span className="inline-flex items-center gap-1">
-                  <GitPullRequest className="h-3 w-3 text-violet-700 dark:text-violet-300" />
-                  @{run.pr.author}
-                </span>
-                <span>·</span>
-                <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
-                  <GitBranch className="h-3 w-3" />
-                  {run.pr.headRef} → {run.pr.baseRef}
-                </span>
-                <span>·</span>
-                <span className="font-mono tabular-nums">
-                  {run.summary.totalFiles} file → {reviewableUnitCount} nhóm (
-                  {run.summary.noiseFilesCollapsed} nhiễu)
-                </span>
-                {run.deltaSummary && (
-                  <span className="rounded-full bg-emerald-500/12 px-2 py-0 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                    ✓ Sửa {run.deltaSummary.fixed} · Còn {run.deltaSummary.persisted} · +
-                    {run.deltaSummary.added} mới
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {!embedded && (
+      {/* Header: Slim 1-Row 40px Sub-Tab Bar in embedded page mode (no duplicate PR title / ← Code Diff); full header in modal mode */}
+      {embedded ? (
+        <div className="flex min-h-[42px] shrink-0 flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]/75 px-4 py-1.5 sm:px-6">
+          <div
+            role="tablist"
+            aria-label="Chế độ hiểu nhanh PR"
+            className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-0.5"
+          >
             <button
               type="button"
-              onClick={onClose}
-              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
-        </div>
-
-        {/* Borderless Tonal Segmented Tab Bar */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
-            <button
-              type="button"
+              role="tab"
+              aria-selected={activeTab === 'overview'}
               onClick={() => setActiveTab('overview')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all ${
                 activeTab === 'overview'
                   ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -476,28 +427,202 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
 
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === 'graph'}
               onClick={() => setActiveTab('graph')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all ${
                 activeTab === 'graph'
                   ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
               <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-              <span>Archify Studio · Kiến trúc &amp; Blast Radius</span>
+              <span>Archify Studio</span>
               {graphAlertBadgeCount > 0 && (
                 <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
                   {graphAlertBadgeCount}
                 </span>
               )}
             </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'walkthrough'}
+              onClick={() => setActiveTab('walkthrough')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all ${
+                activeTab === 'walkthrough'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Play className="h-3.5 w-3.5 text-fuchsia-600 dark:text-fuchsia-300" />
+              <span>Trình chiếu 60s</span>
+              {slopScore !== null && slopScore >= 25 && (
+                <span className="rounded-full bg-amber-500/16 px-1.5 py-0 font-mono text-[10px] font-bold text-amber-800 tabular-nums dark:text-amber-300">
+                  Slop {slopScore}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+            <span
+              className={`rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${scoreMeta.text}`}
+            >
+              Điểm {score}/100 · {scoreMeta.label}
+            </span>
+            <span className="hidden font-mono tabular-nums md:inline">
+              {run.summary.totalFiles} file → {reviewableUnitCount} nhóm
+              {run.summary.noiseFilesCollapsed > 0
+                ? ` (${run.summary.noiseFilesCollapsed} nhiễu)`
+                : ''}
+            </span>
+            {run.deltaSummary && (
+              <span className="hidden rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300 xl:inline">
+                ✓ Sửa {run.deltaSummary.fixed} · Còn {run.deltaSummary.persisted} · +
+                {run.deltaSummary.added} mới
+              </span>
+            )}
           </div>
         </div>
-      </div>
+      ) : (
+        <div className="flex flex-col gap-3 bg-[var(--bg-elevated)]/65 px-5 py-4">
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-700 dark:text-cyan-300">
+                <MapIcon className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex min-w-0 items-center gap-2">
+                  <h2 className="min-w-0 truncate text-sm font-semibold text-[var(--text-primary)]">
+                    Bản đồ PR: {run.pr.number ? `#${run.pr.number} ` : ''}
+                    {run.pr.title}
+                  </h2>
+                  <span
+                    className={`shrink-0 rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${scoreMeta.text}`}
+                  >
+                    Điểm {score}/100 · {scoreMeta.label}
+                  </span>
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                  <span className="inline-flex items-center gap-1">
+                    <GitPullRequest className="h-3 w-3 text-violet-700 dark:text-violet-300" />
+                    @{run.pr.author}
+                  </span>
+                  <span>·</span>
+                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
+                    <GitBranch className="h-3 w-3" />
+                    {run.pr.headRef} → {run.pr.baseRef}
+                  </span>
+                  <span>·</span>
+                  <span className="font-mono tabular-nums">
+                    {run.summary.totalFiles} file → {reviewableUnitCount} nhóm (
+                    {run.summary.noiseFilesCollapsed} nhiễu)
+                  </span>
+                  {run.deltaSummary && (
+                    <span className="rounded-full bg-emerald-500/12 px-2 py-0 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                      ✓ Sửa {run.deltaSummary.fixed} · Còn {run.deltaSummary.persisted} · +
+                      {run.deltaSummary.added} mới
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {/* Borderless Tonal Segmented Tab Bar */}
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
+              <button
+                type="button"
+                onClick={() => setActiveTab('overview')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+                  activeTab === 'overview'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />
+                <span>Tổng quan PR</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('graph')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+                  activeTab === 'graph'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+                <span>Archify Studio · Kiến trúc &amp; Blast Radius</span>
+                {graphAlertBadgeCount > 0 && (
+                  <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
+                    {graphAlertBadgeCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('walkthrough')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+                  activeTab === 'walkthrough'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Play className="h-3.5 w-3.5 text-fuchsia-600 dark:text-fuchsia-300" />
+                <span>Trình chiếu 60s</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Body */}
-      <div className={embedded ? 'flex-1 overflow-y-auto px-5 py-4 sm:px-6' : 'flex-1 overflow-y-auto p-5'}>
-          {activeTab === 'graph' ? (
+      <div
+        className={
+          activeTab === 'walkthrough'
+            ? embedded
+              ? 'flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3 sm:px-6'
+              : 'flex min-h-0 flex-1 flex-col overflow-hidden p-5'
+            : embedded
+              ? 'flex-1 overflow-y-auto px-4 py-3 sm:px-6'
+              : 'flex-1 overflow-y-auto p-5'
+        }
+      >
+          {activeTab === 'walkthrough' ? (
+            <PrWalkthroughModal
+              isOpen={open}
+              embedded
+              run={run}
+              bundle={walkthroughBundle}
+              slopRadar={walkthroughSlopRadar ?? run.slopRadar ?? null}
+              loading={walkthroughLoading}
+              error={walkthroughError}
+              onClose={onClose}
+              onRefresh={() => onRefreshWalkthrough?.()}
+              onJumpToUnit={(unitId) => {
+                onSelectUnit(unitId);
+                onClose();
+              }}
+              onJumpToFile={(filePath, line) => {
+                handleNormalizedJumpToFile(filePath, line);
+                onClose();
+              }}
+            />
+          ) : activeTab === 'graph' ? (
             <ArchitectureGraphView
               run={run}
               graph={resolvedGraph}

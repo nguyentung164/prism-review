@@ -39,6 +39,7 @@ import { fileBasename } from '../utils/format';
 
 export interface PrWalkthroughModalProps {
   isOpen: boolean;
+  embedded?: boolean;
   run: ReviewRun;
   bundle: PrWalkthroughBundle | null;
   slopRadar: AiSlopRadarReport | null;
@@ -188,6 +189,7 @@ function metricToneClass(tone: PrWalkthroughChapter['metrics'][number]['tone']):
 
 export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
   isOpen,
+  embedded = false,
   run,
   bundle,
   slopRadar,
@@ -245,7 +247,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !embedded) {
         e.preventDefault();
         e.stopPropagation();
         onClose();
@@ -280,7 +282,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isOpen, onClose, activeTab, chapters.length, chapterIndex, chapterStarts]);
+  }, [isOpen, embedded, onClose, activeTab, chapters.length, chapterIndex, chapterStarts]);
 
   // 60-second Story Auto-Advance Timer
   useEffect(() => {
@@ -427,20 +429,17 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
   const gaugeCircumference = 2 * Math.PI * gaugeRadius;
   const gaugeDashOffset = gaugeCircumference * (1 - Math.max(0, Math.min(100, slopScore)) / 100);
 
-  return (
-    <div
-      className="fixed inset-0 z-[48] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-      onClick={onClose}
-    >
+  const walkthroughContent = (
+    <>
+      {/* Header */}
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Trình chiếu PR 60s & AI Slop Radar: ${run.pr.title}`}
-        className="prism-modal animate-fade-slide-up flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl"
-        onClick={(e) => e.stopPropagation()}
+        className={
+          embedded
+            ? 'flex flex-wrap items-center justify-between gap-2 pb-3'
+            : 'flex flex-col gap-3 bg-[var(--bg-elevated)]/70 px-5 py-4'
+        }
       >
-        {/* Header */}
-        <div className="flex flex-col gap-3 bg-[var(--bg-elevated)]/70 px-5 py-4">
+        {!embedded && (
           <div className="flex items-start justify-between gap-4">
             <div className="flex min-w-0 items-start gap-3">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300">
@@ -513,20 +512,28 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
               </button>
             </div>
           </div>
+        )}
 
-          {/* Segmented Switcher */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Segmented Switcher */}
+        <div
+          className={
+            embedded
+              ? 'flex w-full flex-wrap items-center justify-between gap-2'
+              : 'flex flex-wrap items-center justify-between gap-2'
+          }
+        >
+          <div className="flex flex-wrap items-center gap-2">
             <div
               role="tablist"
               aria-label="Chế độ xem PR Walkthrough"
-              className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/75 p-1"
+              className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-elevated)]/85 p-1"
             >
               <button
                 type="button"
                 role="tab"
                 aria-selected={activeTab === 'walkthrough'}
                 onClick={() => setActiveTab('walkthrough')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-all ${
                   activeTab === 'walkthrough'
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -541,7 +548,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                 role="tab"
                 aria-selected={activeTab === 'slop-radar'}
                 onClick={() => setActiveTab('slop-radar')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-all ${
                   activeTab === 'slop-radar'
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -559,8 +566,23 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
               </button>
             </div>
 
+            {embedded && mergeMeta && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10.5px] font-semibold ${mergeMeta.className}`}
+              >
+                {mergeMeta.icon === 'good' ? (
+                  <ShieldCheck className="h-3 w-3" />
+                ) : (
+                  <ShieldAlert className="h-3 w-3" />
+                )}
+                {mergeMeta.label}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
             {activeTab === 'walkthrough' && bundle && (
-              <div className="flex flex-wrap items-center gap-1.5">
+              <>
                 <button
                   type="button"
                   onClick={() => void handleCopySlack()}
@@ -588,10 +610,24 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                     {downloadedHtml ? 'Đã tải file HTML!' : 'Tải HTML trình chiếu độc lập'}
                   </span>
                 </button>
-              </div>
+              </>
+            )}
+
+            {embedded && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={loading}
+                title="Tính lại Walkthrough & AI Slop Radar"
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>Làm mới</span>
+              </button>
             )}
           </div>
         </div>
+      </div>
 
         {/* Error Banner */}
         {error && (
@@ -1256,6 +1292,30 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
             )
           )}
         </div>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {walkthroughContent}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[48] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Trình chiếu PR 60s & AI Slop Radar: ${run.pr.title}`}
+        className="prism-modal animate-fade-slide-up flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {walkthroughContent}
       </div>
     </div>
   );

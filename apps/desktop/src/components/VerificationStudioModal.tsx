@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowLeft,
   ArrowRight,
   Bug,
   Camera,
@@ -162,6 +161,19 @@ const CATEGORY_META: Record<PrTestCaseCategory, { label: string; badgeClass: str
     badgeClass: 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
   }
 };
+
+function matchesRoutePattern(actualPath: string, patternPath: string): boolean {
+  const norm = (s: string) => s.trim().replace(/\/+$/, '') || '/';
+  const actual = norm(actualPath);
+  const pattern = norm(patternPath);
+  if (actual === pattern) return true;
+  if (!pattern.includes(':') && !pattern.includes('*')) return false;
+  const escaped = pattern
+    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/:[^/]+/g, '[^/]+')
+    .replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`).test(actual);
+}
 
 const PRIORITY_META: Record<PrTestCase['priority'], { label: string; badgeClass: string }> = {
   critical: {
@@ -345,6 +357,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [selectedTestCaseId, setSelectedTestCaseId] = useState<string | null>(
     () => initialPrefetchedPlan?.testCases[0]?.id ?? null
   );
+  const [selectedRouteFilter, setSelectedRouteFilter] = useState<string | null>(null);
+  const [showAllRouteChips, setShowAllRouteChips] = useState(false);
   const [showFullSpec, setShowFullSpec] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -440,6 +454,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       visualReqSeqRef.current += 1;
       healingReqSeqRef.current += 1;
       planReqSeqRef.current += 1;
+      setSelectedRouteFilter(null);
+      setShowAllRouteChips(false);
       setShowFullSpec(false);
       setAppliedPatches({});
       setPatchedHistory([]);
@@ -1134,14 +1150,35 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     return map;
   }, [verification]);
 
+  const routeTestCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!testPlan) return map;
+    for (const route of testPlan.detectedRoutes) {
+      let count = 0;
+      for (const tc of testPlan.testCases) {
+        if (matchesRoutePattern(tc.routePath, route.path)) count += 1;
+      }
+      map.set(route.path, count);
+    }
+    return map;
+  }, [testPlan]);
+
+  const filteredTestCases = useMemo(() => {
+    if (!testPlan) return [];
+    if (!selectedRouteFilter) return testPlan.testCases;
+    return testPlan.testCases.filter((tc) =>
+      matchesRoutePattern(tc.routePath, selectedRouteFilter)
+    );
+  }, [testPlan, selectedRouteFilter]);
+
   const selectedTestCase = useMemo(() => {
-    if (!testPlan || testPlan.testCases.length === 0) return null;
+    if (filteredTestCases.length === 0) return null;
     return (
-      testPlan.testCases.find((tc) => tc.id === selectedTestCaseId) ??
-      testPlan.testCases[0] ??
+      filteredTestCases.find((tc) => tc.id === selectedTestCaseId) ??
+      filteredTestCases[0] ??
       null
     );
-  }, [testPlan, selectedTestCaseId]);
+  }, [filteredTestCases, selectedTestCaseId]);
 
   const selectedResult = useMemo(() => {
     if (!selectedTestCase) return null;
@@ -1289,65 +1326,51 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
 
   const studioSurface = (
     <>
-      {/* Header */}
-      <div
-        className={`prism-aura flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-elevated)]/70 ${
-          embedded ? 'px-5 py-2.5 sm:px-6' : 'px-5 py-3.5'
-        }`}
-      >
-        <div className="flex min-w-0 flex-1 items-center gap-3">
-          {embedded && (
-            <>
-              <button
-                type="button"
-                onClick={onClose}
-                title="Quay lại trang Code Diff (ESC)"
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>Code Diff</span>
-              </button>
-              <span
-                aria-hidden="true"
-                className="h-4 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
-              />
-            </>
-          )}
-          <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/22 via-indigo-500/18 to-cyan-500/22 text-violet-700 shadow-xs dark:text-violet-300">
-            <FlaskConical className="h-4 w-4" />
-            <span className="absolute -right-1 -bottom-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
-              <ShieldCheck className="h-2.5 w-2.5" />
-            </span>
+      {/* Header: Slim 1-Row 42px Tab Bar in embedded page mode (no duplicate PR title / ← Code Diff); full header + tab bar in modal mode */}
+      {embedded ? (
+        <div className="flex min-h-[42px] shrink-0 flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]/75 px-4 py-1.5 sm:px-6">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <StudioTabBtn
+              active={activeTab === 'e2e'}
+              onClick={() => setActiveTab('e2e')}
+              icon={
+                <FlaskConical className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />
+              }
+              label="TestSprite · E2E Runtime"
+              badgeText={e2eBadge?.text}
+              badgeClass={e2eBadge?.tone}
+            />
+            <StudioTabBtn
+              active={activeTab === 'self-healing'}
+              onClick={() => setActiveTab('self-healing')}
+              icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
+              label="Autify · Tự chữa Selector"
+              badgeText={selfHealingBadge?.text}
+              badgeClass={selfHealingBadge?.tone}
+            />
+            <StudioTabBtn
+              active={activeTab === 'visual-diff'}
+              onClick={() => setActiveTab('visual-diff')}
+              icon={
+                <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
+              }
+              label="Visual Diff · Trước ↔ Sau"
+              badgeText={visualBadge?.text}
+              badgeClass={visualBadge?.tone}
+            />
+            <StudioTabBtn
+              active={activeTab === 'mcp'}
+              onClick={() => setActiveTab('mcp')}
+              icon={<Cpu className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />}
+              label="MCP Server · Vòng lặp AI"
+              badgeText={`${mcpConfig?.tools.length ?? 7} tools`}
+              badgeClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
+            />
           </div>
-          <div className="min-w-0">
-            <h2 className="truncate text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-              Trung tâm Xác minh Runtime &amp; Tự chữa AI
-            </h2>
-            <p className="truncate text-[11px] text-[var(--text-muted)]">
-              {run ? (
-                <>
-                  <span className="font-semibold text-[var(--text-secondary)]">
-                    {run.repoName}
-                  </span>
-                  <span className="mx-1.5 opacity-60">·</span>
-                  {run.pr.number ? (
-                    <span className="mr-1 font-mono text-violet-700 dark:text-violet-300">
-                      #{run.pr.number}
-                    </span>
-                  ) : null}
-                  <span>{run.pr.title}</span>
-                </>
-              ) : (
-                'Local TestSprite · Autify Self-Healing · Pixelmatch Visual Diff · MCP Closed-Loop'
-              )}
-            </p>
-          </div>
-        </div>
 
-        <div className="flex shrink-0 items-center gap-2">
           {verification && (
             <span
-              className={`hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[10.5px] font-semibold sm:inline-flex ${
+              className={`hidden items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold sm:inline-flex ${
                 verificationHasError
                   ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
                   : verification.browserInfo.mode === 'chromium-live'
@@ -1363,60 +1386,113 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                   : 'PR Sandbox'}
             </span>
           )}
-          {!embedded && (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Đóng Trung tâm Xác minh"
-              className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
         </div>
-      </div>
+      ) : (
+        <>
+          <div className="prism-aura flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-elevated)]/70 px-5 py-3.5">
+            <div className="flex min-w-0 flex-1 items-center gap-3">
+              <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/22 via-indigo-500/18 to-cyan-500/22 text-violet-700 shadow-xs dark:text-violet-300">
+                <FlaskConical className="h-4 w-4" />
+                <span className="absolute -right-1 -bottom-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                  <ShieldCheck className="h-2.5 w-2.5" />
+                </span>
+              </div>
+              <div className="min-w-0">
+                <h2 className="truncate text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+                  Trung tâm Xác minh Runtime &amp; Tự chữa AI
+                </h2>
+                <p className="truncate text-[11px] text-[var(--text-muted)]">
+                  {run ? (
+                    <>
+                      <span className="font-semibold text-[var(--text-secondary)]">
+                        {run.repoName}
+                      </span>
+                      <span className="mx-1.5 opacity-60">·</span>
+                      {run.pr.number ? (
+                        <span className="mr-1 font-mono text-violet-700 dark:text-violet-300">
+                          #{run.pr.number}
+                        </span>
+                      ) : null}
+                      <span>{run.pr.title}</span>
+                    </>
+                  ) : (
+                    'Local TestSprite · Autify Self-Healing · Pixelmatch Visual Diff · MCP Closed-Loop'
+                  )}
+                </p>
+              </div>
+            </div>
 
-      {/* 4-Tab Borderless Tonal Bar */}
-      <div
-        className={`flex flex-wrap items-center gap-1.5 bg-[var(--bg-elevated)]/45 py-2 ${
-          embedded ? 'px-5 sm:px-6' : 'px-5'
-        }`}
-      >
-          <StudioTabBtn
-            active={activeTab === 'e2e'}
-            onClick={() => setActiveTab('e2e')}
-            icon={<FlaskConical className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />}
-            label="TestSprite · E2E Runtime"
-            badgeText={e2eBadge?.text}
-            badgeClass={e2eBadge?.tone}
-          />
-          <StudioTabBtn
-            active={activeTab === 'self-healing'}
-            onClick={() => setActiveTab('self-healing')}
-            icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
-            label="Autify · Tự chữa Selector"
-            badgeText={selfHealingBadge?.text}
-            badgeClass={selfHealingBadge?.tone}
-          />
-          <StudioTabBtn
-            active={activeTab === 'visual-diff'}
-            onClick={() => setActiveTab('visual-diff')}
-            icon={
-              <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
-            }
-            label="Visual Diff · Trước ↔ Sau"
-            badgeText={visualBadge?.text}
-            badgeClass={visualBadge?.tone}
-          />
-          <StudioTabBtn
-            active={activeTab === 'mcp'}
-            onClick={() => setActiveTab('mcp')}
-            icon={<Cpu className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />}
-            label="MCP Server · Vòng lặp AI"
-            badgeText={`${mcpConfig?.tools.length ?? 7} tools`}
-            badgeClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
-          />
-        </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {verification && (
+                <span
+                  className={`hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[10.5px] font-semibold sm:inline-flex ${
+                    verificationHasError
+                      ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
+                      : verification.browserInfo.mode === 'chromium-live'
+                        ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
+                  }`}
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                  {verificationHasError
+                    ? 'Chromium Lỗi'
+                    : verification.browserInfo.mode === 'chromium-live'
+                      ? 'Live Server'
+                      : 'PR Sandbox'}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Đóng Trung tâm Xác minh"
+                className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* 4-Tab Borderless Tonal Bar */}
+          <div className="flex flex-wrap items-center gap-1.5 bg-[var(--bg-elevated)]/45 px-5 py-2">
+            <StudioTabBtn
+              active={activeTab === 'e2e'}
+              onClick={() => setActiveTab('e2e')}
+              icon={
+                <FlaskConical className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />
+              }
+              label="TestSprite · E2E Runtime"
+              badgeText={e2eBadge?.text}
+              badgeClass={e2eBadge?.tone}
+            />
+            <StudioTabBtn
+              active={activeTab === 'self-healing'}
+              onClick={() => setActiveTab('self-healing')}
+              icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
+              label="Autify · Tự chữa Selector"
+              badgeText={selfHealingBadge?.text}
+              badgeClass={selfHealingBadge?.tone}
+            />
+            <StudioTabBtn
+              active={activeTab === 'visual-diff'}
+              onClick={() => setActiveTab('visual-diff')}
+              icon={
+                <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
+              }
+              label="Visual Diff · Trước ↔ Sau"
+              badgeText={visualBadge?.text}
+              badgeClass={visualBadge?.tone}
+            />
+            <StudioTabBtn
+              active={activeTab === 'mcp'}
+              onClick={() => setActiveTab('mcp')}
+              icon={<Cpu className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />}
+              label="MCP Server · Vòng lặp AI"
+              badgeText={`${mcpConfig?.tools.length ?? 7} tools`}
+              badgeClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
+            />
+          </div>
+        </>
+      )}
 
         {/* Modal Body */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/55">
@@ -1563,34 +1639,76 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       )}
                     </div>
 
-                    {/* Single-Row Detected Route Chips (max 4 + overflow) & Right-Aligned Spec Actions */}
+                    {/* Interactive Route Filter Chips (click any route to filter test cases) & Right-Aligned Spec Actions */}
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto">
-                        {testPlan?.detectedRoutes.slice(0, 4).map((route) => (
-                          <span
-                            key={`${route.path}:${route.filePath}`}
-                            title={route.filePath}
-                            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 font-mono text-[10.5px] ${
-                              route.changedInPr
-                                ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-[var(--bg-surface-2)]/80 text-[var(--text-secondary)]'
+                        {testPlan && testPlan.detectedRoutes.length > 0 && (
+                          <button
+                            type="button"
+                            aria-pressed={selectedRouteFilter === null}
+                            onClick={() => setSelectedRouteFilter(null)}
+                            title="Hiện toàn bộ kịch bản kiểm thử của tất cả các route"
+                            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                              selectedRouteFilter === null
+                                ? 'bg-violet-600 text-white shadow-xs dark:bg-violet-500'
+                                : 'bg-[var(--bg-surface-2)]/85 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
                             }`}
                           >
-                            {route.changedInPr && (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-                            )}
-                            <span>{route.path}</span>
-                            {route.componentName && (
-                              <span className="font-sans text-[10px] opacity-75">
-                                {route.componentName}
+                            <span>Tất cả</span>
+                            <span className="font-mono text-[10px] opacity-85 tabular-nums">
+                              ({testPlan.testCases.length})
+                            </span>
+                          </button>
+                        )}
+                        {(showAllRouteChips
+                          ? testPlan?.detectedRoutes
+                          : testPlan?.detectedRoutes.slice(0, 5)
+                        )?.map((route) => {
+                          const isRouteSelected = selectedRouteFilter === route.path;
+                          const routeCount = routeTestCounts.get(route.path) ?? 0;
+                          return (
+                            <button
+                              key={`${route.path}:${route.filePath}`}
+                              type="button"
+                              aria-pressed={isRouteSelected}
+                              onClick={() =>
+                                setSelectedRouteFilter((cur) =>
+                                  cur === route.path ? null : route.path
+                                )
+                              }
+                              title={`${route.componentName ? `${route.componentName} · ` : ''}${route.filePath} · Bấm để lọc ${routeCount} kịch bản thuộc route ${route.path}`}
+                              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 font-mono text-[10.5px] transition-colors ${
+                                isRouteSelected
+                                  ? 'bg-emerald-600 font-semibold text-white shadow-xs dark:bg-emerald-500'
+                                  : route.changedInPr
+                                    ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/24 dark:text-emerald-300'
+                                    : 'bg-[var(--bg-surface-2)]/80 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {route.changedInPr && (
+                                <span
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                    isRouteSelected ? 'bg-white' : 'bg-emerald-500'
+                                  }`}
+                                />
+                              )}
+                              <span>{route.path}</span>
+                              <span className="text-[10px] opacity-80 tabular-nums">
+                                ({routeCount})
                               </span>
-                            )}
-                          </span>
-                        ))}
-                        {testPlan && testPlan.detectedRoutes.length > 4 && (
-                          <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
-                            +{testPlan.detectedRoutes.length - 4} routes
-                          </span>
+                            </button>
+                          );
+                        })}
+                        {testPlan && testPlan.detectedRoutes.length > 5 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllRouteChips((v) => !v)}
+                            className="shrink-0 whitespace-nowrap rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                          >
+                            {showAllRouteChips
+                              ? 'Thu gọn'
+                              : `+${testPlan.detectedRoutes.length - 5} routes`}
+                          </button>
                         )}
                       </div>
 
@@ -1858,7 +1976,24 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                     <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden lg:grid-cols-12">
                       {/* Left Column: Test Cases List */}
                       <div className="flex min-h-0 flex-col gap-2 overflow-y-auto pr-1 lg:col-span-4">
-                        {testPlan?.testCases.map((tc) => {
+                        {filteredTestCases.length === 0 && selectedRouteFilter ? (
+                          <div className="flex flex-col items-center justify-center gap-2 rounded-2xl bg-[var(--bg-surface-2)]/45 p-6 text-center">
+                            <p className="text-xs font-medium text-[var(--text-secondary)]">
+                              Chưa có kịch bản nào cho route{' '}
+                              <code className="font-mono text-[11px] text-[var(--text-primary)]">
+                                {selectedRouteFilter}
+                              </code>
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedRouteFilter(null)}
+                              className="rounded-lg bg-violet-500/15 px-3 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
+                            >
+                              Hiện tất cả ({testPlan?.testCases.length ?? 0})
+                            </button>
+                          </div>
+                        ) : (
+                          filteredTestCases.map((tc) => {
                           const res = resultByTestCaseId.get(tc.id);
                           const isSelected = selectedTestCase?.id === tc.id;
                           const prio = PRIORITY_META[tc.priority];
@@ -1917,7 +2052,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               </div>
                             </button>
                           );
-                        })}
+                        })
+                        )}
                       </div>
 
                       {/* Right Column: Detailed Inspector */}

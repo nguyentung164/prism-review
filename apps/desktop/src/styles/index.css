@@ -113,6 +113,14 @@ html.light {
   box-sizing: border-box;
 }
 
+/* Disable transitions for 1 frame while switching Dark <-> Light to prevent gray flash */
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
+
 html,
 body,
 #root {
@@ -123,6 +131,7 @@ body,
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family:
+    'Inter Variable',
     'Inter',
     -apple-system,
     BlinkMacSystemFont,
@@ -137,7 +146,14 @@ body,
 code,
 pre,
 .font-mono {
-  font-family: 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family:
+    'JetBrains Mono Variable',
+    'JetBrains Mono',
+    'SF Mono',
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
 }
 
 .tabular-nums {

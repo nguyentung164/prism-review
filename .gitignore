@@ -7,3 +7,6 @@ target/
 *.db-shm
 .prism-cache/
 packages/fixtures/demo-angular-repo/
+apps/desktop/src-tauri/resources/
+apps/desktop/.cache/
+*.dmg

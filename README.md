@@ -1,6 +1,6 @@
 # PrismReview — Native macOS Zero-Miss AI Code Review Workbench
 
-Tiện ích macOS (Tauri v2 + TypeScript/Angular AST Engine + Claude Code & Codex CLI) chuyên trị **PR Angular / TypeScript 100–300 file** với 4 tầng kiểm tra chống bỏ sót rule và trị dứt điểm bệnh *"mỗi phiên AI code 1 kiểu, đẻ file const/helper trùng, đặt sai cấu trúc repo"*.
+Ứng dụng macOS độc lập (Tauri v2 + TypeScript/Angular AST Engine nhúng sẵn Node 22 LTS + Claude Code & Codex CLI) chuyên trị **PR Angular / TypeScript 100–300 file** với 4 tầng kiểm tra chống bỏ sót rule và trị dứt điểm bệnh *"mỗi phiên AI code 1 kiểu, đẻ file const/helper trùng, đặt sai cấu trúc repo"*.
 
 <p align="center">
   <img src="docs/screenshots/cockpit-dark-blast-radius.png" alt="PrismReview Cockpit — Obsidian Dark & Real tsc Blast Radius" width="100%" />
@@ -15,8 +15,8 @@ Gom `.component.ts + .html + .scss` thành 1 tab Triplet thống nhất, hiển 
 
 ![PrismReview Cockpit Apple Daylight Light](docs/screenshots/cockpit-light-ast-drift.png)
 
-### 2. Archify Studio — Sơ đồ Kiến trúc 6 Làn & Blast Radius
-Vẽ bản đồ phụ thuộc tương tác theo 6 làn kiến trúc (`Contracts → Core Services → Routing → UI Components → Config/Tests → Ngoài PR`), tô nổi vòng lặp **Circular Dependency**, **Cross-Feature Import**, và mũi tên lỗi biên dịch `TS2554`, hỗ trợ **Xuất HTML độc lập / Tải PNG / Copy Mermaid**.
+### 2. Archify Studio — Sơ đồ Kiến trúc 6 Làn, Blast Radius & Trình chiếu 60s
+Vẽ bản đồ phụ thuộc tương tác theo 6 làn kiến trúc (`Contracts → Core Services → Routing → UI Components → Config/Tests → Ngoài PR`) với chế độ **Thoáng dây**, tô nổi vòng lặp **Circular Dependency**, **Cross-Feature Import**, và mũi tên lỗi biên dịch `TS2554`, tích hợp luôn tab **Trình chiếu 60s** và hỗ trợ **Xuất HTML độc lập / Tải PNG / Copy Mermaid**.
 
 ![Archify Studio Architecture Graph](docs/screenshots/archify-architecture-graph.png)
 
@@ -47,51 +47,66 @@ Tự sinh kịch bản E2E Playwright từ diff PR, tự chữa selector E2E b�
 4. **Rule Engine 2 lớp (`[AST 100%]` + Claude Code / Codex Subscription CLI):**
    - **Lớp AST 100% (0% bỏ sót):** RxJS `.subscribe()` leak, nested `.subscribe()`, thiếu `OnPush`, gọi method trực tiếp trong `.html` (`@angular/compiler`), thiếu `track`/`trackBy`, `[innerHTML]` XSS, inject trực tiếp `HttpClient` trong Component, import chéo giữa 2 feature, đặt file `const`/`model` sai thư mục, `any`/`@ts-ignore`, `console.log`, hardcode màu HEX trong `.scss`.
    - **Lớp AI Scoped (dùng tài khoản Sub công ty — hỗ trợ cả `claude` CLI và `codex` CLI):** Chia batch nhỏ gọn theo cụm Angular Triplet, xác thực lại từng dòng diff (Verifier chống comment ảo), và **lưu Checkpoint SQLite (`~/.prism-review/prism.db`)** để Resume nếu dính rate limit gói sub.
-5. **Review Cockpit macOS Native + Learning Loop:**
-   - Giao diện Obsidian Dark & Apple Daylight Light, điều khiển bàn phím (`⌘K`, `1`–`5`, `j`/`k`, `a`/`d`).
-   - **Rule Studio:** Gõ rule bằng tiếng Việt tự nhiên → biên dịch thành AST/Scoped Rule lưu tại `.review-rules/`. Đánh dấu *False Positive* để tool tự học gu review của team.
-   - **1-Click Export:** Đẩy Draft Review trực tiếp lên từng dòng trên GitHub PR (qua `gh` CLI) hoặc Copy **Fix Prompt** tổng hợp gửi lại cho member/AI fix sạch trong 1 lượt.
+5. **AI Studio & Learning Loop:**
+   - **Thẩm phán AI (Cross-Exam)**, **Tự chữa PR (Autonomous Healer)** trong git worktree cô lập, **Team Review Memory**, **Menu Bar Autopilot**, **Rule Studio** gõ luật bằng tiếng Việt tự nhiên, và **1-Click Export** đẩy Draft Review lên GitHub PR hoặc copy **Fix Prompt** tổng hợp.
+6. **An toàn, Offline-First & Độc lập 100% cho macOS:**
+   - **Đóng gói tự lập:** Nhúng sẵn Node.js 22 LTS + `@prism/engine` + `@ast-grep/napi` trong `PrismReview.app/Contents/Resources/engine/` — mở chạy ngay trên máy Mac trắng chưa cài Node.js.
+   - **100% Offline UI:** Tự host font `Inter Variable` và `JetBrains Mono Variable`, không gọi Google Fonts CDN, CSP chặt không có inline `<script>`.
+   - **Bảo mật Engine cục bộ:** Sinh token ngẫu nhiên 256-bit (`PRISM_ENGINE_TOKEN` / `X-Prism-Token`) cho từng phiên Tauri, chặn CORS từ origin ngoài loopback/Tauri.
+   - **Chẩn đoán & Auto-Update:** Log Engine xoay vòng tại `~/Library/Logs/PrismReview/engine.log`, nút **Sao chép báo cáo lỗi (Diagnostics)** tự động che token/API key, và **Kiểm tra cập nhật** tự động qua GitHub Releases.
 
 ---
 
-## Cách chạy nhanh
+## Cài đặt cho người dùng macOS
 
-### 1. Mở ứng dụng macOS (Tauri Dev Mode — khuyến nghị khi dev)
+Tải file `.dmg` phù hợp với chip Mac tại [GitHub Releases](https://github.com/nguyentung164/prism-review/releases):
+- **Apple Silicon (M1/M2/M3/M4):** `PrismReview_0.1.0_aarch64.dmg`
+- **Intel Mac:** `PrismReview_0.1.0_x64.dmg`
+
+Kéo **PrismReview.app** vào thư mục **Applications** và mở trực tiếp — không cần cài Node.js, pnpm hay môi trường lập trình ngoài. *(Tùy chọn: cài `gh`, `claude` hoặc `codex` CLI nếu muốn bật review AI nâng cao hoặc xuất trực tiếp lên GitHub PR).*
+
+---
+
+## Phát triển, Kiểm thử & Đóng gói từ mã nguồn
+
+Yêu cầu môi trường phát triển: **macOS 13+**, **Node.js 22+**, **pnpm 10+**, và **Rust (Cargo)**.
+
 ```bash
+# Cài dependencies
+pnpm install
+
+# 1. Mở ứng dụng macOS (Tauri Dev Mode — khuyến nghị khi dev)
 pnpm dev:tauri
-```
-*(Tauri tự động bật Engine server ở `http://127.0.0.1:47891` nếu chưa chạy, và mở cửa sổ macOS native. Bạn có thể bấm ngay nút **"Chạy thử ngay: Demo PR Angular 120+ file"** để trải nghiệm trên repo demo 128 file có sẵn).*
 
-### 2. Hoặc chạy bản macOS `.app` đã đóng gói
-Sau khi build bằng `pnpm build:tauri`, mở trực tiếp:
-```bash
-open apps/desktop/src-tauri/target/release/bundle/macos/PrismReview.app
-```
+# 2. Hoặc chạy Web UI + Engine riêng
+pnpm dev:engine   # Terminal 1 (http://127.0.0.1:47891)
+pnpm dev          # Terminal 2 (http://127.0.0.1:1420)
 
-### 3. Hoặc chạy chế độ Web + Engine riêng
-```bash
-# Terminal 1: Engine API + SSE
-pnpm dev:engine
+# 3. Kiểm tra kiểu, build, unit/security tests và UI E2E smoke test
+pnpm typecheck && pnpm build && pnpm test && pnpm test:e2e
 
-# Terminal 2: Cockpit UI
-pnpm dev
-```
+# 4. Đóng gói PrismReview.app + .dmg tự lập (kèm Node 22 LTS) & kiểm chứng "máy trắng"
+pnpm build:dmg
+pnpm verify:bundle
 
-### 4. Chạy nhanh qua CLI trên PR thật của team
-```bash
-# Test nhanh trên repo demo 128 file (AST + Repo DNA)
+# 5. Chạy nhanh qua CLI trên PR thật của team
 pnpm demo
-
-# Quét Repo DNA của dự án Angular thật
 pnpm cli dna /path/to/your-angular-repo
-
-# Review 1 GitHub PR bằng AST + Claude Code Sub CLI (hoặc codex-cli / both / ast-only)
 pnpm cli review /path/to/your-angular-repo --pr 123 --provider claude-cli --fix-prompt
 ```
+
+Xem hướng dẫn chi tiết về **Apple Developer ID Code Signing**, **Notarization**, **Auto-Updater Keys** và **GitHub Actions Release** tại [`docs/RELEASE.md`](docs/RELEASE.md), và lịch sử phiên bản tại [`CHANGELOG.md`](CHANGELOG.md).
+
+---
 
 ## Cấu trúc dự án
 
 - `packages/shared` — Hợp đồng kiểu dữ liệu, JSON Schema cho Claude/Codex CLI, bộ 21 rule mặc định và API contract.
-- `packages/engine` — Git/GitHub (`gh`), Unified Diff Parser, Angular Triplet Grouper, Repo DNA Scanner, Duplicate Detector, Consistency Drift, Angular/TS AST Rules, Blast Radius, Claude/Codex Sub CLI Runners, SQLite Checkpoint (`node:sqlite`), HTTP/SSE Server & CLI.
+- `packages/engine` — Git/GitHub (`gh`), Unified Diff Parser, Angular Triplet Grouper, Repo DNA Scanner, Duplicate Detector, Consistency Drift, Angular/TS AST Rules, Blast Radius, Claude/Codex Sub CLI Runners, SQLite Checkpoint (`node:sqlite`), HTTP/SSE Server (có xác thực `X-Prism-Token`) & CLI.
 - `packages/fixtures` — Bộ sinh repo Angular 19 enterprise demo (128 file thay đổi mô phỏng 3 phiên code AI thực tế) + Integration Tests.
-- `apps/desktop` — Ứng dụng macOS Tauri v2 + React/Tailwind v4 Cockpit UI.
+- `apps/desktop` — Ứng dụng macOS Tauri v2 + React 19 / Tailwind v4 Cockpit UI + bộ Playwright E2E smoke test (`apps/desktop/e2e/smoke.mjs`).
+- `scripts/` — Script đóng gói tự lập Engine + Node 22 (`stage-engine-bundle.mjs`), ký binary nhúng (`sign-bundled-binaries.sh`) và kiểm chứng sạch "máy trắng" (`verify-standalone-bundle.mjs`).
+
+## Giấy phép
+
+Phát hành theo giấy phép [MIT](LICENSE).

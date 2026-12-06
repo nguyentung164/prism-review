@@ -65,6 +65,11 @@ import {
   sortFindingsDeterministic,
   type ReviewFilterTab
 } from './utils/format';
+import {
+  checkForAppUpdate,
+  copyDiagnosticsReport,
+  openGitHubReleases
+} from './utils/updater';
 import { TitleBar, type WorkspacePage } from './components/TitleBar';
 import { WelcomeSetup } from './components/WelcomeSetup';
 import { ScanProgressOverlay } from './components/ScanProgressOverlay';
@@ -533,7 +538,9 @@ export const App: React.FC = () => {
   const [workspacePage, setWorkspacePage] = useState<WorkspacePage>('review');
   const briefingOpen = workspacePage === 'briefing';
   const verificationOpen = workspacePage === 'verification';
-  const [briefingInitialTab, setBriefingInitialTab] = useState<'overview' | 'graph'>('overview');
+  const [briefingInitialTab, setBriefingInitialTab] = useState<
+    'overview' | 'graph' | 'walkthrough'
+  >('overview');
   const [verificationInitialTab, setVerificationInitialTab] =
     useState<VerificationStudioTab>('e2e');
   const [verificationMounted, setVerificationMounted] = useState(false);
@@ -587,6 +594,7 @@ export const App: React.FC = () => {
     }
   });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   // WOW #1: Apply Local Fix & Safe Undo state
   const [appliedPatches, setAppliedPatches] = useState<Record<string, AppliedLocalPatchSummary>>({});
@@ -663,17 +671,35 @@ export const App: React.FC = () => {
     setProvider(p);
   }, []);
 
-  // Apply theme class to html element
+  // Apply theme class to html element (disable transitions for 1 frame on user switch to prevent gray flash)
+  const themeMountedRef = useRef(false);
   useEffect(() => {
     const html = document.documentElement;
+    const isSwitch = themeMountedRef.current;
+    themeMountedRef.current = true;
+    let rafId: number | null = null;
+    if (isSwitch) {
+      html.classList.add('theme-switching');
+    }
     html.classList.toggle('dark', theme === 'dark');
     html.classList.toggle('light', theme === 'light');
     html.dataset.theme = theme;
+    if (isSwitch) {
+      // Force synchronous style recalc before restoring transitions on the next animation frame
+      void html.offsetHeight;
+      rafId = window.requestAnimationFrame(() => {
+        html.classList.remove('theme-switching');
+      });
+    }
     try {
       localStorage.setItem('prism-theme', theme);
     } catch {
       // ignore
     }
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      html.classList.remove('theme-switching');
+    };
   }, [theme]);
 
   const notify = useCallback(
@@ -699,6 +725,77 @@ export const App: React.FC = () => {
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  const handleCheckUpdate = useCallback(async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const result = await checkForAppUpdate();
+      if (result.status === 'available' && result.installAndRelaunch) {
+        const installFn = result.installAndRelaunch;
+        notify(
+          'info',
+          `Có bản cập nhật PrismReview v${result.version ?? 'mới'}`,
+          result.message,
+          {
+            durationMs: 12000,
+            action: {
+              label: 'Cập nhật ngay',
+              onClick: () => {
+                notify(
+                  'info',
+                  'Đang tải & cài đặt cập nhật…',
+                  'Ứng dụng sẽ tự khởi động lại sau khi hoàn tất.'
+                );
+                void installFn().catch((err: unknown) => {
+                  notify(
+                    'error',
+                    'Cài đặt cập nhật thất bại',
+                    err instanceof Error ? err.message : String(err)
+                  );
+                });
+              }
+            }
+          }
+        );
+      } else if (result.status === 'up-to-date') {
+        notify('success', 'Đã là phiên bản mới nhất', result.message);
+      } else if (result.status === 'unconfigured' || result.status === 'web-mode') {
+        notify('info', 'Kiểm tra cập nhật', result.message, {
+          durationMs: 7000,
+          action: {
+            label: 'Mở Releases',
+            onClick: () => {
+              void openGitHubReleases();
+            }
+          }
+        });
+      } else {
+        notify('error', 'Kiểm tra cập nhật thất bại', result.message);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [checkingUpdate, notify]);
+
+  const handleCopyDiagnostics = useCallback(async () => {
+    const res = await copyDiagnosticsReport(envStatus);
+    if (res.ok) {
+      notify(
+        'success',
+        'Đã sao chép báo cáo chẩn đoán',
+        res.logPath
+          ? `Đã copy Markdown + 120 dòng cuối từ ${res.logPath} (đã ẩn token/API key).`
+          : 'Đã copy thông tin hệ thống vào clipboard (đã ẩn token/API key).'
+      );
+    } else {
+      notify(
+        'error',
+        'Không thể sao chép báo cáo lỗi',
+        res.logPath ? `Bạn có thể mở trực tiếp file log tại ${res.logPath}.` : 'Clipboard không khả dụng.'
+      );
+    }
+  }, [envStatus, notify]);
 
   const refreshRuns = useCallback(async () => {
     try {
@@ -3702,11 +3799,22 @@ export const App: React.FC = () => {
     [notify]
   );
 
-  const handleOpenWalkthrough = useCallback(() => {
+  const handleEnsureWalkthrough = useCallback(() => {
     const currentRun = activeRunRef.current;
     if (!currentRun) return;
     setWalkthroughError(null);
-    setWalkthroughOpen(true);
+    if (!walkthroughBundle || walkthroughBundle.runId !== currentRun.id) {
+      void fetchPrWalkthrough(currentRun.id);
+    }
+  }, [walkthroughBundle, fetchPrWalkthrough]);
+
+  const handleOpenWalkthrough = useCallback(() => {
+    const currentRun = activeRunRef.current;
+    if (!currentRun) return;
+    setWalkthroughOpen(false);
+    setBriefingInitialTab('walkthrough');
+    setWorkspacePage('briefing');
+    setWalkthroughError(null);
     if (!walkthroughBundle || walkthroughBundle.runId !== currentRun.id) {
       void fetchPrWalkthrough(currentRun.id);
     }
@@ -4507,6 +4615,9 @@ export const App: React.FC = () => {
         onOpenAutopilot={handleOpenAutopilot}
         autopilotEnabled={autopilotEnabled}
         autopilotUnread={autopilotUnread}
+        onCheckUpdate={() => void handleCheckUpdate()}
+        checkingUpdate={checkingUpdate}
+        onCopyDiagnostics={() => void handleCopyDiagnostics()}
       />
 
       {/* Main Content Stage: Launchpad | Scan Progress | 3-Pane Cockpit */}
@@ -4597,6 +4708,8 @@ export const App: React.FC = () => {
             usdToVndRate={aiBudgetStatus?.settings.usdToVndRate}
             onOpenAiBudget={handleOpenAiBudget}
             onOpenWalkthrough={handleOpenWalkthrough}
+            onOpenCrossExam={handleOpenCrossExam}
+            onOpenPrHealer={handleOpenPrHealer}
           />
 
           {/* 3-Pane Resizable Review Cockpit */}
@@ -4691,6 +4804,8 @@ export const App: React.FC = () => {
               onOpenInEditor={handleOpenInEditor}
               editorLabel={editorLabel}
               onOpenAiBudget={handleOpenAiBudget}
+              onOpenCrossExam={handleOpenCrossExam}
+              onOpenPrHealer={handleOpenPrHealer}
             />
 
             {/* Right Pane: Drag-Resizable Collapsible Contextual Inspector */}
@@ -4721,6 +4836,8 @@ export const App: React.FC = () => {
                   onUndoLocalPatch={handleUndoLocalPatch}
                   onOpenInEditor={handleOpenInEditor}
                   editorLabel={editorLabel}
+                  onOpenCrossExam={handleOpenCrossExam}
+                  onOpenPrHealer={handleOpenPrHealer}
                 />
               </>
             )}
@@ -4757,10 +4874,16 @@ export const App: React.FC = () => {
                 onClose={() => setWorkspacePage('review')}
                 onSelectCluster={handleSelectClusterFromBriefing}
                 onSelectUnit={(id) => handleNavigateToUnit(id)}
-                onJumpToFile={(fp) => handleJumpToFile(fp)}
+                onJumpToFile={(fp, line) => handleJumpToFile(fp, undefined, line)}
                 onPeekExternalFile={handlePeekFile}
                 onOpenInEditor={handleOpenInEditor}
                 editorLabel={editorLabel}
+                walkthroughBundle={walkthroughBundle}
+                walkthroughSlopRadar={walkthroughSlopRadar ?? activeRun.slopRadar ?? null}
+                walkthroughLoading={walkthroughLoading}
+                walkthroughError={walkthroughError}
+                onEnsureWalkthrough={handleEnsureWalkthrough}
+                onRefreshWalkthrough={handleRefreshWalkthrough}
               />
             </Suspense>
           )}

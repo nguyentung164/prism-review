@@ -289,8 +289,10 @@ jobs:
           '
 
           # Build signed ARM64 .xcarchive with monotonic numeric CFBundleVersion
+          # (unset APPLE_API_* during local manual signing so tauri CLI uses our imported .p12 + .mobileprovision directly)
           BUNDLE_VER="${GITHUB_RUN_NUMBER}"
-          pnpm --filter @prism/companion tauri ios build \
+          env -u APPLE_API_KEY -u APPLE_API_ISSUER -u APPLE_API_PRIVATE_KEY \
+            pnpm --filter @prism/companion tauri ios build \
             --target aarch64 \
             --archive-only \
             -c "{\"bundle\":{\"iOS\":{\"bundleVersion\":\"${BUNDLE_VER}\"}}}" \

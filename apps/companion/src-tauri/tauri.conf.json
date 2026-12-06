@@ -16,7 +16,8 @@
         "title": "PrismReview Companion",
         "width": 430,
         "height": 860,
-        "resizable": true
+        "resizable": true,
+        "backgroundColor": "#08090d"
       }
     ],
     "security": {

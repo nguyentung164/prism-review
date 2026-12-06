@@ -93,10 +93,28 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const isDark = theme === 'dark';
     const html = document.documentElement;
-    html.classList.toggle('dark', theme === 'dark');
-    html.classList.toggle('light', theme === 'light');
+    html.classList.toggle('dark', isDark);
+    html.classList.toggle('light', !isDark);
     html.dataset.theme = theme;
+
+    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeColorMeta) {
+      themeColorMeta.setAttribute('content', isDark ? '#08090d' : '#f1f3f8');
+    }
+
+    const tauriInvoke = (
+      window as unknown as {
+        __TAURI_INTERNALS__?: {
+          invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+        };
+      }
+    ).__TAURI_INTERNALS__?.invoke;
+    if (typeof tauriInvoke === 'function') {
+      void tauriInvoke('sync_ios_appearance', { isDark }).catch(() => {});
+    }
+
     try {
       localStorage.setItem('prism-companion-theme', theme);
     } catch {
@@ -389,8 +407,8 @@ export const App: React.FC = () => {
           </div>
         </header>
 
-        {/* Scrollable Content Stage (extra bottom clearance for floating dock on phones) */}
-        <main className="min-h-0 flex-1 overflow-y-auto pb-24 md:pb-4">
+        {/* Scrollable Content Stage (extra bottom clearance for floating dock + Home Indicator on phones) */}
+        <main className="min-h-0 flex-1 overflow-y-auto pb-[calc(env(safe-area-inset-bottom,0px)+88px)] md:pb-4">
           {activeTab === 'inbox' && (
             <InboxTab
               runs={runs}

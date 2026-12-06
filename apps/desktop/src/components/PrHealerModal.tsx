@@ -448,9 +448,15 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
               </div>
               <p className="truncate text-[11px] text-[var(--text-muted)]">
                 Vòng lặp Tự Sửa → Re-tsc → Re-Playwright trong Git Worktree cô lập · Nhánh{' '}
-                <span className="font-mono text-[var(--text-secondary)]">
-                  {session?.branchBaseRef || run.pr.headRef || 'HEAD'}
-                </span>{' '}
+                {(() => {
+                  const rawRef = session?.branchBaseRef || run.pr.headRef || 'HEAD';
+                  const shortRef = /^[0-9a-f]{40}$/i.test(rawRef) ? rawRef.slice(0, 7) : rawRef;
+                  return (
+                    <span className="font-mono text-[var(--text-secondary)]" title={rawRef}>
+                      {shortRef}
+                    </span>
+                  );
+                })()}{' '}
                 luôn nguyên vẹn cho đến khi bạn bấm Áp dụng
               </p>
             </div>

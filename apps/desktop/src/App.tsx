@@ -3097,10 +3097,13 @@ export const App: React.FC = () => {
             setOnlyHighSeverity(false);
           }
         }
-        setFocusedFindingId(findingId);
       }
 
       handleNavigateToUnit(targetUnit.id, exactFile);
+      if (findingId) {
+        // Set AFTER handleNavigateToUnit (whose handleSelectUnit clears focusedFindingId)
+        setFocusedFindingId(findingId);
+      }
       if (
         onlyChangedSincePrevRun &&
         changedFilesSincePrevSet.size > 0 &&

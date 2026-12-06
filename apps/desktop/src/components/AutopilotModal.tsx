@@ -455,7 +455,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                       </>
                     ) : (
                       <>
-                        <Plus className="h-3 w-3" />+ Theo dõi repo hiện tại
+                        <Plus className="h-3 w-3" />
+                        Theo dõi repo hiện tại
                       </>
                     )}
                   </button>

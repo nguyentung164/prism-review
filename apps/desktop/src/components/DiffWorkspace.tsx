@@ -771,9 +771,15 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       }
     }, [activeFile, totalFileLines, focusedFindingId, fileFindings, highlightLineRequest, visibleLineCap]);
 
-    // Smooth scroll focused finding into view
+    // Smooth scroll focused finding into view (never hijack an explicit highlightLineRequest jump!)
     useEffect(() => {
       if (!focusedFindingId || !scrollContainerRef.current) return;
+      const hasRecentLineJump =
+        Boolean(highlightLineRequest) &&
+        highlightLineRequest!.filePath === activeFile?.path &&
+        (lastConsumedHighlightSeqRef.current !== highlightLineRequest!.seq ||
+          Date.now() - highlightLineRequest!.seq < 600);
+      if (hasRecentLineJump) return;
       const timer = window.setTimeout(() => {
         const el = scrollContainerRef.current?.querySelector<HTMLElement>(
           `[data-finding-id="${CSS.escape(focusedFindingId)}"]`
@@ -783,7 +789,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         }
       }, 25);
       return () => window.clearTimeout(timer);
-    }, [focusedFindingId, activeFile?.path, visibleLineCap]);
+    }, [focusedFindingId, activeFile?.path, visibleLineCap, highlightLineRequest]);
 
     // Smooth scroll to specific line when jumping from Blast Radius / Diff Search / Inspector (consume once per seq!)
     useEffect(() => {

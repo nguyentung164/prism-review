@@ -475,9 +475,18 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                     {run.pr.author}
                   </span>
                   <span>·</span>
-                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
+                  <span
+                    className="inline-flex items-center gap-1 font-mono text-[10.5px]"
+                    title={`${run.pr.headRef} → ${run.pr.baseRef}`}
+                  >
                     <GitBranch className="h-3 w-3" />
-                    {run.pr.headRef} → {run.pr.baseRef}
+                    {/^[0-9a-f]{40}$/i.test(run.pr.headRef)
+                      ? run.pr.headRef.slice(0, 7)
+                      : run.pr.headRef}{' '}
+                    →{' '}
+                    {/^[0-9a-f]{40}$/i.test(run.pr.baseRef)
+                      ? run.pr.baseRef.slice(0, 7)
+                      : run.pr.baseRef}
                   </span>
                 </div>
               </div>

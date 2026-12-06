@@ -19,6 +19,9 @@ import {
   type AutopilotStatusResponse,
   type BatchFindingUpdateItem,
   type BatchFindingUpdateResponse,
+  type CompanionPairingOffer,
+  type CompanionPermissionMode,
+  type CompanionStatusResponse,
   type CompileRuleRequest,
   type CompileRuleResponse,
   type CreateManualFindingRequest,
@@ -882,6 +885,57 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify({})
       }
+    );
+  },
+
+  // Remote Companion Bridge (iOS / iPadOS / Android PWA & Native Thin Client)
+  getCompanionStatus(): Promise<CompanionStatusResponse> {
+    return request<CompanionStatusResponse>('/api/companion/status');
+  },
+
+  enableCompanion(opts?: {
+    port?: number;
+    permissionMode?: CompanionPermissionMode;
+  }): Promise<CompanionStatusResponse> {
+    return request<CompanionStatusResponse>('/api/companion/enable', {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {})
+    });
+  },
+
+  disableCompanion(): Promise<CompanionStatusResponse> {
+    return request<CompanionStatusResponse>('/api/companion/disable', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  },
+
+  createCompanionPairingCode(opts?: {
+    permissionMode?: CompanionPermissionMode;
+    ttlSeconds?: number;
+  }): Promise<CompanionPairingOffer> {
+    return request<CompanionPairingOffer>('/api/companion/pairing-code', {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {})
+    });
+  },
+
+  revokeCompanionDevice(
+    deviceId: string
+  ): Promise<{ revoked: boolean; status: CompanionStatusResponse }> {
+    return request<{ revoked: boolean; status: CompanionStatusResponse }>(
+      `/api/companion/devices/${encodeURIComponent(deviceId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  revokeAllCompanionDevices(): Promise<{
+    revokedCount: number;
+    status: CompanionStatusResponse;
+  }> {
+    return request<{ revokedCount: number; status: CompanionStatusResponse }>(
+      '/api/companion/devices',
+      { method: 'DELETE' }
     );
   },
 

@@ -1,0 +1,761 @@
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import QRCode from 'qrcode';
+import {
+  DEFAULT_COMPANION_PORT,
+  type CompanionDevicePlatform,
+  type CompanionNetworkAddress,
+  type CompanionPairedDevice,
+  type CompanionPairingOffer,
+  type CompanionPairRequest,
+  type CompanionPairResponse,
+  type CompanionPermissionMode,
+  type CompanionStatusResponse
+} from '@prism/shared';
+
+interface StoredCompanionDevice extends CompanionPairedDevice {
+  tokenHash: string;
+}
+
+interface PersistedCompanionState {
+  enabled: boolean;
+  port: number;
+  permissionMode: CompanionPermissionMode;
+  devices: StoredCompanionDevice[];
+}
+
+interface ActivePairingInternal {
+  offer: CompanionPairingOffer;
+  expiresAtMs: number;
+  failedAttempts: number;
+}
+
+const MAX_PAIRING_ATTEMPTS = 5;
+const DEFAULT_PAIRING_TTL_SECS = 300;
+const ENGINE_VERSION = '0.1.0';
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.txt': 'text/plain; charset=utf-8'
+};
+
+function hashToken(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function timingSafeEqualsStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isTailscaleIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return false;
+  // Tailscale CGNAT range: 100.64.0.0/10 (100.64.x.x - 100.127.x.x)
+  return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}
+
+function isPrivateLanIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return false;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 10) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  return false;
+}
+
+export function discoverHostAddresses(port: number): CompanionNetworkAddress[] {
+  const ifaces = os.networkInterfaces();
+  const tailscale: CompanionNetworkAddress[] = [];
+  const lan: CompanionNetworkAddress[] = [];
+  const seen = new Set<string>();
+
+  for (const [ifaceName, entries] of Object.entries(ifaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (entry.internal || entry.family !== 'IPv4') continue;
+      const ip = entry.address;
+      if (!ip || seen.has(ip)) continue;
+      seen.add(ip);
+
+      const url = `http://${ip}:${port}`;
+      const deepLinkBase = `prismcompanion://pair?host=${encodeURIComponent(url)}`;
+      if (isTailscaleIpv4(ip) || ifaceName.toLowerCase().includes('tailscale')) {
+        tailscale.push({
+          label: `Tailscale (${ifaceName})`,
+          ip,
+          kind: 'tailscale',
+          url,
+          deepLinkBase
+        });
+      } else if (isPrivateLanIpv4(ip)) {
+        lan.push({
+          label: `Wi-Fi / LAN (${ifaceName})`,
+          ip,
+          kind: 'lan',
+          url,
+          deepLinkBase
+        });
+      }
+    }
+  }
+
+  const loopbackUrl = `http://127.0.0.1:${port}`;
+  const loopback: CompanionNetworkAddress = {
+    label: 'Localhost (Cùng máy)',
+    ip: '127.0.0.1',
+    kind: 'loopback',
+    url: loopbackUrl,
+    deepLinkBase: `prismcompanion://pair?host=${encodeURIComponent(loopbackUrl)}`
+  };
+
+  return [...tailscale, ...lan, loopback];
+}
+
+export function resolveCompanionDistDir(): string | null {
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    process.env.PRISM_COMPANION_DIST_DIR,
+    // Packaged self-contained bundle: resources/engine/dist/companion/ -> resources/engine/companion-dist
+    path.resolve(thisDir, '../../companion-dist'),
+    // Monorepo dev/build: packages/engine/dist/companion -> apps/companion/dist
+    path.resolve(thisDir, '../../../../apps/companion/dist'),
+    // Monorepo tsx/src: packages/engine/src/companion -> apps/companion/dist
+    path.resolve(thisDir, '../../../apps/companion/dist')
+  ].filter((c): c is string => Boolean(c));
+
+  for (const candidate of candidates) {
+    if (fsSync.existsSync(path.join(candidate, 'index.html'))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Security boundary enforced on ALL requests arriving over the Remote Companion Bridge.
+ * Desktop-only companion administration routes are NEVER exposed remotely.
+ * In default `triage-only` mode, host filesystem mutations and local editor/CLI actions
+ * are blocked with HTTP 403 while read/review/triage/walkthrough/GitHub-publish work seamlessly.
+ */
+export function isRouteAllowedForCompanion(
+  method: string,
+  pathname: string,
+  permissionMode: CompanionPermissionMode
+): boolean {
+  const upper = method.toUpperCase();
+
+  // Companion admin endpoints are strictly Desktop-loopback only
+  if (
+    pathname === '/api/companion/status' ||
+    pathname === '/api/companion/enable' ||
+    pathname === '/api/companion/disable' ||
+    pathname === '/api/companion/pairing-code' ||
+    pathname === '/api/companion/devices' ||
+    pathname.startsWith('/api/companion/devices/')
+  ) {
+    return false;
+  }
+
+  // Pairing & token check endpoints are always accessible on the bridge
+  if (
+    (upper === 'POST' && pathname === '/api/companion/pair') ||
+    (upper === 'GET' && pathname === '/api/companion/verify') ||
+    (upper === 'GET' && pathname === '/api/ping')
+  ) {
+    return true;
+  }
+
+  if (permissionMode === 'full') {
+    return true;
+  }
+
+  // Default `triage-only` allowlist
+  if (upper === 'GET') {
+    if (
+      pathname === '/api/health' ||
+      pathname === '/api/runs' ||
+      pathname === '/api/inbox' ||
+      pathname === '/api/repo/file-slice' ||
+      pathname === '/api/repo/dna' ||
+      pathname === '/api/autopilot/status' ||
+      pathname === '/api/autopilot/events' ||
+      pathname === '/api/ai/budget'
+    ) {
+      return true;
+    }
+    if (/^\/api\/runs\/[^/]+(\/(stream|architecture-graph|archify|walkthrough|slop-radar|fullstack|cross-exam))?$/.test(pathname)) {
+      return true;
+    }
+    return false;
+  }
+
+  if (upper === 'PATCH') {
+    // Finding triage decisions (Accept / Dismiss / False Positive / Edit note)
+    return /^\/api\/runs\/[^/]+\/findings(\/batch|\/[^/]+)$/.test(pathname);
+  }
+
+  if (upper === 'POST') {
+    // Allow read-only generators, manual findings, GitHub draft review publish, fix prompt, and autopilot poll
+    if (
+      pathname === '/api/autopilot/poll' ||
+      pathname === '/api/autopilot/events/read-all' ||
+      /^\/api\/runs\/[^/]+\/(publish-github|fix-prompt|findings|walkthrough|cross-exam)$/.test(pathname)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+export interface CompanionBridgeOptions {
+  statePath?: string;
+  initialPort?: number;
+  apiHandler: (
+    req: IncomingMessage,
+    res: ServerResponse,
+    companionDevice: CompanionPairedDevice | null
+  ) => Promise<void>;
+}
+
+export class CompanionBridgeManager {
+  private readonly statePath: string;
+  private readonly apiHandler: CompanionBridgeOptions['apiHandler'];
+  private state: PersistedCompanionState;
+  private activePairing: ActivePairingInternal | null = null;
+  private server: http.Server | null = null;
+  private actualPort: number;
+
+  constructor(options: CompanionBridgeOptions) {
+    this.statePath =
+      options.statePath || path.join(os.homedir(), '.prism-review', 'companion-state.json');
+    this.apiHandler = options.apiHandler;
+    this.state = this.loadState(options.initialPort ?? DEFAULT_COMPANION_PORT);
+    this.actualPort = this.state.port;
+  }
+
+  private loadState(defaultPort: number): PersistedCompanionState {
+    try {
+      if (fsSync.existsSync(this.statePath)) {
+        const parsed = JSON.parse(
+          fsSync.readFileSync(this.statePath, 'utf8')
+        ) as Partial<PersistedCompanionState>;
+        const devices = Array.isArray(parsed.devices)
+          ? parsed.devices.filter(
+              (d): d is StoredCompanionDevice =>
+                Boolean(d && typeof d.id === 'string' && typeof d.tokenHash === 'string')
+            )
+          : [];
+        return {
+          enabled: Boolean(parsed.enabled),
+          port:
+            typeof parsed.port === 'number' && parsed.port >= 0 && parsed.port <= 65535
+              ? parsed.port
+              : defaultPort,
+          permissionMode: parsed.permissionMode === 'full' ? 'full' : 'triage-only',
+          devices
+        };
+      }
+    } catch {
+      // Ignore corrupt companion state and start fresh
+    }
+    return {
+      enabled: false,
+      port: defaultPort,
+      permissionMode: 'triage-only',
+      devices: []
+    };
+  }
+
+  private persistState(): void {
+    try {
+      fsSync.mkdirSync(path.dirname(this.statePath), { recursive: true });
+      fsSync.writeFileSync(this.statePath, JSON.stringify(this.state, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600
+      });
+      if (process.platform !== 'win32') {
+        fsSync.chmodSync(this.statePath, 0o600);
+      }
+    } catch {
+      // Non-fatal persistence error
+    }
+  }
+
+  private stripHashes(devices: StoredCompanionDevice[]): CompanionPairedDevice[] {
+    return devices.map(({ tokenHash: _hash, ...pub }) => pub);
+  }
+
+  private pruneExpiredPairing(): void {
+    if (this.activePairing && Date.now() >= this.activePairing.expiresAtMs) {
+      this.activePairing = null;
+    }
+  }
+
+  public isRunning(): boolean {
+    return Boolean(this.server && this.server.listening);
+  }
+
+  public getPort(): number {
+    return this.actualPort;
+  }
+
+  public getStatus(): CompanionStatusResponse {
+    this.pruneExpiredPairing();
+    const port = this.isRunning() ? this.actualPort : this.state.port;
+    return {
+      enabled: this.state.enabled,
+      running: this.isRunning(),
+      port,
+      permissionMode: this.state.permissionMode,
+      hostName: os.hostname(),
+      addresses: discoverHostAddresses(port),
+      devices: this.stripHashes(this.state.devices),
+      activePairing: this.activePairing ? this.activePairing.offer : null,
+      pwaAssetsAvailable: resolveCompanionDistDir() !== null
+    };
+  }
+
+  public async enable(opts?: {
+    port?: number;
+    permissionMode?: CompanionPermissionMode;
+  }): Promise<CompanionStatusResponse> {
+    if (opts?.permissionMode === 'triage-only' || opts?.permissionMode === 'full') {
+      this.state.permissionMode = opts.permissionMode;
+    }
+    const targetPort =
+      typeof opts?.port === 'number' && Number.isInteger(opts.port) && opts.port >= 0 && opts.port <= 65535
+        ? opts.port
+        : this.state.port;
+
+    if (this.server && this.server.listening && targetPort === this.actualPort) {
+      this.state.enabled = true;
+      this.persistState();
+      return this.getStatus();
+    }
+
+    if (this.server) {
+      await this.stopServerOnly();
+    }
+
+    const companionServer = http.createServer((req, res) => {
+      void this.handleBridgeRequest(req, res);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      companionServer.once('error', reject);
+      companionServer.listen(targetPort, '0.0.0.0', () => {
+        companionServer.off('error', reject);
+        resolve();
+      });
+    });
+
+    const addr = companionServer.address();
+    this.actualPort = typeof addr === 'object' && addr ? addr.port : targetPort;
+    this.server = companionServer;
+    this.state.enabled = true;
+    this.state.port = targetPort === 0 ? this.actualPort : targetPort;
+    this.persistState();
+
+    console.log(
+      `[PrismReview Companion] Remote bridge listening on 0.0.0.0:${this.actualPort} (mode=${this.state.permissionMode})`
+    );
+    return this.getStatus();
+  }
+
+  public async disable(): Promise<CompanionStatusResponse> {
+    this.activePairing = null;
+    this.state.enabled = false;
+    await this.stopServerOnly();
+    this.persistState();
+    return this.getStatus();
+  }
+
+  public async close(): Promise<void> {
+    this.activePairing = null;
+    await this.stopServerOnly();
+  }
+
+  private async stopServerOnly(): Promise<void> {
+    const srv = this.server;
+    this.server = null;
+    if (!srv) return;
+    await new Promise<void>((resolve) => {
+      srv.close(() => resolve());
+    });
+  }
+
+  public async createPairingOffer(opts?: {
+    permissionMode?: CompanionPermissionMode;
+    ttlSeconds?: number;
+  }): Promise<CompanionPairingOffer> {
+    if (!this.isRunning()) {
+      await this.enable({ permissionMode: opts?.permissionMode });
+    } else if (opts?.permissionMode === 'triage-only' || opts?.permissionMode === 'full') {
+      this.state.permissionMode = opts.permissionMode;
+      this.persistState();
+    }
+
+    const ttlSecs = Math.max(
+      60,
+      Math.min(900, Math.round(opts?.ttlSeconds ?? DEFAULT_PAIRING_TTL_SECS))
+    );
+    const nonce = crypto.randomBytes(24).toString('hex');
+    const code = String(crypto.randomInt(100_000, 1_000_000));
+    const expiresAtMs = Date.now() + ttlSecs * 1000;
+    const addresses = discoverHostAddresses(this.actualPort);
+    const primaryAddr = addresses[0];
+    const primaryUrl = `${primaryAddr.url}/?pair=${encodeURIComponent(nonce)}&code=${encodeURIComponent(code)}`;
+    const primaryDeepLink = `${primaryAddr.deepLinkBase}&nonce=${encodeURIComponent(nonce)}&code=${encodeURIComponent(code)}`;
+
+    const qrSvg = await QRCode.toString(primaryUrl, {
+      type: 'svg',
+      margin: 1,
+      width: 220,
+      color: {
+        dark: '#0f172a',
+        light: '#ffffff'
+      }
+    });
+
+    const offer: CompanionPairingOffer = {
+      nonce,
+      code,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      permissionMode: this.state.permissionMode,
+      primaryUrl,
+      primaryDeepLink,
+      qrSvg,
+      addresses
+    };
+
+    this.activePairing = {
+      offer,
+      expiresAtMs,
+      failedAttempts: 0
+    };
+
+    return offer;
+  }
+
+  public redeemPairingOffer(
+    body: CompanionPairRequest,
+    remoteIp?: string
+  ): { ok: true; response: CompanionPairResponse } | { ok: false; status: number; error: string } {
+    this.pruneExpiredPairing();
+    if (!this.activePairing) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Mã ghép đôi không tồn tại hoặc đã hết hạn. Hãy tạo mã QR mới trên PrismReview Desktop.'
+      };
+    }
+
+    const submittedCode = String(body.code ?? '').replace(/\s+/g, '').trim();
+    const submittedNonce = String(body.nonce ?? '').trim();
+
+    // Allow either full QR (nonce + code) OR manual 6-digit code entry when nonce is omitted
+    const codeMatch = timingSafeEqualsStr(submittedCode, this.activePairing.offer.code);
+    const nonceMatch =
+      submittedNonce.length === 0 ||
+      timingSafeEqualsStr(submittedNonce, this.activePairing.offer.nonce);
+
+    if (!codeMatch || !nonceMatch) {
+      this.activePairing.failedAttempts += 1;
+      if (this.activePairing.failedAttempts >= MAX_PAIRING_ATTEMPTS) {
+        this.activePairing = null;
+        return {
+          ok: false,
+          status: 429,
+          error: 'Nhập sai mã quá nhiều lần. Mã ghép đôi đã tự hủy — hãy tạo mã QR mới trên Desktop.'
+        };
+      }
+      return {
+        ok: false,
+        status: 401,
+        error: 'Mã ghép đôi 6 số không đúng.'
+      };
+    }
+
+    // Valid! Consume single-use offer immediately
+    const permissionMode = this.activePairing.offer.permissionMode;
+    this.activePairing = null;
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const now = new Date().toISOString();
+    const allowedPlatforms = new Set<CompanionDevicePlatform>([
+      'ios',
+      'ipados',
+      'android',
+      'web',
+      'unknown'
+    ]);
+    const platform: CompanionDevicePlatform =
+      body.platform && allowedPlatforms.has(body.platform) ? body.platform : 'unknown';
+    const cleanName =
+      typeof body.deviceName === 'string' && body.deviceName.trim().length > 0
+        ? body.deviceName.trim().slice(0, 64)
+        : platform === 'ios'
+          ? 'iPhone Companion'
+          : platform === 'ipados'
+            ? 'iPad Companion'
+            : platform === 'android'
+              ? 'Android Companion'
+              : 'Mobile Browser';
+
+    const stored: StoredCompanionDevice = {
+      id: `dev-${crypto.randomBytes(8).toString('hex')}`,
+      deviceName: cleanName,
+      platform,
+      permissionMode,
+      pairedAt: now,
+      lastSeenAt: now,
+      remoteIp: remoteIp?.replace(/^::ffff:/, ''),
+      tokenHash: hashToken(rawToken)
+    };
+
+    this.state.devices.unshift(stored);
+    if (this.state.devices.length > 20) {
+      this.state.devices = this.state.devices.slice(0, 20);
+    }
+    this.persistState();
+
+    const { tokenHash: _hash, ...publicDevice } = stored;
+    return {
+      ok: true,
+      response: {
+        ok: true,
+        token: rawToken,
+        device: publicDevice,
+        hostName: os.hostname(),
+        engineVersion: ENGINE_VERSION
+      }
+    };
+  }
+
+  public verifyDeviceToken(rawToken: string | undefined): CompanionPairedDevice | null {
+    if (!rawToken || rawToken.trim().length < 32) return null;
+    const candidateHash = hashToken(rawToken.trim());
+    for (const dev of this.state.devices) {
+      if (timingSafeEqualsStr(candidateHash, dev.tokenHash)) {
+        dev.lastSeenAt = new Date().toISOString();
+        const { tokenHash: _hash, ...publicDevice } = dev;
+        return publicDevice;
+      }
+    }
+    return null;
+  }
+
+  public revokeDevice(deviceId: string): boolean {
+    const before = this.state.devices.length;
+    this.state.devices = this.state.devices.filter((d) => d.id !== deviceId);
+    if (this.state.devices.length !== before) {
+      this.persistState();
+      return true;
+    }
+    return false;
+  }
+
+  public revokeAllDevices(): number {
+    const count = this.state.devices.length;
+    this.state.devices = [];
+    this.activePairing = null;
+    this.persistState();
+    return count;
+  }
+
+  private setCompanionCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (origin) {
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Prism-Companion-Token'
+      );
+    }
+  }
+
+  private sendCompanionJson(
+    req: IncomingMessage,
+    res: ServerResponse,
+    statusCode: number,
+    payload: unknown
+  ): void {
+    this.setCompanionCorsHeaders(req, res);
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.end(JSON.stringify(payload));
+  }
+
+  private async servePwaStatic(
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string
+  ): Promise<void> {
+    const distDir = resolveCompanionDistDir();
+    if (!distDir) {
+      res.statusCode = 503;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end(
+        '<!doctype html><html><body style="font-family:system-ui;background:#090a0e;color:#f1f5f9;padding:32px"><h2>PrismReview Companion PWA chưa được build</h2><p>Chạy <code>pnpm --filter @prism/companion build</code> trên máy chủ Desktop rồi tải lại trang.</p></body></html>'
+      );
+      return;
+    }
+
+    const safeRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+    const normalized = path.normalize(safeRel).replace(/^(\.\.[/\\])+/, '');
+    let targetPath = path.join(distDir, normalized);
+
+    // Prevent path traversal outside distDir
+    if (!targetPath.startsWith(distDir)) {
+      res.statusCode = 403;
+      res.end('Forbidden');
+      return;
+    }
+
+    if (!fsSync.existsSync(targetPath) || fsSync.statSync(targetPath).isDirectory()) {
+      // SPA fallback to index.html for client-side routes
+      targetPath = path.join(distDir, 'index.html');
+    }
+
+    try {
+      const data = await fs.readFile(targetPath);
+      const ext = path.extname(targetPath).toLowerCase();
+      res.statusCode = 200;
+      res.setHeader('Content-Type', MIME_TYPES[ext] ?? 'application/octet-stream');
+      res.setHeader(
+        'Cache-Control',
+        ext === '.html' || ext === '.webmanifest' ? 'no-cache' : 'public, max-age=86400'
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.end(data);
+    } catch {
+      res.statusCode = 404;
+      res.end('Not Found');
+    }
+  }
+
+  private async handleBridgeRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = (req.method ?? 'GET').toUpperCase();
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${this.actualPort}`);
+    const pathname = url.pathname;
+
+    if (method === 'OPTIONS') {
+      this.setCompanionCorsHeaders(req, res);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+
+    // Serve Companion PWA static assets for non-API routes
+    if (!pathname.startsWith('/api/')) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        this.sendCompanionJson(req, res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
+      await this.servePwaStatic(req, res, pathname);
+      return;
+    }
+
+    // Public liveness ping on bridge
+    if (method === 'GET' && pathname === '/api/ping') {
+      this.sendCompanionJson(req, res, 200, {
+        ok: true,
+        ts: Date.now(),
+        companionBridge: true,
+        hostName: os.hostname()
+      });
+      return;
+    }
+
+    // Public single-use pairing redemption endpoint
+    if (method === 'POST' && pathname === '/api/companion/pair') {
+      try {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const chunk of req) {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+          total += buf.length;
+          if (total > 16 * 1024) {
+            this.sendCompanionJson(req, res, 413, { error: 'Payload too large' });
+            return;
+          }
+          chunks.push(buf);
+        }
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        const body = (raw ? JSON.parse(raw) : {}) as CompanionPairRequest;
+        const result = this.redeemPairingOffer(body, req.socket.remoteAddress);
+        if (!result.ok) {
+          this.sendCompanionJson(req, res, result.status, { error: result.error });
+          return;
+        }
+        this.sendCompanionJson(req, res, 200, result.response);
+      } catch {
+        this.sendCompanionJson(req, res, 400, { error: 'Invalid JSON pairing request' });
+      }
+      return;
+    }
+
+    // All other /api/* requests require a valid per-device Companion token
+    const headerRaw = req.headers['x-prism-companion-token'];
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : undefined;
+    const rawToken =
+      (Array.isArray(headerRaw) ? headerRaw[0] : headerRaw) ??
+      bearerToken ??
+      url.searchParams.get('companionToken') ??
+      undefined;
+
+    const device = this.verifyDeviceToken(rawToken);
+    if (!device) {
+      this.sendCompanionJson(req, res, 401, {
+        error: 'Thiếu hoặc sai token thiết bị Companion. Hãy quét lại mã QR trên PrismReview Desktop.'
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/companion/verify') {
+      this.sendCompanionJson(req, res, 200, {
+        ok: true,
+        hostName: os.hostname(),
+        device,
+        engineVersion: ENGINE_VERSION
+      });
+      return;
+    }
+
+    if (!isRouteAllowedForCompanion(method, pathname, device.permissionMode)) {
+      this.sendCompanionJson(req, res, 403, {
+        error: `Hành động này (${method} ${pathname}) bị chặn ở chế độ Companion "${device.permissionMode}".`
+      });
+      return;
+    }
+
+    // Delegate into the core Engine API handler with Companion CORS headers
+    this.setCompanionCorsHeaders(req, res);
+    await this.apiHandler(req, res, device);
+  }
+}

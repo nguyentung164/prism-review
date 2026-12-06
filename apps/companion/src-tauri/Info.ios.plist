@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Supplemental Info.plist keys applied to the generated Xcode project (`src-tauri/gen/apple`)
+  so iOS & iPadOS allow:
+    1. Local LAN / Tailscale HTTP connections to the user's PrismReview Desktop Engine
+    2. Camera access for scanning the Desktop QR Pairing code
+    3. `prismcompanion://` deep-link pairing URLs
+-->
+<plist version="1.0">
+<dict>
+  <key>NSCameraUsageDescription</key>
+  <string>PrismReview Companion cần quyền Camera để quét mã QR ghép đôi từ PrismReview Desktop.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>PrismReview Companion kết nối tới máy chủ PrismReview trên mạng Wi-Fi hoặc Tailscale của bạn.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+  </dict>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>dev.prismreview.companion</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>prismcompanion</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

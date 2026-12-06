@@ -18,6 +18,8 @@ import {
   type ApplySelfHealingResponse,
   type AutopilotConfig,
   type BatchFindingUpdateRequest,
+  type CompanionPairedDevice,
+  type CompanionPermissionMode,
   type CompileRuleRequest,
   type CreateManualFindingRequest,
   type CreateManualFindingResponse,
@@ -74,6 +76,7 @@ import {
   startWorkingTreeWatch,
   type WorkingTreeWatcherHandle
 } from './git/index.js';
+import { CompanionBridgeManager } from './companion/companion-bridge.js';
 import { getMcpConfigSnippet } from './mcp/mcp-server.js';
 import { ReviewPipelineManager } from './pipeline.js';
 import { checkRegexSafety, dryRunRule } from './rules/dry-run.js';
@@ -513,7 +516,9 @@ async function sendJson(
   data: unknown,
   req?: IncomingMessage
 ): Promise<void> {
-  setCorsHeaders(res, req);
+  if (!res.getHeader('Access-Control-Allow-Origin')) {
+    setCorsHeaders(res, req);
+  }
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   const payload = Buffer.from(JSON.stringify(data), 'utf8');
@@ -575,12 +580,15 @@ export interface PrismServerHandle {
   db: PrismDatabase;
   pipeline: ReviewPipelineManager;
   autopilot: AutopilotDaemon;
+  companionBridge: CompanionBridgeManager;
   close: () => Promise<void>;
 }
 
 export interface CreatePrismServerOptions {
   port?: number;
   autopilotConfigPath?: string;
+  companionStatePath?: string;
+  companionPort?: number;
   enableOsNotifications?: boolean;
   authToken?: string;
 }
@@ -610,6 +618,7 @@ export function createPrismServer(
   server: http.Server;
   pipeline: ReviewPipelineManager;
   autopilot: AutopilotDaemon;
+  companionBridge: CompanionBridgeManager;
 } {
   const pipeline = new ReviewPipelineManager(db);
   const isEphemeral = options.port === 0 || isTempDbPath(db.dbPath);
@@ -620,7 +629,15 @@ export function createPrismServer(
           `prism-autopilot-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`
         )
       : undefined;
+  const tempCompanionStatePath =
+    !options.companionStatePath && isEphemeral
+      ? path.join(
+          os.tmpdir(),
+          `prism-companion-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`
+        )
+      : undefined;
   const autopilotConfigPath = options.autopilotConfigPath ?? tempAutopilotConfigPath;
+  const companionStatePath = options.companionStatePath ?? tempCompanionStatePath;
   const enableOsNotifications =
     options.enableOsNotifications ??
     (process.platform === 'darwin' &&
@@ -638,30 +655,39 @@ export function createPrismServer(
   let cachedEnv: { status: EnvironmentStatus; at: number } | null = null;
   let pendingLaunchTarget: { target: LaunchTarget; storedAt: number } | null = null;
 
-  const server = http.createServer(async (req, res) => {
+  let companionBridge!: CompanionBridgeManager;
+
+  const handleRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    companionDevice: CompanionPairedDevice | null
+  ): Promise<void> => {
     const replyJson = (statusCode: number, data: unknown) => sendJson(res, statusCode, data, req);
     const replyError = (statusCode: number, message: string) =>
       sendError(res, statusCode, message, req);
 
     try {
-      // Strict Origin allowlist guard: reject any cross-origin request from untrusted origins with 403 (no CORS header).
-      // Requests with NO Origin header (curl/CLI/tests/same-origin) remain allowed.
-      const rawOrigin =
-        typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
-      if (rawOrigin !== undefined && !isAllowedOrigin(rawOrigin)) {
-        res.statusCode = 403;
-        res.setHeader('Vary', 'Origin');
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        const errBuf = Buffer.from(
-          JSON.stringify({ error: 'Forbidden: Origin not allowed' }),
-          'utf8'
-        );
-        res.setHeader('Content-Length', errBuf.byteLength);
-        res.end(errBuf);
-        return;
-      }
+      const isCompanion = companionDevice !== null;
+      if (!isCompanion) {
+        // Strict Origin allowlist guard: reject any cross-origin request from untrusted origins with 403 (no CORS header).
+        // Requests with NO Origin header (curl/CLI/tests/same-origin) remain allowed.
+        const rawOrigin =
+          typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
+        if (rawOrigin !== undefined && !isAllowedOrigin(rawOrigin)) {
+          res.statusCode = 403;
+          res.setHeader('Vary', 'Origin');
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          const errBuf = Buffer.from(
+            JSON.stringify({ error: 'Forbidden: Origin not allowed' }),
+            'utf8'
+          );
+          res.setHeader('Content-Length', errBuf.byteLength);
+          res.end(errBuf);
+          return;
+        }
 
-      setCorsHeaders(res, req);
+        setCorsHeaders(res, req);
+      }
 
       const method = (req.method ?? 'GET').toUpperCase();
       if (method === 'OPTIONS') {
@@ -678,7 +704,7 @@ export function createPrismServer(
         await replyError(400, 'Invalid request URL or Host header');
         return;
       }
-      if (!ALLOWED_LOOPBACK_HOSTNAMES.has(url.hostname.toLowerCase())) {
+      if (!isCompanion && !ALLOWED_LOOPBACK_HOSTNAMES.has(url.hostname.toLowerCase())) {
         await replyError(403, 'Forbidden: Host header must be loopback');
         return;
       }
@@ -699,9 +725,58 @@ export function createPrismServer(
       }
 
       // Per-session authentication guard when launched by desktop app with PRISM_ENGINE_TOKEN
-      if (expectedAuthToken && !verifyEngineAuthToken(req, url, expectedAuthToken)) {
+      if (!isCompanion && expectedAuthToken && !verifyEngineAuthToken(req, url, expectedAuthToken)) {
         await replyError(401, 'Unauthorized: missing or invalid PrismReview engine token');
         return;
+      }
+
+      // ── Remote Companion Bridge Admin Routes (Desktop loopback ONLY) ───
+      if (!isCompanion && pathname.startsWith('/api/companion')) {
+        if (method === 'GET' && pathname === '/api/companion/status') {
+          await replyJson(200, companionBridge.getStatus());
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/companion/enable') {
+          const body = await readJsonBody<{
+            port?: number;
+            permissionMode?: CompanionPermissionMode;
+          }>(req);
+          const status = await companionBridge.enable({
+            port: typeof body.port === 'number' ? body.port : undefined,
+            permissionMode: body.permissionMode
+          });
+          await replyJson(200, status);
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/companion/disable') {
+          const status = await companionBridge.disable();
+          await replyJson(200, status);
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/companion/pairing-code') {
+          const body = await readJsonBody<{
+            permissionMode?: CompanionPermissionMode;
+            ttlSeconds?: number;
+          }>(req);
+          const offer = await companionBridge.createPairingOffer({
+            permissionMode: body.permissionMode,
+            ttlSeconds: body.ttlSeconds
+          });
+          await replyJson(200, offer);
+          return;
+        }
+        if (method === 'DELETE' && pathname === '/api/companion/devices') {
+          const revokedCount = companionBridge.revokeAllDevices();
+          await replyJson(200, { revokedCount, status: companionBridge.getStatus() });
+          return;
+        }
+        const deviceMatch = pathname.match(/^\/api\/companion\/devices\/([^/]+)$/);
+        if (method === 'DELETE' && deviceMatch) {
+          const deviceId = safeDecodeParam(deviceMatch[1]);
+          const revoked = companionBridge.revokeDevice(deviceId);
+          await replyJson(200, { revoked, status: companionBridge.getStatus() });
+          return;
+        }
       }
 
       // ── GET /api/health ────────────────────────────────────────────────
@@ -2922,20 +2997,34 @@ export function createPrismServer(
         res.end();
       }
     }
+  };
+
+  companionBridge = new CompanionBridgeManager({
+    statePath: companionStatePath,
+    initialPort: options.companionPort,
+    apiHandler: handleRequest
+  });
+
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res, null);
   });
 
   serverWatchCleanups.set(server, activeWatchCleanups);
   server.on('close', () => {
     autopilot.stop();
+    void companionBridge.close();
     if (tempAutopilotConfigPath) {
       void fs.unlink(tempAutopilotConfigPath).catch(() => {});
+    }
+    if (tempCompanionStatePath) {
+      void fs.unlink(tempCompanionStatePath).catch(() => {});
     }
     for (const cleanup of [...activeWatchCleanups]) {
       cleanup();
     }
   });
 
-  return { server, pipeline, autopilot };
+  return { server, pipeline, autopilot, companionBridge };
 }
 
 export async function startServer(
@@ -2950,7 +3039,7 @@ export async function startServer(
     );
   }
   const isEphemeral = port === 0 || isTempDbPath(db.dbPath);
-  const { server, pipeline, autopilot } = createPrismServer(db, {
+  const { server, pipeline, autopilot, companionBridge } = createPrismServer(db, {
     port,
     enableOsNotifications: process.platform === 'darwin' && port !== 0 && !isEphemeral,
     ...serverOptions
@@ -2958,6 +3047,12 @@ export async function startServer(
 
   if (autopilot.getStatus().config.enabled && !autopilot.getStatus().running) {
     autopilot.start();
+  }
+
+  if (!isEphemeral && (companionBridge.getStatus().enabled || process.env.PRISM_COMPANION_ENABLED === '1')) {
+    await companionBridge.enable().catch((err: unknown) => {
+      console.warn('[PrismReview Companion] Failed to auto-start remote bridge:', err);
+    });
   }
 
   await new Promise<void>((resolve, reject) => {
@@ -2981,6 +3076,7 @@ export async function startServer(
     db,
     pipeline,
     autopilot,
+    companionBridge,
     close: () =>
       new Promise<void>((resolve, reject) => {
         autopilot.stop();
@@ -2990,7 +3086,12 @@ export async function startServer(
             cleanup();
           }
         }
-        server.close((err) => (err ? reject(err) : resolve()));
+        void companionBridge
+          .close()
+          .catch(() => {})
+          .finally(() => {
+            server.close((err) => (err ? reject(err) : resolve()));
+          });
       })
   };
 }

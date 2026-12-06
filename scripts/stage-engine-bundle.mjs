@@ -309,10 +309,11 @@ async function main() {
 
   console.log(`[stage-engine] Staging self-contained PrismReview engine (${targetKey})...`);
 
-  // 1. Ensure shared, engine, and fixtures are built
+  // 1. Ensure shared, engine, fixtures, and companion PWA are built
   run('pnpm', ['--filter', '@prism/shared', 'build']);
   run('pnpm', ['--filter', '@prism/engine', 'build']);
   run('pnpm', ['--filter', '@prism/fixtures', 'build']);
+  run('pnpm', ['--filter', '@prism/companion', 'build']);
 
   // 2. Clean stage dir and deploy @prism/engine production dependencies
   fs.rmSync(stageDir, { recursive: true, force: true });
@@ -362,6 +363,14 @@ async function main() {
     path.join(fixturesTarget, 'dist'),
     { recursive: true }
   );
+
+  // 5b. Bundle @prism/companion PWA dist so Remote Companion works offline from packaged Desktop apps
+  const companionDistSrc = path.join(REPO_ROOT, 'apps/companion/dist');
+  if (fs.existsSync(path.join(companionDistSrc, 'index.html'))) {
+    const companionTarget = path.join(stageDir, 'companion-dist');
+    fs.cpSync(companionDistSrc, companionTarget, { recursive: true });
+    console.log(`[stage-engine] Bundled Companion PWA assets into ${companionTarget}`);
+  }
 
   // 6. Bundle official Node 22 LTS runtime binary
   let bundledNodeVersion = null;

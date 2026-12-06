@@ -25,6 +25,7 @@ export * from './analyzer/fullstack-bridge.js';
 export * from './analyzer/ai-slop-radar.js';
 export * from './analyzer/pr-walkthrough.js';
 export * from './autopilot/autopilot-daemon.js';
+export * from './companion/companion-bridge.js';
 export * from './testing/pr-test-planner.js';
 export * from './testing/playwright-runner.js';
 export * from './testing/self-healer.js';

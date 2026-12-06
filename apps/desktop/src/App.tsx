@@ -168,6 +168,11 @@ const prWalkthroughLazy = createPrefetchableLazy(() =>
     default: m.PrWalkthroughModal
   }))
 );
+const companionPairingLazy = createPrefetchableLazy(() =>
+  import('./components/CompanionPairingModal').then((m) => ({
+    default: m.CompanionPairingModal
+  }))
+);
 
 const RuleStudioModal = ruleStudioLazy.Component;
 const ExportActionModal = exportActionLazy.Component;
@@ -183,6 +188,7 @@ const PrHealerModal = prHealerLazy.Component;
 const AutopilotModal = autopilotLazy.Component;
 const TeamMemoryModal = teamMemoryLazy.Component;
 const PrWalkthroughModal = prWalkthroughLazy.Component;
+const CompanionPairingModal = companionPairingLazy.Component;
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
 const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
@@ -595,6 +601,7 @@ export const App: React.FC = () => {
   });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [companionPairingOpen, setCompanionPairingOpen] = useState(false);
 
   // WOW #1: Apply Local Fix & Safe Undo state
   const [appliedPatches, setAppliedPatches] = useState<Record<string, AppliedLocalPatchSummary>>({});
@@ -4618,6 +4625,7 @@ export const App: React.FC = () => {
         onCheckUpdate={() => void handleCheckUpdate()}
         checkingUpdate={checkingUpdate}
         onCopyDiagnostics={() => void handleCopyDiagnostics()}
+        onOpenCompanionPairing={() => setCompanionPairingOpen(true)}
       />
 
       {/* Main Content Stage: Launchpad | Scan Progress | 3-Pane Cockpit */}
@@ -5151,6 +5159,14 @@ export const App: React.FC = () => {
             onRefresh={handleRefreshWalkthrough}
             onJumpToUnit={(unitId) => handleNavigateToUnit(unitId)}
             onJumpToFile={(filePath, line) => handleJumpToFile(filePath, undefined, line)}
+          />
+        )}
+
+        {companionPairingOpen && (
+          <CompanionPairingModal
+            isOpen={companionPairingOpen}
+            onClose={() => setCompanionPairingOpen(false)}
+            onNotify={notify}
           />
         )}
       </Suspense>

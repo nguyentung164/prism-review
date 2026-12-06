@@ -97,7 +97,7 @@ pnpm cli dna /path/to/your-angular-repo
 pnpm cli review /path/to/your-angular-repo --pr 123 --provider claude-cli --fix-prompt
 ```
 
-Xem hướng dẫn chi tiết về **Apple Developer ID Code Signing**, **Notarization**, **Auto-Updater Keys** và **GitHub Actions Release** tại [`docs/RELEASE.md`](docs/RELEASE.md), và lịch sử phiên bản tại [`CHANGELOG.md`](CHANGELOG.md).
+Xem hướng dẫn chi tiết về **Apple Developer ID Code Signing**, **Notarization**, **Auto-Updater Keys** và **GitHub Actions Release** tại [`docs/RELEASE.md`](docs/RELEASE.md), hướng dẫn **Mobile Companion cho iOS / iPadOS / Android (PWA, APK & TestFlight)** tại [`docs/MOBILE_RELEASE.md`](docs/MOBILE_RELEASE.md), và lịch sử phiên bản tại [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 

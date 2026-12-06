@@ -9,4 +9,7 @@ target/
 packages/fixtures/demo-angular-repo/
 apps/desktop/src-tauri/resources/
 apps/desktop/.cache/
+apps/companion/src-tauri/target/
+apps/companion/src-tauri/gen/apple/
+apps/companion/src-tauri/gen/android/
 *.dmg

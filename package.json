@@ -6,9 +6,10 @@
   "packageManager": "pnpm@12.23.0",
   "scripts": {
     "dev": "pnpm --filter @prism/desktop dev",
+    "dev:companion": "pnpm --filter @prism/companion dev",
     "dev:engine": "pnpm --filter @prism/engine dev",
     "dev:tauri": "pnpm --filter @prism/desktop tauri:dev",
-    "build": "pnpm --filter @prism/shared build && pnpm --filter @prism/engine build && pnpm --filter @prism/fixtures build && pnpm --filter @prism/desktop build",
+    "build": "pnpm --filter @prism/shared build && pnpm --filter @prism/engine build && pnpm --filter @prism/fixtures build && pnpm --filter @prism/desktop build && pnpm --filter @prism/companion build",
     "stage:engine": "node scripts/stage-engine-bundle.mjs",
     "build:tauri": "node scripts/stage-engine-bundle.mjs && bash scripts/sign-bundled-binaries.sh && pnpm --filter @prism/desktop tauri:build",
     "build:dmg": "node scripts/stage-engine-bundle.mjs && bash scripts/sign-bundled-binaries.sh && pnpm --filter @prism/desktop tauri:build",
@@ -16,6 +17,7 @@
     "typecheck": "pnpm --filter @prism/shared build && pnpm -r typecheck",
     "test": "pnpm -r test",
     "test:e2e": "node apps/desktop/e2e/smoke.mjs",
+    "test:e2e:companion": "node apps/companion/e2e/companion-smoke.mjs",
     "cli": "pnpm --filter @prism/engine cli --",
     "demo": "pnpm --filter @prism/engine demo"
   }

@@ -1872,3 +1872,74 @@ export interface PrWalkthroughBundle {
   slackMarkdown: string;
   standaloneHtml: string;
 }
+
+// ============================================================================
+// Remote Companion (iOS / iPadOS / Android PWA & Native Thin Client)
+// ============================================================================
+
+export type CompanionPermissionMode = 'triage-only' | 'full';
+
+export type CompanionDevicePlatform = 'ios' | 'ipados' | 'android' | 'web' | 'unknown';
+
+export interface CompanionNetworkAddress {
+  label: string;
+  ip: string;
+  kind: 'tailscale' | 'lan' | 'loopback';
+  url: string;
+  deepLinkBase: string;
+}
+
+export interface CompanionPairedDevice {
+  id: string;
+  deviceName: string;
+  platform: CompanionDevicePlatform;
+  permissionMode: CompanionPermissionMode;
+  pairedAt: string;
+  lastSeenAt: string;
+  remoteIp?: string;
+}
+
+export interface CompanionPairingOffer {
+  nonce: string;
+  code: string;
+  expiresAt: string;
+  permissionMode: CompanionPermissionMode;
+  primaryUrl: string;
+  primaryDeepLink: string;
+  qrSvg: string;
+  addresses: CompanionNetworkAddress[];
+}
+
+export interface CompanionStatusResponse {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  permissionMode: CompanionPermissionMode;
+  hostName: string;
+  addresses: CompanionNetworkAddress[];
+  devices: CompanionPairedDevice[];
+  activePairing: CompanionPairingOffer | null;
+  pwaAssetsAvailable: boolean;
+}
+
+export interface CompanionPairRequest {
+  nonce: string;
+  code: string;
+  deviceName?: string;
+  platform?: CompanionDevicePlatform;
+}
+
+export interface CompanionPairResponse {
+  ok: true;
+  token: string;
+  device: CompanionPairedDevice;
+  hostName: string;
+  engineVersion: string;
+}
+
+export interface CompanionVerifyResponse {
+  ok: true;
+  hostName: string;
+  device: CompanionPairedDevice;
+  engineVersion: string;
+}

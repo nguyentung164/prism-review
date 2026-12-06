@@ -25,6 +25,7 @@ import {
   Scale,
   Send,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Sun,
   Wallet,
@@ -98,6 +99,7 @@ interface TitleBarProps {
   onCheckUpdate?: () => void;
   checkingUpdate?: boolean;
   onCopyDiagnostics?: () => void;
+  onOpenCompanionPairing?: () => void;
 }
 
 const PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
@@ -202,7 +204,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     autopilotUnread = 0,
     onCheckUpdate,
     checkingUpdate = false,
-    onCopyDiagnostics
+    onCopyDiagnostics,
+    onOpenCompanionPairing
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [aiStudioOpen, setAiStudioOpen] = useState(false);
@@ -1154,8 +1157,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   </div>
                 )}
 
-                {/* Section 5: Hệ thống, Cập nhật & Chẩn đoán */}
-                {(onCheckUpdate || onCopyDiagnostics) && (
+                {/* Section 5: Hệ thống, Mobile Companion & Chẩn đoán */}
+                {(onCheckUpdate || onCopyDiagnostics || onOpenCompanionPairing) && (
                   <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
                     <div className="flex items-center justify-between px-1.5 pb-1 pt-0.5">
                       <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -1166,6 +1169,26 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       </span>
                     </div>
                     <div className="space-y-0.5">
+                      {onOpenCompanionPairing && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onOpenCompanionPairing();
+                            setSettingsOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Smartphone className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                            <span className="truncate font-medium text-[var(--text-primary)]">
+                              Ghép đôi Mobile (iOS / Android)
+                            </span>
+                          </span>
+                          <span className="shrink-0 rounded-md bg-violet-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                            QR
+                          </span>
+                        </button>
+                      )}
                       {onCheckUpdate && (
                         <button
                           type="button"

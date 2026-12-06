@@ -5,6 +5,7 @@
 
 export const DEFAULT_ENGINE_PORT = 47891;
 export const DEFAULT_ENGINE_URL = `http://127.0.0.1:${DEFAULT_ENGINE_PORT}`;
+export const DEFAULT_COMPANION_PORT = 47892;
 
 export const API_ROUTES = {
   /** GET -> { ok: true } sub-millisecond liveness ping for Tauri cold start */
@@ -100,5 +101,19 @@ export const API_ROUTES = {
   /** POST -> { clearedEntries: number } */
   AI_CACHE_CLEAR: '/api/ai/cache/clear',
   /** POST AiEstimateRequest -> AiEstimateResponse */
-  AI_ESTIMATE: '/api/ai/estimate'
+  AI_ESTIMATE: '/api/ai/estimate',
+  /** GET -> CompanionStatusResponse (Desktop loopback only) */
+  COMPANION_STATUS: '/api/companion/status',
+  /** POST { port?, permissionMode? } -> CompanionStatusResponse (Desktop loopback only) */
+  COMPANION_ENABLE: '/api/companion/enable',
+  /** POST -> CompanionStatusResponse (Desktop loopback only) */
+  COMPANION_DISABLE: '/api/companion/disable',
+  /** POST { permissionMode?, ttlSeconds? } -> CompanionPairingOffer (Desktop loopback only) */
+  COMPANION_PAIRING_CODE: '/api/companion/pairing-code',
+  /** POST CompanionPairRequest -> CompanionPairResponse (Mobile pairing redemption) */
+  COMPANION_PAIR: '/api/companion/pair',
+  /** GET -> CompanionVerifyResponse (Mobile device token verification) */
+  COMPANION_VERIFY: '/api/companion/verify',
+  /** DELETE /api/companion/devices/:id or DELETE /api/companion/devices (Desktop loopback only) */
+  COMPANION_DEVICES: '/api/companion/devices'
 } as const;

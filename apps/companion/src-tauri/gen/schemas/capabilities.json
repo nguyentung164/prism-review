@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for PrismReview Companion (iOS, iPadOS, Android & Desktop preview)","local":true,"windows":["main"],"permissions":["core:default","opener:default"],"platforms":["linux","macOS","windows","iOS","android"]}}

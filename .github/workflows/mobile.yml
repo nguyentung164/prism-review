@@ -47,14 +47,18 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK & NDK
+      - name: Setup Android SDK cmdline-tools
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install Android NDK 27 & SDK Platform 35
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          SDKMANAGER="$(command -v sdkmanager || find "${ANDROID_HOME}/cmdline-tools" -type f -name sdkmanager | sort -r | head -n 1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
           echo "NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Setup Rust stable + Android ARM64 target
         uses: dtolnay/rust-toolchain@stable
@@ -94,7 +98,7 @@ jobs:
           '
 
       - name: Build Android ARM64 APK
-        run: pnpm --filter @prism/companion tauri android build --apk --target aarch64
+        run: pnpm --filter @prism/companion tauri android build --apk --target aarch64 --ci
 
       - name: Collect & optionally sign Android APK
         id: apk
@@ -191,20 +195,10 @@ jobs:
             echo "Merged iOS Camera / Local Network / ATS permissions into $PLIST"
           fi
 
-      - name: Build iOS Simulator Verification Archive (no signing cert needed)
+      - name: Build Unsigned iOS & iPadOS ARM64 Archive (verification)
         run: |
-          XCODEPROJ="$(find apps/companion/src-tauri/gen/apple -maxdepth 2 -name "*.xcodeproj" | head -n 1)"
-          if [ -n "$XCODEPROJ" ]; then
-            SCHEME="$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && NF{print $1; exit}')"
-            echo "Building iOS Simulator scheme: $SCHEME"
-            xcodebuild -project "$XCODEPROJ" \
-              -scheme "$SCHEME" \
-              -sdk iphonesimulator \
-              -destination 'generic/platform=iOS Simulator' \
-              -configuration Release \
-              CODE_SIGNING_ALLOWED=NO \
-              build
-          fi
+          pnpm --filter @prism/companion tauri ios build --target aarch64 --archive-only --no-sign --ci
+          find apps/companion/src-tauri/gen/apple/build -maxdepth 3 -ls
 
       - name: Build Signed iOS .ipa & Upload to TestFlight (when iOS Distribution secrets exist)
         if: inputs.upload_testflight == true || startsWith(github.ref, 'refs/tags/v')
@@ -237,7 +231,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
 
-          pnpm --filter @prism/companion tauri ios build --export-method app-store-connect
+          pnpm --filter @prism/companion tauri ios build --target aarch64 --export-method app-store-connect --ci
 
           IPA_PATH="$(find apps/companion/src-tauri/gen/apple/build -name "*.ipa" | head -n 1)"
           if [ -n "$IPA_PATH" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_PRIVATE_KEY:-}" ]; then

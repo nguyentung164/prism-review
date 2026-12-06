@@ -26,6 +26,7 @@ import {
   type CompanionHostProfile
 } from './api/companionClient';
 import { ArchitectureTab } from './components/ArchitectureTab';
+import { FloatingNavDock } from './components/FloatingNavDock';
 import { InboxTab } from './components/InboxTab';
 import { PairingView } from './components/PairingView';
 import { TriageTab } from './components/TriageTab';
@@ -386,8 +387,8 @@ export const App: React.FC = () => {
           </div>
         </header>
 
-        {/* Scrollable Content Stage */}
-        <main className="min-h-0 flex-1 overflow-y-auto">
+        {/* Scrollable Content Stage (extra bottom clearance for floating dock on phones) */}
+        <main className="min-h-0 flex-1 overflow-y-auto pb-24 md:pb-4">
           {activeTab === 'inbox' && (
             <InboxTab
               runs={runs}
@@ -427,34 +428,17 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        {/* Bottom Tab Bar on Phones (< md) */}
-        <nav className="safe-bottom grid shrink-0 grid-cols-4 bg-[var(--bg-glass)] px-2 pt-1.5 shadow-[var(--shadow-bar)] backdrop-blur-xl md:hidden">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`relative flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10.5px] font-semibold ${
-                activeTab === item.id
-                  ? 'text-violet-600 dark:text-violet-300'
-                  : 'text-[var(--text-muted)]'
-              }`}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-              {item.badge && (
-                <span className="absolute right-3 top-0.5 rounded-full bg-rose-500 px-1.5 text-[9px] font-bold text-white">
-                  {item.badge}
-                </span>
-              )}
-            </button>
-          ))}
-        </nav>
+        {/* Matte Frosted Neutral Floating Island Dock on Phones (< md) */}
+        <FloatingNavDock
+          items={navItems.map(({ id, label, badge }) => ({ id, label, badge }))}
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+        />
       </div>
 
       {/* Floating Toast */}
       {toast && (
-        <div className="pointer-events-none fixed inset-x-4 bottom-20 z-50 flex justify-center md:bottom-6">
+        <div className="pointer-events-none fixed inset-x-4 bottom-24 z-50 flex justify-center md:bottom-6">
           <div
             className={`rounded-xl px-4 py-2.5 text-xs font-semibold shadow-xl ${
               toast.kind === 'error'

@@ -552,18 +552,23 @@ describe('PrismReview Audit Regression Suite (P0/P1)', () => {
   });
 
   it('S2-C6-NEW-01 / S2-C6-NEW-02 / S1-C6-07: Verification Studio TMPDIR recovery, clean assertions, and exact class self-healing', async () => {
-    // 1. Stale unwritable TMPDIR recovery
+    // 1. Stale unwritable TMPDIR recovery (use a child path under a regular file so mkdir fails on macOS, Linux, and Windows)
     const prevTmp = process.env.TMPDIR;
+    const blockerParent = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-tmpdir-blocker-'));
+    const blockerFile = path.join(blockerParent, 'not-a-dir');
+    await fs.writeFile(blockerFile, 'blocker', 'utf8');
+    const unwritableTmp = path.join(blockerFile, 'prism-stale-tmpdir');
     try {
-      process.env.TMPDIR = '/dev/null/prism-stale-tmpdir';
+      process.env.TMPDIR = unwritableTmp;
       const recovered = ensureWritableTmpDir();
-      expect(recovered).not.toContain('/dev/null');
+      expect(recovered).not.toBe(unwritableTmp);
       expect(process.env.TMPDIR).toBe(recovered);
       const stat = await fs.stat(recovered);
       expect(stat.isDirectory()).toBe(true);
     } finally {
       if (prevTmp === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = prevTmp;
+      await fs.rm(blockerParent, { recursive: true, force: true });
     }
 
     // 2. Test planner never emits dangling " ()" even when template has interpolation like `Customers ({{ count }})`

@@ -301,11 +301,13 @@ export const App: React.FC = () => {
   return (
     <div className="flex h-full w-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] md:flex-row">
       {/* iPad / Tablet Left Rail */}
-      <aside className="safe-top hidden w-20 shrink-0 flex-col items-center justify-between bg-[var(--bg-elevated)] py-4 md:flex">
+      <aside className="safe-top-screen hidden w-20 shrink-0 flex-col items-center justify-between bg-[var(--bg-elevated)] md:flex">
         <div className="flex flex-col items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500 to-cyan-400 font-bold text-white shadow">
-            P
-          </div>
+          <img
+            src="/icon.png"
+            alt="PrismReview"
+            className="h-10 w-10 rounded-xl shadow-md"
+          />
           <nav className="mt-2 flex flex-col gap-1.5">
             {navItems.map((item) => (
               <button
@@ -353,7 +355,7 @@ export const App: React.FC = () => {
       {/* Main Column */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Top Mobile Header */}
-        <header className="safe-top flex shrink-0 items-center justify-between gap-2 bg-[var(--bg-glass)] px-4 py-2.5 backdrop-blur-xl">
+        <header className="safe-top-header flex shrink-0 items-center justify-between gap-2 bg-[var(--bg-glass)] px-4 backdrop-blur-xl">
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <Wifi className="h-3.5 w-3.5 shrink-0 text-emerald-500" />

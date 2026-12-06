@@ -87,6 +87,20 @@ pre,
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+.safe-top-header {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 10px);
+  padding-bottom: 10px;
+}
+
+.safe-top-screen {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 20px);
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 28px);
+}
+
+.safe-bottom-dock {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
+}
+
 /* Floating Matte Dock SVG Micro-Choreography */
 @keyframes dock-check-draw {
   0% {

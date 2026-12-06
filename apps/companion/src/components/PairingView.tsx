@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import jsQR from 'jsqr';
 import {
   Camera,
   CheckCircle2,
   KeyRound,
   Laptop,
   Loader2,
-  QrCode,
   Server,
   Shield,
   Trash2,
@@ -95,65 +95,85 @@ export const PairingView: React.FC<PairingViewProps> = ({
     }
   }, [initialHostUrl, initialNonce, initialCode]);
 
-  // Camera QR Scanner via BarcodeDetector API (supported on Android Chrome & modern WebViews)
+  // Universal Camera QR Scanner (works on iOS WKWebView, iOS Safari, iPadOS & Android via jsQR canvas decoding)
   useEffect(() => {
     if (!scannerOpen) return;
     let stream: MediaStream | null = null;
-    let rafId = 0;
+    let timerId = 0;
     let active = true;
 
     const startCamera = async () => {
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
-          setScannerMsg('Trình duyệt này chưa cấp quyền Camera — hãy quét QR bằng app Camera hệ thống hoặc nhập PIN 6 số bên dưới.');
+          setScannerMsg(
+            'Không thể truy cập Camera trong môi trường này — hãy cấp quyền Camera trong Cài đặt hoặc nhập địa chỉ + mã PIN 6 số bên dưới.'
+          );
           return;
         }
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' }
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          },
+          audio: false
         });
-        if (!active) return;
+        if (!active) {
+          for (const t of stream.getTracks()) t.stop();
+          return;
+        }
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
 
-        const BarcodeDetectorCtor = (
-          window as unknown as {
-            BarcodeDetector?: new (opts: { formats: string[] }) => {
-              detect: (source: HTMLVideoElement) => Promise<Array<{ rawValue: string }>>;
-            };
-          }
-        ).BarcodeDetector;
-
-        if (!BarcodeDetectorCtor) {
-          setScannerMsg(
-            'Camera đã bật nhưng iOS Safari không hỗ trợ BarcodeDetector trong trang web. Hãy quét trực tiếp bằng app Camera iPhone/iPad (tự mở và ghép đôi ngay) hoặc nhập mã PIN 6 số bên dưới.'
-          );
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) {
+          setScannerMsg('Không khởi tạo được bộ giải mã khung hình QR — hãy nhập mã PIN 6 số bên dưới.');
           return;
         }
 
-        const detector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
-        const scanFrame = async () => {
-          if (!active || !videoRef.current) return;
-          try {
-            const barcodes = await detector.detect(videoRef.current);
-            for (const b of barcodes) {
-              const parsed = parsePairingInput(b.rawValue);
-              if (parsed) {
-                setHostUrl(parsed.hostUrl);
-                setNonce(parsed.nonce);
-                setCode(parsed.code);
-                setScannerOpen(false);
-                void submitPair(parsed);
-                return;
+        const scanFrame = () => {
+          if (!active) return;
+          const video = videoRef.current;
+          if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+            try {
+              const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
+              const w = Math.max(1, Math.round(video.videoWidth * scale));
+              const h = Math.max(1, Math.round(video.videoHeight * scale));
+              if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
               }
+              ctx.drawImage(video, 0, 0, w, h);
+              const imgData = ctx.getImageData(0, 0, w, h);
+              const decoded = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
+              if (decoded?.data) {
+                const parsed = parsePairingInput(decoded.data);
+                if (parsed) {
+                  active = false;
+                  try {
+                    if (typeof navigator.vibrate === 'function') navigator.vibrate(15);
+                  } catch {
+                    // ignore
+                  }
+                  setHostUrl(parsed.hostUrl);
+                  setNonce(parsed.nonce);
+                  setCode(parsed.code);
+                  setScannerOpen(false);
+                  void submitPair(parsed);
+                  return;
+                }
+              }
+            } catch {
+              // continue scanning next frame
             }
-          } catch {
-            // continue scanning
           }
-          rafId = window.requestAnimationFrame(() => void scanFrame());
+          timerId = window.setTimeout(scanFrame, 120);
         };
-        rafId = window.requestAnimationFrame(() => void scanFrame());
+
+        timerId = window.setTimeout(scanFrame, 180);
       } catch (err) {
         setScannerMsg(
           err instanceof Error
@@ -167,7 +187,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
 
     return () => {
       active = false;
-      if (rafId) window.cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
       if (stream) {
         for (const t of stream.getTracks()) t.stop();
       }
@@ -175,13 +195,15 @@ export const PairingView: React.FC<PairingViewProps> = ({
   }, [scannerOpen]);
 
   return (
-    <div className="safe-top safe-bottom flex min-h-full flex-col items-center justify-center bg-[var(--bg-canvas)] px-4 py-8">
-      <div className="w-full max-w-md space-y-5">
+    <div className="safe-top-screen flex h-full w-full flex-col overflow-y-auto bg-[var(--bg-canvas)] px-4">
+      <div className="mx-auto my-auto w-full max-w-md space-y-5">
         {/* Brand Header */}
         <div className="text-center">
-          <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-violet-500 via-indigo-500 to-cyan-400 shadow-lg shadow-violet-500/25">
-            <QrCode className="h-7 w-7 text-white" />
-          </div>
+          <img
+            src="/icon.png"
+            alt="PrismReview"
+            className="mx-auto mb-3 h-14 w-14 rounded-2xl shadow-lg shadow-violet-500/25"
+          />
           <h1 className="text-xl font-bold tracking-tight text-[var(--text-primary)]">
             PrismReview Companion
           </h1>
@@ -239,12 +261,30 @@ export const PairingView: React.FC<PairingViewProps> = ({
 
           {scannerOpen ? (
             <div className="space-y-2">
-              <div className="relative overflow-hidden rounded-xl bg-black">
-                <video ref={videoRef} playsInline muted className="h-56 w-full object-cover" />
+              <div className="relative overflow-hidden rounded-2xl bg-black">
+                <video ref={videoRef} playsInline muted className="h-60 w-full object-cover" />
+                {/* Subtle centered QR viewfinder frame */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                >
+                  <div className="relative h-40 w-40">
+                    <span className="absolute left-0 top-0 h-5 w-5 rounded-tl-lg bg-transparent shadow-[-3px_-3px_0_0_rgba(139,92,246,0.95)]" />
+                    <span className="absolute right-0 top-0 h-5 w-5 rounded-tr-lg bg-transparent shadow-[3px_-3px_0_0_rgba(139,92,246,0.95)]" />
+                    <span className="absolute bottom-0 left-0 h-5 w-5 rounded-bl-lg bg-transparent shadow-[-3px_3px_0_0_rgba(34,211,238,0.95)]" />
+                    <span className="absolute bottom-0 right-0 h-5 w-5 rounded-br-lg bg-transparent shadow-[3px_3px_0_0_rgba(34,211,238,0.95)]" />
+                  </div>
+                </div>
+                <div className="pointer-events-none absolute inset-x-0 bottom-2.5 flex justify-center">
+                  <span className="rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-white/90 backdrop-blur-md">
+                    Đưa mã QR trên Desktop vào khung hình…
+                  </span>
+                </div>
                 <button
                   type="button"
                   onClick={() => setScannerOpen(false)}
-                  className="absolute right-2 top-2 rounded-full bg-black/60 p-1.5 text-white"
+                  aria-label="Đóng camera"
+                  className="absolute right-2.5 top-2.5 rounded-full bg-black/65 p-1.5 text-white backdrop-blur-md"
                 >
                   <X className="h-4 w-4" />
                 </button>

@@ -77,9 +77,10 @@ jobs:
           pnpm --filter @prism/shared build
           pnpm --filter @prism/companion build
 
-      - name: Initialize Android project & enable LAN/Tailscale cleartext + Camera permission
+      - name: Initialize Android project, copy PrismReview icons & enable LAN/Tailscale cleartext + Camera permission
         run: |
           pnpm --filter @prism/companion tauri android init --ci
+          cp -R apps/companion/src-tauri/icons/android/. apps/companion/src-tauri/gen/android/app/src/main/res/
           node -e '
             const fs = require("node:fs");
             const manifest = "apps/companion/src-tauri/gen/android/app/src/main/AndroidManifest.xml";
@@ -150,17 +151,17 @@ jobs:
           gh release upload "$TAG" "${{ steps.apk.outputs.apk_path }}" --clobber || echo "Draft release not yet created; APK available as workflow artifact."
 
   ios:
-    name: iOS & iPadOS Companion (Xcode & Optional TestFlight)
-    runs-on: macos-26
+    name: iOS & iPadOS Companion (Xcode 27 & TestFlight)
+    runs-on: xcode-27
     timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select latest Xcode 26+ SDK
+      - name: Select latest Xcode 27+ SDK
         run: |
           ls -d /Applications/Xcode*.app || true
-          LATEST_XCODE="$(ls -d /Applications/Xcode_2*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          LATEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_2*.app 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -n "$LATEST_XCODE" ]; then
             sudo xcode-select -s "${LATEST_XCODE}/Contents/Developer"
           fi
@@ -184,7 +185,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
-          key: ios-macos-26-xcode26
+          key: ios-xcode-27
           workspaces: apps/companion/src-tauri -> target
 
       - name: Install dependencies & build Companion frontend
@@ -198,9 +199,18 @@ jobs:
           cargo check --target aarch64-apple-ios --manifest-path apps/companion/src-tauri/Cargo.toml
           cargo check --target aarch64-apple-ios-sim --manifest-path apps/companion/src-tauri/Cargo.toml
 
-      - name: Initialize Xcode iOS / iPadOS project & merge Info.plist permissions
+      - name: Initialize Xcode iOS / iPadOS project, apply PrismReview AppIcons & merge Info.plist permissions
         run: |
           pnpm --filter @prism/companion tauri ios init --ci
+          APPICON_DIR="$(find apps/companion/src-tauri/gen/apple -type d -name "AppIcon.appiconset" | head -n 1)"
+          if [ -n "$APPICON_DIR" ]; then
+            cp -f apps/companion/src-tauri/icons/ios/*.png "$APPICON_DIR/"
+            echo "Installed full-bleed opaque PrismReview AppIcons into $APPICON_DIR:"
+            ls -lh "$APPICON_DIR/"
+          else
+            echo "ERROR: AppIcon.appiconset directory not found!"
+            exit 1
+          fi
           PLIST="$(find apps/companion/src-tauri/gen/apple -name "Info.plist" -path "*_iOS/*" | head -n 1)"
           if [ -n "$PLIST" ]; then
             /usr/libexec/PlistBuddy -c "Merge apps/companion/src-tauri/Info.ios.plist" "$PLIST" || true

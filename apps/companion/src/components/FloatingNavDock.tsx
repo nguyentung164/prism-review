@@ -320,7 +320,7 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
         }}
       />
 
-      <div className="safe-bottom relative mx-auto max-w-md px-3.5 pb-3 pt-2">
+      <div className="safe-bottom-dock relative mx-auto max-w-md px-3.5 pt-2">
         <nav
           ref={dockRef}
           aria-label="Điều hướng chính"

@@ -3144,6 +3144,23 @@ if (isDirectExecution) {
 
       process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
       process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+      // Self-terminate cleanly if the parent Desktop shell exits unexpectedly (crash / force-quit / reinstall)
+      const parentPid = Number.parseInt(process.env.PRISM_PARENT_PID ?? '', 10);
+      if (Number.isInteger(parentPid) && parentPid > 1) {
+        const parentWatchdog = setInterval(() => {
+          try {
+            process.kill(parentPid, 0);
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === 'ESRCH') {
+              clearInterval(parentWatchdog);
+              gracefulShutdown(`PARENT_EXIT(${parentPid})`);
+            }
+          }
+        }, 1_500);
+        parentWatchdog.unref();
+      }
     })
     .catch((err) => {
       console.error('[PrismReview Engine] Failed to start server:', err);

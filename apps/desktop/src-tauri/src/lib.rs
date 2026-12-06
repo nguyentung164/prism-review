@@ -656,12 +656,142 @@ fn parse_initial_launch_args() -> Option<serde_json::Value> {
     Some(serde_json::Value::Object(obj))
 }
 
+fn engine_pid_path() -> PathBuf {
+    engine_log_path().with_file_name("engine.pid")
+}
+
+fn write_engine_pid(pid: u32) {
+    let path = engine_pid_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, pid.to_string());
+}
+
+fn clear_engine_pid() {
+    let _ = fs::remove_file(engine_pid_path());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingEngineState {
+    None,
+    OpenUnauthenticated,
+    StaleTokenLocked,
+}
+
 fn is_engine_reachable() -> bool {
     let addr: SocketAddr = match format!("{}:{}", ENGINE_HOST, ENGINE_PORT).parse() {
         Ok(a) => a,
         Err(_) => return false,
     };
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+fn probe_existing_engine() -> ExistingEngineState {
+    if !is_engine_reachable() {
+        return ExistingEngineState::None;
+    }
+    let addr: SocketAddr = match format!("{}:{}", ENGINE_HOST, ENGINE_PORT).parse() {
+        Ok(a) => a,
+        Err(_) => return ExistingEngineState::None,
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+        return ExistingEngineState::None;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: {ENGINE_HOST}:{ENGINE_PORT}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return ExistingEngineState::StaleTokenLocked;
+    }
+    let mut buf = [0u8; 512];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return ExistingEngineState::StaleTokenLocked,
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let status_code = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+
+    match status_code {
+        Some(200) => ExistingEngineState::OpenUnauthenticated,
+        Some(401) | Some(403) => ExistingEngineState::StaleTokenLocked,
+        _ => ExistingEngineState::OpenUnauthenticated,
+    }
+}
+
+fn terminate_pid(pid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_background_command(&mut cmd);
+        let _ = cmd.status();
+    }
+}
+
+fn evict_stale_orphan_engine() {
+    if let Ok(raw) = fs::read_to_string(engine_pid_path()) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            eprintln!("[PrismReview] Evicting stale orphaned engine PID {}", pid);
+            terminate_pid(pid);
+        }
+    }
+
+    // Fallback when upgrading from an older build without engine.pid
+    #[cfg(unix)]
+    {
+        if is_engine_reachable() {
+            if let Ok(out) = Command::new("lsof")
+                .args([
+                    "-nP",
+                    "-t",
+                    &format!("-iTCP:{}", ENGINE_PORT),
+                    "-sTCP:LISTEN",
+                ])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Ok(pid) = line.trim().parse::<u32>() {
+                        eprintln!(
+                            "[PrismReview] Evicting stale listener PID {} on port {}",
+                            pid, ENGINE_PORT
+                        );
+                        terminate_pid(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    clear_engine_pid();
+
+    // Wait up to 2.5s for the stale engine to release port 47891
+    for _ in 0..25 {
+        if !is_engine_reachable() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[cfg(unix)]
@@ -912,6 +1042,7 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
                 .env("PRISM_PORT", ENGINE_PORT.to_string())
                 .env("PORT", ENGINE_PORT.to_string())
                 .env("PRISM_ENGINE_TOKEN", auth_token)
+                .env("PRISM_PARENT_PID", std::process::id().to_string())
                 .env("PRISM_DEMO_REPO_DIR", &demo_repo_dir)
                 .env("NODE_NO_WARNINGS", "1")
                 .stdin(Stdio::null());
@@ -944,6 +1075,7 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
             .env("PRISM_PORT", ENGINE_PORT.to_string())
             .env("PORT", ENGINE_PORT.to_string())
             .env("PRISM_ENGINE_TOKEN", auth_token)
+            .env("PRISM_PARENT_PID", std::process::id().to_string())
             .env("NODE_NO_WARNINGS", "1")
             .stdin(Stdio::null());
         configure_background_command(&mut cmd);
@@ -965,6 +1097,7 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
         .env("PRISM_PORT", ENGINE_PORT.to_string())
         .env("PORT", ENGINE_PORT.to_string())
         .env("PRISM_ENGINE_TOKEN", auth_token)
+        .env("PRISM_PARENT_PID", std::process::id().to_string())
         .stdin(Stdio::null());
     configure_background_command(&mut cmd);
     attach_engine_stdio(&mut cmd);
@@ -986,6 +1119,7 @@ fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
             }
         }
     }
+    clear_engine_pid();
 }
 
 /// Remove the OS 1px window border on Windows 11 while preserving native rounded corners & drop shadow.
@@ -1070,9 +1204,14 @@ pub fn run() {
         .setup(|app| {
             apply_borderless_window_style(app);
             let auth_state = app.state::<EngineAuthState>();
-            if !is_engine_reachable() {
+            let existing = probe_existing_engine();
+            if existing == ExistingEngineState::StaleTokenLocked {
+                evict_stale_orphan_engine();
+            }
+            if existing != ExistingEngineState::OpenUnauthenticated {
                 let session_token = generate_engine_token();
                 if let Some((child, source_label)) = spawn_engine_server(app, &session_token) {
+                    write_engine_pid(child.id());
                     if let Ok(mut tok_guard) = auth_state.token.lock() {
                         *tok_guard = Some(session_token);
                     }

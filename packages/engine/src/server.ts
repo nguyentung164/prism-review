@@ -2995,12 +2995,19 @@ export async function startServer(
   };
 }
 
-// Start server automatically when executed directly
+// Start server automatically when executed directly (resolve symlinks so macOS /var -> /private/var matches)
 const isDirectExecution = (() => {
   try {
-    const entry = process.argv[1] ? path.resolve(process.argv[1]) : '';
-    const current = path.resolve(fileURLToPath(import.meta.url));
-    return entry === current;
+    if (!process.argv[1]) return false;
+    const resolveReal = (p: string): string => {
+      const abs = path.resolve(p);
+      try {
+        return fsSync.realpathSync(abs);
+      } catch {
+        return abs;
+      }
+    };
+    return resolveReal(process.argv[1]) === resolveReal(fileURLToPath(import.meta.url));
   } catch {
     return false;
   }

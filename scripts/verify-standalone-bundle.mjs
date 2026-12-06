@@ -79,20 +79,6 @@ async function countSymlinks(dir) {
   return count;
 }
 
-async function waitForPing(url, timeoutMs = 20000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${url}/api/ping`);
-      if (res.ok) return await res.json();
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error(`Timed out waiting for bundled engine at ${url}/api/ping`);
-}
-
 async function main() {
   const { appPath } = parseArgs(process.argv.slice(2));
   log(`Inspecting app bundle: ${appPath}`);
@@ -166,12 +152,43 @@ async function main() {
       stdio: ['ignore', 'pipe', 'pipe']
     });
 
+    let stdoutBuf = '';
     let stderrBuf = '';
+    let childExit = null;
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk.toString();
+    });
     child.stderr.on('data', (chunk) => {
       stderrBuf += chunk.toString();
     });
+    child.once('exit', (code, signal) => {
+      childExit = { code, signal };
+    });
 
-    const ping = await waitForPing(baseUrl, 20000);
+    const pingDeadline = Date.now() + 20000;
+    let ping = null;
+    while (Date.now() < pingDeadline) {
+      if (childExit) {
+        throw new Error(
+          `Bundled engine exited early (code=${childExit.code}, signal=${childExit.signal})\nstdout: ${stdoutBuf.trim()}\nstderr: ${stderrBuf.trim()}`
+        );
+      }
+      try {
+        const res = await fetch(`${baseUrl}/api/ping`);
+        if (res.ok) {
+          ping = await res.json();
+          break;
+        }
+      } catch {
+        // retry
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (!ping) {
+      throw new Error(
+        `Timed out waiting for bundled engine at ${baseUrl}/api/ping\nstdout: ${stdoutBuf.trim()}\nstderr: ${stderrBuf.trim()}`
+      );
+    }
     assert(ping.ok === true, 'Expected /api/ping ok=true');
     assert(ping.authRequired === true, 'Expected /api/ping authRequired=true');
     log('Clean-room bundled engine booted and enforced token auth.');

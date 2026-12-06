@@ -84,7 +84,9 @@ export async function runClaudeStructured<T>(
     const child = spawn('claude', args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: process.env
+      env: process.env,
+      windowsHide: true,
+      shell: process.platform === 'win32'
     });
 
     let stdoutBuf = '';

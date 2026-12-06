@@ -72,8 +72,13 @@ function findChromiumExecutable() {
     '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
     '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
     '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
     '/usr/bin/chromium',
-    '/usr/bin/chromium-browser'
+    '/usr/bin/chromium-browser',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
   ];
 
   for (const candidate of systemCandidates) {
@@ -180,17 +185,18 @@ async function main() {
     log('Engine is online.');
 
     log(`Starting Vite dev server on ${webUrl}...`);
-    const viteBin = path.join(DESKTOP_DIR, 'node_modules/.bin/vite');
+    const viteEntry = path.join(DESKTOP_DIR, 'node_modules/vite/bin/vite.js');
     const viteProc = spawn(
-      viteBin,
-      ['--host', '127.0.0.1', '--port', String(webPort), '--strictPort'],
+      process.execPath,
+      [viteEntry, '--host', '127.0.0.1', '--port', String(webPort), '--strictPort'],
       {
         cwd: DESKTOP_DIR,
         env: {
           ...process.env,
           VITE_ENGINE_URL: engineUrl
         },
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
       }
     );
     children.push(viteProc);

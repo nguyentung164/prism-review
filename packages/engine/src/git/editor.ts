@@ -123,9 +123,18 @@ function buildSearchPathDirs(): string[] {
     .map((segment) => segment.trim())
     .filter(Boolean);
 
+  const localAppData = process.env.LOCALAPPDATA ?? '';
   const extraDirs =
     process.platform === 'win32'
-      ? []
+      ? [
+          ...(localAppData
+            ? [
+                path.join(localAppData, 'Programs', 'Microsoft VS Code', 'bin'),
+                path.join(localAppData, 'Programs', 'cursor', 'resources', 'app', 'bin'),
+                path.join(localAppData, 'Programs', 'Windsurf', 'bin'),
+              ]
+            : []),
+        ]
       : [
           '/opt/homebrew/bin',
           '/usr/local/bin',
@@ -534,6 +543,8 @@ function spawnDetached(
         detached: true,
         stdio: 'ignore',
         env,
+        windowsHide: true,
+        shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(command),
       });
     } catch (err: unknown) {
       finish({ ok: false, error: err instanceof Error ? err.message : String(err) });

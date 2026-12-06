@@ -468,7 +468,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     disabled={loading || busyAction === 'pick-folder'}
                     onClick={() => void handleBrowseFolder()}
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105 disabled:opacity-45"
-                    title="Chọn thư mục repository bằng macOS Finder"
+                    title="Chọn thư mục repository trên máy"
                   >
                     {busyAction === 'pick-folder' ? (
                       <Loader2 className="h-3 w-3 animate-spin text-violet-700 dark:text-violet-300" />

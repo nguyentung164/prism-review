@@ -105,12 +105,16 @@ Script sẽ tự động ghép `.cer` + private key thành `.p12`, cài vào Key
    git tag v0.1.0
    git push origin v0.1.0
    ```
-5. Workflow `.github/workflows/release.yml` sẽ tự động chạy song song trên:
-   - `macos-15` → build & ký `PrismReview_0.1.0_aarch64.dmg` (Apple Silicon)
-   - `macos-15-intel` → build & ký `PrismReview_0.1.0_x64.dmg` (Intel)
-   - Chạy kiểm thử "máy trắng" (`scripts/verify-standalone-bundle.mjs`) ngay trên bundle vừa build.
-   - Tạo **Draft GitHub Release** kèm `.dmg`, `.app.tar.gz`, `.sig`, và `latest.json`.
+5. Workflow `.github/workflows/release.yml` sẽ tự động chạy song song trên cả **3 hệ điều hành (4 target)**:
+   - `macos-15` → `PrismReview_<ver>_aarch64.dmg` (Apple Silicon — ký Apple Developer ID & Notarized)
+   - `macos-15-intel` → `PrismReview_<ver>_x64.dmg` (macOS Intel — ký Apple Developer ID & Notarized)
+   - `windows-latest` → `PrismReview_<ver>_x64-setup.exe` (NSIS) & `PrismReview_<ver>_x64_en-US.msi` (Windows x64)
+   - `ubuntu-22.04` → `PrismReview_<ver>_amd64.AppImage` & `PrismReview_<ver>_amd64.deb` (Linux x64)
+   - Chạy kiểm thử "máy trắng" (`scripts/verify-standalone-bundle.mjs`) trên từng nền tảng.
+   - Tạo **1 Draft GitHub Release duy nhất** chứa đủ toàn bộ bộ cài và 1 file `latest.json` Auto-Update đa nền tảng.
 6. Kiểm tra lại Draft Release trên GitHub → bấm **Publish release**.
+
+> **Lưu ý về Code Signing trên Windows (tùy chọn):** Bộ cài Windows hiện hoạt động đầy đủ và đã ký gói Auto-Update bằng khóa Ed25519 Tauri. Để tắt hoàn toàn cảnh báo Windows SmartScreen khi tải từ Internet, bạn có thể bổ sung **Microsoft Azure Trusted Signing** (~$9.99/tháng) vào `bundle.windows.signCommand` của `tauri.conf.json`. Trên Linux (`.AppImage`/`.deb`) không yêu cầu chứng chỉ ký số trả phí.
 
 ---
 

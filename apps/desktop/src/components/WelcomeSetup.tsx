@@ -895,7 +895,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 type="button"
                 onClick={() => void handleBrowseFolder()}
                 className="flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:brightness-105"
-                title="Chọn thư mục bằng macOS Finder"
+                title="Chọn thư mục dự án trên máy"
               >
                 <FolderOpen className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
                 Chọn thư mục

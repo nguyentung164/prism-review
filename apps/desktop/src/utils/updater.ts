@@ -20,7 +20,7 @@ export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {
   if (!isTauri()) {
     return {
       status: 'web-mode',
-      message: 'Tự động cập nhật chỉ hoạt động trên ứng dụng macOS (PrismReview.app).'
+      message: 'Tự động cập nhật chỉ hoạt động trên ứng dụng Desktop PrismReview.'
     };
   }
 
@@ -80,7 +80,7 @@ export async function buildDiagnosticsMarkdown(
   const lines: string[] = [
     '## PrismReview Diagnostics Report',
     `- Timestamp: ${new Date().toISOString()}`,
-    `- Runtime: ${isTauri() ? 'Tauri Desktop (macOS)' : 'Browser Web'}`,
+    `- Runtime: ${isTauri() ? `Tauri Desktop (${desktop?.platform ?? navigator.platform})` : 'Browser Web'}`,
     `- App Version: ${desktop?.appVersion ?? '0.1.0'}`,
     `- Platform / Arch: ${desktop ? `${desktop.platform}/${desktop.arch}` : navigator.platform}`,
     `- Engine URL: ${desktop?.engineUrl ?? ENGINE_URL}`,

@@ -57,13 +57,15 @@ Tự sinh kịch bản E2E Playwright từ diff PR, tự chữa selector E2E b�
 
 ---
 
-## Cài đặt cho người dùng macOS
+## Cài đặt cho macOS, Windows & Linux
 
-Tải file `.dmg` phù hợp với chip Mac tại [GitHub Releases](https://github.com/nguyentung164/prism-review/releases):
-- **Apple Silicon (M1/M2/M3/M4):** `PrismReview_0.1.0_aarch64.dmg`
-- **Intel Mac:** `PrismReview_0.1.0_x64.dmg`
+Tải bộ cài phù hợp tại [GitHub Releases](https://github.com/nguyentung164/prism-review/releases):
+- **macOS Apple Silicon (M1/M2/M3/M4):** `PrismReview_*_aarch64.dmg` *(đã ký Apple Developer ID & Notarized)*
+- **macOS Intel:** `PrismReview_*_x64.dmg` *(đã ký Apple Developer ID & Notarized)*
+- **Windows (x64):** `PrismReview_*_x64-setup.exe` (NSIS) hoặc `PrismReview_*_x64_en-US.msi`
+- **Linux (x64):** `PrismReview_*_amd64.AppImage` hoặc `PrismReview_*_amd64.deb`
 
-Kéo **PrismReview.app** vào thư mục **Applications** và mở trực tiếp — không cần cài Node.js, pnpm hay môi trường lập trình ngoài. *(Tùy chọn: cài `gh`, `claude` hoặc `codex` CLI nếu muốn bật review AI nâng cao hoặc xuất trực tiếp lên GitHub PR).*
+Tất cả bộ cài đều đã nhúng sẵn **Node.js 22 LTS + `@prism/engine`** bên trong — cài xong mở chạy ngay mà không cần cài Node.js, pnpm hay môi trường lập trình ngoài. *(Tùy chọn: cài `gh`, `claude` hoặc `codex` CLI nếu muốn bật review AI nâng cao hoặc xuất trực tiếp lên GitHub PR).*
 
 ---
 

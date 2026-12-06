@@ -614,6 +614,8 @@ async function runStrategyACli(
       timeout: COMPILER_TIMEOUT_MS,
       maxBuffer: COMPILER_MAX_BUFFER,
       env: process.env,
+      windowsHide: true,
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin),
     });
     const combined = `${stdout ?? ''}\n${stderr ?? ''}`;
     return { ok: true, diagnostics: parseCliDiagnostics(combined, resolvedRoot) };

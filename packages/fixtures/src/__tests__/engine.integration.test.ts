@@ -277,8 +277,8 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
       const healthRes = await fetch(`${handle.url}/api/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { platform: string; gh: { installed: boolean } };
-      expect(health.platform).toBe('darwin');
-      expect(health.gh.installed).toBe(true);
+      expect(health.platform).toBe(process.platform);
+      expect(typeof health.gh.installed).toBe('boolean');
 
       const repoRes = await fetch(
         `${handle.url}/api/repo/info?repoPath=${encodeURIComponent(demoInfo.repoPath)}`

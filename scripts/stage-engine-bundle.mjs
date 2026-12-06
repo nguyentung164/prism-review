@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
  * Stages a completely self-contained PrismReview Engine + Node 22 LTS runtime
- * into `apps/desktop/src-tauri/resources/engine` so PrismReview.app runs cleanly
- * on fresh macOS machines with zero global Node / workspace dependencies.
+ * into `apps/desktop/src-tauri/resources/engine` so PrismReview runs cleanly
+ * on fresh macOS, Windows, and Linux machines with zero global Node / pnpm dependencies.
  *
  * Usage:
- *   node scripts/stage-engine-bundle.mjs [--arch arm64|x64] [--skip-node]
+ *   node scripts/stage-engine-bundle.mjs [--platform darwin|win32|linux] [--arch arm64|x64] [--skip-node]
  */
 
 import crypto from 'node:crypto';
@@ -20,17 +20,62 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 const NODE_VERSION = '22.14.0';
-const NODE_SHA256 = {
-  arm64: 'e9404633bc02a5162c5c573b1e2490f5fb44648345d64a958b17e325729a5e42',
-  x64: '6698587713ab565a94a360e091df9f6d91c8fadda6d00f0cf6526e9b40bed250'
+const NODE_TARGETS = {
+  'darwin-arm64': {
+    archive: `node-v${NODE_VERSION}-darwin-arm64.tar.gz`,
+    sha256: 'e9404633bc02a5162c5c573b1e2490f5fb44648345d64a958b17e325729a5e42',
+    innerPath: `node-v${NODE_VERSION}-darwin-arm64/bin/node`,
+    outBinName: 'node',
+    format: 'tar.gz'
+  },
+  'darwin-x64': {
+    archive: `node-v${NODE_VERSION}-darwin-x64.tar.gz`,
+    sha256: '6698587713ab565a94a360e091df9f6d91c8fadda6d00f0cf6526e9b40bed250',
+    innerPath: `node-v${NODE_VERSION}-darwin-x64/bin/node`,
+    outBinName: 'node',
+    format: 'tar.gz'
+  },
+  'linux-x64': {
+    archive: `node-v${NODE_VERSION}-linux-x64.tar.gz`,
+    sha256: '9d942932535988091034dc94cc5f42b6dc8784d6366df3a36c4c9ccb3996f0c2',
+    innerPath: `node-v${NODE_VERSION}-linux-x64/bin/node`,
+    outBinName: 'node',
+    format: 'tar.gz'
+  },
+  'linux-arm64': {
+    archive: `node-v${NODE_VERSION}-linux-arm64.tar.gz`,
+    sha256: '8cf30ff7250f9463b53c18f89c6c606dfda70378215b2c905d0a9a8b08bd45e0',
+    innerPath: `node-v${NODE_VERSION}-linux-arm64/bin/node`,
+    outBinName: 'node',
+    format: 'tar.gz'
+  },
+  'win32-x64': {
+    archive: `node-v${NODE_VERSION}-win-x64.zip`,
+    sha256: '55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217',
+    innerPath: `node-v${NODE_VERSION}-win-x64/node.exe`,
+    outBinName: 'node.exe',
+    format: 'zip'
+  },
+  'win32-arm64': {
+    archive: `node-v${NODE_VERSION}-win-arm64.zip`,
+    sha256: '2d71f5f9b2fffa33baa108c07d74b0d24e0c3dd8f441d567772ae0e3dd4b1a22',
+    innerPath: `node-v${NODE_VERSION}-win-arm64/node.exe`,
+    outBinName: 'node.exe',
+    format: 'zip'
+  }
 };
 
 function parseArgs(argv) {
-  let arch = process.arch === 'x64' ? 'x64' : 'arm64';
+  let platform = process.platform;
+  let arch = process.arch === 'arm64' ? 'arm64' : 'x64';
   let skipNode = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--arch' && argv[i + 1]) {
+    if (arg === '--platform' && argv[i + 1]) {
+      platform = argv[++i];
+    } else if (arg.startsWith('--platform=')) {
+      platform = arg.slice('--platform='.length);
+    } else if (arg === '--arch' && argv[i + 1]) {
       arch = argv[++i];
     } else if (arg.startsWith('--arch=')) {
       arch = arg.slice('--arch='.length);
@@ -38,17 +83,23 @@ function parseArgs(argv) {
       skipNode = true;
     }
   }
-  if (arch !== 'arm64' && arch !== 'x64') {
-    throw new Error(`Unsupported macOS arch "${arch}". Expected "arm64" or "x64".`);
+  if (platform === 'macos') platform = 'darwin';
+  if (platform === 'windows' || platform === 'win') platform = 'win32';
+  const targetKey = `${platform}-${arch}`;
+  if (!NODE_TARGETS[targetKey]) {
+    throw new Error(
+      `Unsupported target "${targetKey}". Supported: ${Object.keys(NODE_TARGETS).join(', ')}`
+    );
   }
-  return { arch, skipNode };
+  return { platform, arch, targetKey, skipNode };
 }
 
 function run(cmd, args, cwd = REPO_ROOT, extraEnv = {}) {
   execFileSync(cmd, args, {
     cwd,
     stdio: 'inherit',
-    env: { ...process.env, ...extraEnv }
+    env: { ...process.env, ...extraEnv },
+    shell: process.platform === 'win32' && cmd === 'pnpm'
   });
 }
 
@@ -58,21 +109,22 @@ function sha256File(filePath) {
   return hash.digest('hex');
 }
 
-async function ensureNodeBinary(arch) {
-  const cacheDir = path.join(REPO_ROOT, 'apps/desktop/.cache', `node-v${NODE_VERSION}-darwin-${arch}`);
-  const cachedNodeBin = path.join(cacheDir, 'bin', 'node');
+async function ensureNodeBinary(targetKey) {
+  const spec = NODE_TARGETS[targetKey];
+  const cacheDir = path.join(REPO_ROOT, 'apps/desktop/.cache', `node-v${NODE_VERSION}-${targetKey}`);
+  const cachedNodeBin = path.join(cacheDir, 'bin', spec.outBinName);
 
   if (fs.existsSync(cachedNodeBin)) {
-    fs.chmodSync(cachedNodeBin, 0o755);
-    console.log(`[stage-engine] Using cached Node v${NODE_VERSION} (${arch}): ${cachedNodeBin}`);
-    return cachedNodeBin;
+    if (process.platform !== 'win32' && spec.outBinName === 'node') {
+      fs.chmodSync(cachedNodeBin, 0o755);
+    }
+    console.log(`[stage-engine] Using cached Node v${NODE_VERSION} (${targetKey}): ${cachedNodeBin}`);
+    return { nodeSrc: cachedNodeBin, outBinName: spec.outBinName };
   }
 
-  const tarballName = `node-v${NODE_VERSION}-darwin-${arch}.tar.gz`;
-  const url = `https://nodejs.org/dist/v${NODE_VERSION}/${tarballName}`;
-  const expectedHash = NODE_SHA256[arch];
+  const url = `https://nodejs.org/dist/v${NODE_VERSION}/${spec.archive}`;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-node-dl-'));
-  const tarballPath = path.join(tmpDir, tarballName);
+  const archivePath = path.join(tmpDir, spec.archive);
 
   try {
     console.log(`[stage-engine] Downloading ${url} ...`);
@@ -81,22 +133,50 @@ async function ensureNodeBinary(arch) {
       throw new Error(`Failed to download Node binary (${res.status} ${res.statusText})`);
     }
     const buf = Buffer.from(await res.arrayBuffer());
-    fs.writeFileSync(tarballPath, buf);
+    fs.writeFileSync(archivePath, buf);
 
-    const actualHash = sha256File(tarballPath);
-    if (actualHash !== expectedHash) {
+    const actualHash = sha256File(archivePath);
+    if (actualHash !== spec.sha256) {
       throw new Error(
-        `SHA-256 mismatch for ${tarballName}!\n  expected: ${expectedHash}\n  actual:   ${actualHash}`
+        `SHA-256 mismatch for ${spec.archive}!\n  expected: ${spec.sha256}\n  actual:   ${actualHash}`
       );
     }
     console.log(`[stage-engine] Verified SHA-256 (${actualHash.slice(0, 12)}...)`);
 
     fs.mkdirSync(path.join(cacheDir, 'bin'), { recursive: true });
-    const innerNodePath = `node-v${NODE_VERSION}-darwin-${arch}/bin/node`;
-    run('tar', ['-xzf', tarballPath, '-C', tmpDir, innerNodePath], tmpDir);
-    fs.copyFileSync(path.join(tmpDir, innerNodePath), cachedNodeBin);
-    fs.chmodSync(cachedNodeBin, 0o755);
-    return cachedNodeBin;
+
+    if (spec.format === 'tar.gz') {
+      run('tar', ['-xzf', archivePath, '-C', tmpDir, spec.innerPath], tmpDir);
+    } else if (spec.format === 'zip') {
+      // Windows 10/11 bsdtar and macOS/Linux tar or unzip/PowerShell
+      try {
+        run('tar', ['-xf', archivePath, '-C', tmpDir, spec.innerPath], tmpDir);
+      } catch {
+        if (process.platform === 'win32') {
+          run(
+            'powershell',
+            [
+              '-NoProfile',
+              '-Command',
+              `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${tmpDir.replace(/'/g, "''")}' -Force`
+            ],
+            tmpDir
+          );
+        } else {
+          run('unzip', ['-q', archivePath, spec.innerPath, '-d', tmpDir], tmpDir);
+        }
+      }
+    }
+
+    const extractedPath = path.join(tmpDir, ...spec.innerPath.split('/'));
+    if (!fs.existsSync(extractedPath)) {
+      throw new Error(`Expected extracted Node binary not found at ${extractedPath}`);
+    }
+    fs.copyFileSync(extractedPath, cachedNodeBin);
+    if (process.platform !== 'win32' && spec.outBinName === 'node') {
+      fs.chmodSync(cachedNodeBin, 0o755);
+    }
+    return { nodeSrc: cachedNodeBin, outBinName: spec.outBinName };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -105,8 +185,8 @@ async function ensureNodeBinary(arch) {
 /**
  * Flattens & dereferences pnpm's virtual store (.pnpm) into a clean, symlink-free
  * standard `node_modules/` tree so Node's ESM/CJS resolver finds all transitive and
- * platform-native optional packages (like `@ast-grep/napi-darwin-*`) and macOS
- * codesign/notarization never encounters broken or out-of-bundle symlinks.
+ * platform-native optional packages (like `@ast-grep/napi-*`) and signing/bundling
+ * never encounters broken or out-of-bundle symlinks.
  */
 function dereferenceNodeModules(nmDir) {
   if (!fs.existsSync(nmDir)) return;
@@ -127,7 +207,7 @@ function dereferenceNodeModules(nmDir) {
     });
   };
 
-  // 1. Copy direct top-level packages first (so direct deps always take precedence)
+  // 1. Copy direct top-level packages first
   for (const entry of fs.readdirSync(nmDir, { withFileTypes: true })) {
     if (entry.name === '.pnpm' || entry.name === '.bin' || entry.name === '.modules.yaml') continue;
     const full = path.join(nmDir, entry.name);
@@ -168,25 +248,24 @@ function dereferenceNodeModules(nmDir) {
 
 /**
  * Removes unnecessary bloat (source maps, docs, non-matching native addons)
- * to keep the signed macOS bundle compact and Apple Notarization clean.
+ * to keep signed macOS/Windows/Linux bundles compact and clean.
  */
-function pruneStagedNodeModules(nmDir, targetArch) {
+function pruneStagedNodeModules(nmDir, targetPlatform, targetArch) {
   const dropNames = new Set(['.DS_Store', 'README.md', 'CHANGELOG.md', 'HISTORY.md']);
   const otherArch = targetArch === 'arm64' ? 'x64' : 'arm64';
+  const foreignOsTokens = ['darwin', 'linux', 'win32', 'freebsd', 'android'].filter(
+    (tok) => tok !== targetPlatform
+  );
 
   function walk(dir) {
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        // Drop foreign OS or wrong-arch native N-API prebuilt packages
-        if (
-          entry.name.includes('linux') ||
-          entry.name.includes('win32') ||
-          entry.name.includes('freebsd') ||
-          entry.name.includes('android') ||
-          (entry.name.includes('darwin') && entry.name.includes(otherArch))
-        ) {
+        const lower = entry.name.toLowerCase();
+        const isForeignOs = foreignOsTokens.some((tok) => lower.includes(tok));
+        const isWrongArch = lower.includes(targetPlatform) && lower.includes(otherArch);
+        if (isForeignOs || isWrongArch) {
           fs.rmSync(full, { recursive: true, force: true });
           continue;
         }
@@ -208,28 +287,27 @@ function pruneStagedNodeModules(nmDir, targetArch) {
   walk(nmDir);
 }
 
-function ensureTargetNativeAstGrep(stageDir, targetArch) {
-  const expectedDir = path.join(stageDir, 'node_modules', '@ast-grep', `napi-darwin-${targetArch}`);
-  if (fs.existsSync(expectedDir)) {
+function ensureTargetNativeAstGrep(stageDir, targetPlatform, targetArch) {
+  const astGrepScope = path.join(stageDir, 'node_modules', '@ast-grep');
+  if (!fs.existsSync(astGrepScope)) return;
+  const entries = fs.readdirSync(astGrepScope);
+  const matching = entries.find(
+    (name) => name.startsWith(`napi-${targetPlatform}-`) && name.includes(targetArch)
+  );
+  if (matching) {
+    console.log(`[stage-engine] Verified native addon: @ast-grep/${matching}`);
     return;
   }
-  // Check if host pnpm store already has the target arch optional dep; otherwise note for native runner
-  const astGrepPkgJsonPath = path.join(stageDir, 'node_modules', '@ast-grep', 'napi', 'package.json');
-  if (!fs.existsSync(astGrepPkgJsonPath)) return;
-  const astGrepPkg = JSON.parse(fs.readFileSync(astGrepPkgJsonPath, 'utf8'));
-  const ver = astGrepPkg.optionalDependencies?.[`@ast-grep/napi-darwin-${targetArch}`];
-  if (!ver) return;
-
   console.log(
-    `[stage-engine] Note: @ast-grep/napi-darwin-${targetArch}@${ver} not present on host; ensure CI builds on matching macOS ${targetArch} runner.`
+    `[stage-engine] Note: native @ast-grep/napi-${targetPlatform}-${targetArch}* not present on host; build on matching ${targetPlatform}-${targetArch} runner.`
   );
 }
 
 async function main() {
-  const { arch, skipNode } = parseArgs(process.argv.slice(2));
+  const { platform, arch, targetKey, skipNode } = parseArgs(process.argv.slice(2));
   const stageDir = path.join(REPO_ROOT, 'apps/desktop/src-tauri/resources/engine');
 
-  console.log(`[stage-engine] Staging self-contained PrismReview engine (darwin-${arch})...`);
+  console.log(`[stage-engine] Staging self-contained PrismReview engine (${targetKey})...`);
 
   // 1. Ensure shared, engine, and fixtures are built
   run('pnpm', ['--filter', '@prism/shared', 'build']);
@@ -242,17 +320,16 @@ async function main() {
 
   run('pnpm', ['--filter', '@prism/engine', 'deploy', '--prod', '--legacy', stageDir]);
 
-  // 3. Copy compiled dist/ (deploy skips gitignored dist/ unless included in package files)
+  // 3. Copy compiled dist/ (deploy skips gitignored dist/)
   fs.cpSync(path.join(REPO_ROOT, 'packages/engine/dist'), path.join(stageDir, 'dist'), {
     recursive: true
   });
 
-  // Remove src/ and test artifacts if copied by deploy
   for (const unwanted of ['src', 'tsconfig.json', 'vitest.config.ts']) {
     fs.rmSync(path.join(stageDir, unwanted), { recursive: true, force: true });
   }
 
-  // 4. Dereference workspace/pnpm symlinks & ensure @prism/shared dist is present
+  // 4. Dereference pnpm symlinks & ensure @prism/shared dist is present
   const nmDir = path.join(stageDir, 'node_modules');
   dereferenceNodeModules(nmDir);
 
@@ -266,15 +343,19 @@ async function main() {
     recursive: true
   });
 
-  pruneStagedNodeModules(nmDir, arch);
-  ensureTargetNativeAstGrep(stageDir, arch);
+  pruneStagedNodeModules(nmDir, platform, arch);
+  ensureTargetNativeAstGrep(stageDir, platform, arch);
 
-  // 5. Bundle @prism/fixtures dist so "Mở PR mẫu" works 100% standalone on fresh Macs
+  // 5. Bundle @prism/fixtures dist so "Mở PR mẫu" works 100% standalone
   const fixturesTarget = path.join(stageDir, 'fixtures-pkg');
   fs.mkdirSync(fixturesTarget, { recursive: true });
   fs.writeFileSync(
     path.join(fixturesTarget, 'package.json'),
-    JSON.stringify({ name: '@prism/fixtures', version: '0.1.0', type: 'module', main: './dist/index.js' }, null, 2)
+    JSON.stringify(
+      { name: '@prism/fixtures', version: '0.1.0', type: 'module', main: './dist/index.js' },
+      null,
+      2
+    )
   );
   fs.cpSync(
     path.join(REPO_ROOT, 'packages/fixtures/dist'),
@@ -284,14 +365,18 @@ async function main() {
 
   // 6. Bundle official Node 22 LTS runtime binary
   let bundledNodeVersion = null;
+  let bundledNodeBin = null;
   if (!skipNode) {
-    const nodeSrc = await ensureNodeBinary(arch);
+    const { nodeSrc, outBinName } = await ensureNodeBinary(targetKey);
     const binDir = path.join(stageDir, 'bin');
     fs.mkdirSync(binDir, { recursive: true });
-    const nodeDst = path.join(binDir, 'node');
+    const nodeDst = path.join(binDir, outBinName);
     fs.copyFileSync(nodeSrc, nodeDst);
-    fs.chmodSync(nodeDst, 0o755);
+    if (process.platform !== 'win32' && outBinName === 'node') {
+      fs.chmodSync(nodeDst, 0o755);
+    }
     bundledNodeVersion = NODE_VERSION;
+    bundledNodeBin = `bin/${outBinName}`;
   }
 
   // 7. Write bundle manifest for diagnostics & verification
@@ -303,8 +388,10 @@ async function main() {
     JSON.stringify(
       {
         version: enginePkg.version,
+        platform,
         arch,
         nodeVersion: bundledNodeVersion,
+        nodeBin: bundledNodeBin,
         stagedAt: new Date().toISOString()
       },
       null,

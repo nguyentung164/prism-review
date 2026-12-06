@@ -1,4 +1,4 @@
-name: Release macOS (Signed & Notarized DMG)
+name: Release (macOS, Windows & Linux)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag override for manual draft builds (e.g. v0.1.0)'
+        description: 'Release tag override for manual draft builds (e.g. v0.2.0)'
         required: false
         default: ''
 
@@ -15,24 +15,56 @@ permissions:
   contents: write
 
 jobs:
-  release-macos:
-    name: Build macOS (${{ matrix.arch }})
+  release:
+    name: Build ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
+          - label: macOS Apple Silicon (arm64)
+            runner: macos-15
+            platform: darwin
             arch: arm64
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - label: macOS Intel (x64)
+            runner: macos-15-intel
+            platform: darwin
             arch: x64
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+          - label: Windows (x64)
+            runner: windows-latest
+            platform: win32
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+          - label: Linux (x64)
+            runner: ubuntu-22.04
+            platform: linux
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system libraries
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev \
+            libfuse2
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -54,18 +86,23 @@ jobs:
           workspaces: apps/desktop/src-tauri -> target
 
       - name: Install dependencies
+        shell: bash
         run: pnpm install --frozen-lockfile
 
       - name: Run workspace verification (build, typecheck & unit tests)
+        shell: bash
         run: |
           pnpm build
           pnpm typecheck
           pnpm test
 
-      - name: Stage self-contained Engine + Node 22 LTS (${{ matrix.arch }})
-        run: node scripts/stage-engine-bundle.mjs --arch ${{ matrix.arch }}
+      - name: Stage self-contained Engine + Node 22 LTS (${{ matrix.platform }}-${{ matrix.arch }})
+        shell: bash
+        run: node scripts/stage-engine-bundle.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
 
-      - name: Pre-sign bundled Node 22 & native addons (when Apple Developer ID is configured)
+      - name: Pre-sign bundled macOS Node 22 & native addons
+        if: matrix.platform == 'darwin'
+        shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -90,12 +127,13 @@ jobs:
 
           bash scripts/sign-bundled-binaries.sh
 
-          # Clean up temporary presign keychain so tauri-action manages its own cleanly
           security delete-keychain "$KEYCHAIN_PATH" || true
           rm -f "$CERT_PATH"
 
-      - name: Write App Store Connect API private key file for Notarization
+      - name: Write App Store Connect API private key file for macOS Notarization
+        if: matrix.platform == 'darwin'
         id: apple_key
+        shell: bash
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
@@ -112,35 +150,31 @@ jobs:
 
       - name: Prepare Tauri release configuration overlay
         id: release_cfg
+        shell: bash
         env:
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
-          OVERLAY_PATH="${RUNNER_TEMP}/tauri.ci.override.json"
-          if [ -n "${TAURI_UPDATER_PUBKEY:-}" ] && [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-            node -e '
-              const fs = require("node:fs");
-              const cfg = {
-                bundle: { createUpdaterArtifacts: true },
-                plugins: {
-                  updater: {
-                    pubkey: process.env.TAURI_UPDATER_PUBKEY
-                  }
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const overlayPath = path.join(process.env.RUNNER_TEMP, "tauri.ci.override.json");
+            const hasUpdater = Boolean(process.env.TAURI_UPDATER_PUBKEY && process.env.TAURI_SIGNING_PRIVATE_KEY);
+            const cfg = hasUpdater
+              ? {
+                  bundle: { createUpdaterArtifacts: true },
+                  plugins: { updater: { pubkey: process.env.TAURI_UPDATER_PUBKEY } }
                 }
-              };
-              fs.writeFileSync(process.argv[1], JSON.stringify(cfg, null, 2));
-            ' "$OVERLAY_PATH"
-            echo "include_updater=true" >> "$GITHUB_OUTPUT"
-          else
-            echo '{"bundle":{"createUpdaterArtifacts":false}}' > "$OVERLAY_PATH"
-            echo "include_updater=false" >> "$GITHUB_OUTPUT"
-          fi
-          echo "overlay_path=$OVERLAY_PATH" >> "$GITHUB_OUTPUT"
+              : { bundle: { createUpdaterArtifacts: false } };
+            fs.writeFileSync(overlayPath, JSON.stringify(cfg, null, 2));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `include_updater=${hasUpdater}\noverlay_path=${overlayPath}\n`);
+          '
 
       - name: Build, Sign, Notarize & Upload Draft GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -154,31 +188,55 @@ jobs:
           tagName: ${{ inputs.tag || 'v__VERSION__' }}
           releaseName: 'PrismReview v__VERSION__'
           releaseBody: |
-            ## PrismReview v__VERSION__ (macOS)
+            ## PrismReview v__VERSION__ (macOS, Windows & Linux)
 
-            - **Apple Silicon (M1/M2/M3/M4)**: Tải file `*_aarch64.dmg`
-            - **Intel Mac**: Tải file `*_x64.dmg`
+            - **macOS Apple Silicon (M1/M2/M3/M4)**: Tải `*_aarch64.dmg` *(đã ký Apple Developer ID & Notarized)*
+            - **macOS Intel**: Tải `*_x64.dmg` *(đã ký Apple Developer ID & Notarized)*
+            - **Windows (x64)**: Tải `*_x64-setup.exe` (NSIS) hoặc `*_x64_en-US.msi`
+            - **Linux (x64)**: Tải `*_amd64.AppImage` hoặc `*_amd64.deb`
 
-            Ứng dụng đã đóng gói sẵn Node.js 22 LTS + `@prism/engine` nội bộ (không cần cài đặt Node.js ngoài), tự host font offline (`Inter` & `JetBrains Mono`), và bảo vệ API cục bộ bằng token theo từng phiên.
+            Tất cả bộ cài đều đã đóng gói sẵn **Node.js 22 LTS + `@prism/engine` nội bộ** (không cần cài Node.js ngoài), tự host font offline (`Inter` & `JetBrains Mono`), và bảo vệ API cục bộ bằng token ngẫu nhiên 256-bit theo từng phiên.
 
             Xem chi tiết thay đổi tại `CHANGELOG.md`.
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: ${{ steps.release_cfg.outputs.include_updater == 'true' }}
-          args: --target ${{ matrix.target }} --config ${{ steps.release_cfg.outputs.overlay_path }}
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config ${{ steps.release_cfg.outputs.overlay_path }}
 
       - name: Run Clean-Room Standalone Bundle Verification
+        shell: bash
         run: |
-          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/PrismReview.app"
-          node scripts/verify-standalone-bundle.mjs --app "$APP_PATH"
-
-      - name: Print DMG SHA-256 Checksums
-        run: |
-          DMG_DIR="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg"
-          if [ -d "$DMG_DIR" ]; then
-            shasum -a 256 "$DMG_DIR"/*.dmg
+          if [ "${{ matrix.platform }}" = "darwin" ]; then
+            APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/PrismReview.app"
+            node scripts/verify-standalone-bundle.mjs --app "$APP_PATH"
+          else
+            node scripts/verify-standalone-bundle.mjs --engine-dir "apps/desktop/src-tauri/resources/engine"
           fi
 
+      - name: Print Release Artifact SHA-256 Checksums
+        shell: bash
+        run: |
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const bundleRoot = path.join("apps/desktop/src-tauri/target", process.argv[1], "release/bundle");
+            if (!fs.existsSync(bundleRoot)) process.exit(0);
+            const exts = [".dmg", ".exe", ".msi", ".AppImage", ".deb"];
+            function walk(dir) {
+              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, e.name);
+                if (e.isDirectory()) walk(full);
+                else if (exts.some((ext) => e.name.endsWith(ext))) {
+                  const hash = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+                  console.log(`${hash}  ${e.name}`);
+                }
+              }
+            }
+            walk(bundleRoot);
+          ' "${{ matrix.target }}"
+
       - name: Cleanup temporary API key file
-        if: always()
+        if: always() && matrix.platform == 'darwin'
+        shell: bash
         run: rm -rf "${RUNNER_TEMP}/private_keys"

@@ -144,7 +144,9 @@ export async function runCodexStructured<T>(
       const child = spawn('codex', args, {
         cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: process.env
+        env: process.env,
+        windowsHide: true,
+        shell: process.platform === 'win32'
       });
 
       let stdoutBuf = '';

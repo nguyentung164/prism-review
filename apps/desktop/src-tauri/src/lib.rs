@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, RunEvent};
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const ENGINE_HOST: &str = "127.0.0.1";
 const ENGINE_PORT: u16 = 47891;
@@ -43,16 +49,21 @@ struct AutopilotPollerState {
     poll_in_flight: Arc<AtomicBool>,
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
 fn generate_engine_token() -> String {
     let mut bytes = [0u8; 32];
-    if let Ok(mut f) = File::open("/dev/urandom") {
-        if f.read_exact(&mut bytes).is_ok() {
-            let mut out = String::with_capacity(64);
-            for b in bytes {
-                out.push_str(&format!("{:02x}", b));
-            }
-            return out;
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        let mut out = String::with_capacity(64);
+        for b in bytes {
+            out.push_str(&format!("{:02x}", b));
         }
+        return out;
     }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -62,11 +73,40 @@ fn generate_engine_token() -> String {
 }
 
 fn engine_log_path() -> PathBuf {
-    if let Ok(home) = env::var("HOME") {
-        PathBuf::from(home).join("Library/Logs/PrismReview/engine.log")
-    } else {
-        env::temp_dir().join("prismreview-engine.log")
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = user_home_dir() {
+            return home.join("Library/Logs/PrismReview/engine.log");
+        }
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data);
+            if !base.as_os_str().is_empty() {
+                return base.join("PrismReview").join("logs").join("engine.log");
+            }
+        }
+        if let Some(home) = user_home_dir() {
+            return home.join(".prismreview").join("logs").join("engine.log");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg_state) = env::var_os("XDG_STATE_HOME") {
+            let base = PathBuf::from(xdg_state);
+            if !base.as_os_str().is_empty() {
+                return base.join("prismreview").join("engine.log");
+            }
+        }
+        if let Some(home) = user_home_dir() {
+            return home.join(".local/state/prismreview/engine.log");
+        }
+    }
+
+    env::temp_dir().join("prismreview-engine.log")
 }
 
 fn open_engine_log_file() -> Option<File> {
@@ -163,13 +203,18 @@ fn apply_tray_badge(app: &tauri::AppHandle, summary: &str, badge: u32) -> Result
     tray.set_tooltip(Some(tooltip))
         .map_err(|err| format!("Failed to update tray tooltip: {}", err))?;
 
-    let title = if badge > 0 {
-        format!(" {}", badge)
-    } else {
-        String::new()
-    };
-    tray.set_title(Some(title.as_str()))
-        .map_err(|err| format!("Failed to update tray title: {}", err))?;
+    #[cfg(target_os = "macos")]
+    {
+        let title = if badge > 0 {
+            format!(" {}", badge)
+        } else {
+            String::new()
+        };
+        tray.set_title(Some(title.as_str()))
+            .map_err(|err| format!("Failed to update tray title: {}", err))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = badge;
     Ok(())
 }
 
@@ -619,6 +664,7 @@ fn is_engine_reachable() -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
+#[cfg(unix)]
 fn parse_semver_tuple(dir_name: &str) -> (u64, u64, u64) {
     let stripped = dir_name
         .trim()
@@ -641,6 +687,7 @@ fn parse_semver_tuple(dir_name: &str) -> (u64, u64, u64) {
     (major, minor, patch)
 }
 
+#[cfg(unix)]
 fn collect_semver_node_bins(roots: &[(PathBuf, &str)]) -> Vec<PathBuf> {
     let mut candidates: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
     for (root, suffix) in roots {
@@ -663,73 +710,127 @@ fn collect_semver_node_bins(roots: &[(PathBuf, &str)]) -> Vec<PathBuf> {
     candidates.into_iter().map(|(_, p)| p).collect()
 }
 
-fn build_enriched_path() -> String {
-    let mut entries: Vec<String> = Vec::new();
+fn build_enriched_path() -> OsString {
+    let mut entries: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    let mut push_unique = |dir: String| {
-        if !dir.is_empty() && seen.insert(dir.clone()) {
+    let mut push_unique = |dir: PathBuf| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let key = if cfg!(windows) {
+            dir.to_string_lossy().to_ascii_lowercase()
+        } else {
+            dir.to_string_lossy().to_string()
+        };
+        if seen.insert(key) {
             entries.push(dir);
         }
     };
 
     // Preserve current PATH first (includes active fnm/nvm/volta shims when launched from shell)
-    if let Ok(existing) = env::var("PATH") {
-        for part in existing.split(':') {
-            push_unique(part.to_string());
+    if let Some(existing) = env::var_os("PATH") {
+        for part in env::split_paths(&existing) {
+            push_unique(part);
         }
     }
 
-    // Standard macOS CLI locations so gh, claude, codex, node, pnpm are found from Finder/Spotlight
-    if let Ok(home) = env::var("HOME") {
-        push_unique(format!("{}/.local/bin", home));
-        push_unique(format!("{}/.volta/bin", home));
-        push_unique(format!("{}/.fnm/aliases/default/bin", home));
-        push_unique(format!("{}/.fnm/current/bin", home));
-        push_unique(format!("{}/Library/Application Support/fnm/aliases/default/bin", home));
-        push_unique(format!("{}/.local/share/fnm/aliases/default/bin", home));
-        push_unique(format!("{}/.nvm/current/bin", home));
-        push_unique(format!("{}/.cargo/bin", home));
-        push_unique(format!("{}/Library/pnpm", home));
+    #[cfg(unix)]
+    {
+        if let Some(home_path) = user_home_dir() {
+            push_unique(home_path.join(".local/bin"));
+            push_unique(home_path.join(".volta/bin"));
+            push_unique(home_path.join(".fnm/aliases/default/bin"));
+            push_unique(home_path.join(".fnm/current/bin"));
+            push_unique(home_path.join("Library/Application Support/fnm/aliases/default/bin"));
+            push_unique(home_path.join(".local/share/fnm/aliases/default/bin"));
+            push_unique(home_path.join(".nvm/current/bin"));
+            push_unique(home_path.join(".cargo/bin"));
+            push_unique(home_path.join("Library/pnpm"));
+            push_unique(home_path.join(".local/share/pnpm"));
 
-        // Discover newest installed fnm / nvm node versions sorted numerically by SemVer (e.g. v22 > v9)
-        let home_path = PathBuf::from(&home);
-        let version_roots = vec![
-            (home_path.join(".fnm/node-versions"), "installation/bin"),
-            (
-                home_path.join("Library/Application Support/fnm/node-versions"),
-                "installation/bin",
-            ),
-            (
-                home_path.join(".local/share/fnm/node-versions"),
-                "installation/bin",
-            ),
-            (home_path.join(".nvm/versions/node"), "bin"),
-        ];
-        for bin_dir in collect_semver_node_bins(&version_roots) {
-            push_unique(bin_dir.to_string_lossy().to_string());
+            // Discover newest installed fnm / nvm node versions sorted numerically by SemVer (e.g. v22 > v9)
+            let version_roots = vec![
+                (home_path.join(".fnm/node-versions"), "installation/bin"),
+                (
+                    home_path.join("Library/Application Support/fnm/node-versions"),
+                    "installation/bin",
+                ),
+                (
+                    home_path.join(".local/share/fnm/node-versions"),
+                    "installation/bin",
+                ),
+                (home_path.join(".nvm/versions/node"), "bin"),
+            ];
+            for bin_dir in collect_semver_node_bins(&version_roots) {
+                push_unique(bin_dir);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            push_unique(PathBuf::from("/opt/homebrew/bin"));
+            push_unique(PathBuf::from("/opt/homebrew/sbin"));
+        }
+        push_unique(PathBuf::from("/usr/local/bin"));
+        push_unique(PathBuf::from("/usr/bin"));
+        push_unique(PathBuf::from("/bin"));
+        push_unique(PathBuf::from("/usr/sbin"));
+        push_unique(PathBuf::from("/sbin"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(home_path) = user_home_dir() {
+            push_unique(home_path.join(".volta").join("bin"));
+            push_unique(home_path.join(".cargo").join("bin"));
+            push_unique(home_path.join(".local").join("bin"));
+        }
+        if let Some(app_data) = env::var_os("APPDATA") {
+            let p = PathBuf::from(app_data);
+            push_unique(p.join("npm"));
+        }
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local_app_data);
+            push_unique(p.join("pnpm"));
+            push_unique(p.join("Programs").join("Git").join("cmd"));
+            push_unique(p.join("Programs").join("Microsoft VS Code").join("bin"));
+        }
+        if let Some(pf) = env::var_os("ProgramFiles") {
+            let p = PathBuf::from(pf);
+            push_unique(p.join("Git").join("cmd"));
+            push_unique(p.join("GitHub CLI"));
+            push_unique(p.join("nodejs"));
         }
     }
 
-    push_unique("/opt/homebrew/bin".to_string());
-    push_unique("/opt/homebrew/sbin".to_string());
-    push_unique("/usr/local/bin".to_string());
-    push_unique("/usr/bin".to_string());
-    push_unique("/bin".to_string());
-    push_unique("/usr/sbin".to_string());
-    push_unique("/sbin".to_string());
-
-    entries.join(":")
+    env::join_paths(entries).unwrap_or_else(|_| env::var_os("PATH").unwrap_or_default())
 }
 
-fn resolve_executable(bin_name: &str, enriched_path: &str) -> String {
-    for dir in enriched_path.split(':') {
-        let candidate = Path::new(dir).join(bin_name);
-        if candidate.is_file() {
-            return candidate.to_string_lossy().to_string();
+fn resolve_executable(bin_name: &str, enriched_path: &OsString) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let suffixes = [".exe", ".cmd", ".bat", ""];
+    #[cfg(not(target_os = "windows"))]
+    let suffixes = [""];
+
+    for dir in env::split_paths(enriched_path) {
+        for suffix in suffixes {
+            let candidate = dir.join(format!("{}{}", bin_name, suffix));
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
-    bin_name.to_string()
+    PathBuf::from(bin_name)
+}
+
+fn configure_background_command(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
 }
 
 fn find_workspace_root(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
@@ -781,21 +882,22 @@ fn attach_engine_stdio(cmd: &mut Command) {
 fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, String)> {
     let resource_dir = app.path().resource_dir().ok();
     let enriched_path = build_enriched_path();
-    let demo_repo_dir = env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".prismreview/demo-angular-repo"))
-        .unwrap_or_else(|_| env::temp_dir().join("prismreview-demo-angular-repo"));
+    let demo_repo_dir = user_home_dir()
+        .map(|h| h.join(".prismreview").join("demo-angular-repo"))
+        .unwrap_or_else(|| env::temp_dir().join("prismreview-demo-angular-repo"));
 
-    // 1. Prefer self-contained bundled engine inside .app/Contents/Resources/engine
+    // 1. Prefer self-contained bundled engine inside app resources/engine
     if let Some(ref res_dir) = resource_dir {
         let engine_dir = res_dir.join("engine");
-        let bundled_server = engine_dir.join("dist/server.js");
+        let bundled_server = engine_dir.join("dist").join("server.js");
         if bundled_server.is_file() {
-            let bundled_node = engine_dir.join("bin/node");
+            let bundled_node = if cfg!(windows) {
+                engine_dir.join("bin").join("node.exe")
+            } else {
+                engine_dir.join("bin").join("node")
+            };
             let (node_bin, source_label) = if bundled_node.is_file() {
-                (
-                    bundled_node.to_string_lossy().to_string(),
-                    "bundled-node-22".to_string(),
-                )
+                (bundled_node, "bundled-node-22".to_string())
             } else {
                 (
                     resolve_executable("node", &enriched_path),
@@ -813,6 +915,7 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
                 .env("PRISM_DEMO_REPO_DIR", &demo_repo_dir)
                 .env("NODE_NO_WARNINGS", "1")
                 .stdin(Stdio::null());
+            configure_background_command(&mut cmd);
             attach_engine_stdio(&mut cmd);
 
             match cmd.spawn() {
@@ -820,7 +923,8 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
                 Err(err) => {
                     eprintln!(
                         "[PrismReview] Failed to spawn bundled engine ({}): {}",
-                        node_bin, err
+                        node_bin.display(),
+                        err
                     );
                 }
             }
@@ -842,6 +946,7 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
             .env("PRISM_ENGINE_TOKEN", auth_token)
             .env("NODE_NO_WARNINGS", "1")
             .stdin(Stdio::null());
+        configure_background_command(&mut cmd);
         attach_engine_stdio(&mut cmd);
         match cmd.spawn() {
             Ok(child) => return Some((child, "workspace-node".to_string())),
@@ -861,6 +966,7 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
         .env("PORT", ENGINE_PORT.to_string())
         .env("PRISM_ENGINE_TOKEN", auth_token)
         .stdin(Stdio::null());
+    configure_background_command(&mut cmd);
     attach_engine_stdio(&mut cmd);
     match cmd.spawn() {
         Ok(child) => Some((child, "workspace-pnpm".to_string())),

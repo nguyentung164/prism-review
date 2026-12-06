@@ -1,21 +1,25 @@
 #!/usr/bin/env node
 /**
- * Clean-Room ("Máy Trắng") Standalone Bundle Verifier for PrismReview.app
+ * Cross-Platform Clean-Room ("Máy Trắng") Standalone Bundle Verifier
  *
- * Verifies that a built PrismReview.app is 100% self-contained and safe to
- * ship to fresh macOS machines with NO Node.js, NO pnpm, and NO source repo:
- *   1. Validates bundle structure: MacOS binary, bundled Node 22 binary,
- *      dist/server.js, fixtures-pkg/dist/index.js, @ast-grep/napi-darwin-* addon,
- *      ZERO symlinks inside Contents/Resources/engine/, and ZERO Google Fonts URLs.
- *   2. Copies PrismReview.app into an isolated temporary folder completely outside
- *      this git workspace.
- *   3. Boots ONLY the bundled Node runtime with stripped PATH=/usr/bin:/bin,
- *      isolated HOME, isolated PRISM_DB_PATH, isolated PRISM_DEMO_REPO_DIR, and a
- *      crypto-random PRISM_ENGINE_TOKEN.
- *   4. Verifies /api/ping (authRequired: true), 401 without token, 200 with
- *      X-Prism-Token, and runs POST /api/demo/start to completion — proving
- *      @ast-grep/napi, node:sqlite, Angular compiler, and external demo repo
- *      generation all work cleanly without writing inside PrismReview.app!
+ * Verifies that PrismReview's bundled Node 22 LTS + @prism/engine + @prism/fixtures
+ * runs 100% standalone on fresh macOS, Windows, and Linux machines with NO system
+ * Node.js, NO pnpm, and NO source repo:
+ *   1. Validates bundle structure: bundled Node 22 binary (`bin/node` or `bin/node.exe`),
+ *      `dist/server.js`, `fixtures-pkg/dist/index.js`, matching `@ast-grep/napi-*`
+ *      native addon, ZERO symlinks inside `engine/`, and ZERO Google Fonts URLs.
+ *   2. Copies the app bundle (macOS `.app`) or standalone engine dir (Windows/Linux)
+ *      into an isolated temporary folder completely outside this git workspace.
+ *   3. Boots ONLY the bundled Node runtime with stripped PATH (no Node in PATH),
+ *      isolated HOME/USERPROFILE, PRISM_DB_PATH, PRISM_DEMO_REPO_DIR, and 256-bit
+ *      PRISM_ENGINE_TOKEN.
+ *   4. Verifies `/api/ping` (`authRequired: true`), `401` without token, `200` with
+ *      `X-Prism-Token`, and runs `POST /api/runs/demo` to completion — proving
+ *      `@ast-grep/napi`, `node:sqlite`, Angular compiler, and external demo repo
+ *      generation all work cleanly without mutating the app bundle!
+ *
+ * Usage:
+ *   node scripts/verify-standalone-bundle.mjs [--app <PrismReview.app>] [--engine-dir <dir>]
  */
 
 import { spawn } from 'node:child_process';
@@ -32,17 +36,27 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 function parseArgs(argv) {
-  let appPath = path.join(
-    REPO_ROOT,
-    'apps/desktop/src-tauri/target/release/bundle/macos/PrismReview.app'
-  );
+  let appPath = null;
+  let engineDir = null;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--app' && argv[i + 1]) {
-      appPath = path.resolve(argv[i + 1]);
-      i += 1;
+      appPath = path.resolve(argv[++i]);
+    } else if (argv[i] === '--engine-dir' && argv[i + 1]) {
+      engineDir = path.resolve(argv[++i]);
     }
   }
-  return { appPath };
+
+  if (!appPath && !engineDir) {
+    if (process.platform === 'darwin') {
+      appPath = path.join(
+        REPO_ROOT,
+        'apps/desktop/src-tauri/target/release/bundle/macos/PrismReview.app'
+      );
+    } else {
+      engineDir = path.join(REPO_ROOT, 'apps/desktop/src-tauri/resources/engine');
+    }
+  }
+  return { appPath, engineDir };
 }
 
 function log(msg) {
@@ -79,33 +93,63 @@ async function countSymlinks(dir) {
   return count;
 }
 
+function buildMinimalCleanRoomPath() {
+  if (process.platform === 'win32') {
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const candidates = [
+      path.join(sysRoot, 'System32'),
+      sysRoot,
+      'C:\\Program Files\\Git\\cmd',
+      'C:\\Program Files\\Git\\usr\\bin',
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Git', 'cmd')
+    ].filter((p) => p && fs.existsSync(p));
+    return candidates.join(';');
+  }
+  return '/usr/bin:/bin';
+}
+
 async function main() {
-  const { appPath } = parseArgs(process.argv.slice(2));
-  log(`Inspecting app bundle: ${appPath}`);
+  const { appPath, engineDir: explicitEngineDir } = parseArgs(process.argv.slice(2));
+  const isWin = process.platform === 'win32';
+  const nodeBinName = isWin ? 'node.exe' : 'node';
 
-  assert(fs.existsSync(appPath), `App bundle not found at ${appPath}`);
+  const sourceEngineDir = appPath
+    ? path.join(appPath, 'Contents/Resources/engine')
+    : explicitEngineDir;
 
-  const macosBin = path.join(appPath, 'Contents/MacOS/prism-review');
-  const engineDir = path.join(appPath, 'Contents/Resources/engine');
-  const bundledNode = path.join(engineDir, 'bin/node');
-  const serverEntry = path.join(engineDir, 'dist/server.js');
-  const fixturesEntry = path.join(engineDir, 'fixtures-pkg/dist/index.js');
-  const astGrepScopeDir = path.join(engineDir, 'node_modules/@ast-grep');
+  if (appPath) {
+    log(`Inspecting macOS app bundle: ${appPath}`);
+    assert(fs.existsSync(appPath), `App bundle not found at ${appPath}`);
+    const macosBin = path.join(appPath, 'Contents/MacOS/prism-review');
+    assert(fs.existsSync(macosBin), `Missing main executable: ${macosBin}`);
+  } else {
+    log(`Inspecting standalone engine bundle (${process.platform}-${process.arch}): ${sourceEngineDir}`);
+  }
 
-  assert(fs.existsSync(macosBin), `Missing main executable: ${macosBin}`);
+  assert(sourceEngineDir && fs.existsSync(sourceEngineDir), `Engine dir not found: ${sourceEngineDir}`);
+
+  const bundledNode = path.join(sourceEngineDir, 'bin', nodeBinName);
+  const serverEntry = path.join(sourceEngineDir, 'dist', 'server.js');
+  const fixturesEntry = path.join(sourceEngineDir, 'fixtures-pkg', 'dist', 'index.js');
+  const astGrepScopeDir = path.join(sourceEngineDir, 'node_modules', '@ast-grep');
+
   assert(fs.existsSync(bundledNode), `Missing bundled Node binary: ${bundledNode}`);
   assert(fs.existsSync(serverEntry), `Missing bundled engine server: ${serverEntry}`);
   assert(fs.existsSync(fixturesEntry), `Missing bundled fixtures module: ${fixturesEntry}`);
   assert(fs.existsSync(astGrepScopeDir), `Missing @ast-grep in bundled node_modules`);
 
   const astGrepEntries = await fsp.readdir(astGrepScopeDir);
-  const darwinAddon = astGrepEntries.find((name) => name.startsWith('napi-darwin-'));
-  assert(Boolean(darwinAddon), `Missing macOS @ast-grep native addon in ${astGrepScopeDir}`);
-  log(`Verified native AST addon: @ast-grep/${darwinAddon}`);
+  const nativePrefix = `napi-${process.platform}-`;
+  const matchingAddon = astGrepEntries.find((name) => name.startsWith(nativePrefix));
+  assert(
+    Boolean(matchingAddon),
+    `Missing native @ast-grep/${nativePrefix}* addon in ${astGrepScopeDir} (found: ${astGrepEntries.join(', ')})`
+  );
+  log(`Verified native AST addon: @ast-grep/${matchingAddon}`);
 
-  const symlinkCount = await countSymlinks(engineDir);
-  assert(symlinkCount === 0, `Found ${symlinkCount} symlink(s) inside Contents/Resources/engine`);
-  log('Verified 0 symlinks inside Contents/Resources/engine.');
+  const symlinkCount = await countSymlinks(sourceEngineDir);
+  assert(symlinkCount === 0, `Found ${symlinkCount} symlink(s) inside engine bundle`);
+  log('Verified 0 symlinks inside engine bundle.');
 
   const builtIndexHtml = path.join(REPO_ROOT, 'apps/desktop/dist/index.html');
   if (fs.existsSync(builtIndexHtml)) {
@@ -115,12 +159,11 @@ async function main() {
     log('Verified built index.html has zero CDN fonts and zero inline scripts.');
   }
 
-  // Clean-room copy outside workspace
+  // Clean-room copy completely outside the git workspace
   const cleanRoom = await fsp.mkdtemp(path.join(os.tmpdir(), 'prism-cleanroom-'));
-  const copiedApp = path.join(cleanRoom, 'PrismReview.app');
   const fakeHome = path.join(cleanRoom, 'home');
-  const dbPath = path.join(fakeHome, 'Library/Application Support/PrismReview/prism.db');
-  const demoRepoDir = path.join(fakeHome, '.prismreview/demo-angular-repo');
+  const dbPath = path.join(fakeHome, 'prism-data', 'prism.db');
+  const demoRepoDir = path.join(fakeHome, '.prismreview', 'demo-angular-repo');
   const token = crypto.randomBytes(32).toString('hex');
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -128,28 +171,47 @@ async function main() {
   let child = null;
 
   try {
-    log(`Copying PrismReview.app to clean-room ${copiedApp}...`);
     await fsp.mkdir(fakeHome, { recursive: true });
-    await fsp.cp(appPath, copiedApp, { recursive: true });
+    let cleanEngineDir;
+    if (appPath) {
+      const copiedApp = path.join(cleanRoom, 'PrismReview.app');
+      log(`Copying PrismReview.app to clean-room ${copiedApp}...`);
+      await fsp.cp(appPath, copiedApp, { recursive: true });
+      cleanEngineDir = path.join(copiedApp, 'Contents/Resources/engine');
+    } else {
+      cleanEngineDir = path.join(cleanRoom, 'engine');
+      log(`Copying standalone engine to clean-room ${cleanEngineDir}...`);
+      await fsp.cp(sourceEngineDir, cleanEngineDir, { recursive: true });
+    }
 
-    const cleanNode = path.join(copiedApp, 'Contents/Resources/engine/bin/node');
-    const cleanServer = path.join(copiedApp, 'Contents/Resources/engine/dist/server.js');
-    const cleanEngineDir = path.join(copiedApp, 'Contents/Resources/engine');
+    const cleanNode = path.join(cleanEngineDir, 'bin', nodeBinName);
+    const cleanServer = path.join(cleanEngineDir, 'dist', 'server.js');
+    const strippedPath = buildMinimalCleanRoomPath();
 
-    log(`Booting bundled Node 22 engine with stripped PATH=/usr/bin:/bin on ${baseUrl}...`);
+    log(`Booting bundled Node 22 engine with stripped PATH (${strippedPath}) on ${baseUrl}...`);
+    const cleanEnv = {
+      PATH: strippedPath,
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      LOCALAPPDATA: path.join(fakeHome, 'AppData', 'Local'),
+      APPDATA: path.join(fakeHome, 'AppData', 'Roaming'),
+      TMPDIR: cleanRoom,
+      TEMP: cleanRoom,
+      TMP: cleanRoom,
+      ...(isWin && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      ...(isWin && process.env.ComSpec ? { ComSpec: process.env.ComSpec } : {}),
+      NODE_NO_WARNINGS: '1',
+      PRISM_PORT: String(port),
+      PRISM_DB_PATH: dbPath,
+      PRISM_DEMO_REPO_DIR: demoRepoDir,
+      PRISM_ENGINE_TOKEN: token
+    };
+
     child = spawn(cleanNode, [cleanServer], {
       cwd: cleanEngineDir,
-      env: {
-        PATH: '/usr/bin:/bin',
-        HOME: fakeHome,
-        TMPDIR: cleanRoom,
-        NODE_NO_WARNINGS: '1',
-        PRISM_PORT: String(port),
-        PRISM_DB_PATH: dbPath,
-        PRISM_DEMO_REPO_DIR: demoRepoDir,
-        PRISM_ENGINE_TOKEN: token
-      },
-      stdio: ['ignore', 'pipe', 'pipe']
+      env: cleanEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
     });
 
     let stdoutBuf = '';
@@ -165,7 +227,7 @@ async function main() {
       childExit = { code, signal };
     });
 
-    const pingDeadline = Date.now() + 20000;
+    const pingDeadline = Date.now() + 25000;
     let ping = null;
     while (Date.now() < pingDeadline) {
       if (childExit) {
@@ -189,6 +251,7 @@ async function main() {
         `Timed out waiting for bundled engine at ${baseUrl}/api/ping\nstdout: ${stdoutBuf.trim()}\nstderr: ${stderrBuf.trim()}`
       );
     }
+
     assert(ping.ok === true, 'Expected /api/ping ok=true');
     assert(ping.authRequired === true, 'Expected /api/ping authRequired=true');
     log('Clean-room bundled engine booted and enforced token auth.');
@@ -203,7 +266,7 @@ async function main() {
     });
     assert(authRes.status === 200, `Expected 200 with valid token, got ${authRes.status}`);
 
-    // Verify full Demo PR scan (exercises fixtures copy outside .app, git, @ast-grep/napi, Angular compiler, SQLite)
+    // Verify full Demo PR scan
     log('Running clean-room POST /api/runs/demo full scan...');
     const startRes = await fetch(`${baseUrl}/api/runs/demo`, {
       method: 'POST',
@@ -219,9 +282,8 @@ async function main() {
     const started = await startRes.json();
     assert(typeof started.runId === 'string' && started.runId.length > 0, 'Missing runId');
 
-    // Poll until completed
     let run = null;
-    const scanDeadline = Date.now() + 45000;
+    const scanDeadline = Date.now() + 60000;
     while (Date.now() < scanDeadline) {
       const r = await fetch(`${baseUrl}/api/runs/${encodeURIComponent(started.runId)}`, {
         headers: { 'X-Prism-Token': token }
@@ -234,24 +296,27 @@ async function main() {
       await new Promise((res) => setTimeout(res, 300));
     }
 
-    assert(run && run.status === 'completed', `Expected completed demo scan, got ${run?.status} (${run?.error ?? stderrBuf})`);
+    assert(
+      run && run.status === 'completed',
+      `Expected completed demo scan, got ${run?.status} (${run?.error ?? stderrBuf})`
+    );
     assert(Array.isArray(run.units) && run.units.length > 0, 'Expected demo run to produce Angular units');
     assert(Array.isArray(run.findings) && run.findings.length > 0, 'Expected demo run to produce findings');
 
-    // Confirm demo repo was written to fakeHome, NOT inside copiedApp
     assert(fs.existsSync(demoRepoDir), `Expected demo repo at isolated ${demoRepoDir}`);
     assert(
-      !fs.existsSync(path.join(copiedApp, 'Contents/Resources/engine/fixtures-pkg/demo-angular-repo')),
-      'Demo repo leaked inside .app bundle!'
+      !fs.existsSync(path.join(cleanEngineDir, 'fixtures-pkg', 'demo-angular-repo')),
+      'Demo repo leaked inside engine bundle!'
     );
 
     log(
-      `CLEAN-ROOM VERIFICATION PASSED! (${run.units.length} units, ${run.findings.length} findings, isolated demo repo & SQLite verified, .app untouched).`
+      `CLEAN-ROOM VERIFICATION PASSED (${process.platform}-${process.arch})! (${run.units.length} units, ${run.findings.length} findings, isolated demo repo & SQLite verified).`
     );
   } finally {
     if (child && !child.killed) {
       child.kill('SIGTERM');
     }
+    await new Promise((r) => setTimeout(r, 400));
     await fsp.rm(cleanRoom, { recursive: true, force: true }).catch(() => {});
   }
 }

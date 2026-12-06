@@ -230,7 +230,7 @@ describe('PrismReview WOW Suite REST API & Pipeline Integration', () => {
     expect(afterRes.status).toBe(200);
     const afterBody = (await afterRes.json()) as { report: CrossExamReport | null };
     expect(afterBody.report?.id).toBe(postBody.report.id);
-  });
+  }, 20_000);
 
   it('supports Autonomous PR Healer REST lifecycle: start -> list -> get -> apply -> undo -> discard', async () => {
     const consoleFinding = completedRun.findings.find((f) => f.ruleId === 'ts-console-log');

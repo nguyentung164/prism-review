@@ -1010,6 +1010,7 @@ fn apply_borderless_window_style(app: &tauri::App) {
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
     if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_shadow(true);
         if let Ok(hwnd) = window.hwnd() {
             let raw_hwnd = hwnd.0 as isize;
             unsafe {

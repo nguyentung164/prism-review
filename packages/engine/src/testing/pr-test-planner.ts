@@ -833,37 +833,24 @@ function parseObjectRoutes(source: string): RawObjectRoute[] {
   }
 
   const stack: Frame[] = [];
-  let inSingle = false;
-  let inDouble = false;
-  let inTemplate = false;
+  let quote: string | null = null;
 
   for (let i = 0; i < len; i++) {
     const ch = cleaned[i];
-    const prev = i > 0 ? cleaned[i - 1] : '';
 
-    if (inSingle) {
-      if (ch === "'" && prev !== '\\') inSingle = false;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"' && prev !== '\\') inDouble = false;
-      continue;
-    }
-    if (inTemplate) {
-      if (ch === '`' && prev !== '\\') inTemplate = false;
+    if (quote) {
+      if (ch === '\\' && i + 1 < len) {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
       continue;
     }
 
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === '`') {
-      inTemplate = true;
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
       continue;
     }
 
@@ -872,15 +859,13 @@ function parseObjectRoutes(source: string): RawObjectRoute[] {
       const parentPath = parent?.ownPath
         ? joinRawPath(parent.parentPath, parent.ownPath)
         : (parent?.parentPath ?? '');
-      // Peek shallow text for parent path propagation before nested children
-      const previewSlice = cleaned.slice(i, Math.min(len, i + 400));
-      const shallowPathMatch = previewSlice.match(
-        /^\{\s*(?:[^{}]*?)\bpath\s*:\s*['"]([^'"]*)['"]/,
-      );
+      // Scan shallow top-level properties of this object (skipping nested {} blocks)
+      // so properties like `data: { ... }` or `providers: [...]` before `path:` do not hide `ownPath`.
+      const ownPath = extractShallowOwnPath(cleaned, i);
       stack.push({
         start: i,
         parentPath,
-        ownPath: shallowPathMatch?.[1],
+        ownPath,
       });
     } else if (ch === '}' && stack.length > 0) {
       const frame = stack.pop()!;
@@ -937,6 +922,63 @@ function parseObjectRoutes(source: string): RawObjectRoute[] {
   }
 
   return results;
+}
+
+/**
+ * Extracts top-level `path: '...'` from the object literal starting at `openBraceIndex`,
+ * skipping nested `{...}` blocks and properly handling escaped characters inside strings.
+ */
+function extractShallowOwnPath(source: string, openBraceIndex: number): string | undefined {
+  const len = source.length;
+  let braceDepth = 0;
+  let quote: string | null = null;
+  let shallow = '';
+
+  for (let i = openBraceIndex; i < len; i++) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < len) {
+        if (braceDepth === 1) {
+          shallow += ch + source[i + 1];
+        }
+        i++;
+        continue;
+      }
+      if (braceDepth === 1) shallow += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      if (braceDepth === 1) shallow += ch;
+      continue;
+    }
+
+    if (ch === '{') {
+      braceDepth++;
+      if (braceDepth === 1) shallow += '{';
+      else shallow += ' ';
+      continue;
+    }
+
+    if (ch === '}') {
+      if (braceDepth === 1) {
+        shallow += '}';
+        break;
+      }
+      braceDepth = Math.max(0, braceDepth - 1);
+      shallow += ' ';
+      continue;
+    }
+
+    if (braceDepth === 1) {
+      shallow += ch;
+    }
+  }
+
+  const m = shallow.match(/\bpath\s*:\s*['"]([^'"]*)['"]/);
+  return m?.[1];
 }
 
 function stripCommentsPreservingStrings(source: string): string {
@@ -998,12 +1040,17 @@ function maskNestedBraces(objectText: string): string {
 
   for (let i = 0; i < objectText.length; i++) {
     const ch = objectText[i];
-    const prev = i > 0 ? objectText[i - 1] : '';
 
     if (quote) {
+      if (ch === '\\' && i + 1 < objectText.length) {
+        if (braceDepth === 1) out += ch + objectText[i + 1];
+        else out += '  ';
+        i++;
+        continue;
+      }
       if (braceDepth === 1) out += ch;
       else out += ' ';
-      if (ch === quote && prev !== '\\') quote = null;
+      if (ch === quote) quote = null;
       continue;
     }
 
@@ -1226,7 +1273,13 @@ function extractComponentCandidates(
     const findingIds = collectFindingIds(unitFindings, 6);
 
     const interactiveCount = dedupedElements.filter((el) => el.kind !== 'display').length;
-    const hasTestId = dedupedElements.some((el) => el.selector.includes('data-testid'));
+    const hasTestId = dedupedElements.some(
+      (el) =>
+        el.selector.includes('data-testid') ||
+        el.selector.includes('data-test-id') ||
+        el.selector.includes('data-cy') ||
+        el.selector.includes('data-test'),
+    );
     const findingWeight = unitFindings.reduce((acc, f) => acc + SEVERITY_WEIGHT[f.severity], 0);
 
     const score =
@@ -1304,10 +1357,12 @@ function extractInteractiveElementsFromMarkup(
     const attrs = match[2];
     const tagEndIndex = match.index + match[0].length;
 
-    const testId = extractTestIdAttr(attrs);
+    const testIdMatch = extractTestIdAttr(attrs);
     const id = extractStaticAttr(attrs, 'id');
     const ariaLabel = extractStaticAttr(attrs, 'aria-label');
-    const nameAttr = extractStaticAttr(attrs, 'name') ?? extractStaticAttr(attrs, 'formControlName');
+    const formControlNameAttr = extractStaticAttr(attrs, 'formControlName');
+    const nameAttr = extractStaticAttr(attrs, 'name');
+    const fieldNameHint = formControlNameAttr ?? nameAttr;
     const placeholder = extractStaticAttr(attrs, 'placeholder');
     const inputType = extractStaticAttr(attrs, 'type')?.toLowerCase();
     const className = extractPrimaryClassName(attrs);
@@ -1322,8 +1377,8 @@ function extractInteractiveElementsFromMarkup(
         ? extractClosingTagText(markup, tag, tagEndIndex)
         : undefined;
 
-    // 1. data-testid (highest stability)
-    if (testId) {
+    // 1. data-testid / data-test-id / data-cy / data-test (highest stability)
+    if (testIdMatch) {
       const isInput = tag === 'input' || tag === 'textarea' || tag === 'select';
       const isForm = tag === 'form';
       const isClickable =
@@ -1335,9 +1390,15 @@ function extractInteractiveElementsFromMarkup(
           ? 'click'
           : 'assert';
 
+      const selector = `[${testIdMatch.attr}="${escapeCssAttrValue(testIdMatch.value)}"]`;
+      const playwrightLocator =
+        testIdMatch.attr === 'data-testid'
+          ? `page.getByTestId('${escapeSingleQuoted(testIdMatch.value)}')`
+          : `page.locator('${escapeSingleQuoted(selector)}')`;
+
       elements.push({
-        selector: `[data-testid="${escapeCssAttrValue(testId)}"]`,
-        playwrightLocator: `page.getByTestId('${escapeSingleQuoted(testId)}')`,
+        selector,
+        playwrightLocator,
         kind: isInput
           ? 'input'
           : isForm
@@ -1350,8 +1411,10 @@ function extractInteractiveElementsFromMarkup(
                   ? 'interactive'
                   : 'display',
         actionHint,
-        label: innerText || ariaLabel || testId,
-        ...(isInput ? { sampleValue: inferSampleInputValue(inputType, nameAttr ?? testId, placeholder) } : {}),
+        label: innerText || ariaLabel || testIdMatch.value,
+        ...(isInput
+          ? { sampleValue: inferSampleInputValue(inputType, fieldNameHint ?? testIdMatch.value, placeholder) }
+          : {}),
         priority: isClickable || isInput ? 100 : 88,
         filePath: entry.file.path,
         unitId: entry.unit.id,
@@ -1373,9 +1436,12 @@ function extractInteractiveElementsFromMarkup(
         selector = `#${id}`;
         playwrightLocator = `page.locator('#${escapeSingleQuoted(id)}')`;
         priority = 85;
+      } else if (formControlNameAttr) {
+        selector = `${tag}[formControlName="${escapeCssAttrValue(formControlNameAttr)}"]`;
+        playwrightLocator = `page.locator('${escapeSingleQuoted(selector)}')`;
+        priority = 78;
       } else if (nameAttr) {
-        const attrKey = attrs.includes('formControlName=') ? 'formControlName' : 'name';
-        selector = `${tag}[${attrKey}="${escapeCssAttrValue(nameAttr)}"]`;
+        selector = `${tag}[name="${escapeCssAttrValue(nameAttr)}"]`;
         playwrightLocator = `page.locator('${escapeSingleQuoted(selector)}')`;
         priority = 78;
       } else if (placeholder) {
@@ -1398,10 +1464,10 @@ function extractInteractiveElementsFromMarkup(
         playwrightLocator,
         kind: 'input',
         actionHint: isCheckable || tag === 'select' ? 'click' : 'fill',
-        label: ariaLabel || placeholder || nameAttr || id || `${inputType ?? tag} input`,
+        label: ariaLabel || placeholder || fieldNameHint || id || `${inputType ?? tag} input`,
         ...(isCheckable || tag === 'select'
           ? {}
-          : { sampleValue: inferSampleInputValue(inputType, nameAttr ?? id, placeholder) }),
+          : { sampleValue: inferSampleInputValue(inputType, fieldNameHint ?? id, placeholder) }),
         priority,
         filePath: entry.file.path,
         unitId: entry.unit.id,
@@ -1573,13 +1639,44 @@ function extractHeadingsFromMarkup(markup: string): string[] {
   return headings;
 }
 
-function extractTestIdAttr(attrs: string): string | undefined {
-  const m =
-    attrs.match(/\bdata-testid\s*=\s*["']([a-zA-Z0-9_.:-]+)["']/) ??
-    attrs.match(/\[attr\.data-testid\]\s*=\s*["']'([a-zA-Z0-9_.:-]+)'["']/) ??
-    attrs.match(/\bdata-test-id\s*=\s*["']([a-zA-Z0-9_.:-]+)["']/) ??
-    attrs.match(/\bdata-cy\s*=\s*["']([a-zA-Z0-9_.:-]+)["']/);
-  return m?.[1];
+function extractTestIdAttr(
+  attrs: string,
+): { attr: 'data-testid' | 'data-test-id' | 'data-cy' | 'data-test'; value: string } | undefined {
+  const candidates: Array<{
+    attr: 'data-testid' | 'data-test-id' | 'data-cy' | 'data-test';
+    match: RegExpMatchArray | null;
+  }> = [
+    {
+      attr: 'data-testid',
+      match:
+        attrs.match(/\bdata-testid\s*=\s*["']([a-zA-Z0-9_.:-]+)["']/) ??
+        attrs.match(/\[attr\.data-testid\]\s*=\s*["']'([a-zA-Z0-9_.:-]+)'["']/),
+    },
+    {
+      attr: 'data-test-id',
+      match:
+        attrs.match(/\bdata-test-id\s*=\s*["']([a-zA-Z0-9_.:-]+)["']/) ??
+        attrs.match(/\[attr\.data-test-id\]\s*=\s*["']'([a-zA-Z0-9_.:-]+)'["']/),
+    },
+    {
+      attr: 'data-cy',
+      match:
+        attrs.match(/\bdata-cy\s*=\s*["']([a-zA-Z0-9_.:-]+)["']/) ??
+        attrs.match(/\[attr\.data-cy\]\s*=\s*["']'([a-zA-Z0-9_.:-]+)'["']/),
+    },
+    {
+      attr: 'data-test',
+      match:
+        attrs.match(/\bdata-test\s*=\s*["']([a-zA-Z0-9_.:-]+)["']/) ??
+        attrs.match(/\[attr\.data-test\]\s*=\s*["']'([a-zA-Z0-9_.:-]+)'["']/),
+    },
+  ];
+  for (const item of candidates) {
+    if (item.match?.[1]) {
+      return { attr: item.attr, value: item.match[1] };
+    }
+  }
+  return undefined;
 }
 
 function extractStaticAttr(attrs: string, name: string): string | undefined {
@@ -1619,13 +1716,25 @@ function extractClosingTagText(markup: string, tag: string, startIndex: number):
   return cleanTemplateText(slice.slice(0, closeIdx));
 }
 
-function cleanTemplateText(raw: string): string | undefined {
-  const stripped = raw
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\{\{[\s\S]*?\}\}/g, ' ')
-    .replace(/\{[\s\S]*?\}/g, ' ')
-    .replace(/\s+/g, ' ')
+function stripEmptyBrackets(raw: string): string {
+  return raw
+    .replace(/\(\s*\)/g, '')
+    .replace(/\[\s*\]/g, '')
+    .replace(/\{\s*\}/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s·•—–|:/-]+|[\s·•—–|:/-]+$/g, '')
     .trim();
+}
+
+function cleanTemplateText(raw: string): string | undefined {
+  const stripped = stripEmptyBrackets(
+    raw
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\{\{[\s\S]*?\}\}/g, ' ')
+      .replace(/\{[\s\S]*?\}/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
   if (!stripped || stripped.length < 2 || stripped.length > 60) {
     return undefined;
   }
@@ -1968,7 +2077,7 @@ function buildRouteSmokeTestCase(params: {
 
   const escapedTitle = escapeSingleQuoted(title);
   const escapedBaseUrl = escapeSingleQuoted(baseUrl);
-  const escapedRoute = escapeSingleQuoted(routeUrl);
+  const escapedRoute = escapeTemplateLiteral(routeUrl);
   const escapedRoot = escapeSingleQuoted(rootSelector);
 
   const headingAssertLine = headingHint
@@ -2173,7 +2282,7 @@ function buildComponentInteractionTestCase(params: {
     `  });`,
     `  page.on('pageerror', (err) => pageErrors.push(err.message));`,
     ``,
-    `  await page.goto(\`\${baseUrl}${escapeSingleQuoted(routeUrl)}\`, { waitUntil: 'domcontentloaded' });`,
+    `  await page.goto(\`\${baseUrl}${escapeTemplateLiteral(routeUrl)}\`, { waitUntil: 'domcontentloaded' });`,
     `  await page.waitForLoadState('networkidle').catch(() => {});`,
     ``,
     ...interactionLines,
@@ -2403,7 +2512,7 @@ function buildApiContractPlaywrightCode(params: {
     `  });`,
     `  page.on('pageerror', (err) => pageErrors.push(err.message));`,
     ``,
-    `  await page.goto(\`\${baseUrl}${escapeSingleQuoted(routeUrl)}\`, { waitUntil: 'domcontentloaded' });`,
+    `  await page.goto(\`\${baseUrl}${escapeTemplateLiteral(routeUrl)}\`, { waitUntil: 'domcontentloaded' });`,
     `  await page.waitForLoadState('networkidle').catch(() => {});`,
     ``,
     `  expect(serverErrors, 'Expected zero HTTP 5xx API responses').toEqual([]);`,
@@ -2571,7 +2680,7 @@ function buildVisualCheckTestCase(params: {
     `  page.on('pageerror', (err) => pageErrors.push(err.message));`,
     ``,
     `  await page.setViewportSize({ width: 1280, height: 760 });`,
-    `  await page.goto(\`\${baseUrl}${escapeSingleQuoted(routeUrl)}\`, { waitUntil: 'domcontentloaded' });`,
+    `  await page.goto(\`\${baseUrl}${escapeTemplateLiteral(routeUrl)}\`, { waitUntil: 'domcontentloaded' });`,
     `  await page.waitForLoadState('networkidle').catch(() => {});`,
     `  await expect(page.locator('${escapeSingleQuoted(rootSelector)}').first()).toBeVisible();`,
     ``,
@@ -2643,14 +2752,14 @@ function buildFullPlaywrightSpec(params: {
   return [
     `/**`,
     ` * Auto-generated by PrismReview Local TestSprite PR Test Planner`,
-    ` * Run ID: ${run.id}`,
-    ` * PR: ${prTitle}`,
-    ` * Framework: ${framework} | Default Base URL: ${baseUrl}`,
-    ` * Detected Routes (${detectedRoutes.length}): ${routesSummary || '/'}`,
+    ` * Run ID: ${sanitizeJsDoc(run.id)}`,
+    ` * PR: ${sanitizeJsDoc(prTitle)}`,
+    ` * Framework: ${framework} | Default Base URL: ${sanitizeJsDoc(baseUrl)}`,
+    ` * Detected Routes (${detectedRoutes.length}): ${sanitizeJsDoc(routesSummary || '/')}`,
     ` * Coverage: ${categoryCounts['route-smoke']} smoke, ${categoryCounts['component-interaction']} interaction, ${categoryCounts['api-contract']} api, ${categoryCounts['console-health']} console-health, ${categoryCounts['visual-check']} visual`,
     ` *`,
     ` * Run locally:`,
-    ` *   PRISM_BASE_URL=${baseUrl} npx playwright test`,
+    ` *   PRISM_BASE_URL=${sanitizeJsDoc(baseUrl)} npx playwright test`,
     ` */`,
     `import { test, expect } from '@playwright/test';`,
     ``,
@@ -2674,6 +2783,18 @@ function escapeSingleQuoted(value: string): string {
     .replace(/\\/g, '\\\\')
     .replace(/'/g, "\\'")
     .replace(/\r?\n/g, ' ');
+}
+
+function escapeTemplateLiteral(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/`/g, '\\`')
+    .replace(/\$\{/g, '\\${')
+    .replace(/\r?\n/g, ' ');
+}
+
+function sanitizeJsDoc(value: string): string {
+  return value.replace(/\*\//g, '* /').replace(/\r?\n/g, ' ');
 }
 
 function escapeCssAttrValue(value: string): string {

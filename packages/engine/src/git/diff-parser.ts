@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 import type {
   AngularFileRole,
   DiffHunk,
@@ -9,6 +10,11 @@ import type {
   NoiseReason,
   ParsedFileDiff,
 } from '@prism/shared';
+
+export interface ParseUnifiedDiffOptions {
+  headRef?: string;
+  isWorkingTree?: boolean;
+}
 
 const LOCKFILE_NAMES = new Set([
   'package-lock.json',
@@ -177,14 +183,283 @@ export function classifyAngularFileRole(filePath: string): AngularFileRole {
   return 'other';
 }
 
+const GENERATED_HEADER_PATTERNS = [
+  /@generated\b/i,
+  /\b(?:this file (?:is|was) )?(?:auto-?generated|automatically generated)\b/i,
+  /\bdo not edit(?:\s+this file)?(?:\s+manually)?\b/i,
+];
+
+function extractLeadingCommentText(content: string): string {
+  const lines = content.slice(0, 2000).replace(/\r\n/g, '\n').split('\n');
+  const commentLines: string[] = [];
+  let inBlockComment = false;
+  let inHtmlComment = false;
+
+  for (let i = 0; i < lines.length && i < 25; i++) {
+    const trimmed = lines[i].trim();
+    if (i === 0 && trimmed.startsWith('#!')) {
+      continue;
+    }
+    if (!trimmed) {
+      continue;
+    }
+
+    if (inBlockComment) {
+      commentLines.push(trimmed);
+      if (trimmed.includes('*/')) {
+        inBlockComment = false;
+      }
+      continue;
+    }
+
+    if (inHtmlComment) {
+      commentLines.push(trimmed);
+      if (trimmed.includes('-->')) {
+        inHtmlComment = false;
+      }
+      continue;
+    }
+
+    if (trimmed.startsWith('//') || trimmed.startsWith('#')) {
+      commentLines.push(trimmed);
+      continue;
+    }
+
+    if (trimmed.startsWith('/*')) {
+      commentLines.push(trimmed);
+      if (!trimmed.includes('*/')) {
+        inBlockComment = true;
+      }
+      continue;
+    }
+
+    if (trimmed.startsWith('<!--')) {
+      commentLines.push(trimmed);
+      if (!trimmed.includes('-->')) {
+        inHtmlComment = true;
+      }
+      continue;
+    }
+
+    // Reached first non-comment code line — stop scanning
+    break;
+  }
+
+  return commentLines.join('\n');
+}
+
 function hasGeneratedFileHeader(content: string): boolean {
-  const head = content.slice(0, 400).toLowerCase();
-  return (
-    head.includes('@generated') ||
-    head.includes('auto-generated') ||
-    head.includes('do not edit manually') ||
-    head.includes('automatically generated')
-  );
+  const leadingComments = extractLeadingCommentText(content);
+  if (!leadingComments) return false;
+  return GENERATED_HEADER_PATTERNS.some((re) => re.test(leadingComments));
+}
+
+const TS_JS_EXT_RE = /\.(?:[cm]?[jt]sx?)$/i;
+const JSX_EXT_RE = /\.[jt]sx$/i;
+const INDENT_SENSITIVE_EXT_RE = /\.(?:ya?ml|sass|py|pug|jade|haml)$/i;
+const ASI_TRAILING_CONTEXT_RE = /\b(?:return|throw|break|continue|yield)\s*$/;
+const SIDE_EFFECT_IMPORT_RE = /^import\s+['"`]/;
+const STYLE_IMPORT_RE = /['"`][^'"`]+\.(?:s?css|less|sass)['"`]\s*;?$/i;
+const PURE_SINGLE_LINE_IMPORT_RE =
+  /^import\s+(?:type\s+)?(?:\*\s+as\s+[A-Za-z_$][\w$]*|\{[^}]+\}|[A-Za-z_$][\w$]*(?:\s*,\s*(?:\{[^}]+\}|\*\s+as\s+[A-Za-z_$][\w$]*))?)\s+from\s+['"`][^'"`]+['"`]\s*;?$/;
+
+const ASI_SENSITIVE_PREV_TOKENS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.ReturnKeyword,
+  ts.SyntaxKind.ThrowKeyword,
+  ts.SyntaxKind.BreakKeyword,
+  ts.SyntaxKind.ContinueKeyword,
+  ts.SyntaxKind.YieldKeyword,
+  ts.SyntaxKind.PlusPlusToken,
+  ts.SyntaxKind.MinusMinusToken,
+]);
+
+function tokenizeTsBlock(text: string, isJsx: boolean): string[] {
+  const variant = isJsx ? ts.LanguageVariant.JSX : ts.LanguageVariant.Standard;
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, variant, text);
+  const tokens: string[] = [];
+  let prevCodeToken: ts.SyntaxKind | null = null;
+  let sawNewlineSinceCode = false;
+
+  while (true) {
+    const kind = scanner.scan();
+    if (kind === ts.SyntaxKind.EndOfFileToken) break;
+
+    if (kind === ts.SyntaxKind.WhitespaceTrivia) {
+      continue;
+    }
+    if (kind === ts.SyntaxKind.NewLineTrivia) {
+      sawNewlineSinceCode = true;
+      continue;
+    }
+    if (
+      kind === ts.SyntaxKind.SingleLineCommentTrivia ||
+      kind === ts.SyntaxKind.MultiLineCommentTrivia
+    ) {
+      tokens.push(`CMT:${scanner.getTokenText().trim()}`);
+      continue;
+    }
+
+    // Preserve ASI-significant newlines (e.g. `return\nvalue` vs `return value`)
+    if (
+      sawNewlineSinceCode &&
+      prevCodeToken !== null &&
+      (ASI_SENSITIVE_PREV_TOKENS.has(prevCodeToken) ||
+        kind === ts.SyntaxKind.PlusPlusToken ||
+        kind === ts.SyntaxKind.MinusMinusToken) &&
+      kind !== ts.SyntaxKind.SemicolonToken &&
+      kind !== ts.SyntaxKind.CloseBraceToken
+    ) {
+      tokens.push('ASI_NL');
+    }
+
+    tokens.push(`${kind}:${scanner.getTokenText()}`);
+    prevCodeToken = kind;
+    sawNewlineSinceCode = false;
+  }
+
+  return tokens;
+}
+
+interface ContiguousChangeBlock {
+  del: string[];
+  add: string[];
+  prevContextLine?: string;
+}
+
+function extractContiguousChangeBlocks(hunks: DiffHunk[]): ContiguousChangeBlock[] {
+  const blocks: ContiguousChangeBlock[] = [];
+  for (const h of hunks) {
+    let curDel: string[] = [];
+    let curAdd: string[] = [];
+    let lastContext: string | undefined;
+    let blockPrevContext: string | undefined;
+
+    const flush = () => {
+      if (curDel.length > 0 || curAdd.length > 0) {
+        blocks.push({ del: curDel, add: curAdd, prevContextLine: blockPrevContext });
+        curDel = [];
+        curAdd = [];
+        blockPrevContext = undefined;
+      }
+    };
+
+    for (const l of h.lines) {
+      if (l.type === 'context') {
+        flush();
+        lastContext = l.content;
+      } else {
+        if (curDel.length === 0 && curAdd.length === 0) {
+          blockPrevContext = lastContext;
+        }
+        if (l.type === 'del') curDel.push(l.content);
+        else if (l.type === 'add') curAdd.push(l.content);
+      }
+    }
+    flush();
+  }
+  return blocks;
+}
+
+function isFormatOnlyChangeBlocks(filePath: string, hunks: DiffHunk[]): boolean {
+  if (INDENT_SENSITIVE_EXT_RE.test(filePath)) {
+    return false;
+  }
+
+  const blocks = extractContiguousChangeBlocks(hunks);
+  if (blocks.length === 0) return false;
+
+  const isTsJs = TS_JS_EXT_RE.test(filePath);
+  const isJsx = JSX_EXT_RE.test(filePath);
+
+  for (const block of blocks) {
+    const delAllBlank = block.del.every((l) => l.trim() === '');
+    const addAllBlank = block.add.every((l) => l.trim() === '');
+
+    if (delAllBlank && addAllBlank) {
+      // Blank-line-only change is format-only unless preceded by an ASI keyword
+      if (isTsJs && block.prevContextLine && ASI_TRAILING_CONTEXT_RE.test(block.prevContextLine)) {
+        return false;
+      }
+      continue;
+    }
+
+    // Any block with only deletions or only additions (e.g. code moved across context/hunks) is NOT format-only
+    if (block.del.length === 0 || block.add.length === 0) {
+      return false;
+    }
+
+    if (isTsJs) {
+      const delTokens = tokenizeTsBlock(block.del.join('\n'), isJsx);
+      const addTokens = tokenizeTsBlock(block.add.join('\n'), isJsx);
+      if (delTokens.length !== addTokens.length) return false;
+      for (let i = 0; i < delTokens.length; i++) {
+        if (delTokens[i] !== addTokens[i]) return false;
+      }
+    } else {
+      // Non-TS/JS (.html, .css, .scss, .json, ...): only leading/trailing indentation changes on 1-to-1 lines
+      const delNonBlank = block.del.map((l) => l.trim()).filter(Boolean);
+      const addNonBlank = block.add.map((l) => l.trim()).filter(Boolean);
+      if (delNonBlank.length !== addNonBlank.length) return false;
+      for (let i = 0; i < delNonBlank.length; i++) {
+        if (delNonBlank[i] !== addNonBlank[i]) return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+function isPureImportSortOnly(filePath: string, hunks: DiffHunk[]): boolean {
+  if (!TS_JS_EXT_RE.test(filePath)) return false;
+
+  const addedLines: string[] = [];
+  const deletedLines: string[] = [];
+
+  for (const h of hunks) {
+    let sawChangeInHunk = false;
+    let lastChangeIdx = -1;
+    for (let idx = 0; idx < h.lines.length; idx++) {
+      if (h.lines[idx].type !== 'context') {
+        lastChangeIdx = idx;
+      }
+    }
+    for (let idx = 0; idx < h.lines.length; idx++) {
+      const l = h.lines[idx];
+      if (l.type === 'add') {
+        sawChangeInHunk = true;
+        addedLines.push(l.content);
+      } else if (l.type === 'del') {
+        sawChangeInHunk = true;
+        deletedLines.push(l.content);
+      } else if (sawChangeInHunk && idx < lastChangeIdx) {
+        // Reordering imports across a side-effect import in context can change execution order
+        const trimmedCtx = l.content.trim();
+        if (SIDE_EFFECT_IMPORT_RE.test(trimmedCtx) || STYLE_IMPORT_RE.test(trimmedCtx)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  const nonEmptyAdded = addedLines.map((l) => l.trim()).filter(Boolean);
+  const nonEmptyDeleted = deletedLines.map((l) => l.trim()).filter(Boolean);
+  if (nonEmptyAdded.length === 0 || nonEmptyAdded.length !== nonEmptyDeleted.length) {
+    return false;
+  }
+
+  const isReorderableImport = (line: string): boolean => {
+    if (SIDE_EFFECT_IMPORT_RE.test(line)) return false;
+    if (STYLE_IMPORT_RE.test(line)) return false;
+    return PURE_SINGLE_LINE_IMPORT_RE.test(line);
+  };
+
+  if (!nonEmptyAdded.every(isReorderableImport) || !nonEmptyDeleted.every(isReorderableImport)) {
+    return false;
+  }
+
+  const sortedAdded = [...nonEmptyAdded].sort();
+  const sortedDeleted = [...nonEmptyDeleted].sort();
+  return sortedAdded.every((l, idx) => l === sortedDeleted[idx]);
 }
 
 function detectNoiseReason(
@@ -236,36 +511,14 @@ function detectNoiseReason(
   }
 
   if (additions > 0 && deletions > 0) {
-    const addedLines: string[] = [];
-    const deletedLines: string[] = [];
-    for (const h of hunks) {
-      for (const l of h.lines) {
-        if (l.type === 'add') addedLines.push(l.content);
-        else if (l.type === 'del') deletedLines.push(l.content);
-      }
-    }
-
-    // Format-only check: whitespace-stripped added === deleted
-    const addedNoWs = addedLines.join('').replace(/\s+/g, '');
-    const deletedNoWs = deletedLines.join('').replace(/\s+/g, '');
-    if (addedNoWs === deletedNoWs) {
+    // Format-only check: strictly per contiguous change block (never across hunks/context)
+    if (isFormatOnlyChangeBlocks(norm, hunks)) {
       return 'format-only';
     }
 
-    // Import-sort-only check: all non-empty changed lines are import statements with identical multiset
-    const nonEmptyAdded = addedLines.map((l) => l.trim()).filter(Boolean);
-    const nonEmptyDeleted = deletedLines.map((l) => l.trim()).filter(Boolean);
-    if (
-      nonEmptyAdded.length > 0 &&
-      nonEmptyAdded.length === nonEmptyDeleted.length &&
-      nonEmptyAdded.every((l) => /^import\s+/.test(l)) &&
-      nonEmptyDeleted.every((l) => /^import\s+/.test(l))
-    ) {
-      const sortedAdded = [...nonEmptyAdded].sort();
-      const sortedDeleted = [...nonEmptyDeleted].sort();
-      if (sortedAdded.every((l, idx) => l === sortedDeleted[idx])) {
-        return 'import-sort-only';
-      }
+    // Import-sort-only check: pure side-effect-free single-line imports with identical multiset
+    if (isPureImportSortOnly(norm, hunks)) {
+      return 'import-sort-only';
     }
   }
 
@@ -274,13 +527,77 @@ function detectNoiseReason(
 
 function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed
-      .slice(1, -1)
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, '\\');
+  if (!(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)) {
+    return trimmed;
   }
-  return trimmed;
+
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      // C-style octal UTF-8 byte escape: \ooo (3 octal digits)
+      if (
+        i + 3 < inner.length &&
+        next >= '0' &&
+        next <= '3' &&
+        inner[i + 2] >= '0' &&
+        inner[i + 2] <= '7' &&
+        inner[i + 3] >= '0' &&
+        inner[i + 3] <= '7'
+      ) {
+        const octalVal = Number.parseInt(inner.slice(i + 1, i + 4), 8);
+        bytes.push(octalVal);
+        i += 3;
+        continue;
+      }
+
+      switch (next) {
+        case 'a':
+          bytes.push(0x07);
+          break;
+        case 'b':
+          bytes.push(0x08);
+          break;
+        case 'f':
+          bytes.push(0x0c);
+          break;
+        case 'n':
+          bytes.push(0x0a);
+          break;
+        case 'r':
+          bytes.push(0x0d);
+          break;
+        case 't':
+          bytes.push(0x09);
+          break;
+        case 'v':
+          bytes.push(0x0b);
+          break;
+        case '\\':
+          bytes.push(0x5c);
+          break;
+        case '"':
+          bytes.push(0x22);
+          break;
+        default:
+          for (const b of Buffer.from(next, 'utf8')) {
+            bytes.push(b);
+          }
+          break;
+      }
+      i++;
+      continue;
+    }
+
+    for (const b of Buffer.from(ch, 'utf8')) {
+      bytes.push(b);
+    }
+  }
+
+  return Buffer.from(bytes).toString('utf8');
 }
 
 function stripDiffPrefix(raw: string, prefix: 'a/' | 'b/'): string {
@@ -289,25 +606,152 @@ function stripDiffPrefix(raw: string, prefix: 'a/' | 'b/'): string {
   return unquoted;
 }
 
+function parseDiffGitHeader(headerLine: string): { oldPath: string; newPath: string } | null {
+  if (!headerLine.startsWith('diff --git ')) return null;
+  const rest = headerLine.slice('diff --git '.length);
+  if (!rest) return null;
+
+  // Case 1: first path is C-quoted ("a/...")
+  if (rest.startsWith('"')) {
+    let end = 1;
+    while (end < rest.length) {
+      if (rest[end] === '\\') {
+        end += 2;
+        continue;
+      }
+      if (rest[end] === '"') break;
+      end++;
+    }
+    if (end < rest.length && rest[end] === '"' && rest[end + 1] === ' ') {
+      const rawOld = rest.slice(0, end + 1);
+      const rawNew = rest.slice(end + 2).trim();
+      return {
+        oldPath: stripDiffPrefix(rawOld, 'a/'),
+        newPath: stripDiffPrefix(rawNew, 'b/'),
+      };
+    }
+  }
+
+  // Case 2: standard unquoted `a/<old> b/<new>` or `a/<old> "b/<new>"` (handles spaces in paths!)
+  if (rest.startsWith('a/')) {
+    // Check quoted second path first: `a/... "b/..."`
+    const quotedBIdx = rest.indexOf(' "b/');
+    if (quotedBIdx !== -1 && rest.endsWith('"')) {
+      const rawOld = rest.slice(0, quotedBIdx);
+      const rawNew = rest.slice(quotedBIdx + 1);
+      return {
+        oldPath: stripDiffPrefix(rawOld, 'a/'),
+        newPath: stripDiffPrefix(rawNew, 'b/'),
+      };
+    }
+
+    // Collect all candidate ` b/` split positions
+    const splitPositions: number[] = [];
+    let searchFrom = 2;
+    while (searchFrom < rest.length) {
+      const pos = rest.indexOf(' b/', searchFrom);
+      if (pos === -1) break;
+      splitPositions.push(pos);
+      searchFrom = pos + 3;
+    }
+
+    if (splitPositions.length > 0) {
+      // Prefer exact symmetric match (`old === new`), which unambiguously resolves spaces in non-rename paths
+      for (const pos of splitPositions) {
+        const candOld = rest.slice(2, pos);
+        const candNew = rest.slice(pos + 3);
+        if (candOld === candNew) {
+          return { oldPath: candOld, newPath: candNew };
+        }
+      }
+      // For renames with spaces, pick the last ` b/` split
+      const pos = splitPositions[splitPositions.length - 1];
+      return {
+        oldPath: rest.slice(2, pos),
+        newPath: rest.slice(pos + 3),
+      };
+    }
+  }
+
+  // Fallback for non-standard prefixes (e.g. `i/`, `w/`)
+  const fallbackMatch = rest.match(/^(\S+)\s+(\S+)$/);
+  if (fallbackMatch) {
+    return {
+      oldPath: stripDiffPrefix(fallbackMatch[1], 'a/'),
+      newPath: stripDiffPrefix(fallbackMatch[2], 'b/'),
+    };
+  }
+  return null;
+}
+
 interface GitShowBudget {
   disabled: boolean;
   calls: number;
   consecutiveMisses: number;
 }
 
-const MAX_GIT_SHOW_CALLS = 12;
+const MAX_GIT_SHOW_CALLS = 60;
 const MAX_GIT_SHOW_CONSECUTIVE_MISSES = 2;
 
-function findSampleAddedLine(hunks: DiffHunk[]): string | undefined {
-  for (const h of hunks) {
-    for (const l of h.lines) {
-      if (l.type === 'add') {
-        const trimmed = l.content.trim();
-        if (trimmed.length >= 8) return trimmed;
+function isSafeGitRefForShow(ref?: string): string | undefined {
+  if (!ref) return undefined;
+  const trimmed = ref.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('-') || trimmed.startsWith(':')) return undefined;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed) || trimmed.includes('..')) return undefined;
+  return trimmed;
+}
+
+function contentMatchesHunks(content: string, hunks: DiffHunk[]): boolean {
+  if (hunks.length === 0) return true;
+  const fileLines = content.replace(/\r\n/g, '\n').split('\n');
+
+  for (const hunk of hunks) {
+    let trailingDelAfterLastNew: string | undefined;
+    let lastNewLineNum = hunk.newStart - 1;
+
+    for (const l of hunk.lines) {
+      if (l.type === 'add' || l.type === 'context') {
+        if (l.newLineNumber === null) continue;
+        if (l.newLineNumber < 1 || l.newLineNumber > fileLines.length) {
+          return false;
+        }
+        if (fileLines[l.newLineNumber - 1] !== l.content) {
+          return false;
+        }
+        lastNewLineNum = l.newLineNumber;
+        trailingDelAfterLastNew = undefined;
+      } else if (l.type === 'del') {
+        if (trailingDelAfterLastNew === undefined) {
+          trailingDelAfterLastNew = l.content;
+        }
+      }
+    }
+
+    // Guard against EOF-only deletion where all preceding context lines still match on an older branch
+    if (
+      trailingDelAfterLastNew !== undefined &&
+      trailingDelAfterLastNew.trim().length > 0 &&
+      lastNewLineNum >= 0 &&
+      lastNewLineNum < fileLines.length &&
+      fileLines[lastNewLineNum] === trailingDelAfterLastNew
+    ) {
+      return false;
+    }
+
+    // Guard against pure-deletion hunk with zero context lines (e.g. unified=0)
+    if (hunk.newCount === 0 && hunk.lines.length > 0 && hunk.lines.every((l) => l.type === 'del')) {
+      const startIdx = Math.max(0, hunk.oldStart - 1);
+      if (startIdx + hunk.lines.length <= fileLines.length) {
+        const allStillPresent = hunk.lines.every(
+          (l, idx) => fileLines[startIdx + idx] === l.content,
+        );
+        if (allStillPresent) return false;
       }
     }
   }
-  return undefined;
+
+  return true;
 }
 
 function reconstructFromHunks(status: FileChangeStatus, hunks: DiffHunk[]): string | undefined {
@@ -358,21 +802,20 @@ function loadNewContent(
   hunks: DiffHunk[],
   repoPath?: string,
   gitShowBudget?: GitShowBudget,
+  options?: ParseUnifiedDiffOptions,
 ): string | undefined {
   if (status === 'deleted' || isBinary) return undefined;
 
-  const sampleAdd = findSampleAddedLine(hunks);
-  let existedOnDisk = false;
+  const safeHeadRef = options?.isWorkingTree ? undefined : isSafeGitRefForShow(options?.headRef);
 
   if (repoPath) {
+    // 1. If we have an explicit non-working-tree headRef, check disk ONLY if it strictly matches all hunks
+    //    (fast path when PR branch IS checked out), otherwise fall through to `git show <headRef>:<filePath>`.
     const abs = path.join(repoPath, filePath);
     try {
       if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-        existedOnDisk = true;
         const diskContent = fs.readFileSync(abs, 'utf8');
-        // Verify disk content is reasonably consistent with the diff's added lines
-        // (guards against viewing a PR branch while another branch is checked out)
-        if (!sampleAdd || diskContent.includes(sampleAdd)) {
+        if (contentMatchesHunks(diskContent, hunks)) {
           return diskContent;
         }
       }
@@ -380,16 +823,16 @@ function loadNewContent(
       // Fall through to hunk reconstruction / bounded git show
     }
 
-    // For added files, hunks already contain the entire file — never spawn `git show`
+    // 2. For added files, hunks already contain the entire file — never spawn `git show`
     if (status === 'added' && hunks.length > 0) {
       return reconstructFromHunks(status, hunks);
     }
 
-    // Bounded fallback: try `git show HEAD:<filePath>` ONLY if budget remains and HEAD may match.
-    // Avoids spawning hundreds of `git show` subprocesses when reviewing a PR while on another branch.
+    // 3. Bounded `git show <headRef|HEAD>:<filePath>` for modified files (even if file existed on disk
+    //    from a different checked-out branch like `main`)
     const budget = gitShowBudget;
     const canTryGitShow =
-      !existedOnDisk &&
+      !options?.isWorkingTree &&
       (!budget ||
         (!budget.disabled &&
           budget.calls < MAX_GIT_SHOW_CALLS &&
@@ -397,14 +840,15 @@ function loadNewContent(
 
     if (canTryGitShow) {
       if (budget) budget.calls++;
+      const targetRef = safeHeadRef ?? 'HEAD';
       try {
-        const gitContent = execFileSync('git', ['show', `HEAD:${filePath}`], {
+        const gitContent = execFileSync('git', ['show', `${targetRef}:${filePath}`], {
           cwd: repoPath,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'ignore'],
           maxBuffer: 10 * 1024 * 1024,
         });
-        if (!sampleAdd || gitContent.includes(sampleAdd)) {
+        if (contentMatchesHunks(gitContent, hunks)) {
           if (budget) budget.consecutiveMisses = 0;
           return gitContent;
         }
@@ -428,7 +872,11 @@ function loadNewContent(
   return reconstructFromHunks(status, hunks);
 }
 
-export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFileDiff[] {
+export function parseUnifiedDiff(
+  rawDiff: string,
+  repoPath?: string,
+  options?: ParseUnifiedDiffOptions,
+): ParsedFileDiff[] {
   if (!rawDiff || !rawDiff.trim()) return [];
 
   const normalized = rawDiff.replace(/\r\n/g, '\n');
@@ -455,15 +903,16 @@ export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFile
     consecutiveMisses: 0,
   };
 
-  for (const section of sections) {
+  for (let sectionIdx = 0; sectionIdx < sections.length; sectionIdx++) {
+    const section = sections[sectionIdx];
     const headerLine = section[0] ?? '';
     let oldPathFromHeader = '';
     let newPathFromHeader = '';
 
-    const headerMatch = headerLine.match(/^diff --git ("?.+?"?) ("?.+?"?)$/);
-    if (headerMatch) {
-      oldPathFromHeader = stripDiffPrefix(headerMatch[1], 'a/');
-      newPathFromHeader = stripDiffPrefix(headerMatch[2], 'b/');
+    const parsedHeader = parseDiffGitHeader(headerLine);
+    if (parsedHeader) {
+      oldPathFromHeader = parsedHeader.oldPath;
+      newPathFromHeader = parsedHeader.newPath;
     }
 
     let status: FileChangeStatus = 'modified';
@@ -487,14 +936,14 @@ export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFile
         status = 'renamed';
         newPath = unquoteGitPath(l.slice('rename to '.length));
       } else if (l.startsWith('--- ')) {
-        const p = l.slice(4).trim();
+        const p = l.slice(4).split('\t')[0].trim();
         if (p === '/dev/null') {
           status = 'added';
         } else if (!oldPath) {
           oldPath = stripDiffPrefix(p, 'a/');
         }
       } else if (l.startsWith('+++ ')) {
-        const p = l.slice(4).trim();
+        const p = l.slice(4).split('\t')[0].trim();
         if (p === '/dev/null') {
           status = 'deleted';
         } else {
@@ -507,7 +956,9 @@ export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFile
     }
 
     const finalPath = normalizePath(
-      status === 'deleted' ? (oldPath ?? oldPathFromHeader ?? newPath) : (newPath || newPathFromHeader),
+      status === 'deleted'
+        ? (oldPath || oldPathFromHeader || newPath)
+        : (newPath || newPathFromHeader || oldPath || oldPathFromHeader),
     );
     const normalizedOldPath =
       status === 'renamed' && oldPath && normalizePath(oldPath) !== finalPath
@@ -538,7 +989,8 @@ export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFile
 
       while (i < section.length && !section[i].startsWith('@@ ')) {
         const hl = section[i];
-        if (hl.startsWith('\\ No newline at end of file')) {
+        // Match `\ No newline at end of file` locale-agnostically per unified diff spec
+        if (hl.startsWith('\\ ')) {
           i++;
           continue;
         }
@@ -565,18 +1017,18 @@ export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFile
             oldLineNumber: oldLine++,
             newLineNumber: newLine++,
           });
-        } else if (hl === '' && i === section.length - 1) {
-          // Trailing newline from splitting rawDiff
-          break;
         } else if (hl === '') {
-          // Empty context line (some git diffs omit the leading space on blank lines)
-          if (oldLine < oldStart + oldCount || newLine < newStart + newCount) {
+          // Empty context line (some git diffs omit the leading space on blank lines).
+          // Only treat as trailing split artifact if both old & new hunk counts are already satisfied.
+          if (oldLine < oldStart + oldCount && newLine < newStart + newCount) {
             hunkLines.push({
               type: 'context',
               content: '',
               oldLineNumber: oldLine++,
               newLineNumber: newLine++,
             });
+          } else if (i === section.length - 1) {
+            break;
           }
         }
         i++;
@@ -605,7 +1057,15 @@ export function parseUnifiedDiff(rawDiff: string, repoPath?: string): ParsedFile
     );
     let newContent: string | undefined;
     if (!isBinary && status !== 'deleted' && !noiseReason) {
-      newContent = loadNewContent(finalPath, status, isBinary, hunks, repoPath, gitShowBudget);
+      newContent = loadNewContent(
+        finalPath,
+        status,
+        isBinary,
+        hunks,
+        repoPath,
+        gitShowBudget,
+        options,
+      );
       if (newContent && hasGeneratedFileHeader(newContent)) {
         noiseReason = 'generated';
         newContent = undefined;

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -68,12 +68,65 @@ export interface VerificationStudioModalProps {
   onClose: () => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
   onJumpToFile?: (filePath: string) => void;
+  onSelfHealingChanged?: (remainingBrokenCount: number) => void;
   onNotify?: (toast: {
     kind: 'success' | 'error' | 'info';
     title: string;
     description?: string;
     action?: { label: string; onClick: () => void };
   }) => void;
+}
+
+type VerificationRunWithFallback = PrRuntimeVerificationRun & { fallbackReason?: string };
+type VisualReportWithFallback = VisualRegressionReport & { fallbackReason?: string };
+
+interface AppliedPatchHistoryEntry {
+  proposal: SelfHealingProposal;
+  patchId: string;
+}
+
+const MAX_HEAVY_CACHE_ENTRIES = 4;
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V, maxSize = MAX_HEAVY_CACHE_ENTRIES): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function normalizeDisplayLiveUrl(raw: string): { normalized: string | null; valid: boolean } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { normalized: null, valid: true };
+  let candidate = trimmed;
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate);
+  if (!hasExplicitScheme) {
+    if (/^(?:javascript|data|file|mailto|blob|ftp|ws|wss):/i.test(candidate)) {
+      return { normalized: null, valid: false };
+    }
+    if (
+      /^(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*|\[[0-9a-fA-F:]+\])(?::\d{1,5})?(?:\/[^\s]*)?$/.test(
+        candidate
+      )
+    ) {
+      candidate = `http://${candidate}`;
+    } else {
+      return { normalized: null, valid: false };
+    }
+  }
+  try {
+    const parsed = new URL(candidate);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return { normalized: null, valid: false };
+    }
+    return { normalized: parsed.toString().replace(/\/+$/, ''), valid: true };
+  } catch {
+    return { normalized: null, valid: false };
+  }
 }
 
 type VisualViewMode = 'slider' | 'diff' | 'side-by-side';
@@ -194,7 +247,7 @@ const VISUAL_STATUS_META: Record<
     badgeClass: 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
   },
   'minor-shift': {
-    label: 'Dịch chuyển nhẹ',
+    label: 'Khác biệt nhỏ',
     dotClass: 'bg-amber-500',
     badgeClass: 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
   },
@@ -245,18 +298,32 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   onClose,
   onOpenInEditor,
   onJumpToFile,
+  onSelfHealingChanged,
   onNotify
 }) => {
   const [activeTab, setActiveTab] = useState<VerificationStudioTab>(initialTab);
   const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
 
-  // Per-run caches so switching tabs or reopening the modal for the same run stays instant
+  // Per-run caches (bounded LRU for base64 screenshot payloads to prevent RAM leaks)
   const testPlanCacheRef = useRef<Map<string, PrTestPlan>>(new Map());
-  const verificationCacheRef = useRef<Map<string, PrRuntimeVerificationRun>>(new Map());
+  const verificationCacheRef = useRef<Map<string, VerificationRunWithFallback>>(new Map());
   const selfHealingCacheRef = useRef<Map<string, SelfHealingReport>>(new Map());
-  const visualReportCacheRef = useRef<Map<string, VisualRegressionReport>>(new Map());
+  const visualReportCacheRef = useRef<Map<string, VisualReportWithFallback>>(new Map());
   const visualAutoTriggeredRef = useRef<Set<string>>(new Set());
   const mcpConfigCacheRef = useRef<McpConfigResponse | null>(null);
+
+  // Request sequence & run/repo tracking guards to prevent cross-run races when modal stays mounted
+  const runId = run?.id ?? null;
+  const repoPath = run?.repoPath ?? null;
+  const activeRunIdRef = useRef<string | null>(runId);
+  activeRunIdRef.current = runId;
+  const prevRunIdRef = useRef<string | null>(runId);
+  const prevRepoPathRef = useRef<string | null>(repoPath);
+  const e2eReqSeqRef = useRef(0);
+  const visualReqSeqRef = useRef(0);
+  const healingReqSeqRef = useRef(0);
+  const planReqSeqRef = useRef(0);
+  const mcpReqSeqRef = useRef(0);
 
   // Tab 1 — TestSprite E2E Runtime state (hydrated synchronously from prefetch cache when available)
   const initialPrefetchedPlan = run?.id ? apiClient.peekTestPlan(run.id) : null;
@@ -269,7 +336,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [devServerUrl, setDevServerUrl] = useState('');
   const [enableSelfHealing, setEnableSelfHealing] = useState(true);
   const [runningE2e, setRunningE2e] = useState(false);
-  const [verification, setVerification] = useState<PrRuntimeVerificationRun | null>(null);
+  const [runningSingleTestId, setRunningSingleTestId] = useState<string | null>(null);
+  const [verification, setVerification] = useState<VerificationRunWithFallback | null>(null);
   const [e2eError, setE2eError] = useState<string | null>(null);
   const [selectedTestCaseId, setSelectedTestCaseId] = useState<string | null>(
     () => initialPrefetchedPlan?.testCases[0]?.id ?? null
@@ -284,11 +352,12 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [loadingSelfHealing, setLoadingSelfHealing] = useState(false);
   const [selfHealingError, setSelfHealingError] = useState<string | null>(null);
   const [appliedPatches, setAppliedPatches] = useState<Record<string, string>>({});
+  const [patchedHistory, setPatchedHistory] = useState<AppliedPatchHistoryEntry[]>([]);
   const [patchingIds, setPatchingIds] = useState<Record<string, boolean>>({});
   const [undoingIds, setUndoingIds] = useState<Record<string, boolean>>({});
 
   // Tab 3 — Visual Regression Before/After Split Slider state
-  const [visualReport, setVisualReport] = useState<VisualRegressionReport | null>(null);
+  const [visualReport, setVisualReport] = useState<VisualReportWithFallback | null>(null);
   const [loadingVisual, setLoadingVisual] = useState(false);
   const [visualError, setVisualError] = useState<string | null>(null);
   const [visualBaseUrl, setVisualBaseUrl] = useState('');
@@ -314,7 +383,72 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [mcpError, setMcpError] = useState<string | null>(null);
   const [mcpClientTab, setMcpClientTab] = useState<McpClientTab>('claude');
 
-  const runId = run?.id ?? null;
+  const prFilePathSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const unit of run?.units ?? []) {
+      for (const file of unit.files ?? []) {
+        set.add(file.path);
+      }
+    }
+    return set;
+  }, [run]);
+
+  const visualCacheKey = useCallback(
+    (targetRunId: string, targetTheme: 'dark' | 'light') => `${targetRunId}::${targetTheme}`,
+    []
+  );
+
+  // Interactive split slider — direct DOM updates on a leaf <span> (zero React child TextNodes)
+  // so 60 FPS pointer dragging never clobbers React Fiber text reconciliation.
+  const applySliderDomPosition = useCallback((pct: number) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    sliderLivePosRef.current = clamped;
+    if (sliderClipRef.current) {
+      sliderClipRef.current.style.clipPath = `inset(0 ${100 - clamped}% 0 0)`;
+    }
+    if (sliderDividerRef.current) {
+      sliderDividerRef.current.style.left = `${clamped}%`;
+    }
+    const rounded = Math.round(clamped);
+    if (sliderPctLabelRef.current) {
+      sliderPctLabelRef.current.textContent = `Kéo thanh giữa · ${rounded}% / ${100 - rounded}%`;
+    }
+    if (sliderRangeRef.current) {
+      sliderRangeRef.current.value = String(rounded);
+    }
+  }, []);
+
+  // Reset repo-scoped URL inputs when switching to a different repository
+  useEffect(() => {
+    if (prevRepoPathRef.current !== repoPath) {
+      prevRepoPathRef.current = repoPath;
+      setDevServerUrl('');
+      setVisualBaseUrl('');
+      setVisualHeadUrl('');
+      setShowVisualUrls(false);
+    }
+  }, [repoPath]);
+
+  // Reset run-scoped transient view state & cancel in-flight spinners when switching runs
+  useEffect(() => {
+    if (prevRunIdRef.current !== runId) {
+      prevRunIdRef.current = runId;
+      e2eReqSeqRef.current += 1;
+      visualReqSeqRef.current += 1;
+      healingReqSeqRef.current += 1;
+      planReqSeqRef.current += 1;
+      setShowFullSpec(false);
+      setAppliedPatches({});
+      setPatchedHistory([]);
+      setPatchingIds({});
+      setUndoingIds({});
+      setRunningE2e(false);
+      setRunningSingleTestId(null);
+      setLoadingVisual(false);
+      setLoadingPlan(false);
+      setLoadingSelfHealing(false);
+    }
+  }, [runId]);
 
   const markCopied = useCallback((key: string) => {
     setCopiedKey(key);
@@ -336,20 +470,28 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     [markCopied, onNotify]
   );
 
-  // Sync initialTab & theme when modal opens
+  // Sync initialTab & lightbox when modal opens
   useEffect(() => {
     if (!open) return;
     setActiveTab(initialTab);
-    setVisualTheme(theme);
     setLightbox(null);
-  }, [open, initialTab, theme]);
+    if (runId) {
+      const cachedForTheme =
+        visualReportCacheRef.current.get(visualCacheKey(runId, theme)) ??
+        visualReportCacheRef.current.get(visualCacheKey(runId, visualTheme));
+      setVisualTheme(cachedForTheme?.entries[0]?.theme ?? theme);
+    } else {
+      setVisualTheme(theme);
+    }
+  }, [open, initialTab, theme, runId, visualCacheKey]);
 
-  // ESC closes lightbox first, then modal
+  // ESC closes lightbox first, then modal — capture phase + stopImmediatePropagation prevents App.tsx from closing the whole modal
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         ev.preventDefault();
+        ev.stopImmediatePropagation();
         if (lightbox) {
           setLightbox(null);
         } else {
@@ -357,67 +499,114 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [open, lightbox, onClose]);
+
+  const handleRetryMcp = useCallback(() => {
+    const seq = ++mcpReqSeqRef.current;
+    mcpConfigCacheRef.current = null;
+    setLoadingMcp(true);
+    setMcpError(null);
+    apiClient
+      .getMcpConfig()
+      .then((cfg) => {
+        if (mcpReqSeqRef.current !== seq) return;
+        mcpConfigCacheRef.current = cfg;
+        setMcpConfig(cfg);
+      })
+      .catch((err) => {
+        if (mcpReqSeqRef.current !== seq) return;
+        setMcpError(
+          err instanceof Error ? err.message : 'Không thể tải cấu hình PrismReview MCP Server'
+        );
+      })
+      .finally(() => {
+        if (mcpReqSeqRef.current === seq) {
+          setLoadingMcp(false);
+        }
+      });
+  }, []);
 
   // Load Tab 1 (Test Plan), Tab 2 (Self-Healing), and Tab 4 (MCP Config) on open
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setLoadingPlan(false);
+      setLoadingSelfHealing(false);
+      setLoadingMcp(false);
+      return;
+    }
     let cancelled = false;
+    const originRunId = runId;
 
     // MCP config (global, cached once — check client prefetch cache synchronously first)
     const cachedMcp = mcpConfigCacheRef.current ?? apiClient.peekMcpConfig();
     if (cachedMcp) {
       mcpConfigCacheRef.current = cachedMcp;
       setMcpConfig(cachedMcp);
+      setMcpError(null);
+      setLoadingMcp(false);
     } else {
+      const mcpSeq = ++mcpReqSeqRef.current;
       setLoadingMcp(true);
       setMcpError(null);
       apiClient
         .getMcpConfig()
         .then((cfg) => {
-          if (cancelled) return;
+          if (cancelled || mcpReqSeqRef.current !== mcpSeq) return;
           mcpConfigCacheRef.current = cfg;
           setMcpConfig(cfg);
         })
         .catch((err) => {
-          if (cancelled) return;
+          if (cancelled || mcpReqSeqRef.current !== mcpSeq) return;
           setMcpError(
             err instanceof Error ? err.message : 'Không thể tải cấu hình PrismReview MCP Server'
           );
         })
         .finally(() => {
-          if (!cancelled) setLoadingMcp(false);
+          if (mcpReqSeqRef.current === mcpSeq) {
+            setLoadingMcp(false);
+          }
         });
     }
 
-    if (!runId) {
+    if (!originRunId) {
       setTestPlan(null);
       setVerification(null);
       setSelfHealingReport(null);
       setVisualReport(null);
+      setLoadingPlan(false);
+      setLoadingSelfHealing(false);
       return () => {
         cancelled = true;
+        setLoadingPlan(false);
+        setLoadingSelfHealing(false);
+        setLoadingMcp(false);
       };
     }
 
     // Restore cached runtime verification & visual diff for this runId
-    const cachedVerification = verificationCacheRef.current.get(runId) ?? null;
+    const cachedVerification = verificationCacheRef.current.get(originRunId) ?? null;
     setVerification(cachedVerification);
     setE2eError(null);
 
-    const cachedVisual = visualReportCacheRef.current.get(runId) ?? null;
+    const cachedVisual =
+      visualReportCacheRef.current.get(visualCacheKey(originRunId, theme)) ??
+      visualReportCacheRef.current.get(visualCacheKey(originRunId, theme === 'dark' ? 'light' : 'dark')) ??
+      null;
     setVisualReport(cachedVisual);
     setSelectedVisualId(cachedVisual?.entries[0]?.id ?? null);
+    if (cachedVisual?.entries[0]?.theme) {
+      setVisualTheme(cachedVisual.entries[0].theme);
+    }
     sliderLivePosRef.current = 42;
     setSliderPos(42);
     setVisualError(null);
 
     // Tab 1: Auto-fetch PR Test Plan (cached per runId + idle prefetch cache)
-    const cachedPlan = testPlanCacheRef.current.get(runId) ?? apiClient.peekTestPlan(runId);
+    const cachedPlan = testPlanCacheRef.current.get(originRunId) ?? apiClient.peekTestPlan(originRunId);
     if (cachedPlan) {
-      testPlanCacheRef.current.set(runId, cachedPlan);
+      testPlanCacheRef.current.set(originRunId, cachedPlan);
       setTestPlan(cachedPlan);
       setSelectedTestCaseId((prev) =>
         prev && cachedPlan.testCases.some((tc) => tc.id === prev)
@@ -425,36 +614,46 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
           : (cachedPlan.testCases[0]?.id ?? null)
       );
       setPlanError(null);
+      setLoadingPlan(false);
     } else {
+      const planSeq = ++planReqSeqRef.current;
       setLoadingPlan(true);
       setPlanError(null);
       setTestPlan(null);
       apiClient
-        .generateTestPlan(runId)
+        .generateTestPlan(originRunId)
         .then((plan) => {
-          if (cancelled) return;
-          testPlanCacheRef.current.set(runId, plan);
+          testPlanCacheRef.current.set(originRunId, plan);
+          if (cancelled || activeRunIdRef.current !== originRunId || planReqSeqRef.current !== planSeq) {
+            return;
+          }
           setTestPlan(plan);
           setSelectedTestCaseId(plan.testCases[0]?.id ?? null);
         })
         .catch((err) => {
-          if (cancelled) return;
+          if (cancelled || activeRunIdRef.current !== originRunId || planReqSeqRef.current !== planSeq) {
+            return;
+          }
           setPlanError(
             err instanceof Error ? err.message : 'Không thể sinh kế hoạch kiểm thử PR Test Plan'
           );
         })
         .finally(() => {
-          if (!cancelled) setLoadingPlan(false);
+          if (planReqSeqRef.current === planSeq) {
+            setLoadingPlan(false);
+          }
         });
     }
 
-    // Tab 2: Auto-fetch Autify Self-Healing analysis (cached per runId + idle prefetch cache)
-    const cachedHealing =
-      selfHealingCacheRef.current.get(runId) ?? apiClient.peekSelfHealing(runId);
+    // Tab 2: Auto-fetch Autify Self-Healing analysis (prefer fresh apiClient cache over stale local ref)
+    const clientCachedHealing = apiClient.peekSelfHealing(originRunId);
+    const localCachedHealing = selfHealingCacheRef.current.get(originRunId);
+    const cachedHealing = clientCachedHealing ?? localCachedHealing;
     if (cachedHealing) {
-      selfHealingCacheRef.current.set(runId, cachedHealing);
+      selfHealingCacheRef.current.set(originRunId, cachedHealing);
       setSelfHealingReport(cachedHealing);
       setSelfHealingError(null);
+      setLoadingSelfHealing(false);
       const preApplied: Record<string, string> = {};
       for (const p of cachedHealing.proposals) {
         if (p.appliedPatchId) preApplied[p.id] = p.appliedPatchId;
@@ -463,14 +662,21 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         setAppliedPatches((prev) => ({ ...preApplied, ...prev }));
       }
     } else {
+      const healingSeq = ++healingReqSeqRef.current;
       setLoadingSelfHealing(true);
       setSelfHealingError(null);
       setSelfHealingReport(null);
       apiClient
-        .analyzeSelfHealing(runId)
+        .analyzeSelfHealing(originRunId)
         .then((report) => {
-          if (cancelled) return;
-          selfHealingCacheRef.current.set(runId, report);
+          selfHealingCacheRef.current.set(originRunId, report);
+          if (
+            cancelled ||
+            activeRunIdRef.current !== originRunId ||
+            healingReqSeqRef.current !== healingSeq
+          ) {
+            return;
+          }
           setSelfHealingReport(report);
           const preApplied: Record<string, string> = {};
           for (const p of report.proposals) {
@@ -481,39 +687,71 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
           }
         })
         .catch((err) => {
-          if (cancelled) return;
+          if (
+            cancelled ||
+            activeRunIdRef.current !== originRunId ||
+            healingReqSeqRef.current !== healingSeq
+          ) {
+            return;
+          }
           setSelfHealingError(
             err instanceof Error ? err.message : 'Không thể quét selector .spec trong PR'
           );
         })
         .finally(() => {
-          if (!cancelled) setLoadingSelfHealing(false);
+          if (healingReqSeqRef.current === healingSeq) {
+            setLoadingSelfHealing(false);
+          }
         });
     }
 
     return () => {
       cancelled = true;
+      setLoadingPlan(false);
+      setLoadingSelfHealing(false);
+      setLoadingMcp(false);
     };
-  }, [open, runId]);
+  }, [open, runId, theme, visualCacheKey]);
 
   const handleRunVisualRegression = useCallback(
     async (overrideTheme?: 'dark' | 'light') => {
       if (!runId) return;
+      const originRunId = runId;
+      const targetTheme = overrideTheme ?? visualTheme;
+      const reqSeq = ++visualReqSeqRef.current;
       setLoadingVisual(true);
       setVisualError(null);
-      const targetTheme = overrideTheme ?? visualTheme;
       try {
-        const report = await apiClient.runVisualRegression(runId, {
+        const detectedRoutes = testPlan?.detectedRoutes.map((r) => r.path).filter(Boolean);
+        const report = (await apiClient.runVisualRegression(originRunId, {
           baseUrl: visualBaseUrl.trim() || undefined,
           headUrl: visualHeadUrl.trim() || undefined,
+          routes: detectedRoutes && detectedRoutes.length > 0 ? detectedRoutes : undefined,
           theme: targetTheme
-        });
-        visualReportCacheRef.current.set(runId, report);
+        })) as VisualReportWithFallback;
+        setBoundedCache(
+          visualReportCacheRef.current,
+          visualCacheKey(originRunId, targetTheme),
+          report
+        );
+        if (activeRunIdRef.current !== originRunId || visualReqSeqRef.current !== reqSeq) {
+          return;
+        }
         setVisualReport(report);
         setSelectedVisualId(report.entries[0]?.id ?? null);
         applySliderDomPosition(42);
         setSliderPos(42);
+        if (report.fallbackReason) {
+          onNotify?.({
+            kind: 'info',
+            title: 'Chuyển sang PR Sandbox',
+            description: report.fallbackReason
+          });
+        }
       } catch (err) {
+        if (activeRunIdRef.current !== originRunId || visualReqSeqRef.current !== reqSeq) {
+          return;
+        }
         const msg =
           err instanceof Error ? err.message : 'Không thể chụp và so sánh Visual Diff';
         setVisualError(msg);
@@ -523,39 +761,143 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
           description: msg
         });
       } finally {
-        setLoadingVisual(false);
+        if (visualReqSeqRef.current === reqSeq) {
+          setLoadingVisual(false);
+        }
       }
     },
-    [runId, visualBaseUrl, visualHeadUrl, visualTheme, onNotify]
+    [
+      runId,
+      visualBaseUrl,
+      visualHeadUrl,
+      visualTheme,
+      testPlan,
+      onNotify,
+      applySliderDomPosition,
+      visualCacheKey
+    ]
   );
 
   // Auto-trigger 1 initial Chromium Sandbox Visual Diff the first time user opens Tab 3
   useEffect(() => {
     if (!open || !runId || activeTab !== 'visual-diff') return;
-    if (visualReportCacheRef.current.has(runId)) return;
-    if (visualAutoTriggeredRef.current.has(runId)) return;
-    visualAutoTriggeredRef.current.add(runId);
-    void handleRunVisualRegression(theme);
-  }, [open, runId, activeTab, theme, handleRunVisualRegression]);
+    const key = visualCacheKey(runId, visualTheme);
+    if (visualReportCacheRef.current.has(key)) return;
+    if (visualAutoTriggeredRef.current.has(key)) return;
+    visualAutoTriggeredRef.current.add(key);
+    void handleRunVisualRegression(visualTheme);
+  }, [open, runId, activeTab, visualTheme, handleRunVisualRegression, visualCacheKey]);
 
-  const handleRunE2e = async () => {
+  const handleVisualThemeSwitch = useCallback(
+    (nextTheme: 'dark' | 'light') => {
+      setVisualTheme(nextTheme);
+      if (!runId || nextTheme === visualTheme) return;
+      const key = visualCacheKey(runId, nextTheme);
+      const cached = visualReportCacheRef.current.get(key);
+      if (cached) {
+        setVisualReport(cached);
+        setSelectedVisualId(cached.entries[0]?.id ?? null);
+        setVisualError(null);
+      } else {
+        visualAutoTriggeredRef.current.add(key);
+        void handleRunVisualRegression(nextTheme);
+      }
+    },
+    [runId, visualTheme, visualCacheKey, handleRunVisualRegression]
+  );
+
+  const handleRunE2e = async (testCaseIds?: string[]) => {
     if (!runId || runningE2e) return;
+    const originRunId = runId;
+    const reqSeq = ++e2eReqSeqRef.current;
+    const isSingleRun = Boolean(testCaseIds && testCaseIds.length === 1);
     setRunningE2e(true);
+    setRunningSingleTestId(isSingleRun ? testCaseIds![0] : null);
     setE2eError(null);
     setShowFullSpec(false);
     try {
-      const result = await apiClient.runRuntimeVerification(runId, {
-        baseUrl: devServerUrl.trim() || undefined,
-        enableSelfHealing
-      });
-      verificationCacheRef.current.set(runId, result);
-      setVerification(result);
-      if (result.results.length > 0) {
-        const firstFailed = result.results.find((r) => r.status === 'failed');
-        const firstHealed = result.results.find((r) => r.status === 'healed');
-        const target = firstFailed ?? firstHealed ?? result.results[0];
+      const normalizedUrl = normalizeDisplayLiveUrl(devServerUrl);
+      const requestBaseUrl = devServerUrl.trim()
+        ? (normalizedUrl.normalized ?? devServerUrl.trim())
+        : undefined;
+      const result = (await apiClient.runRuntimeVerification(originRunId, {
+        baseUrl: requestBaseUrl,
+        enableSelfHealing,
+        ...(testCaseIds && testCaseIds.length > 0 ? { testCaseIds } : {})
+      })) as VerificationRunWithFallback;
+
+      if (activeRunIdRef.current !== originRunId || e2eReqSeqRef.current !== reqSeq) {
+        if (result.status !== 'error' && !result.error && !isSingleRun) {
+          setBoundedCache(verificationCacheRef.current, originRunId, result);
+        }
+        return;
+      }
+
+      // S1-C6-01: Never treat status === 'error' as green Pass 0/N and never cache broken runs
+      if (result.status === 'error' || Boolean(result.error)) {
+        const errMsg =
+          result.error ?? 'Không thể khởi chạy trình duyệt Chromium để chạy xác minh E2E.';
+        verificationCacheRef.current.delete(originRunId);
+        setVerification(result);
+        setE2eError(errMsg);
+        onNotify?.({
+          kind: 'error',
+          title: 'Chạy Chromium E2E thất bại',
+          description: errMsg
+        });
+        return;
+      }
+
+      let finalVerification: VerificationRunWithFallback = result;
+      if (isSingleRun && verification && verification.status !== 'error' && !verification.error) {
+        const mergedById = new Map<string, PrTestCaseResult>();
+        for (const existing of verification.results) {
+          mergedById.set(existing.testCaseId, existing);
+        }
+        for (const fresh of result.results) {
+          mergedById.set(fresh.testCaseId, fresh);
+        }
+        const mergedResults = Array.from(mergedById.values());
+        const mergedTotals = {
+          total: mergedResults.length,
+          passed: mergedResults.filter((r) => r.status === 'passed').length,
+          healed: mergedResults.filter((r) => r.status === 'healed').length,
+          failed: mergedResults.filter((r) => r.status === 'failed').length,
+          consoleErrors: mergedResults.reduce(
+            (acc, r) =>
+              acc + r.diagnostics.filter((d) => d.kind === 'console-error' || d.kind === 'page-error').length,
+            0
+          ),
+          networkErrors: mergedResults.reduce(
+            (acc, r) => acc + r.diagnostics.filter((d) => d.kind === 'network-error').length,
+            0
+          )
+        };
+        finalVerification = {
+          ...result,
+          results: mergedResults,
+          totals: mergedTotals,
+          status:
+            mergedTotals.failed > 0
+              ? 'failed'
+              : mergedTotals.healed > 0
+                ? 'healed'
+                : 'passed'
+        };
+      }
+
+      setBoundedCache(verificationCacheRef.current, originRunId, finalVerification);
+      setVerification(finalVerification);
+
+      if (!isSingleRun && finalVerification.results.length > 0) {
+        const firstFailed = finalVerification.results.find((r) => r.status === 'failed');
+        const firstHealed = finalVerification.results.find((r) => r.status === 'healed');
+        const target = firstFailed ?? firstHealed ?? finalVerification.results[0];
         if (target) setSelectedTestCaseId(target.testCaseId);
       }
+
+      const modeLabel =
+        finalVerification.browserInfo.mode === 'chromium-live' ? 'Live Server' : 'PR Sandbox';
       onNotify?.({
         kind: result.totals.failed > 0 ? 'error' : 'success',
         title:
@@ -564,9 +906,14 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
             : result.totals.healed > 0
               ? `Chromium E2E Xanh · Autify tự chữa ${result.totals.healed} kịch bản`
               : `Chromium E2E Pass ${result.totals.passed}/${result.totals.total}`,
-        description: `${result.browserInfo.mode === 'chromium-live' ? 'Chromium Live' : 'Chromium Sandbox'} · ${formatDuration(result.durationMs)}`
+        description: result.fallbackReason
+          ? `${result.fallbackReason} · ${formatDuration(result.durationMs)}`
+          : `${modeLabel} · ${formatDuration(result.durationMs)}`
       });
     } catch (err) {
+      if (activeRunIdRef.current !== originRunId || e2eReqSeqRef.current !== reqSeq) {
+        return;
+      }
       const msg =
         err instanceof Error ? err.message : 'Chạy xác minh Chromium E2E thất bại';
       setE2eError(msg);
@@ -576,18 +923,28 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         description: msg
       });
     } finally {
-      setRunningE2e(false);
+      if (e2eReqSeqRef.current === reqSeq) {
+        setRunningE2e(false);
+        setRunningSingleTestId(null);
+      }
     }
   };
 
   const handleRescanSelfHealing = async () => {
     if (!runId || loadingSelfHealing) return;
+    const originRunId = runId;
+    const reqSeq = ++healingReqSeqRef.current;
     setLoadingSelfHealing(true);
     setSelfHealingError(null);
+    selfHealingCacheRef.current.delete(originRunId);
     try {
-      const report = await apiClient.analyzeSelfHealing(runId, { force: true });
-      selfHealingCacheRef.current.set(runId, report);
+      const report = await apiClient.analyzeSelfHealing(originRunId, { force: true });
+      selfHealingCacheRef.current.set(originRunId, report);
+      if (activeRunIdRef.current !== originRunId || healingReqSeqRef.current !== reqSeq) {
+        return;
+      }
       setSelfHealingReport(report);
+      onSelfHealingChanged?.(report.brokenSelectorsFound);
       onNotify?.({
         kind: 'info',
         title: `Đã quét ${report.scannedSpecFiles} file .spec`,
@@ -597,6 +954,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
             : 'Tất cả selector đều tương thích với thay đổi PR'
       });
     } catch (err) {
+      if (activeRunIdRef.current !== originRunId || healingReqSeqRef.current !== reqSeq) {
+        return;
+      }
       const msg =
         err instanceof Error ? err.message : 'Không thể quét lại selector .spec';
       setSelfHealingError(msg);
@@ -606,20 +966,45 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         description: msg
       });
     } finally {
-      setLoadingSelfHealing(false);
+      if (healingReqSeqRef.current === reqSeq) {
+        setLoadingSelfHealing(false);
+      }
     }
   };
 
   const handleUndoProposal = useCallback(
-    async (proposalId: string, patchId: string) => {
+    async (proposalId: string, patchId: string, originRunIdParam?: string | null) => {
+      const targetRunId = originRunIdParam ?? activeRunIdRef.current;
       setUndoingIds((prev) => ({ ...prev, [proposalId]: true }));
       try {
         const res = await apiClient.undoLocalPatch(patchId);
+        if (targetRunId) {
+          selfHealingCacheRef.current.delete(targetRunId);
+        }
+        let nextPatchedCount = 0;
         setAppliedPatches((prev) => {
           const next = { ...prev };
           delete next[proposalId];
+          nextPatchedCount = Object.keys(next).length;
           return next;
         });
+        setPatchedHistory((prev) => prev.filter((item) => item.patchId !== patchId));
+        if (targetRunId && activeRunIdRef.current === targetRunId && selfHealingReport) {
+          const remaining = Math.max(0, selfHealingReport.brokenSelectorsFound - nextPatchedCount);
+          onSelfHealingChanged?.(remaining);
+        } else if (targetRunId) {
+          // Sync latest count even if user clicked Undo from Toast after closing modal
+          apiClient
+            .analyzeSelfHealing(targetRunId, { force: true })
+            .then((fresh) => {
+              selfHealingCacheRef.current.set(targetRunId, fresh);
+              if (activeRunIdRef.current === targetRunId) {
+                setSelfHealingReport(fresh);
+              }
+              onSelfHealingChanged?.(fresh.brokenSelectorsFound);
+            })
+            .catch(() => {});
+        }
         onNotify?.({
           kind: 'info',
           title: 'Đã hoàn tác bản vá selector',
@@ -635,16 +1020,29 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         setUndoingIds((prev) => ({ ...prev, [proposalId]: false }));
       }
     },
-    [onNotify]
+    [onNotify, onSelfHealingChanged, selfHealingReport]
   );
 
   const handleApplyProposal = async (proposal: SelfHealingProposal) => {
     if (!runId || patchingIds[proposal.id]) return;
+    const originRunId = runId;
     setPatchingIds((prev) => ({ ...prev, [proposal.id]: true }));
     try {
-      const res = await apiClient.applySelfHealing(runId, { proposal });
+      const res = await apiClient.applySelfHealing(originRunId, { proposal });
       const patchId = res.patch.patchId;
-      setAppliedPatches((prev) => ({ ...prev, [proposal.id]: patchId }));
+      selfHealingCacheRef.current.delete(originRunId);
+      setAppliedPatches((prev) => {
+        const next = { ...prev, [proposal.id]: patchId };
+        if (selfHealingReport && activeRunIdRef.current === originRunId) {
+          const patchedInReport = selfHealingReport.proposals.filter((p) => Boolean(next[p.id])).length;
+          onSelfHealingChanged?.(Math.max(0, selfHealingReport.brokenSelectorsFound - patchedInReport));
+        }
+        return next;
+      });
+      setPatchedHistory((prev) => [
+        { proposal, patchId },
+        ...prev.filter((item) => item.proposal.id !== proposal.id)
+      ]);
       onNotify?.({
         kind: 'success',
         title: `Đã vá selector trong ${proposal.specFilePath.split('/').pop() ?? proposal.specFilePath}`,
@@ -652,7 +1050,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         action: {
           label: 'Hoàn tác',
           onClick: () => {
-            void handleUndoProposal(proposal.id, patchId);
+            void handleUndoProposal(proposal.id, patchId, originRunId);
           }
         }
       });
@@ -666,26 +1064,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       setPatchingIds((prev) => ({ ...prev, [proposal.id]: false }));
     }
   };
-
-  // Interactive split slider — direct DOM style updates during pointer drag for locked 60 FPS
-  // with zero per-pixel React re-renders and zero per-move layout reflows
-  const applySliderDomPosition = useCallback((pct: number) => {
-    const clamped = Math.max(0, Math.min(100, pct));
-    sliderLivePosRef.current = clamped;
-    if (sliderClipRef.current) {
-      sliderClipRef.current.style.clipPath = `inset(0 ${100 - clamped}% 0 0)`;
-    }
-    if (sliderDividerRef.current) {
-      sliderDividerRef.current.style.left = `${clamped}%`;
-    }
-    const rounded = Math.round(clamped);
-    if (sliderPctLabelRef.current) {
-      sliderPctLabelRef.current.textContent = `Kéo thanh giữa · ${rounded}% / ${100 - rounded}%`;
-    }
-    if (sliderRangeRef.current) {
-      sliderRangeRef.current.value = String(rounded);
-    }
-  }, []);
 
   const updateSliderFromClientX = useCallback(
     (clientX: number, cachedRect?: DOMRect | null) => {
@@ -728,6 +1106,19 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     setSliderPos(sliderLivePosRef.current);
   };
 
+  const handleSliderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    let next: number | null = null;
+    if (e.key === 'ArrowLeft') next = Math.max(0, Math.round(sliderPos) - (e.shiftKey ? 10 : 2));
+    else if (e.key === 'ArrowRight') next = Math.min(100, Math.round(sliderPos) + (e.shiftKey ? 10 : 2));
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = 100;
+    if (next !== null) {
+      e.preventDefault();
+      applySliderDomPosition(next);
+      setSliderPos(next);
+    }
+  };
+
   // Derived data
   const resultByTestCaseId = useMemo(() => {
     const map = new Map<string, PrTestCaseResult>();
@@ -762,6 +1153,39 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     );
   }, [visualReport, selectedVisualId]);
 
+  // Synchronize leaf slider DOM elements whenever sliderPos, mode, or selected visual entry changes
+  useLayoutEffect(() => {
+    if (open && activeTab === 'visual-diff' && visualMode === 'slider' && activeVisualEntry) {
+      applySliderDomPosition(sliderPos);
+    }
+  }, [open, activeTab, visualMode, activeVisualEntry, sliderPos, applySliderDomPosition]);
+
+  // Merge static PR self-healing proposals with runtime-discovered healed selectors from Tab 1 (S1-C6-13)
+  const mergedSelfHealingProposals = useMemo(() => {
+    const staticList = (selfHealingReport?.proposals ?? []).map((p) => ({
+      proposal: p,
+      fromRuntime: false
+    }));
+    const seen = new Set(
+      staticList.map(
+        (item) =>
+          `${item.proposal.specFilePath}:${item.proposal.specLine}:${item.proposal.originalSelector}`
+      )
+    );
+    if (verification && verification.status !== 'error') {
+      for (const res of verification.results) {
+        for (const h of res.healedSelectors) {
+          const key = `${h.specFilePath}:${h.specLine}:${h.originalSelector}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            staticList.push({ proposal: h, fromRuntime: true });
+          }
+        }
+      }
+    }
+    return staticList;
+  }, [selfHealingReport, verification]);
+
   const activeMcpSnippet = useMemo(() => {
     if (!mcpConfig) return { filename: '', content: '' };
     if (mcpClientTab === 'claude') {
@@ -776,6 +1200,12 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   // Tab badge helpers
   const e2eBadge = useMemo(() => {
     if (verification) {
+      if (verification.status === 'error' || Boolean(verification.error)) {
+        return {
+          text: 'Lỗi',
+          tone: 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
+        };
+      }
       const ok = verification.totals.passed + verification.totals.healed;
       const tone =
         verification.totals.failed > 0
@@ -794,12 +1224,21 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     return null;
   }, [verification, testPlan]);
 
+  const patchedCount = useMemo(
+    () =>
+      mergedSelfHealingProposals.filter((item) =>
+        Boolean(appliedPatches[item.proposal.id] ?? item.proposal.appliedPatchId)
+      ).length,
+    [mergedSelfHealingProposals, appliedPatches]
+  );
+
+  const remainingBrokenCount = Math.max(0, mergedSelfHealingProposals.length - patchedCount);
+
   const selfHealingBadge = useMemo(() => {
-    if (!selfHealingReport) return null;
-    const broken = selfHealingReport.brokenSelectorsFound;
-    if (broken > 0) {
+    if (!selfHealingReport && mergedSelfHealingProposals.length === 0) return null;
+    if (remainingBrokenCount > 0) {
       return {
-        text: `${broken}`,
+        text: `${remainingBrokenCount}`,
         tone: 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
       };
     }
@@ -807,7 +1246,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       text: '0',
       tone: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
     };
-  }, [selfHealingReport]);
+  }, [selfHealingReport, mergedSelfHealingProposals.length, remainingBrokenCount]);
 
   const visualBadge = useMemo(() => {
     if (!visualReport) return null;
@@ -823,9 +1262,12 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
 
   if (!open) return null;
 
-  const patchedCount = selfHealingReport
-    ? selfHealingReport.proposals.filter((p) => Boolean(appliedPatches[p.id])).length
-    : 0;
+  const liveUrlPreview = normalizeDisplayLiveUrl(devServerUrl);
+  const defaultPlaceholderUrl = testPlan?.baseUrl ?? 'http://localhost:4200';
+  const verificationHasError = Boolean(
+    verification && (verification.status === 'error' || Boolean(verification.error))
+  );
+  const isLiveE2eScreenshot = verification?.browserInfo.mode === 'chromium-live';
 
   const visualViewportW =
     activeVisualEntry && activeVisualEntry.viewport.width > 0
@@ -888,15 +1330,19 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
             {verification && (
               <span
                 className={`hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[10.5px] font-semibold sm:inline-flex ${
-                  verification.browserInfo.mode === 'chromium-live'
-                    ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
+                  verificationHasError
+                    ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
+                    : verification.browserInfo.mode === 'chromium-live'
+                      ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
                 }`}
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-current" />
-                {verification.browserInfo.mode === 'chromium-live'
-                  ? 'Chromium Live'
-                  : 'Chromium Sandbox'}
+                {verificationHasError
+                  ? 'Chromium Lỗi'
+                  : verification.browserInfo.mode === 'chromium-live'
+                    ? 'Live Server'
+                    : 'PR Sandbox'}
               </span>
             )}
             <button
@@ -998,7 +1444,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           type="text"
                           value={devServerUrl}
                           onChange={(e) => setDevServerUrl(e.target.value)}
-                          placeholder="http://localhost:4200 — để trống để chạy PR Chromium Sandbox"
+                          placeholder={`${defaultPlaceholderUrl} — để trống để chạy PR Sandbox`}
                           aria-label="Dev Server URL (tùy chọn)"
                           className="w-full rounded-xl bg-[var(--bg-surface-2)]/85 py-1.5 pr-3 pl-8.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
                         />
@@ -1021,7 +1467,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
                             enableSelfHealing
                               ? 'bg-violet-600 dark:bg-violet-500'
-                              : 'bg-[var(--bg-canvas)]'
+                              : 'bg-slate-300 dark:bg-slate-600'
                           }`}
                         >
                           <span
@@ -1052,20 +1498,32 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                     <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-snug text-[var(--text-muted)]">
                       <span
                         className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                          devServerUrl.trim() ? 'bg-emerald-500' : 'bg-sky-400'
+                          devServerUrl.trim()
+                            ? liveUrlPreview.valid
+                              ? 'bg-emerald-500'
+                              : 'bg-amber-500'
+                            : 'bg-sky-400'
                         }`}
                       />
                       {devServerUrl.trim() ? (
-                        <span className="truncate">
-                          <strong className="font-semibold text-[var(--text-secondary)]">
-                            Live Server:
-                          </strong>{' '}
-                          Chromium sẽ mở trực tiếp{' '}
-                          <span className="font-mono text-[var(--text-primary)]">
-                            {devServerUrl.trim()}
-                          </span>{' '}
-                          để chạy E2E, bắt lỗi console &amp; HTTP 5xx thực tế.
-                        </span>
+                        liveUrlPreview.valid && liveUrlPreview.normalized ? (
+                          <span className="truncate">
+                            <strong className="font-semibold text-[var(--text-secondary)]">
+                              Live Server:
+                            </strong>{' '}
+                            Chromium sẽ mở trực tiếp{' '}
+                            <span className="font-mono text-[var(--text-primary)]">
+                              {liveUrlPreview.normalized}
+                            </span>{' '}
+                            để chạy E2E, bắt lỗi console &amp; HTTP 5xx thực tế.
+                          </span>
+                        ) : (
+                          <span className="truncate text-amber-700 dark:text-amber-300">
+                            <strong>URL chưa hợp lệ:</strong> vui lòng nhập dạng{' '}
+                            <span className="font-mono">{defaultPlaceholderUrl}</span> (nếu không kết
+                            nối được sẽ cảnh báo và chuyển sang PR Sandbox).
+                          </span>
+                        )
                       ) : (
                         <span className="truncate">
                           <strong className="font-semibold text-[var(--text-secondary)]">
@@ -1074,7 +1532,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           dựng nhanh từ code thay đổi trong PR để kiểm tra cấu trúc — nhập URL dev
                           server thật (vd:{' '}
                           <span className="font-mono text-[var(--text-secondary)]">
-                            http://localhost:4200
+                            {defaultPlaceholderUrl}
                           </span>
                           ) nếu muốn test app đang chạy.
                         </span>
@@ -1153,35 +1611,57 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                     </div>
                   </div>
 
-                  {/* Error Banners */}
-                  {(planError || e2eError) && (
+                  {/* Error Banners (including Chromium launch status === 'error') */}
+                  {(planError || e2eError || verificationHasError) && (
                     <div className="flex items-center justify-between gap-3 rounded-xl bg-rose-500/14 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300">
                       <div className="flex items-center gap-2">
                         <AlertTriangle className="h-4 w-4 shrink-0" />
-                        <span>{e2eError ?? planError}</span>
+                        <span>
+                          {e2eError ??
+                            (verificationHasError ? verification?.error : null) ??
+                            planError}
+                        </span>
                       </div>
                       <button
                         type="button"
                         onClick={() => {
-                          if (e2eError) {
+                          if (e2eError || verificationHasError) {
                             void handleRunE2e();
                           } else if (runId) {
-                            testPlanCacheRef.current.delete(runId);
+                            const originRunId = runId;
+                            const seq = ++planReqSeqRef.current;
+                            testPlanCacheRef.current.delete(originRunId);
                             setPlanError(null);
                             setLoadingPlan(true);
                             apiClient
-                              .generateTestPlan(runId, { force: true })
+                              .generateTestPlan(originRunId, { force: true })
                               .then((plan) => {
-                                testPlanCacheRef.current.set(runId, plan);
+                                testPlanCacheRef.current.set(originRunId, plan);
+                                if (
+                                  activeRunIdRef.current !== originRunId ||
+                                  planReqSeqRef.current !== seq
+                                ) {
+                                  return;
+                                }
                                 setTestPlan(plan);
                                 setSelectedTestCaseId(plan.testCases[0]?.id ?? null);
                               })
                               .catch((err) => {
+                                if (
+                                  activeRunIdRef.current !== originRunId ||
+                                  planReqSeqRef.current !== seq
+                                ) {
+                                  return;
+                                }
                                 setPlanError(
                                   err instanceof Error ? err.message : 'Tải Test Plan thất bại'
                                 );
                               })
-                              .finally(() => setLoadingPlan(false));
+                              .finally(() => {
+                                if (planReqSeqRef.current === seq) {
+                                  setLoadingPlan(false);
+                                }
+                              });
                           }
                         }}
                         className="shrink-0 rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/28"
@@ -1191,8 +1671,16 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                     </div>
                   )}
 
-                  {/* KPI Summary Strip after Runtime Verification */}
-                  {verification && (
+                  {/* Explicit Live-to-Sandbox Fallback Warning Banner */}
+                  {verification && !verificationHasError && verification.fallbackReason && (
+                    <div className="flex items-center gap-2 rounded-xl bg-amber-500/14 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                      <span>{verification.fallbackReason}</span>
+                    </div>
+                  )}
+
+                  {/* KPI Summary Strip after Runtime Verification (hidden when launch failed) */}
+                  {verification && !verificationHasError && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--bg-surface)]/85 px-3.5 py-1.5 shadow-xs">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
@@ -1204,8 +1692,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         >
                           <Globe className="h-3 w-3" />
                           {verification.browserInfo.mode === 'chromium-live'
-                            ? 'Chromium Live'
-                            : 'Chromium Sandbox'}
+                            ? 'Live Server'
+                            : 'PR Sandbox'}
                         </span>
 
                         <KpiPill
@@ -1443,6 +1931,19 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               </div>
 
                               <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={runningE2e || !runId}
+                                  onClick={() => void handleRunE2e([selectedTestCase.id])}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500/16 px-2.5 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 disabled:opacity-50 dark:text-violet-300"
+                                >
+                                  {runningSingleTestId === selectedTestCase.id ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Play className="h-3 w-3 fill-current" />
+                                  )}
+                                  <span>Chạy kịch bản này</span>
+                                </button>
                                 {selectedTestCase.sourceFilePath && onOpenInEditor && (
                                   <button
                                     type="button"
@@ -1454,19 +1955,21 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                     <span>Mở trong {editorLabel || 'Editor'}</span>
                                   </button>
                                 )}
-                                {selectedTestCase.sourceFilePath && onJumpToFile && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      onJumpToFile(selectedTestCase.sourceFilePath);
-                                      onClose();
-                                    }}
-                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:text-[var(--text-primary)]"
-                                  >
-                                    <Eye className="h-3 w-3" />
-                                    <span>Xem Diff</span>
-                                  </button>
-                                )}
+                                {selectedTestCase.sourceFilePath &&
+                                  onJumpToFile &&
+                                  prFilePathSet.has(selectedTestCase.sourceFilePath) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onJumpToFile(selectedTestCase.sourceFilePath);
+                                        onClose();
+                                      }}
+                                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:text-[var(--text-primary)]"
+                                    >
+                                      <Eye className="h-3 w-3" />
+                                      <span>Xem Diff</span>
+                                    </button>
+                                  )}
                               </div>
                             </div>
 
@@ -1492,7 +1995,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                       <div className="flex items-center justify-between gap-2 px-1">
                                         <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
                                           <Camera className="h-3.5 w-3.5 text-sky-600 dark:text-sky-300" />
-                                          Ảnh chụp Chromium Thực tế
+                                          {isLiveE2eScreenshot
+                                            ? 'Ảnh chụp Live Server thực tế'
+                                            : 'Ảnh chụp PR Sandbox (Mô phỏng)'}
                                         </span>
                                         <button
                                           type="button"
@@ -1500,7 +2005,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                             setLightbox({
                                               src: selectedResult.finalScreenshotDataUrl!,
                                               title: selectedTestCase.title,
-                                              subtitle: `${selectedTestCase.routePath} · ${formatDuration(selectedResult.durationMs)}`
+                                              subtitle: `${isLiveE2eScreenshot ? 'Live Server' : 'PR Sandbox'} · ${selectedTestCase.routePath} · ${formatDuration(selectedResult.durationMs)}`
                                             })
                                           }
                                           className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:text-[var(--text-primary)]"
@@ -1516,7 +2021,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                           setLightbox({
                                             src: selectedResult.finalScreenshotDataUrl!,
                                             title: selectedTestCase.title,
-                                            subtitle: `${selectedTestCase.routePath} · ${formatDuration(selectedResult.durationMs)}`
+                                            subtitle: `${isLiveE2eScreenshot ? 'Live Server' : 'PR Sandbox'} · ${selectedTestCase.routePath} · ${formatDuration(selectedResult.durationMs)}`
                                           })
                                         }
                                         className="group relative flex-1 cursor-zoom-in overflow-hidden rounded-xl bg-[var(--bg-code)] text-left shadow-xs transition-transform hover:scale-[1.005]"
@@ -1530,7 +2035,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                           <span className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-slate-950/72 px-2.5 py-1 text-[10.5px] font-semibold text-white shadow-sm backdrop-blur-md transition-colors group-hover:bg-slate-950/88">
                                             <Maximize2 className="h-3 w-3 shrink-0 text-sky-300" />
                                             <span className="truncate">
-                                              Ảnh chụp Chromium thật · Bấm để phóng to
+                                              {isLiveE2eScreenshot
+                                                ? 'Live Server · Bấm để phóng to'
+                                                : 'PR Sandbox · Bấm để phóng to'}
                                             </span>
                                           </span>
                                         </div>
@@ -1679,6 +2186,31 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                         <p className="pl-5.5 font-mono text-[11px] text-rose-700 dark:text-rose-300">
                                           {step.error}
                                         </p>
+                                      )}
+
+                                      {step.screenshotDataUrl && (
+                                        <div className="pl-5.5 pt-1">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setLightbox({
+                                                src: step.screenshotDataUrl!,
+                                                title: `Bước #${step.stepIndex + 1}: ${step.label}`,
+                                                subtitle: `${isLiveE2eScreenshot ? 'Live Server' : 'PR Sandbox'} · ${formatDuration(step.durationMs)}`
+                                              })
+                                            }
+                                            className="group relative inline-flex overflow-hidden rounded-lg bg-[var(--bg-code)] shadow-xs"
+                                          >
+                                            <img
+                                              src={step.screenshotDataUrl}
+                                              alt={`Screenshot step ${step.stepIndex + 1}`}
+                                              className="h-16 w-28 object-cover object-top transition-transform group-hover:scale-105"
+                                            />
+                                            <span className="absolute right-1 bottom-1 rounded bg-slate-950/75 px-1.5 py-0.5 text-[9.5px] font-medium text-white">
+                                              Phóng to
+                                            </span>
+                                          </button>
+                                        </div>
                                       )}
                                     </div>
                                   ))}
@@ -1850,26 +2382,26 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
 
                       <div
                         className={`flex items-center gap-2 rounded-xl px-3 py-2 ${
-                          (selfHealingReport?.brokenSelectorsFound ?? 0) > 0
+                          remainingBrokenCount > 0
                             ? 'bg-rose-500/12'
                             : 'bg-emerald-500/12'
                         }`}
                       >
-                        {(selfHealingReport?.brokenSelectorsFound ?? 0) > 0 ? (
+                        {remainingBrokenCount > 0 ? (
                           <AlertTriangle className="h-4 w-4 text-rose-700 dark:text-rose-300" />
                         ) : (
                           <ShieldCheck className="h-4 w-4 text-emerald-700 dark:text-emerald-300" />
                         )}
                         <div className="text-xs">
-                          <span className="text-[var(--text-muted)]">Phát hiện </span>
+                          <span className="text-[var(--text-muted)]">Cần vá </span>
                           <strong
                             className={`font-mono tabular-nums ${
-                              (selfHealingReport?.brokenSelectorsFound ?? 0) > 0
+                              remainingBrokenCount > 0
                                 ? 'text-rose-700 dark:text-rose-300'
                                 : 'text-emerald-700 dark:text-emerald-300'
                             }`}
                           >
-                            {selfHealingReport?.brokenSelectorsFound ?? 0}
+                            {remainingBrokenCount}
                           </strong>
                           <span className="text-[var(--text-muted)]"> selector bị gãy do PR</span>
                         </div>
@@ -1879,7 +2411,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         <div className="flex items-center gap-1.5 rounded-xl bg-emerald-500/14 px-3 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
                           <CheckCircle2 className="h-3.5 w-3.5" />
                           <span>
-                            Đã vá {patchedCount}/{selfHealingReport?.proposals.length ?? 0}
+                            Đã vá {patchedCount}/{mergedSelfHealingProposals.length}
                           </span>
                         </div>
                       )}
@@ -1914,31 +2446,78 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                     </div>
                   )}
 
-                  {loadingSelfHealing && !selfHealingReport ? (
+                  {loadingSelfHealing && !selfHealingReport && mergedSelfHealingProposals.length === 0 ? (
                     <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-2xl bg-[var(--bg-surface)]/65 py-16 text-center">
                       <Loader2 className="h-7 w-7 animate-spin text-violet-600 dark:text-violet-300" />
                       <p className="text-xs font-medium text-[var(--text-primary)]">
                         Autify đang đối chiếu PR template diff với các file *.spec.ts...
                       </p>
                     </div>
-                  ) : selfHealingReport && selfHealingReport.proposals.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center gap-3 rounded-2xl bg-emerald-500/12 px-6 py-14 text-center">
-                      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/18 text-emerald-700 dark:text-emerald-300">
-                        <ShieldCheck className="h-6 w-6" />
+                  ) : mergedSelfHealingProposals.length === 0 ? (
+                    <div className="flex flex-col gap-3">
+                      <div className="flex flex-col items-center justify-center gap-3 rounded-2xl bg-emerald-500/12 px-6 py-14 text-center">
+                        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/18 text-emerald-700 dark:text-emerald-300">
+                          <ShieldCheck className="h-6 w-6" />
+                        </div>
+                        <h3 className="text-sm font-semibold text-emerald-800 dark:text-emerald-200">
+                          Không phát hiện selector .spec nào bị vỡ bởi thay đổi template trong PR này
+                        </h3>
+                        <p className="max-w-lg text-xs leading-relaxed text-[var(--text-secondary)]">
+                          Đã quét {selfHealingReport?.scannedSpecFiles ?? 0} file kiểm thử (.spec) và đối
+                          chiếu toàn bộ thuộc tính <code className="font-mono">data-testid</code>,{' '}
+                          <code className="font-mono">aria-label</code>, class CSS &amp; role trong
+                          PR. Toàn bộ bộ locator hiện tại đều an toàn.
+                        </p>
                       </div>
-                      <h3 className="text-sm font-semibold text-emerald-800 dark:text-emerald-200">
-                        Không phát hiện selector .spec nào bị vỡ bởi thay đổi template trong PR này
-                      </h3>
-                      <p className="max-w-lg text-xs leading-relaxed text-[var(--text-secondary)]">
-                        Đã quét {selfHealingReport.scannedSpecFiles} file kiểm thử (.spec) và đối
-                        chiếu toàn bộ thuộc tính <code className="font-mono">data-testid</code>,{' '}
-                        <code className="font-mono">aria-label</code>, class CSS &amp; role trong
-                        PR. Toàn bộ bộ locator hiện tại đều an toàn.
-                      </p>
+
+                      {patchedHistory.length > 0 && (
+                        <div className="flex flex-col gap-2 rounded-2xl bg-[var(--bg-surface)]/90 p-3.5 shadow-xs">
+                          <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            Bản vá vừa áp dụng trong phiên này ({patchedHistory.length}) — có thể hoàn tác
+                          </span>
+                          <div className="flex flex-col gap-1.5">
+                            {patchedHistory.map(({ proposal, patchId }) => {
+                              const isUndoing = Boolean(undoingIds[proposal.id]);
+                              return (
+                                <div
+                                  key={patchId}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface-2)]/60 px-3 py-2 text-xs"
+                                >
+                                  <div className="flex min-w-0 flex-wrap items-center gap-2 font-mono text-[11px]">
+                                    <span className="font-semibold text-[var(--text-primary)]">
+                                      {proposal.specFilePath}:{proposal.specLine}
+                                    </span>
+                                    <span className="text-rose-700 line-through dark:text-rose-300">
+                                      {proposal.originalSelector}
+                                    </span>
+                                    <ArrowRight className="h-3 w-3 text-[var(--text-muted)]" />
+                                    <span className="text-emerald-700 dark:text-emerald-300">
+                                      {proposal.healedSelector}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={isUndoing}
+                                    onClick={() => void handleUndoProposal(proposal.id, patchId, runId)}
+                                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)] shadow-xs hover:text-[var(--text-primary)] disabled:opacity-50"
+                                  >
+                                    {isUndoing ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Undo2 className="h-3 w-3" />
+                                    )}
+                                    <span>Hoàn tác (Undo)</span>
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="flex flex-col gap-3.5">
-                      {selfHealingReport?.proposals.map((proposal) => {
+                      {mergedSelfHealingProposals.map(({ proposal, fromRuntime }) => {
                         const patchId = appliedPatches[proposal.id] ?? proposal.appliedPatchId;
                         const isPatched = Boolean(patchId);
                         const isPatching = Boolean(patchingIds[proposal.id]);
@@ -1971,6 +2550,11 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 >
                                   {strategyMeta.label}
                                 </span>
+                                {fromRuntime && (
+                                  <span className="rounded-full bg-sky-500/14 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                                    Chromium Runtime
+                                  </span>
+                                )}
                               </div>
 
                               {/* Visual Confidence Bar */}
@@ -2003,29 +2587,41 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 {proposal.reason}
                               </p>
                               {proposal.sourceTemplateFile && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (onOpenInEditor) {
-                                      onOpenInEditor(
-                                        proposal.sourceTemplateFile!,
-                                        proposal.sourceTemplateLine
-                                      );
-                                    } else if (onJumpToFile) {
-                                      onJumpToFile(proposal.sourceTemplateFile!);
-                                      onClose();
-                                    }
-                                  }}
-                                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-violet-500/14 px-2.5 py-1 font-mono text-[10.5px] font-medium text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
-                                >
-                                  <span>
-                                    {proposal.sourceTemplateFile}
-                                    {proposal.sourceTemplateLine
-                                      ? `:${proposal.sourceTemplateLine}`
-                                      : ''}
-                                  </span>
-                                  <ExternalLink className="h-3 w-3" />
-                                </button>
+                                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                  {onOpenInEditor && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenInEditor(
+                                          proposal.sourceTemplateFile!,
+                                          proposal.sourceTemplateLine
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500/14 px-2.5 py-1 font-mono text-[10.5px] font-medium text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
+                                    >
+                                      <span>
+                                        {proposal.sourceTemplateFile}
+                                        {proposal.sourceTemplateLine
+                                          ? `:${proposal.sourceTemplateLine}`
+                                          : ''}
+                                      </span>
+                                      <ExternalLink className="h-3 w-3" />
+                                    </button>
+                                  )}
+                                  {onJumpToFile && prFilePathSet.has(proposal.sourceTemplateFile) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onJumpToFile(proposal.sourceTemplateFile!);
+                                        onClose();
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:text-[var(--text-primary)]"
+                                    >
+                                      <Eye className="h-3 w-3" />
+                                      <span>Xem Diff</span>
+                                    </button>
+                                  )}
+                                </div>
                               )}
                             </div>
 
@@ -2068,7 +2664,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                     <button
                                       type="button"
                                       disabled={isUndoing}
-                                      onClick={() => void handleUndoProposal(proposal.id, patchId)}
+                                      onClick={() =>
+                                        void handleUndoProposal(proposal.id, patchId, runId)
+                                      }
                                       className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] disabled:opacity-50"
                                     >
                                       {isUndoing ? (
@@ -2111,6 +2709,19 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                     <span>Mở trong {editorLabel || 'Editor'}</span>
                                   </button>
                                 )}
+                                {onJumpToFile && prFilePathSet.has(proposal.specFilePath) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onJumpToFile(proposal.specFilePath);
+                                      onClose();
+                                    }}
+                                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)]/85 px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                                  >
+                                    <Eye className="h-3.5 w-3.5" />
+                                    <span>Xem Diff</span>
+                                  </button>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -2148,7 +2759,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
                           <button
                             type="button"
-                            onClick={() => setVisualTheme('dark')}
+                            disabled={loadingVisual}
+                            onClick={() => handleVisualThemeSwitch('dark')}
                             className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
                               visualTheme === 'dark'
                                 ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
@@ -2160,7 +2772,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           </button>
                           <button
                             type="button"
-                            onClick={() => setVisualTheme('light')}
+                            disabled={loadingVisual}
+                            onClick={() => handleVisualThemeSwitch('light')}
                             className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
                               visualTheme === 'light'
                                 ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
@@ -2225,6 +2838,13 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       >
                         Chụp lại
                       </button>
+                    </div>
+                  )}
+
+                  {visualReport?.fallbackReason && (
+                    <div className="flex items-center gap-2 rounded-xl bg-amber-500/14 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                      <span>{visualReport.fallbackReason}</span>
                     </div>
                   )}
 
@@ -2300,32 +2920,68 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-sm">
                         {visualMode === 'slider' && (
                           <div className="flex flex-col gap-2">
-                            {/* Always-Visible Orientation Header — above the fold & zero overlap with screenshot */}
-                            <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
-                              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/14 px-2.5 py-0.5 font-semibold text-amber-700 dark:text-amber-300">
-                                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                                Trước PR (Baseline)
-                              </span>
+                            {/* Always-Visible Orientation Header — leaf span ref avoids React DOM clobbering */}
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
+                              <div className="flex items-center gap-1.5">
+                                <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/14 px-2.5 py-0.5 font-semibold text-amber-700 dark:text-amber-300">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                  Trước PR (Baseline)
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLightbox({
+                                      src: activeVisualEntry.beforeDataUrl,
+                                      title: `Trước PR — ${activeVisualEntry.label}`,
+                                      subtitle: `${visualReport.mode === 'live-url' ? 'Live Server' : 'PR Sandbox'} · ${activeVisualEntry.routePath}`
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                                  title="Phóng to ảnh Trước PR"
+                                >
+                                  <Maximize2 className="h-2.5 w-2.5" />
+                                </button>
+                              </div>
                               <span
                                 ref={sliderPctLabelRef}
                                 className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums"
-                              >
-                                Kéo thanh giữa · {Math.round(sliderPos)}% /{' '}
-                                {100 - Math.round(sliderPos)}%
-                              </span>
-                              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/14 px-2.5 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
-                                Sau PR (Head)
-                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                              </span>
+                              />
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLightbox({
+                                      src: activeVisualEntry.afterDataUrl,
+                                      title: `Sau PR — ${activeVisualEntry.label}`,
+                                      subtitle: `${visualReport.mode === 'live-url' ? 'Live Server' : 'PR Sandbox'} · ${activeVisualEntry.routePath}`
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                                  title="Phóng to ảnh Sau PR"
+                                >
+                                  <Maximize2 className="h-2.5 w-2.5" />
+                                </button>
+                                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/14 px-2.5 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                                  Sau PR (Head)
+                                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                                </span>
+                              </div>
                             </div>
 
                             <div
                               ref={sliderContainerRef}
+                              tabIndex={0}
+                              role="slider"
+                              aria-label="So sánh Trước PR và Sau PR"
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={Math.round(sliderPos)}
+                              onKeyDown={handleSliderKeyDown}
                               onPointerDown={handleSliderPointerDown}
                               onPointerMove={handleSliderPointerMove}
                               onPointerUp={handleSliderPointerUp}
                               onPointerCancel={handleSliderPointerUp}
-                              className="relative mx-auto w-full shrink-0 cursor-ew-resize select-none overflow-hidden rounded-xl bg-[var(--bg-code)] shadow-xs"
+                              className="relative mx-auto w-full shrink-0 cursor-ew-resize select-none overflow-hidden rounded-xl bg-[var(--bg-code)] shadow-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
                               style={{
                                 touchAction: 'none',
                                 aspectRatio: `${visualViewportW} / ${visualViewportH}`,
@@ -2364,10 +3020,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 className="pointer-events-none absolute top-0 bottom-0 z-10"
                                 style={{ left: `${sliderPos}%`, willChange: 'left' }}
                               >
-                                <div className="h-full w-0.5 -translate-x-1/2 bg-gradient-to-b from-violet-400 via-white to-cyan-400 shadow-[0_0_16px_rgba(139,92,246,0.95)]" />
+                                <div className="h-full w-0.5 -translate-x-1/2 bg-gradient-to-b from-violet-600 via-violet-500 to-cyan-500 shadow-[0_0_12px_rgba(79,70,229,0.75)] dark:from-violet-400 dark:via-white dark:to-cyan-400 dark:shadow-[0_0_16px_rgba(139,92,246,0.95)]" />
                                 <div
                                   ref={sliderHandleRef}
-                                  className="scale-100 absolute top-1/2 left-0 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-[var(--bg-surface)] text-violet-700 shadow-lg transition-transform dark:text-violet-300"
+                                  className="scale-100 absolute top-1/2 left-0 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-[var(--bg-surface)] text-violet-700 shadow-lg ring-1 ring-slate-900/15 transition-transform dark:text-violet-300 dark:ring-white/25"
                                 >
                                   <MoveHorizontal className="h-4.5 w-4.5" />
                                 </div>
@@ -2388,7 +3044,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                 value={Math.round(sliderPos)}
                                 onChange={(e) => {
                                   const next = Number(e.target.value);
-                                  sliderLivePosRef.current = next;
+                                  applySliderDomPosition(next);
                                   setSliderPos(next);
                                 }}
                                 aria-label="Thanh kéo so sánh Trước PR và Sau PR"
@@ -2566,26 +3222,36 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           </span>
 
                           <span className="rounded-full bg-sky-500/12 px-2.5 py-1 text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
-                            {visualReport.mode === 'live-url' ? 'Live URL' : 'Chromium Sandbox'}
+                            {visualReport.mode === 'live-url' ? 'Live Server' : 'PR Sandbox (Mô phỏng)'}
                           </span>
                         </div>
 
                         {activeVisualEntry.sourceFilePath && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (onOpenInEditor) {
-                                onOpenInEditor(activeVisualEntry.sourceFilePath!);
-                              } else if (onJumpToFile) {
-                                onJumpToFile(activeVisualEntry.sourceFilePath!);
-                                onClose();
-                              }
-                            }}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                            <span>Mở file component</span>
-                          </button>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {onOpenInEditor && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenInEditor(activeVisualEntry.sourceFilePath!)}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+                                <span>Mở trong {editorLabel || 'Editor'}</span>
+                              </button>
+                            )}
+                            {onJumpToFile && prFilePathSet.has(activeVisualEntry.sourceFilePath) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onJumpToFile(activeVisualEntry.sourceFilePath!);
+                                  onClose();
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105"
+                              >
+                                <Eye className="h-3.5 w-3.5 text-sky-600 dark:text-sky-300" />
+                                <span>Xem Diff</span>
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     </>
@@ -2658,9 +3324,18 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                   </div>
 
                   {mcpError && (
-                    <div className="flex shrink-0 items-center gap-2 rounded-xl bg-rose-500/14 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
-                      <AlertTriangle className="h-4 w-4 shrink-0" />
-                      <span>{mcpError}</span>
+                    <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl bg-rose-500/14 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
+                      <div className="flex items-center gap-2">
+                        <AlertTriangle className="h-4 w-4 shrink-0" />
+                        <span>{mcpError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleRetryMcp}
+                        className="shrink-0 rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/28"
+                      >
+                        Thử lại
+                      </button>
                     </div>
                   )}
 

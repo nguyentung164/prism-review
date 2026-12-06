@@ -88,6 +88,8 @@ export interface RunAiBatchesOptions {
   customFocus?: string;
   /** Optional combined repository guidelines (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules) */
   repoGuidelines?: string;
+  /** Optional already-spent USD on this run (for resume or single-unit deep dive per-run cap enforcement) */
+  initialRunCostUsd?: number;
   db: PrismDatabase;
   signal?: AbortSignal;
   onProgress?: (info: {
@@ -235,9 +237,12 @@ export function computeUnitAiCacheKey(params: {
   guidelinesHash: string;
   stripSemanticNoise: boolean;
   auditorFocus?: string;
+  tieredEffort?: boolean;
+  dnaSignature?: string;
+  suppressionsHash?: string;
 }): string {
   const hash = crypto.createHash('sha256');
-  hash.update('v2|');
+  hash.update('v3|');
   hash.update(params.provider);
   hash.update('|');
   hash.update(params.model || 'default');
@@ -245,6 +250,25 @@ export function computeUnitAiCacheKey(params: {
   hash.update(params.guidelinesHash);
   hash.update('|');
   hash.update(params.auditorFocus ? hashShortText(params.auditorFocus) : 'default');
+  hash.update('|');
+  hash.update((params.tieredEffort ?? true) ? 'tiered:1' : 'tiered:0');
+  hash.update('|');
+  hash.update(params.dnaSignature || 'none');
+  hash.update('|');
+  hash.update(params.suppressionsHash || 'none');
+  hash.update('|');
+  hash.update(params.unit.riskTier);
+  hash.update('|');
+  if (params.unit.blastRadius.length > 0) {
+    hash.update(
+      params.unit.blastRadius
+        .slice(0, 5)
+        .map((c) => `${c.filePath}:${c.line}:${c.symbol}`)
+        .join(',')
+    );
+  } else {
+    hash.update('no-blast');
+  }
   hash.update('|');
   hash.update([...params.ruleIds].sort().join(','));
   hash.update('|');
@@ -260,7 +284,46 @@ export function computeUnitAiCacheKey(params: {
 }
 
 function buildRuleCacheSignatures(rules: ReviewRule[]): string[] {
-  return rules.map((r) => `${r.id}:${hashShortText(r.promptInstruction || r.description || '')}`);
+  return rules.map((r) =>
+    [
+      r.id,
+      r.mode ?? 'enforce',
+      r.severity,
+      r.category,
+      (r.globs ?? []).join(','),
+      (r.excludeGlobs ?? []).join(','),
+      hashShortText(r.promptInstruction || r.description || '')
+    ].join('|')
+  );
+}
+
+function buildUnitDnaSignature(unit: AngularUnit, dna?: RepoDNA | null): string {
+  if (!dna) return 'none';
+  const gp = dna.goldenPatterns;
+  const relevantAssets = selectRelevantDnaAssets([unit], dna, 20);
+  const raw = [
+    gp.diStyle,
+    gp.stateStyle,
+    gp.controlFlowStyle,
+    gp.changeDetectionDefault,
+    gp.componentStyle,
+    gp.baseApiServiceName ?? '',
+    gp.sharedConstantsDirs.join(','),
+    gp.sharedUtilsDirs.join(','),
+    gp.sharedModelsDirs.join(','),
+    ...relevantAssets.map((a) => `${a.kind}:${a.name}:${a.filePath}:${a.line}`)
+  ].join('|');
+  return hashShortText(raw);
+}
+
+function buildSuppressionsSignature(suppressions?: FalsePositiveSuppression[]): string {
+  const recent = selectRecentSuppressions(suppressions, 5);
+  if (recent.length === 0) return 'none';
+  return hashShortText(
+    recent
+      .map((s) => `${s.ruleId}|${s.scope ?? ''}|${s.filePattern}|${s.symbolOrSnippet ?? ''}`)
+      .join('\n')
+  );
 }
 
 function hashShortText(text: string): string {
@@ -822,18 +885,18 @@ function isDuplicateFindingInBucket(candidate: Finding, sameFileExisting: Findin
       continue;
     }
 
-    // Exact same file+line or same category/rule within ±3 lines for AI findings
-    if (lineDist === 0 || prev.ruleId === candidate.ruleId || prev.category === candidate.category) {
+    const isGenericRuleId = (id: string) => id === 'ai-logic' || id === 'security';
+
+    // Exact same file+line or same specific ruleId within ±3 lines for AI findings
+    if (lineDist === 0 || (prev.ruleId === candidate.ruleId && !isGenericRuleId(candidate.ruleId))) {
       return true;
     }
 
-    // AST / Repo-DNA findings take precedence over overlapping AI findings within ±3 lines
-    if (prevDet) {
-      const prevTokens = new Set(prev.title.toLowerCase().split(/\W+/).filter((w) => w.length > 3));
-      const candTokens = candidate.title.toLowerCase().split(/\W+/).filter((w) => w.length > 3);
-      const overlap = candTokens.filter((w) => prevTokens.has(w)).length;
-      if (overlap >= 2) return true;
-    }
+    // Compare title token overlap for nearby AI findings or overlapping AST/Repo-DNA findings within ±3 lines
+    const prevTokens = new Set(prev.title.toLowerCase().split(/\W+/).filter((w) => w.length > 3));
+    const candTokens = candidate.title.toLowerCase().split(/\W+/).filter((w) => w.length > 3);
+    const overlap = candTokens.filter((w) => prevTokens.has(w)).length;
+    if (overlap >= 2) return true;
   }
   return false;
 }
@@ -852,8 +915,22 @@ function verifyEvidenceGroundedLine(
   fileIdx: FileLineIndex
 ): number | null {
   const needle = normalizeCodeForEvidence(evidenceQuote);
-  if (needle.length < 6) {
-    return snapValidDiffLine(requestedLine, fileIdx);
+  const needleNonWsLen = needle.replace(/\s+/g, '').length;
+  if (needleNonWsLen === 0) {
+    return null;
+  }
+
+  const targetLine = Number.isFinite(requestedLine) && requestedLine >= 1 ? Math.round(requestedLine) : 1;
+
+  if (needleNonWsLen < 6) {
+    // Reject short/empty quotes unless the actual diff line at targetLine is itself short and matches verbatim
+    const exactContent = fileIdx.hunkLines.has(targetLine) ? fileIdx.lineContent.get(targetLine) : undefined;
+    if (!exactContent) return null;
+    const normExact = normalizeCodeForEvidence(exactContent);
+    if (normExact.replace(/\s+/g, '').length < 6 && normExact === needle) {
+      return targetLine;
+    }
+    return null;
   }
 
   const lineMatches = (ln: number): boolean => {
@@ -861,8 +938,6 @@ function verifyEvidenceGroundedLine(
     if (!content) return false;
     return normalizeCodeForEvidence(content).includes(needle);
   };
-
-  const targetLine = Number.isFinite(requestedLine) && requestedLine >= 1 ? Math.round(requestedLine) : 1;
 
   // 1. Exact requested line check first
   if (fileIdx.hunkLines.has(targetLine) && lineMatches(targetLine)) {
@@ -918,19 +993,19 @@ export function verifyAndConvertAiFindings(
     if (!fileIdx) continue; // Discard hallucinated file path
 
     const rawEvidence = typeof raw.evidenceQuote === 'string' ? raw.evidenceQuote.trim() : '';
-    const verifiedLine =
-      rawEvidence.length >= 6
-        ? verifyEvidenceGroundedLine(raw.line, rawEvidence, fileIdx)
-        : snapValidDiffLine(raw.line, fileIdx);
-    if (verifiedLine === null) continue; // Discard hallucinated line or fabricated evidenceQuote
+    const verifiedLine = verifyEvidenceGroundedLine(raw.line, rawEvidence, fileIdx);
+    if (verifiedLine === null) continue; // Discard hallucinated line or empty/fabricated evidenceQuote
 
     const category = normalizeCategory(raw.category);
     const candidateRuleId = (raw.ruleId || '').trim();
     const matchedRule = activeRuleMap.get(candidateRuleId);
 
-    // Whitelist ruleId: normalize unknown hallucinated IDs to 'ai-logic' or 'security'
+    // Whitelist ruleId: reject explicitly disabled rules and normalize unknown hallucinated IDs
     let ruleId: string;
     if (matchedRule) {
+      if (matchedRule.enabled === false) {
+        continue;
+      }
       // Respect excludeGlobs if the finding belongs to a known scoped rule
       if (!matchesRuleGlobs(fileIdx.file.path, matchedRule.globs ?? [], matchedRule.excludeGlobs)) {
         continue;
@@ -987,11 +1062,14 @@ export function verifyAndConvertAiFindings(
 }
 
 export function deduplicateFindings(findings: Finding[]): Finding[] {
-  // Sort so human & deterministic findings and higher severity/confidence win ties
+  // Sort so human, already-triaged, deterministic findings and higher severity/confidence win ties
   const sorted = [...findings].sort((a, b) => {
     const aHuman = a.source === 'human' ? 1 : 0;
     const bHuman = b.source === 'human' ? 1 : 0;
     if (bHuman !== aHuman) return bHuman - aHuman;
+    const aTriaged = a.decision !== 'pending' ? 1 : 0;
+    const bTriaged = b.decision !== 'pending' ? 1 : 0;
+    if (bTriaged !== aTriaged) return bTriaged - aTriaged;
     const aDet = a.source === 'ast-100' || a.source === 'repo-dna' ? 1 : 0;
     const bDet = b.source === 'ast-100' || b.source === 'repo-dna' ? 1 : 0;
     if (bDet !== aDet) return bDet - aDet;
@@ -1029,6 +1107,14 @@ export function estimateUnitsAiCost(params: {
   smartScope?: boolean;
   /** Optional pre-built batches (prevents duplicating units in 'both' mode pre-flight checks) */
   preBuiltBatches?: AiReviewBatch[];
+  /** Optional Tech Lead custom focus directive — bypasses SQLite cache */
+  customFocus?: string;
+  /** Explicitly bypass SQLite cache lookup */
+  disableCache?: boolean;
+  /** Already spent cost on the current run (for single-unit deep-dive / resume per-run cap) */
+  initialRunCostUsd?: number;
+  /** Optional suppressions list for cache key parity */
+  suppressions?: FalsePositiveSuppression[];
 }): AiEstimateResponse {
   const status = params.db.getAiBudgetStatus();
   const { settings } = status;
@@ -1060,13 +1146,20 @@ export function estimateUnitsAiCost(params: {
     params.preBuiltBatches ?? buildReviewBatches(params.units, params.provider, params.smartScope ?? true);
   const rules = params.rules ?? [];
   const guidelinesHash = hashShortText(params.repoGuidelines ?? '');
-  const useCache = settings.optimizations.unitDiffCache;
+  const suppressionsHash = buildSuppressionsSignature(params.suppressions);
+  const hasCustomFocus = Boolean(params.customFocus && params.customFocus.trim().length > 0);
+  const useCache = settings.optimizations.unitDiffCache && !params.disableCache && !hasCustomFocus;
   const stripNoise = settings.optimizations.stripSemanticNoise;
   const leanCli = settings.optimizations.leanCliFlags;
+  const tieredEffort = settings.optimizations.tieredEffort;
 
   let inputTokens = 0;
   let outputTokens = 0;
   let costUsd = 0;
+  let claudeCostUsd = 0;
+  let claudeTokens = 0;
+  let codexCostUsd = 0;
+  let codexTokens = 0;
   let unoptimizedInputTokens = 0;
   let savedTokens = 0;
   let savedCostUsd = 0;
@@ -1078,7 +1171,6 @@ export function estimateUnitsAiCost(params: {
   for (const batch of rawBatches) {
     const model = batch.provider === 'claude-cli' ? params.claudeModel : params.codexModel;
     const relevantRules = selectRelevantRules(batch.units, rules);
-    const ruleSigs = buildRuleCacheSignatures(relevantRules);
     const uncachedUnits: AngularUnit[] = [];
 
     for (const unit of batch.units) {
@@ -1088,14 +1180,18 @@ export function estimateUnitsAiCost(params: {
       const unitEstOutput = 280;
 
       if (useCache) {
+        const unitRules = selectRelevantRules([unit], rules);
         const key = computeUnitAiCacheKey({
           unit,
           provider: batch.provider,
           model,
-          ruleIds: ruleSigs,
+          ruleIds: buildRuleCacheSignatures(unitRules),
           guidelinesHash,
           stripSemanticNoise: stripNoise,
-          auditorFocus: batch.auditorFocus
+          auditorFocus: batch.auditorFocus,
+          tieredEffort,
+          dnaSignature: buildUnitDnaSignature(unit, params.dna),
+          suppressionsHash
         });
         const cached = params.db.getAiUnitCache(key);
         if (cached) {
@@ -1127,12 +1223,12 @@ export function estimateUnitsAiCost(params: {
         relevantRules,
         params.dna,
         [],
-        undefined,
-        undefined,
+        params.suppressions,
+        params.customFocus,
         params.repoGuidelines,
         {
           stripSemanticNoise: stripNoise,
-          tieredEffort: settings.optimizations.tieredEffort
+          tieredEffort
         }
       );
       batchInTok =
@@ -1140,7 +1236,9 @@ export function estimateUnitsAiCost(params: {
       strippedChars = built.strippedSemanticChars;
     } else {
       const rawChars =
-        uncachedUnits.reduce((acc, u) => acc + estimateUnitDiffBytes(u), 0) + 3800;
+        uncachedUnits.reduce((acc, u) => acc + estimateUnitDiffBytes(u), 0) +
+        3800 +
+        (params.customFocus ? params.customFocus.trim().length : 0);
       batchInTok = Math.round(rawChars / 3.7);
     }
 
@@ -1189,6 +1287,13 @@ export function estimateUnitsAiCost(params: {
       settings
     );
     costUsd += batchCost;
+    if (isCodex) {
+      codexCostUsd += batchCost;
+      codexTokens += actualBatchIn + batchOutTok;
+    } else {
+      claudeCostUsd += batchCost;
+      claudeTokens += actualBatchIn + batchOutTok;
+    }
     if (unoptBatchIn > actualBatchIn) {
       savedTokens += unoptBatchIn - actualBatchIn;
       savedCostUsd += Math.max(0, unoptBatchCost - batchCost);
@@ -1202,7 +1307,19 @@ export function estimateUnitsAiCost(params: {
       ? Math.max(0, Math.min(99, Math.round((savedTokens / totalBaselineTokens) * 100)))
       : 0;
 
-  const guard = evaluateBudgetGuard(status, costUsd, totalTokens, params.provider);
+  const guard = evaluateBudgetGuard(
+    status,
+    costUsd,
+    totalTokens,
+    params.provider,
+    params.initialRunCostUsd ?? 0,
+    {
+      claudeCostUsd,
+      claudeTokens,
+      codexCostUsd,
+      codexTokens
+    }
+  );
   const isSub =
     (params.provider === 'claude-cli' && settings.accounts.claude.billingMode === 'subscription') ||
     (params.provider === 'codex-cli' && settings.accounts.codex.billingMode === 'subscription') ||
@@ -1246,8 +1363,10 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
   const leanCliFlags = budgetSettings.optimizations.leanCliFlags;
   const tieredEffort = budgetSettings.optimizations.tieredEffort;
   const guidelinesHash = hashShortText(opts.repoGuidelines ?? '');
+  const suppressionsHash = buildSuppressionsSignature(opts.suppressions);
   const repoNameLabel =
     opts.repoName || opts.repoPath.split(/[/\\]/).filter(Boolean).pop() || 'repo';
+  const activeRuleMap = new Map<string, ReviewRule>(opts.rules.map((r) => [r.id, r]));
 
   const rawBatches =
     opts.batches ?? buildReviewBatches(opts.units, opts.provider, opts.smartScope ?? true);
@@ -1261,6 +1380,11 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
   }
 
   // Step 1: Hydrate any cached units from SQLite Diff-Hash Cache (0 live tokens!)
+  // Aggregate cached unit rows per provider so re-scans do not flood ai_usage_log recentLogs!
+  const cachedLedgerAgg = new Map<
+    AiCliProvider,
+    { units: number; savedTokens: number; savedCostUsd: number; model: string }
+  >();
   const batches: AiReviewBatch[] = [];
   for (const batch of rawBatches) {
     const existingCp = checkpointMap.get(batch.batchId);
@@ -1270,20 +1394,22 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
     }
 
     const model = batch.provider === 'claude-cli' ? opts.claudeModel : opts.codexModel;
-    const relevantRules = selectRelevantRules(batch.units, opts.rules);
-    const ruleSigs = buildRuleCacheSignatures(relevantRules);
     const uncachedUnits: AngularUnit[] = [];
 
     for (const unit of batch.units) {
       if (useCache) {
+        const unitRules = selectRelevantRules([unit], opts.rules);
         const cacheKey = computeUnitAiCacheKey({
           unit,
           provider: batch.provider,
           model,
-          ruleIds: ruleSigs,
+          ruleIds: buildRuleCacheSignatures(unitRules),
           guidelinesHash,
           stripSemanticNoise,
-          auditorFocus: batch.auditorFocus
+          auditorFocus: batch.auditorFocus,
+          tieredEffort,
+          dnaSignature: buildUnitDnaSignature(unit, opts.dna),
+          suppressionsHash
         });
         const cached = opts.db.getAiUnitCache(cacheKey);
         if (cached) {
@@ -1293,32 +1419,40 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
           usage.savedInputTokens += savedTok;
           usage.savedCostUsd = Number((usage.savedCostUsd + savedUsd).toFixed(6));
 
-          // Rebind cached findings cleanly to the current runId + unit.id
-          const rehydrated: Finding[] = cached.findings.map((f) => ({
-            ...f,
-            id: `ai-${crypto.randomBytes(6).toString('hex')}`,
-            runId: opts.runId,
-            unitId: unit.id,
-            decision: 'pending'
-          }));
+          // Rebind cached findings cleanly to the current runId + unit.id and respect current rule state
+          const rehydrated: Finding[] = [];
+          for (const f of cached.findings) {
+            const matchedRule = activeRuleMap.get(f.ruleId);
+            if (matchedRule) {
+              if (matchedRule.enabled === false) continue;
+              if (!matchesRuleGlobs(f.filePath, matchedRule.globs ?? [], matchedRule.excludeGlobs)) {
+                continue;
+              }
+            }
+            rehydrated.push({
+              ...f,
+              id: `ai-${crypto.randomBytes(6).toString('hex')}`,
+              runId: opts.runId,
+              unitId: unit.id,
+              ...(matchedRule ? { severity: matchedRule.severity, shadow: matchedRule.mode === 'shadow' ? true : undefined } : {}),
+              decision: 'pending'
+            });
+          }
           collectedFindings.push(...rehydrated);
 
-          opts.db.recordAiUsage({
-            id: `usage-cache-${crypto.randomBytes(6).toString('hex')}`,
-            runId: opts.runId,
-            batchId: `${batch.batchId}:cache:${unit.id}`,
-            repoName: repoNameLabel,
-            provider: batch.provider,
-            model: cached.model,
-            inputTokens: 0,
-            outputTokens: 0,
-            cacheReadTokens: 0,
-            savedInputTokens: savedTok,
-            costUsd: 0,
-            savedCostUsd: savedUsd,
-            cached: true,
-            createdAt: new Date().toISOString()
-          });
+          const prevAgg = cachedLedgerAgg.get(batch.provider);
+          if (prevAgg) {
+            prevAgg.units += 1;
+            prevAgg.savedTokens += savedTok;
+            prevAgg.savedCostUsd = Number((prevAgg.savedCostUsd + savedUsd).toFixed(6));
+          } else {
+            cachedLedgerAgg.set(batch.provider, {
+              units: 1,
+              savedTokens: savedTok,
+              savedCostUsd: savedUsd,
+              model: cached.model
+            });
+          }
           continue;
         }
       }
@@ -1352,6 +1486,26 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
     }
   }
 
+  // Record at most 1 aggregated cache-hit summary row per provider (prevents flooding recentLogs)
+  for (const [cacheProvider, agg] of cachedLedgerAgg.entries()) {
+    opts.db.recordAiUsage({
+      id: `usage-cache-${crypto.randomBytes(6).toString('hex')}`,
+      runId: opts.runId,
+      batchId: `cache-summary:${agg.units}u`,
+      repoName: repoNameLabel,
+      provider: cacheProvider,
+      model: agg.model,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      savedInputTokens: agg.savedTokens,
+      costUsd: 0,
+      savedCostUsd: agg.savedCostUsd,
+      cached: true,
+      createdAt: new Date().toISOString()
+    });
+  }
+
   usage.totalBatches = batches.length;
 
   // Ensure every remaining batch has an initial checkpoint entry
@@ -1377,7 +1531,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
   let completedCount = batches.length - pendingBatches.length;
 
   // Step 2: Pre-flight budget guard check before spawning CLI sub-processes
-  // Pass exact `preBuiltBatches: pendingBatches` so 'both' mode never double-counts units!
+  // Pass exact `preBuiltBatches: pendingBatches` and disableCache/customFocus so cache hits never bypass pre-flight!
   let budgetBlocked = false;
   if (pendingBatches.length > 0) {
     const preEstimate = estimateUnitsAiCost({
@@ -1390,7 +1544,11 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
       repoGuidelines: opts.repoGuidelines,
       claudeModel: opts.claudeModel,
       codexModel: opts.codexModel,
-      smartScope: false
+      smartScope: false,
+      customFocus: opts.customFocus,
+      disableCache: !useCache,
+      initialRunCostUsd: opts.initialRunCostUsd,
+      suppressions: opts.suppressions
     });
     if (preEstimate.warningMessage) {
       usage.budgetNotice = preEstimate.warningMessage;
@@ -1409,6 +1567,17 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
 
   const maxConcurrency = Math.max(1, Math.min(4, opts.concurrency ?? 2));
 
+  // In-flight reservation state prevents concurrent workers from bypassing caps via TOCTOU race
+  const inFlightReserved = {
+    totalCostUsd: 0,
+    totalTokens: 0,
+    claudeCostUsd: 0,
+    claudeTokens: 0,
+    codexCostUsd: 0,
+    codexTokens: 0
+  };
+  let startedCodexBatches = 0;
+
   const runQueue = async (queue: AiReviewBatch[], concurrency: number): Promise<void> => {
     if (queue.length === 0 || budgetBlocked) return;
     let cursor = 0;
@@ -1419,10 +1588,20 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
         const batch = queue[cursor++];
         if (pausedProviders.has(batch.provider)) break;
 
-        // Re-check live per-run & account budget before each batch WITHOUT double-counting
-        // (liveStatus.monthUsage/todayUsage already include completed batches from SQLite)
+        // Re-check live per-run & account budget before each batch WITH CLI harness overhead + in-flight reservations
         const liveStatus = opts.db.getAiBudgetStatus();
-        const nextBatchEstIn = Math.round(batch.estimatedBytes / 3.7);
+        const isCodexBatch = batch.provider === 'codex-cli';
+        const harnessTokens = isCodexBatch
+          ? startedCodexBatches === 0
+            ? BASE_CLI_HARNESS_TOKENS_CODEX
+            : Math.round(BASE_CLI_HARNESS_TOKENS_CODEX * 0.25)
+          : BASE_CLI_HARNESS_TOKENS_CLAUDE;
+        const unleanOverhead = leanCliFlags
+          ? 0
+          : isCodexBatch
+            ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX
+            : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE;
+        const nextBatchEstIn = Math.round(batch.estimatedBytes / 3.7) + harnessTokens + unleanOverhead;
         const nextBatchEstOut = Math.min(2000, Math.max(450, batch.units.length * 320));
         const nextBatchModel = batch.provider === 'claude-cli' ? opts.claudeModel : opts.codexModel;
         const nextBatchEstCost = calculateCostUsd(
@@ -1433,18 +1612,48 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
           0,
           liveStatus.settings
         );
+        const nextBatchEstTokens = nextBatchEstIn + nextBatchEstOut;
+
+        // Adjust liveStatus with in-flight reservations from sibling concurrent workers
+        const adjustedStatus = {
+          ...liveStatus,
+          monthUsage: {
+            ...liveStatus.monthUsage,
+            costUsd: liveStatus.monthUsage.costUsd + inFlightReserved.totalCostUsd,
+            claudeCostUsd: liveStatus.monthUsage.claudeCostUsd + inFlightReserved.claudeCostUsd,
+            codexCostUsd: liveStatus.monthUsage.codexCostUsd + inFlightReserved.codexCostUsd
+          },
+          todayUsage: {
+            ...liveStatus.todayUsage,
+            totalTokens: liveStatus.todayUsage.totalTokens + inFlightReserved.totalTokens,
+            claudeTokens: liveStatus.todayUsage.claudeTokens + inFlightReserved.claudeTokens,
+            codexTokens: liveStatus.todayUsage.codexTokens + inFlightReserved.codexTokens
+          }
+        };
         const midGuard = evaluateBudgetGuard(
-          liveStatus,
+          adjustedStatus,
           nextBatchEstCost,
-          nextBatchEstIn + nextBatchEstOut,
+          nextBatchEstTokens,
           batch.provider,
-          usage.costUsd
+          (opts.initialRunCostUsd ?? 0) + usage.costUsd + inFlightReserved.totalCostUsd
         );
         if (midGuard.wouldBlock) {
           budgetBlocked = true;
           usage.budgetNotice =
             midGuard.warningMessage ?? 'Đã chạm hạn mức tài khoản AI giữa phiên quét.';
           break;
+        }
+
+        // Reserve budget synchronously before yielding to await
+        inFlightReserved.totalCostUsd += nextBatchEstCost;
+        inFlightReserved.totalTokens += nextBatchEstTokens;
+        if (isCodexBatch) {
+          inFlightReserved.codexCostUsd += nextBatchEstCost;
+          inFlightReserved.codexTokens += nextBatchEstTokens;
+          startedCodexBatches++;
+        } else {
+          inFlightReserved.claudeCostUsd += nextBatchEstCost;
+          inFlightReserved.claudeTokens += nextBatchEstTokens;
         }
 
         const batchStartedAt = Date.now();
@@ -1505,7 +1714,9 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
 
           // Accumulate exact token usage & USD cost equivalent
           // Respect user-customized Claude pricing if changed from default Sonnet 3/15
-          const callIn = res.usage.inputTokens;
+          const callInRaw = res.usage.inputTokens;
+          const callCacheWrite = res.usage.cacheWriteTokens ?? 0;
+          const callInTotal = callInRaw + callCacheWrite;
           const callOut = res.usage.outputTokens;
           const callCacheRead = res.usage.cacheReadTokens;
           const resolvedRates = resolveModelRates(batch.provider, res.usage.model || model, budgetSettings);
@@ -1521,10 +1732,11 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
               : calculateCostUsd(
                   batch.provider,
                   res.usage.model || model,
-                  callIn,
+                  callInRaw,
                   callOut,
                   callCacheRead,
-                  budgetSettings
+                  budgetSettings,
+                  callCacheWrite
                 );
 
           const cliSavedTok = leanCliFlags
@@ -1543,7 +1755,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
             budgetSettings
           );
 
-          usage.inputTokens += callIn;
+          usage.inputTokens += callInTotal;
           usage.outputTokens += callOut;
           usage.cacheReadTokens += callCacheRead;
           usage.savedInputTokens += batchSavedTok;
@@ -1553,7 +1765,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
           if (res.usage.estimatedOnly) usage.estimatedOnly = true;
 
           const pKey = batch.provider === 'claude-cli' ? 'claude' : 'codex';
-          usage.byProvider[pKey].inputTokens += callIn;
+          usage.byProvider[pKey].inputTokens += callInTotal;
           usage.byProvider[pKey].outputTokens += callOut;
           usage.byProvider[pKey].cacheReadTokens += callCacheRead;
           usage.byProvider[pKey].costUsd = Number(
@@ -1569,7 +1781,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
             repoName: repoNameLabel,
             provider: batch.provider,
             model: resolvedRates.modelLabel,
-            inputTokens: callIn,
+            inputTokens: callInTotal,
             outputTokens: callOut,
             cacheReadTokens: callCacheRead,
             savedInputTokens: batchSavedTok,
@@ -1581,21 +1793,24 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
 
           // Persist per-unit results into SQLite Diff-Hash Cache for future re-reviews!
           if (useCache && batch.units.length > 0) {
-            const ruleSigs = buildRuleCacheSignatures(relevantRules);
-            const perUnitIn = Math.round(callIn / batch.units.length);
+            const perUnitIn = Math.round(callInTotal / batch.units.length);
             const perUnitOut = Math.round(callOut / batch.units.length);
             const perUnitCost = Number((callCostUsd / batch.units.length).toFixed(6));
             const nowIso = new Date().toISOString();
 
             for (const unit of batch.units) {
+              const unitRules = selectRelevantRules([unit], opts.rules);
               const cacheKey = computeUnitAiCacheKey({
                 unit,
                 provider: batch.provider,
                 model,
-                ruleIds: ruleSigs,
+                ruleIds: buildRuleCacheSignatures(unitRules),
                 guidelinesHash,
                 stripSemanticNoise,
-                auditorFocus: batch.auditorFocus
+                auditorFocus: batch.auditorFocus,
+                tieredEffort,
+                dnaSignature: buildUnitDnaSignature(unit, opts.dna),
+                suppressionsHash
               });
               const unitFindings = verified.filter((f) => f.unitId === unit.id);
               opts.db.saveAiUnitCache({
@@ -1624,7 +1839,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
             status: 'completed',
             findingsCount: verified.length,
             durationMs: Date.now() - batchStartedAt,
-            inputTokens: callIn,
+            inputTokens: callInTotal,
             outputTokens: callOut,
             cacheReadTokens: callCacheRead,
             costUsd: callCostUsd,
@@ -1693,6 +1908,16 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
             detail: `Batch failed: ${errMsg.slice(0, 120)}`,
             aiUsage: { ...usage }
           });
+        } finally {
+          inFlightReserved.totalCostUsd = Math.max(0, inFlightReserved.totalCostUsd - nextBatchEstCost);
+          inFlightReserved.totalTokens = Math.max(0, inFlightReserved.totalTokens - nextBatchEstTokens);
+          if (isCodexBatch) {
+            inFlightReserved.codexCostUsd = Math.max(0, inFlightReserved.codexCostUsd - nextBatchEstCost);
+            inFlightReserved.codexTokens = Math.max(0, inFlightReserved.codexTokens - nextBatchEstTokens);
+          } else {
+            inFlightReserved.claudeCostUsd = Math.max(0, inFlightReserved.claudeCostUsd - nextBatchEstCost);
+            inFlightReserved.claudeTokens = Math.max(0, inFlightReserved.claudeTokens - nextBatchEstTokens);
+          }
         }
       }
     };

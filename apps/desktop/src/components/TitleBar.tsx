@@ -47,6 +47,7 @@ interface TitleBarProps {
   onShowScanProgress?: () => void;
   rescanning?: boolean;
   onRescanRun?: () => void;
+  onResumeRun?: () => void;
   showSidebar: boolean;
   onToggleSidebar: () => void;
   showInspector: boolean;
@@ -137,6 +138,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onShowScanProgress,
     rescanning = false,
     onRescanRun,
+    onResumeRun,
     showSidebar,
     onToggleSidebar,
     showInspector,
@@ -214,16 +216,22 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
       Boolean(onRescanRun) &&
       !backgroundScanning &&
       (activeRun?.status === 'completed' || activeRun?.status === 'paused-rate-limit');
+    const isWorkingTreeRun =
+      activeRun?.pr.source === 'working-tree' || activeRun?.pr.headRef === 'WORKING_TREE';
+    const canToggleLiveWatch = isWorkingTreeRun || liveWatchActive;
 
     return (
       <header
         data-tauri-drag-region
-        className={`prism-glass relative z-30 flex h-10 shrink-0 items-center justify-between gap-2 pr-3.5 select-none ${
+        className={`prism-glass relative z-50 flex h-10 shrink-0 items-center justify-between gap-2 pr-3.5 select-none ${
           inTauri ? 'pl-[88px]' : 'pl-3.5'
         }`}
       >
         {/* Left & Center-Left: Brand, Clean PR Breadcrumb & Active Studio Pills */}
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
+        <div
+          data-tauri-drag-region
+          className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2"
+        >
           {inTauri && (
             <span
               aria-hidden="true"
@@ -296,7 +304,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     <Network className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
                     <span className="hidden whitespace-nowrap md:inline">Sơ đồ</span>
                     {graphAlertCount > 0 && (
-                      <span className="rounded-full bg-rose-500/16 px-1.5 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
+                      <span className="rounded-full bg-rose-500/16 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
                         {graphAlertCount}
                       </span>
                     )}
@@ -317,7 +325,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     </span>
                     {brokenSelectorCount > 0 && (
                       <span
-                        className="rounded-full bg-rose-500/18 px-1.5 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:bg-amber-500/22 dark:text-amber-300"
+                        className="rounded-full bg-rose-500/18 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:bg-amber-500/22 dark:text-amber-300"
                         aria-label={`${brokenSelectorCount} selector E2E bị gãy`}
                         title={`${brokenSelectorCount} selector E2E bị gãy`}
                       >
@@ -330,13 +338,19 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 {liveWatchAvailable && onToggleLiveWatch && (
                   <button
                     type="button"
-                    onClick={onToggleLiveWatch}
+                    disabled={!canToggleLiveWatch}
+                    onClick={() => {
+                      if (!canToggleLiveWatch) return;
+                      onToggleLiveWatch();
+                    }}
                     title={
-                      liveWatchActive
-                        ? 'Live Watch đang bật — tự động quét lại Working Tree khi lưu file (bấm để tắt)'
-                        : 'Bật Live Watch — tự động quét lại Working Tree theo thời gian thực khi lưu file'
+                      !canToggleLiveWatch
+                        ? 'Live Watch chỉ khả dụng cho phiên Working Tree (thay đổi chưa commit trên máy)'
+                        : liveWatchActive
+                          ? 'Live Watch đang bật — tự động quét lại Working Tree khi lưu file (bấm để tắt)'
+                          : 'Bật Live Watch — tự động quét lại Working Tree theo thời gian thực khi lưu file'
                     }
-                    className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full text-[11.5px] font-medium transition-colors ${
+                    className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                       liveWatchActive
                         ? 'bg-emerald-500/15 px-2.5 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
                         : 'bg-[var(--bg-surface)] px-2 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] xl:px-2.5'
@@ -365,10 +379,22 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       Live Watch
                     </span>
                     {liveWatchActive && liveWatchResolvedDelta > 0 && (
-                      <span className="rounded-full bg-emerald-500/22 px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums text-emerald-800 dark:text-emerald-200">
+                      <span className="rounded-full bg-emerald-500/22 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-emerald-800 dark:text-emerald-200">
                         -{liveWatchResolvedDelta} lỗi
                       </span>
                     )}
+                  </button>
+                )}
+
+                {activeRun.status === 'paused-rate-limit' && onResumeRun && !backgroundScanning && (
+                  <button
+                    type="button"
+                    onClick={onResumeRun}
+                    title="Tiếp tục chạy các batch AI còn lại từ Checkpoint"
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-amber-500/16 px-2.5 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-300"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span className="whitespace-nowrap">Tiếp tục AI</span>
                   </button>
                 )}
 
@@ -404,6 +430,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               </div>
             </>
           )}
+          {/* Draggable spacer region */}
+          <div data-tauri-drag-region className="h-full min-w-2 flex-1" />
         </div>
 
         {/* Right: Ultra-Clean Control Cluster */}
@@ -482,9 +510,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 className={`h-2 w-2 shrink-0 rounded-full ${
                   hasExceededBudget
                     ? 'bg-rose-500'
-                    : isProviderReady(provider)
-                      ? currentProviderMeta.dotClass
-                      : 'bg-amber-500'
+                    : hasWarningBudget
+                      ? 'bg-amber-500'
+                      : isProviderReady(provider)
+                        ? currentProviderMeta.dotClass
+                        : 'bg-amber-500'
                 }`}
               />
               {!activeRun && (
@@ -500,7 +530,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </button>
 
             {settingsOpen && (
-              <div className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 flex w-80 flex-col gap-2 rounded-2xl p-2 shadow-xl">
+              <div
+                data-prism-popover="true"
+                className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 flex w-80 flex-col gap-2 rounded-2xl p-2 shadow-xl"
+              >
                 {/* Section 1: Động cơ AI mặc định */}
                 <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
                   <div className="flex items-center justify-between px-1.5 pb-1.5 pt-0.5">
@@ -773,7 +806,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                           <PanelLeft className="h-3.5 w-3.5 shrink-0" />
                           <span>Sidebar trái</span>
                         </span>
-                        <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">
+                        <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
                           [
                         </kbd>
                       </button>
@@ -791,7 +824,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                           <PanelRight className="h-3.5 w-3.5 shrink-0" />
                           <span>Inspector phải</span>
                         </span>
-                        <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">
+                        <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
                           ]
                         </kbd>
                       </button>
@@ -813,7 +846,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               <Send className="h-3 w-3" />
               <span>Xuất Review</span>
               {acceptedCount > 0 && (
-                <span className="rounded-full bg-white/22 px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums">
+                <span className="rounded-full bg-white/22 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums">
                   {acceptedCount}
                 </span>
               )}

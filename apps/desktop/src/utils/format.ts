@@ -57,9 +57,10 @@ export const REVIEW_TABS: ReviewTabMeta[] = [
   {
     id: 'ai-security',
     hotkey: '5',
-    label: 'AI & Thủ công',
-    shortBulkLabel: 'AI & Thủ công',
-    tooltip: 'Logic sâu từ Claude/Codex CLI, lỗi bảo mật (XSS) và nhận xét thủ công của Lead'
+    label: 'AI & Bảo mật',
+    shortBulkLabel: 'AI & Bảo mật',
+    tooltip:
+      'Logic sâu từ Claude/Codex CLI, lỗi bảo mật/XSS (gồm cả AST 100%) và nhận xét thủ công của Lead'
   }
 ];
 
@@ -89,13 +90,15 @@ export function matchesFilterTab(finding: Finding, tab: ReviewFilterTab): boolea
 
 export function countByTab(findings: Finding[]): Record<ReviewFilterTab, number> {
   const counts: Record<ReviewFilterTab, number> = {
-    all: findings.length,
+    all: 0,
     duplicate: 0,
     'structure-drift': 0,
     ast: 0,
     'ai-security': 0
   };
   for (const f of findings) {
+    if (f.shadow) continue;
+    counts.all++;
     counts[classifyFindingTab(f)]++;
   }
   return counts;
@@ -110,7 +113,7 @@ export function countPendingByTab(findings: Finding[]): Record<ReviewFilterTab, 
     'ai-security': 0
   };
   for (const f of findings) {
-    if (f.decision !== 'pending') continue;
+    if (f.shadow || f.decision !== 'pending') continue;
     counts.all++;
     counts[classifyFindingTab(f)]++;
   }
@@ -469,17 +472,41 @@ export const SUPPRESSION_SCOPE_META: Record<
   }
 };
 
+export type MergeCheckVisualStatus = 'pass' | 'fail' | 'warn' | 'neutral';
+
+export interface RichMergeReadinessCheck extends MergeReadinessCheck {
+  status?: MergeCheckVisualStatus;
+}
+
+export interface RichMergeReadinessGate extends MergeReadinessGate {
+  checks: RichMergeReadinessCheck[];
+}
+
 /**
  * Deterministic 4-check Merge Readiness Gate evaluated from live run findings,
  * compiler ground-truth checks, and synced GitHub PR threads.
  */
-export function computeMergeReadiness(run: ReviewRun): MergeReadinessGate {
+export function computeMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
   const activeFindings = run.findings.filter((f) => !f.shadow);
 
-  // 1. Critical pending findings
-  const criticalPending = activeFindings.filter(
-    (f) => f.decision === 'pending' && f.severity === 'critical'
-  ).length;
+  // 1. Critical unresolved findings (BOTH pending and accepted block merge until fixed)
+  let criticalPending = 0;
+  let criticalAccepted = 0;
+  for (const f of activeFindings) {
+    if (f.severity !== 'critical') continue;
+    if (f.decision === 'dismissed' || f.decision === 'false-positive') continue;
+    if (f.decision === 'accepted') criticalAccepted++;
+    else criticalPending++;
+  }
+  const criticalUnresolved = criticalPending + criticalAccepted;
+  const criticalDetail =
+    criticalUnresolved === 0
+      ? '0 lỗi Critical'
+      : criticalPending > 0 && criticalAccepted > 0
+        ? `${criticalUnresolved} lỗi Critical chưa xử lý (${criticalPending} chờ, ${criticalAccepted} đã chốt)`
+        : criticalAccepted > 0
+          ? `${criticalAccepted} lỗi Critical đã chốt cần sửa`
+          : `${criticalPending} lỗi Critical đang chờ`;
 
   // 2. Compiler ground-truth broken external callers (deduplicated by file:line)
   const compilerCheck = run.compilerCheck;
@@ -497,62 +524,136 @@ export function computeMergeReadiness(run: ReviewRun): MergeReadinessGate {
     : brokenLocationSet.size;
   const compilerToolLabel =
     compilerCheck?.tool && compilerCheck.tool !== 'none' ? compilerCheck.tool : 'tsc';
+  const compilerTotalErrors = compilerCheck?.totalErrors ?? 0;
 
-  // 3. Unresolved GitHub PR threads
-  const ghComments = run.githubComments ?? [];
+  let compilerPassed: boolean;
+  let compilerBlocking: boolean;
+  let compilerStatus: MergeCheckVisualStatus;
+  let compilerDetail: string;
+
+  if (compilerRan) {
+    if (brokenCallers > 0) {
+      compilerPassed = false;
+      compilerBlocking = true;
+      compilerStatus = 'fail';
+      compilerDetail = `${compilerToolLabel}: ${brokenCallers} caller vỡ build`;
+    } else if (compilerTotalErrors > 0) {
+      compilerPassed = true;
+      compilerBlocking = false;
+      compilerStatus = 'warn';
+      compilerDetail = `${compilerToolLabel}: 0 caller vỡ (${compilerTotalErrors} lỗi TS)`;
+    } else {
+      compilerPassed = true;
+      compilerBlocking = true;
+      compilerStatus = 'pass';
+      compilerDetail = `${compilerToolLabel}: 0 caller vỡ`;
+    }
+  } else if (brokenCallers > 0) {
+    compilerPassed = false;
+    compilerBlocking = true;
+    compilerStatus = 'fail';
+    compilerDetail = `${brokenCallers} caller vỡ build`;
+  } else if (compilerCheck?.error) {
+    compilerPassed = true;
+    compilerBlocking = false;
+    compilerStatus = 'warn';
+    compilerDetail = `Lỗi chạy ${compilerToolLabel}`;
+  } else {
+    compilerPassed = true;
+    compilerBlocking = false;
+    compilerStatus = 'neutral';
+    compilerDetail = `Chưa chạy ${compilerToolLabel}`;
+  }
+
+  // 3. Unresolved GitHub PR threads (distinguish local branch vs unsynced vs synced GitHub PR)
+  const isGitHubPr = run.pr.source === 'github-pr' && run.pr.number !== undefined;
+  const ghSynced = Array.isArray(run.githubComments);
+  const ghComments = ghSynced ? run.githubComments! : [];
   const unresolvedGhThreads = ghComments.filter((c) => !c.isResolved).length;
 
-  // 4. Duplicate shared assets (High / Critical pending)
-  const dupPending = activeFindings.filter(
-    (f) =>
-      f.category === 'duplicate' &&
-      f.decision === 'pending' &&
-      (f.severity === 'critical' || f.severity === 'high')
-  ).length;
+  let ghPassed: boolean;
+  let ghBlocking: boolean;
+  let ghStatus: MergeCheckVisualStatus;
+  let ghDetail: string;
 
-  const checks: MergeReadinessCheck[] = [
+  if (!isGitHubPr) {
+    ghPassed = true;
+    ghBlocking = false;
+    ghStatus = 'neutral';
+    ghDetail = 'Không áp dụng (nhánh local)';
+  } else if (!ghSynced) {
+    ghPassed = true;
+    ghBlocking = false;
+    ghStatus = 'warn';
+    ghDetail = 'Chưa đồng bộ';
+  } else {
+    ghPassed = unresolvedGhThreads === 0;
+    ghBlocking = ghComments.length > 0;
+    ghStatus = unresolvedGhThreads === 0 ? 'pass' : 'fail';
+    ghDetail =
+      ghComments.length === 0
+        ? '0 thread mở'
+        : unresolvedGhThreads === 0
+          ? `Đã giải quyết (${ghComments.length})`
+          : `${unresolvedGhThreads} thread đang mở`;
+  }
+
+  // 4. Duplicate shared assets (High / Critical pending or accepted)
+  let dupPending = 0;
+  let dupAccepted = 0;
+  for (const f of activeFindings) {
+    if (f.category !== 'duplicate') continue;
+    if (f.severity !== 'critical' && f.severity !== 'high') continue;
+    if (f.decision === 'dismissed' || f.decision === 'false-positive') continue;
+    if (f.decision === 'accepted') dupAccepted++;
+    else dupPending++;
+  }
+  const dupUnresolved = dupPending + dupAccepted;
+  const dupDetail =
+    dupUnresolved === 0
+      ? '0 trùng lặp High/Crit'
+      : dupPending > 0 && dupAccepted > 0
+        ? `${dupUnresolved} trùng lặp High/Crit (${dupPending} chờ, ${dupAccepted} đã chốt)`
+        : dupAccepted > 0
+          ? `${dupAccepted} trùng lặp đã chốt cần sửa`
+          : `${dupPending} trùng lặp High/Crit`;
+
+  const checks: RichMergeReadinessCheck[] = [
     {
       id: 'critical-pending',
-      label: 'Lỗi Critical đang chờ',
-      passed: criticalPending === 0,
+      label: 'Lỗi Critical chưa xử lý',
+      passed: criticalUnresolved === 0,
       blocking: true,
-      count: criticalPending,
-      detail: criticalPending === 0 ? '0 lỗi Critical chờ' : `${criticalPending} lỗi Critical chờ`
+      count: criticalUnresolved,
+      detail: criticalDetail,
+      status: criticalUnresolved === 0 ? 'pass' : 'fail'
     },
     {
       id: 'compiler-broken',
       label: 'Ảnh hưởng vỡ Compile',
-      passed: compilerRan ? brokenCallers === 0 : brokenCallers === 0,
-      blocking: compilerRan || brokenCallers > 0,
+      passed: compilerPassed,
+      blocking: compilerBlocking,
       count: brokenCallers,
-      detail: compilerRan
-        ? brokenCallers === 0
-          ? `${compilerToolLabel}: 0 caller vỡ`
-          : `${compilerToolLabel}: ${brokenCallers} caller vỡ build`
-        : brokenCallers > 0
-          ? `${brokenCallers} caller vỡ build`
-          : 'Chưa chạy tsc'
+      detail: compilerDetail,
+      status: compilerStatus
     },
     {
       id: 'github-threads',
       label: 'Thread GitHub mở',
-      passed: unresolvedGhThreads === 0,
-      blocking: ghComments.length > 0,
+      passed: ghPassed,
+      blocking: ghBlocking,
       count: unresolvedGhThreads,
-      detail:
-        ghComments.length === 0
-          ? '0 thread mở'
-          : unresolvedGhThreads === 0
-            ? `Đã giải quyết (${ghComments.length})`
-            : `${unresolvedGhThreads} thread đang mở`
+      detail: ghDetail,
+      status: ghStatus
     },
     {
       id: 'duplicate-assets',
       label: 'Trùng lặp tài sản',
-      passed: dupPending === 0,
+      passed: dupUnresolved === 0,
       blocking: false,
-      count: dupPending,
-      detail: dupPending === 0 ? '0 trùng lặp High/Crit' : `${dupPending} trùng lặp High/Crit`
+      count: dupUnresolved,
+      detail: dupDetail,
+      status: dupUnresolved === 0 ? 'pass' : 'warn'
     }
   ];
 
@@ -629,6 +730,21 @@ export function inferUnitChapter(unit: AngularUnit): ReadingChapterId {
     return unit.readingChapter;
   }
 
+  const files = unit.files ?? [];
+  const allSpecOrConfig =
+    files.length > 0 &&
+    files.every(
+      (f) =>
+        f.role === 'spec' ||
+        f.role === 'i18n' ||
+        f.role === 'config' ||
+        f.role === 'generated' ||
+        /\.(spec|test)\.[jt]sx?$/i.test(f.path)
+    );
+  if (allSpecOrConfig) {
+    return 'config-tests';
+  }
+
   switch (unit.kind) {
     case 'constant-file':
     case 'model-file':
@@ -644,21 +760,6 @@ export function inferUnitChapter(unit: AngularUnit): ReadingChapterId {
       return 'config-tests';
     default:
       break;
-  }
-
-  const files = unit.files ?? [];
-  const allSpecOrConfig =
-    files.length > 0 &&
-    files.every(
-      (f) =>
-        f.role === 'spec' ||
-        f.role === 'i18n' ||
-        f.role === 'config' ||
-        f.role === 'generated' ||
-        /\.(spec|test)\.[jt]sx?$/i.test(f.path)
-    );
-  if (allSpecOrConfig) {
-    return 'config-tests';
   }
 
   if (files.some((f) => f.role === 'guard' || f.role === 'interceptor' || f.role === 'route')) {
@@ -709,11 +810,15 @@ export function inferUnitChapter(unit: AngularUnit): ReadingChapterId {
 
 export function formatCompactTokens(tokens: number): string {
   const n = Math.max(0, Math.round(tokens || 0));
-  if (n >= 1_000_000) {
-    return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 1 : 2)}M`;
+  if (n >= 999_500) {
+    const millions = n / 1_000_000;
+    return `${millions.toFixed(n >= 10_000_000 || n < 1_005_000 ? 1 : 2)}M`;
+  }
+  if (n >= 99_950) {
+    return `${Math.round(n / 1_000)}K`;
   }
   if (n >= 1_000) {
-    return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K`;
+    return `${(n / 1_000).toFixed(1)}K`;
   }
   return String(n);
 }
@@ -721,16 +826,17 @@ export function formatCompactTokens(tokens: number): string {
 export function formatUsd(usd: number): string {
   const n = Math.max(0, Number.isFinite(usd) ? usd : 0);
   if (n === 0) return '$0.00';
-  if (n < 0.01) return `$${n.toFixed(4)}`;
-  if (n < 1) return `$${n.toFixed(3)}`;
+  if (n < 0.00995) return `$${n.toFixed(4)}`;
+  if (n < 0.9995) return `$${n.toFixed(3)}`;
   return `$${n.toFixed(2)}`;
 }
 
 export function formatVnd(vnd: number): string {
   const n = Math.max(0, Math.round(Number.isFinite(vnd) ? vnd : 0));
   if (n === 0) return '0 đ';
-  if (n >= 1_000_000) {
-    return `${(n / 1_000_000).toFixed(2)} triệu đ`;
+  if (n >= 999_500) {
+    const millions = n / 1_000_000;
+    return `${millions.toFixed(millions >= 10 || millions < 1.005 ? 1 : 2)}M đ`;
   }
   if (n >= 10_000) {
     return `${Math.round(n / 1_000).toLocaleString('vi-VN')}K đ`;

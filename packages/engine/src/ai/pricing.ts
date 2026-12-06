@@ -130,38 +130,105 @@ export function estimateTokensFromText(text: string): number {
   return Math.max(1, Math.ceil(text.length / 3.7));
 }
 
+const DEFAULT_CLAUDE_INPUT_PER_1M = 3.0;
+const DEFAULT_CLAUDE_OUTPUT_PER_1M = 15.0;
+const DEFAULT_CODEX_INPUT_PER_1M = 2.5;
+const DEFAULT_CODEX_OUTPUT_PER_1M = 10.0;
+
+export function resolveCacheReadMultiplier(provider: AiCliProvider, model: string | undefined): number {
+  const m = (model ?? '').trim().toLowerCase();
+  if (provider === 'claude-cli') {
+    return 0.1;
+  }
+  if (m.includes('gpt-5') || m.includes('gpt5')) {
+    return 0.1;
+  }
+  if (m.includes('gpt-4o') || /\bo1(?:\b|[-_])/.test(m)) {
+    return 0.5;
+  }
+  // OpenAI o3, o4-mini, o3-mini, gpt-4.1 and codex default use 0.25x cached input pricing
+  return 0.25;
+}
+
 export function resolveModelRates(
   provider: AiCliProvider,
   model: string | undefined,
   settings: AiBudgetSettings
-): { inputPer1M: number; outputPer1M: number; modelLabel: string } {
+): { inputPer1M: number; outputPer1M: number; modelLabel: string; cacheReadMultiplier: number } {
   const m = (model ?? '').trim().toLowerCase();
   const account = provider === 'claude-cli' ? settings.accounts.claude : settings.accounts.codex;
+  const cacheReadMultiplier = resolveCacheReadMultiplier(provider, model);
 
   if (provider === 'claude-cli') {
+    const isCustomized =
+      account.inputPricePer1M !== DEFAULT_CLAUDE_INPUT_PER_1M ||
+      account.outputPricePer1M !== DEFAULT_CLAUDE_OUTPUT_PER_1M;
+    if (isCustomized) {
+      return {
+        inputPer1M: account.inputPricePer1M,
+        outputPer1M: account.outputPricePer1M,
+        modelLabel: model || 'claude-custom',
+        cacheReadMultiplier
+      };
+    }
+
     if (m.includes('opus')) {
-      return { inputPer1M: 15.0, outputPer1M: 75.0, modelLabel: model || 'claude-opus' };
+      // Claude Opus 4.5 / 4.6 / 5.x official API pricing is $5 / $25; Opus 4.0 / 4.1 / 3 is $15 / $75
+      const isOpus45Plus = /(?:opus[-_\s]*(?:4[.-][5-9]|[5-9])|(?:4[.-][5-9]|[5-9])[-_\s]*opus)/.test(m);
+      return isOpus45Plus
+        ? { inputPer1M: 5.0, outputPer1M: 25.0, modelLabel: model || 'claude-opus-4-5', cacheReadMultiplier }
+        : { inputPer1M: 15.0, outputPer1M: 75.0, modelLabel: model || 'claude-opus', cacheReadMultiplier };
     }
     if (m.includes('haiku')) {
-      return { inputPer1M: 0.8, outputPer1M: 4.0, modelLabel: model || 'claude-haiku' };
+      const isHaiku45Plus = /haiku[-_\s]*(?:4[.-][5-9]|[5-9])/.test(m);
+      return isHaiku45Plus
+        ? { inputPer1M: 1.0, outputPer1M: 5.0, modelLabel: model || 'claude-haiku-4-5', cacheReadMultiplier }
+        : { inputPer1M: 0.8, outputPer1M: 4.0, modelLabel: model || 'claude-haiku', cacheReadMultiplier };
     }
     return {
       inputPer1M: account.inputPricePer1M,
       outputPer1M: account.outputPricePer1M,
-      modelLabel: model || 'claude-sonnet'
+      modelLabel: model || 'claude-sonnet',
+      cacheReadMultiplier
     };
   }
 
-  if (m.includes('mini')) {
-    return { inputPer1M: 0.4, outputPer1M: 1.6, modelLabel: model || 'codex-mini' };
+  const isCodexCustomized =
+    account.inputPricePer1M !== DEFAULT_CODEX_INPUT_PER_1M ||
+    account.outputPricePer1M !== DEFAULT_CODEX_OUTPUT_PER_1M;
+  if (isCodexCustomized) {
+    return {
+      inputPer1M: account.inputPricePer1M,
+      outputPer1M: account.outputPricePer1M,
+      modelLabel: model || 'codex-custom',
+      cacheReadMultiplier
+    };
   }
-  if (m.includes('o3') || m.includes('o1')) {
-    return { inputPer1M: 10.0, outputPer1M: 40.0, modelLabel: model || 'o3' };
+
+  // Match specific OpenAI families before generic 'mini'
+  if (m.includes('o4-mini') || m.includes('o3-mini')) {
+    return { inputPer1M: 1.1, outputPer1M: 4.4, modelLabel: model || 'o4-mini', cacheReadMultiplier };
+  }
+  if (m.includes('gpt-5-mini') || m.includes('gpt-4.1-mini') || m.includes('gpt-4o-mini') || m.includes('mini')) {
+    return { inputPer1M: 0.4, outputPer1M: 1.6, modelLabel: model || 'codex-mini', cacheReadMultiplier };
+  }
+  if (m.includes('gpt-5') || m.includes('gpt5')) {
+    return { inputPer1M: 1.25, outputPer1M: 10.0, modelLabel: model || 'gpt-5', cacheReadMultiplier };
+  }
+  if (/\bo3(?:\b|[-_])/.test(m) || m === 'o3') {
+    return { inputPer1M: 2.0, outputPer1M: 8.0, modelLabel: model || 'o3', cacheReadMultiplier };
+  }
+  if (/\bo1(?:\b|[-_])/.test(m) || m === 'o1') {
+    return { inputPer1M: 15.0, outputPer1M: 60.0, modelLabel: model || 'o1', cacheReadMultiplier };
+  }
+  if (m.includes('gpt-4.1')) {
+    return { inputPer1M: 2.0, outputPer1M: 8.0, modelLabel: model || 'gpt-4.1', cacheReadMultiplier };
   }
   return {
     inputPer1M: account.inputPricePer1M,
     outputPer1M: account.outputPricePer1M,
-    modelLabel: model || 'codex-default'
+    modelLabel: model || 'codex-default',
+    cacheReadMultiplier
   };
 }
 
@@ -171,15 +238,19 @@ export function calculateCostUsd(
   inputTokens: number,
   outputTokens: number,
   cacheReadTokens: number,
-  settings: AiBudgetSettings
+  settings: AiBudgetSettings,
+  cacheCreationInputTokens = 0
 ): number {
-  const { inputPer1M, outputPer1M } = resolveModelRates(provider, model, settings);
+  const { inputPer1M, outputPer1M, cacheReadMultiplier } = resolveModelRates(provider, model, settings);
   const billableInput = Math.max(0, inputTokens);
   const cachedReads = Math.max(0, cacheReadTokens);
+  const cacheWrites = Math.max(0, cacheCreationInputTokens);
   const out = Math.max(0, outputTokens);
+  const cacheWriteMultiplier = provider === 'claude-cli' ? 1.25 : 1.0;
   const cost =
     (billableInput / 1_000_000) * inputPer1M +
-    (cachedReads / 1_000_000) * (inputPer1M * 0.1) +
+    (cachedReads / 1_000_000) * (inputPer1M * cacheReadMultiplier) +
+    (cacheWrites / 1_000_000) * (inputPer1M * cacheWriteMultiplier) +
     (out / 1_000_000) * outputPer1M;
   return Number(cost.toFixed(6));
 }
@@ -224,15 +295,17 @@ export function buildBudgetAlerts(
     fmt: (n: number) => string
   ) => {
     if (limit <= 0) return;
-    const pct = Math.round((used / limit) * 100);
-    if (pct >= 100) {
+    const rawPct = (used / limit) * 100;
+    if (used >= limit) {
+      const pct = Math.max(100, Math.round(rawPct));
       alerts.push({
         level: 'exceeded',
         scope,
         percent: pct,
         message: `${label} đã đạt ${fmt(used)} / ${fmt(limit)} (${pct}%)`
       });
-    } else if (pct >= 80) {
+    } else if (rawPct >= 80) {
+      const pct = Math.min(99, Math.floor(rawPct));
       alerts.push({
         level: 'warning',
         scope,
@@ -468,7 +541,12 @@ export function estimateQuickAiCost(
   const savingsPercent =
     baselineTotal > 0 ? Math.max(0, Math.min(99, Math.round((savedTokens / baselineTotal) * 100))) : 0;
 
-  const guard = evaluateBudgetGuard(status, costUsd, totalTokens, provider);
+  const guard = evaluateBudgetGuard(status, costUsd, totalTokens, provider, 0, {
+    claudeCostUsd: claudeCost,
+    claudeTokens: claudeIn + claudeOut,
+    codexCostUsd: codexCost,
+    codexTokens: codexIn + codexOut
+  });
   const isSub =
     (provider === 'claude-cli' && settings.accounts.claude.billingMode === 'subscription') ||
     (provider === 'codex-cli' && settings.accounts.codex.billingMode === 'subscription') ||
@@ -504,7 +582,13 @@ export function evaluateBudgetGuard(
   projectedCostUsd: number,
   projectedTokens: number,
   provider: ReviewProvider,
-  runSpentSoFarUsd = 0
+  runSpentSoFarUsd = 0,
+  providerBreakdown?: {
+    claudeCostUsd?: number;
+    claudeTokens?: number;
+    codexCostUsd?: number;
+    codexTokens?: number;
+  }
 ): {
   exceedsPerRunLimit: boolean;
   exceedsDailyLimit: boolean;
@@ -532,10 +616,30 @@ export function evaluateBudgetGuard(
     settings.monthlyLimitUsd > 0 &&
     monthUsage.costUsd + projectedCostUsd > settings.monthlyLimitUsd;
 
-  const claudeAddedCost = provider === 'both' ? projectedCostUsd * 0.55 : projectedCostUsd;
-  const codexAddedCost = provider === 'both' ? projectedCostUsd * 0.45 : projectedCostUsd;
-  const claudeAddedTok = provider === 'both' ? Math.round(projectedTokens * 0.55) : projectedTokens;
-  const codexAddedTok = provider === 'both' ? Math.round(projectedTokens * 0.45) : projectedTokens;
+  const claudeAddedCost =
+    provider === 'both'
+      ? providerBreakdown?.claudeCostUsd !== undefined
+        ? providerBreakdown.claudeCostUsd
+        : projectedCostUsd * 0.55
+      : projectedCostUsd;
+  const codexAddedCost =
+    provider === 'both'
+      ? providerBreakdown?.codexCostUsd !== undefined
+        ? providerBreakdown.codexCostUsd
+        : projectedCostUsd * 0.45
+      : projectedCostUsd;
+  const claudeAddedTok =
+    provider === 'both'
+      ? providerBreakdown?.claudeTokens !== undefined
+        ? providerBreakdown.claudeTokens
+        : Math.round(projectedTokens * 0.55)
+      : projectedTokens;
+  const codexAddedTok =
+    provider === 'both'
+      ? providerBreakdown?.codexTokens !== undefined
+        ? providerBreakdown.codexTokens
+        : Math.round(projectedTokens * 0.45)
+      : projectedTokens;
 
   const accountClaudeMonthlyExceeds =
     (provider === 'claude-cli' || provider === 'both') &&

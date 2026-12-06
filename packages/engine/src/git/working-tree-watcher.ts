@@ -5,13 +5,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { WorkingTreeStatus, WorkingTreeWatchEvent } from '@prism/shared';
-import { getWorkingTreeStatus } from './github.js';
 
 const execFile = promisify(execFileCb);
 
 const GIT_TIMEOUT_MS = 8_000;
 const GIT_MAX_BUFFER = 10 * 1024 * 1024;
-const MAX_STAT_FILES = 80;
+const MAX_STAT_FILES = 500;
+const STAT_CONCURRENCY = 32;
 const MAX_EMITTED_CHANGED_FILES = 50;
 const DEFAULT_DEBOUNCE_MS = 450;
 const DEFAULT_POLL_WITH_WATCHER_MS = 3_000;
@@ -28,6 +28,7 @@ const IGNORED_PATH_SEGMENTS = new Set([
   '.next',
   'coverage',
   '.DS_Store',
+  '.review-rules',
 ]);
 
 const IGNORED_GIT_PREFIXES = ['.git/objects', '.git/logs', '.git/refs'];
@@ -132,8 +133,8 @@ async function computeWorkingTreeSnapshot(
     throw new Error(`Repository path is not a directory: ${resolvedRoot}`);
   }
 
-  const [workingTree, porcelainRes, headRes] = await Promise.all([
-    getWorkingTreeStatus(resolvedRoot),
+  // Single `git status` call derives both WorkingTreeStatus and fingerprint data (no duplicate subprocess)
+  const [porcelainRes, headRes] = await Promise.all([
     safeGitExec(resolvedRoot, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall']),
     safeGitExec(resolvedRoot, ['rev-parse', 'HEAD']),
   ]);
@@ -143,6 +144,11 @@ async function computeWorkingTreeSnapshot(
   const dirtySet = new Set<string>();
   const porcelainByFile = new Map<string, string>();
 
+  let stagedFiles = 0;
+  let unstagedFiles = 0;
+  let untrackedFiles = 0;
+  const statusSeenFiles = new Set<string>();
+
   if (porcelainRes.ok && porcelainRes.stdout) {
     for (const line of porcelainRes.stdout.split(/\r?\n/)) {
       if (line.length < 4) continue;
@@ -150,30 +156,59 @@ async function computeWorkingTreeSnapshot(
       const y = line[1];
       if (x === '!' && y === '!') continue;
 
-      porcelainLines.push(line);
       const filePath = normalizePorcelainPath(line.slice(3));
-      if (filePath) {
-        dirtySet.add(filePath);
-        porcelainByFile.set(filePath, `${x}${y}`);
+      if (!filePath) continue;
+
+      // Ignore PrismReview's own metadata (.review-rules/) and build caches so saving
+      // False Positive suppressions or rules never triggers a spurious Live Watch rescan
+      if (isIgnoredWatchPath(filePath)) continue;
+
+      if (x === '?' && y === '?') {
+        untrackedFiles++;
+      } else {
+        if (x !== ' ' && x !== '?') stagedFiles++;
+        if (y !== ' ' && y !== '?') unstagedFiles++;
       }
+      statusSeenFiles.add(filePath);
+
+      porcelainLines.push(line);
+      dirtySet.add(filePath);
+      porcelainByFile.set(filePath, `${x}${y}`);
     }
   }
+
+  const workingTree: WorkingTreeStatus = {
+    hasChanges: statusSeenFiles.size > 0,
+    stagedFiles,
+    unstagedFiles,
+    untrackedFiles,
+    totalFiles: statusSeenFiles.size,
+    sampleFiles: Array.from(statusSeenFiles).slice(0, 8),
+  };
 
   const dirtyFiles = Array.from(dirtySet).sort();
   const filesToStat = dirtyFiles.slice(0, MAX_STAT_FILES);
   const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
 
-  const statEntries = await Promise.all(
-    filesToStat.map(async (relPath): Promise<[string, string]> => {
-      const absPath = path.resolve(resolvedRoot, relPath);
-      if (!absPath.startsWith(rootPrefix)) {
-        return [relPath, 'outside'];
-      }
-      try {
-        const stat = await fs.stat(absPath);
-        return [relPath, `${stat.size}:${stat.mtimeMs}`];
-      } catch {
-        return [relPath, 'missing'];
+  const statEntries = new Array<[string, string]>(filesToStat.length);
+  let statCursor = 0;
+  const workerCount = Math.min(STAT_CONCURRENCY, filesToStat.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (statCursor < filesToStat.length) {
+        const idx = statCursor++;
+        const relPath = filesToStat[idx];
+        const absPath = path.resolve(resolvedRoot, relPath);
+        if (!absPath.startsWith(rootPrefix)) {
+          statEntries[idx] = [relPath, 'outside'];
+          continue;
+        }
+        try {
+          const stat = await fs.stat(absPath);
+          statEntries[idx] = [relPath, `${stat.size}:${stat.mtimeMs}`];
+        } catch {
+          statEntries[idx] = [relPath, 'missing'];
+        }
       }
     }),
   );
@@ -385,6 +420,9 @@ export function startWorkingTreeWatch(
       debounceTimer = null;
       void runCheck(true);
     }, debounceMs);
+    if (typeof debounceTimer.unref === 'function') {
+      debounceTimer.unref();
+    }
   };
 
   const startPollTimer = (intervalMs: number): void => {

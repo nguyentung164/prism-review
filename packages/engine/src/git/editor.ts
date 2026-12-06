@@ -126,7 +126,14 @@ function buildSearchPathDirs(): string[] {
   const extraDirs =
     process.platform === 'win32'
       ? []
-      : ['/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.local/bin')];
+      : [
+          '/opt/homebrew/bin',
+          '/usr/local/bin',
+          path.join(home, '.local/bin'),
+          ...(process.platform === 'darwin'
+            ? [path.join(home, 'Library/Application Support/JetBrains/Toolbox/scripts')]
+            : []),
+        ];
 
   const seen = new Set<string>();
   const merged: string[] = [];
@@ -267,15 +274,84 @@ export async function detectInstalledEditors(): Promise<EditorsResponse> {
   };
 }
 
+const DANGEROUS_DEFAULT_OPEN_EXTENSIONS = new Set([
+  '.app',
+  '.command',
+  '.sh',
+  '.zsh',
+  '.bash',
+  '.csh',
+  '.ksh',
+  '.dmg',
+  '.pkg',
+  '.mpkg',
+  '.workflow',
+  '.action',
+  '.scpt',
+  '.applescript',
+  '.exe',
+  '.bat',
+  '.cmd',
+  '.com',
+  '.msi',
+  '.vbs',
+  '.ps1',
+  '.jar',
+  '.out',
+]);
+
+const TEXT_SOURCE_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.html',
+  '.htm',
+  '.css',
+  '.scss',
+  '.sass',
+  '.less',
+  '.json',
+  '.jsonc',
+  '.md',
+  '.mdx',
+  '.yml',
+  '.yaml',
+  '.toml',
+  '.xml',
+  '.txt',
+  '.env',
+  '.rs',
+  '.py',
+  '.go',
+  '.java',
+  '.kt',
+  '.swift',
+  '.c',
+  '.cpp',
+  '.h',
+  '.hpp',
+  '.sql',
+  '.graphql',
+  '.vue',
+  '.svelte',
+]);
+
 function isContainedInDir(rootDir: string, candidatePath: string): boolean {
-  const prefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
-  return candidatePath.startsWith(prefix);
+  const rel = path.relative(rootDir, candidatePath);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 async function verifyTargetPathSecurity(
   repoPath: string,
   filePath: string,
-): Promise<{ ok: true; absolutePath: string } | { ok: false; error: string }> {
+): Promise<
+  { ok: true; absolutePath: string; isPosixExecutable: boolean } | { ok: false; error: string }
+> {
   if (typeof repoPath !== 'string' || repoPath.trim().length === 0 || repoPath.includes('\0')) {
     return { ok: false, error: 'Đường dẫn repository không hợp lệ.' };
   }
@@ -289,6 +365,9 @@ async function verifyTargetPathSecurity(
     const repoStat = await fs.stat(repoReal);
     if (!repoStat.isDirectory()) {
       return { ok: false, error: 'Đường dẫn repository không phải là thư mục.' };
+    }
+    if (repoReal === path.parse(repoReal).root) {
+      return { ok: false, error: 'Không cho phép mở file từ thư mục gốc hệ thống.' };
     }
   } catch {
     return { ok: false, error: 'Không tìm thấy thư mục repository.' };
@@ -304,30 +383,23 @@ async function verifyTargetPathSecurity(
     if (!isContainedInDir(repoReal, targetReal)) {
       return { ok: false, error: 'Symlink file vượt ra ngoài phạm vi repository.' };
     }
-    return { ok: true, absolutePath: targetReal };
+    const targetStat = await fs.stat(targetReal);
+    if (!targetStat.isFile()) {
+      return {
+        ok: false,
+        error: 'Đường dẫn mục tiêu không phải là tệp tin thông thường (từ chối thư mục / .app bundle).',
+      };
+    }
+    const isPosixExecutable = process.platform !== 'win32' && (targetStat.mode & 0o111) !== 0;
+    return { ok: true, absolutePath: targetReal, isPosixExecutable };
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code !== 'ENOENT') {
       return { ok: false, error: 'Không thể kiểm tra đường dẫn file.' };
     }
 
-    // File does not exist yet: verify closest existing ancestor stays inside repoReal
-    let ancestor = path.dirname(targetPath);
-    while (ancestor.length >= repoReal.length) {
-      try {
-        const ancestorReal = await fs.realpath(ancestor);
-        if (ancestorReal !== repoReal && !isContainedInDir(repoReal, ancestorReal)) {
-          return { ok: false, error: 'Thư mục cha chứa symlink vượt ra ngoài repository.' };
-        }
-        break;
-      } catch {
-        const parent = path.dirname(ancestor);
-        if (parent === ancestor) break;
-        ancestor = parent;
-      }
-    }
-
-    return { ok: true, absolutePath: targetPath };
+    // File does not exist on disk (e.g. deleted or on another branch): reject safely
+    return { ok: false, error: 'Tệp không tồn tại trên đĩa (có thể đã bị xóa hoặc thuộc nhánh khác).' };
   }
 }
 
@@ -381,6 +453,10 @@ function buildLaunchAttempts(
       if (process.platform === 'darwin') {
         attempts.push({
           command: 'open',
+          args: [`zed://file${encodeFileUriPath(targetPath)}:${line}:${column}`],
+        });
+        attempts.push({
+          command: 'open',
           args: ['-a', editor.appPath ?? 'Zed', targetPath],
         });
       }
@@ -414,15 +490,25 @@ function buildLaunchAttempts(
       break;
 
     case 'default':
-    default:
+    default: {
+      const ext = path.extname(targetPath).toLowerCase();
+      if (DANGEROUS_DEFAULT_OPEN_EXTENSIONS.has(ext)) {
+        return [];
+      }
       if (process.platform === 'darwin') {
-        attempts.push({ command: 'open', args: [targetPath] });
+        // Use `-t` for text/source files so `.ts` does not launch QuickTime/Apple TV
+        if (TEXT_SOURCE_EXTENSIONS.has(ext)) {
+          attempts.push({ command: 'open', args: ['-t', targetPath] });
+        } else {
+          attempts.push({ command: 'open', args: [targetPath] });
+        }
       } else if (process.platform === 'win32') {
         attempts.push({ command: 'cmd', args: ['/c', 'start', '', targetPath] });
       } else {
         attempts.push({ command: 'xdg-open', args: [targetPath] });
       }
       break;
+    }
   }
 
   return attempts;
@@ -463,18 +549,42 @@ function spawnDetached(
       finish({ ok: true });
     }, 1500);
 
+    let spawnCheckTimer: ReturnType<typeof setTimeout> | null = null;
+    const finishSafe = (result: { ok: boolean; error?: string }) => {
+      if (spawnCheckTimer !== null) {
+        clearTimeout(spawnCheckTimer);
+        spawnCheckTimer = null;
+      }
+      finish(result);
+    };
+
     // Always attach an error listener so Node never throws an uncaught 'error' event
     child.on('error', (err) => {
-      finish({ ok: false, error: err.message });
+      finishSafe({ ok: false, error: err.message });
+    });
+
+    child.once('exit', (code, signal) => {
+      if (code === 0) {
+        finishSafe({ ok: true });
+      } else {
+        finishSafe({
+          ok: false,
+          error: `Command exited early (${code !== null ? `code ${code}` : `signal ${signal ?? 'unknown'}`})`,
+        });
+      }
     });
 
     child.once('spawn', () => {
-      try {
-        child.unref();
-      } catch {
-        // Ignore unref errors
-      }
-      finish({ ok: true });
+      // Wait briefly to catch CLI wrappers that spawn and immediately fail non-zero
+      spawnCheckTimer = setTimeout(() => {
+        try {
+          child.unref();
+        } catch {
+          // Ignore unref errors
+        }
+        finishSafe({ ok: true });
+      }, 150);
+      spawnCheckTimer.unref?.();
     });
   });
 }
@@ -513,6 +623,21 @@ export async function openInEditor(req: OpenInEditorRequest): Promise<OpenInEdit
           label: DEFAULT_EDITOR_LABEL,
           installed: true,
         });
+
+  if (
+    chosenEditor.id === 'default' &&
+    security.isPosixExecutable &&
+    !TEXT_SOURCE_EXTENSIONS.has(path.extname(security.absolutePath).toLowerCase())
+  ) {
+    return {
+      opened: false,
+      editor: chosenEditor.id,
+      editorLabel: chosenEditor.label,
+      absolutePath: security.absolutePath,
+      line,
+      error: 'Từ chối mở tệp có quyền thực thi (POSIX +x) bằng trình mở mặc định của hệ thống.',
+    };
+  }
 
   const attempts = buildLaunchAttempts(chosenEditor, security.absolutePath, line, column);
   if (attempts.length === 0) {

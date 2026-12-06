@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import util from 'node:util';
+import { Minimatch } from 'minimatch';
 import type {
   ArchifyBeforeAfterItem,
   ArchifyDiagramBundle,
@@ -29,7 +31,7 @@ import { buildArchitectureGraph } from '../analyzer/architecture-graph.js';
 import { ReviewPipelineManager } from '../pipeline.js';
 import { loadEffectiveRules } from '../rules/loader.js';
 import { applyFindingFixToLocalFile, undoLocalPatch } from '../rules/local-patch.js';
-import { getDb, type PrismDatabase } from '../storage/db.js';
+import { closeDb, getDb, type PrismDatabase } from '../storage/db.js';
 
 // ============================================================================
 // Constants & Protocol Metadata
@@ -172,7 +174,7 @@ const MCP_TOOL_DEFINITIONS: McpToolSchema[] = [
       properties: {
         repoPath: {
           type: 'string',
-          description: 'Absolute or relative path to the local git repository (defaults to current working directory).',
+          description: 'Absolute or relative path to the local git repository.',
         },
         mode: {
           type: 'string',
@@ -433,7 +435,7 @@ export function getMcpConfigSnippet(cliScriptPath?: string): McpConfigResponse {
   } else {
     const installedWrapper = path.join(os.homedir(), '.local', 'bin', 'prism');
     if (fs.existsSync(installedWrapper)) {
-      command = 'prism';
+      command = installedWrapper;
       args = ['mcp'];
     } else {
       command = 'node';
@@ -654,7 +656,9 @@ function formatReviewRunForAgent(
         }
       : {}),
     decision: f.decision,
-    canAutoFix: Boolean(f.githubSuggestion || f.suggestion),
+    canAutoFix:
+      f.githubSuggestion !== undefined ||
+      Boolean(f.suggestion && /```[\s\S]+?```/.test(f.suggestion)),
   }));
 
   const graph = run.architectureGraph ?? buildArchitectureGraph(run);
@@ -905,7 +909,9 @@ function buildFallbackArchifyBundle(run: ReviewRun): ArchifyDiagramBundle {
     }
   }
 
-  const circularPairs = architecture.stats.circularEdgeCount;
+  const circularPairs =
+    (architecture.stats as { circularCycleCount?: number }).circularCycleCount ??
+    architecture.stats.circularEdgeCount;
   const baLines: string[] = [
     'flowchart TB',
     '  subgraph before_state["Before PR"]',
@@ -1217,16 +1223,32 @@ function compactVerificationRunForMcp(
     ...result,
     results: result.results.map((tc) => ({
       ...tc,
-      ...(tc.finalScreenshotDataUrl && tc.finalScreenshotDataUrl.length > 2000
-        ? { finalScreenshotDataUrl: undefined }
-        : {}),
+      finalScreenshotDataUrl: undefined,
       steps: tc.steps.map((s) =>
-        s.screenshotDataUrl && s.screenshotDataUrl.length > 2000
+        s.screenshotDataUrl !== undefined
           ? { ...s, screenshotDataUrl: undefined }
           : s,
       ),
     })),
   };
+}
+
+function matchesSpecGlobFilter(filePath: string, specGlob: string): boolean {
+  const cleaned = specGlob.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!cleaned) return true;
+  const norm = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (/[*?[\]{}]/.test(cleaned)) {
+    const mm = new Minimatch(cleaned, { dot: true, matchBase: !cleaned.includes('/') });
+    return mm.match(norm);
+  }
+  return norm.includes(cleaned);
+}
+
+function assertSafeMcpGitRef(ref: string | undefined, fieldName: string): void {
+  if (!ref) return;
+  if (ref.startsWith('-') || /[\x00-\x1f\x7f\s]/.test(ref)) {
+    throw new Error(`Invalid ${fieldName} "${ref}": git ref must not start with "-" or contain whitespace/control characters.`);
+  }
 }
 
 // ============================================================================
@@ -1274,6 +1296,8 @@ async function executeMcpTool(
       const prNumber = readOptionalInt(args, 'prNumber', 1);
       const baseRef = readOptionalString(args, 'baseRef');
       const headRef = readOptionalString(args, 'headRef');
+      assertSafeMcpGitRef(baseRef, 'baseRef');
+      assertSafeMcpGitRef(headRef, 'headRef');
       const provider = readProvider(args);
       const maxFindings = readOptionalInt(args, 'maxFindings', 1, 100) ?? 25;
       const severityFilter = readSeverityFilter(args);
@@ -1284,7 +1308,7 @@ async function executeMcpTool(
           ...(prNumber !== undefined
             ? { prNumber }
             : {
-                baseRef: baseRef ?? 'main',
+                ...(baseRef ? { baseRef } : {}),
                 headRef: headRef ?? 'HEAD',
               }),
           provider,
@@ -1410,7 +1434,14 @@ async function executeMcpTool(
       const run = await resolveReviewRun(args, extensions);
       const specGlob = readOptionalString(args, 'specGlob');
       if (extensions?.analyzeSelfHealing) {
-        return await extensions.analyzeSelfHealing(run, { specGlob });
+        const report = await extensions.analyzeSelfHealing(run, specGlob ? { specGlob } : undefined);
+        if (!specGlob) return report;
+        const filtered = report.proposals.filter((p) => matchesSpecGlobFilter(p.specFilePath, specGlob));
+        return {
+          ...report,
+          brokenSelectorsFound: filtered.length,
+          proposals: filtered,
+        };
       }
       return buildFallbackSelfHealingReport(run, specGlob);
     }
@@ -1520,6 +1551,120 @@ function makeToolSuccessResult(payload: unknown): McpToolCallResult {
   };
 }
 
+const MCP_TOOL_DEFINITION_MAP = new Map<string, McpToolSchema>(
+  MCP_TOOL_DEFINITIONS.map((def) => [def.name, def]),
+);
+
+function validateToolArgumentsAgainstSchema(
+  schema: McpToolSchema['inputSchema'],
+  rawArgs: unknown,
+): string | null {
+  if (rawArgs === undefined) {
+    if (schema.required && schema.required.length > 0) {
+      return `Missing required argument(s): ${schema.required.join(', ')}`;
+    }
+    return null;
+  }
+  if (!isPlainObject(rawArgs)) {
+    return 'Tool arguments must be a JSON object';
+  }
+
+  const props = schema.properties as Record<
+    string,
+    {
+      type?: string;
+      enum?: unknown[];
+      minimum?: number;
+      maximum?: number;
+      items?: { type?: string; enum?: unknown[] };
+      properties?: Record<string, { type?: string; minimum?: number; maximum?: number }>;
+      required?: string[];
+    }
+  >;
+
+  if (schema.required) {
+    for (const reqKey of schema.required) {
+      const val = rawArgs[reqKey];
+      if (val === undefined || val === null || (typeof val === 'string' && val.trim().length === 0)) {
+        return `Missing required argument "${reqKey}"`;
+      }
+    }
+  }
+
+  if (schema.additionalProperties === false) {
+    for (const key of Object.keys(rawArgs)) {
+      if (!Object.prototype.hasOwnProperty.call(props, key)) {
+        return `Unknown argument "${key}"`;
+      }
+    }
+  }
+
+  for (const [key, val] of Object.entries(rawArgs)) {
+    if (val === undefined) continue;
+    const prop = props[key];
+    if (!prop) continue;
+
+    if (prop.type === 'string') {
+      if (typeof val !== 'string') return `Argument "${key}" must be a string`;
+      if (prop.enum && !prop.enum.includes(val)) {
+        return `Argument "${key}" must be one of: ${prop.enum.join(', ')}`;
+      }
+    } else if (prop.type === 'boolean') {
+      if (typeof val !== 'boolean') return `Argument "${key}" must be a boolean`;
+    } else if (prop.type === 'integer') {
+      if (typeof val !== 'number' || !Number.isInteger(val)) {
+        return `Argument "${key}" must be an integer`;
+      }
+      if (prop.minimum !== undefined && val < prop.minimum) {
+        return `Argument "${key}" must be >= ${prop.minimum}`;
+      }
+      if (prop.maximum !== undefined && val > prop.maximum) {
+        return `Argument "${key}" must be <= ${prop.maximum}`;
+      }
+    } else if (prop.type === 'array') {
+      if (!Array.isArray(val)) return `Argument "${key}" must be an array`;
+      if (prop.items) {
+        for (const item of val) {
+          if (prop.items.type === 'string' && typeof item !== 'string') {
+            return `Items of "${key}" must be strings`;
+          }
+          if (prop.items.enum && !prop.items.enum.includes(item)) {
+            return `Items of "${key}" must be one of: ${prop.items.enum.join(', ')}`;
+          }
+        }
+      }
+    } else if (prop.type === 'object') {
+      if (!isPlainObject(val)) return `Argument "${key}" must be an object`;
+      if (prop.required) {
+        for (const subReq of prop.required) {
+          if (val[subReq] === undefined || val[subReq] === null) {
+            return `Argument "${key}.${subReq}" is required`;
+          }
+        }
+      }
+      if (prop.properties) {
+        for (const [subKey, subProp] of Object.entries(prop.properties)) {
+          const subVal = val[subKey];
+          if (subVal === undefined) continue;
+          if (subProp.type === 'integer') {
+            if (typeof subVal !== 'number' || !Number.isInteger(subVal)) {
+              return `Argument "${key}.${subKey}" must be an integer`;
+            }
+            if (subProp.minimum !== undefined && subVal < subProp.minimum) {
+              return `Argument "${key}.${subKey}" must be >= ${subProp.minimum}`;
+            }
+            if (subProp.maximum !== undefined && subVal > subProp.maximum) {
+              return `Argument "${key}.${subKey}" must be <= ${subProp.maximum}`;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 export async function handleMcpJsonRpcRequest(
   msg: unknown,
   extensions?: PrismMcpExtensions,
@@ -1545,10 +1690,20 @@ export async function handleMcpJsonRpcRequest(
 
   const req = msg as JsonRpcRequest;
   const hasId = Object.prototype.hasOwnProperty.call(req, 'id') && req.id !== undefined;
+  const isValidId =
+    !hasId ||
+    typeof req.id === 'string' ||
+    (typeof req.id === 'number' && Number.isFinite(req.id)) ||
+    req.id === null;
+
+  if (!isValidId) {
+    return makeJsonRpcError(null, JSON_RPC_INVALID_REQUEST, 'Invalid Request: id must be string, number, or null');
+  }
+
   const id: string | number | null =
     typeof req.id === 'string' || typeof req.id === 'number' || req.id === null ? req.id : null;
 
-  if (req.jsonrpc !== undefined && req.jsonrpc !== '2.0') {
+  if (req.jsonrpc !== '2.0') {
     return makeJsonRpcError(id, JSON_RPC_INVALID_REQUEST, 'Invalid Request: jsonrpc must be "2.0"');
   }
 
@@ -1601,6 +1756,27 @@ export async function handleMcpJsonRpcRequest(
         return makeJsonRpcError(id, JSON_RPC_INVALID_PARAMS, 'Invalid params: missing tool name');
       }
 
+      const toolDef = MCP_TOOL_DEFINITION_MAP.get(toolName);
+      if (!toolDef) {
+        return makeJsonRpcError(
+          id,
+          JSON_RPC_INVALID_PARAMS,
+          `Unknown tool "${toolName}". Available tools: ${PRISM_MCP_TOOLS.map((t) => t.name).join(', ')}`,
+        );
+      }
+
+      const validationError = validateToolArgumentsAgainstSchema(
+        toolDef.inputSchema,
+        req.params.arguments,
+      );
+      if (validationError) {
+        return makeJsonRpcError(
+          id,
+          JSON_RPC_INVALID_PARAMS,
+          `Invalid arguments for tool "${toolName}": ${validationError}`,
+        );
+      }
+
       try {
         const result = await executeMcpTool(toolName, req.params.arguments, extensions);
         return makeJsonRpcSuccess(id, makeToolSuccessResult(result));
@@ -1624,6 +1800,9 @@ export async function handleMcpJsonRpcRequest(
 // Stdio Transport (NDJSON + LSP Content-Length Framing, 100% Clean stdout)
 // ============================================================================
 
+type McpFramingMode = 'ndjson' | 'content-length';
+
+const MAX_MCP_MESSAGE_BYTES = 16 * 1024 * 1024; // 16MB hard cap against OOM DoS
 const HEADER_DELIMITER_CRLF = Buffer.from('\r\n\r\n', 'ascii');
 const HEADER_DELIMITER_LF = Buffer.from('\n\n', 'ascii');
 
@@ -1640,11 +1819,19 @@ function trimLeadingAsciiWhitespace(buf: Buffer): Buffer {
   return offset > 0 ? buf.subarray(offset) : buf;
 }
 
+function formatConsoleArgSafe(arg: unknown): string {
+  if (typeof arg === 'string') return arg;
+  if (arg instanceof Error) return arg.stack || arg.message || String(arg);
+  try {
+    return util.inspect(arg, { depth: 3, breakLength: Infinity });
+  } catch {
+    return String(arg);
+  }
+}
+
 function redirectConsoleToStderr(): void {
   const writeArgs = (level: string, args: unknown[]): void => {
-    const text = args
-      .map((a) => (typeof a === 'string' ? a : JSON.stringify(a)))
-      .join(' ');
+    const text = args.map((a) => formatConsoleArgSafe(a)).join(' ');
     logStderr(`[${level}] ${text}`);
   };
   console.log = (...args: unknown[]) => writeArgs('log', args);
@@ -1653,9 +1840,15 @@ function redirectConsoleToStderr(): void {
   console.warn = (...args: unknown[]) => writeArgs('warn', args);
 }
 
-function writeProtocolResponse(payload: unknown): void {
+function writeProtocolResponse(payload: unknown, framing: McpFramingMode = 'ndjson'): void {
   try {
-    process.stdout.write(`${JSON.stringify(payload)}\n`);
+    const json = JSON.stringify(payload);
+    if (framing === 'content-length') {
+      const byteLength = Buffer.byteLength(json, 'utf8');
+      process.stdout.write(`Content-Length: ${byteLength}\r\n\r\n${json}`);
+    } else {
+      process.stdout.write(`${json}\n`);
+    }
   } catch (err) {
     logStderr(`Failed writing JSON-RPC response: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1666,9 +1859,11 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
   redirectConsoleToStderr();
 
   let buffer: Buffer = Buffer.alloc(0);
+  let lastDetectedFraming: McpFramingMode = 'ndjson';
   let dispatchQueue: Promise<void> = Promise.resolve();
 
-  const enqueuePayload = (rawJson: string): void => {
+  const enqueuePayload = (rawJson: string, framing: McpFramingMode): void => {
+    lastDetectedFraming = framing;
     dispatchQueue = dispatchQueue
       .then(async () => {
         let parsed: unknown;
@@ -1678,6 +1873,7 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
           const msg = err instanceof Error ? err.message : String(err);
           writeProtocolResponse(
             makeJsonRpcError(null, JSON_RPC_PARSE_ERROR, `Parse error: ${msg}`),
+            framing,
           );
           return;
         }
@@ -1685,7 +1881,7 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
         try {
           const response = await handleMcpJsonRpcRequest(parsed, extensions);
           if (response !== null) {
-            writeProtocolResponse(response);
+            writeProtocolResponse(response, framing);
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1695,7 +1891,7 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
             (typeof parsed.id === 'string' || typeof parsed.id === 'number' || parsed.id === null)
               ? parsed.id
               : null;
-          writeProtocolResponse(makeJsonRpcError(fallbackId, JSON_RPC_INTERNAL_ERROR, msg));
+          writeProtocolResponse(makeJsonRpcError(fallbackId, JSON_RPC_INTERNAL_ERROR, msg), framing);
         }
       })
       .catch((err) => {
@@ -1717,14 +1913,14 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
           if (isEof) {
             const raw = buffer.toString('utf8').trim();
             buffer = Buffer.alloc(0);
-            if (raw.length > 0) enqueuePayload(raw);
+            if (raw.length > 0) enqueuePayload(raw, 'ndjson');
           }
           break;
         }
         const lineStr = buffer.subarray(0, nlIdx).toString('utf8').replace(/\r$/, '').trim();
         buffer = buffer.subarray(nlIdx + 1);
         if (lineStr.length > 0) {
-          enqueuePayload(lineStr);
+          enqueuePayload(lineStr, 'ndjson');
         }
         continue;
       }
@@ -1756,6 +1952,7 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
             buffer = Buffer.alloc(0);
             writeProtocolResponse(
               makeJsonRpcError(null, JSON_RPC_PARSE_ERROR, 'Parse error: incomplete MCP header'),
+              'content-length',
             );
           }
           break;
@@ -1767,6 +1964,7 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
           buffer = buffer.subarray(sepIdx + sepLen);
           writeProtocolResponse(
             makeJsonRpcError(null, JSON_RPC_PARSE_ERROR, 'Parse error: missing Content-Length header'),
+            'content-length',
           );
           continue;
         }
@@ -1776,8 +1974,21 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
           buffer = buffer.subarray(sepIdx + sepLen);
           writeProtocolResponse(
             makeJsonRpcError(null, JSON_RPC_PARSE_ERROR, 'Parse error: invalid Content-Length value'),
+            'content-length',
           );
           continue;
+        }
+        if (contentLength > MAX_MCP_MESSAGE_BYTES) {
+          buffer = Buffer.alloc(0);
+          writeProtocolResponse(
+            makeJsonRpcError(
+              null,
+              JSON_RPC_PARSE_ERROR,
+              `Parse error: Content-Length (${contentLength} bytes) exceeds 16MB maximum limit`,
+            ),
+            'content-length',
+          );
+          break;
         }
 
         const bodyStart = sepIdx + sepLen;
@@ -1787,6 +1998,7 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
             buffer = Buffer.alloc(0);
             writeProtocolResponse(
               makeJsonRpcError(null, JSON_RPC_PARSE_ERROR, 'Parse error: truncated framed payload'),
+              'content-length',
             );
           }
           break;
@@ -1794,7 +2006,7 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
 
         const bodyStr = buffer.subarray(bodyStart, bodyEnd).toString('utf8');
         buffer = buffer.subarray(bodyEnd);
-        enqueuePayload(bodyStr);
+        enqueuePayload(bodyStr, 'content-length');
         continue;
       }
 
@@ -1805,6 +2017,7 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
           buffer = Buffer.alloc(0);
           writeProtocolResponse(
             makeJsonRpcError(null, JSON_RPC_PARSE_ERROR, 'Parse error: unexpected input'),
+            lastDetectedFraming,
           );
         }
         break;
@@ -1813,6 +2026,7 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
       buffer = buffer.subarray(nlIdx + 1);
       writeProtocolResponse(
         makeJsonRpcError(null, JSON_RPC_PARSE_ERROR, 'Parse error: expected JSON-RPC object'),
+        lastDetectedFraming,
       );
     }
   };
@@ -1829,6 +2043,18 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
 
   process.stdin.on('data', (chunk: Buffer | string) => {
     const chunkBuf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    if (buffer.length + chunkBuf.length > MAX_MCP_MESSAGE_BYTES) {
+      buffer = Buffer.alloc(0);
+      writeProtocolResponse(
+        makeJsonRpcError(
+          null,
+          JSON_RPC_PARSE_ERROR,
+          `Parse error: incoming stdin message buffer exceeded 16MB maximum limit`,
+        ),
+        lastDetectedFraming,
+      );
+      return;
+    }
     buffer = buffer.length === 0 ? chunkBuf : Buffer.concat([buffer, chunkBuf]);
     drainBuffer(false);
   });
@@ -1836,6 +2062,11 @@ export function startPrismMcpStdioServer(extensions?: PrismMcpExtensions): void 
   process.stdin.on('end', () => {
     drainBuffer(true);
     logStderr('stdin closed; finishing pending MCP requests.');
+    void dispatchQueue.finally(() => {
+      if (!extensions?.db) {
+        closeDb();
+      }
+    });
   });
 
   process.stdin.resume();

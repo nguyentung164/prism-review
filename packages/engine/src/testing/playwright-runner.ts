@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
+import fsSync, { constants as fsConstants } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   chromium,
@@ -29,12 +30,13 @@ import type {
   SelfHealingProposal,
   SelfHealingStrategy,
 } from '@prism/shared';
+import { findSpecFileMatchForSelector } from './self-healer.js';
 
 // ============================================================================
 // Constants & Internal Types
 // ============================================================================
 
-const MAX_TEST_CASES = 6;
+const MAX_TEST_CASES = 10;
 const LIVE_PROBE_TIMEOUT_MS = 1500;
 const LIVE_STEP_TIMEOUT_MS = 4000;
 const SANDBOX_STEP_TIMEOUT_MS = 220;
@@ -104,8 +106,70 @@ interface RuntimeHazard {
 type RootCauseLayer = NonNullable<PrTestCaseResult['rootCause']>['layer'];
 
 // ============================================================================
-// 1. Zero-Download Local Browser Auto-Detection
+// 1. Zero-Download Local Browser Auto-Detection & Writable TMPDIR Guard
 // ============================================================================
+
+function isWritableDirectorySync(dirPath: string): boolean {
+  if (!dirPath || !dirPath.trim()) return false;
+  try {
+    const stat = fsSync.statSync(dirPath);
+    if (!stat.isDirectory()) return false;
+    const mode =
+      process.platform === 'win32'
+        ? fsConstants.R_OK | fsConstants.W_OK
+        : fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK;
+    fsSync.accessSync(dirPath, mode);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Ensures `process.env.TMPDIR` / `os.tmpdir()` points to an existing, writable directory
+ * before calling `chromium.launch(...)`. Long-lived daemons on macOS/Linux frequently inherit
+ * a session `TMPDIR` that was deleted after the parent shell exited, causing Playwright to
+ * crash with `ENOENT: mkdtemp '.../playwright-artifacts-...'`.
+ */
+export function ensureWritableTmpDir(): string {
+  const currentTmp = process.env.TMPDIR?.trim() || os.tmpdir();
+  if (isWritableDirectorySync(currentTmp)) {
+    return currentTmp;
+  }
+
+  // Try recreating the configured temp directory if possible
+  if (currentTmp) {
+    try {
+      fsSync.mkdirSync(currentTmp, { recursive: true });
+      if (isWritableDirectorySync(currentTmp)) {
+        process.env.TMPDIR = currentTmp;
+        return currentTmp;
+      }
+    } catch {
+      // Fall through to system /tmp or user-owned fallback
+    }
+  }
+
+  if (process.platform !== 'win32' && isWritableDirectorySync('/tmp')) {
+    process.env.TMPDIR = '/tmp';
+    return '/tmp';
+  }
+
+  const homeFallback = path.join(os.homedir(), '.prism-review', 'tmp');
+  try {
+    fsSync.mkdirSync(homeFallback, { recursive: true });
+    if (isWritableDirectorySync(homeFallback)) {
+      process.env.TMPDIR = homeFallback;
+      return homeFallback;
+    }
+  } catch {
+    // Ignore and return os.tmpdir()
+  }
+
+  const finalDir = process.platform !== 'win32' ? '/tmp' : os.tmpdir();
+  process.env.TMPDIR = finalDir;
+  return finalDir;
+}
 
 async function isExecutableAccessible(filePath: string): Promise<boolean> {
   const trimmed = filePath.trim();
@@ -132,12 +196,17 @@ function inferBrowserNameFromPath(executablePath: string): string {
 function buildBrowserSearchCandidates(): CandidateBrowserPath[] {
   const candidates: CandidateBrowserPath[] = [];
 
-  const envPath = process.env.PRISM_CHROME_PATH?.trim();
-  if (envPath) {
-    candidates.push({
-      name: inferBrowserNameFromPath(envPath),
-      executablePath: envPath,
-    });
+  for (const envPath of [
+    process.env.PRISM_CHROME_PATH?.trim(),
+    process.env.CHROME_PATH?.trim(),
+    process.env.CHROMIUM_PATH?.trim(),
+  ]) {
+    if (envPath) {
+      candidates.push({
+        name: inferBrowserNameFromPath(envPath),
+        executablePath: envPath,
+      });
+    }
   }
 
   // macOS standard locations
@@ -229,15 +298,42 @@ export async function detectLocalChromiumExecutable(): Promise<DetectedChromiumE
 function normalizeHttpBaseUrl(raw?: string): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
+
+  let candidate = trimmed;
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate);
+  if (!hasExplicitScheme) {
+    // Reject dangerous or non-HTTP schemes like javascript:, data:, file:, mailto:
+    if (/^(?:javascript|data|file|mailto|blob|ftp|ws|wss):/i.test(candidate)) {
+      return null;
+    }
+    // Auto-prepend http:// for bare host[:port][/path] inputs like "localhost:4200" or "127.0.0.1:3000"
+    if (
+      /^(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*|\[[0-9a-fA-F:]+\])(?::\d{1,5})?(?:\/[^\s]*)?$/.test(
+        candidate,
+      )
+    ) {
+      candidate = `http://${candidate}`;
+    } else {
+      return null;
+    }
+  }
+
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
     }
+    if (!parsed.hostname) return null;
     return parsed.toString().replace(/\/+$/, '');
   } catch {
     return null;
   }
+}
+
+function isReachableHttpStatus(status?: number): boolean {
+  if (typeof status !== 'number') return false;
+  // Accept 2xx/3xx and auth-gated 401/403 roots; reject 404/5xx
+  return (status >= 200 && status < 400) || status === 401 || status === 403;
 }
 
 async function probeLiveBaseUrl(baseUrl: string): Promise<boolean> {
@@ -264,12 +360,12 @@ async function probeLiveBaseUrl(baseUrl: string): Promise<boolean> {
 
   const headRes = await tryMethod('HEAD', Math.min(950, LIVE_PROBE_TIMEOUT_MS));
   if (headRes.ok && headRes.status !== 405 && headRes.status !== 501) {
-    return true;
+    return isReachableHttpStatus(headRes.status);
   }
 
   const remaining = LIVE_PROBE_TIMEOUT_MS - (Date.now() - started);
   const getRes = await tryMethod('GET', remaining);
-  return getRes.ok;
+  return getRes.ok && isReachableHttpStatus(getRes.status);
 }
 
 // ============================================================================
@@ -457,46 +553,92 @@ function extractRenamedTestIds(run: ReviewRun): RenamedTestIdHint[] {
   return hints;
 }
 
-function findSpecLocationForSelector(tc: PrTestCase, selector: string, run: ReviewRun): {
+async function findSpecLocationForSelector(tc: PrTestCase, selector: string, run: ReviewRun): Promise<{
   specFilePath: string;
   specLine: number;
   beforeSpecLine: string;
   canAutoPatch: boolean;
-} {
-  // Check if unit has an actual spec file in the PR
+}> {
+  const parsedTestId = extractTestIdFromSelector(selector);
+  const needleCandidates = [selector, ...(parsedTestId ? [parsedTestId.value] : [])].filter(Boolean);
+
+  // 1. Check actual spec file in the PR unit (read real file on disk first for exact 1-based line numbers)
   const unit = run.units.find(
     (u) => u.id === tc.sourceUnitId || u.files.some((f) => f.path === tc.sourceFilePath),
   );
   const specFile = unit?.files.find((f) => f.role === 'spec' || /\.spec\.ts$|\.test\.tsx?$/i.test(f.path));
 
   if (specFile) {
-    const content = specFile.newContent ?? specFile.hunks.flatMap((h) => h.lines.map((l) => l.content)).join('\n');
-    const lines = content.split('\n');
-    const idx = lines.findIndex((l) => l.includes(selector));
-    if (idx >= 0) {
-      return {
-        specFilePath: specFile.path,
-        specLine: idx + 1,
-        beforeSpecLine: lines[idx],
-        canAutoPatch: true,
-      };
+    let diskContent: string | undefined;
+    if (run.repoPath && run.repoPath.trim().length > 0) {
+      try {
+        diskContent = await fs.readFile(path.resolve(run.repoPath, specFile.path), 'utf8');
+      } catch {
+        diskContent = undefined;
+      }
+    }
+    const fullContent = diskContent ?? (typeof specFile.newContent === 'string' ? specFile.newContent : undefined);
+    if (fullContent !== undefined) {
+      const lines = fullContent.split(/\r?\n/);
+      for (const needle of needleCandidates) {
+        const idx = lines.findIndex((l) => l.includes(needle));
+        if (idx >= 0) {
+          return {
+            specFilePath: specFile.path,
+            specLine: idx + 1,
+            beforeSpecLine: lines[idx],
+            canAutoPatch: true,
+          };
+        }
+      }
+    } else {
+      // Only use real newLineNumber from non-deleted hunk lines; never fabricate idx + 1
+      for (const hunk of specFile.hunks) {
+        for (const line of hunk.lines) {
+          if (line.type === 'del') continue;
+          if (typeof line.newLineNumber !== 'number' || line.newLineNumber < 1) continue;
+          if (needleCandidates.some((needle) => line.content.includes(needle))) {
+            return {
+              specFilePath: specFile.path,
+              specLine: line.newLineNumber,
+              beforeSpecLine: line.content,
+              canAutoPatch: true,
+            };
+          }
+        }
+      }
     }
   }
 
-  // Fallback to generated playwrightCode line
+  // 2. Scan repository spec files (e.g., e2e/*.e2e.spec.ts outside the PR diff)
+  if (run.repoPath && run.repoPath.trim().length > 0) {
+    for (const needle of needleCandidates) {
+      const repoMatch = await findSpecFileMatchForSelector(run.repoPath, needle);
+      if (repoMatch) {
+        return {
+          specFilePath: repoMatch.specFilePath,
+          specLine: repoMatch.specLine,
+          beforeSpecLine: repoMatch.beforeSpecLine,
+          canAutoPatch: true,
+        };
+      }
+    }
+  }
+
+  // 3. Fallback to generated synthetic playwrightCode — NEVER auto-patchable!
   const codeLines = (tc.playwrightCode || '').split('\n');
-  const codeIdx = codeLines.findIndex((l) => l.includes(selector));
+  const codeIdx = codeLines.findIndex((l) => needleCandidates.some((needle) => l.includes(needle)));
   if (codeIdx >= 0) {
     return {
-      specFilePath: specFile?.path ?? tc.sourceFilePath,
+      specFilePath: tc.sourceFilePath,
       specLine: codeIdx + 1,
       beforeSpecLine: codeLines[codeIdx].trim(),
-      canAutoPatch: Boolean(specFile),
+      canAutoPatch: false,
     };
   }
 
   return {
-    specFilePath: specFile?.path ?? tc.sourceFilePath,
+    specFilePath: tc.sourceFilePath,
     specLine: 1,
     beforeSpecLine: `await page.locator('${selector}').first();`,
     canAutoPatch: false,
@@ -766,10 +908,12 @@ async function attemptDomSelfHeal(
     return null;
   }
 
-  const specLoc = findSpecLocationForSelector(tc, originalSelector, run);
+  const specLoc = await findSpecLocationForSelector(tc, originalSelector, run);
   const afterSpecLine = specLoc.beforeSpecLine.includes(originalSelector)
     ? specLoc.beforeSpecLine.replace(originalSelector, healedSelector)
-    : `await page.locator('${healedSelector}').first();`;
+    : parsedTestId && specLoc.beforeSpecLine.includes(parsedTestId.value) && bestCandidate.testId
+      ? specLoc.beforeSpecLine.replace(parsedTestId.value, bestCandidate.testId)
+      : `await page.locator('${healedSelector}').first();`;
 
   const unitTemplateFile = run.units
     .find((u) => u.id === tc.sourceUnitId || u.files.some((f) => f.path === tc.sourceFilePath))
@@ -831,13 +975,25 @@ function parseAttrValue(tagAttrs: string, attrName: string): string | undefined 
   return (m[1] ?? m[2] ?? '').trim() || undefined;
 }
 
-function cleanTemplateText(raw: string): string {
+function stripEmptyBrackets(raw: string): string {
   return raw
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\{\{[^}]*\}\}/g, '')
-    .replace(/\{[^}]*\}/g, '')
-    .replace(/\s+/g, ' ')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\[\s*\]/g, '')
+    .replace(/\{\s*\}/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s·•—–|:/-]+|[\s·•—–|:/-]+$/g, '')
     .trim();
+}
+
+function cleanTemplateText(raw: string): string {
+  return stripEmptyBrackets(
+    raw
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\{\{[^}]*\}\}/g, '')
+      .replace(/\{[^}]*\}/g, '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
 }
 
 function extractControlsFromTemplates(files: ParsedFileDiff[]): {
@@ -1150,6 +1306,7 @@ function buildSandboxHtmlForTestCase(
   plan: PrTestPlan,
   tc: PrTestCase,
   renameHints: RenamedTestIdHint[],
+  theme: 'dark' | 'light' = 'dark',
 ): { html: string; hazards: RuntimeHazard[] } {
   const unit = findUnitForTestCase(run, tc);
   const unitFiles = unit?.files ?? [];
@@ -1332,31 +1489,32 @@ function buildSandboxHtmlForTestCase(
 
   const serializedHazards = JSON.stringify(hazards).replace(/</g, '\\u003c');
 
+  const isLight = theme === 'light';
   const html = `<!DOCTYPE html>
-<html lang="en" data-prism-mode="chromium-sandbox" data-prism-route="${escapeHtml(tc.routePath)}">
+<html lang="en" data-prism-mode="chromium-sandbox" data-prism-route="${escapeHtml(tc.routePath)}" data-prism-theme="${theme}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(componentTitle)} — PrismReview Chromium Sandbox</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --panel: #111827;
-      --surface: #1e293b;
-      --border: #293548;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-2: #6366f1;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --err: #ef4444;
+      --bg: ${isLight ? '#f4f6fb' : '#0b1120'};
+      --panel: ${isLight ? '#ffffff' : '#111827'};
+      --surface: ${isLight ? '#eef2f9' : '#1e293b'};
+      --border: ${isLight ? '#d5dfee' : '#293548'};
+      --text: ${isLight ? '#0f172a' : '#f1f5f9'};
+      --muted: ${isLight ? '#475569' : '#94a3b8'};
+      --accent: ${isLight ? '#0284c7' : '#38bdf8'};
+      --accent-2: ${isLight ? '#4f46e5' : '#6366f1'};
+      --ok: ${isLight ? '#059669' : '#22c55e'};
+      --warn: ${isLight ? '#d97706' : '#f59e0b'};
+      --err: ${isLight ? '#dc2626' : '#ef4444'};
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
-      background: radial-gradient(circle at top right, #172554 0%, var(--bg) 52%);
+      background: ${isLight ? 'linear-gradient(180deg, #f8fafc 0%, var(--bg) 100%)' : 'radial-gradient(circle at top right, #172554 0%, var(--bg) 52%)'};
       color: var(--text);
       min-height: 100vh;
     }
@@ -1366,7 +1524,7 @@ function buildSandboxHtmlForTestCase(
       justify-content: space-between;
       gap: 12px;
       padding: 10px 18px;
-      background: rgba(15, 23, 42, 0.94);
+      background: ${isLight ? 'rgba(255, 255, 255, 0.96)' : 'rgba(15, 23, 42, 0.94)'};
       border-bottom: 1px solid var(--border);
     }
     .brand {
@@ -1390,9 +1548,9 @@ function buildSandboxHtmlForTestCase(
       max-width: 540px;
       padding: 6px 12px;
       border-radius: 8px;
-      background: #0f172a;
+      background: ${isLight ? '#f1f5f9' : '#0f172a'};
       border: 1px solid var(--border);
-      color: #cbd5e1;
+      color: ${isLight ? '#334155' : '#cbd5e1'};
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 12px;
       overflow: hidden;
@@ -1421,7 +1579,7 @@ function buildSandboxHtmlForTestCase(
       margin: 0 auto;
     }
     .sidebar, .main-card, .telemetry {
-      background: rgba(17, 24, 39, 0.88);
+      background: ${isLight ? '#ffffff' : 'rgba(17, 24, 39, 0.88)'};
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 16px;
@@ -1471,7 +1629,7 @@ function buildSandboxHtmlForTestCase(
       margin: 0 0 4px 0;
       font-size: 20px;
       font-weight: 700;
-      color: #f8fafc;
+      color: ${isLight ? '#0f172a' : '#f8fafc'};
     }
     .subtitle {
       font-size: 12px;
@@ -1485,7 +1643,7 @@ function buildSandboxHtmlForTestCase(
       text-transform: uppercase;
       border: 1px solid ${riskColor};
       color: ${riskColor};
-      background: rgba(15, 23, 42, 0.7);
+      background: ${isLight ? 'rgba(248, 250, 252, 0.9)' : 'rgba(15, 23, 42, 0.7)'};
       white-space: nowrap;
     }
     .kpi-grid {
@@ -1495,13 +1653,13 @@ function buildSandboxHtmlForTestCase(
       margin-bottom: 16px;
     }
     .kpi-card {
-      background: rgba(30, 41, 59, 0.65);
+      background: ${isLight ? '#f8fafc' : 'rgba(30, 41, 59, 0.65)'};
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 10px 12px;
     }
     .kpi-label { font-size: 11px; color: var(--muted); }
-    .kpi-value { font-size: 18px; font-weight: 700; margin-top: 4px; color: #f8fafc; }
+    .kpi-value { font-size: 18px; font-weight: 700; margin-top: 4px; color: ${isLight ? '#0f172a' : '#f8fafc'}; }
     .hazard-banner {
       background: rgba(239, 68, 68, 0.14);
       border: 1px solid rgba(239, 68, 68, 0.5);
@@ -1883,6 +2041,7 @@ function buildAgentFeedbackPrompt(
     totals: PrRuntimeVerificationRun['totals'];
     results: PrTestCaseResult[];
     error?: string;
+    fallbackReason?: string;
   },
 ): string {
   const lines: string[] = [];
@@ -1893,6 +2052,9 @@ function buildAgentFeedbackPrompt(
   lines.push(`- **PR**: ${run.pr.title} (\`${run.pr.headRef}\` → \`${run.pr.baseRef}\`)`);
   lines.push(`- **Execution Mode**: \`${verification.mode}\` via **${verification.browserName}**`);
   lines.push(`- **Target Base URL**: \`${verification.baseUrl}\``);
+  if (verification.fallbackReason) {
+    lines.push(`- **Mode Notice**: ${verification.fallbackReason}`);
+  }
   lines.push(`- **Framework**: \`${plan.detectedFramework}\``);
   lines.push(
     `- **Summary**: **${verification.status.toUpperCase()}** — ${verification.totals.passed} passed, ${verification.totals.healed} healed, ${verification.totals.failed} failed (${verification.totals.consoleErrors} console/page errors, ${verification.totals.networkErrors} network errors)`,
@@ -2023,8 +2185,9 @@ async function executeTestCaseInContext(params: {
   baseUrl: string;
   enableSelfHealing: boolean;
   renameHints: RenamedTestIdHint[];
+  theme?: 'dark' | 'light';
 }): Promise<PrTestCaseResult> {
-  const { context, run, plan, tc, mode, baseUrl, enableSelfHealing, renameHints } = params;
+  const { context, run, plan, tc, mode, baseUrl, enableSelfHealing, renameHints, theme = 'dark' } = params;
   const startedAt = Date.now();
   const stepTimeoutMs = mode === 'chromium-live' ? LIVE_STEP_TIMEOUT_MS : SANDBOX_STEP_TIMEOUT_MS;
 
@@ -2036,6 +2199,8 @@ async function executeTestCaseInContext(params: {
   let page: Page | null = null;
   let sandboxHtmlCache: { html: string; hazards: RuntimeHazard[] } | null = null;
   let pageLoaded = false;
+  let navigationFailed = false;
+  let navigationErrorMsg: string | undefined;
 
   const loadRoute = async (routeOrUrl: string): Promise<void> => {
     if (!page) return;
@@ -2047,9 +2212,11 @@ async function executeTestCaseInContext(params: {
       });
       await page.waitForLoadState('networkidle', { timeout: 1000 }).catch(() => {});
       pageLoaded = true;
+      navigationFailed = false;
+      navigationErrorMsg = undefined;
     } else {
       if (!sandboxHtmlCache) {
-        sandboxHtmlCache = buildSandboxHtmlForTestCase(run, plan, tc, renameHints);
+        sandboxHtmlCache = buildSandboxHtmlForTestCase(run, plan, tc, renameHints, theme);
       }
       await page.setContent(sandboxHtmlCache.html, {
         waitUntil: 'domcontentloaded',
@@ -2070,6 +2237,8 @@ async function executeTestCaseInContext(params: {
       }
       await page.waitForTimeout(20);
       pageLoaded = true;
+      navigationFailed = false;
+      navigationErrorMsg = undefined;
     }
   };
 
@@ -2133,9 +2302,12 @@ async function executeTestCaseInContext(params: {
       try {
         await loadRoute(tc.routePath);
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        navigationFailed = true;
+        navigationErrorMsg = msg;
         diagnostics.push({
           kind: 'network-error',
-          message: `Failed to load route ${tc.routePath}: ${err instanceof Error ? err.message : String(err)}`,
+          message: `Failed to load route ${tc.routePath}: ${msg}`,
           url: mode === 'chromium-live' ? resolveTargetUrl(baseUrl, tc.routePath) : tc.routePath,
         });
       }
@@ -2152,10 +2324,27 @@ async function executeTestCaseInContext(params: {
 
       try {
         if (step.action === 'goto') {
-          await loadRoute(step.value || tc.routePath);
+          try {
+            await loadRoute(step.value || tc.routePath);
+          } catch (gotoErr) {
+            navigationFailed = true;
+            navigationErrorMsg = gotoErr instanceof Error ? gotoErr.message : String(gotoErr);
+            throw gotoErr;
+          }
         } else {
+          if (navigationFailed) {
+            throw new Error(
+              `Skipped because initial route navigation failed (${navigationErrorMsg ?? 'navigation error'}).`,
+            );
+          }
           if (!pageLoaded) {
-            await loadRoute(tc.routePath);
+            try {
+              await loadRoute(tc.routePath);
+            } catch (gotoErr) {
+              navigationFailed = true;
+              navigationErrorMsg = gotoErr instanceof Error ? gotoErr.message : String(gotoErr);
+              throw gotoErr;
+            }
           }
 
           if (step.action === 'click') {
@@ -2278,12 +2467,21 @@ async function executeTestCaseInContext(params: {
                 }
               }
             } else {
-              const requestedMs = step.value && /^\d+$/.test(step.value.trim()) ? Number(step.value.trim()) : 150;
-              const waitMs =
-                mode === 'chromium-sandbox'
-                  ? Math.min(Math.max(requestedMs, 20), 60)
-                  : Math.min(Math.max(requestedMs, 30), 1200);
-              await page.waitForTimeout(waitMs);
+              const rawWait = step.value?.trim().toLowerCase();
+              if (rawWait === 'networkidle') {
+                if (mode === 'chromium-live') {
+                  await page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
+                } else {
+                  await page.waitForLoadState('load', { timeout: 500 }).catch(() => {});
+                }
+              } else {
+                const requestedMs = rawWait && /^\d+$/.test(rawWait) ? Number(rawWait) : 150;
+                const waitMs =
+                  mode === 'chromium-sandbox'
+                    ? Math.min(Math.max(requestedMs, 20), 60)
+                    : Math.min(Math.max(requestedMs, 30), 1200);
+                await page.waitForTimeout(waitMs);
+              }
             }
           } else if (step.action === 'assert') {
             const selector = step.selector?.trim();
@@ -2342,11 +2540,49 @@ async function executeTestCaseInContext(params: {
                 throw new Error(msg);
               }
             } else {
-              const hasContent = await page.evaluate(() => (document.body?.innerText ?? '').trim().length > 0);
-              if (!hasContent) {
-                const msg = 'Page rendered empty body content.';
-                diagnostics.push({ kind: 'assertion-failed', message: msg });
-                throw new Error(msg);
+              const lowerLabel = step.label.toLowerCase();
+              const checksConsole =
+                lowerLabel.includes('console') || lowerLabel.includes('ng0');
+              const checksPageError =
+                lowerLabel.includes('page error') ||
+                lowerLabel.includes('uncaught') ||
+                lowerLabel.includes('rejection');
+              const checks5xx = lowerLabel.includes('5xx') || lowerLabel.includes('http');
+
+              if (checksConsole || checksPageError || checks5xx) {
+                const failures: string[] = [];
+                if (checksConsole) {
+                  const consoleErrs = diagnostics.filter((d) => d.kind === 'console-error');
+                  if (consoleErrs.length > 0) {
+                    failures.push(`${consoleErrs.length} console.error(s)`);
+                  }
+                }
+                if (checksPageError) {
+                  const pageErrs = diagnostics.filter((d) => d.kind === 'page-error');
+                  if (pageErrs.length > 0) {
+                    failures.push(`${pageErrs.length} uncaught page error(s)`);
+                  }
+                }
+                if (checks5xx) {
+                  const netErrs = diagnostics.filter(
+                    (d) =>
+                      d.kind === 'network-error' &&
+                      ((d.statusCode ?? 0) >= 500 || d.statusCode === undefined),
+                  );
+                  if (netErrs.length > 0) {
+                    failures.push(`${netErrs.length} HTTP 5xx/network failure(s)`);
+                  }
+                }
+                if (failures.length > 0) {
+                  throw new Error(`Runtime health check failed: ${failures.join(', ')} detected.`);
+                }
+              } else {
+                const hasContent = await page.evaluate(() => (document.body?.innerText ?? '').trim().length > 0);
+                if (!hasContent) {
+                  const msg = 'Page rendered empty body content.';
+                  diagnostics.push({ kind: 'assertion-failed', message: msg });
+                  throw new Error(msg);
+                }
               }
             }
           } else if (step.action === 'screenshot') {
@@ -2618,25 +2854,33 @@ function clampViewport(viewport?: { width: number; height: number }): { width: n
 export async function runPrRuntimeVerification(
   run: ReviewRun,
   plan: PrTestPlan,
-  req?: RunPrVerificationRequest,
-): Promise<PrRuntimeVerificationRun> {
+  req?: RunPrVerificationRequest & { theme?: 'dark' | 'light' },
+): Promise<PrRuntimeVerificationRun & { fallbackReason?: string }> {
   const verificationId = `verify-${crypto.randomBytes(6).toString('hex')}`;
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
   const enableSelfHealing = req?.enableSelfHealing !== false;
   const viewport = clampViewport(req?.viewport);
   const selectedCases = selectTestCases(plan, req);
+  const sandboxTheme: 'dark' | 'light' = req?.theme === 'light' ? 'light' : 'dark';
 
   // 1. Detect local Chromium executable (zero-download)
   const detectedBrowser = await detectLocalChromiumExecutable();
 
   // 2. Probe live baseUrl (if provided in req.baseUrl) within 1500ms
-  const normalizedReqUrl = normalizeHttpBaseUrl(req?.baseUrl);
+  const rawReqUrl = req?.baseUrl?.trim();
+  const normalizedReqUrl = normalizeHttpBaseUrl(rawReqUrl);
   const liveReachable = normalizedReqUrl ? await probeLiveBaseUrl(normalizedReqUrl) : false;
   const mode: 'chromium-live' | 'chromium-sandbox' = liveReachable ? 'chromium-live' : 'chromium-sandbox';
+  let fallbackReason: string | undefined;
+  if (rawReqUrl && !liveReachable) {
+    fallbackReason = normalizedReqUrl
+      ? `Không kết nối được ${normalizedReqUrl} — đang hiển thị PR Sandbox`
+      : `URL "${rawReqUrl}" không hợp lệ — đang hiển thị PR Sandbox`;
+  }
   const effectiveBaseUrl = liveReachable
     ? (normalizedReqUrl as string)
-    : normalizedReqUrl ?? plan.baseUrl ?? 'sandbox://prism-preview';
+    : 'sandbox://prism-preview';
 
   // 3. Extract PR diff data-testid rename hints for Autify-style self-healing
   const renameHints = extractRenamedTestIds(run);
@@ -2645,9 +2889,11 @@ export async function runPrRuntimeVerification(
 
   try {
     try {
+      const safeTmpDir = ensureWritableTmpDir();
       browser = await chromium.launch({
         headless: true,
         ...(detectedBrowser.executablePath ? { executablePath: detectedBrowser.executablePath } : {}),
+        env: { ...process.env, TMPDIR: safeTmpDir },
         args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
       });
     } catch (launchErr) {
@@ -2688,8 +2934,10 @@ export async function runPrRuntimeVerification(
           totals: emptyTotals,
           results: [],
           error: friendlyError,
+          fallbackReason,
         }),
         error: friendlyError,
+        ...(fallbackReason ? { fallbackReason } : {}),
       };
     }
 
@@ -2713,6 +2961,7 @@ export async function runPrRuntimeVerification(
         try {
           context = await browser!.newContext({
             viewport,
+            colorScheme: sandboxTheme,
             ignoreHTTPSErrors: true,
           });
           results[idx] = await executeTestCaseInContext({
@@ -2724,6 +2973,7 @@ export async function runPrRuntimeVerification(
             baseUrl: effectiveBaseUrl,
             enableSelfHealing,
             renameHints,
+            theme: sandboxTheme,
           });
         } catch (caseErr) {
           const errMsg = caseErr instanceof Error ? caseErr.message : String(caseErr);
@@ -2779,6 +3029,7 @@ export async function runPrRuntimeVerification(
       status: overallStatus,
       totals,
       results,
+      fallbackReason,
     });
 
     return {
@@ -2798,6 +3049,7 @@ export async function runPrRuntimeVerification(
       totals,
       results,
       agentFeedbackPrompt,
+      ...(fallbackReason ? { fallbackReason } : {}),
     };
   } finally {
     if (browser) {

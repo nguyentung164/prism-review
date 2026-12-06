@@ -1,0 +1,343 @@
+{
+  "run_id": "run-mxav8vgu-76f879",
+  "run_repo": "/Users/quang-tung/.t3/scratch/2026-12-05-hien-tai-toi-muon-lam-467174e3/packages/fixtures/demo-angular-repo",
+  "run_pr": {
+    "id": "local-feature/mega-checkout-and-crm",
+    "source": "local-branch",
+    "title": "feat(crm,checkout): wire sync services, admin routes, local consts & BaseApiService getPaged options",
+    "author": "Huy Pham (AI Session 3)",
+    "baseRef": "main",
+    "headRef": "feature/mega-checkout-and-crm",
+    "state": "LOCAL",
+    "additions": 2886,
+    "deletions": 35,
+    "changedFiles": 129,
+    "updatedAt": "2026-12-05T16:20:00+07:00",
+    "labels": [
+      "local-branch"
+    ]
+  },
+  "git_vs_engine": {
+    "git_file_count": 129,
+    "engine_unit_file_count": 129,
+    "engine_unique_file_count": 129,
+    "engine_pr_filesChanged": null,
+    "engine_stats": null,
+    "git_total_add": 2886,
+    "engine_total_add": 2886,
+    "engine_pr_additions": 2886,
+    "git_total_del": 35,
+    "engine_total_del": 35,
+    "engine_pr_deletions": 35,
+    "missing_in_engine": [
+      "src/assets/icons/{legacy-cart.svg => checkout-cart.svg}",
+      "src/assets/icons/{legacy-crm.svg => crm-contacts.svg}",
+      "src/assets/icons/{legacy-invoice.svg => billing-invoice.svg}"
+    ],
+    "extra_in_engine": [
+      "src/assets/icons/billing-invoice.svg",
+      "src/assets/icons/checkout-cart.svg",
+      "src/assets/icons/crm-contacts.svg"
+    ],
+    "dup_in_engine": [],
+    "mismatched_line_counts": [],
+    "mismatched_line_counts_total": 0
+  },
+  "graph_and_blast_crosscheck": {
+    "repo_total_ts_files": 105,
+    "independent_cycles_scc": [
+      [
+        "src/app/features/crm/services/crm-export.service.ts",
+        "src/app/features/crm/services/crm-sync.service.ts"
+      ]
+    ],
+    "engine_arch_graph_cycles": null,
+    "engine_arch_graph_stats": {
+      "totalNodes": 42,
+      "prNodeCount": 28,
+      "externalImpactCount": 14,
+      "importEdgeCount": 22,
+      "circularEdgeCount": 1,
+      "blastRadiusEdgeCount": 28,
+      "crossFeatureEdgeCount": 4,
+      "omittedPrUnits": 17
+    },
+    "engine_archify_summary": null,
+    "independent_external_callers": {
+      "src/app/core/services/base-api.service.ts": [
+        "src/app/features/dashboard/components/channel-breakdown/channel-breakdown.component.ts",
+        "src/app/features/dashboard/components/fulfillment-sla/fulfillment-sla.component.ts",
+        "src/app/features/dashboard/components/recent-activity-feed/recent-activity-feed.component.ts",
+        "src/app/features/dashboard/services/dashboard-metrics.service.ts",
+        "src/app/features/dashboard/services/dashboard-orders.service.ts",
+        "src/app/features/inventory/components/batch-expiry-list/batch-expiry-list.component.ts",
+        "src/app/features/inventory/components/reorder-threshold-badge/reorder-threshold-badge.component.ts",
+        "src/app/features/inventory/components/sku-detail-drawer/sku-detail-drawer.component.ts",
+        "src/app/features/inventory/components/stock-level-table/stock-level-table.component.ts",
+        "src/app/features/inventory/components/stock-movement-log/stock-movement-log.component.ts",
+        "src/app/features/inventory/components/supplier-summary/supplier-summary.component.ts",
+        "src/app/features/inventory/components/warehouse-selector/warehouse-selector.component.ts",
+        "src/app/features/reports/services/fulfillment-report.service.ts",
+        "src/app/features/reports/services/revenue-report.service.ts",
+        "src/app/features/settings/components/api-keys-manager/api-keys-manager.component.ts",
+        "src/app/features/settings/components/billing-plan-card/billing-plan-card.component.ts",
+        "src/app/features/settings/components/notification-preferences/notification-preferences.component.ts",
+        "src/app/features/settings/components/org-profile-form/org-profile-form.component.ts",
+        "src/app/features/settings/components/team-members-list/team-members-list.component.ts",
+        "src/app/features/settings/components/webhook-endpoints/webhook-endpoints.component.ts"
+      ],
+      "src/app/shared/constants/order.constants.ts": [
+        "src/app/features/dashboard/components/channel-breakdown/channel-breakdown.component.ts",
+        "src/app/features/dashboard/components/fulfillment-sla/fulfillment-sla.component.ts",
+        "src/app/features/dashboard/components/recent-activity-feed/recent-activity-feed.component.ts",
+        "src/app/features/dashboard/services/dashboard-metrics.service.ts",
+        "src/app/features/dashboard/services/dashboard-orders.service.ts",
+        "src/app/features/inventory/components/batch-expiry-list/batch-expiry-list.component.ts",
+        "src/app/features/inventory/components/reorder-threshold-badge/reorder-threshold-badge.component.ts",
+        "src/app/features/inventory/components/sku-detail-drawer/sku-detail-drawer.component.ts",
+        "src/app/features/inventory/components/stock-level-table/stock-level-table.component.ts",
+        "src/app/features/inventory/components/stock-movement-log/stock-movement-log.component.ts",
+        "src/app/features/inventory/components/supplier-summary/supplier-summary.component.ts",
+        "src/app/features/inventory/components/warehouse-selector/warehouse-selector.component.ts",
+        "src/app/features/reports/services/fulfillment-report.service.ts",
+        "src/app/features/reports/services/revenue-report.service.ts",
+        "src/app/features/settings/components/api-keys-manager/api-keys-manager.component.ts",
+        "src/app/features/settings/components/billing-plan-card/billing-plan-card.component.ts",
+        "src/app/features/settings/components/notification-preferences/notification-preferences.component.ts",
+        "src/app/features/settings/components/org-profile-form/org-profile-form.component.ts",
+        "src/app/features/settings/components/team-members-list/team-members-list.component.ts",
+        "src/app/features/settings/components/webhook-endpoints/webhook-endpoints.component.ts",
+        "src/app/shared/models/order.model.ts"
+      ]
+    },
+    "independent_external_caller_total_files": 21,
+    "engine_run_blast_radius": null
+  },
+  "drift_crosscheck": {
+    "independent_counts": {
+      "inject_di": 17,
+      "constructor_di": 10,
+      "signals": 18,
+      "behavior_subject": 8,
+      "new_control_flow": 10,
+      "legacy_ng_directives": 9,
+      "onpush": 15,
+      "default_cd": 9,
+      "base_api_service": 16,
+      "direct_http_client": 10
+    },
+    "engine_drift": null
+  },
+  "self_healing_crosscheck": {
+    "e2e_testids_referenced": [
+      "coupon-apply-btn",
+      "checkout-submit-btn"
+    ],
+    "html_testids_existing": [
+      "checkout-confirm-order-btn",
+      "promo-code-apply-btn"
+    ],
+    "independent_missing_testids": [
+      "coupon-apply-btn",
+      "checkout-submit-btn"
+    ],
+    "engine_self_healing_summary": {
+      "totalBroken": null,
+      "brokenCount": 0,
+      "brokenSelectors": []
+    }
+  },
+  "sqlite_vs_budget_api": {
+    "local_tz": "+07",
+    "sqlite_total_rows": 0,
+    "sqlite_cache_entries": 0,
+    "sqlite_today": {
+      "calls": 0,
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "totalTokens": 0,
+      "savedInputTokens": 0,
+      "costUsd": 0,
+      "savedCostUsd": 0
+    },
+    "api_today": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "costUsd": 0,
+      "savedTokens": 0,
+      "savedCostUsd": 0,
+      "batchesCount": 0,
+      "cacheHits": 0,
+      "claudeTokens": 0,
+      "codexTokens": 0
+    },
+    "sqlite_month": {
+      "calls": 0,
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "totalTokens": 0,
+      "savedInputTokens": 0,
+      "costUsd": 0,
+      "savedCostUsd": 0
+    },
+    "api_month": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "costUsd": 0,
+      "savedTokens": 0,
+      "savedCostUsd": 0,
+      "runsCount": 0,
+      "batchesCount": 0,
+      "cacheHits": 0,
+      "claudeCostUsd": 0,
+      "claudeTokens": 0,
+      "codexCostUsd": 0,
+      "codexTokens": 0
+    },
+    "api_cacheEntries": null
+  },
+  "security_probes": {
+    "path_traversal_etc_hosts": {
+      "status": 403,
+      "leaked": false,
+      "body": "{\"error\":\"Access denied: filePath must stay within repoPath\"}"
+    },
+    "cors_evil_origin": {
+      "status": 200,
+      "acao": "*",
+      "acam": "GET, POST, PATCH, PUT, DELETE, OPTIONS"
+    }
+  },
+  "findings_crosscheck": {
+    "total_findings": 262,
+    "by_source": {
+      "ast-100": 252,
+      "repo-dna": 10
+    },
+    "by_category": {
+      "ast": 171,
+      "security": 2,
+      "structure": 33,
+      "duplicate": 10,
+      "consistency": 46
+    },
+    "by_severity": {
+      "critical": 10,
+      "high": 34,
+      "medium": 154,
+      "low": 64
+    },
+    "findings_outside_diff_hunk_count": 262,
+    "findings_outside_diff_hunk_sample": [
+      {
+        "id": "ast-sub-leak-run-mxav8vgu-76f879-src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts-26",
+        "ruleId": "ng-rxjs-subscribe-leak",
+        "file": "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+        "line": 26,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-sub-leak-run-mxav8vgu-76f879-src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts-26",
+        "ruleId": "ng-rxjs-subscribe-leak",
+        "file": "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+        "line": 26,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-sub-leak-run-mxav8vgu-76f879-src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts-26",
+        "ruleId": "ng-rxjs-subscribe-leak",
+        "file": "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts",
+        "line": 26,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-xss-run-mxav8vgu-76f879-src/app/features/crm/components/customer-detail-card/customer-detail-card.component.html-7",
+        "ruleId": "ng-xss-innerhtml",
+        "file": "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.html",
+        "line": 7,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-sub-leak-run-mxav8vgu-76f879-src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts-26",
+        "ruleId": "ng-rxjs-subscribe-leak",
+        "file": "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts",
+        "line": 26,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-sub-leak-run-mxav8vgu-76f879-src/app/features/crm/components/customer-table/customer-table.component.ts-26",
+        "ruleId": "ng-rxjs-subscribe-leak",
+        "file": "src/app/features/crm/components/customer-table/customer-table.component.ts",
+        "line": 26,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-xss-run-mxav8vgu-76f879-src/app/features/crm/components/deal-activity-log/deal-activity-log.component.html-7",
+        "ruleId": "ng-xss-innerhtml",
+        "file": "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.html",
+        "line": 7,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-sub-leak-run-mxav8vgu-76f879-src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts-26",
+        "ruleId": "ng-rxjs-subscribe-leak",
+        "file": "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts",
+        "line": 26,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-sub-leak-run-mxav8vgu-76f879-src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts-26",
+        "ruleId": "ng-rxjs-subscribe-leak",
+        "file": "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+        "line": 26,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-sub-leak-run-mxav8vgu-76f879-src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts-26",
+        "ruleId": "ng-rxjs-subscribe-leak",
+        "file": "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts",
+        "line": 26,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-scattered-const-run-mxav8vgu-76f879-src/app/features/checkout/components/checkout-summary/checkout-status.const.ts-1",
+        "ruleId": "struct-scattered-constants",
+        "file": "src/app/features/checkout/components/checkout-summary/checkout-status.const.ts",
+        "line": 1,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-tpl-call-run-mxav8vgu-76f879-src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.html-6-calculateCustomerTotal",
+        "ruleId": "ng-template-method-call",
+        "file": "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.html",
+        "line": 6,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-comp-http-run-mxav8vgu-76f879-src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts-21",
+        "ruleId": "ng-component-direct-http",
+        "file": "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+        "line": 21,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-tpl-call-run-mxav8vgu-76f879-src/app/features/crm/components/campaign-metrics/campaign-metrics.component.html-6-calculateCustomerTotal",
+        "ruleId": "ng-template-method-call",
+        "file": "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.html",
+        "line": 6,
+        "source": "ast-100"
+      },
+      {
+        "id": "ast-comp-http-run-mxav8vgu-76f879-src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts-21",
+        "ruleId": "ng-component-direct-http",
+        "file": "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+        "line": 21,
+        "source": "ast-100"
+      }
+    ]
+  }
+}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Code2,
@@ -41,9 +41,16 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
     const [slice, setSlice] = useState<FileSliceResponse | null>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const highlightRowRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
-      if (!open || !filePath || !repoPath) return;
+      if (!open || !filePath) return;
+      if (!repoPath.trim()) {
+        setLoading(false);
+        setSlice(null);
+        setError('Chưa chọn repository nên không thể đọc nội dung file.');
+        return;
+      }
       let cancelled = false;
       setLoading(true);
       setError(null);
@@ -70,6 +77,14 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
       };
     }, [open, repoPath, filePath, line]);
 
+    useEffect(() => {
+      if (!open || !slice) return;
+      const raf = window.requestAnimationFrame(() => {
+        highlightRowRef.current?.scrollIntoView({ block: 'center', behavior: 'instant' });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }, [open, slice]);
+
     const tokenizedLines = useMemo(() => {
       if (!slice) return [];
       const lang = detectLanguage(slice.filePath);
@@ -91,12 +106,37 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
       }
       const targetPath = slice?.absolutePath || filePath;
       const normalized = targetPath.startsWith('/') ? targetPath : `/${targetPath}`;
-      void openExternalUrl(`vscode://file${encodeURI(normalized)}:${targetLine}`);
+      const encoded = encodeURI(normalized).replace(/#/g, '%23').replace(/\?/g, '%3F');
+      void openExternalUrl(`vscode://file${encoded}:${targetLine}`);
     };
 
-    const handleCopyPath = () => {
-      void navigator.clipboard.writeText(`${filePath}:${line}`);
-      onCopySuccess('Đã copy đường dẫn file');
+    const handleCopyPath = async () => {
+      const text = `${filePath}:${line}`;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          onCopySuccess('Đã copy đường dẫn file');
+          return;
+        }
+      } catch {
+        // Fallback below
+      }
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) {
+          onCopySuccess('Đã copy đường dẫn file');
+        }
+      } catch {
+        // Clipboard unavailable
+      }
     };
 
     return (
@@ -105,6 +145,9 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
         onClick={onClose}
       >
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Xem nhanh ${fileBasename(filePath)}:${line}`}
           className="prism-modal animate-fade-slide-up flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl"
           onClick={(e) => e.stopPropagation()}
         >
@@ -183,6 +226,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
                 {tokenizedLines.map((row) => (
                   <div
                     key={row.lineNumber}
+                    ref={row.isHighlight ? highlightRowRef : undefined}
                     className={`relative flex items-stretch px-1.5 transition-colors hover:bg-[var(--bg-hover)] ${
                       row.isHighlight
                         ? 'bg-violet-500/16 before:absolute before:inset-y-0.5 before:left-0 before:w-[3px] before:rounded-r-full before:bg-violet-500'

@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  Wallet,
   Wand2,
   X,
   Zap
@@ -31,18 +32,26 @@ import type { VerificationStudioTab } from './VerificationStudioModal';
 
 export type GuideHubTab = 'quickstart' | 'features' | 'shortcuts';
 
+export type GuideHubDemoTarget =
+  | 'archify'
+  | 'verification-e2e'
+  | 'verification-heal'
+  | 'verification-visual'
+  | 'export';
+
 export interface ShortcutsHelpModalProps {
   open: boolean;
   onClose: () => void;
   initialTab?: GuideHubTab;
   hasActiveRun?: boolean;
   onStartTour?: () => void;
-  onStartDemo?: () => void;
+  onStartDemo?: (openAfterDemo?: GuideHubDemoTarget) => void;
   onGoHome?: () => void;
   onOpenCommandPalette?: () => void;
   onOpenArchitectureGraph?: () => void;
   onOpenVerificationStudio?: (tab?: VerificationStudioTab) => void;
   onOpenRuleStudio?: () => void;
+  onOpenAiBudget?: () => void;
   onOpenExportModal?: () => void;
 }
 
@@ -81,6 +90,7 @@ interface FeatureGuideItem {
     | 'verification-visual'
     | 'verification-mcp'
     | 'rules'
+    | 'ai-budget'
     | 'export'
     | 'palette'
     | 'tour';
@@ -124,7 +134,8 @@ const SHORTCUTS: Array<{ keys: string[]; label: string; group: 'nav' | 'triage' 
     label: 'Tìm kiếm trực tiếp nội dung code trong toàn bộ Diff PR',
     group: 'nav'
   },
-  { keys: ['?'], label: 'Mở Trung tâm Hướng dẫn, Phím tắt & Thuật ngữ này', group: 'studio' }
+  { keys: ['?'], label: 'Mở Trung tâm Hướng dẫn, Phím tắt & Thuật ngữ này', group: 'studio' },
+  { keys: ['Esc'], label: 'Đóng hộp thoại / popover đang mở hoặc bỏ chọn hiện tại', group: 'nav' }
 ];
 
 const GLOSSARY: Array<{ term: string; badge: string; explanation: string }> = [
@@ -299,7 +310,7 @@ const FEATURE_GUIDE: FeatureGuideItem[] = [
     icon: <Eye className="h-4 w-4" />,
     problem: 'PR lớn trộn lẫn thay đổi format/di chuyển hàm làm loãng lỗi logic thật sự.',
     howTo: 'Tự gộp block di chuyển & hunk chỉ đổi format; bật Focus để ẩn hunk sạch, bấm Z cho Zen Mode.',
-    shortcutOrCmd: 'Phím Z · C'
+    shortcutOrCmd: 'Phím Z · c'
   },
   {
     id: 'archify-pro',
@@ -398,15 +409,29 @@ const FEATURE_GUIDE: FeatureGuideItem[] = [
     shortcutOrCmd: 'prism . · prism mcp',
     actionLabel: 'Lấy Config MCP',
     actionId: 'verification-mcp'
+  },
+  {
+    id: 'ai-budget',
+    category: 'automation',
+    title: 'Quản lý Hạn mức & Tối ưu Chi phí AI (4 lớp)',
+    tag: 'Token · USD/VNĐ · SQLite Unit Cache',
+    accentBg: 'bg-emerald-500/14',
+    accentText: 'text-emerald-700 dark:text-emerald-300',
+    icon: <Wallet className="h-4 w-4" />,
+    problem: 'Chạy AI review liên tục trên PR lớn dễ đốt token ngoài kiểm soát hoặc lặp lại chi phí khi re-scan.',
+    howTo: 'Đặt trần tháng/PR/ngày, chọn hành động tự chuyển AST Only khi chạm ngưỡng và bật 4 lớp tối ưu tiết kiệm 60–85% token.',
+    shortcutOrCmd: 'TitleBar → Hạn mức AI',
+    actionLabel: 'Mở Hạn mức AI',
+    actionId: 'ai-budget'
   }
 ];
 
 const FEATURE_CATEGORIES: Array<{ id: FeatureCategory; label: string }> = [
-  { id: 'all', label: 'Tất cả (10)' },
+  { id: 'all', label: `Tất cả (${FEATURE_GUIDE.length})` },
   { id: 'analysis', label: 'Phân tích & Diff' },
   { id: 'architecture', label: 'Kiến trúc' },
   { id: 'testing', label: 'Kiểm thử & Visual' },
-  { id: 'automation', label: 'Rule · Watch · MCP' }
+  { id: 'automation', label: 'Rule · Watch · AI · MCP' }
 ];
 
 export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
@@ -421,6 +446,7 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
   onOpenArchitectureGraph,
   onOpenVerificationStudio,
   onOpenRuleStudio,
+  onOpenAiBudget,
   onOpenExportModal
 }) => {
   const [activeTab, setActiveTab] = useState<GuideHubTab>(initialTab);
@@ -434,18 +460,6 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
       setShortcutQuery('');
     }
   }, [open, initialTab]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
 
   const filteredFeatures = useMemo(() => {
     if (featureCat === 'all') return FEATURE_GUIDE;
@@ -491,12 +505,12 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
     }
     if (actionId === 'archify') {
       if (hasActiveRun) onOpenArchitectureGraph?.();
-      else onStartDemo?.();
+      else onStartDemo?.('archify');
       return;
     }
     if (actionId === 'verification') {
       if (hasActiveRun) onOpenVerificationStudio?.('e2e');
-      else onStartDemo?.();
+      else onStartDemo?.('verification-e2e');
       return;
     }
     if (actionId === 'rules') {
@@ -510,19 +524,19 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
     switch (actionId) {
       case 'archify':
         if (hasActiveRun) onOpenArchitectureGraph?.();
-        else onStartDemo?.();
+        else onStartDemo?.('archify');
         break;
       case 'verification-e2e':
         if (hasActiveRun) onOpenVerificationStudio?.('e2e');
-        else onStartDemo?.();
+        else onStartDemo?.('verification-e2e');
         break;
       case 'verification-heal':
         if (hasActiveRun) onOpenVerificationStudio?.('self-healing');
-        else onStartDemo?.();
+        else onStartDemo?.('verification-heal');
         break;
       case 'verification-visual':
         if (hasActiveRun) onOpenVerificationStudio?.('visual-diff');
-        else onStartDemo?.();
+        else onStartDemo?.('verification-visual');
         break;
       case 'verification-mcp':
         onOpenVerificationStudio?.('mcp');
@@ -530,9 +544,12 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
       case 'rules':
         onOpenRuleStudio?.();
         break;
+      case 'ai-budget':
+        onOpenAiBudget?.();
+        break;
       case 'export':
         if (hasActiveRun) onOpenExportModal?.();
-        else onStartDemo?.();
+        else onStartDemo?.('export');
         break;
       case 'palette':
         onOpenCommandPalette?.();
@@ -540,6 +557,25 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
       case 'tour':
         onStartTour?.();
         break;
+    }
+  };
+
+  const getFeatureActionLabel = (feat: FeatureGuideItem) => {
+    if (!feat.actionLabel) return '';
+    if (hasActiveRun) return feat.actionLabel;
+    switch (feat.actionId) {
+      case 'archify':
+        return 'Mở PR mẫu → Archify';
+      case 'verification-e2e':
+        return 'Mở PR mẫu → TestSprite';
+      case 'verification-heal':
+        return 'Mở PR mẫu → Tự chữa';
+      case 'verification-visual':
+        return 'Mở PR mẫu → Visual Diff';
+      case 'export':
+        return 'Mở PR mẫu → Xuất Review';
+      default:
+        return feat.actionLabel;
     }
   };
 
@@ -914,7 +950,7 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
                           onClick={() => runFeatureAction(feat.actionId)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] shadow-xs transition-colors hover:bg-violet-500/16 hover:text-violet-700 dark:hover:text-violet-200"
                         >
-                          <span>{feat.actionLabel}</span>
+                          <span>{getFeatureActionLabel(feat)}</span>
                           <ArrowRight className="h-3 w-3" />
                         </button>
                       </div>

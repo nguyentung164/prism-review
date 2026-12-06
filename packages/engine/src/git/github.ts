@@ -9,6 +9,7 @@ import type {
   Finding,
   GitHubPublishResult,
   GitHubReviewComment,
+  ParsedFileDiff,
   PrSummary,
   WorkingTreeMode,
   WorkingTreeStatus,
@@ -17,7 +18,28 @@ import type {
 const execFile = promisify(execFileCb);
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const GH_API_PUBLISH_TIMEOUT_MS = 30_000;
 const DIFF_MAX_BUFFER = 50 * 1024 * 1024; // 50 MB for huge PR diffs
+const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
+function assertSafeGitRef(rawRef: string, label = 'git ref'): string {
+  const trimmed = rawRef.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('-') ||
+    trimmed.startsWith(':') ||
+    /[\s\x00-\x1f\x7f]/.test(trimmed) ||
+    trimmed.includes('..') ||
+    trimmed.includes('@{')
+  ) {
+    throw new Error(`Invalid ${label}: "${rawRef}"`);
+  }
+  return trimmed;
+}
+
+function normalizePosixRelPath(filePath: string): string {
+  return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+}
 
 interface ExecResult {
   stdout: string;
@@ -120,6 +142,7 @@ interface GhPrRaw {
   author?: { login?: string; name?: string };
   baseRefName: string;
   headRefName: string;
+  headRefOid?: string;
   url?: string;
   state?: 'OPEN' | 'CLOSED' | 'MERGED';
   additions?: number;
@@ -149,9 +172,9 @@ function mapGhPrToSummary(raw: GhPrRaw): PrSummary {
 }
 
 function parseRepoNameFromRemote(remoteUrl: string): string | undefined {
-  const trimmed = remoteUrl.trim();
+  const trimmed = remoteUrl.trim().replace(/\/+$/, '');
   if (!trimmed) return undefined;
-  // Matches git@github.com:owner/repo.git or https://github.com/owner/repo.git
+  // Matches git@github.com:owner/repo.git, https://github.com/owner/repo/, etc.
   const sshMatch = trimmed.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?$/);
   if (sshMatch?.[1]) return sshMatch[1];
   return undefined;
@@ -194,7 +217,17 @@ async function getCommitMeta(
   repoPath: string,
   ref: string,
 ): Promise<{ title: string; author: string; updatedAt: string }> {
-  const res = await safeExec('git', ['log', '-1', '--format=%s%x1f%an%x1f%aI', ref], {
+  let safeRef: string;
+  try {
+    safeRef = assertSafeGitRef(ref, 'commit ref');
+  } catch {
+    return {
+      title: ref,
+      author: 'local',
+      updatedAt: new Date().toISOString(),
+    };
+  }
+  const res = await safeExec('git', ['log', '-1', '--format=%s%x1f%an%x1f%aI', safeRef, '--'], {
     cwd: repoPath,
   });
   if (!res.ok || !res.stdout.trim()) {
@@ -457,7 +490,7 @@ function countDiffStatsFromRaw(rawDiff: string): {
 export async function fetchPrDiff(
   repoPath: string,
   opts: { prNumber?: number; baseRef?: string; headRef?: string },
-): Promise<{ pr: PrSummary; rawDiff: string }> {
+): Promise<{ pr: PrSummary; rawDiff: string; headCommitSha?: string }> {
   if (typeof opts.prNumber === 'number') {
     const [viewRes, diffRes] = await Promise.all([
       safeExec(
@@ -467,7 +500,7 @@ export async function fetchPrDiff(
           'view',
           String(opts.prNumber),
           '--json',
-          'number,title,author,baseRefName,headRefName,url,state,additions,deletions,changedFiles,updatedAt,labels',
+          'number,title,author,baseRefName,headRefName,headRefOid,url,state,additions,deletions,changedFiles,updatedAt,labels',
         ],
         { cwd: repoPath, timeoutMs: 15_000 },
       ),
@@ -484,11 +517,25 @@ export async function fetchPrDiff(
       );
     }
 
-    let pr: PrSummary;
+    let pr: PrSummary | null = null;
+    let headCommitSha: string | undefined;
     if (viewRes.ok && viewRes.stdout.trim()) {
-      const parsed = JSON.parse(viewRes.stdout) as GhPrRaw;
-      pr = mapGhPrToSummary(parsed);
-    } else {
+      try {
+        const parsed = JSON.parse(viewRes.stdout) as GhPrRaw;
+        pr = mapGhPrToSummary(parsed);
+        if (
+          typeof parsed.headRefOid === 'string' &&
+          /^[0-9a-f]{7,40}$/i.test(parsed.headRefOid.trim())
+        ) {
+          headCommitSha = parsed.headRefOid.trim();
+        }
+      } catch {
+        // Fall through to raw-diff fallback if gh printed non-JSON warning lines
+        pr = null;
+      }
+    }
+
+    if (!pr) {
       const stats = countDiffStatsFromRaw(diffRes.stdout);
       pr = {
         id: `pr-${opts.prNumber}`,
@@ -506,8 +553,16 @@ export async function fetchPrDiff(
       };
     }
 
-    return { pr, rawDiff: diffRes.stdout };
+    return { pr, rawDiff: diffRes.stdout, ...(headCommitSha ? { headCommitSha } : {}) };
   }
+
+  // Validate caller-provided refs against git flag injection (e.g. `--output=...`, `--no-index`)
+  const validatedOptHead = opts.headRef?.trim()
+    ? assertSafeGitRef(opts.headRef, 'headRef')
+    : undefined;
+  const validatedOptBase = opts.baseRef?.trim()
+    ? assertSafeGitRef(opts.baseRef, 'baseRef')
+    : undefined;
 
   // Local git diff mode
   const [branchRes, allBranchesRes] = await Promise.all([
@@ -524,8 +579,8 @@ export async function fetchPrDiff(
     : [];
   const defaultBranch = await detectDefaultBaseBranch(repoPath, branches);
 
-  const headRef = opts.headRef?.trim() || currentBranch || 'HEAD';
-  let baseRef = opts.baseRef?.trim();
+  const headRef = assertSafeGitRef(validatedOptHead || currentBranch || 'HEAD', 'headRef');
+  let baseRef = validatedOptBase;
   let useCommitRange = false;
 
   if (!baseRef) {
@@ -542,29 +597,29 @@ export async function fetchPrDiff(
         useCommitRange = true;
       } else {
         // Initial commit: diff against git's empty tree
-        baseRef = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+        baseRef = EMPTY_TREE_SHA;
         useCommitRange = true;
       }
     } else {
-      baseRef = defaultBranch;
+      baseRef = assertSafeGitRef(defaultBranch, 'baseRef');
     }
   }
 
-  // Try three-dot merge-base diff first for branches, fall back to two-dot diff
+  // Try three-dot merge-base diff first for branches, fall back to two-dot diff (always with `--`)
   let diffRes = useCommitRange
-    ? await safeExec('git', ['diff', `${baseRef}..${headRef}`], {
+    ? await safeExec('git', ['diff', `${baseRef}..${headRef}`, '--'], {
         cwd: repoPath,
         timeoutMs: 30_000,
         maxBuffer: DIFF_MAX_BUFFER,
       })
-    : await safeExec('git', ['diff', `${baseRef}...${headRef}`], {
+    : await safeExec('git', ['diff', `${baseRef}...${headRef}`, '--'], {
         cwd: repoPath,
         timeoutMs: 30_000,
         maxBuffer: DIFF_MAX_BUFFER,
       });
 
   if (!diffRes.ok) {
-    diffRes = await safeExec('git', ['diff', baseRef, headRef], {
+    diffRes = await safeExec('git', ['diff', baseRef, headRef, '--'], {
       cwd: repoPath,
       timeoutMs: 30_000,
       maxBuffer: DIFF_MAX_BUFFER,
@@ -658,6 +713,12 @@ async function synthesizeUntrackedDiffs(repoPath: string): Promise<string> {
   if (relPaths.length === 0) return '';
 
   const resolvedRoot = path.resolve(repoPath);
+  let repoReal: string;
+  try {
+    repoReal = await fs.realpath(resolvedRoot);
+  } catch {
+    return '';
+  }
   const blocks = new Array<string | null>(relPaths.length).fill(null);
   let cursor = 0;
   const workerCount = Math.min(UNTRACKED_CONCURRENCY, relPaths.length);
@@ -667,14 +728,31 @@ async function synthesizeUntrackedDiffs(repoPath: string): Promise<string> {
       while (cursor < relPaths.length) {
         const idx = cursor++;
         const rel = relPaths[idx];
-        const absPath = path.resolve(resolvedRoot, rel);
-        if (absPath !== resolvedRoot && !absPath.startsWith(`${resolvedRoot}${path.sep}`)) {
+        const absPath = path.resolve(repoReal, rel);
+        const relCheck = path.relative(repoReal, absPath);
+        if (
+          relCheck === '' ||
+          relCheck === '..' ||
+          relCheck.startsWith(`..${path.sep}`) ||
+          path.isAbsolute(relCheck)
+        ) {
           continue;
         }
         try {
-          const stat = await fs.stat(absPath);
+          // Guard against symlinks pointing outside repository root BEFORE stat/read
+          const realTarget = await fs.realpath(absPath);
+          const realRel = path.relative(repoReal, realTarget);
+          if (
+            realRel === '' ||
+            realRel === '..' ||
+            realRel.startsWith(`..${path.sep}`) ||
+            path.isAbsolute(realRel)
+          ) {
+            continue;
+          }
+          const stat = await fs.stat(realTarget);
           if (!stat.isFile() || stat.size > UNTRACKED_MAX_BYTES) continue;
-          const buf = await fs.readFile(absPath);
+          const buf = await fs.readFile(realTarget);
           if (buf.length > UNTRACKED_MAX_BYTES || isBinaryBuffer(buf)) continue;
           blocks[idx] = buildSyntheticNewFileDiff(rel, buf.toString('utf8'));
         } catch {
@@ -747,23 +825,56 @@ export async function fetchWorkingTreeDiff(
     if (headDiffRes.ok) {
       diffText = joinDiffChunks([headDiffRes.stdout, untrackedDiff]);
     } else {
-      const [cachedRes, unstagedRes] = await Promise.all([
-        safeExec(
-          'git',
-          ['-c', 'core.quotepath=false', 'diff', '--cached', '--unified=3', '--no-color'],
-          diffExecOpts,
-        ),
-        safeExec(
-          'git',
-          ['-c', 'core.quotepath=false', 'diff', '--unified=3', '--no-color'],
-          diffExecOpts,
-        ),
-      ]);
-      diffText = joinDiffChunks([
-        cachedRes.ok ? cachedRes.stdout : '',
-        unstagedRes.ok ? unstagedRes.stdout : '',
-        untrackedDiff,
-      ]);
+      // Unborn HEAD (no commits yet): diff directly against git's empty tree so AM files
+      // (staged + further edited) are emitted ONCE instead of duplicated across cached+unstaged.
+      const emptyTreeRes = await safeExec(
+        'git',
+        ['-c', 'core.quotepath=false', 'diff', EMPTY_TREE_SHA, '--unified=3', '--no-color', '--'],
+        diffExecOpts,
+      );
+      if (emptyTreeRes.ok) {
+        diffText = joinDiffChunks([emptyTreeRes.stdout, untrackedDiff]);
+      } else {
+        const [cachedRes, unstagedRes] = await Promise.all([
+          safeExec(
+            'git',
+            ['-c', 'core.quotepath=false', 'diff', '--cached', '--unified=3', '--no-color', '--'],
+            diffExecOpts,
+          ),
+          safeExec(
+            'git',
+            ['-c', 'core.quotepath=false', 'diff', '--unified=3', '--no-color', '--'],
+            diffExecOpts,
+          ),
+        ]);
+        // Deduplicate by header path if both cached and unstaged touch the same AM file
+        const combined = joinDiffChunks([
+          cachedRes.ok ? cachedRes.stdout : '',
+          unstagedRes.ok ? unstagedRes.stdout : '',
+          untrackedDiff,
+        ]);
+        const dedupedSections: string[] = [];
+        const seenHeaders = new Set<string>();
+        let curSection: string[] | null = null;
+        const flushSection = () => {
+          if (!curSection || curSection.length === 0) return;
+          const header = curSection[0];
+          if (!seenHeaders.has(header)) {
+            seenHeaders.add(header);
+            dedupedSections.push(curSection.join('\n'));
+          }
+        };
+        for (const line of combined.split('\n')) {
+          if (line.startsWith('diff --git ')) {
+            flushSection();
+            curSection = [line];
+          } else if (curSection) {
+            curSection.push(line);
+          }
+        }
+        flushSection();
+        diffText = joinDiffChunks(dedupedSections);
+      }
     }
   }
 
@@ -814,8 +925,12 @@ function runGhApiWithStdin(
   repoPath: string,
   endpoint: string,
   payloadJson: string,
+  timeoutMs: number = GH_API_PUBLISH_TIMEOUT_MS,
 ): Promise<ExecResult> {
   return new Promise((resolve) => {
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+
     const child = spawn('gh', ['api', endpoint, '--method', 'POST', '--input', '-'], {
       cwd: repoPath,
       env: process.env,
@@ -824,6 +939,43 @@ function runGhApiWithStdin(
 
     let stdout = '';
     let stderr = '';
+
+    const finish = (result: ExecResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutHandle);
+      resolve(result);
+    };
+
+    const timeoutHandle = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 2_000);
+      killTimer.unref?.();
+      finish({
+        stdout,
+        stderr: stderr.trim() || `GitHub CLI (gh api) timed out after ${Math.round(timeoutMs / 1000)}s`,
+        ok: false,
+      });
+    }, timeoutMs);
+    timeoutHandle.unref?.();
+
+    // Prevent uncaught EPIPE exception when `gh` is missing or exits early before reading stdin
+    child.stdin.on('error', () => {
+      // Handled via child 'error' / 'close' events
+    });
+
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
     });
@@ -831,14 +983,22 @@ function runGhApiWithStdin(
       stderr += chunk.toString('utf8');
     });
     child.on('error', (err) => {
-      resolve({ stdout, stderr: err.message, ok: false });
+      finish({ stdout, stderr: err.message, ok: false });
     });
     child.on('close', (code) => {
-      resolve({ stdout, stderr, ok: code === 0 });
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      finish({ stdout, stderr, ok: code === 0 });
     });
 
-    child.stdin.write(payloadJson);
-    child.stdin.end();
+    try {
+      child.stdin.write(payloadJson);
+      child.stdin.end();
+    } catch {
+      // Ignore synchronous write failure; 'error'/'close' resolves the promise
+    }
   });
 }
 
@@ -846,8 +1006,14 @@ export async function getHeadCommitSha(
   repoPath: string,
   ref?: string,
 ): Promise<string | undefined> {
-  const targetRef = ref?.trim() || 'HEAD';
-  const res = await safeExec('git', ['rev-parse', targetRef], {
+  const rawTarget = ref?.trim() || 'HEAD';
+  let targetRef: string;
+  try {
+    targetRef = assertSafeGitRef(rawTarget, 'headRef');
+  } catch {
+    return undefined;
+  }
+  const res = await safeExec('git', ['rev-parse', '--verify', `${targetRef}^{commit}`], {
     cwd: repoPath,
     timeoutMs: 5000,
   });
@@ -864,9 +1030,17 @@ export async function getChangedFilesBetween(
   if (!fromSha?.trim() || !toSha?.trim() || fromSha.trim() === toSha.trim()) {
     return [];
   }
+  let safeFrom: string;
+  let safeTo: string;
+  try {
+    safeFrom = assertSafeGitRef(fromSha, 'fromSha');
+    safeTo = assertSafeGitRef(toSha, 'toSha');
+  } catch {
+    return [];
+  }
   const res = await safeExec(
     'git',
-    ['-c', 'core.quotepath=false', 'diff', '--name-only', `${fromSha.trim()}..${toSha.trim()}`],
+    ['-c', 'core.quotepath=false', 'diff', '--name-only', `${safeFrom}..${safeTo}`, '--'],
     {
       cwd: repoPath,
       timeoutMs: 10_000,
@@ -1102,24 +1276,64 @@ function normalizeHeadlineWords(text: string): string[] {
     .filter((w) => w.length >= 3);
 }
 
+const GENERIC_RULE_IDS_FOR_DEDUP = new Set([
+  'human-review',
+  'ai-logic',
+  'security',
+  'ai-review',
+  'general',
+  'custom',
+]);
+
+function normalizeTextForComparison(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
 export function isDuplicateGitHubComment(
   finding: Finding,
   existingComments: GitHubReviewComment[],
 ): boolean {
   if (!existingComments || existingComments.length === 0) return false;
-  const normFile = finding.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
-  const headlineWords = normalizeHeadlineWords(finding.title || '');
+  const normFile = normalizePosixRelPath(finding.filePath);
   const ruleIdLower = (finding.ruleId || '').trim().toLowerCase();
+  const isGenericRule = !ruleIdLower || GENERIC_RULE_IDS_FOR_DEDUP.has(ruleIdLower);
+  const findingBodyText = finding.editedMessage?.trim() || finding.message || finding.title || '';
+  const findingBodyNorm = normalizeTextForComparison(findingBodyText);
+  const comparisonSource =
+    finding.source === 'human' || isGenericRule ? findingBodyText : finding.title || findingBodyText;
+  const headlineWords = normalizeHeadlineWords(comparisonSource);
 
   for (const comment of existingComments) {
     if (comment.isResolved) continue;
-    const commentPath = comment.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const commentPath = normalizePosixRelPath(comment.filePath);
     if (commentPath !== normFile) continue;
     if (Math.abs(comment.line - finding.line) > 2) continue;
 
     const bodyLower = (comment.body || '').toLowerCase();
-    if (ruleIdLower.length > 0 && bodyLower.includes(ruleIdLower)) {
+    const commentBodyNorm = normalizeTextForComparison(comment.body || '');
+
+    // For specific ruleIds (never generic `human-review` / `security` / `ai-logic`),
+    // require the exact PrismReview marker `(\`ruleId\`)` so ordinary English words like "security" don't false-match
+    if (!isGenericRule && bodyLower.includes(`(\`${ruleIdLower}\`)`)) {
       return true;
+    }
+
+    // For human-review or generic rules, require strong normalized body match
+    if (finding.source === 'human' || isGenericRule) {
+      if (findingBodyNorm.length >= 12 && commentBodyNorm.includes(findingBodyNorm)) {
+        return true;
+      }
+      if (headlineWords.length >= 2) {
+        const commentWordSet = new Set(normalizeHeadlineWords(comment.body || ''));
+        let overlap = 0;
+        for (const word of headlineWords) {
+          if (commentWordSet.has(word)) overlap++;
+        }
+        if (overlap / headlineWords.length >= 0.7) {
+          return true;
+        }
+      }
+      continue;
     }
 
     if (headlineWords.length > 0) {
@@ -1146,23 +1360,58 @@ interface GitHubReviewCommentPayload {
   start_side?: 'RIGHT' | 'LEFT';
 }
 
+function formatGitHubSuggestionFence(replacement: string): string {
+  // Use a backtick fence longer than any backtick run inside replacement
+  let maxBackticks = 2;
+  const matches = replacement.match(/`+/g);
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxBackticks) maxBackticks = m.length;
+    }
+  }
+  const fence = '`'.repeat(maxBackticks + 1);
+  // Empty replacement deletes the line on GitHub when rendered as ```suggestion\n``` (no extra blank line)
+  if (replacement === '') {
+    return `\n\n${fence}suggestion\n${fence}`;
+  }
+  return `\n\n${fence}suggestion\n${replacement}\n${fence}`;
+}
+
 export function formatFindingForGitHubComment(finding: Finding): GitHubReviewCommentPayload {
   const text = finding.editedMessage?.trim() || finding.message;
   const suggestionBlock = finding.suggestion ? `\n\n**Suggestion:**\n${finding.suggestion}` : '';
   const ghSuggestionBlock = finding.githubSuggestion
-    ? `\n\n\`\`\`suggestion\n${finding.githubSuggestion.replacement}\n\`\`\``
+    ? formatGitHubSuggestionFence(finding.githubSuggestion.replacement)
     : '';
 
   const line = finding.githubSuggestion?.endLine ?? finding.line;
+  const normalizedPath = normalizePosixRelPath(finding.filePath);
+
+  let body: string;
+  if (finding.source === 'human') {
+    const trimmedTitle = (finding.title || '').trim();
+    const isDuplicateTitle =
+      !trimmedTitle ||
+      trimmedTitle === text.trim() ||
+      text.trim().startsWith(trimmedTitle);
+    body = isDuplicateTitle
+      ? `**[${finding.severity.toUpperCase()}] Reviewer Note**\n\n${text}${suggestionBlock}${ghSuggestionBlock}`
+      : `**[${finding.severity.toUpperCase()}] ${trimmedTitle}**\n\n${text}${suggestionBlock}${ghSuggestionBlock}`;
+  } else {
+    body = `**[${finding.severity.toUpperCase()}] ${finding.title}** (\`${finding.ruleId}\`)\n\n${text}${suggestionBlock}${ghSuggestionBlock}`;
+  }
+
   const payload: GitHubReviewCommentPayload = {
-    path: finding.filePath,
+    path: normalizedPath,
     line,
     side: finding.side,
-    body: `**[${finding.severity.toUpperCase()}] ${finding.title}** (\`${finding.ruleId}\`)\n\n${text}${suggestionBlock}${ghSuggestionBlock}`,
+    body,
   };
 
   if (
     finding.githubSuggestion?.startLine &&
+    Number.isInteger(finding.githubSuggestion.startLine) &&
+    finding.githubSuggestion.startLine >= 1 &&
     finding.githubSuggestion.startLine < line
   ) {
     payload.start_line = finding.githubSuggestion.startLine;
@@ -1170,6 +1419,86 @@ export function formatFindingForGitHubComment(finding: Finding): GitHubReviewCom
   }
 
   return payload;
+}
+
+interface FileHunkLineSets {
+  rightLines: Set<number>;
+  leftLines: Set<number>;
+}
+
+function buildDiffHunkLineIndex(files: ParsedFileDiff[]): Map<string, FileHunkLineSets[]> {
+  const index = new Map<string, FileHunkLineSets[]>();
+  for (const file of files) {
+    const normPath = normalizePosixRelPath(file.path);
+    const hunkSets: FileHunkLineSets[] = [];
+    for (const hunk of file.hunks) {
+      const rightLines = new Set<number>();
+      const leftLines = new Set<number>();
+      for (const dl of hunk.lines) {
+        if ((dl.type === 'add' || dl.type === 'context') && dl.newLineNumber !== null) {
+          rightLines.add(dl.newLineNumber);
+        }
+        if ((dl.type === 'del' || dl.type === 'context') && dl.oldLineNumber !== null) {
+          leftLines.add(dl.oldLineNumber);
+        }
+      }
+      hunkSets.push({ rightLines, leftLines });
+    }
+    index.set(normPath, hunkSets);
+  }
+  return index;
+}
+
+function validateCommentAgainstHunks(
+  comment: GitHubReviewCommentPayload,
+  hunkIndex: Map<string, FileHunkLineSets[]> | null,
+): { valid: boolean; normalized: GitHubReviewCommentPayload } {
+  const normalized: GitHubReviewCommentPayload = {
+    ...comment,
+    path: normalizePosixRelPath(comment.path),
+  };
+
+  if (!normalized.path || !Number.isInteger(normalized.line) || normalized.line < 1) {
+    return { valid: false, normalized };
+  }
+
+  // GitHub rejects start_line >= line or start_line < 1 with HTTP 422
+  if (normalized.start_line !== undefined) {
+    if (
+      !Number.isInteger(normalized.start_line) ||
+      normalized.start_line < 1 ||
+      normalized.start_line >= normalized.line
+    ) {
+      delete normalized.start_line;
+      delete normalized.start_side;
+    }
+  }
+
+  if (!hunkIndex) {
+    return { valid: true, normalized };
+  }
+
+  const fileHunks = hunkIndex.get(normalized.path);
+  if (!fileHunks || fileHunks.length === 0) {
+    return { valid: false, normalized };
+  }
+
+  const sideKey: keyof FileHunkLineSets = normalized.side === 'LEFT' ? 'leftLines' : 'rightLines';
+  const targetHunk = fileHunks.find((h) => h[sideKey].has(normalized.line));
+  if (!targetHunk) {
+    return { valid: false, normalized };
+  }
+
+  if (normalized.start_line !== undefined) {
+    const startSideKey: keyof FileHunkLineSets =
+      (normalized.start_side ?? normalized.side) === 'LEFT' ? 'leftLines' : 'rightLines';
+    if (!targetHunk[startSideKey].has(normalized.start_line)) {
+      // Multi-line suggestion crosses hunk boundary -> fall back to summary body rather than posting corrupted single-line suggestion
+      return { valid: false, normalized };
+    }
+  }
+
+  return { valid: true, normalized };
 }
 
 export async function publishGitHubReview(
@@ -1182,38 +1511,96 @@ export async function publishGitHubReview(
   },
   findings?: Finding[],
   existingComments?: GitHubReviewComment[],
+  options?: {
+    files?: ParsedFileDiff[];
+    commitId?: string;
+  },
 ): Promise<GitHubPublishResult> {
-  let commentsToPost: GitHubReviewCommentPayload[] = [];
+  const rawComments: GitHubReviewCommentPayload[] = [];
   let skippedDuplicates = 0;
 
   if (Array.isArray(findings)) {
     const existing = existingComments ?? [];
     for (const finding of findings) {
+      if (finding.shadow === true) continue;
       if (isDuplicateGitHubComment(finding, existing)) {
         skippedDuplicates++;
         continue;
       }
-      commentsToPost.push(formatFindingForGitHubComment(finding));
+      rawComments.push(formatFindingForGitHubComment(finding));
     }
   } else if (Array.isArray(req.comments)) {
-    commentsToPost = req.comments.map((c) => ({
-      path: c.path,
-      line: c.line,
-      side: c.side,
-      body: c.body,
-      ...(c.start_line !== undefined ? { start_line: c.start_line } : {}),
-      ...(c.start_side !== undefined ? { start_side: c.start_side } : {}),
-    }));
+    for (const c of req.comments) {
+      rawComments.push({
+        path: normalizePosixRelPath(c.path),
+        line: c.line,
+        side: c.side,
+        body: c.body,
+        ...(c.start_line !== undefined ? { start_line: c.start_line } : {}),
+        ...(c.start_side !== undefined ? { start_side: c.start_side } : {}),
+      });
+    }
   }
+
+  // Validate every inline comment against actual PR diff hunks to prevent HTTP 422 batch rejection.
+  // Comments outside valid diff hunks are safely moved into the review summary body.
+  const hunkIndex =
+    options?.files && options.files.length > 0 ? buildDiffHunkLineIndex(options.files) : null;
+  const commentsToPost: GitHubReviewCommentPayload[] = [];
+  const outOfDiffNotes: string[] = [];
+
+  for (const comment of rawComments) {
+    const check = validateCommentAgainstHunks(comment, hunkIndex);
+    if (check.valid) {
+      commentsToPost.push(check.normalized);
+    } else {
+      const loc = check.normalized.start_line
+        ? `${check.normalized.path}:${check.normalized.start_line}-${check.normalized.line}`
+        : `${check.normalized.path}:${check.normalized.line}`;
+      const condensedBody = check.normalized.body.replace(/\n{3,}/g, '\n\n').trim();
+      outOfDiffNotes.push(`- **\`${loc}\`** (${check.normalized.side})\n\n  ${condensedBody.replace(/\n/g, '\n  ')}`);
+    }
+  }
+
+  // Avoid submitting an empty review when the caller explicitly chose findings and 100% were duplicates
+  if (
+    Array.isArray(findings) &&
+    findings.length > 0 &&
+    commentsToPost.length === 0 &&
+    outOfDiffNotes.length === 0 &&
+    skippedDuplicates > 0
+  ) {
+    return {
+      success: false,
+      postedComments: 0,
+      skippedComments: skippedDuplicates,
+      error: `Tất cả ${skippedDuplicates} nhận xét đã chọn đều đã tồn tại trên GitHub PR (bỏ qua trùng lặp). Không gửi review trống.`,
+    };
+  }
+
+  const finalSummaryBody =
+    outOfDiffNotes.length > 0
+      ? [
+          req.summaryBody.trim(),
+          '',
+          `### Additional Findings Outside Inline Diff Hunks (${outOfDiffNotes.length})`,
+          '',
+          ...outOfDiffNotes,
+        ].join('\n')
+      : req.summaryBody;
 
   try {
     const ownerRepo = await resolveOwnerRepo(repoPath);
     const endpoint = `repos/${ownerRepo}/pulls/${prNumber}/reviews`;
 
     const payload: Record<string, unknown> = {
-      body: req.summaryBody,
+      body: finalSummaryBody,
       comments: commentsToPost,
     };
+
+    if (options?.commitId && /^[0-9a-f]{40}$/i.test(options.commitId.trim())) {
+      payload.commit_id = options.commitId.trim();
+    }
 
     // GitHub creates a PENDING draft review when `event` is omitted!
     if (req.mode === 'comment') {
@@ -1224,11 +1611,15 @@ export async function publishGitHubReview(
 
     const res = await runGhApiWithStdin(repoPath, endpoint, JSON.stringify(payload));
     if (!res.ok) {
+      const rawErr = res.stderr.trim() || res.stdout.trim() || 'GitHub API review submission failed';
+      const friendlyErr = /only have one pending review/i.test(rawErr)
+        ? `PR #${prNumber} đã có sẵn một Pending Draft Review trên GitHub. Hãy mở PR trên GitHub để hoàn tất/xóa bản nháp đó, hoặc chuyển sang chế độ Comment / Request Changes.`
+        : rawErr;
       return {
         success: false,
         postedComments: 0,
-        skippedComments: skippedDuplicates + commentsToPost.length,
-        error: res.stderr.trim() || res.stdout.trim() || 'GitHub API review submission failed',
+        skippedComments: skippedDuplicates + outOfDiffNotes.length + commentsToPost.length,
+        error: friendlyErr,
       };
     }
 
@@ -1244,13 +1635,13 @@ export async function publishGitHubReview(
       success: true,
       reviewUrl,
       postedComments: commentsToPost.length,
-      skippedComments: skippedDuplicates,
+      skippedComments: skippedDuplicates + outOfDiffNotes.length,
     };
   } catch (err: unknown) {
     return {
       success: false,
       postedComments: 0,
-      skippedComments: skippedDuplicates + commentsToPost.length,
+      skippedComments: skippedDuplicates + outOfDiffNotes.length + commentsToPost.length,
       error: err instanceof Error ? err.message : String(err),
     };
   }

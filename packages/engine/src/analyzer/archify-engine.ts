@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
+import ts from 'typescript';
 import type {
   AngularUnit,
   ArchifyBeforeAfterItem,
@@ -18,7 +20,7 @@ import type {
   ReviewRun,
   RiskTier,
 } from '@prism/shared';
-import { buildArchitectureGraph } from './architecture-graph.js';
+import { buildArchitectureGraph, type ArchitectureGraphStatsExtended } from './architecture-graph.js';
 import { classifyReadingChapter } from './triplet-grouper.js';
 
 // ============================================================================
@@ -75,12 +77,30 @@ const CODE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const TS_EXT_RE = /\.(?:ts|tsx|mts|cts)$/i;
 const HTML_EXT_RE = /\.html$/i;
 
+// Supports up to 3 levels of nested generics, e.g. <PagedResponse<ApiResult<Order[]>>>
+const NESTED_GENERIC_PAT = '<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>';
+const MEMBER_CALL_RE = new RegExp(`\\.([a-z_$][\\w$]*)\\s*(?:${NESTED_GENERIC_PAT})?\\s*\\(`);
+const FN_CALL_RE = new RegExp(`\\b([a-z_$][\\w$]*)\\s*(?:${NESTED_GENERIC_PAT})?\\s*\\(`);
+const HTTP_THIS_CALL_RE = new RegExp(
+  `\\bthis\\.(\\w+)\\.(get|post|put|delete|patch|getPaged)\\s*(?:${NESTED_GENERIC_PAT})?\\s*\\(`,
+);
+const HTTP_CHAIN_CALL_RE = new RegExp(
+  `^\\s*\\.(get|post|put|delete|patch|getPaged)\\s*(?:${NESTED_GENERIC_PAT})?\\s*\\(`,
+);
+const SIG_DECL_RE = new RegExp(
+  `^\\s*(?:export\\s+)?(?:async\\s+)?(?:function\\s+)?(public\\s+|private\\s+|protected\\s+)?([a-zA-Z_$][\\w$]*)\\s*(?:${NESTED_GENERIC_PAT})?\\s*\\(`,
+);
+
 const SYNTHETIC_API_ID = 'seq-api-backend';
 const SYNTHETIC_STATE_ID = 'seq-state-store';
 
 type ExtendedCaller = BlastRadiusCaller & {
   diagnosticCode?: string;
   symbolName?: string;
+};
+
+export type ArchifyBeforeAfterItemWithLine = ArchifyBeforeAfterItem & {
+  line?: number;
 };
 
 // ============================================================================
@@ -106,6 +126,18 @@ function makeSlug(input: string, maxLen = 48): string {
     .replace(/^-+|-+$/g, '');
   if (!slug) return 'report';
   return slug.length > maxLen ? slug.slice(0, maxLen).replace(/-+$/g, '') || 'report' : slug;
+}
+
+function shortPathHash(input: string): string {
+  return crypto.createHash('sha1').update(input).digest('hex').slice(0, 8);
+}
+
+function isExcludedFinding(finding: Finding): boolean {
+  return Boolean(
+    finding.shadow ||
+      finding.decision === 'dismissed' ||
+      finding.decision === 'false-positive',
+  );
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -203,7 +235,10 @@ function getCallerDiagnosticCode(caller: BlastRadiusCaller): string | undefined 
 }
 
 function isCallerBroken(caller: BlastRadiusCaller): boolean {
-  return Boolean(caller.compilerBroken || getCallerDiagnosticCode(caller));
+  if (typeof caller.compilerBroken === 'boolean') {
+    return caller.compilerBroken;
+  }
+  return Boolean(getCallerDiagnosticCode(caller));
 }
 
 function buildShortSublabel(filePath: string, fallbackCluster?: string): string {
@@ -351,17 +386,11 @@ export function validateDiagramLayout(
   const pillBoxes: PillBox[] = [];
   let crossLaneBlastCount = 0;
 
-  // Count multi-lane blast-radius edges per target so gutter pills stagger cleanly without stacking
-  const gutterTargetTotals = new Map<string, number>();
-  const gutterTargetSeen = new Map<string, number>();
-  for (const edge of edges) {
-    const src = posByNodeId.get(edge.source);
-    const tgt = posByNodeId.get(edge.target);
-    if (!src || !tgt) continue;
-    if (edge.kind === 'blast-radius' && Math.abs(tgt.laneIndex - src.laneIndex) > 1) {
-      gutterTargetTotals.set(edge.target, (gutterTargetTotals.get(edge.target) ?? 0) + 1);
-    }
-  }
+  // Deduplicate left-to-right blast-radius gutter pills per (target, pillText) to mirror renderer exactly
+  const gutterBucketsByTarget = new Map<
+    string,
+    Map<string, { text: string; count: number; maxLane: number; minLane: number; spansMulti: boolean }>
+  >();
 
   for (const edge of edges) {
     const src = posByNodeId.get(edge.source);
@@ -454,8 +483,8 @@ export function validateDiagramLayout(
     }
 
     const spansMultipleLanes = Math.abs(tgt.laneIndex - src.laneIndex) > 1;
-    const isGutterPlaced = edge.kind === 'blast-radius' && spansMultipleLanes;
-    if (isGutterPlaced) {
+    const isGutterPlaced = edge.kind === 'blast-radius' && src.laneIndex < tgt.laneIndex;
+    if (isGutterPlaced && spansMultipleLanes) {
       crossLaneBlastCount++;
     }
 
@@ -463,42 +492,78 @@ export function validateDiagramLayout(
     if (edge.kind === 'circular') {
       pillText = 'Circular ↻';
     } else if (edge.kind === 'blast-radius') {
-      pillText = edge.diagnosticCode ?? (edge.label ? truncateText(edge.label, 14) : null);
+      pillText = edge.diagnosticCode ?? (edge.label ? truncateText(edge.label, 9) : null);
     }
 
     if (pillText) {
-      const t = isGutterPlaced ? 0.91 : 0.5;
+      if (isGutterPlaced) {
+        let tgtBuckets = gutterBucketsByTarget.get(edge.target);
+        if (!tgtBuckets) {
+          tgtBuckets = new Map();
+          gutterBucketsByTarget.set(edge.target, tgtBuckets);
+        }
+        const existing = tgtBuckets.get(pillText);
+        if (existing) {
+          existing.count += 1;
+          existing.spansMulti = existing.spansMulti || spansMultipleLanes;
+        } else {
+          tgtBuckets.set(pillText, {
+            text: pillText,
+            count: 1,
+            minLane: Math.min(src.laneIndex, tgt.laneIndex),
+            maxLane: Math.max(src.laneIndex, tgt.laneIndex),
+            spansMulti: spansMultipleLanes,
+          });
+        }
+        continue;
+      }
+
+      const t = 0.5;
       const mt = 1 - t;
       const bezierX =
         mt * mt * mt * x1 + 3 * mt * mt * t * cx1 + 3 * mt * t * t * cx2 + t * t * t * x2;
       const bezierY =
         mt * mt * mt * y1 + 3 * mt * mt * t * cy1 + 3 * mt * t * t * cy2 + t * t * t * y2;
-      let gutterStaggerY = 0;
-      if (isGutterPlaced) {
-        const totalInGutter = gutterTargetTotals.get(edge.target) ?? 1;
-        const idxInGutter = gutterTargetSeen.get(edge.target) ?? 0;
-        gutterTargetSeen.set(edge.target, idxInGutter + 1);
-        if (totalInGutter > 1) {
-          gutterStaggerY = (idxInGutter - (totalInGutter - 1) / 2) * 22;
-        }
-      }
-      const labelX = isGutterPlaced ? x2 - 34 : bezierX;
-      const labelY = isGutterPlaced ? tgt.centerY + gutterStaggerY : bezierY;
-      const pillW = Math.max(46, pillText.length * 6.2 + 14);
+      const pillW = Math.max(46, pillText.length * 5.8 + 14);
       const pillH = 18;
 
       pillBoxes.push({
         edgeId: edge.id,
-        x: labelX,
-        y: labelY,
+        x: bezierX,
+        y: bezierY,
         w: pillW,
         h: pillH,
-        isGutterPlaced,
+        isGutterPlaced: false,
         spansMultipleLanes,
         minLane: Math.min(src.laneIndex, tgt.laneIndex),
         maxLane: Math.max(src.laneIndex, tgt.laneIndex),
       });
     }
+  }
+
+  for (const [targetId, bucketMap] of gutterBucketsByTarget.entries()) {
+    const tgt = posByNodeId.get(targetId);
+    if (!tgt) continue;
+    const buckets = Array.from(bucketMap.values());
+    buckets.forEach((b, idx) => {
+      const displayText = b.count > 1 ? `${truncateText(b.text, 7)} ×${b.count}` : truncateText(b.text, 9);
+      const pillW = Math.min(68, Math.max(44, displayText.length * 5.6 + 12));
+      const pillH = 18;
+      const staggerY = buckets.length > 1 ? (idx - (buckets.length - 1) / 2) * 20 : 0;
+      const labelX = tgt.x - pillW / 2 - 10;
+      const labelY = tgt.centerY + staggerY;
+      pillBoxes.push({
+        edgeId: `gutter-${targetId}-${idx}`,
+        x: labelX,
+        y: labelY,
+        w: pillW,
+        h: pillH,
+        isGutterPlaced: true,
+        spansMultipleLanes: b.spansMulti,
+        minLane: b.minLane,
+        maxLane: b.maxLane,
+      });
+    });
   }
 
   // 3. Deterministic edge crossing estimate via bipartite inversions + overlapping multi-lane corridors
@@ -572,21 +637,24 @@ export function validateDiagramLayout(
       }
     }
 
-    if (!p1.isGutterPlaced && p1.spansMultipleLanes) {
-      let hitsIntermediateCard = false;
-      for (let laneIdx = p1.minLane + 1; laneIdx < p1.maxLane; laneIdx++) {
+    // Check pill-to-card overlap (including gutter pills against adjacent/target lane cards!)
+    let hitsCard = false;
+    const laneStart = p1.isGutterPlaced ? Math.max(0, p1.maxLane - 1) : p1.minLane + 1;
+    const laneEnd = p1.isGutterPlaced ? p1.maxLane : p1.maxLane - 1;
+    if (p1.isGutterPlaced || p1.spansMultipleLanes) {
+      for (let laneIdx = laneStart; laneIdx <= laneEnd; laneIdx++) {
         const laneNodes = nodesByLaneIndex.get(laneIdx) ?? [];
         for (const nPos of laneNodes) {
           const overlapsX = p1.x + p1.w / 2 > nPos.x && p1.x - p1.w / 2 < nPos.x + NODE_W;
           const overlapsY = p1.y + p1.h / 2 > nPos.y && p1.y - p1.h / 2 < nPos.y + NODE_H;
           if (overlapsX && overlapsY) {
-            hitsIntermediateCard = true;
+            hitsCard = true;
             break;
           }
         }
-        if (hitsIntermediateCard) break;
+        if (hitsCard) break;
       }
-      if (hitsIntermediateCard) {
+      if (hitsCard) {
         labelOverlapCount++;
       }
     }
@@ -596,19 +664,22 @@ export function validateDiagramLayout(
   const nodeById = new Map<string, ArchitectureGraphNode>(nodes.map((n) => [n.id, n]));
 
   const circularEdges = edges.filter((e) => e.kind === 'circular');
-  if (circularEdges.length > 0) {
+  const extStats = graph.stats as ArchitectureGraphStatsExtended;
+  const circularCycleTotal =
+    extStats.circularCycleCount ?? graph.stats.circularEdgeCount ?? circularEdges.length;
+  if (circularEdges.length > 0 || circularCycleTotal > 0) {
     const samplePairs = circularEdges
       .slice(0, 3)
       .map((e) => {
         const s = nodeById.get(e.source)?.label ?? e.source;
         const t = nodeById.get(e.target)?.label ?? e.target;
-        return `${s} ⇄ ${t}`;
+        return `${s} ${e.bidirectional ? '⇄' : '→'} ${t}`;
       })
       .join(', ');
     issues.push({
       code: 'CIRCULAR_DEPENDENCY',
       severity: 'warning',
-      message: `Phát hiện ${circularEdges.length} vòng lặp phụ thuộc (Circular): ${samplePairs}${circularEdges.length > 3 ? '…' : ''}.`,
+      message: `Phát hiện ${circularCycleTotal} vòng lặp phụ thuộc (Circular)${samplePairs ? `: ${samplePairs}${circularEdges.length > 3 ? '…' : ''}` : ''}.`,
     });
   }
 
@@ -647,6 +718,21 @@ export function validateDiagramLayout(
       code: 'OMITTED_LOW_RISK_UNITS',
       severity: 'info',
       message: `Đã tự động ẩn ${graph.stats.omittedPrUnits} đơn vị rủi ro thấp (giữ lại top ${graph.stats.prNodeCount} node) để đảm bảo sơ đồ rõ nét.`,
+      resolvedByLayout: true,
+    });
+  }
+
+  const renderedExternalNodes = nodes.filter((n) => n.isExternal).length;
+  const totalExternalNodes =
+    extStats.totalExternalImpactCount ?? graph.stats.externalImpactCount;
+  const omittedExternals =
+    extStats.omittedExternalNodes ??
+    Math.max(0, totalExternalNodes - renderedExternalNodes);
+  if (omittedExternals > 0) {
+    issues.push({
+      code: 'OMITTED_EXTERNAL_NODES',
+      severity: 'info',
+      message: `Hiển thị top ${renderedExternalNodes}/${totalExternalNodes} file ngoài PR (ẩn ${omittedExternals} caller ít ưu tiên hơn) để giữ sơ đồ gọn gàng.`,
       resolvedByLayout: true,
     });
   }
@@ -765,17 +851,87 @@ function extractFieldTypeMap(lines: NumberedCodeLine[]): Map<string, string> {
   const map = new Map<string, string>();
   const fullText = lines.map((l) => l.text).join('\n');
 
-  const injectRe = /(?:private|public|protected|readonly|\s)+(\w+)\s*=\s*inject\(\s*([A-Z][\w$]*)\s*\)/g;
-  let m: RegExpExecArray | null;
-  while ((m = injectRe.exec(fullText)) !== null) {
-    map.set(m[1], m[2]);
+  const recordType = (field: string, typeName: string | undefined): void => {
+    const cleanField = field.trim();
+    const cleanType = typeName?.trim();
+    if (!cleanField || !cleanType) return;
+    if (!map.has(cleanField)) {
+      map.set(cleanField, cleanType);
+    }
+  };
+
+  // 1. AST-based extraction for complete TypeScript files / class declarations
+  try {
+    const sf = ts.createSourceFile('snippet.ts', fullText, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+    const visit = (node: ts.Node): void => {
+      if (ts.isPropertyDeclaration(node) && ts.isIdentifier(node.name)) {
+        const fieldName = node.name.text;
+        // e.g. `private api = inject(BaseApiService)` / `inject(Router, { optional: true })` / `inject<ApiConfig>(API_CONFIG)`
+        if (node.initializer && ts.isCallExpression(node.initializer)) {
+          const expr = node.initializer.expression;
+          if (ts.isIdentifier(expr) && expr.text === 'inject') {
+            const firstArg = node.initializer.arguments[0];
+            const firstArgName = firstArg && ts.isIdentifier(firstArg) ? firstArg.text : undefined;
+            const typeArg = node.initializer.typeArguments?.[0];
+            const typeArgName =
+              typeArg && ts.isTypeReferenceNode(typeArg) && ts.isIdentifier(typeArg.typeName)
+                ? typeArg.typeName.text
+                : undefined;
+            const explicitTypeName =
+              node.type && ts.isTypeReferenceNode(node.type) && ts.isIdentifier(node.type.typeName)
+                ? node.type.typeName.text
+                : undefined;
+            // Prefer explicit class name (not ALL_CAPS InjectionToken) when available
+            const chosen =
+              firstArgName && !/^[A-Z0-9_]+$/.test(firstArgName)
+                ? firstArgName
+                : (explicitTypeName ?? typeArgName ?? firstArgName);
+            recordType(fieldName, chosen);
+          }
+        }
+        if (node.type && ts.isTypeReferenceNode(node.type) && ts.isIdentifier(node.type.typeName)) {
+          recordType(fieldName, node.type.typeName.text);
+        }
+      } else if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
+        if (node.type && ts.isTypeReferenceNode(node.type) && ts.isIdentifier(node.type.typeName)) {
+          recordType(node.name.text, node.type.typeName.text);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  } catch {
+    // Fall through to resilient regex fallback for partial diff hunks
   }
 
-  const ctorParamRe = /(?:private|public|protected)\s+(?:readonly\s+)?(\w+)\s*:\s*([A-Z][\w$]*)/g;
+  // 2. Regex fallback for partial diff hunks missing enclosing class wrapper
+  // Supports `inject(Svc)`, `inject(Svc, { optional: true })`, `inject<T>(TOKEN)`, `inject<T>(Svc, opts)`
+  const injectRe = new RegExp(
+    `(?:private|public|protected|readonly|\\s)+(\\w+)\\s*(?::\\s*([A-Z][\\w$]*)\\s*)?=\\s*inject\\s*(?:${NESTED_GENERIC_PAT})?\\s*\\(\\s*([A-Z][\\w$]*)`,
+    'g',
+  );
+  let m: RegExpExecArray | null;
+  while ((m = injectRe.exec(fullText)) !== null) {
+    const fieldName = m[1];
+    const explicitType = m[2];
+    const tokenArg = m[3];
+    const chosen =
+      tokenArg && !/^[A-Z0-9_]+$/.test(tokenArg) ? tokenArg : (explicitType ?? tokenArg);
+    recordType(fieldName, chosen);
+  }
+
+  // Also capture `inject<MyType>(TOKEN)` generic argument when token is ALL_CAPS
+  const injectGenericRe =
+    /(?:private|public|protected|readonly|\s)+(\w+)\s*=\s*inject\s*<\s*([A-Z][\w$]*)[^<>]*>\s*\(/g;
+  while ((m = injectGenericRe.exec(fullText)) !== null) {
+    recordType(m[1], m[2]);
+  }
+
+  // Constructor parameters with visibility or @Inject(...) decorator (even without private/public/protected)
+  const ctorParamRe =
+    /(?:@Inject\s*\([^)]*\)\s*(?:(?:private|public|protected)\s+)?|(?:private|public|protected)\s+)(?:readonly\s+)?(\w+)\s*:\s*([A-Z][\w$]*)/g;
   while ((m = ctorParamRe.exec(fullText)) !== null) {
-    if (!map.has(m[1])) {
-      map.set(m[1], m[2]);
-    }
+    recordType(m[1], m[2]);
   }
 
   return map;
@@ -831,9 +987,9 @@ function inferSequenceRole(unit: AngularUnit, primaryFilePath: string): ArchifyS
 
 function extractCalledMethodFromCaller(caller: BlastRadiusCaller, unitName: string): string | undefined {
   if (caller.snippet) {
-    const memberCall = caller.snippet.match(/\.([a-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/);
+    const memberCall = caller.snippet.match(MEMBER_CALL_RE);
     if (memberCall?.[1]) return memberCall[1];
-    const fnCall = caller.snippet.match(/\b([a-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/);
+    const fnCall = caller.snippet.match(FN_CALL_RE);
     if (fnCall?.[1] && !/^(?:if|for|while|switch|return|new|super|catch)$/.test(fnCall[1])) {
       return fnCall[1];
     }
@@ -964,7 +1120,7 @@ function buildSequenceDiagram(
       participantIdByGraphNodeId.set(node.id, participantIdByUnitId.get(node.unitId)!);
     } else if (node.isExternal) {
       const norm = normalizePath(node.filePath);
-      const extPid = `seq-ext-${makeSlug(norm, 36)}`;
+      const extPid = `seq-ext-${makeSlug(norm, 28)}-${shortPathHash(norm)}`;
       if (!participantCatalog.has(extPid)) {
         participantCatalog.set(extPid, {
           id: extPid,
@@ -980,7 +1136,7 @@ function buildSequenceDiagram(
     }
   }
 
-  // Pre-build circular pair lookup from architecture graph
+  // Pre-build circular pair lookup from architecture graph (respect directed vs bidirectional!)
   const circularPairKeys = new Set<string>();
   const circularEdges: Array<{ aId: string; bId: string; edge: ArchitectureGraphEdge }> = [];
   for (const edge of graph.edges) {
@@ -989,7 +1145,9 @@ function buildSequenceDiagram(
     const bId = participantIdByGraphNodeId.get(edge.target);
     if (!aId || !bId || aId === bId) continue;
     circularPairKeys.add(`${aId}->${bId}`);
-    circularPairKeys.add(`${bId}->${aId}`);
+    if (edge.bidirectional) {
+      circularPairKeys.add(`${bId}->${aId}`);
+    }
     circularEdges.push({ aId, bId, edge });
   }
 
@@ -1023,13 +1181,14 @@ function buildSequenceDiagram(
     return SYNTHETIC_STATE_ID;
   };
 
-  // Detect any dedicated state unit in PR
-  const dedicatedStatePid = Array.from(participantCatalog.values()).find(
-    (p) => p.role === 'state' && p.unitId,
-  )?.id;
-
+  // Only treat true route-definition units (not guards/interceptors) as primaryRoutePid for router.navigate()
   const primaryRoutePid = Array.from(participantCatalog.values())
-    .filter((p) => p.role === 'route')
+    .filter((p) => {
+      if (p.role !== 'route') return false;
+      const unit = unitByParticipantId.get(p.id);
+      if (unit && unit.files.some((f) => f.role === 'route')) return true;
+      return Boolean(p.filePath && /\.routes?\./i.test(p.filePath));
+    })
     .sort((a, b) => RISK_ORDER[a.riskTier] - RISK_ORDER[b.riskTier] || a.label.localeCompare(b.label))[0]
     ?.id;
 
@@ -1063,17 +1222,6 @@ function buildSequenceDiagram(
       a.id.localeCompare(b.id),
   );
 
-  // Pre-collect external paths broken on a runtime service/api unit so constant-files don't duplicate TS errors
-  const runtimeBrokenExternalPaths = new Set<string>();
-  for (const unit of reviewableUnits) {
-    if (unit.kind === 'constant-file' || unit.kind === 'model-file') continue;
-    for (const caller of unit.blastRadius ?? []) {
-      if (!caller.inPr && isCallerBroken(caller)) {
-        runtimeBrokenExternalPaths.add(normalizePath(caller.filePath));
-      }
-    }
-  }
-
   for (const unit of sortedUnitsForScan) {
     const fromPid = participantIdByUnitId.get(unit.id);
     if (!fromPid) continue;
@@ -1081,7 +1229,7 @@ function buildSequenceDiagram(
     const unitBonus = Math.min(80, Math.round((nodeScoreByPid.get(fromPid) ?? unit.riskScore) * 0.4));
     const isDataContractUnit = unit.kind === 'constant-file' || unit.kind === 'model-file';
 
-    // 2a. Broken / affected external blast-radius callers targeting this unit
+    // 2a. Broken / affected external blast-radius callers targeting this unit (strictly per unit-caller pair!)
     const externalCallers = (unit.blastRadius ?? [])
       .filter((c) => !c.inPr)
       .sort(
@@ -1094,15 +1242,13 @@ function buildSequenceDiagram(
     for (const caller of externalCallers) {
       const normCaller = normalizePath(caller.filePath);
       if (!normCaller) continue;
-      // Skip duplicate broken-caller step on constant/model files when a runtime service owns the compiler error
-      if (isDataContractUnit && runtimeBrokenExternalPaths.has(normCaller)) continue;
 
       let extPid = externalParticipantByPath.get(normCaller);
-      const diagCode = getCallerDiagnosticCode(caller);
       const broken = isCallerBroken(caller);
+      const diagCode = broken ? getCallerDiagnosticCode(caller) : undefined;
 
       if (!extPid) {
-        extPid = `seq-ext-${makeSlug(normCaller, 36)}`;
+        extPid = `seq-ext-${makeSlug(normCaller, 28)}-${shortPathHash(normCaller)}`;
         if (!participantCatalog.has(extPid)) {
           participantCatalog.set(extPid, {
             id: extPid,
@@ -1173,7 +1319,7 @@ function buildSequenceDiagram(
               if (targetPid && targetPid !== fromPid) {
                 const routeSeg = pendingPath !== null ? `/${pendingPath}` : '/';
                 const isUnprotectedAdmin =
-                  /admin/i.test(routeSeg) && (!pendingGuards || !/adminGuard/i.test(pendingGuards));
+                  /admin/i.test(routeSeg) && (!pendingGuards || pendingGuards.length === 0);
                 const label = isUnprotectedAdmin
                   ? `route ${routeSeg} [thiếu guard!]`
                   : pendingGuards
@@ -1184,7 +1330,7 @@ function buildSequenceDiagram(
                   toId: targetPid,
                   label,
                   detail: isUnprotectedAdmin
-                    ? `Route nhạy cảm ${routeSeg} chưa có adminGuard bảo vệ`
+                    ? `Route nhạy cảm ${routeSeg} chưa có canActivate guard bảo vệ`
                     : `Kích hoạt ${compMatch[1]} qua đường dẫn ${routeSeg}`,
                   kind: isUnprotectedAdmin ? 'broken' : 'call',
                   filePath: normFile,
@@ -1216,12 +1362,8 @@ function buildSequenceDiagram(
 
           // 1) Direct HttpClient / API service calls: http.get/post/put/delete/patch or api.getPaged
           const httpMethodMatch =
-            text.match(
-              /\bthis\.(\w+)\.(get|post|put|delete|patch|getPaged)\s*(?:<[^>]*>)?\s*\(/,
-            ) ??
-            (/\bthis\.(http|api)\b/.test(prevLine1)
-              ? text.match(/^\s*\.(get|post|put|delete|patch|getPaged)\s*(?:<[^>]*>)?\s*\(/)
-              : null);
+            text.match(HTTP_THIS_CALL_RE) ??
+            (/\bthis\.(http|api)\b/.test(prevLine1) ? text.match(HTTP_CHAIN_CALL_RE) : null);
 
           if (httpMethodMatch) {
             const receiver =
@@ -1249,24 +1391,35 @@ function buildSequenceDiagram(
               receiver === 'http' ||
               receiver === 'httpClient' ||
               receiverType === 'HttpClient';
+            const resolvedParticipant = resolvedServicePid
+              ? participantCatalog.get(resolvedServicePid)
+              : undefined;
+            const looksLikeApiEndpoint =
+              cleanEndpoint.startsWith('/api') || /^https?:\/\//i.test(cleanEndpoint);
 
             if (resolvedServicePid && resolvedServicePid !== fromPid && !isDirectHttp) {
+              const isHttpServiceCall =
+                resolvedParticipant?.role === 'api' ||
+                looksLikeApiEndpoint ||
+                method === 'getPaged';
               const label =
                 method === 'getPaged'
                   ? `getPaged(${truncateText(cleanEndpoint || 'options', 24)})`
-                  : `${method.toUpperCase()} ${truncateText(cleanEndpoint || receiver, 28)}`;
+                  : isHttpServiceCall
+                    ? `${method.toUpperCase()} ${truncateText(cleanEndpoint || receiver, 28)}`
+                    : `${method}(${truncateText(cleanEndpoint, 20)})`;
               pushCandidate({
                 fromId: fromPid,
                 toId: resolvedServicePid,
                 label,
                 detail: trimmed,
-                kind: 'http',
+                kind: isHttpServiceCall ? 'http' : 'call',
                 filePath: normFile,
                 line: entry.line,
-                priority: (method === 'getPaged' ? 860 : 810) + unitBonus + (entry.isAdded ? 15 : 0),
+                priority: (method === 'getPaged' ? 860 : isHttpServiceCall ? 810 : 740) + unitBonus + (entry.isAdded ? 15 : 0),
                 phase: fromParticipant.role === 'ui' ? 1 : 2,
               });
-            } else if (isDirectHttp || cleanEndpoint.startsWith('/api') || method === 'getPaged') {
+            } else if (isDirectHttp || looksLikeApiEndpoint || method === 'getPaged') {
               const apiPid = ensureSyntheticApi(
                 cleanEndpoint.startsWith('/api/v1') ? '/api/v1/*' : undefined,
               );
@@ -1299,12 +1452,37 @@ function buildSequenceDiagram(
           if (signalMatch) {
             const propName = signalMatch[1];
             const op = signalMatch[2];
+            const propType = fieldTypeMap.get(propName);
+            // Ignore non-reactive JS Map / Set / HttpHeaders / HttpParams / FormControl writes
+            if (
+              propType &&
+              /^(?:Map|WeakMap|Set|WeakSet|Headers|HttpHeaders|HttpParams|URLSearchParams|FormControl|FormGroup)$/i.test(
+                propType,
+              )
+            ) {
+              continue;
+            }
+            if (
+              op === 'set' &&
+              /(?:map|cache|headers|params|dict|lookup|registry|storage|cookies?)$/i.test(propName)
+            ) {
+              continue;
+            }
             const argSnippet = summarizeArgs(signalMatch[3], 18);
             const insideEffect =
               /\beffect\s*\(/.test(text) ||
               /\beffect\s*\(/.test(prevLine1) ||
               /\beffect\s*\(/.test(prevLine2);
-            const targetStatePid = dedicatedStatePid ?? ensureSyntheticState(insideEffect);
+            // Only wire to an actual PR store unit when propName is explicitly typed as that store!
+            const resolvedPropPid = propType
+              ? participantIdByClassName.get(propType.toLowerCase())
+              : undefined;
+            const targetStatePid: string =
+              resolvedPropPid &&
+              resolvedPropPid !== fromPid &&
+              participantCatalog.get(resolvedPropPid)?.role === 'state'
+                ? resolvedPropPid
+                : ensureSyntheticState(insideEffect);
             if (targetStatePid !== fromPid) {
               const label = `${propName}.${op}(${argSnippet})${insideEffect ? ' [effect!]' : ''}`;
               pushCandidate({
@@ -1386,22 +1564,38 @@ function buildSequenceDiagram(
           }
         }
       } else if (HTML_EXT_RE.test(normFile)) {
-        // Scan HTML template for direct event bindings that trigger navigation or actions
+        // Scan HTML template for explicit route navigation bindings (routerLink / navigate* / goTo*)
         const { changedLines } = collectNumberedLines(file);
         for (const entry of changedLines) {
           const eventMatch = entry.text.match(/\((click|ngSubmit|submit)\)="(\w+)\(([^")]{0,40})\)"/);
-          if (!eventMatch) continue;
-          const handlerName = eventMatch[2];
-          if (/open|navigate|goTo/i.test(handlerName) && primaryRoutePid && primaryRoutePid !== fromPid) {
+          if (eventMatch) {
+            const handlerName = eventMatch[2];
+            if (/^(?:navigate|goTo)/i.test(handlerName) && primaryRoutePid && primaryRoutePid !== fromPid) {
+              pushCandidate({
+                fromId: fromPid,
+                toId: primaryRoutePid,
+                label: `(${eventMatch[1]}) → ${handlerName}()`,
+                detail: entry.text.trim(),
+                kind: 'call',
+                filePath: normFile,
+                line: entry.line,
+                priority: 660 + unitBonus,
+                phase: 1,
+              });
+            }
+            continue;
+          }
+          const routerLinkMatch = entry.text.match(/\brouterLink\s*=\s*['"]([^'"]+)['"]/);
+          if (routerLinkMatch?.[1] && primaryRoutePid && primaryRoutePid !== fromPid) {
             pushCandidate({
               fromId: fromPid,
               toId: primaryRoutePid,
-              label: `(${eventMatch[1]}) → ${handlerName}()`,
+              label: `routerLink ${truncateText(routerLinkMatch[1], 24)}`,
               detail: entry.text.trim(),
               kind: 'call',
               filePath: normFile,
               line: entry.line,
-              priority: 660 + unitBonus,
+              priority: 665 + unitBonus,
               phase: 1,
             });
           }
@@ -1411,6 +1605,7 @@ function buildSequenceDiagram(
   }
 
   // 3. Ensure every circular edge in architecture graph has explicit circular sequence steps
+  // Only emit reverse step when edge.bidirectional === true (never fabricate reverse arrows for 3+ node cycles!)
   for (const circ of circularEdges) {
     const aUnit = unitByParticipantId.get(circ.aId);
     const bUnit = unitByParticipantId.get(circ.bId);
@@ -1419,14 +1614,14 @@ function buildSequenceDiagram(
         fromId: circ.aId,
         toId: circ.bId,
         label: 'Circular import ↻',
-        detail: 'Phụ thuộc vòng lặp giữa 2 service trong PR',
+        detail: 'Phụ thuộc vòng lặp giữa các module trong PR',
         kind: 'circular',
         filePath: aUnit ? getPrimaryFilePath(aUnit) : undefined,
         priority: 990,
         phase: 3,
       });
     }
-    if (!emittedCircularDirected.has(`${circ.bId}->${circ.aId}`)) {
+    if (circ.edge.bidirectional && !emittedCircularDirected.has(`${circ.bId}->${circ.aId}`)) {
       pushCandidate({
         fromId: circ.bId,
         toId: circ.aId,
@@ -1441,6 +1636,7 @@ function buildSequenceDiagram(
   }
 
   // 4. Fallback edges from ArchitectureGraph so diagrams with low code-hunk density stay rich
+  const graphNodeById = new Map<string, ArchitectureGraphNode>(graph.nodes.map((n) => [n.id, n]));
   const codeExtractedPairs = new Set<string>(candidates.map((c) => `${c.fromId}->${c.toId}`));
   for (const edge of graph.edges) {
     if (edge.kind === 'circular') continue;
@@ -1449,21 +1645,38 @@ function buildSequenceDiagram(
     if (!fromPid || !toPid || fromPid === toPid) continue;
 
     if (edge.kind === 'blast-radius') {
-      const targetUnit = unitByParticipantId.get(fromPid);
-      if (targetUnit && (targetUnit.kind === 'constant-file' || targetUnit.kind === 'model-file')) {
-        continue;
-      }
       if (codeExtractedPairs.has(`${toPid}->${fromPid}`)) continue;
-      const broken = Boolean(edge.diagnosticCode);
+      const extGraphNode = graphNodeById.get(edge.target);
+      const prUnit = unitByParticipantId.get(fromPid);
+      const extFilePath = participantCatalog.get(toPid)?.filePath ?? extGraphNode?.filePath;
+      const matchingCaller =
+        prUnit && extFilePath
+          ? (prUnit.blastRadius ?? []).find(
+              (c) => !c.inPr && normalizePath(c.filePath) === normalizePath(extFilePath) && isCallerBroken(c),
+            ) ??
+            (prUnit.blastRadius ?? []).find(
+              (c) => !c.inPr && normalizePath(c.filePath) === normalizePath(extFilePath),
+            )
+          : undefined;
+      const broken = matchingCaller ? isCallerBroken(matchingCaller) : Boolean(edge.diagnosticCode);
+      const diagCode = broken ? (matchingCaller ? getCallerDiagnosticCode(matchingCaller) : edge.diagnosticCode) : undefined;
+      const exactLine =
+        matchingCaller && matchingCaller.line > 0
+          ? matchingCaller.line
+          : extGraphNode?.line && extGraphNode.line > 0
+            ? extGraphNode.line
+            : undefined;
       pushCandidate({
         fromId: toPid, // external caller calls PR unit
         toId: fromPid,
         label: broken
-          ? `${edge.label || 'call'} · ${edge.diagnosticCode}`
+          ? `${edge.label || 'call'} · ${diagCode ?? 'TS Error'}`
           : `imports ${edge.label || 'symbol'}`,
+        detail: matchingCaller?.compilerMessage || matchingCaller?.snippet || undefined,
         kind: broken ? 'broken' : 'call',
-        filePath: participantCatalog.get(toPid)?.filePath,
-        diagnosticCode: edge.diagnosticCode,
+        filePath: extFilePath,
+        line: exactLine,
+        diagnosticCode: diagCode,
         priority: broken ? 910 : 560,
         phase: broken ? 4 : 3,
       });
@@ -1697,9 +1910,7 @@ function detectChangedSignatureSymbol(unit: AngularUnit): string | undefined {
       let deletedSigName: string | undefined;
       let addedSigName: string | undefined;
       for (const line of hunk.lines) {
-        const match = line.content.match(
-          /^\s*(?:export\s+)?(?:async\s+)?(?:function\s+)?(public\s+|private\s+|protected\s+)?([a-zA-Z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/,
-        );
+        const match = line.content.match(SIG_DECL_RE);
         if (!match?.[2] || /^(?:if|for|while|switch|catch|constructor|return)$/.test(match[2])) {
           continue;
         }
@@ -1828,7 +2039,7 @@ function buildBeforeAfterDiff(
 
   const findingsByUnitId = new Map<string, Finding[]>();
   for (const finding of allFindings) {
-    if (finding.shadow) continue;
+    if (isExcludedFinding(finding)) continue;
     const list = findingsByUnitId.get(finding.unitId) ?? [];
     list.push(finding);
     findingsByUnitId.set(finding.unitId, list);
@@ -1877,12 +2088,9 @@ function buildBeforeAfterDiff(
           ? 'removed'
           : 'modified';
 
-    const astCount =
-      unit.findingCounts.ast > 0
-        ? unit.findingCounts.ast
-        : unitFindings.filter((f) => f.category === 'ast' || f.category === 'security').length;
-    const dupCount = unit.findingCounts.duplicate;
-    const findingCount = Math.max(unitFindings.length, unit.findingCounts.total);
+    const astCount = unitFindings.filter((f) => f.category === 'ast' || f.category === 'security').length;
+    const dupCount = unitFindings.filter((f) => f.category === 'duplicate').length;
+    const findingCount = unitFindings.length;
     const criticalCount = unitFindings.filter(
       (f) => f.severity === 'critical' || f.severity === 'high',
     ).length;
@@ -1968,20 +2176,23 @@ function buildBeforeAfterDiff(
               ? 4
               : 5;
 
+    const prItem: ArchifyBeforeAfterItemWithLine = {
+      id: `ba-unit-${unit.id}`,
+      label: unit.name,
+      sublabel: buildShortSublabel(primaryFilePath, unit.featureCluster),
+      status,
+      chapter,
+      filePath: primaryFilePath,
+      ...(graphNode?.line && graphNode.line > 0 ? { line: graphNode.line } : {}),
+      unitId: unit.id,
+      beforeSummary,
+      afterSummary,
+      deltaLines: { added: unit.totalAdditions, removed: unit.totalDeletions },
+      findingCount,
+    };
+
     candidates.push({
-      item: {
-        id: `ba-unit-${unit.id}`,
-        label: unit.name,
-        sublabel: buildShortSublabel(primaryFilePath, unit.featureCluster),
-        status,
-        chapter,
-        filePath: primaryFilePath,
-        unitId: unit.id,
-        beforeSummary,
-        afterSummary,
-        deltaLines: { added: unit.totalAdditions, removed: unit.totalDeletions },
-        findingCount,
-      },
+      item: prItem,
       priority,
       groupOrder,
     });
@@ -1995,6 +2206,7 @@ function buildBeforeAfterDiff(
     brokenKeys: Set<string>;
     totalRefs: number;
     bestLine?: number;
+    bestLineIsBroken: boolean;
     bestDiagCode?: string;
     sampleSymbol?: string;
   }
@@ -2006,7 +2218,7 @@ function buildBeforeAfterDiff(
       const norm = normalizePath(caller.filePath);
       if (!norm) continue;
       const broken = isCallerBroken(caller);
-      const diagCode = getCallerDiagnosticCode(caller);
+      const diagCode = broken ? getCallerDiagnosticCode(caller) : undefined;
       const sym = extractCalledMethodFromCaller(caller, unit.name) ?? getCallerSymbol(caller);
 
       let agg = externalAggMap.get(norm);
@@ -2017,6 +2229,7 @@ function buildBeforeAfterDiff(
           sublabel: buildShortSublabel(norm),
           brokenKeys: new Set<string>(),
           totalRefs: 0,
+          bestLineIsBroken: false,
         };
         externalAggMap.set(norm, agg);
       }
@@ -2025,11 +2238,16 @@ function buildBeforeAfterDiff(
       if (broken) {
         agg.brokenKeys.add(`${caller.line}:${diagCode ?? 'BROKEN'}`);
         if (!agg.bestDiagCode && diagCode) agg.bestDiagCode = diagCode;
-        if (caller.line > 0 && (agg.bestLine === undefined || caller.line < agg.bestLine)) {
+      }
+      if (caller.line > 0) {
+        if (
+          agg.bestLine === undefined ||
+          (broken && !agg.bestLineIsBroken) ||
+          (broken === agg.bestLineIsBroken && caller.line < agg.bestLine)
+        ) {
           agg.bestLine = caller.line;
+          agg.bestLineIsBroken = broken;
         }
-      } else if (agg.bestLine === undefined && caller.line > 0) {
-        agg.bestLine = caller.line;
       }
       if (sym && (!agg.sampleSymbol || broken)) {
         agg.sampleSymbol = sym;
@@ -2056,57 +2274,53 @@ function buildBeforeAfterDiff(
       brokenKeys,
       totalRefs: 1,
       bestLine: node.line,
-      bestDiagCode: matchingEdge?.diagnosticCode,
+      bestLineIsBroken: node.compilerErrorCount > 0,
+      bestDiagCode: node.compilerErrorCount > 0 ? matchingEdge?.diagnosticCode : undefined,
       sampleSymbol: node.sampleSymbol ?? matchingEdge?.label,
     });
   }
 
+  // ONLY tag external callers with actual compilerBroken === true as 'broken-external' (never clean callers!)
   const externalCandidates: CandidateBeforeAfter[] = [];
   for (const agg of externalAggMap.values()) {
     const brokenCount = agg.brokenKeys.size;
-    const isBroken = brokenCount > 0 || Boolean(agg.bestDiagCode);
+    const isBroken = brokenCount > 0;
+    if (!isBroken) continue;
+
     const diagText = agg.bestDiagCode ?? 'TS Error';
     const lineSuffix = agg.bestLine ? ` tại dòng ${agg.bestLine}` : '';
     const extraSuffix = brokenCount > 1 ? ` (+${brokenCount - 1} lỗi)` : '';
 
-    const beforeSummary = isBroken
-      ? 'Caller ngoài PR compile bình thường'
-      : 'Caller ngoài PR tham chiếu ổn định';
-    const afterSummary = isBroken
-      ? `Vỡ compile ${diagText}${lineSuffix}${extraSuffix}`
-      : `Ảnh hưởng blast radius${agg.sampleSymbol ? ` (${agg.sampleSymbol})` : ''}${lineSuffix}`;
+    const beforeSummary = 'Caller ngoài PR compile bình thường';
+    const afterSummary = `Vỡ compile ${diagText}${lineSuffix}${extraSuffix}`;
+
+    const extItem: ArchifyBeforeAfterItemWithLine = {
+      id: `ba-ext-${makeSlug(agg.filePath, 32)}-${shortPathHash(agg.filePath)}`,
+      label: agg.label,
+      sublabel: agg.sublabel,
+      status: 'broken-external',
+      chapter: 'external',
+      filePath: agg.filePath,
+      ...(agg.bestLine !== undefined && agg.bestLine > 0 ? { line: agg.bestLine } : {}),
+      beforeSummary,
+      afterSummary,
+      deltaLines: { added: 0, removed: 0 },
+      findingCount: brokenCount,
+      isExternal: true,
+    };
 
     externalCandidates.push({
-      item: {
-        id: `ba-ext-${makeSlug(agg.filePath, 40)}`,
-        label: agg.label,
-        sublabel: agg.sublabel,
-        status: 'broken-external',
-        chapter: 'external',
-        filePath: agg.filePath,
-        beforeSummary,
-        afterSummary,
-        deltaLines: { added: 0, removed: 0 },
-        findingCount: brokenCount,
-        isExternal: true,
-      },
-      priority: isBroken ? 920 + brokenCount * 45 : 320 + agg.totalRefs * 15,
+      item: extItem,
+      priority: 920 + brokenCount * 45,
       groupOrder: 2,
     });
   }
 
-  // Keep all compile-broken external callers + up to 4 non-broken affected callers so PR units stay well represented
   externalCandidates.sort(
     (a, b) => b.priority - a.priority || a.item.label.localeCompare(b.item.label),
   );
-  let nonBrokenExternalAdded = 0;
   for (const extCand of externalCandidates) {
-    if (extCand.item.findingCount > 0) {
-      candidates.push(extCand);
-    } else if (nonBrokenExternalAdded < 4) {
-      nonBrokenExternalAdded++;
-      candidates.push(extCand);
-    }
+    candidates.push(extCand);
   }
 
   // 3. Pick top 24 highest-signal items, then sort cleanly by narrative group
@@ -2131,15 +2345,18 @@ function buildBeforeAfterDiff(
   const items = selected.map((s) => s.item);
 
   const circularItemCount = items.filter((i) => i.status === 'circular').length;
+  const baGraphStats = graph.stats as ArchitectureGraph['stats'] & {
+    circularCycleCount?: number;
+  };
+  const baCircularCount =
+    baGraphStats.circularCycleCount ?? graph.stats.circularEdgeCount;
   const summary = {
     added: items.filter((i) => i.status === 'added').length,
     modified: items.filter((i) => i.status === 'modified').length,
     removed: items.filter((i) => i.status === 'removed').length,
     brokenExternal: items.filter((i) => i.status === 'broken-external').length,
     circularPairs:
-      graph.stats.circularEdgeCount > 0
-        ? graph.stats.circularEdgeCount
-        : Math.ceil(circularItemCount / 2),
+      baCircularCount > 0 ? baCircularCount : Math.ceil(circularItemCount / 2),
   };
 
   const mermaid = buildBeforeAfterMermaid(items);
@@ -2227,6 +2444,13 @@ export function exportArchifyStandaloneHtml(
       --svg-card-ext-fill: #1c131c;
       --svg-pill-fill: #1d2130;
       --svg-pill-err-fill: #2d1320;
+      --svg-pill-amber-fill: #2b2112;
+      --svg-rose-fg: #fb7185;
+      --svg-amber-fg: #fbbf24;
+      --svg-purple-fg: #c084fc;
+      --svg-cyan-fg: #22d3ee;
+      --svg-emerald-fg: #34d399;
+      --svg-sky-fg: #38bdf8;
       --svg-edge-import: rgba(148, 163, 184, 0.42);
       --svg-lifeline: rgba(148, 163, 184, 0.25);
       --scrollbar-thumb: rgba(255, 255, 255, 0.14);
@@ -2264,6 +2488,13 @@ export function exportArchifyStandaloneHtml(
       --svg-card-ext-fill: #fff5f7;
       --svg-pill-fill: #eef1f8;
       --svg-pill-err-fill: #ffe4e6;
+      --svg-pill-amber-fill: #fef3c7;
+      --svg-rose-fg: #be123c;
+      --svg-amber-fg: #b45309;
+      --svg-purple-fg: #7e22ce;
+      --svg-cyan-fg: #0e7490;
+      --svg-emerald-fg: #047857;
+      --svg-sky-fg: #0369a1;
       --svg-edge-import: rgba(71, 85, 105, 0.36);
       --svg-lifeline: rgba(100, 116, 139, 0.28);
       --scrollbar-thumb: rgba(15, 23, 42, 0.16);
@@ -3143,6 +3374,11 @@ export function exportArchifyStandaloneHtml(
           return;
         }
 
+        var hasInspector = Boolean(state.tracedNodeId && nodes.some(function (n) { return n.id === state.tracedNodeId; }));
+        // Toggle inspector layout classes BEFORE measuring viewport.clientWidth so Fit zoom never overflows!
+        stage.classList.toggle('has-inspector', hasInspector);
+        inspector.classList.toggle('open', hasInspector);
+
         var PAD_X = 24, PAD_Y = 20, LANE_W = 248, LANE_GAP = 56, HDR_H = 42, LPAD_X = 12, LPAD_TOP = 12, LPAD_BOT = 18, NW = 224, NH = 74, NGAP = 14;
         var grouped = {};
         LANE_ORDER.forEach(function (l) { grouped[l] = []; });
@@ -3152,10 +3388,12 @@ export function exportArchifyStandaloneHtml(
         var maxInLane = 0;
         activeLanes.forEach(function (l) {
           grouped[l].sort(function (a, b) {
+            var rA = RISK_ORDER[a.riskTier] !== undefined ? RISK_ORDER[a.riskTier] : 4;
+            var rB = RISK_ORDER[b.riskTier] !== undefined ? RISK_ORDER[b.riskTier] : 4;
             return (b.compilerErrorCount - a.compilerErrorCount) ||
               (Number(b.hasCircular) - Number(a.hasCircular)) ||
               (Number(b.hasBlastRadius) - Number(a.hasBlastRadius)) ||
-              ((RISK_ORDER[a.riskTier] || 4) - (RISK_ORDER[b.riskTier] || 4)) ||
+              (rA - rB) ||
               (b.riskScore - a.riskScore) ||
               a.label.localeCompare(b.label);
           });
@@ -3177,6 +3415,10 @@ export function exportArchifyStandaloneHtml(
         var extCardFill = cssVar('--svg-card-ext-fill');
         var pillFill = cssVar('--svg-pill-fill');
         var pillErrFill = cssVar('--svg-pill-err-fill');
+        var pillAmberFill = cssVar('--svg-pill-amber-fill') || pillFill;
+        var roseFg = cssVar('--svg-rose-fg') || '#fb7185';
+        var amberFg = cssVar('--svg-amber-fg') || '#fbbf24';
+        var purpleFg = cssVar('--svg-purple-fg') || '#c084fc';
         var importStroke = cssVar('--svg-edge-import');
 
         var svg = svgEl('svg', {
@@ -3188,7 +3430,7 @@ export function exportArchifyStandaloneHtml(
         });
 
         if (state.zoom === 'fit') {
-          var availW = Math.max(320, viewport.clientWidth - 20);
+          var availW = Math.max(280, viewport.clientWidth - 20);
           var scale = Math.min(1, availW / totalW);
           svg.style.width = Math.round(totalW * scale) + 'px';
           svg.style.height = Math.round(totalH * scale) + 'px';
@@ -3203,8 +3445,9 @@ export function exportArchifyStandaloneHtml(
         [
           { id: 'arrow-import', color: importStroke },
           { id: 'arrow-blast', color: '#f43f5e' },
+          { id: 'arrow-blast-clean', color: '#f59e0b' },
           { id: 'arrow-circ', color: '#f43f5e' },
-          { id: 'arrow-cross', color: '#c084fc' }
+          { id: 'arrow-cross', color: purpleFg }
         ].forEach(function (mk) {
           var marker = svgEl('marker', { id: mk.id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' });
           marker.appendChild(svgEl('path', { d: 'M 0 1.5 L 8.5 5 L 0 8.5 z', fill: mk.color }));
@@ -3212,9 +3455,13 @@ export function exportArchifyStandaloneHtml(
         });
         svg.appendChild(defs);
 
-        // Background click clears trace
+        // Background click clears trace (ignore drag-pan releases!)
         var bgRect = svgEl('rect', { x: 0, y: 0, width: totalW, height: totalH, fill: 'transparent' });
         bgRect.addEventListener('click', function () {
+          if (viewport.dataset.panMoved === '1') {
+            viewport.dataset.panMoved = '0';
+            return;
+          }
           if (state.tracedNodeId) { state.tracedNodeId = null; renderArchitecture(); }
         });
         svg.appendChild(bgRect);
@@ -3247,16 +3494,10 @@ export function exportArchifyStandaloneHtml(
         var pillsLayer = svgEl('g');
         var pairCounts = {};
         var pairSeen = {};
-        var gutterTotals = {};
-        var gutterSeen = {};
+        var gutterBucketsByTarget = new Map();
         edges.forEach(function (e) {
           var k = [e.source, e.target].sort().join('|');
           pairCounts[k] = (pairCounts[k] || 0) + 1;
-          var sp = posMap.get(e.source);
-          var tp = posMap.get(e.target);
-          if (sp && tp && e.kind === 'blast-radius' && Math.abs(tp.laneIndex - sp.laneIndex) > 1) {
-            gutterTotals[e.target] = (gutterTotals[e.target] || 0) + 1;
-          }
         });
 
         var sortedEdges = edges.slice().sort(function (a, b) {
@@ -3297,10 +3538,25 @@ export function exportArchifyStandaloneHtml(
 
           var d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) + ' C ' + cx1.toFixed(1) + ' ' + cy1.toFixed(1) + ', ' + cx2.toFixed(1) + ' ' + cy2.toFixed(1) + ', ' + x2.toFixed(1) + ' ' + y2.toFixed(1);
           var isTraced = !trace || trace.edgeIds.has(edge.id);
-          var stroke = edge.kind === 'circular' || edge.kind === 'blast-radius' ? '#f43f5e' : edge.kind === 'cross-feature' ? '#c084fc' : importStroke;
-          var sw = edge.kind === 'circular' ? 2.4 : edge.kind === 'blast-radius' ? 2 : edge.kind === 'cross-feature' ? 1.8 : 1.35;
+          var isBrokenBlast = edge.kind === 'blast-radius' && Boolean(edge.diagnosticCode);
+          var stroke = edge.kind === 'circular' || isBrokenBlast
+            ? '#f43f5e'
+            : edge.kind === 'blast-radius'
+              ? '#f59e0b'
+              : edge.kind === 'cross-feature'
+                ? purpleFg
+                : importStroke;
+          var sw = edge.kind === 'circular' ? 2.4 : isBrokenBlast ? 2.1 : edge.kind === 'blast-radius' ? 1.85 : edge.kind === 'cross-feature' ? 1.8 : 1.35;
           var dash = edge.kind === 'blast-radius' ? '6 4' : edge.kind === 'cross-feature' ? '4 3' : undefined;
-          var markerEnd = edge.kind === 'circular' ? 'url(#arrow-circ)' : edge.kind === 'blast-radius' ? 'url(#arrow-blast)' : edge.kind === 'cross-feature' ? 'url(#arrow-cross)' : 'url(#arrow-import)';
+          var markerEnd = edge.kind === 'circular'
+            ? 'url(#arrow-circ)'
+            : isBrokenBlast
+              ? 'url(#arrow-blast)'
+              : edge.kind === 'blast-radius'
+                ? 'url(#arrow-blast-clean)'
+                : edge.kind === 'cross-feature'
+                  ? 'url(#arrow-cross)'
+                  : 'url(#arrow-import)';
           var op = isTraced ? (edge.kind === 'import' ? 0.72 : 0.94) : 0.09;
 
           edgesLayer.appendChild(svgEl('path', {
@@ -3317,30 +3573,59 @@ export function exportArchifyStandaloneHtml(
 
           var pillText = null;
           if (edge.kind === 'circular') pillText = 'Circular ↻';
-          else if (edge.kind === 'blast-radius') pillText = edge.diagnosticCode || (edge.label ? trunc(edge.label, 14) : null);
+          else if (edge.kind === 'blast-radius') pillText = edge.diagnosticCode || (edge.label ? trunc(edge.label, 9) : null);
           else if (edge.kind === 'cross-feature' && (state.archFilter === 'cross-feature' || (trace && trace.edgeIds.has(edge.id)))) pillText = 'Import chéo';
 
           if (pillText) {
-            var spansMulti = Math.abs(tgt.laneIndex - src.laneIndex) > 1;
-            var t = edge.kind === 'blast-radius' && spansMulti ? 0.91 : 0.5;
-            var mt = 1 - t;
-            var bx = mt*mt*mt*x1 + 3*mt*mt*t*cx1 + 3*mt*t*t*cx2 + t*t*t*x2;
-            var by = mt*mt*mt*y1 + 3*mt*mt*t*cy1 + 3*mt*t*t*cy2 + t*t*t*y2;
-            var lx = edge.kind === 'blast-radius' && spansMulti ? x2 - 34 : bx;
-            var gutterShift = 0;
-            if (edge.kind === 'blast-radius' && spansMulti && (gutterTotals[edge.target] || 1) > 1) {
-              var gIdx = gutterSeen[edge.target] || 0;
-              gutterSeen[edge.target] = gIdx + 1;
-              gutterShift = (gIdx - (gutterTotals[edge.target] - 1) / 2) * 21;
+            var isGutter = edge.kind === 'blast-radius' && src.laneIndex < tgt.laneIndex;
+            if (isGutter) {
+              if (!gutterBucketsByTarget.has(edge.target)) gutterBucketsByTarget.set(edge.target, new Map());
+              var tMap = gutterBucketsByTarget.get(edge.target);
+              var bKey = pillText;
+              var curB = tMap.get(bKey);
+              if (curB) {
+                curB.count += 1;
+                curB.isBroken = curB.isBroken || isBrokenBlast;
+                curB.anyTraced = curB.anyTraced || isTraced;
+              } else {
+                tMap.set(bKey, { text: pillText, count: 1, isBroken: isBrokenBlast, anyTraced: isTraced });
+              }
+            } else {
+              var t = 0.5;
+              var mt = 1 - t;
+              var bx = mt*mt*mt*x1 + 3*mt*mt*t*cx1 + 3*mt*t*t*cx2 + t*t*t*x2;
+              var by = mt*mt*mt*y1 + 3*mt*mt*t*cy1 + 3*mt*t*t*cy2 + t*t*t*y2;
+              var pw = Math.max(46, pillText.length * 6.0 + 12);
+              var pg = svgEl('g', { opacity: isTraced ? 0.96 : 0.1 });
+              var isErrPill = edge.kind === 'circular' || isBrokenBlast;
+              var isAmberPill = edge.kind === 'blast-radius' && !isBrokenBlast;
+              pg.appendChild(svgEl('rect', { x: bx - pw / 2, y: by - 9, width: pw, height: 18, rx: 9, fill: isErrPill ? pillErrFill : isAmberPill ? pillAmberFill : pillFill }));
+              pg.appendChild(svgEl('text', { x: bx, y: by + 3.5, fill: isErrPill ? roseFg : isAmberPill ? amberFg : purpleFg, 'font-size': 10, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'var(--font-mono)' }, pillText));
+              pillsLayer.appendChild(pg);
             }
-            var ly = by + gutterShift;
-            var pw = Math.max(46, pillText.length * 6.2 + 12);
-            var pg = svgEl('g', { opacity: isTraced ? 0.96 : 0.1 });
-            var isErrPill = edge.kind === 'circular' || (edge.kind === 'blast-radius' && edge.diagnosticCode);
-            pg.appendChild(svgEl('rect', { x: lx - pw / 2, y: ly - 9, width: pw, height: 18, rx: 9, fill: isErrPill ? pillErrFill : pillFill }));
-            pg.appendChild(svgEl('text', { x: lx, y: ly + 3.5, fill: isErrPill ? '#fb7185' : '#c084fc', 'font-size': 10, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'var(--font-mono)' }, pillText));
-            pillsLayer.appendChild(pg);
           }
+        });
+
+        // Render deduplicated gutter pills cleanly inside the 80px left gutter of each target card
+        gutterBucketsByTarget.forEach(function (tMap, targetId) {
+          var tgtPos = posMap.get(targetId);
+          if (!tgtPos) return;
+          var list = Array.from(tMap.values());
+          list.sort(function (a, b) {
+            return (Number(b.anyTraced) - Number(a.anyTraced)) || (Number(b.isBroken) - Number(a.isBroken)) || a.text.localeCompare(b.text);
+          });
+          var baseCenterY = tgtPos.y + NH / 2;
+          list.forEach(function (b, idx) {
+            var disp = b.count > 1 ? (trunc(b.text, 7) + ' ×' + b.count) : trunc(b.text, 9);
+            var pw = Math.min(68, Math.max(44, disp.length * 5.6 + 12));
+            var lx = tgtPos.x - pw / 2 - 10;
+            var shift = list.length > 1 ? (idx - (list.length - 1) / 2) * 20 : 0;
+            var ly = baseCenterY + shift;
+            var pg = svgEl('g', { opacity: b.anyTraced ? 0.96 : 0.12 });
+            pg.appendChild(svgEl('rect', { x: lx - pw / 2, y: ly - 9, width: pw, height: 18, rx: 9, fill: b.isBroken ? pillErrFill : pillAmberFill }));
+            pg.appendChild(svgEl('text', { x: lx, y: ly + 3.5, fill: b.isBroken ? roseFg : amberFg, 'font-size': 9.5, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'var(--font-mono)' }, disp));
+            pillsLayer.appendChild(pg);
+          });
         });
         svg.appendChild(edgesLayer);
 
@@ -3376,13 +3661,13 @@ export function exportArchifyStandaloneHtml(
           g.appendChild(svgEl('text', { x: pos.x + 12, y: pos.y + 22, fill: textPrimary, 'font-size': 12.2, 'font-weight': 700, 'font-family': 'var(--font-sans)' }, trunc(n.label, 25)));
           g.appendChild(svgEl('text', { x: pos.x + 12, y: pos.y + 38, fill: textSecondary, 'font-size': 10.5, 'font-family': 'var(--font-mono)' }, trunc(n.sublabel || n.filePath, 28)));
 
-          // Compact tonal badges
+          // Compact tonal badges (WCAG AA compliant in both Dark & Light Mode)
           var badges = [];
-          if (n.compilerErrorCount > 0) badges.push({ t: 'TS ×' + n.compilerErrorCount, bg: 'rgba(244,63,94,0.2)', fg: '#fb7185' });
-          if (n.hasCircular) badges.push({ t: 'Circular ↻', bg: 'rgba(244,63,94,0.18)', fg: '#fb7185' });
-          if (n.findingCount > 0 && !n.isExternal) badges.push({ t: n.findingCount + ' lỗi', bg: n.criticalCount > 0 ? 'rgba(244,63,94,0.18)' : 'rgba(245,158,11,0.18)', fg: n.criticalCount > 0 ? '#fb7185' : '#f59e0b' });
-          if (n.isExternal) badges.push({ t: n.line ? 'Blast · L' + n.line : 'Blast', bg: 'rgba(244,63,94,0.18)', fg: '#fb7185' });
-          else if (n.hasBlastRadius) badges.push({ t: 'Blast', bg: 'rgba(245,158,11,0.18)', fg: '#f59e0b' });
+          if (n.compilerErrorCount > 0) badges.push({ t: 'TS ×' + n.compilerErrorCount, bg: 'rgba(244,63,94,0.18)', fg: roseFg });
+          if (n.hasCircular) badges.push({ t: 'Circular ↻', bg: 'rgba(244,63,94,0.16)', fg: roseFg });
+          if (n.findingCount > 0 && !n.isExternal) badges.push({ t: n.findingCount + ' lỗi', bg: n.criticalCount > 0 ? 'rgba(244,63,94,0.16)' : 'rgba(245,158,11,0.16)', fg: n.criticalCount > 0 ? roseFg : amberFg });
+          if (n.isExternal) badges.push({ t: n.line ? 'Blast · L' + n.line : 'Blast', bg: n.compilerErrorCount > 0 ? 'rgba(244,63,94,0.16)' : 'rgba(245,158,11,0.16)', fg: n.compilerErrorCount > 0 ? roseFg : amberFg });
+          else if (n.hasBlastRadius) badges.push({ t: 'Blast', bg: 'rgba(245,158,11,0.16)', fg: amberFg });
 
           var bx = pos.x + 12;
           badges.slice(0, 3).forEach(function (b) {
@@ -3412,8 +3697,22 @@ export function exportArchifyStandaloneHtml(
           var upstream = [];
           var downstream = [];
           edges.forEach(function (e) {
-            if (e.target === sel.id && nodeMap.has(e.source)) upstream.push({ node: nodeMap.get(e.source), edge: e });
-            if (e.source === sel.id && nodeMap.has(e.target)) downstream.push({ node: nodeMap.get(e.target), edge: e });
+            if (e.target === sel.id && nodeMap.has(e.source)) {
+              if (!upstream.some(function (x) { return x.node.id === e.source && x.edge.id === e.id; })) {
+                upstream.push({ node: nodeMap.get(e.source), edge: e });
+              }
+              if (e.bidirectional && !downstream.some(function (x) { return x.node.id === e.source && x.edge.id === e.id; })) {
+                downstream.push({ node: nodeMap.get(e.source), edge: e });
+              }
+            }
+            if (e.source === sel.id && nodeMap.has(e.target)) {
+              if (!downstream.some(function (x) { return x.node.id === e.target && x.edge.id === e.id; })) {
+                downstream.push({ node: nodeMap.get(e.target), edge: e });
+              }
+              if (e.bidirectional && !upstream.some(function (x) { return x.node.id === e.target && x.edge.id === e.id; })) {
+                upstream.push({ node: nodeMap.get(e.target), edge: e });
+              }
+            }
           });
 
           var renderRelList = function (items) {
@@ -3503,7 +3802,10 @@ export function exportArchifyStandaloneHtml(
         var TOP_Y = 20;
         var HDR_H = 56;
         var ROW_H = 50;
-        var totalW = Math.max(580, PAD_X * 2 + participants.length * COL_W + Math.max(0, participants.length - 1) * COL_GAP);
+        var lastParticipantId = participants.length > 0 ? participants[participants.length - 1].id : null;
+        var hasRightSelfCall = Boolean(lastParticipantId && steps.some(function (s) { return s.fromId === lastParticipantId && s.toId === lastParticipantId; }));
+        var extraRightPad = hasRightSelfCall ? 150 : 0;
+        var totalW = Math.max(580, PAD_X * 2 + participants.length * COL_W + Math.max(0, participants.length - 1) * COL_GAP + extraRightPad);
         var totalH = Math.max(240, TOP_Y + HDR_H + 34 + Math.max(1, steps.length) * ROW_H + 30);
 
         var textPrimary = cssVar('--text-primary');
@@ -3512,6 +3814,15 @@ export function exportArchifyStandaloneHtml(
         var pillFill = cssVar('--svg-pill-fill');
         var pillErrFill = cssVar('--svg-pill-err-fill');
         var lifelineStroke = cssVar('--svg-lifeline');
+        var roseFg = cssVar('--svg-rose-fg') || '#fb7185';
+        var roleTextMap = {
+          route: cssVar('--svg-amber-fg') || '#f59e0b',
+          ui: cssVar('--svg-emerald-fg') || '#10b981',
+          service: cssVar('--svg-purple-fg') || '#8b5cf6',
+          state: cssVar('--svg-cyan-fg') || '#06b6d4',
+          api: cssVar('--svg-sky-fg') || '#0ea5e9',
+          external: roseFg
+        };
 
         var svg = svgEl('svg', {
           id: 'active-svg-sequence',
@@ -3571,7 +3882,7 @@ export function exportArchifyStandaloneHtml(
           }
           pg.appendChild(svgEl('rect', { x: x, y: TOP_Y, width: COL_W, height: HDR_H, rx: 12, fill: cardFill }));
           pg.appendChild(svgEl('rect', { x: x + 10, y: TOP_Y + 8, width: 52, height: 15, rx: 6, fill: rm.bg }));
-          pg.appendChild(svgEl('text', { x: x + 36, y: TOP_Y + 18.5, fill: rm.accent, 'font-size': 9.5, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'var(--font-sans)' }, rm.label.toUpperCase()));
+          pg.appendChild(svgEl('text', { x: x + 36, y: TOP_Y + 18.5, fill: roleTextMap[p.role] || rm.accent, 'font-size': 9.5, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'var(--font-sans)' }, rm.label.toUpperCase()));
           pg.appendChild(svgEl('text', { x: x + 10, y: TOP_Y + 37, fill: textPrimary, 'font-size': 11.5, 'font-weight': 700, 'font-family': 'var(--font-sans)' }, trunc(p.label, 20)));
           pg.appendChild(svgEl('text', { x: x + 10, y: TOP_Y + 50, fill: textSecondary, 'font-size': 9.8, 'font-family': 'var(--font-mono)' }, trunc(p.sublabel, 23)));
           svg.appendChild(pg);
@@ -3620,11 +3931,13 @@ export function exportArchifyStandaloneHtml(
           }
 
           var midX = x1 === x2 ? x1 + 62 : (x1 + x2) / 2;
-          var pillTxt = '#' + step.order + ' ' + trunc(step.label, 34);
-          var pw = Math.max(76, pillTxt.length * 6.1 + 16);
+          var spanPx = x1 === x2 ? 155 : Math.max(150, Math.abs(x2 - x1) - 18);
+          var maxChars = Math.max(16, Math.min(34, Math.floor((spanPx - 20) / 6.1)));
+          var pillTxt = '#' + step.order + ' ' + trunc(step.label, maxChars);
+          var pw = Math.min(spanPx, Math.max(76, pillTxt.length * 6.1 + 16));
           var isErr = step.kind === 'broken' || step.kind === 'circular';
           sg.appendChild(svgEl('rect', { x: midX - pw / 2, y: y - 22, width: pw, height: 19, rx: 9.5, fill: isErr ? pillErrFill : pillFill }));
-          sg.appendChild(svgEl('text', { x: midX, y: y - 9, fill: isErr ? '#fb7185' : textPrimary, 'font-size': 10.5, 'font-weight': 650, 'text-anchor': 'middle', 'font-family': 'var(--font-mono)' }, pillTxt));
+          sg.appendChild(svgEl('text', { x: midX, y: y - 9, fill: isErr ? roseFg : textPrimary, 'font-size': 10.5, 'font-weight': 650, 'text-anchor': 'middle', 'font-family': 'var(--font-mono)' }, pillTxt));
 
           svg.appendChild(sg);
         });
@@ -3715,6 +4028,14 @@ export function exportArchifyStandaloneHtml(
         var textSecondary = cssVar('--text-secondary');
         var cardFill = cssVar('--svg-card-fill');
         var extCardFill = cssVar('--svg-card-ext-fill');
+        var roseFgBa = cssVar('--svg-rose-fg') || '#fb7185';
+        var baColorMap = {
+          'broken-external': roseFgBa,
+          'circular': roseFgBa,
+          'modified': cssVar('--svg-amber-fg') || '#f59e0b',
+          'added': cssVar('--svg-emerald-fg') || '#10b981',
+          'removed': textSecondary
+        };
 
         var svg = svgEl('svg', { id: 'active-svg-before-after', viewBox: '0 0 ' + W + ' ' + H, width: W, height: H, xmlns: SVG_NS });
         svg.appendChild(svgEl('text', { x: LEFT_X + 6, y: 30, fill: textSecondary, 'font-size': 12, 'font-weight': 700, 'font-family': 'var(--font-sans)' }, 'TRƯỚC PR (BASELINE)'));
@@ -3732,14 +4053,14 @@ export function exportArchifyStandaloneHtml(
           svg.appendChild(svgEl('rect', { x: RIGHT_X, y: y, width: COL_W, height: 42, rx: 10, fill: isErr ? extCardFill : cardFill }));
           svg.appendChild(svgEl('rect', { x: RIGHT_X, y: y + 6, width: 4, height: 30, rx: 2, fill: sm.color }));
           svg.appendChild(svgEl('text', { x: RIGHT_X + 12, y: y + 17, fill: textPrimary, 'font-size': 11.5, 'font-weight': 700, 'font-family': 'var(--font-sans)' }, trunc(it.label, 38)));
-          svg.appendChild(svgEl('text', { x: RIGHT_X + 12, y: y + 33, fill: isErr ? '#fb7185' : textSecondary, 'font-size': 10.2, 'font-family': 'var(--font-sans)' }, trunc(it.afterSummary, 48)));
+          svg.appendChild(svgEl('text', { x: RIGHT_X + 12, y: y + 33, fill: isErr ? roseFgBa : textSecondary, 'font-size': 10.2, 'font-family': 'var(--font-sans)' }, trunc(it.afterSummary, 48)));
 
           var mx1 = LEFT_X + COL_W + 8, mx2 = RIGHT_X - 8, cy = y + 21;
           svg.appendChild(svgEl('line', { x1: mx1, y1: cy, x2: mx2, y2: cy, stroke: sm.color, 'stroke-width': 1.8, 'stroke-dasharray': isErr ? '5 3' : undefined }));
           var bw = Math.max(66, sm.label.length * 6.5 + 14);
           var cx = (mx1 + mx2) / 2;
           svg.appendChild(svgEl('rect', { x: cx - bw / 2, y: cy - 9, width: bw, height: 18, rx: 9, fill: cssVar('--svg-pill-fill') }));
-          svg.appendChild(svgEl('text', { x: cx, y: cy + 3.5, fill: sm.color, 'font-size': 9.8, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'var(--font-sans)' }, sm.label));
+          svg.appendChild(svgEl('text', { x: cx, y: cy + 3.5, fill: baColorMap[it.status] || sm.color, 'font-size': 9.8, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'var(--font-sans)' }, sm.label));
         });
 
         svgVp.innerHTML = '';
@@ -3878,34 +4199,54 @@ export function exportArchifyStandaloneHtml(
           ev.preventDefault();
           searchInput.focus();
         } else if (ev.key === 'Escape') {
-          if (state.tracedNodeId) { state.tracedNodeId = null; renderArchitecture(); }
-          if (state.seqSelectedParticipantId || state.seqSelectedStepId) {
-            state.seqSelectedParticipantId = null; state.seqSelectedStepId = null; renderSequence();
-          }
           if (document.activeElement === searchInput) {
             searchInput.blur();
+            return;
+          }
+          var valDrawer = document.getElementById('validation-drawer');
+          if (valDrawer && valDrawer.classList.contains('open')) {
+            valDrawer.classList.remove('open');
+            return;
+          }
+          if (state.tab === 'architecture' && state.tracedNodeId) {
+            state.tracedNodeId = null;
+            renderArchitecture();
+          } else if (state.tab === 'sequence' && (state.seqSelectedParticipantId || state.seqSelectedStepId)) {
+            state.seqSelectedParticipantId = null;
+            state.seqSelectedStepId = null;
+            renderSequence();
           }
         }
       });
 
-      // Drag-to-pan on SVG viewports
+      // Drag-to-pan on SVG viewports (tracks pan.moved so drag release never clears Trace)
       ['arch-viewport', 'seq-viewport', 'ba-svg-viewport'].forEach(function (vpId) {
         var el = document.getElementById(vpId);
-        var pan = { active: false, sx: 0, sy: 0, sl: 0, st: 0 };
+        var pan = { active: false, sx: 0, sy: 0, sl: 0, st: 0, moved: false };
         el.addEventListener('mousedown', function (ev) {
           if (ev.button !== 0 || ev.target.closest('.svg-node, .svg-seq-step')) return;
-          pan.active = true; pan.sx = ev.clientX; pan.sy = ev.clientY; pan.sl = el.scrollLeft; pan.st = el.scrollTop;
+          pan.active = true; pan.moved = false; pan.sx = ev.clientX; pan.sy = ev.clientY; pan.sl = el.scrollLeft; pan.st = el.scrollTop;
+          el.dataset.panMoved = '0';
           el.classList.add('panning');
         });
         window.addEventListener('mousemove', function (ev) {
           if (!pan.active) return;
-          el.scrollLeft = pan.sl - (ev.clientX - pan.sx);
-          el.scrollTop = pan.st - (ev.clientY - pan.sy);
+          var dx = ev.clientX - pan.sx;
+          var dy = ev.clientY - pan.sy;
+          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+            pan.moved = true;
+            el.dataset.panMoved = '1';
+          }
+          el.scrollLeft = pan.sl - dx;
+          el.scrollTop = pan.st - dy;
         });
         window.addEventListener('mouseup', function () {
           if (!pan.active) return;
           pan.active = false;
           el.classList.remove('panning');
+          if (pan.moved) {
+            setTimeout(function () { el.dataset.panMoved = '0'; }, 0);
+          }
         });
       });
 
@@ -3965,9 +4306,12 @@ export function exportArchifyStandaloneHtml(
 
         var fontSans = cssVar('--font-sans') || 'sans-serif';
         var fontMono = cssVar('--font-mono') || 'monospace';
-        var serialized = new XMLSerializer().serializeToString(clone)
-          .replace(/var\\(--font-sans\\)/g, fontSans)
-          .replace(/var\\(--font-mono\\)/g, fontMono);
+        clone.querySelectorAll('[font-family]').forEach(function (el) {
+          var ff = el.getAttribute('font-family') || '';
+          if (ff.indexOf('var(--font-sans)') !== -1) el.setAttribute('font-family', ff.replace(/var\\(--font-sans\\)/g, fontSans));
+          if (ff.indexOf('var(--font-mono)') !== -1) el.setAttribute('font-family', ff.replace(/var\\(--font-mono\\)/g, fontMono));
+        });
+        var serialized = new XMLSerializer().serializeToString(clone);
 
         var blob = new Blob(['<?xml version="1.0" encoding="UTF-8"?>\\n' + serialized], { type: 'image/svg+xml;charset=utf-8' });
         var url = URL.createObjectURL(blob);
@@ -3981,8 +4325,11 @@ export function exportArchifyStandaloneHtml(
         showToast('Đã tải xuống SVG (' + state.tab + ')!');
       });
 
+      var resizeTimer = null;
       window.addEventListener('resize', function () {
-        if (state.tab === 'architecture' && state.zoom === 'fit') renderArchitecture();
+        if (state.tab !== 'architecture' || state.zoom !== 'fit') return;
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(function () { renderArchitecture(); }, 100);
       });
 
       applyTheme(state.theme);

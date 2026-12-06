@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
-import fsSync from 'node:fs';
+import fsSync, { constants as fsConstants } from 'node:fs';
 import type {
   AngularUnit,
   Finding,
+  ParsedFileDiff,
   ReviewRun,
   VisualDiffEntry,
   VisualDiffRegion,
@@ -10,8 +11,10 @@ import type {
   VisualRegressionRequest,
 } from '@prism/shared';
 import pixelmatch from 'pixelmatch';
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { PNG } from 'pngjs';
+import { ensureWritableTmpDir } from './playwright-runner.js';
+import { generatePrTestPlan } from './pr-test-planner.js';
 
 // ============================================================================
 // Pixel-Level Visual Regression Diff Engine (Headless Chromium + pngjs + pixelmatch)
@@ -57,7 +60,9 @@ function detectChromiumExecutable(): string {
 
   for (const candidate of [...envCandidates, ...CHROME_CANDIDATE_PATHS]) {
     try {
-      if (fsSync.existsSync(candidate) && fsSync.statSync(candidate).isFile()) {
+      const accessMode = process.platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK;
+      fsSync.accessSync(candidate, accessMode);
+      if (fsSync.statSync(candidate).isFile()) {
         return candidate;
       }
     } catch {
@@ -99,13 +104,36 @@ function normalizeViewport(reqViewport?: { width: number; height: number }): {
   return { width, height };
 }
 
-function isValidHttpUrl(raw?: string): raw is string {
-  if (!raw || raw.trim().length === 0) return false;
+function normalizeHttpUrl(raw?: string): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+
+  let candidate = trimmed;
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate);
+  if (!hasExplicitScheme) {
+    if (/^(?:javascript|data|file|mailto|blob|ftp|ws|wss):/i.test(candidate)) {
+      return null;
+    }
+    if (
+      /^(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*|\[[0-9a-fA-F:]+\])(?::\d{1,5})?(?:\/[^\s]*)?$/.test(
+        candidate,
+      )
+    ) {
+      candidate = `http://${candidate}`;
+    } else {
+      return null;
+    }
+  }
+
   try {
-    const parsed = new URL(raw.trim());
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname) return null;
+    return parsed.toString().replace(/\/+$/, '');
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -116,7 +144,8 @@ async function isUrlReachable(rawUrl: string): Promise<boolean> {
       redirect: 'follow',
       signal: AbortSignal.timeout(3500),
     });
-    return res.status < 599;
+    await res.body?.cancel().catch(() => {});
+    return res.status >= 200 && res.status < 400;
   } catch {
     return false;
   }
@@ -484,7 +513,7 @@ function computePixelDiffEntry(params: {
     totalPixels > 0 ? Number(((diffPixels / totalPixels) * 100).toFixed(2)) : 0;
 
   const status: VisualDiffEntry['status'] =
-    diffPercent < 0.05 ? 'identical' : diffPercent < 3.5 ? 'minor-shift' : 'regression-alert';
+    diffPixels === 0 ? 'identical' : diffPercent < 3.5 ? 'minor-shift' : 'regression-alert';
 
   const changedRegions =
     diffPixels > 0 ? extractChangedRegions(beforePng, afterPng, diffPng, width, height) : [];
@@ -529,6 +558,9 @@ interface ExtractedUiSurface {
   fields: Array<{ label: string; value: string }>;
   testIds: string[];
   hexColors: string[];
+  bgHex?: string;
+  textHex?: string;
+  borderHex?: string;
   usesDesignTokens: boolean;
   hasInnerHtml: boolean;
   isTableView: boolean;
@@ -619,6 +651,20 @@ function extractSurfaceFromLines(
     if (!hexColors.includes(hex)) hexColors.push(hex);
   }
 
+  // Extract property-specific CSS colors instead of guessing from hexColors[0..2]
+  const bgHexMatch = styleJoined.match(
+    /(?:background-color|background)\s*:\s*[^;{}\n]*?(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3})\b/i,
+  );
+  const textHexMatch = styleJoined.match(
+    /(?<![a-z-])color\s*:\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3})\b/i,
+  );
+  const borderHexMatch = styleJoined.match(
+    /border(?:-(?:top|right|bottom|left))?(?:-color)?\s*:\s*[^;{}\n]*?(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3})\b/i,
+  );
+  const bgHex = bgHexMatch?.[1]?.toLowerCase();
+  const textHex = textHexMatch?.[1]?.toLowerCase();
+  const borderHex = borderHexMatch?.[1]?.toLowerCase();
+
   const usesDesignTokens = /var\(--[a-z0-9-]+\)/i.test(styleJoined);
   const hasInnerHtml = /\[innerHTML\]|dangerouslySetInnerHTML/i.test(htmlJoined);
   const isTableView =
@@ -634,6 +680,9 @@ function extractSurfaceFromLines(
     fields,
     testIds,
     hexColors,
+    bgHex,
+    textHex,
+    borderHex,
     usesDesignTokens,
     hasInnerHtml,
     isTableView,
@@ -660,6 +709,53 @@ function sampleValueForExpression(expr: string): string {
   return 'Active';
 }
 
+function reconstructBeforeLines(file: ParsedFileDiff): string[] {
+  if (file.status === 'added') return [];
+  const maybeOldContent = (file as ParsedFileDiff & { oldContent?: string }).oldContent;
+  if (typeof maybeOldContent === 'string' && maybeOldContent.length > 0) {
+    return maybeOldContent.split(/\r?\n/);
+  }
+  if (typeof file.newContent === 'string' && file.newContent.length > 0) {
+    const reconstructed = file.newContent.split(/\r?\n/);
+    if (file.hunks.length === 0) return reconstructed;
+    const sortedHunks = [...file.hunks].sort((a, b) => b.newStart - a.newStart);
+    for (const hunk of sortedHunks) {
+      const startIdx = Math.max(0, hunk.newStart - 1);
+      const newSpan = hunk.lines.filter((l) => l.type !== 'del').length;
+      const oldReplacement = hunk.lines
+        .filter((l) => l.type !== 'add')
+        .map((l) => l.content);
+      reconstructed.splice(startIdx, newSpan, ...oldReplacement);
+    }
+    return reconstructed;
+  }
+  const fallback: string[] = [];
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.type === 'context' || line.type === 'del') {
+        fallback.push(line.content);
+      }
+    }
+  }
+  return fallback;
+}
+
+function reconstructAfterLines(file: ParsedFileDiff): string[] {
+  if (file.status === 'deleted') return [];
+  if (typeof file.newContent === 'string' && file.newContent.length > 0) {
+    return file.newContent.split(/\r?\n/);
+  }
+  const fallback: string[] = [];
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.type === 'context' || line.type === 'add') {
+        fallback.push(line.content);
+      }
+    }
+  }
+  return fallback;
+}
+
 function extractBeforeAndAfterSurfaces(unit: AngularUnit): {
   before: ExtractedUiSurface;
   after: ExtractedUiSurface;
@@ -684,41 +780,23 @@ function extractBeforeAndAfterSurfaces(unit: AngularUnit): {
   for (const file of htmlFiles) {
     for (const hunk of file.hunks) {
       for (const line of hunk.lines) {
-        if (line.type === 'context') {
-          beforeHtmlLines.push(line.content);
-          afterHtmlLines.push(line.content);
-        } else if (line.type === 'del') {
-          beforeHtmlLines.push(line.content);
-          deletedLines++;
-        } else if (line.type === 'add') {
-          afterHtmlLines.push(line.content);
-          addedLines++;
-        }
+        if (line.type === 'del') deletedLines++;
+        else if (line.type === 'add') addedLines++;
       }
     }
-    if (file.hunks.length === 0 && file.newContent) {
-      afterHtmlLines.push(...file.newContent.split(/\r?\n/));
-    }
+    beforeHtmlLines.push(...reconstructBeforeLines(file));
+    afterHtmlLines.push(...reconstructAfterLines(file));
   }
 
   for (const file of styleFiles) {
     for (const hunk of file.hunks) {
       for (const line of hunk.lines) {
-        if (line.type === 'context') {
-          beforeStyleLines.push(line.content);
-          afterStyleLines.push(line.content);
-        } else if (line.type === 'del') {
-          beforeStyleLines.push(line.content);
-          deletedLines++;
-        } else if (line.type === 'add') {
-          afterStyleLines.push(line.content);
-          addedLines++;
-        }
+        if (line.type === 'del') deletedLines++;
+        else if (line.type === 'add') addedLines++;
       }
     }
-    if (file.hunks.length === 0 && file.newContent) {
-      afterStyleLines.push(...file.newContent.split(/\r?\n/));
-    }
+    beforeStyleLines.push(...reconstructBeforeLines(file));
+    afterStyleLines.push(...reconstructAfterLines(file));
   }
 
   const isBrandNewUnit =
@@ -792,43 +870,44 @@ function buildSandboxHtml(params: {
         danger: '#e11d48',
       };
 
-  // Apply real hardcoded hex overrides extracted from the PR stylesheet in the matching variant,
-  // while keeping typography, muted labels, and sub-cards crisp and legible in both dark & light themes.
-  const hasHardcodedHex = surface.hexColors.length > 0;
-  const surfaceCardBg = hasHardcodedHex ? surface.hexColors[0] : palette.cardBg;
-  const bgLum = hasHardcodedHex ? parseHexLuminance(surfaceCardBg) : null;
+  // Apply property-specific hardcoded hex overrides extracted from the PR stylesheet
+  // (only when the stylesheet explicitly sets background/color/border-color),
+  // while keeping typography and contrast legible in both dark & light themes.
+  const hasHardcodedBg = Boolean(surface.bgHex);
+  const surfaceCardBg = surface.bgHex ?? palette.cardBg;
+  const bgLum = parseHexLuminance(surfaceCardBg);
   const cardIsDark = bgLum !== null ? bgLum < 0.45 : isDark;
-  const candidateTextHex = hasHardcodedHex && surface.hexColors.length > 1 ? surface.hexColors[1] : null;
+  const candidateTextHex = surface.textHex ?? null;
   const candidateTextLum = candidateTextHex ? parseHexLuminance(candidateTextHex) : null;
   const hasGoodTextContrast =
     candidateTextHex !== null &&
     bgLum !== null &&
     candidateTextLum !== null &&
     Math.abs(candidateTextLum - bgLum) >= 0.35;
-  const surfaceCardText = hasHardcodedHex
-    ? hasGoodTextContrast
-      ? candidateTextHex
-      : cardIsDark
+  const surfaceCardText = hasGoodTextContrast
+    ? candidateTextHex
+    : hasHardcodedBg
+      ? cardIsDark
         ? '#f1f5f9'
         : '#0f172a'
-    : palette.text;
-  const surfaceCardMuted = hasHardcodedHex
+      : palette.text;
+  const surfaceCardMuted = hasHardcodedBg
     ? cardIsDark
       ? '#94a3b8'
       : '#475569'
     : palette.muted;
   const surfaceCardBorder =
-    hasHardcodedHex &&
-    surface.hexColors.length > 2 &&
-    surface.hexColors[2].toLowerCase() !== surfaceCardBg.toLowerCase()
-      ? surface.hexColors[2]
-      : hasHardcodedHex
+    surface.borderHex && surface.borderHex.toLowerCase() !== surfaceCardBg.toLowerCase()
+      ? surface.borderHex
+      : hasHardcodedBg
         ? cardIsDark
           ? '#334155'
           : '#cbd5e1'
         : palette.border;
   const surfaceCardSubtleBg = cardIsDark ? 'rgba(255,255,255,0.045)' : 'rgba(15,23,42,0.03)';
   const surfaceCardChipBg = cardIsDark ? 'rgba(255,255,255,0.07)' : 'rgba(15,23,42,0.05)';
+  const hasHardcodedHex = Boolean(surface.bgHex || surface.textHex || surface.borderHex);
+  const primaryHardcodedHex = surface.bgHex ?? surface.textHex ?? surface.borderHex ?? surface.hexColors[0];
 
   const clusterLabel = (unit.featureCluster || 'workspace').trim();
   const navActiveLabel =
@@ -849,8 +928,8 @@ function buildSandboxHtml(params: {
   const columns =
     surface.tableColumns.length > 0
       ? surface.tableColumns
-      : otherSurface.tableColumns.length > 0 && variant === 'before' && !isBrandNewUnit
-        ? otherSurface.tableColumns.slice(0, Math.max(2, otherSurface.tableColumns.length - 1))
+      : otherSurface.tableColumns.length > 0 && !isBrandNewUnit
+        ? otherSurface.tableColumns
         : ['Name', 'Owner', 'Status', 'Value'];
 
   const sampleRows = [
@@ -860,21 +939,12 @@ function buildSandboxHtml(params: {
     ['Phạm Đức Anh', 'Mekong Retail', 'Starter', '96.000.000 ₫'],
   ];
 
+  // Keep identical neutral fallbacks across Before/After so unchanged templates yield 0% pixel diff
   const primaryButtons =
-    surface.buttons.length > 0
-      ? surface.buttons
-      : variant === 'before'
-        ? ['Continue']
-        : ['Confirm & Save'];
+    surface.buttons.length > 0 ? surface.buttons : ['Submit'];
 
   const badges =
-    surface.badges.length > 0
-      ? surface.badges
-      : variant === 'before'
-        ? ['Baseline v1']
-        : unit.riskTier === 'critical' || unit.riskTier === 'high'
-          ? ['PR Updated', `${unit.riskTier.toUpperCase()} Risk`]
-          : ['PR Updated'];
+    surface.badges.length > 0 ? surface.badges : ['PR Sandbox'];
 
   const fields =
     surface.fields.length > 0
@@ -896,8 +966,8 @@ function buildSandboxHtml(params: {
     }
     const tokenLabel = surface.usesDesignTokens
       ? 'CSS Design Tokens'
-      : hasHardcodedHex
-        ? `Custom Palette (${surface.hexColors[0]})`
+      : hasHardcodedHex && primaryHardcodedHex
+        ? `Custom Palette (${primaryHardcodedHex})`
         : 'Theme Inherited';
     return `<span class="meta-chip">${escapeHtml(tokenLabel)}</span><span class="meta-chip">${escapeHtml(routePath)}</span>`;
   };
@@ -952,12 +1022,12 @@ function buildSandboxHtml(params: {
         <div class="component-shell" style="background:${escapeHtml(surfaceCardBg)};color:${escapeHtml(surfaceCardText)};border-color:${escapeHtml(surfaceCardBorder)};">
           <div class="comp-header">
             <div>
-              <div class="eyebrow" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(clusterLabel.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
+              <div class="eyebrow" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(clusterLabel.toUpperCase())} · COMPONENT VIEW</div>
               <h1 class="comp-title" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(titleText)}</h1>
             </div>
             <div class="pill-row">
               ${badges.map((b) => `<span class="pill accent-pill">${escapeHtml(b)}</span>`).join('')}
-              ${hasHardcodedHex ? `<span class="pill warn-pill">Hardcoded ${escapeHtml(surface.hexColors[0])}</span>` : ''}
+              ${hasHardcodedHex && primaryHardcodedHex ? `<span class="pill warn-pill">Hardcoded ${escapeHtml(primaryHardcodedHex)}</span>` : ''}
             </div>
           </div>
           <div class="table-wrap" style="border-color:${escapeHtml(surfaceCardBorder)};">
@@ -984,7 +1054,7 @@ function buildSandboxHtml(params: {
           <div class="component-shell" style="background:${escapeHtml(surfaceCardBg)};color:${escapeHtml(surfaceCardText)};border-color:${escapeHtml(surfaceCardBorder)};">
             <div class="comp-header">
               <div>
-                <div class="eyebrow" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(clusterLabel.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
+                <div class="eyebrow" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(clusterLabel.toUpperCase())} · COMPONENT VIEW</div>
                 <h1 class="comp-title" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(titleText)}</h1>
               </div>
               <div class="pill-row">
@@ -1016,11 +1086,7 @@ function buildSandboxHtml(params: {
             <div class="aside-row"><span>Token Mode</span><strong>${surface.usesDesignTokens ? 'CSS Tokens' : hasHardcodedHex ? 'Hardcoded Hex' : 'Inherited'}</strong></div>
             <div class="aside-row"><span>Test Anchors</span><strong>${surface.testIds.length}</strong></div>
             <div class="aside-row"><span>Controls</span><strong>${primaryButtons.length}</strong></div>
-            ${
-              variant === 'after' && unitFindings.length > 0
-                ? `<div class="finding-callout">${unitFindings.length} review finding(s) in unit</div>`
-                : `<div class="aside-row"><span>Diff State</span><strong>${variant === 'before' ? 'Baseline' : 'PR Head'}</strong></div>`
-            }
+            <div class="aside-row"><span>Fields</span><strong>${fields.length}</strong></div>
           </aside>
         </div>
       `;
@@ -1031,12 +1097,12 @@ function buildSandboxHtml(params: {
       <div class="component-shell" style="background:${escapeHtml(surfaceCardBg)};color:${escapeHtml(surfaceCardText)};border-color:${escapeHtml(surfaceCardBorder)};">
         <div class="comp-header">
           <div>
-            <div class="eyebrow" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(clusterLabel.toUpperCase())} · ${variant === 'before' ? 'BEFORE PR' : 'AFTER PR'}</div>
+            <div class="eyebrow" style="color:${escapeHtml(surfaceCardMuted)};">${escapeHtml(clusterLabel.toUpperCase())} · COMPONENT VIEW</div>
             <h1 class="comp-title" style="color:${escapeHtml(surfaceCardText)};">${escapeHtml(titleText)}</h1>
           </div>
           <div class="pill-row">
             ${badges.map((b) => `<span class="pill accent-pill">${escapeHtml(b)}</span>`).join('')}
-            ${hasHardcodedHex ? `<span class="pill warn-pill">Hardcoded ${escapeHtml(surface.hexColors[0])}</span>` : ''}
+            ${hasHardcodedHex && primaryHardcodedHex ? `<span class="pill warn-pill">Hardcoded ${escapeHtml(primaryHardcodedHex)}</span>` : ''}
             ${surface.hasInnerHtml ? `<span class="pill danger-pill">[innerHTML]</span>` : ''}
           </div>
         </div>
@@ -1514,31 +1580,85 @@ function summarizeReport(entries: VisualDiffEntry[]): VisualRegressionReport['su
 // Main Exported Entrypoint
 // ============================================================================
 
+async function captureInFreshContext(
+  browser: Browser,
+  viewport: { width: number; height: number },
+  theme: 'dark' | 'light',
+  captureFn: (page: Page) => Promise<Buffer>,
+): Promise<Buffer> {
+  let context: BrowserContext | undefined;
+  let page: Page | undefined;
+  try {
+    context = await browser.newContext({
+      viewport,
+      deviceScaleFactor: 1,
+      colorScheme: theme,
+      reducedMotion: 'reduce',
+      ignoreHTTPSErrors: true,
+    });
+    page = await context.newPage();
+    return await captureFn(page);
+  } finally {
+    if (page) {
+      await page.close().catch(() => {});
+    }
+    if (context) {
+      await context.close().catch(() => {});
+    }
+  }
+}
+
 export async function runVisualRegressionDiff(
   run: ReviewRun,
   req?: VisualRegressionRequest,
-): Promise<VisualRegressionReport> {
+): Promise<VisualRegressionReport & { fallbackReason?: string }> {
   const viewport = normalizeViewport(req?.viewport);
   const theme: 'dark' | 'light' = req?.theme === 'light' ? 'light' : 'dark';
   const executablePath = detectChromiumExecutable();
 
-  const hasBothUrls = isValidHttpUrl(req?.baseUrl) && isValidHttpUrl(req?.headUrl);
+  const rawBaseUrl = req?.baseUrl?.trim();
+  const rawHeadUrl = req?.headUrl?.trim();
+  const normalizedBaseUrl = normalizeHttpUrl(rawBaseUrl);
+  const normalizedHeadUrl = normalizeHttpUrl(rawHeadUrl);
+  const userProvidedAnyUrl = Boolean(rawBaseUrl || rawHeadUrl);
+
   let useLiveMode = false;
-  if (hasBothUrls && req?.baseUrl && req?.headUrl) {
+  let fallbackReason: string | undefined;
+
+  if (normalizedBaseUrl && normalizedHeadUrl) {
     const [baseOk, headOk] = await Promise.all([
-      isUrlReachable(req.baseUrl.trim()),
-      isUrlReachable(req.headUrl.trim()),
+      isUrlReachable(normalizedBaseUrl),
+      isUrlReachable(normalizedHeadUrl),
     ]);
-    useLiveMode = baseOk && headOk;
+    if (baseOk && headOk) {
+      useLiveMode = true;
+    } else {
+      const unreachable: string[] = [];
+      if (!baseOk) unreachable.push(normalizedBaseUrl);
+      if (!headOk) unreachable.push(normalizedHeadUrl);
+      fallbackReason = `Không kết nối được ${unreachable.join(' và ')} — đang hiển thị PR Sandbox`;
+    }
+  } else if (userProvidedAnyUrl) {
+    if (!rawBaseUrl || !rawHeadUrl) {
+      fallbackReason =
+        'Cần nhập đủ cả Base URL và Head URL để so sánh Live Server — đang hiển thị PR Sandbox';
+    } else {
+      const invalid: string[] = [];
+      if (!normalizedBaseUrl) invalid.push(rawBaseUrl);
+      if (!normalizedHeadUrl) invalid.push(rawHeadUrl);
+      fallbackReason = `URL không hợp lệ (${invalid.join(', ')}) — đang hiển thị PR Sandbox`;
+    }
   }
 
   const entries: VisualDiffEntry[] = [];
   let browser: Browser | undefined;
 
   try {
+    const safeTmpDir = ensureWritableTmpDir();
     browser = await chromium.launch({
       executablePath,
       headless: true,
+      env: { ...process.env, TMPDIR: safeTmpDir },
       args: [
         '--no-sandbox',
         '--disable-setuid-sandbox',
@@ -1548,23 +1668,19 @@ export async function runVisualRegressionDiff(
       ],
     });
 
-    const context = await browser.newContext({
-      viewport,
-      deviceScaleFactor: 1,
-      colorScheme: theme,
-      reducedMotion: 'reduce',
-    });
-
-    const page = await context.newPage();
-
-    if (useLiveMode && req?.baseUrl && req?.headUrl) {
-      const baseUrl = req.baseUrl.trim();
-      const headUrl = req.headUrl.trim();
-
-      const candidateRoutes =
-        req.routes && req.routes.length > 0
-          ? req.routes.map(normalizeRoutePath)
-          : selectTargetUiUnits(run).map(inferRouteFromUnit);
+    if (useLiveMode && normalizedBaseUrl && normalizedHeadUrl) {
+      let candidateRoutes: string[];
+      if (req?.routes && req.routes.length > 0) {
+        candidateRoutes = req.routes.map(normalizeRoutePath);
+      } else {
+        const detectedFromPlan = generatePrTestPlan(run).detectedRoutes.map((r) =>
+          normalizeRoutePath(r.path),
+        );
+        candidateRoutes =
+          detectedFromPlan.length > 0
+            ? detectedFromPlan
+            : selectTargetUiUnits(run).map(inferRouteFromUnit);
+      }
 
       const routes = Array.from(
         new Set(candidateRoutes.length > 0 ? candidateRoutes : ['/']),
@@ -1572,11 +1688,15 @@ export async function runVisualRegressionDiff(
 
       for (let i = 0; i < routes.length; i++) {
         const routePath = routes[i];
-        const beforeUrl = joinBaseAndRoute(baseUrl, routePath);
-        const afterUrl = joinBaseAndRoute(headUrl, routePath);
+        const beforeUrl = joinBaseAndRoute(normalizedBaseUrl, routePath);
+        const afterUrl = joinBaseAndRoute(normalizedHeadUrl, routePath);
 
-        const beforeBuf = await capturePageUrl(page, beforeUrl);
-        const afterBuf = await capturePageUrl(page, afterUrl);
+        const beforeBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
+          capturePageUrl(page, beforeUrl),
+        );
+        const afterBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
+          capturePageUrl(page, afterUrl),
+        );
 
         entries.push(
           computePixelDiffEntry({
@@ -1595,8 +1715,8 @@ export async function runVisualRegressionDiff(
         runId: run.id,
         generatedAt: new Date().toISOString(),
         mode: 'live-url',
-        baseUrl,
-        headUrl,
+        baseUrl: normalizedBaseUrl,
+        headUrl: normalizedHeadUrl,
         entries,
         summary: summarizeReport(entries),
       };
@@ -1644,8 +1764,12 @@ export async function runVisualRegressionDiff(
         viewport,
         unitFindings: [],
       });
-      const beforeBuf = await captureHtmlContent(page, beforeHtml);
-      const afterBuf = await captureHtmlContent(page, afterHtml);
+      const beforeBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
+        captureHtmlContent(page, beforeHtml),
+      );
+      const afterBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
+        captureHtmlContent(page, afterHtml),
+      );
       entries.push(
         computePixelDiffEntry({
           id: `vdiff-sandbox-1-${crypto.randomUUID().slice(0, 8)}`,
@@ -1662,7 +1786,13 @@ export async function runVisualRegressionDiff(
         const routePath = inferRouteFromUnit(unit);
         const { before, after, isBrandNewUnit, primarySourceFile } =
           extractBeforeAndAfterSurfaces(unit);
-        const unitFindings = run.findings.filter((f) => f.unitId === unit.id);
+        const unitFindings = run.findings.filter(
+          (f) =>
+            f.unitId === unit.id &&
+            !f.shadow &&
+            f.decision !== 'dismissed' &&
+            f.decision !== 'false-positive',
+        );
 
         const beforeHtml = buildSandboxHtml({
           variant: 'before',
@@ -1687,8 +1817,12 @@ export async function runVisualRegressionDiff(
           unitFindings,
         });
 
-        const beforeBuf = await captureHtmlContent(page, beforeHtml);
-        const afterBuf = await captureHtmlContent(page, afterHtml);
+        const beforeBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
+          captureHtmlContent(page, beforeHtml),
+        );
+        const afterBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
+          captureHtmlContent(page, afterHtml),
+        );
 
         entries.push(
           computePixelDiffEntry({
@@ -1711,6 +1845,7 @@ export async function runVisualRegressionDiff(
       mode: 'chromium-sandbox',
       entries,
       summary: summarizeReport(entries),
+      ...(fallbackReason ? { fallbackReason } : {}),
     };
   } finally {
     if (browser) {

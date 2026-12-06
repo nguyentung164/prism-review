@@ -19,6 +19,7 @@ const DEFAULT_TIMEOUT_MS = 180_000;
 interface CodexJsonlParsed {
   inputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens: number;
   outputTokens: number;
   hasUsage: boolean;
   lastAgentMessage: string;
@@ -28,6 +29,7 @@ export function parseCodexJsonlEvents(stdout: string): CodexJsonlParsed {
   const result: CodexJsonlParsed = {
     inputTokens: 0,
     cacheReadTokens: 0,
+    cacheWriteTokens: 0,
     outputTokens: 0,
     hasUsage: false,
     lastAgentMessage: ''
@@ -59,11 +61,13 @@ export function parseCodexJsonlEvents(stdout: string): CodexJsonlParsed {
       if (ev.type === 'turn.completed' && ev.usage) {
         const rawIn = Math.max(0, Number(ev.usage.input_tokens ?? 0));
         const cachedIn = Math.max(0, Number(ev.usage.cached_input_tokens ?? 0));
+        const cacheWriteIn = Math.max(0, Number(ev.usage.cache_write_input_tokens ?? 0));
         const out = Math.max(0, Number(ev.usage.output_tokens ?? 0));
-        // Codex input_tokens includes cached_input_tokens; billable non-cached input = rawIn - cachedIn
-        const nonCachedIn = Math.max(0, rawIn - cachedIn);
+        // Codex input_tokens includes cached_input_tokens; billable non-cached input = rawIn - cachedIn - cacheWriteIn
+        const nonCachedIn = Math.max(0, rawIn - cachedIn - cacheWriteIn);
         result.inputTokens += nonCachedIn;
         result.cacheReadTokens += cachedIn;
+        result.cacheWriteTokens += cacheWriteIn;
         result.outputTokens += out;
         result.hasUsage = true;
       }
@@ -148,28 +152,47 @@ export async function runCodexStructured<T>(
       let settled = false;
       let killTimer: NodeJS.Timeout | undefined;
 
-      const cleanup = () => {
+      const cleanupWaiters = () => {
         clearTimeout(timeoutHandle);
-        if (killTimer) clearTimeout(killTimer);
         opts.signal?.removeEventListener('abort', onAbort);
       };
 
+      const clearKillTimer = () => {
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+      };
+
+      const isChildAlive = () => child.exitCode === null && child.signalCode === null;
+
       const terminateChild = () => {
-        if (!child.killed) {
+        if (!isChildAlive()) return;
+        try {
           child.kill('SIGTERM');
+        } catch {
+          // ignore if already exited
+        }
+        if (!killTimer) {
           killTimer = setTimeout(() => {
-            if (!child.killed) {
-              child.kill('SIGKILL');
+            killTimer = undefined;
+            if (isChildAlive()) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // ignore if already exited
+              }
             }
           }, 2_000);
+          killTimer.unref?.();
         }
       };
 
       const onAbort = () => {
         if (settled) return;
         settled = true;
+        cleanupWaiters();
         terminateChild();
-        cleanup();
         reject(new Error('Codex CLI execution aborted'));
       };
 
@@ -178,8 +201,8 @@ export async function runCodexStructured<T>(
       const timeoutHandle = setTimeout(() => {
         if (settled) return;
         settled = true;
+        cleanupWaiters();
         terminateChild();
-        cleanup();
         reject(
           new CliExecutionError(
             'codex-cli',
@@ -199,9 +222,10 @@ export async function runCodexStructured<T>(
       });
 
       child.on('error', (err) => {
+        clearKillTimer();
         if (settled) return;
         settled = true;
-        cleanup();
+        cleanupWaiters();
         reject(
           new CliExecutionError('codex-cli', `Failed to spawn codex CLI: ${err.message}`, {
             exitCode: null,
@@ -212,9 +236,10 @@ export async function runCodexStructured<T>(
       });
 
       child.on('close', (code) => {
+        clearKillTimer();
         if (settled) return;
         settled = true;
-        cleanup();
+        cleanupWaiters();
         resolve({ stdout: stdoutBuf, stderr: stderrBuf, exitCode: code });
       });
 
@@ -288,16 +313,17 @@ export async function runCodexStructured<T>(
           inputTokens: parsedJsonl.inputTokens,
           outputTokens: parsedJsonl.outputTokens,
           cacheReadTokens: parsedJsonl.cacheReadTokens,
+          ...(parsedJsonl.cacheWriteTokens > 0 ? { cacheWriteTokens: parsedJsonl.cacheWriteTokens } : {}),
           model: opts.model || 'codex-default',
           estimatedOnly: false
         }
       : reportedTotal
         ? {
-            inputTokens: Math.max(estInput, reportedTotal - estOutput),
-            outputTokens: Math.max(1, estOutput),
+            inputTokens: Math.max(0, reportedTotal - estOutput),
+            outputTokens: Math.max(1, Math.min(estOutput, reportedTotal)),
             cacheReadTokens: 0,
             model: opts.model || 'codex-default',
-            estimatedOnly: false
+            estimatedOnly: true
           }
         : {
             inputTokens: estInput,

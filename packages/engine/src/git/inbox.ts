@@ -41,15 +41,18 @@ async function safeExec(
 function parseGitHubSlugFromRemote(remoteUrl: string): string | undefined {
   const trimmed = remoteUrl.trim().replace(/\/+$/, '');
   if (!trimmed) return undefined;
-  // Supports git@github.com:owner/repo.git, ssh://git@github.com/owner/repo.git,
-  // https://github.com/owner/repo.git, and https://user@github.com/owner/repo
-  const match = trimmed.match(/github\.com[:/]([^/:]+\/[^/]+?)(?:\.git)?$/i);
-  return match?.[1];
+  // Supports github.com, GHES, and SSH host aliases:
+  // git@github.com:owner/repo.git, git@github-work:owner/repo.git,
+  // ssh://git@github.company.com/owner/repo.git, https://github.com/owner/repo.git
+  const ghMatch = trimmed.match(/github\.com[:/]([^/:]+\/[^/]+?)(?:\.git)?$/i);
+  if (ghMatch?.[1]) return ghMatch[1];
+  const genericMatch = trimmed.match(/[:/]([^/:@]+\/[^/:]+?)(?:\.git)?$/);
+  return genericMatch?.[1];
 }
 
 function parseGitHubSlugFromPrUrl(url?: string): string | undefined {
   if (!url) return undefined;
-  const match = url.match(/github\.com\/([^/]+\/[^/]+)\/pull\/\d+/i);
+  const match = url.match(/https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/\d+/i);
   return match?.[1];
 }
 
@@ -167,12 +170,22 @@ async function resolveLocalGitHubRepos(localRepoPaths: string[]): Promise<Matche
 
   const settled = await Promise.allSettled(
     uniquePaths.map(async (repoPath) => {
+      // Prefer `gh repo view` fallback for SSH host aliases and GHES remotes
       const res = await safeExec('git', ['config', '--get', 'remote.origin.url'], {
         cwd: repoPath,
         timeoutMs: 4_000,
       });
-      if (!res.ok) return null;
-      const slug = parseGitHubSlugFromRemote(res.stdout);
+      let slug = res.ok ? parseGitHubSlugFromRemote(res.stdout) : undefined;
+      if (!slug) {
+        const ghView = await safeExec(
+          'gh',
+          ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'],
+          { cwd: repoPath, timeoutMs: 4_000 },
+        );
+        if (ghView.ok && ghView.stdout.trim().includes('/')) {
+          slug = ghView.stdout.trim();
+        }
+      }
       if (!slug) return null;
       return {
         slug,
@@ -260,10 +273,12 @@ export async function fetchMultiPrInbox(localRepoPaths: string[] = []): Promise<
 
   const authRes = await safeExec('gh', ['auth', 'status'], { timeoutMs: GH_AUTH_TIMEOUT_MS });
   if (!authRes.ok) {
+    const authErr = authRes.stderr.trim() || authRes.stdout.trim();
     return {
       items: [],
       fetchedAt,
       ghAuthenticated: false,
+      ...(authErr ? { error: authErr } : {}),
     };
   }
 
@@ -319,6 +334,7 @@ export async function fetchMultiPrInbox(localRepoPaths: string[] = []): Promise<
   ]);
 
   const itemMap = new Map<string, InboxPrItem>();
+  const queryErrors: string[] = [];
 
   // 1. Insert review-requested items first (highest role priority)
   if (reviewReqSettled.status === 'fulfilled' && reviewReqSettled.value.ok) {
@@ -329,6 +345,12 @@ export async function fetchMultiPrInbox(localRepoPaths: string[] = []): Promise<
         itemMap.set(item.id, item);
       }
     }
+  } else {
+    const errText =
+      reviewReqSettled.status === 'fulfilled'
+        ? reviewReqSettled.value.stderr.trim() || reviewReqSettled.value.stdout.trim() || 'gh search review-requested failed'
+        : String(reviewReqSettled.reason ?? 'gh search review-requested rejected');
+    queryErrors.push(errText);
   }
 
   // 2. Insert authored items (never downgrading review-requested)
@@ -340,12 +362,29 @@ export async function fetchMultiPrInbox(localRepoPaths: string[] = []): Promise<
         itemMap.set(item.id, item);
       }
     }
+  } else {
+    const errText =
+      authoredSettled.status === 'fulfilled'
+        ? authoredSettled.value.stderr.trim() || authoredSettled.value.stdout.trim() || 'gh search authored failed'
+        : String(authoredSettled.reason ?? 'gh search authored rejected');
+    queryErrors.push(errText);
   }
 
   // 3. Merge richer metadata from local repo `gh pr list` into existing search items,
   //    or add new items with role 'local-repo'
   for (const settled of localRepoSettled) {
-    if (settled.status !== 'fulfilled' || !settled.value.res.ok) continue;
+    if (settled.status !== 'fulfilled') {
+      queryErrors.push(String(settled.reason ?? 'gh pr list rejected'));
+      continue;
+    }
+    if (!settled.value.res.ok) {
+      const errText =
+        settled.value.res.stderr.trim() ||
+        settled.value.res.stdout.trim() ||
+        `gh pr list failed for ${settled.value.repo.slug}`;
+      queryErrors.push(errText);
+      continue;
+    }
     const { repo, res } = settled.value;
     const rawItems = parseJsonArray<GhLocalPrRaw>(res.stdout);
     for (const raw of rawItems) {
@@ -390,9 +429,16 @@ export async function fetchMultiPrInbox(localRepoPaths: string[] = []): Promise<
     return timeB - timeA;
   });
 
+  const uniqueErrors = Array.from(new Set(queryErrors.filter(Boolean)));
+  const surfaceError =
+    uniqueErrors.length > 0 && (items.length === 0 || uniqueErrors.length >= 2)
+      ? uniqueErrors.slice(0, 2).join(' | ')
+      : undefined;
+
   return {
     items,
     fetchedAt: new Date().toISOString(),
     ghAuthenticated: true,
+    ...(surfaceError ? { error: surfaceError } : {}),
   };
 }

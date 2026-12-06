@@ -1,6 +1,7 @@
 import React from 'react';
-import { AlertTriangle, CheckCircle2, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, MinusCircle, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { MergeReadinessGate } from '@prism/shared';
+import type { MergeCheckVisualStatus, RichMergeReadinessCheck } from '../utils/format';
 
 interface MergeReadinessStripProps {
   gate: MergeReadinessGate;
@@ -40,36 +41,46 @@ export const MergeReadinessStrip: React.FC<MergeReadinessStripProps> = ({
 
       <div className="mt-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-4">
         {gate.checks.map((check) => {
-          const isBlockingFail = check.blocking && !check.passed;
-          const isWarn = !check.blocking && !check.passed;
-          const isInformative = check.passed && !check.blocking && check.detail.startsWith('Chưa');
+          const explicitStatus = (check as RichMergeReadinessCheck).status;
+          const status: MergeCheckVisualStatus =
+            explicitStatus ??
+            (check.blocking && !check.passed
+              ? 'fail'
+              : !check.blocking && !check.passed
+                ? 'warn'
+                : check.passed &&
+                    !check.blocking &&
+                    (check.detail.startsWith('Chưa') ||
+                      check.detail.startsWith('Không áp dụng') ||
+                      check.detail.startsWith('Lỗi chạy'))
+                  ? check.detail.startsWith('Lỗi chạy')
+                    ? 'warn'
+                    : 'neutral'
+                  : 'pass');
 
           return (
             <div
               key={check.id}
+              title={`${check.label}: ${check.detail}`}
               className={`flex items-start gap-2 rounded-lg px-2.5 py-1.5 text-[11px] ${
-                isBlockingFail
+                status === 'fail'
                   ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
-                  : isWarn
-                    ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
-                    : isInformative
+                  : status === 'warn'
+                    ? 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
+                    : status === 'neutral'
                       ? 'bg-[var(--bg-surface)]/85 text-[var(--text-secondary)]'
                       : 'bg-[var(--bg-surface)]/85 text-emerald-700 dark:text-emerald-300'
               }`}
             >
               <span className="mt-0.5 shrink-0">
-                {isBlockingFail ? (
+                {status === 'fail' ? (
                   <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
-                ) : isWarn ? (
+                ) : status === 'warn' ? (
                   <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                ) : status === 'neutral' ? (
+                  <MinusCircle className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                 ) : (
-                  <CheckCircle2
-                    className={`h-3.5 w-3.5 ${
-                      isInformative
-                        ? 'text-[var(--text-muted)]'
-                        : 'text-emerald-600 dark:text-emerald-400'
-                    }`}
-                  />
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                 )}
               </span>
               <div className="min-w-0 flex-1">

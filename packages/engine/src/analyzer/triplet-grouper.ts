@@ -151,40 +151,54 @@ function getComponentBasePath(filePath: string): string | null {
 }
 
 function inferFeatureCluster(filePath: string): string {
-  const norm = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const norm = filePath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  const dir = path.posix.dirname(norm);
+  // Root-level files (e.g. package-lock.json, angular.json, README.md) always group under 'root' (S1-C2-13)
+  if (dir === '.' || dir === '') return 'root';
 
-  const featMatch = norm.match(/(?:^|\/)features\/([^/]+)/i);
+  // Require trailing `/` after subfolder name so direct files inside core/shared/features/pages/modules
+  // never become individual filename clusters (S1-C2-13).
+  const featMatch = norm.match(/(?:^|\/)features\/([^/]+)\//i);
   if (featMatch?.[1]) return `features/${featMatch[1]}`;
+  if (/(?:^|\/)features\//i.test(norm)) return 'features';
 
-  const pagesMatch = norm.match(/(?:^|\/)pages\/([^/]+)/i);
+  const pagesMatch = norm.match(/(?:^|\/)pages\/([^/]+)\//i);
   if (pagesMatch?.[1]) return `pages/${pagesMatch[1]}`;
+  if (/(?:^|\/)pages\//i.test(norm)) return 'pages';
 
-  const modulesMatch = norm.match(/(?:^|\/)modules\/([^/]+)/i);
+  const modulesMatch = norm.match(/(?:^|\/)modules\/([^/]+)\//i);
   if (modulesMatch?.[1]) return `modules/${modulesMatch[1]}`;
+  if (/(?:^|\/)modules\//i.test(norm)) return 'modules';
 
-  const sharedMatch = norm.match(/(?:^|\/)shared\/([^/]+)/i);
+  const sharedMatch = norm.match(/(?:^|\/)shared\/([^/]+)\//i);
   if (sharedMatch?.[1]) return `shared/${sharedMatch[1]}`;
   if (/(^|\/)shared(\/|$)/i.test(norm)) return 'shared';
 
-  const coreMatch = norm.match(/(?:^|\/)core\/([^/]+)/i);
+  const coreMatch = norm.match(/(?:^|\/)core\/([^/]+)\//i);
   if (coreMatch?.[1]) return `core/${coreMatch[1]}`;
   if (/(^|\/)core(\/|$)/i.test(norm)) return 'core';
 
   if (/(^|\/)(i18n|locales)(\/|$)/i.test(norm)) return 'i18n';
 
-  const appSubMatch = norm.match(/(?:^|\/)src\/app\/([^/]+)/i);
+  const appSubMatch = norm.match(/(?:^|\/)src\/app\/([^/]+)\//i);
   if (appSubMatch?.[1] && !appSubMatch[1].includes('.')) {
     return appSubMatch[1];
   }
 
-  const dir = path.posix.dirname(norm);
-  if (dir === '.' || dir === '') return 'root';
   return dir.split('/').slice(0, 2).join('/');
 }
 
 function extractClassNameFromTs(content?: string): string | undefined {
   if (!content) return undefined;
-  const match = content.match(/export\s+class\s+([A-Za-z0-9_]+)/);
+  // Prefer the Angular-decorated class rather than an earlier helper class (S1-C2-21)
+  const decoratedMatch = content.match(
+    /@(?:Component|Injectable|Directive|Pipe|NgModule)\s*\([\s\S]*?\)\s*export\s+(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z0-9_$]+)/,
+  );
+  if (decoratedMatch?.[1]) return decoratedMatch[1];
+
+  const match = content.match(
+    /export\s+(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z0-9_$]+)/,
+  );
   return match?.[1];
 }
 
@@ -316,14 +330,21 @@ function computeRisk(
     reasons.push(`Khối lượng thay đổi đáng kể (+${totalAdditions}/-${totalDeletions} dòng)`);
   }
 
-  // Lower priority for pure i18n / config / spec / style-only units
-  const onlyLowRiskFiles = files.every(
-    (f) =>
-      f.role === 'spec' ||
-      f.role === 'i18n' ||
-      f.role === 'component-scss' ||
-      f.role === 'config',
-  );
+  // Lower priority for pure i18n / config / spec / style-only units,
+  // EXCEPT sensitive CI/CD, Dockerfile, package.json, or proxy config files (S1-C2-15)
+  const SENSITIVE_CONFIG_RE =
+    /(?:^|\/)(?:\.github\/workflows\/|dockerfile(?:\.|$)|package\.json$|proxy\.conf\.)/i;
+  const hasSensitiveConfig = files.some((f) => SENSITIVE_CONFIG_RE.test(f.path.replace(/\\/g, '/')));
+  const onlyLowRiskFiles =
+    !hasSensitiveConfig &&
+    riskySignals.length === 0 &&
+    files.every(
+      (f) =>
+        f.role === 'spec' ||
+        f.role === 'i18n' ||
+        f.role === 'component-scss' ||
+        f.role === 'config',
+    );
   if (onlyLowRiskFiles) {
     score = Math.min(score, totalChurn >= 150 ? 35 : 22);
     if (reasons.length === 0) {

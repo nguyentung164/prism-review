@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpenCheck,
@@ -49,6 +49,7 @@ interface RuleStudioModalProps {
   initialSampleCode?: string;
   onClose: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', title: string, description?: string) => void;
+  onAiUsageUpdated?: () => void;
 }
 
 const EXAMPLE_PROMPTS = [
@@ -118,13 +119,19 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   initialPrompt,
   initialSampleCode,
   onClose,
-  onNotify
+  onNotify,
+  onAiUsageUpdated
 }) => {
+  const normalizedRepoPath = repoPath.trim();
+  const hasRepo = normalizedRepoPath.length > 0 && normalizedRepoPath !== '.';
   const [tab, setTab] = useState<'compile' | 'rules' | 'suppressions'>('compile');
   const [rules, setRules] = useState<ReviewRule[]>(DEFAULT_REVIEW_RULES);
   const [suppressions, setSuppressions] = useState<FalsePositiveSuppression[]>([]);
   const [stats, setStats] = useState<Record<string, RulePrecisionStats>>({});
   const [loading, setLoading] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  const [reloadSeq, setReloadSeq] = useState(0);
+  const rulesMutationSeqRef = useRef(0);
 
   // Compiler & Rule Testbench state
   const [authorMode, setAuthorMode] = useState<'nl' | 'ast-grep'>('nl');
@@ -171,32 +178,33 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       const mustMatch = parseTestSamples(badSampleInput);
       const mustNotMatch = parseTestSamples(goodSampleInput);
 
+      const isPatternEngine =
+        base.engine === 'ast-regex' || base.engine === 'ast-grep';
+      const isStructureEngine = base.engine === 'structure';
+      const trimmedPattern = patternInput.trim();
+
       return {
         ...base,
         globs: globs.length > 0 ? globs : base.globs,
         excludeGlobs: excludeGlobs.length > 0 ? excludeGlobs : undefined,
         pattern:
-          base.engine === 'ast-regex' ||
-          base.engine === 'ast-grep' ||
-          base.pattern !== undefined
-            ? patternInput.trim() || undefined
-            : base.pattern,
+          isPatternEngine || (isStructureEngine && trimmedPattern.length > 0)
+            ? trimmedPattern || undefined
+            : undefined,
         astGrepLanguage:
           base.engine === 'ast-grep' ? astGrepLanguageInput : undefined,
         fixPattern:
           base.engine === 'ast-grep' ? fixPatternInput.trim() || undefined : undefined,
-        allowedPaths:
-          base.engine === 'structure'
-            ? allowedPaths.length > 0
-              ? allowedPaths
-              : undefined
-            : base.allowedPaths,
-        disallowedPaths:
-          base.engine === 'structure'
-            ? disallowedPaths.length > 0
-              ? disallowedPaths
-              : undefined
-            : base.disallowedPaths,
+        allowedPaths: isStructureEngine
+          ? allowedPaths.length > 0
+            ? allowedPaths
+            : undefined
+          : undefined,
+        disallowedPaths: isStructureEngine
+          ? disallowedPaths.length > 0
+            ? disallowedPaths
+            : undefined
+          : undefined,
         badExample: mustMatch[0] ?? base.badExample,
         goodExample: mustNotMatch[0] ?? base.goodExample,
         mustMatch: mustMatch.length > 0 ? mustMatch : undefined,
@@ -222,7 +230,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       setPrMatchesExpanded(false);
       try {
         const res = await apiClient.dryRunRule({
-          repoPath: repoPath || '.',
+          repoPath: hasRepo ? normalizedRepoPath : '',
           rule: targetRule,
           runId: activeRunId,
           mustMatch: mustMatch.length > 0 ? mustMatch : undefined,
@@ -239,7 +247,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
         setDryRunning(false);
       }
     },
-    [repoPath, activeRunId, onNotify]
+    [hasRepo, normalizedRepoPath, activeRunId, onNotify]
   );
 
   const loadRuleIntoEditor = useCallback(
@@ -291,19 +299,33 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    if (!hasRepo) {
+      setRules(DEFAULT_REVIEW_RULES);
+      setSuppressions([]);
+      setStats({});
+      setListError(null);
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     const load = async () => {
       setLoading(true);
+      setListError(null);
       try {
-        const res = await apiClient.listRules(repoPath || '.');
+        const res = await apiClient.listRules(normalizedRepoPath);
         if (!cancelled) {
           setRules(res.rules.length > 0 ? res.rules : DEFAULT_REVIEW_RULES);
           setSuppressions(res.suppressions ?? []);
           setStats(res.stats ?? {});
         }
-      } catch {
+      } catch (err) {
         if (!cancelled) {
-          setRules(DEFAULT_REVIEW_RULES);
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Không thể tải danh sách Rule từ Engine server';
+          setListError(msg);
+          setSuppressions([]);
           setStats({});
         }
       } finally {
@@ -314,10 +336,14 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, repoPath]);
+  }, [open, hasRepo, normalizedRepoPath, reloadSeq]);
 
   useEffect(() => {
-    if (!open || !repoPath) return;
+    if (!open || !hasRepo) {
+      setDiscoveredFiles([]);
+      setImportResultMsg(null);
+      return;
+    }
     let cancelled = false;
     setDiscoveredFiles([]);
     setImportResultMsg(null);
@@ -325,7 +351,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
     const discover = async () => {
       try {
-        const res = await apiClient.discoverRepoInstructions(repoPath);
+        const res = await apiClient.discoverRepoInstructions(normalizedRepoPath);
         if (!cancelled) {
           setDiscoveredFiles(res.files ?? []);
         }
@@ -337,7 +363,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, repoPath]);
+  }, [open, hasRepo, normalizedRepoPath]);
 
   const filteredRules = useMemo(() => {
     const q = ruleSearch.trim().toLowerCase();
@@ -357,11 +383,14 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     setCompiling(true);
     try {
       const res = await apiClient.compileRule({
-        repoPath: repoPath || '.',
+        repoPath: hasRepo ? normalizedRepoPath : '',
         naturalLanguage: naturalText.trim(),
         sampleCode: sampleCode.trim() || undefined,
         provider: compiler
       });
+      if (compiler !== 'heuristic') {
+        onAiUsageUpdated?.();
+      }
       loadRuleIntoEditor(res.rule, res.explanation || res.rule.description, false, true);
     } catch (err) {
       onNotify(
@@ -392,7 +421,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   };
 
   const handleSelectDraftEngine = (nextEngine: EditableEngineKind) => {
-    if (!draftRule || draftRule.engine === nextEngine) return;
+    if (!draftRule || draftRule.engine === nextEngine || draftRule.source === 'builtin') return;
     let nextLang = astGrepLanguageInput;
     if (nextEngine === 'ast-grep' && !draftRule.astGrepLanguage) {
       const lowerGlobs = globsInput.toLowerCase();
@@ -402,10 +431,26 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       else nextLang = 'typescript';
       setAstGrepLanguageInput(nextLang);
     }
+    // Strip stale fields from previous engine type
+    if (nextEngine !== 'ast-grep' && nextEngine !== 'ast-regex') {
+      setPatternInput('');
+    }
+    if (nextEngine !== 'ast-grep') {
+      setFixPatternInput('');
+    }
+    if (nextEngine !== 'structure') {
+      setAllowedPathsInput('');
+      setDisallowedPathsInput('');
+    }
     setDraftRule({
       ...draftRule,
       engine: nextEngine,
-      astGrepLanguage: nextEngine === 'ast-grep' ? nextLang : undefined
+      pattern:
+        nextEngine === 'ast-grep' || nextEngine === 'ast-regex' ? draftRule.pattern : undefined,
+      astGrepLanguage: nextEngine === 'ast-grep' ? nextLang : undefined,
+      fixPattern: nextEngine === 'ast-grep' ? draftRule.fixPattern : undefined,
+      allowedPaths: nextEngine === 'structure' ? draftRule.allowedPaths : undefined,
+      disallowedPaths: nextEngine === 'structure' ? draftRule.disallowedPaths : undefined
     });
     setDryRunResult(null);
   };
@@ -441,22 +486,26 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   };
 
   const handleImportRepoRules = async () => {
-    if (importingRepoRules) return;
+    if (importingRepoRules || !hasRepo) return;
     setImportingRepoRules(true);
     setImportResultMsg(null);
+    const seq = ++rulesMutationSeqRef.current;
     try {
-      const targetRepo = repoPath || '.';
       const res = await apiClient.importRepoRules({
-        repoPath: targetRepo,
+        repoPath: normalizedRepoPath,
         save: true
       });
+      onAiUsageUpdated?.();
       try {
-        const listRes = await apiClient.listRules(targetRepo);
-        setRules(listRes.rules.length > 0 ? listRes.rules : DEFAULT_REVIEW_RULES);
-        setSuppressions(listRes.suppressions ?? []);
-        setStats(listRes.stats ?? {});
+        const listRes = await apiClient.listRules(normalizedRepoPath);
+        if (seq === rulesMutationSeqRef.current) {
+          setRules(listRes.rules.length > 0 ? listRes.rules : DEFAULT_REVIEW_RULES);
+          setSuppressions(listRes.suppressions ?? []);
+          setStats(listRes.stats ?? {});
+          setListError(null);
+        }
       } catch {
-        if (res.importedRules.length > 0) {
+        if (seq === rulesMutationSeqRef.current && res.importedRules.length > 0) {
           setRules((prev) => {
             const byId = new Map(prev.map((r) => [r.id, r]));
             for (const r of res.importedRules) {
@@ -496,13 +545,34 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     }
   };
 
+  const requiresNonEmptyPattern = Boolean(
+    draftRule && (draftRule.engine === 'ast-grep' || draftRule.engine === 'ast-regex')
+  );
+  const patternMissing = requiresNonEmptyPattern && !patternInput.trim();
+
   const handleSaveDraft = async () => {
     if (!draftRule) return;
+    if (!hasRepo) {
+      onNotify('error', 'Chưa chọn Repository', 'Hãy nạp một repository ở Launchpad trước khi lưu Rule.');
+      return;
+    }
+    if (patternMissing) {
+      onNotify(
+        'error',
+        draftRule.engine === 'ast-grep' ? 'Thiếu Structural Pattern' : 'Thiếu biểu thức Regex',
+        'Hãy nhập pattern hợp lệ trước khi lưu Rule.'
+      );
+      return;
+    }
     const prepared = buildRuleFromEditor(draftRule);
     setSavingRule(true);
+    const seq = ++rulesMutationSeqRef.current;
     try {
-      const res = await apiClient.saveRule(repoPath || '.', prepared);
-      setRules(res.rules);
+      const res = await apiClient.saveRule(normalizedRepoPath, prepared);
+      if (seq === rulesMutationSeqRef.current) {
+        setRules(res.rules);
+        setListError(null);
+      }
       setDraftRule(null);
       setDraftExplanation('');
       setIsEditingExisting(false);
@@ -528,13 +598,19 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   };
 
   const handleToggleRule = async (rule: ReviewRule) => {
+    if (!hasRepo) return;
     const updated: ReviewRule = { ...rule, enabled: !rule.enabled };
+    const seq = ++rulesMutationSeqRef.current;
     setRules((prev) => prev.map((r) => (r.id === rule.id ? updated : r)));
     try {
-      const res = await apiClient.saveRule(repoPath || '.', updated);
-      setRules(res.rules);
+      const res = await apiClient.saveRule(normalizedRepoPath, updated);
+      if (seq === rulesMutationSeqRef.current) {
+        setRules(res.rules);
+      }
     } catch (err) {
-      setRules((prev) => prev.map((r) => (r.id === rule.id ? rule : r)));
+      if (seq === rulesMutationSeqRef.current) {
+        setRules((prev) => prev.map((r) => (r.id === rule.id ? rule : r)));
+      }
       onNotify(
         'error',
         'Cập nhật trạng thái Rule thất bại',
@@ -544,12 +620,16 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   };
 
   const handleToggleRuleMode = async (rule: ReviewRule) => {
+    if (!hasRepo) return;
     const nextMode: 'enforce' | 'shadow' = rule.mode === 'shadow' ? 'enforce' : 'shadow';
     const updated: ReviewRule = { ...rule, mode: nextMode };
+    const seq = ++rulesMutationSeqRef.current;
     setRules((prev) => prev.map((r) => (r.id === rule.id ? updated : r)));
     try {
-      const res = await apiClient.saveRule(repoPath || '.', updated);
-      setRules(res.rules);
+      const res = await apiClient.saveRule(normalizedRepoPath, updated);
+      if (seq === rulesMutationSeqRef.current) {
+        setRules(res.rules);
+      }
       onNotify(
         'info',
         nextMode === 'shadow' ? `Đã chuyển "${rule.name}" sang Shadow` : `Đã bật Enforce cho "${rule.name}"`,
@@ -558,7 +638,9 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
           : 'Rule sẽ tính vào điểm PR và xuất review bình thường.'
       );
     } catch (err) {
-      setRules((prev) => prev.map((r) => (r.id === rule.id ? rule : r)));
+      if (seq === rulesMutationSeqRef.current) {
+        setRules((prev) => prev.map((r) => (r.id === rule.id ? rule : r)));
+      }
       onNotify(
         'error',
         'Đổi chế độ Shadow/Enforce thất bại',
@@ -573,9 +655,13 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   };
 
   const handleDeleteRule = async (ruleId: string) => {
+    if (!hasRepo) return;
+    const seq = ++rulesMutationSeqRef.current;
     try {
-      const res = await apiClient.deleteRule(repoPath || '.', ruleId);
-      setRules(res.rules);
+      const res = await apiClient.deleteRule(normalizedRepoPath, ruleId);
+      if (seq === rulesMutationSeqRef.current) {
+        setRules(res.rules);
+      }
       onNotify('success', 'Đã xóa Rule', ruleId);
     } catch (err) {
       onNotify(
@@ -587,8 +673,9 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   };
 
   const handleDeleteSuppression = async (id: string) => {
+    if (!hasRepo) return;
     try {
-      const res = await apiClient.deleteSuppression(repoPath || '.', id);
+      const res = await apiClient.deleteSuppression(normalizedRepoPath, id);
       setSuppressions(res.suppressions);
       onNotify('success', 'Đã gỡ bộ lọc False Positive');
     } catch (err) {
@@ -618,21 +705,34 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Rule Studio"
         className="prism-modal animate-fade-slide-up flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
         <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300">
               <BookOpenCheck className="h-4 w-4" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">
                 Rule Studio — Quản trị độ chính xác &amp; Chuẩn Review
               </h2>
-              <p className="text-[11px] text-[var(--text-muted)]">
-                Lưu trực tiếp tại <code className="font-mono">.review-rules/</code> · Kiểm thử ReDoS, Dry-Run trên PR thực &amp; theo dõi Shadow Mode.
+              <p className="truncate text-[11px] text-[var(--text-muted)]" title={hasRepo ? normalizedRepoPath : undefined}>
+                {hasRepo ? (
+                  <>
+                    Repo: <code className="font-mono text-[var(--text-secondary)]">{normalizedRepoPath}</code> · Lưu tại{' '}
+                    <code className="font-mono">.review-rules/</code>
+                  </>
+                ) : (
+                  <>
+                    Chưa chọn repository — Hãy nạp một repo trước để lưu vào{' '}
+                    <code className="font-mono">.review-rules/</code>
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -671,6 +771,32 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-5">
+          {!hasRepo && (
+            <div className="mb-4 flex items-center gap-2.5 rounded-xl bg-amber-500/12 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>
+                Bạn chưa nạp Repository nào. Hãy chọn thư mục Git ở Launchpad (hoặc mở 1 PR) để đọc/lưu{' '}
+                <code className="font-mono">.review-rules/</code> và Import file quy ước.
+              </span>
+            </div>
+          )}
+
+          {listError && (
+            <div className="mb-4 flex items-center justify-between gap-2.5 rounded-xl bg-rose-500/12 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>Không thể tải bộ Rule từ repo: {listError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReloadSeq((n) => n + 1)}
+                className="shrink-0 rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/28"
+              >
+                Thử lại
+              </button>
+            </div>
+          )}
+
           {tab === 'compile' && (
             <div className="flex flex-col gap-4">
               {/* Auto-Import Repo Instructions Banner (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules) */}
@@ -695,7 +821,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                     <button
                       type="button"
-                      disabled={importingRepoRules}
+                      disabled={importingRepoRules || !hasRepo}
                       onClick={() => void handleImportRepoRules()}
                       className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition-colors hover:bg-indigo-500 disabled:opacity-50"
                     >
@@ -782,7 +908,18 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         type="button"
                         role="tab"
                         aria-selected={authorMode === 'nl'}
-                        onClick={() => setAuthorMode('nl')}
+                        onClick={() => {
+                          setAuthorMode('nl');
+                          if (
+                            draftRule &&
+                            !isEditingExisting &&
+                            draftRule.id.startsWith('custom-ast-grep-') &&
+                            !patternInput.trim()
+                          ) {
+                            setDraftRule(null);
+                            setDryRunResult(null);
+                          }
+                        }}
                         className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
                           authorMode === 'nl'
                             ? 'bg-[var(--bg-surface)] text-violet-700 shadow-sm dark:text-violet-300'
@@ -966,15 +1103,26 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                       <button
                         type="button"
-                        disabled={savingRule || (dryRunResult !== null && !dryRunResult.regexSafe)}
+                        disabled={
+                          savingRule ||
+                          !hasRepo ||
+                          patternMissing ||
+                          (dryRunResult !== null && !dryRunResult.regexSafe)
+                        }
                         onClick={() => void handleSaveDraft()}
-                        className="prism-btn-glow inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
+                        className="prism-btn-glow inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
                         title={
-                          dryRunResult && !dryRunResult.regexSafe
-                            ? draftRule.engine === 'ast-grep'
-                              ? 'AST Pattern chưa hợp lệ — hãy kiểm tra lại pattern trước khi lưu'
-                              : 'Regex có nguy cơ ReDoS — hãy sửa pattern trước khi lưu'
-                            : undefined
+                          !hasRepo
+                            ? 'Hãy nạp một repository trước khi lưu Rule'
+                            : patternMissing
+                              ? draftRule.engine === 'ast-grep'
+                                ? 'Hãy nhập Structural Pattern trước khi lưu'
+                                : 'Hãy nhập biểu thức Regex trước khi lưu'
+                              : dryRunResult && !dryRunResult.regexSafe
+                                ? draftRule.engine === 'ast-grep'
+                                  ? 'AST Pattern chưa hợp lệ — hãy kiểm tra lại pattern trước khi lưu'
+                                  : 'Regex có nguy cơ ReDoS — hãy sửa pattern trước khi lưu'
+                                : undefined
                         }
                       >
                         {savingRule ? (
@@ -998,13 +1146,19 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                     <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-surface)] p-0.5 text-[11px]">
                       {EDITABLE_ENGINES.map((eng) => {
                         const active = draftRule.engine === eng.id;
+                        const lockedBuiltin = draftRule.source === 'builtin';
                         return (
                           <button
                             key={eng.id}
                             type="button"
-                            title={eng.hint}
+                            disabled={lockedBuiltin}
+                            title={
+                              lockedBuiltin
+                                ? 'Không thể đổi động cơ của Rule mặc định (built-in)'
+                                : eng.hint
+                            }
                             onClick={() => handleSelectDraftEngine(eng.id)}
-                            className={`rounded-md px-2.5 py-0.5 font-mono text-[10.5px] font-medium transition-colors ${
+                            className={`rounded-md px-2.5 py-0.5 font-mono text-[10.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                               active
                                 ? eng.id === 'ast-grep'
                                   ? 'bg-cyan-500/20 font-semibold text-cyan-700 dark:text-cyan-300'
@@ -1028,7 +1182,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       <input
                         type="text"
                         value={globsInput}
-                        onChange={(e) => setGlobsInput(e.target.value)}
+                        onChange={(e) => {
+                          setGlobsInput(e.target.value);
+                          setDryRunResult(null);
+                        }}
                         placeholder="**/*.ts, **/*.html"
                         className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
@@ -1040,7 +1197,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       <input
                         type="text"
                         value={excludeGlobsInput}
-                        onChange={(e) => setExcludeGlobsInput(e.target.value)}
+                        onChange={(e) => {
+                          setExcludeGlobsInput(e.target.value);
+                          setDryRunResult(null);
+                        }}
                         placeholder="**/*.spec.ts, src/legacy/**"
                         className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
@@ -1071,6 +1231,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                   type="button"
                                   onClick={() => {
                                     setAstGrepLanguageInput(lang);
+                                    setDryRunResult(null);
                                     setDraftRule((prev) =>
                                       prev ? { ...prev, astGrepLanguage: lang } : prev
                                     );
@@ -1089,7 +1250,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         </div>
                       </div>
 
-                      {!isEditingExisting && draftRule.id.startsWith('custom-ast-grep-') && (
+                      {draftRule.source !== 'builtin' && (
                         <div>
                           <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
                             Tên Rule
@@ -1117,7 +1278,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         <input
                           type="text"
                           value={patternInput}
-                          onChange={(e) => setPatternInput(e.target.value)}
+                          onChange={(e) => {
+                            setPatternInput(e.target.value);
+                            setDryRunResult(null);
+                          }}
                           placeholder="VD: effect(() => { $$$A $SIG.set($$$V) $$$B })"
                           className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                         />
@@ -1134,7 +1298,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         <input
                           type="text"
                           value={fixPatternInput}
-                          onChange={(e) => setFixPatternInput(e.target.value)}
+                          onChange={(e) => {
+                            setFixPatternInput(e.target.value);
+                            setDryRunResult(null);
+                          }}
                           placeholder="VD: this.tokenStorage.set($KEY, $VAL)"
                           className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                         />
@@ -1144,7 +1311,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                   {/* Regex Pattern Input (for regex rules) */}
                   {draftRule.engine !== 'ast-grep' &&
-                    (draftRule.engine === 'ast-regex' || draftRule.pattern !== undefined) && (
+                    (draftRule.engine === 'ast-regex' ||
+                      (draftRule.engine === 'structure' && draftRule.pattern !== undefined)) && (
                       <div>
                         <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
                           Biểu thức Regex (pattern)
@@ -1152,7 +1320,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         <input
                           type="text"
                           value={patternInput}
-                          onChange={(e) => setPatternInput(e.target.value)}
+                          onChange={(e) => {
+                            setPatternInput(e.target.value);
+                            setDryRunResult(null);
+                          }}
                           placeholder="Ví dụ: new\s+HttpClient\b"
                           className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                         />
@@ -1169,7 +1340,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         <input
                           type="text"
                           value={allowedPathsInput}
-                          onChange={(e) => setAllowedPathsInput(e.target.value)}
+                          onChange={(e) => {
+                            setAllowedPathsInput(e.target.value);
+                            setDryRunResult(null);
+                          }}
                           placeholder="src/app/shared/constants/**"
                           className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                         />
@@ -1181,7 +1355,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         <input
                           type="text"
                           value={disallowedPathsInput}
-                          onChange={(e) => setDisallowedPathsInput(e.target.value)}
+                          onChange={(e) => {
+                            setDisallowedPathsInput(e.target.value);
+                            setDryRunResult(null);
+                          }}
                           placeholder="**/components/**"
                           className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                         />
@@ -1551,13 +1728,16 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           {/* 1-Click Shadow <-> Enforce Toggle */}
                           <button
                             type="button"
+                            disabled={!hasRepo}
                             onClick={() => void handleToggleRuleMode(rule)}
                             title={
-                              isShadow
-                                ? 'Đang ở Shadow Mode — bấm để chuyển sang Enforce'
-                                : 'Đang ở Enforce — bấm để chuyển sang Shadow Mode (theo dõi độ chính xác)'
+                              !hasRepo
+                                ? 'Hãy nạp một repository trước để thay đổi chế độ Rule'
+                                : isShadow
+                                  ? 'Đang ở Shadow Mode — bấm để chuyển sang Enforce'
+                                  : 'Đang ở Enforce — bấm để chuyển sang Shadow Mode (theo dõi độ chính xác)'
                             }
-                            className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors ${
+                            className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                               isShadow
                                 ? 'bg-amber-500/15 text-amber-700 hover:bg-amber-500/24 dark:text-amber-300'
                                 : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:brightness-105'
@@ -1579,8 +1759,9 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           {rule.source !== 'builtin' && (
                             <button
                               type="button"
+                              disabled={!hasRepo}
                               onClick={() => void handleDeleteRule(rule.id)}
-                              className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-300"
+                              className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-rose-500/15 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-45 dark:hover:text-rose-300"
                               title="Xóa rule tùy chỉnh"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -1591,8 +1772,9 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             type="button"
                             role="switch"
                             aria-checked={rule.enabled}
+                            disabled={!hasRepo}
                             onClick={() => void handleToggleRule(rule)}
-                            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                               rule.enabled ? 'bg-violet-500' : 'bg-[var(--bg-surface-2)]'
                             }`}
                           >
@@ -1619,7 +1801,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                 </div>
               ) : (
                 suppressions.map((sup) => {
-                  const scopeMeta = SUPPRESSION_SCOPE_META[sup.scope ?? 'file'];
+                  const scopeMeta = SUPPRESSION_SCOPE_META[sup.scope ?? 'line'];
                   return (
                     <div
                       key={sup.id}

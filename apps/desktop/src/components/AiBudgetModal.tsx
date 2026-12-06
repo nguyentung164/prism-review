@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -110,10 +110,20 @@ const OPTIMIZATION_ITEMS: Array<{
   }
 ];
 
-function progressTone(percent: number): string {
-  if (percent >= 100) return 'bg-rose-500';
+function progressTone(percent: number, exceeded: boolean): string {
+  if (exceeded) return 'bg-rose-500';
   if (percent >= 80) return 'bg-amber-500';
   return 'bg-emerald-500';
+}
+
+function computeQuotaPercent(used: number, limit: number): { pct: number; exceeded: boolean } {
+  if (limit <= 0) return { pct: 0, exceeded: false };
+  const exceeded = used >= limit;
+  const rawPct = (used / limit) * 100;
+  const pct = exceeded
+    ? Math.min(999, Math.max(100, Math.round(rawPct)))
+    : Math.min(99, Math.floor(rawPct));
+  return { pct, exceeded };
 }
 
 export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
@@ -130,29 +140,36 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
   const [clearingCache, setClearingCache] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const draftTouchedRef = useRef(false);
 
-  const refreshStatus = useCallback(async () => {
-    setLoading(true);
-    try {
-      const fresh = await apiClient.getAiBudgetStatus();
-      setStatus(fresh);
-      setDraft(fresh.settings);
-      onStatusChange(fresh);
-    } catch (err) {
-      onNotify(
-        'error',
-        'Không thể tải dữ liệu Hạn mức AI',
-        err instanceof Error ? err.message : undefined
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [onNotify, onStatusChange]);
+  const refreshStatus = useCallback(
+    async (opts?: { forceSyncDraft?: boolean }) => {
+      setLoading(true);
+      try {
+        const fresh = await apiClient.getAiBudgetStatus();
+        setStatus(fresh);
+        if (opts?.forceSyncDraft || !draftTouchedRef.current) {
+          setDraft((prev) => (opts?.forceSyncDraft || !prev || !draftTouchedRef.current ? fresh.settings : prev));
+        }
+        onStatusChange(fresh);
+      } catch (err) {
+        onNotify(
+          'error',
+          'Không thể tải dữ liệu Hạn mức AI',
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onNotify, onStatusChange]
+  );
 
   useEffect(() => {
     if (!open) return;
+    draftTouchedRef.current = false;
     setConfirmReset(false);
-    if (initialStatus && !status) {
+    if (initialStatus) {
       setStatus(initialStatus);
       setDraft(initialStatus.settings);
     }
@@ -182,16 +199,16 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
   const recentLogs = status?.recentLogs ?? [];
 
   const monthLimitUsd = settings?.monthlyLimitUsd ?? 0;
-  const monthPct =
-    monthLimitUsd > 0 && monthUsage
-      ? Math.min(999, Math.round((monthUsage.costUsd / monthLimitUsd) * 100))
-      : 0;
+  const { pct: monthPct, exceeded: monthExceeded } = computeQuotaPercent(
+    monthUsage?.costUsd ?? 0,
+    monthLimitUsd
+  );
 
   const dailyLimitTok = settings?.dailyTokenLimit ?? 0;
-  const dailyPct =
-    dailyLimitTok > 0 && todayUsage
-      ? Math.min(999, Math.round((todayUsage.totalTokens / dailyLimitTok) * 100))
-      : 0;
+  const { pct: dailyPct, exceeded: dailyExceeded } = computeQuotaPercent(
+    todayUsage?.totalTokens ?? 0,
+    dailyLimitTok
+  );
 
   const totalProviderTokens =
     (monthUsage?.claudeTokens ?? 0) + (monthUsage?.codexTokens ?? 0);
@@ -201,6 +218,7 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
       : 50;
 
   const updateDraft = (updater: (prev: AiBudgetSettings) => AiBudgetSettings) => {
+    draftTouchedRef.current = true;
     setDraft((prev) => (prev ? updater(prev) : prev));
   };
 
@@ -209,6 +227,7 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
     setSaving(true);
     try {
       const updated = await apiClient.updateAiBudgetSettings(draft);
+      draftTouchedRef.current = false;
       setStatus(updated);
       setDraft(updated.settings);
       onStatusChange(updated);
@@ -376,7 +395,7 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                     {monthLimitUsd > 0 && (
                       <span
                         className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
-                          monthPct >= 100
+                          monthExceeded
                             ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
                             : monthPct >= 80
                               ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
@@ -402,7 +421,7 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                   <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
-                        monthLimitUsd > 0 ? progressTone(monthPct) : 'bg-violet-500/60'
+                        monthLimitUsd > 0 ? progressTone(monthPct, monthExceeded) : 'bg-violet-500/60'
                       }`}
                       style={{
                         width: `${
@@ -423,7 +442,15 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                       Token hôm nay
                     </span>
                     {dailyLimitTok > 0 && (
-                      <span className="rounded-full bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[var(--text-secondary)]">
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                          dailyExceeded
+                            ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                            : dailyPct >= 80
+                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                              : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
+                        }`}
+                      >
                         {dailyPct}%
                       </span>
                     )}
@@ -444,7 +471,7 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                   <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
-                        dailyLimitTok > 0 ? progressTone(dailyPct) : 'bg-cyan-500/60'
+                        dailyLimitTok > 0 ? progressTone(dailyPct, dailyExceeded) : 'bg-cyan-500/60'
                       }`}
                       style={{
                         width: `${
@@ -737,7 +764,7 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                                 <span className="text-xs font-semibold text-[var(--text-primary)]">
                                   {item.title}
                                 </span>
-                                <span className="rounded-full bg-emerald-500/14 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                <span className="rounded-full bg-emerald-500/14 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
                                   {item.savingTag}
                                 </span>
                               </div>

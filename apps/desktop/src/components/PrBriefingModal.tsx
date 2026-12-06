@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -32,6 +32,10 @@ export interface PrBriefingModalProps {
   editorLabel?: string;
 }
 
+function normalizeJumpFilePath(rawPath: string): string {
+  return rawPath.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+}
+
 export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   open,
   run,
@@ -45,21 +49,41 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   editorLabel
 }) => {
   const [activeTab, setActiveTab] = useState<'overview' | 'graph'>(initialTab);
+  const [showAllDuplicates, setShowAllDuplicates] = useState(false);
   const [fetchedGraph, setFetchedGraph] = useState<{
     runId: string;
+    revision: string;
     graph: ArchitectureGraph;
   } | null>(() => {
     const cached = run ? apiClient.peekArchifyBundle(run.id) : null;
-    return cached && run ? { runId: run.id, graph: cached.architecture } : null;
+    const rev = run ? `${run.id}:${run.status}:${run.completedAt ?? ''}:${run.findings.length}` : '';
+    return cached && run ? { runId: run.id, revision: rev, graph: cached.architecture } : null;
   });
   const [fetchedArchifyBundle, setFetchedArchifyBundle] = useState<{
     runId: string;
+    revision: string;
     bundle: ArchifyDiagramBundle;
   } | null>(() => {
     const cached = run ? apiClient.peekArchifyBundle(run.id) : null;
-    return cached && run ? { runId: run.id, bundle: cached } : null;
+    const rev = run ? `${run.id}:${run.status}:${run.completedAt ?? ''}:${run.findings.length}` : '';
+    return cached && run ? { runId: run.id, revision: rev, bundle: cached } : null;
   });
   const [graphLoading, setGraphLoading] = useState(false);
+
+  const runRevision = run
+    ? `${run.id}:${run.status}:${run.completedAt ?? ''}:${run.findings.length}`
+    : '';
+  const prevRunIdRef = useRef<string | null>(run?.id ?? null);
+  const prevRunRevisionRef = useRef<string>(runRevision);
+  const fetchedGraphRevRef = useRef<string | null>(fetchedGraph?.revision ?? null);
+  const archifyFailedRevRef = useRef<string | null>(null);
+
+  const handleNormalizedJumpToFile = useCallback(
+    (filePath: string) => {
+      onJumpToFile(normalizeJumpFilePath(filePath));
+    },
+    [onJumpToFile]
+  );
 
   // Sync active tab with initialTab whenever modal opens
   useEffect(() => {
@@ -68,15 +92,46 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     }
   }, [open, initialTab]);
 
+  // Reset local modal state cleanly when run.id changes or run revision mutates (e.g. AI completion / finding edit)
+  useEffect(() => {
+    const nextRunId = run?.id ?? null;
+    if (prevRunIdRef.current !== nextRunId) {
+      prevRunIdRef.current = nextRunId;
+      prevRunRevisionRef.current = runRevision;
+      fetchedGraphRevRef.current = null;
+      archifyFailedRevRef.current = null;
+      setShowAllDuplicates(false);
+      setFetchedArchifyBundle(null);
+      setFetchedGraph(null);
+      setGraphLoading(false);
+      return;
+    }
+
+    if (nextRunId && prevRunRevisionRef.current && prevRunRevisionRef.current !== runRevision) {
+      prevRunRevisionRef.current = runRevision;
+      apiClient.invalidateRunCaches(nextRunId);
+      fetchedGraphRevRef.current = null;
+      archifyFailedRevRef.current = null;
+      setFetchedArchifyBundle(null);
+      setFetchedGraph(null);
+    }
+  }, [run?.id, runRevision]);
+
   // Lazily fetch Archify Pro Multi-Diagram Bundle when opening Graph/Archify tab
   useEffect(() => {
     if (!open || !run || activeTab !== 'graph') return;
-    if (fetchedArchifyBundle?.runId === run.id) return;
+    if (fetchedArchifyBundle?.runId === run.id && fetchedArchifyBundle.revision === runRevision) {
+      return;
+    }
+    if (archifyFailedRevRef.current === runRevision && fetchedGraphRevRef.current === runRevision) {
+      return;
+    }
 
     const cachedBundle = apiClient.peekArchifyBundle(run.id);
     if (cachedBundle && cachedBundle.architecture && Array.isArray(cachedBundle.architecture.nodes)) {
-      setFetchedArchifyBundle({ runId: run.id, bundle: cachedBundle });
-      setFetchedGraph({ runId: run.id, graph: cachedBundle.architecture });
+      setFetchedArchifyBundle({ runId: run.id, revision: runRevision, bundle: cachedBundle });
+      setFetchedGraph({ runId: run.id, revision: runRevision, graph: cachedBundle.architecture });
+      fetchedGraphRevRef.current = runRevision;
       setGraphLoading(false);
       return;
     }
@@ -93,17 +148,20 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
           bundle.architecture &&
           Array.isArray(bundle.architecture.nodes)
         ) {
-          setFetchedArchifyBundle({ runId: run.id, bundle });
-          setFetchedGraph({ runId: run.id, graph: bundle.architecture });
+          setFetchedArchifyBundle({ runId: run.id, revision: runRevision, bundle });
+          setFetchedGraph({ runId: run.id, revision: runRevision, graph: bundle.architecture });
+          fetchedGraphRevRef.current = runRevision;
         }
       })
       .catch(async () => {
-        // Fallback: if older engine doesn't serve /archify yet, try /architecture-graph
-        if (cancelled || run.architectureGraph || fetchedGraph?.runId === run.id) return;
+        archifyFailedRevRef.current = runRevision;
+        // Fallback: if older engine doesn't serve /archify yet, try /architecture-graph once
+        if (cancelled || run.architectureGraph || fetchedGraphRevRef.current === runRevision) return;
         try {
           const data = await apiClient.getArchitectureGraph(run.id);
           if (!cancelled && data && Array.isArray(data.nodes) && Array.isArray(data.edges)) {
-            setFetchedGraph({ runId: run.id, graph: data });
+            fetchedGraphRevRef.current = runRevision;
+            setFetchedGraph({ runId: run.id, revision: runRevision, graph: data });
           }
         } catch {
           // Gracefully degrade to client-side synthesized fallback in ArchitectureGraphView
@@ -118,42 +176,59 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, run, activeTab, fetchedArchifyBundle?.runId, fetchedGraph?.runId]);
+  }, [open, run, runRevision, activeTab, fetchedArchifyBundle?.runId, fetchedArchifyBundle?.revision]);
 
   const resolvedArchifyBundle = useMemo<ArchifyDiagramBundle | null>(() => {
     if (!run) return null;
-    if (fetchedArchifyBundle?.runId === run.id) return fetchedArchifyBundle.bundle;
+    if (fetchedArchifyBundle?.runId === run.id && fetchedArchifyBundle.revision === runRevision) {
+      return fetchedArchifyBundle.bundle;
+    }
     return apiClient.peekArchifyBundle(run.id);
-  }, [run, fetchedArchifyBundle]);
+  }, [run, runRevision, fetchedArchifyBundle]);
 
   const resolvedGraph = useMemo<ArchitectureGraph | null>(() => {
     if (!run) return null;
     if (resolvedArchifyBundle?.architecture) return resolvedArchifyBundle.architecture;
     if (run.architectureGraph) return run.architectureGraph;
-    if (fetchedGraph?.runId === run.id) return fetchedGraph.graph;
+    if (fetchedGraph?.runId === run.id && fetchedGraph.revision === runRevision) {
+      return fetchedGraph.graph;
+    }
     return null;
-  }, [run, resolvedArchifyBundle, fetchedGraph]);
+  }, [run, runRevision, resolvedArchifyBundle, fetchedGraph]);
 
   const graphAlertBadgeCount = useMemo(() => {
     if (!run) return 0;
     if (resolvedGraph) {
+      const extStats = resolvedGraph.stats as ArchitectureGraph['stats'] & {
+        totalExternalImpactCount?: number;
+        circularCycleCount?: number;
+      };
       return (
-        resolvedGraph.stats.externalImpactCount + resolvedGraph.stats.circularEdgeCount
+        (extStats.totalExternalImpactCount ?? resolvedGraph.stats.externalImpactCount) +
+        (extStats.circularCycleCount ?? resolvedGraph.stats.circularEdgeCount)
       );
     }
     const extFiles = new Set<string>();
     for (const u of run.units) {
       for (const c of u.blastRadius) {
-        if (!c.inPr) extFiles.add(c.filePath);
+        if (!c.inPr) extFiles.add(normalizeJumpFilePath(c.filePath));
       }
     }
-    return extFiles.size;
+    const circularKeys = new Set<string>();
+    for (const f of run.findings) {
+      if (f.shadow || f.decision === 'dismissed' || f.decision === 'false-positive') continue;
+      if (f.ruleId === 'hygiene-circular-dependency') {
+        circularKeys.add(f.message || f.title || f.id);
+      }
+    }
+    return extFiles.size + circularKeys.size;
   }, [run, resolvedGraph]);
+
   const clusterStats = useMemo(() => {
     if (!run) return [];
     const pendingByUnit = new Map<string, number>();
     for (const f of run.findings) {
-      if (f.decision === 'pending') {
+      if (!f.shadow && f.decision === 'pending') {
         pendingByUnit.set(f.unitId, (pendingByUnit.get(f.unitId) ?? 0) + 1);
       }
     }
@@ -161,27 +236,44 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     const reviewableUnits = run.units.filter(
       (u) => !(u.riskTier === 'noise' || u.files.every((f) => f.isNoise))
     );
+    const activeUnits = reviewableUnits.length > 0 ? reviewableUnits : run.units;
+    const activeUnitById = new Map(activeUnits.map((u) => [u.id, u]));
 
     if (run.clusters.length > 0) {
       return run.clusters
         .map((c) => {
-          const units = reviewableUnits.filter((u) => c.unitIds.includes(u.id));
+          const units = c.unitIds
+            .map((id) => activeUnitById.get(id))
+            .filter((u): u is ReviewRun['units'][number] => Boolean(u));
+          if (units.length === 0) return null;
+
           const pending = units.reduce((acc, u) => acc + (pendingByUnit.get(u.id) ?? 0), 0);
+          const fileCount = units.reduce((acc, u) => acc + u.files.length, 0);
+          const additions = units.reduce((acc, u) => acc + u.totalAdditions, 0);
+          const deletions = units.reduce((acc, u) => acc + u.totalDeletions, 0);
+          let maxRiskTier = units[0].riskTier;
+          for (const u of units) {
+            if (RISK_META[u.riskTier].order < RISK_META[maxRiskTier].order) {
+              maxRiskTier = u.riskTier;
+            }
+          }
           return {
             id: c.id,
             name: c.name,
-            unitCount: units.length || c.unitIds.length,
-            fileCount: c.fileCount,
+            unitCount: units.length,
+            fileCount,
             pendingCount: pending,
-            maxRiskTier: c.maxRiskTier,
-            additions: c.additions,
-            deletions: c.deletions
+            maxRiskTier,
+            additions,
+            deletions
           };
         })
+        .filter((item): item is NonNullable<typeof item> => item !== null)
         .sort(
           (a, b) =>
             RISK_META[a.maxRiskTier].order - RISK_META[b.maxRiskTier].order ||
-            b.pendingCount - a.pendingCount
+            b.pendingCount - a.pendingCount ||
+            b.unitCount - a.unitCount
         );
     }
 
@@ -197,7 +289,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
         deletions: number;
       }
     >();
-    for (const u of reviewableUnits) {
+    for (const u of activeUnits) {
       const key = u.featureCluster || 'other';
       const cur = map.get(key) ?? {
         unitCount: 0,
@@ -222,7 +314,8 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
       .sort(
         (a, b) =>
           RISK_META[a.maxRiskTier].order - RISK_META[b.maxRiskTier].order ||
-          b.pendingCount - a.pendingCount
+          b.pendingCount - a.pendingCount ||
+          b.unitCount - a.unitCount
       );
   }, [run]);
 
@@ -234,6 +327,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     const pendingByUnit = new Map<string, number>();
     const totalByUnit = new Map<string, number>();
     for (const f of run.findings) {
+      if (f.shadow || f.decision === 'dismissed' || f.decision === 'false-positive') continue;
       totalByUnit.set(f.unitId, (totalByUnit.get(f.unitId) ?? 0) + 1);
       if (f.decision === 'pending') {
         pendingByUnit.set(f.unitId, (pendingByUnit.get(f.unitId) ?? 0) + 1);
@@ -242,12 +336,16 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     const impactScore = (u: ReviewRun['units'][number]) => {
       const ext = u.blastRadius.filter((c) => !c.inPr).length;
       const pending = pendingByUnit.get(u.id) ?? 0;
-      const total = totalByUnit.get(u.id) ?? u.findingCounts.total;
+      const total = totalByUnit.get(u.id) ?? 0;
       return ext * 30 + pending * 8 + total * 3 + u.riskScore;
     };
     return [...reviewable]
       .sort((a, b) => impactScore(b) - impactScore(a))
-      .slice(0, 5);
+      .slice(0, 5)
+      .map((unit) => ({
+        unit,
+        liveFindingCount: totalByUnit.get(unit.id) ?? 0
+      }));
   }, [run]);
 
   const reviewableUnitCount = useMemo(() => {
@@ -258,8 +356,8 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     return count || run.summary.logicalUnits;
   }, [run]);
 
-  const driftAxes = useMemo(
-    () => (run ? run.consistencyMetrics.filter((m) => m.driftScore > 0).slice(0, 4) : []),
+  const allDriftAxes = useMemo(
+    () => (run ? run.consistencyMetrics.filter((m) => m.driftScore > 0) : []),
     [run]
   );
 
@@ -276,6 +374,9 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Bản đồ PR: ${run.pr.title}`}
         className={`prism-modal animate-fade-slide-up flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl transition-[max-width] duration-200 ${
           activeTab === 'graph' ? 'max-w-6xl' : 'max-w-4xl'
         }`}
@@ -385,7 +486,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                 onClose();
               }}
               onJumpToFile={(filePath) => {
-                onJumpToFile(filePath);
+                handleNormalizedJumpToFile(filePath);
                 onClose();
               }}
               onPeekExternalFile={onPeekExternalFile}
@@ -459,7 +560,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
               </div>
 
               <div className="flex flex-col gap-1.5">
-                {topHotspots.map((u) => {
+                {topHotspots.map(({ unit: u, liveFindingCount }) => {
                   const risk = RISK_META[u.riskTier];
                   const extCallers = u.blastRadius.filter((c) => !c.inPr).length;
                   return (
@@ -482,7 +583,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                         <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
                           <span className="font-mono">{u.featureCluster}</span>
                           <span>·</span>
-                          <span className="font-mono tabular-nums">{u.findingCounts.total} lỗi</span>
+                          <span className="font-mono tabular-nums">{liveFindingCount} lỗi</span>
                           {extCallers > 0 && (
                             <>
                               <span>·</span>
@@ -523,12 +624,12 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                   </p>
                 ) : (
                   <div className="flex flex-col gap-1">
-                    {run.duplicates.slice(0, 4).map((dup, idx) => (
+                    {(showAllDuplicates ? run.duplicates : run.duplicates.slice(0, 4)).map((dup, idx) => (
                       <button
                         key={`${dup.newFilePath}-${dup.newSymbol}-${idx}`}
                         type="button"
                         onClick={() => {
-                          onJumpToFile(dup.newFilePath);
+                          handleNormalizedJumpToFile(dup.newFilePath);
                           onClose();
                         }}
                         className="group flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/55 px-2.5 py-1.5 text-left text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
@@ -547,6 +648,17 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                         </span>
                       </button>
                     ))}
+                    {run.duplicates.length > 4 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllDuplicates((v) => !v)}
+                        className="mt-0.5 self-start rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/12 dark:text-amber-300"
+                      >
+                        {showAllDuplicates
+                          ? 'Thu gọn danh sách trùng lặp'
+                          : `+${run.duplicates.length - 4} mục khác (xem tất cả ${run.duplicates.length})`}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -558,16 +670,16 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                     Trục lệch chuẩn (Consistency Drift)
                   </span>
                   <span className="font-mono text-[10.5px] text-violet-700 tabular-nums dark:text-violet-300">
-                    {driftAxes.length} trục
+                    {allDriftAxes.length} trục
                   </span>
                 </div>
-                {driftAxes.length === 0 ? (
+                {allDriftAxes.length === 0 ? (
                   <p className="text-[11px] text-[var(--text-muted)]">
                     Code trong PR đồng nhất 100% với chuẩn Repo DNA.
                   </p>
                 ) : (
                   <div className="flex flex-col gap-1.5">
-                    {driftAxes.map((m) => (
+                    {allDriftAxes.map((m) => (
                       <div
                         key={m.id}
                         className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/55 px-2.5 py-1.5 text-[11px]"

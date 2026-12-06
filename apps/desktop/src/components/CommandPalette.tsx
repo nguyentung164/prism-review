@@ -51,7 +51,7 @@ interface CommandPaletteProps {
   run: ReviewRun | null;
   theme: 'dark' | 'light';
   onSelectUnit: (unitId: string) => void;
-  onJumpToDiffLine: (unitId: string, filePath: string, line: number) => void;
+  onJumpToDiffLine: (unitId: string, filePath: string, line: number, side?: 'LEFT' | 'RIGHT') => void;
   onSelectTab: (tab: ReviewFilterTab) => void;
   onAcceptAllAstHigh: () => void;
   onOpenBriefing: () => void;
@@ -129,6 +129,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (open) {
@@ -156,15 +157,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             for (const line of hunk.lines) {
               if (line.content.toLowerCase().includes(q)) {
                 const lineNum = line.newLineNumber ?? line.oldLineNumber ?? 1;
+                const side: 'LEFT' | 'RIGHT' =
+                  line.type === 'del' && line.newLineNumber === null ? 'LEFT' : 'RIGHT';
                 matches.push({
-                  id: `diff-${unit.id}-${file.path}-${lineNum}-${matches.length}`,
+                  id: `diff-${unit.id}-${file.path}-${side}-${lineNum}-${matches.length}`,
                   group: `Khớp trong Code Diff`,
-                  label: `${fileBasename(file.path)}:${lineNum}`,
+                  label: `${fileBasename(file.path)}:${lineNum}${side === 'LEFT' ? ' (đã xóa)' : ''}`,
                   hint: unit.name,
                   snippet: line.content,
                   lineType: line.type,
                   icon: <Code2 className="h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" />,
-                  run: () => onJumpToDiffLine(unit.id, file.path, lineNum)
+                  run: () => onJumpToDiffLine(unit.id, file.path, lineNum, side)
                 });
                 if (matches.length >= MAX_RESULTS) break outer;
               }
@@ -427,18 +430,45 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         });
       }
 
-      // Angular units
-      for (const u of run.units) {
-        if (u.riskTier === 'noise') continue;
-        actions.push({
+      // Angular units (sorted by priority: findings first, then risk tier & score)
+      const RISK_ORDER: Record<string, number> = {
+        critical: 0,
+        high: 1,
+        medium: 2,
+        low: 3,
+        noise: 4
+      };
+      const unitItems: CommandItem[] = run.units
+        .filter((u) => u.riskTier !== 'noise' && !u.files.every((f) => f.isNoise))
+        .slice()
+        .sort((a, b) => {
+          const aHas = a.findingCounts.total > 0 ? 1 : 0;
+          const bHas = b.findingCounts.total > 0 ? 1 : 0;
+          if (bHas !== aHas) return bHas - aHas;
+          const tierDiff = (RISK_ORDER[a.riskTier] ?? 4) - (RISK_ORDER[b.riskTier] ?? 4);
+          if (tierDiff !== 0) return tierDiff;
+          if (b.findingCounts.total !== a.findingCounts.total) {
+            return b.findingCounts.total - a.findingCounts.total;
+          }
+          return b.riskScore - a.riskScore;
+        })
+        .map((u) => ({
           id: `unit-${u.id}`,
           group: 'Nhảy tới Nhóm (Unit)',
           label: u.name,
           hint: `${u.featureCluster} · ${RISK_META[u.riskTier].label} · ${u.findingCounts.total} lỗi`,
           icon: <FileCode2 className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />,
           run: () => onSelectUnit(u.id)
-        });
+        }));
+
+      if (!q) {
+        // Balanced empty-query view: top quick actions + filter tabs + top priority Units
+        const quickActions = actions.filter((a) => a.group === 'Hành động nhanh').slice(0, 10);
+        const tabItems = actions.filter((a) => a.group === 'Bộ lọc Review');
+        return [...quickActions, ...tabItems, ...unitItems.slice(0, 10)];
       }
+
+      actions.push(...unitItems);
     }
 
     if (!q) return actions.slice(0, 26);
@@ -486,9 +516,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     setSelectedIdx(0);
   }, [query, mode]);
 
+  useEffect(() => {
+    if (!open) return;
+    const activeBtn = itemRefs.current[selectedIdx];
+    activeBtn?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIdx, open, items.length]);
+
   if (!open) return null;
 
+  const switchMode = (nextMode: CommandPaletteMode) => {
+    setMode(nextMode);
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedIdx((i) => Math.min(Math.max(0, items.length - 1), i + 1));
@@ -504,16 +546,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       onClose();
     } else if (e.key === 'Tab' && run) {
       e.preventDefault();
-      setMode((m) => (m === 'all' ? 'diff' : 'all'));
+      switchMode(mode === 'all' ? 'diff' : 'all');
     }
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-[11vh] backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-start justify-center bg-black/55 pt-[11vh] backdrop-blur-sm"
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={mode === 'diff' ? 'Tìm trong Code Diff' : 'Command Palette'}
         className="prism-modal animate-fade-slide-up w-full max-w-2xl overflow-hidden rounded-2xl"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
@@ -525,7 +570,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               <div className="inline-flex rounded-lg bg-[var(--bg-surface-2)] p-0.5 text-[11px]">
                 <button
                   type="button"
-                  onClick={() => setMode('all')}
+                  onClick={() => switchMode('all')}
                   className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
                     mode === 'all'
                       ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
@@ -536,7 +581,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setMode('diff')}
+                  onClick={() => switchMode('diff')}
                   className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-medium transition-colors ${
                     mode === 'diff'
                       ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
@@ -577,12 +622,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         <div className="max-h-[400px] overflow-y-auto p-2">
           {mode === 'diff' && query.trim().length < 2 ? (
             <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-              Nhập ít nhất 2 ký tự để tìm tức thì trên toàn bộ các dòng code diff trong PR này.
+              <p>Nhập ít nhất 2 ký tự để tìm tức thì trên toàn bộ các dòng code diff trong PR này.</p>
+              <p className="mt-1 text-[11px] opacity-80">
+                Lưu ý: Các file nhiễu (lockfile, generated, format-only, binary) được bỏ qua khỏi kết quả Diff Search.
+              </p>
             </div>
           ) : items.length === 0 ? (
             <div className="py-10 text-center text-xs text-[var(--text-muted)]">
               {mode === 'diff'
-                ? `Không tìm thấy dòng code diff nào chứa “${query}”.`
+                ? `Không tìm thấy dòng code diff nào chứa “${query}” (các file nhiễu/lockfile được loại trừ).`
                 : `Không tìm thấy lệnh hoặc unit nào khớp “${query}”.`}
             </div>
           ) : (
@@ -598,6 +646,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     </div>
                   )}
                   <button
+                    ref={(el) => {
+                      itemRefs.current[idx] = el;
+                    }}
                     type="button"
                     onMouseEnter={() => setSelectedIdx(idx)}
                     onClick={() => {

@@ -124,9 +124,14 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     const dashOffset = circumference * (1 - score / 100);
 
     const triagePercent =
-      totalFindingsCount > 0
-        ? Math.round((resolvedFindingsCount / totalFindingsCount) * 100)
-        : 100;
+      totalFindingsCount === 0 || resolvedFindingsCount >= totalFindingsCount
+        ? 100
+        : resolvedFindingsCount <= 0
+          ? 0
+          : Math.max(
+              1,
+              Math.min(99, Math.floor((resolvedFindingsCount / totalFindingsCount) * 100))
+            );
 
     const activeTabMeta = REVIEW_TABS.find((t) => t.id === activeTab);
     const activeTabPending = pendingTabCounts[activeTab] ?? 0;
@@ -163,14 +168,14 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
       (externalBlastCount > 0 ||
         brokenSelectorCount > 0 ||
         circularCount > 0 ||
-        Boolean(aiUsage?.budgetNotice));
+        Boolean(aiUsage?.budgetNotice && onOpenAiBudget));
 
     return (
       <div className="flex shrink-0 flex-col">
         {/* Main 48px Executive Triage Summary Bar */}
-        <div className="flex h-12 shrink-0 flex-nowrap items-center justify-between gap-2 overflow-x-auto bg-[var(--bg-elevated)] px-3">
-          {/* Left: 34px Health Score Gauge + Compact Briefing Pill + Compact Progress + 2xl+ Delta */}
-          <div className="flex shrink-0 items-center gap-2">
+        <div className="flex h-12 shrink-0 flex-nowrap items-center justify-between gap-1.5 overflow-x-auto bg-[var(--bg-elevated)] px-2.5 2xl:gap-2 2xl:px-3">
+          {/* Left: 34px Health Score Gauge + Compact Briefing Pill + Compact Progress + AI Spend + Delta */}
+          <div className="flex shrink-0 items-center gap-1.5 2xl:gap-2">
             {/* 34px Health Score Gauge */}
             <div className="flex items-center gap-2" title={healthTooltip}>
               <div className="relative flex h-[34px] w-[34px] shrink-0 items-center justify-center">
@@ -220,7 +225,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
             <button
               type="button"
               onClick={onOpenBriefing}
-              className="hidden items-center gap-1 rounded-full bg-[var(--bg-surface)] px-2.5 py-1 text-[10.5px] transition-colors hover:bg-[var(--bg-surface-2)] sm:flex"
+              className="hidden shrink-0 items-center gap-1 rounded-full bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] transition-colors hover:bg-[var(--bg-surface-2)] sm:flex 2xl:px-2.5"
               title={briefingTooltip}
             >
               <MapIcon className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
@@ -229,13 +234,16 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
               </span>
               <span className="text-[var(--text-muted)]">→</span>
               <span className="whitespace-nowrap font-mono font-semibold text-violet-700 tabular-nums dark:text-violet-300">
-                {totalReviewableUnits} nhóm
+                {totalReviewableUnits}
+              </span>
+              <span className="whitespace-nowrap font-sans text-[11px] font-medium text-violet-700/90 dark:text-violet-300/90">
+                nhóm
               </span>
             </button>
 
             {/* Compact Live Review Progress Pill */}
             <div
-              className="hidden items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 py-1 text-[10.5px] md:flex"
+              className="hidden shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] md:flex 2xl:px-2.5"
               title={`Đã đánh dấu xem ${reviewedCount}/${totalReviewableUnits} nhóm · Đã xử lý ${resolvedFindingsCount}/${totalFindingsCount} lỗi (${triagePercent}%)`}
             >
               <span className="whitespace-nowrap font-mono font-medium text-[var(--text-secondary)] tabular-nums">
@@ -243,7 +251,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
               </span>
               <span className="text-[var(--text-muted)]">·</span>
               <div className="flex items-center gap-1.5">
-                <div className="h-1.5 w-10 overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
+                <div className="h-1.5 w-8 overflow-hidden rounded-full bg-[var(--bg-surface-2)] 2xl:w-10">
                   <div
                     className="h-full rounded-full bg-emerald-500 transition-all duration-300"
                     style={{ width: `${triagePercent}%` }}
@@ -269,7 +277,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                       }${aiUsage.budgetNotice ? ` · ${aiUsage.budgetNotice}` : ''} — Bấm để mở Quản lý Hạn mức AI`
                     : 'Chạy AST Only cục bộ — 0 token, $0.00. Bấm để mở Quản lý Hạn mức AI'
                 }
-                className={`hidden items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[10.5px] font-medium tabular-nums transition-colors xl:flex ${
+                className={`hidden shrink-0 items-center gap-1 rounded-full px-2 py-1 font-mono text-[10.5px] font-medium tabular-nums transition-colors lg:flex 2xl:px-2.5 ${
                   aiUsage?.budgetNotice
                     ? 'bg-amber-500/16 text-amber-800 hover:bg-amber-500/24 dark:text-amber-300'
                     : hasAiActivity
@@ -294,10 +302,10 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
               </button>
             )}
 
-            {/* Incremental Re-Review Delta Pill (2xl+ only to keep 1280px–1440px spacious) */}
+            {/* Incremental Re-Review Delta Pill (visible from xl / 1280px including MacBook 14") */}
             {deltaSummary && (
               <div
-                className="hidden items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 font-mono text-[10px] font-medium tabular-nums 2xl:flex"
+                className="hidden shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-1 font-mono text-[10px] font-medium tabular-nums xl:flex 2xl:px-2.5"
                 title={`So sánh với phiên trước: Đã sửa ${deltaSummary.fixed}, Còn lại ${deltaSummary.persisted}, Mới thêm ${deltaSummary.added}${
                   deltaSummary.carriedOverDismissed > 0
                     ? `, Tự giữ ${deltaSummary.carriedOverDismissed} mục đã bỏ qua`
@@ -322,7 +330,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
           {/* Right: 5 Crisp Filter Tabs + Unified Bulk Accept + Subtle Zen Toggle */}
           <div
             data-tour="summary-tabs"
-            className="flex shrink-0 flex-nowrap items-center gap-1"
+            className="flex shrink-0 flex-nowrap items-center gap-0.5 2xl:gap-1"
           >
             {REVIEW_TABS.map((tab) => {
               const visuals = TAB_VISUALS[tab.id];
@@ -337,7 +345,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                   type="button"
                   onClick={() => onChangeTab(tab.id)}
                   title={`${tab.label} (Phím ${tab.hotkey}) — ${tab.tooltip} · ${pending} chờ / ${total} tổng`}
-                  className={`group flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] font-medium transition-all ${
+                  className={`group flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium transition-all 2xl:gap-1.5 2xl:px-2 2xl:text-[11.5px] ${
                     isActive
                       ? visuals.activeClass
                       : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -372,11 +380,11 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 disabled={batchBusy}
                 onClick={onAcceptAllAstHigh}
                 title={`Chốt nhanh toàn bộ ${pendingAstCritHighCount} lỗi cứng AST 100% mức Nghiêm trọng/Cao`}
-                className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
+                className="ml-0.5 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300 2xl:ml-1 2xl:px-2.5"
               >
                 <CheckCheck className="h-3.5 w-3.5" />
                 <span className="whitespace-nowrap">
-                  Chốt AST<span className="hidden xl:inline"> Crit/High</span> (
+                  Chốt AST<span className="hidden 2xl:inline"> Crit/High</span> (
                   {pendingAstCritHighCount})
                 </span>
               </button>
@@ -388,7 +396,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 disabled={batchBusy}
                 onClick={() => onAcceptTabPending(activeTab)}
                 title={`Chốt nhanh toàn bộ ${activeTabPending} lỗi đang chờ trong tab ${activeTabMeta.shortBulkLabel}`}
-                className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
+                className="ml-0.5 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300 2xl:ml-1 2xl:px-2.5"
               >
                 <CheckCheck className="h-3.5 w-3.5" />
                 <span className="whitespace-nowrap">Chốt hết tab ({activeTabPending})</span>

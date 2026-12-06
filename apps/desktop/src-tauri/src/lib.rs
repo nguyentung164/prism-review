@@ -206,6 +206,50 @@ fn is_engine_reachable() -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
+fn parse_semver_tuple(dir_name: &str) -> (u64, u64, u64) {
+    let stripped = dir_name
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V');
+    let core = stripped.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn collect_semver_node_bins(roots: &[(PathBuf, &str)]) -> Vec<PathBuf> {
+    let mut candidates: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
+    for (root, suffix) in roots {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let bin_dir = path.join(suffix);
+                if bin_dir.join("node").is_file() {
+                    let version = entry
+                        .file_name()
+                        .to_str()
+                        .map(parse_semver_tuple)
+                        .unwrap_or((0, 0, 0));
+                    candidates.push((version, bin_dir));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().map(|(_, p)| p).collect()
+}
+
 fn build_enriched_path() -> String {
     let mut entries: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -235,19 +279,22 @@ fn build_enriched_path() -> String {
         push_unique(format!("{}/.cargo/bin", home));
         push_unique(format!("{}/Library/pnpm", home));
 
-        // Also discover newest installed fnm node version (e.g. ~/.fnm/node-versions/v26.x/installation/bin)
-        let fnm_versions = PathBuf::from(&home).join(".fnm/node-versions");
-        if let Ok(entries) = std::fs::read_dir(&fnm_versions) {
-            let mut version_bins: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path().join("installation/bin"))
-                .filter(|p| p.join("node").is_file())
-                .collect();
-            version_bins.sort();
-            version_bins.reverse();
-            for bin_dir in version_bins {
-                push_unique(bin_dir.to_string_lossy().to_string());
-            }
+        // Discover newest installed fnm / nvm node versions sorted numerically by SemVer (e.g. v22 > v9)
+        let home_path = PathBuf::from(&home);
+        let version_roots = vec![
+            (home_path.join(".fnm/node-versions"), "installation/bin"),
+            (
+                home_path.join("Library/Application Support/fnm/node-versions"),
+                "installation/bin",
+            ),
+            (
+                home_path.join(".local/share/fnm/node-versions"),
+                "installation/bin",
+            ),
+            (home_path.join(".nvm/versions/node"), "bin"),
+        ];
+        for bin_dir in collect_semver_node_bins(&version_roots) {
+            push_unique(bin_dir.to_string_lossy().to_string());
         }
     }
 

@@ -92,28 +92,47 @@ export async function runClaudeStructured<T>(
     let settled = false;
     let killTimer: NodeJS.Timeout | undefined;
 
-    const cleanup = () => {
+    const cleanupWaiters = () => {
       clearTimeout(timeoutHandle);
-      if (killTimer) clearTimeout(killTimer);
       opts.signal?.removeEventListener('abort', onAbort);
     };
 
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+
+    const isChildAlive = () => child.exitCode === null && child.signalCode === null;
+
     const terminateChild = () => {
-      if (!child.killed) {
+      if (!isChildAlive()) return;
+      try {
         child.kill('SIGTERM');
+      } catch {
+        // ignore if already exited
+      }
+      if (!killTimer) {
         killTimer = setTimeout(() => {
-          if (!child.killed) {
-            child.kill('SIGKILL');
+          killTimer = undefined;
+          if (isChildAlive()) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore if already exited
+            }
           }
         }, 2_000);
+        killTimer.unref?.();
       }
     };
 
     const onAbort = () => {
       if (settled) return;
       settled = true;
+      cleanupWaiters();
       terminateChild();
-      cleanup();
       reject(new Error('Claude CLI execution aborted'));
     };
 
@@ -122,8 +141,8 @@ export async function runClaudeStructured<T>(
     const timeoutHandle = setTimeout(() => {
       if (settled) return;
       settled = true;
+      cleanupWaiters();
       terminateChild();
-      cleanup();
       reject(
         new CliExecutionError(
           'claude-cli',
@@ -143,9 +162,10 @@ export async function runClaudeStructured<T>(
     });
 
     child.on('error', (err) => {
+      clearKillTimer();
       if (settled) return;
       settled = true;
-      cleanup();
+      cleanupWaiters();
       reject(
         new CliExecutionError('claude-cli', `Failed to spawn claude CLI: ${err.message}`, {
           exitCode: null,
@@ -156,9 +176,10 @@ export async function runClaudeStructured<T>(
     });
 
     child.on('close', (code) => {
+      clearKillTimer();
       if (settled) return;
       settled = true;
-      cleanup();
+      cleanupWaiters();
       resolve({ stdout: stdoutBuf, stderr: stderrBuf, exitCode: code });
     });
 
@@ -223,12 +244,12 @@ export async function runClaudeStructured<T>(
 
     if (env.usage && (typeof env.usage.input_tokens === 'number' || typeof env.usage.output_tokens === 'number')) {
       const modelKeys = env.modelUsage ? Object.keys(env.modelUsage) : [];
+      const cacheWriteTokens = Math.max(0, Number(env.usage.cache_creation_input_tokens ?? 0));
       usage = {
-        inputTokens:
-          Math.max(0, Number(env.usage.input_tokens ?? 0)) +
-          Math.max(0, Number(env.usage.cache_creation_input_tokens ?? 0)),
+        inputTokens: Math.max(0, Number(env.usage.input_tokens ?? 0)),
         outputTokens: Math.max(0, Number(env.usage.output_tokens ?? 0)),
         cacheReadTokens: Math.max(0, Number(env.usage.cache_read_input_tokens ?? 0)),
+        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
         ...(typeof env.total_cost_usd === 'number' && Number.isFinite(env.total_cost_usd)
           ? { costUsd: env.total_cost_usd }
           : {}),
@@ -240,7 +261,22 @@ export async function runClaudeStructured<T>(
     if (env.structured_output !== undefined && env.structured_output !== null) {
       data = env.structured_output as T;
     } else if (typeof env.result === 'string') {
-      data = extractJsonFromText(env.result) as T;
+      try {
+        data = extractJsonFromText(env.result) as T;
+      } catch (err) {
+        if (isRateLimitText(env.result) || isRateLimitText(stderr)) {
+          throw new RateLimitError(
+            'claude-cli',
+            `Claude Code CLI rate limit detected in result: ${env.result.trim().slice(0, 300)}`,
+            { rawOutput: combined }
+          );
+        }
+        throw new CliExecutionError(
+          'claude-cli',
+          `Failed to parse Claude CLI result payload: ${(err as Error).message}`,
+          { exitCode, stderr, stdout }
+        );
+      }
     } else if (env.result && typeof env.result === 'object') {
       data = env.result as T;
     } else {

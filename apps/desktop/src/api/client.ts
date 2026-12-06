@@ -179,8 +179,10 @@ export const apiClient = {
     return request<{ ok: boolean; ts: number }>(API_ROUTES.PING);
   },
 
-  getHealth(): Promise<EnvironmentStatus> {
-    return request<EnvironmentStatus>(API_ROUTES.HEALTH);
+  getHealth(refresh = false): Promise<EnvironmentStatus> {
+    return request<EnvironmentStatus>(
+      `${API_ROUTES.HEALTH}${encodeQuery({ refresh: refresh ? '1' : undefined })}`
+    );
   },
 
   getRepoInfo(repoPath: string): Promise<RepoInfoResponse> {
@@ -387,7 +389,7 @@ export const apiClient = {
     );
   },
 
-  updateFinding(
+  async updateFinding(
     runId: string,
     findingId: string,
     patch: {
@@ -396,14 +398,20 @@ export const apiClient = {
       falsePositiveReason?: string;
       suppressionScope?: SuppressionScope;
     }
-  ): Promise<Finding> {
-    return request<Finding>(
+  ): Promise<Finding & { summary?: ReviewRunSummary }> {
+    const raw = await request<
+      (Finding & { summary?: ReviewRunSummary }) | { finding: Finding; summary?: ReviewRunSummary }
+    >(
       `${API_ROUTES.FINDING_UPDATE}/${encodeURIComponent(runId)}/findings/${encodeURIComponent(findingId)}`,
       {
         method: 'PATCH',
         body: JSON.stringify(patch)
       }
     );
+    if (raw && typeof raw === 'object' && 'finding' in raw && raw.finding) {
+      return { ...raw.finding, summary: raw.summary };
+    }
+    return raw as Finding & { summary?: ReviewRunSummary };
   },
 
   batchUpdateFindings(
@@ -655,7 +663,9 @@ export const apiClient = {
     );
   },
 
-  estimateAiCost(req: AiEstimateRequest): Promise<AiEstimateResponse> {
+  estimateAiCost(
+    req: AiEstimateRequest & { customFocus?: string; disableCache?: boolean }
+  ): Promise<AiEstimateResponse> {
     return request<AiEstimateResponse>(API_ROUTES.AI_ESTIMATE, {
       method: 'POST',
       body: JSON.stringify(req)
@@ -734,6 +744,9 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
   let pollTimer: number | null = null;
   let terminalFallbackTimer: number | null = null;
   let receivedTerminalUpdate = false;
+  let pollAttempts = 0;
+  let lastPollSig = '';
+  const MAX_POLL_ATTEMPTS = 120;
 
   const stopPolling = () => {
     if (pollTimer !== null) {
@@ -748,18 +761,31 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
 
   const fetchLatestRun = async () => {
     if (closed) return;
+    pollAttempts += 1;
+    if (pollAttempts > MAX_POLL_ATTEMPTS) {
+      stopPolling();
+      return;
+    }
     try {
       const run = await apiClient.getRun(runId);
       if (!closed) {
-        if (run.status !== 'running') {
+        const isTerminal = run.status !== 'running';
+        if (isTerminal) {
           receivedTerminalUpdate = true;
         }
-        handlers.onRunUpdated(run);
-        if (run.status !== 'running') {
+        const sig = `${run.status}|${run.findings.length}|${run.completedAt ?? ''}|${run.checkpoints?.length ?? 0}`;
+        if (isTerminal || sig !== lastPollSig) {
+          lastPollSig = sig;
+          handlers.onRunUpdated(run);
+        }
+        if (isTerminal) {
           cleanup();
         }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 410)) {
+        cleanup();
+      }
       // ignore transient errors during poll
     }
   };
@@ -838,22 +864,31 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
   try {
     source = new EventSource(url);
 
+    source.onopen = () => {
+      if (closed) return;
+      pollAttempts = 0;
+      stopPolling();
+    };
+
     source.addEventListener('progress', (ev) => {
+      stopPolling();
       handlePayload((ev as MessageEvent<string>).data, 'progress');
     });
 
     source.addEventListener('run-updated', (ev) => {
+      stopPolling();
       handlePayload((ev as MessageEvent<string>).data, 'run-updated');
     });
 
     source.onmessage = (ev) => {
+      stopPolling();
       handlePayload(ev.data as string);
     };
 
     source.onerror = () => {
-      if (closed) return;
-      // Fallback lightweight poll while SSE reconnects or finishes
-      if (pollTimer === null) {
+      if (closed || receivedTerminalUpdate) return;
+      // Fallback lightweight poll while SSE reconnects or finishes (capped by MAX_POLL_ATTEMPTS)
+      if (pollTimer === null && pollAttempts < MAX_POLL_ATTEMPTS) {
         pollTimer = window.setInterval(() => {
           void fetchLatestRun();
         }, 1800);
@@ -953,7 +988,21 @@ export async function pickDirectoryNative(): Promise<string | null> {
   }
 }
 
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'vscode:', 'cursor:', 'zed:']);
+
+export function isAllowedExternalUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
+  if (!isAllowedExternalUrl(url)) {
+    return;
+  }
   if (isTauri()) {
     try {
       const opener = await import('@tauri-apps/plugin-opener');

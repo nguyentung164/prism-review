@@ -26,6 +26,7 @@ interface ScanProgressOverlayProps {
   onResume: () => void;
   onViewPartial: () => void;
   onEnterLiveReview: () => void;
+  resuming?: boolean;
 }
 
 const PIPELINE_STEPS: Array<{
@@ -72,12 +73,32 @@ const PIPELINE_STEPS: Array<{
   }
 ];
 
-function stageToStepIndex(stage?: ScanProgressEvent['stage']): number {
-  if (!stage) return 0;
-  for (let i = 0; i < PIPELINE_STEPS.length; i++) {
-    if (PIPELINE_STEPS[i].stages.includes(stage)) return i;
+function inferStepIndex(
+  stage?: ScanProgressEvent['stage'],
+  run?: ReviewRun | null
+): number {
+  if (stage) {
+    for (let i = 0; i < PIPELINE_STEPS.length; i++) {
+      if (PIPELINE_STEPS[i].stages.includes(stage)) return i;
+    }
+    if (stage === 'paused-rate-limit') return 3;
+    if (stage === 'error') {
+      if (run && run.checkpoints.length > 0) return 3;
+      if (run && (run.findings.length > 0 || run.units.length > 0)) return 2;
+      if (run?.repoDnaSummary) return 1;
+      return 0;
+    }
   }
-  if (stage === 'paused-rate-limit') return 3;
+  if (run) {
+    if (run.status === 'completed') return 4;
+    if (run.status === 'paused-rate-limit') return 3;
+    if (run.status === 'failed' || run.status === 'cancelled') {
+      if (run.checkpoints.length > 0) return 3;
+      if (run.findings.length > 0 || run.units.length > 0) return 2;
+      if (run.repoDnaSummary) return 1;
+      return 0;
+    }
+  }
   return 0;
 }
 
@@ -87,9 +108,16 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
   onCancel,
   onResume,
   onViewPartial,
-  onEnterLiveReview
+  onEnterLiveReview,
+  resuming = false
 }) => {
   const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const [resumeSubmitted, setResumeSubmitted] = useState(false);
+
+  useEffect(() => {
+    setConfirmingCancel(false);
+    setResumeSubmitted(false);
+  }, [run?.id]);
 
   useEffect(() => {
     if (!confirmingCancel) return;
@@ -97,20 +125,52 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
     return () => window.clearTimeout(timer);
   }, [confirmingCancel]);
 
+  const hasActiveRunningStage = Boolean(
+    progress?.stage &&
+      progress.stage !== 'completed' &&
+      progress.stage !== 'paused-rate-limit' &&
+      progress.stage !== 'error'
+  );
   const isPaused =
-    run?.status === 'paused-rate-limit' || progress?.stage === 'paused-rate-limit';
-  const isError = run?.status === 'failed' || progress?.stage === 'error';
+    progress?.stage === 'paused-rate-limit' ||
+    (!hasActiveRunningStage && run?.status === 'paused-rate-limit');
+  const isError =
+    progress?.stage === 'error' || (!hasActiveRunningStage && run?.status === 'failed');
+  const isCompleted =
+    progress?.stage === 'completed' || (!hasActiveRunningStage && run?.status === 'completed');
+
+  useEffect(() => {
+    if (!isPaused) {
+      setResumeSubmitted(false);
+    }
+  }, [isPaused]);
+
   const canStreamEarly =
     !isPaused &&
     !isError &&
+    !isCompleted &&
     (progress?.stage === 'running-ai-batches' || progress?.stage === 'verifying');
-  const currentIdx = stageToStepIndex(progress?.stage);
-  const percent = Math.max(0, Math.min(100, Math.round(progress?.percent ?? (isPaused ? 74 : 12))));
+  const currentIdx = inferStepIndex(progress?.stage, run);
+  const checkpoints = run?.checkpoints ?? [];
+  const completedCheckpoints = checkpoints.filter((c) => c.status === 'completed').length;
+  const fallbackPausedPercent =
+    checkpoints.length > 0
+      ? Math.min(95, Math.round(55 + (completedCheckpoints / checkpoints.length) * 35))
+      : 70;
+  const rawPercent = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round(
+        progress?.percent ?? (isCompleted ? 100 : isPaused ? fallbackPausedPercent : 12)
+      )
+    )
+  );
+  const percent = isCompleted ? 100 : Math.min(99, rawPercent);
 
   const findingsCount = progress?.findingsSoFar ?? run?.findings.length ?? 0;
   const totalFiles = run?.summary.totalFiles ?? 0;
   const noiseCollapsed = run?.summary.noiseFilesCollapsed ?? 0;
-  const checkpoints = run?.checkpoints ?? [];
   const liveAiUsage = progress?.aiUsage ?? run?.aiUsage;
   const liveAiTokens = (liveAiUsage?.inputTokens ?? 0) + (liveAiUsage?.outputTokens ?? 0);
 
@@ -237,9 +297,10 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
         {/* 5-Stage Pipeline Stepper */}
         <div className="mt-5 flex flex-col gap-1.5">
           {PIPELINE_STEPS.map((step, idx) => {
-            const done = idx < currentIdx || progress?.stage === 'completed';
-            const active = idx === currentIdx && !isPaused && !isError;
+            const done = idx < currentIdx || isCompleted;
+            const active = idx === currentIdx && !isPaused && !isError && !isCompleted;
             const pausedHere = idx === currentIdx && isPaused;
+            const failedHere = idx === currentIdx && isError;
 
             return (
               <div
@@ -249,9 +310,11 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                     ? 'bg-violet-500/12'
                     : pausedHere
                       ? 'bg-amber-500/12'
-                      : done
-                        ? 'bg-emerald-500/[0.07]'
-                        : 'bg-[var(--bg-canvas)]/55 opacity-60'
+                      : failedHere
+                        ? 'bg-rose-500/12'
+                        : done
+                          ? 'bg-emerald-500/[0.07]'
+                          : 'bg-[var(--bg-canvas)]/55 opacity-60'
                 }`}
               >
                 <div
@@ -262,13 +325,17 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                         ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
                         : pausedHere
                           ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
-                          : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
+                          : failedHere
+                            ? 'bg-rose-500/20 text-rose-700 dark:text-rose-300'
+                            : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
                   }`}
                 >
                   {done ? (
                     <CheckCircle2 className="h-4 w-4" />
                   ) : active ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : failedHere ? (
+                    <AlertTriangle className="h-4 w-4" />
                   ) : (
                     step.icon
                   )}
@@ -280,7 +347,15 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                   <div className="text-[11px] text-[var(--text-muted)]">{step.sub}</div>
                 </div>
                 <span className="shrink-0 font-mono text-[10px] font-medium text-[var(--text-muted)]">
-                  {done ? 'Xong' : active ? 'Đang chạy' : pausedHere ? 'Tạm dừng' : 'Chờ'}
+                  {done
+                    ? 'Xong'
+                    : active
+                      ? 'Đang chạy'
+                      : pausedHere
+                        ? 'Tạm dừng'
+                        : failedHere
+                          ? 'Lỗi'
+                          : 'Chờ'}
                 </span>
               </div>
             );
@@ -356,10 +431,19 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
               </button>
               <button
                 type="button"
-                onClick={onResume}
-                className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                disabled={resuming || resumeSubmitted}
+                onClick={() => {
+                  if (resuming || resumeSubmitted) return;
+                  setResumeSubmitted(true);
+                  onResume();
+                }}
+                className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <RotateCcw className="h-3.5 w-3.5" />
+                {resuming || resumeSubmitted ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
                 Tiếp tục từ Checkpoint
               </button>
             </>

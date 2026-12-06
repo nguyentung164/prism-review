@@ -90,6 +90,14 @@ function extractLiteralsAndKeys(
     return;
   }
 
+  if (ts.isRegularExpressionLiteral(unwrapped)) {
+    const val = unwrapped.text.trim();
+    if (val.length >= 4 && val.length <= 160) {
+      literalValues.add(val);
+    }
+    return;
+  }
+
   if (ts.isNumericLiteral(unwrapped)) {
     literalValues.add(unwrapped.text);
     return;
@@ -157,7 +165,10 @@ function extractTypeMemberNames(typeNode: ts.TypeNode, keys: Set<string>): void 
   }
 }
 
-function getDecoratorMeta(cls: ts.ClassDeclaration): {
+function getDecoratorMeta(
+  cls: ts.ClassDeclaration,
+  isAngular19Plus = true,
+): {
   kind: AssetKind | null;
   selector?: string;
   onPush: boolean;
@@ -200,9 +211,11 @@ function getDecoratorMeta(cls: ts.ClassDeclaration): {
       const cd = getPropInitText('changeDetection') ?? '';
       const standaloneText = getPropInitText('standalone');
       const hasImports = Boolean(getPropInitText('imports'));
-      // In Angular 19, components with `standalone: true` OR omitting `standalone: false` with `imports:` are standalone
-      const standalone =
-        standaloneText === 'true' || (standaloneText !== 'false' && hasImports);
+      // In Angular 19+, every @Component without `standalone: false` is standalone by default
+      // (even dumb components with no `imports` array — fixes S1-C4-12).
+      const standalone = isAngular19Plus
+        ? standaloneText !== 'false'
+        : standaloneText === 'true' || (standaloneText !== 'false' && hasImports);
       return {
         kind: 'component',
         selector: getStringProp('selector'),
@@ -259,8 +272,9 @@ export function extractAssetsFromSource(
   filePath: string,
   content: string,
   sourceFile?: ts.SourceFile,
+  opts?: { includeTopLevelLocals?: boolean },
 ): RepoAsset[] {
-  const normPath = filePath.replace(/\\/g, '/');
+  const normPath = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
   const shared = isSharedPath(normPath);
   const sf = sourceFile ?? ts.createSourceFile(normPath, content, ts.ScriptTarget.Latest, true);
   const assets: RepoAsset[] = [];
@@ -269,7 +283,48 @@ export function extractAssetsFromSource(
     sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 
   for (const stmt of sf.statements) {
-    if (!hasExportModifier(stmt)) continue;
+    const isExported = hasExportModifier(stmt);
+    if (!isExported) {
+      // Optional top-level local const/function extraction for PR files (catches unexported duplicate constants/helpers)
+      if (!opts?.includeTopLevelLocals) continue;
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+          const name = decl.name.text;
+          const line = getLine(decl);
+          const init = unwrapExpression(decl.initializer);
+          if (
+            ts.isObjectLiteralExpression(init) ||
+            ts.isArrayLiteralExpression(init) ||
+            ts.isRegularExpressionLiteral(init)
+          ) {
+            const literals = new Set<string>();
+            const keys = new Set<string>();
+            extractLiteralsAndKeys(init, literals, keys);
+            if (literals.size > 0) {
+              const tokens = Array.from(
+                new Set([
+                  ...splitIdentifierTokens(name),
+                  ...Array.from(keys).flatMap((k) => splitIdentifierTokens(k)),
+                ]),
+              );
+              assets.push({
+                id: `${normPath}:${name}:${line}`,
+                name,
+                kind: 'constant',
+                filePath: normPath,
+                line,
+                exported: false,
+                isSharedLocation: shared,
+                tokens,
+                literalValues: Array.from(literals),
+              });
+            }
+          }
+        }
+      }
+      continue;
+    }
 
     if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
@@ -545,9 +600,36 @@ function buildFolderRules(
   return rules;
 }
 
+async function detectAngularMajorVersion(resolvedRoot: string): Promise<number | null> {
+  try {
+    const raw = await fs.readFile(path.join(resolvedRoot, 'package.json'), 'utf8');
+    const pkg = JSON.parse(raw) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const ver = pkg.dependencies?.['@angular/core'] ?? pkg.devDependencies?.['@angular/core'];
+    if (typeof ver === 'string') {
+      const m = ver.match(/(\d+)/);
+      if (m) return Number.parseInt(m[1], 10);
+    }
+  } catch {
+    // ignore unreadable package.json
+  }
+  return null;
+}
+
+const EXCLUDED_SHARED_UTILS_DIR_RE =
+  /(^|\/)(guards|features|interceptors|routes|services|constants?|models?|types|dtos)(\/|$)/i;
+const EXCLUDED_SHARED_MODELS_DIR_RE =
+  /(^|\/)(services|constants?|guards|interceptors|utils|helpers|pipes|features)(\/|$)/i;
+
 export async function scanRepoDNA(repoPath: string): Promise<RepoDNA> {
   const resolvedRoot = path.resolve(repoPath);
-  const { tsFiles, htmlFiles } = await walkRepoFiles(resolvedRoot, MAX_SCAN_FILES);
+  const [{ tsFiles, htmlFiles }, angularMajor] = await Promise.all([
+    walkRepoFiles(resolvedRoot, MAX_SCAN_FILES),
+    detectAngularMajorVersion(resolvedRoot),
+  ]);
+  const isAngular19Plus = angularMajor === null || angularMajor >= 19;
 
   let commitSha: string | undefined;
   try {
@@ -628,9 +710,15 @@ export async function scanRepoDNA(repoPath: string): Promise<RepoDNA> {
                   fileConstDirs.push(dir);
                 }
               } else if (a.kind === 'helper' || a.kind === 'pipe') {
-                fileUtilDirs.push(dir);
+                // Keep sharedUtilsDirs clean: exclude guards/features/services/constants/models (UI-15)
+                if (!EXCLUDED_SHARED_UTILS_DIR_RE.test(dir)) {
+                  fileUtilDirs.push(dir);
+                }
               } else if (a.kind === 'interface' || a.kind === 'type') {
-                fileModelDirs.push(dir);
+                // Keep sharedModelsDirs clean: exclude services/constants/guards/utils/features (UI-15)
+                if (!EXCLUDED_SHARED_MODELS_DIR_RE.test(dir)) {
+                  fileModelDirs.push(dir);
+                }
               } else if (a.kind === 'component') {
                 fileCompDirs.push(dir);
               }
@@ -648,38 +736,43 @@ export async function scanRepoDNA(repoPath: string): Promise<RepoDNA> {
 
           const visit = (node: ts.Node): void => {
             if (ts.isClassDeclaration(node)) {
-              const meta = getDecoratorMeta(node);
+              const meta = getDecoratorMeta(node, isAngular19Plus);
+              const isAbstract =
+                ts.canHaveModifiers(node) &&
+                Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AbstractKeyword));
               if (meta.kind === 'component') {
                 fileComponents++;
                 if (meta.onPush) fileOnPush++;
                 if (meta.standalone) fileStandalone++;
-              } else if (meta.kind === 'service' && node.name) {
+              } else if ((meta.kind === 'service' || isAbstract) && node.name) {
                 const clsName = node.name.text;
                 const clsText = node.getText(sf);
                 if (
                   /\bHttpClient\b/.test(clsText) &&
-                  /(^base.*api|^api.*service|http.*service)/i.test(clsName)
+                  /(^base.*api|^api.*(?:service|client)|^rest.*client|http.*(?:service|wrapper|client))/i.test(clsName)
                 ) {
                   fileBaseApiCandidates.push(clsName);
                 }
               }
 
-              // Check constructor DI
-              for (const member of node.members) {
-                if (ts.isConstructorDeclaration(member) && member.parameters.length > 0) {
-                  const hasDiParam = member.parameters.some(
-                    (p) =>
-                      p.type !== undefined ||
-                      (ts.canHaveModifiers(p) &&
-                        ts.getModifiers(p)?.some(
-                          (m) =>
-                            m.kind === ts.SyntaxKind.PrivateKeyword ||
-                            m.kind === ts.SyntaxKind.PublicKeyword ||
-                            m.kind === ts.SyntaxKind.ProtectedKeyword ||
-                            m.kind === ts.SyntaxKind.ReadonlyKeyword,
-                        )),
-                  );
-                  if (hasDiParam) fileUsesCtorDi = true;
+              // Only count constructor DI on Angular-decorated classes (not plain TS DTO/Helper/Error classes — S1-C4-19)
+              if (meta.kind !== null) {
+                for (const member of node.members) {
+                  if (ts.isConstructorDeclaration(member) && member.parameters.length > 0) {
+                    const hasDiParam = member.parameters.some(
+                      (p) =>
+                        p.type !== undefined ||
+                        (ts.canHaveModifiers(p) &&
+                          ts.getModifiers(p)?.some(
+                            (m) =>
+                              m.kind === ts.SyntaxKind.PrivateKeyword ||
+                              m.kind === ts.SyntaxKind.PublicKeyword ||
+                              m.kind === ts.SyntaxKind.ProtectedKeyword ||
+                              m.kind === ts.SyntaxKind.ReadonlyKeyword,
+                          )),
+                    );
+                    if (hasDiParam) fileUsesCtorDi = true;
+                  }
                 }
               }
             }
@@ -695,7 +788,12 @@ export async function scanRepoDNA(repoPath: string): Promise<RepoDNA> {
                 callee === 'input.required' ||
                 callee === 'output' ||
                 callee === 'model' ||
-                callee === 'linkedSignal'
+                callee === 'model.required' ||
+                callee === 'linkedSignal' ||
+                callee === 'toSignal' ||
+                callee === 'resource' ||
+                callee === 'rxResource' ||
+                callee === 'httpResource'
               ) {
                 fileUsesSignals = true;
               }
@@ -703,9 +801,9 @@ export async function scanRepoDNA(repoPath: string): Promise<RepoDNA> {
 
             if (ts.isNewExpression(node)) {
               const exprText = node.expression.getText(sf);
+              // Only count BehaviorSubject / ReplaySubject as stateful RxJS (not event-trigger Subject — S1-C4-19)
               if (
                 exprText === 'BehaviorSubject' ||
-                exprText === 'Subject' ||
                 exprText === 'ReplaySubject'
               ) {
                 fileUsesBehaviorSubject = true;

@@ -5,12 +5,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Dna,
   ExternalLink,
   Eye,
   FileCode2,
   GitFork,
   Loader2,
+  MinusCircle,
   Radio,
   RotateCcw,
   Send,
@@ -40,18 +42,38 @@ function hasApplicableLocalFix(finding: Finding): boolean {
   ) {
     return true;
   }
-  if (finding.suggestion) {
-    const s = finding.suggestion.trim();
-    if (/```[\s\S]+?```/.test(s)) return true;
-    if (
-      /^(import|export|const|let|var|return|this\.|@|<|readonly\b|private\b|public\b|protected\b)/.test(
-        s
-      )
-    ) {
-      return true;
-    }
-  }
   return false;
+}
+
+function formatGoldenEnum(
+  kind: 'di' | 'state' | 'controlFlow' | 'cd' | 'component',
+  value: string
+): string {
+  switch (kind) {
+    case 'di':
+      if (value === 'inject') return 'inject()';
+      if (value === 'constructor') return 'constructor DI';
+      if (value === 'mixed') return 'Hỗn hợp';
+      return value;
+    case 'state':
+      if (value === 'signals') return 'Signals';
+      if (value === 'rxjs-subject') return 'RxJS Subject';
+      if (value === 'mixed') return 'Hỗn hợp';
+      return value;
+    case 'controlFlow':
+      if (value === 'modern-at') return '@if/@for';
+      if (value === 'structural-star') return '*ngIf/*ngFor';
+      if (value === 'mixed') return 'Hỗn hợp';
+      return value;
+    case 'cd':
+      if (value === 'mixed') return 'Hỗn hợp';
+      return value;
+    case 'component':
+      if (value === 'standalone') return 'Standalone';
+      if (value === 'ngmodule') return 'NgModule';
+      if (value === 'mixed') return 'Hỗn hợp';
+      return value;
+  }
 }
 
 export type InspectorTab = 'drift' | 'dna' | 'blast' | 'accepted';
@@ -95,9 +117,19 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     editorLabel
   }) => {
     const acceptedFindings = useMemo(
-      () => run.findings.filter((f) => f.decision === 'accepted'),
+      () => run.findings.filter((f) => !f.shadow && f.decision === 'accepted'),
       [run.findings]
     );
+
+    // Reconcile Inspector "Trùng lặp" tab with SummaryBar Tab 2 (Repo DNA duplicates + hygiene copy-paste blocks)
+    const copyPasteFindings = useMemo(
+      () =>
+        run.findings.filter(
+          (f) => !f.shadow && f.category === 'duplicate' && !f.duplicateMatch
+        ),
+      [run.findings]
+    );
+    const totalDuplicateCount = run.duplicates.length + copyPasteFindings.length;
 
     const blastCallers = selectedUnit?.blastRadius ?? [];
     const externalCallers = useMemo(
@@ -142,14 +174,14 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
       {
         id: 'dna',
         label: 'Trùng lặp',
-        tooltip: 'Repo DNA — đối chiếu constant, enum, helper trùng với tài sản sẵn có',
-        count: run.duplicates.length,
+        tooltip: 'Repo DNA & Copy-paste — đối chiếu constant, enum, helper trùng và khối lặp code trong PR',
+        count: totalDuplicateCount,
         icon: <Dna className="h-3.5 w-3.5" />
       },
       {
         id: 'blast',
         label: 'Ảnh hưởng',
-        tooltip: 'Blast Radius — các file ngoài PR đang gọi symbol vừa thay đổi',
+        tooltip: 'Blast Radius (Unit đang chọn) — các file ngoài PR đang gọi symbol vừa thay đổi',
         count: externalCallers.length,
         icon: <Radio className="h-3.5 w-3.5" />
       },
@@ -218,6 +250,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
             <RepoDnaPanel
               summary={run.repoDnaSummary}
               duplicates={run.duplicates}
+              copyPasteFindings={copyPasteFindings}
               onJumpToFile={onJumpToFile}
               onPeekFile={onPeekFile}
             />
@@ -280,7 +313,7 @@ const DriftPanel: React.FC<{
   return (
     <div className="flex flex-col gap-3">
       <div className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-        Phát hiện dấu hiệu nhiều phiên AI code không đồng nhất trong cùng PR hoặc lệch chuẩn dự án.
+        Phát hiện dấu hiệu nhiều phiên AI code không đồng nhất trong cùng PR hoặc lệch chuẩn dự án (thống kê trên các khai báo được thêm/sửa trong PR).
       </div>
 
       {metrics.map((metric) => {
@@ -301,6 +334,9 @@ const DriftPanel: React.FC<{
                   <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
                     {metric.canonicalLabel}
                   </span>
+                  {metric.repoBaseline && (
+                    <span className="ml-1 opacity-80">({metric.repoBaseline})</span>
+                  )}
                 </div>
               </div>
               <span
@@ -314,18 +350,16 @@ const DriftPanel: React.FC<{
               </span>
             </div>
 
-            {/* Stacked Horizontal Split Bar */}
+            {/* Stacked Horizontal Split Bar (color always matches legend: canonical = emerald, non-canonical = amber) */}
             <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
-              {metric.variants.map((v, idx) => (
+              {metric.variants.map((v) => (
                 <div
                   key={v.label}
                   style={{ width: `${Math.max(v.percentage, v.count > 0 ? 6 : 0)}%` }}
                   className={`h-full transition-all ${
                     v.isCanonical
                       ? 'bg-gradient-to-r from-emerald-500 to-teal-400'
-                      : idx === 1
-                        ? 'bg-gradient-to-r from-amber-500 to-orange-400'
-                        : 'bg-violet-500'
+                      : 'bg-gradient-to-r from-amber-500 to-orange-400'
                   }`}
                   title={`${v.label}: ${v.count} files (${v.percentage}%)`}
                 />
@@ -412,10 +446,12 @@ const DriftPanel: React.FC<{
 const RepoDnaPanel: React.FC<{
   summary?: ReviewRun['repoDnaSummary'];
   duplicates: DuplicateMatch[];
-  onJumpToFile: (filePath: string) => void;
+  copyPasteFindings: Finding[];
+  onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
-}> = ({ summary, duplicates, onJumpToFile, onPeekFile }) => {
+}> = ({ summary, duplicates, copyPasteFindings, onJumpToFile, onPeekFile }) => {
   const gp = summary?.goldenPatterns;
+  const totalCount = duplicates.length + copyPasteFindings.length;
 
   return (
     <div className="flex flex-col gap-3.5">
@@ -443,14 +479,17 @@ const RepoDnaPanel: React.FC<{
 
           {gp && (
             <div className="mt-2.5 flex flex-wrap gap-1.5">
-              <GoldenPill label="DI" value={gp.diStyle} />
-              <GoldenPill label="State" value={gp.stateStyle} />
+              <GoldenPill label="DI" value={formatGoldenEnum('di', gp.diStyle)} />
+              <GoldenPill label="State" value={formatGoldenEnum('state', gp.stateStyle)} />
               <GoldenPill
                 label="Template"
-                value={gp.controlFlowStyle === 'modern-at' ? '@if/@for' : gp.controlFlowStyle}
+                value={formatGoldenEnum('controlFlow', gp.controlFlowStyle)}
               />
-              <GoldenPill label="CD" value={gp.changeDetectionDefault} />
-              <GoldenPill label="Style" value={gp.componentStyle} />
+              <GoldenPill label="CD" value={formatGoldenEnum('cd', gp.changeDetectionDefault)} />
+              <GoldenPill
+                label="Style"
+                value={formatGoldenEnum('component', gp.componentStyle)}
+              />
             </div>
           )}
         </div>
@@ -458,74 +497,123 @@ const RepoDnaPanel: React.FC<{
 
       <div>
         <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-[var(--text-primary)]">
-          <span>Trùng lặp & Đẻ thừa phát hiện</span>
+          <span>Trùng lặp &amp; Đẻ thừa phát hiện</span>
           <span className="font-mono text-[10px] text-amber-700 tabular-nums dark:text-amber-300">
-            {duplicates.length} mục
+            {totalCount} mục
           </span>
         </div>
 
-        {duplicates.length === 0 ? (
+        {totalCount === 0 ? (
           <EmptyInspector
             icon={<Dna className="h-6 w-6 text-emerald-700 dark:text-emerald-400" />}
             title="Không có file trùng lặp"
-            sub="Tất cả constant, enum và helper mới tạo không trùng với tài sản sẵn có."
+            sub="Tất cả constant, enum, helper và đoạn code mới tạo không trùng lặp."
           />
         ) : (
-          <div className="flex flex-col gap-2">
-            {duplicates.map((dup, idx) => (
-              <div
-                key={`${dup.newFilePath}-${dup.newSymbol}-${idx}`}
-                onClick={() => onJumpToFile(dup.newFilePath)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onJumpToFile(dup.newFilePath);
-                  }
-                }}
-                className="prism-card group flex cursor-pointer flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:bg-[var(--bg-surface-2)]/75"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-mono text-xs font-semibold text-amber-700 dark:text-amber-300">
-                    {dup.newSymbol}
-                  </span>
-                  <span className="shrink-0 rounded-full bg-amber-500/18 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                    {Math.round(dup.similarity * 100)}%
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
-                  <span className="truncate font-mono text-rose-700 dark:text-rose-300">
-                    {fileBasename(dup.newFilePath)}
-                  </span>
-                  <ArrowRight className="h-3 w-3 shrink-0" />
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onPeekFile(
-                        dup.existingAsset.filePath,
-                        dup.existingAsset.line,
-                        dup.existingAsset.name,
-                        'Tài sản sẵn có trong Repo DNA'
-                      );
-                    }}
-                    className="inline-flex min-w-0 items-center gap-1 truncate rounded px-1 py-0.5 font-mono text-emerald-700 transition-colors hover:bg-emerald-500/12 hover:underline dark:text-emerald-300"
-                    title={`Xem nhanh ${dup.existingAsset.filePath}:${dup.existingAsset.line}`}
-                  >
-                    <Eye className="h-2.5 w-2.5 shrink-0" />
-                    <span className="truncate">{fileBasename(dup.existingAsset.filePath)}</span>
-                  </button>
-                </div>
-
-                {dup.overlappingValues.length > 0 && (
-                  <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                    Giá trị: {dup.overlappingValues.slice(0, 4).join(', ')}
+          <div className="flex flex-col gap-3">
+            {duplicates.length > 0 && (
+              <div className="flex flex-col gap-2">
+                {copyPasteFindings.length > 0 && (
+                  <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    <span>Trùng tài sản Repo DNA</span>
+                    <span className="font-mono tabular-nums">{duplicates.length}</span>
                   </div>
                 )}
+                {duplicates.map((dup, idx) => (
+                  <div
+                    key={`${dup.newFilePath}-${dup.newSymbol}-${idx}`}
+                    onClick={() => onJumpToFile(dup.newFilePath, undefined, dup.newLine)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onJumpToFile(dup.newFilePath, undefined, dup.newLine);
+                      }
+                    }}
+                    className="prism-card group flex cursor-pointer flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:bg-[var(--bg-surface-2)]/75"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-xs font-semibold text-amber-700 dark:text-amber-300">
+                        {dup.newSymbol}
+                      </span>
+                      <span className="shrink-0 rounded-full bg-amber-500/18 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                        {Math.round(dup.similarity * 100)}%
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
+                      <span className="truncate font-mono text-rose-700 dark:text-rose-300">
+                        {fileBasename(dup.newFilePath)}:{dup.newLine}
+                      </span>
+                      <ArrowRight className="h-3 w-3 shrink-0" />
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPeekFile(
+                            dup.existingAsset.filePath,
+                            dup.existingAsset.line,
+                            dup.existingAsset.name,
+                            'Tài sản sẵn có trong Repo DNA'
+                          );
+                        }}
+                        className="inline-flex min-w-0 items-center gap-1 truncate rounded px-1 py-0.5 font-mono text-emerald-700 transition-colors hover:bg-emerald-500/12 hover:underline dark:text-emerald-300"
+                        title={`Xem nhanh ${dup.existingAsset.filePath}:${dup.existingAsset.line}`}
+                      >
+                        <Eye className="h-2.5 w-2.5 shrink-0" />
+                        <span className="truncate">{fileBasename(dup.existingAsset.filePath)}</span>
+                      </button>
+                    </div>
+
+                    {dup.overlappingValues.length > 0 && (
+                      <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        Giá trị: {dup.overlappingValues.slice(0, 4).join(', ')}
+                      </div>
+                    )}
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
+
+            {copyPasteFindings.length > 0 && (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <span className="inline-flex items-center gap-1">
+                    <Copy className="h-3 w-3 text-amber-700 dark:text-amber-300" />
+                    Copy-paste trong PR
+                  </span>
+                  <span className="font-mono tabular-nums">{copyPasteFindings.length}</span>
+                </div>
+                {copyPasteFindings.map((f) => {
+                  const sev = SEVERITY_META[f.severity];
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => onJumpToFile(f.filePath, f.id, f.line)}
+                      className="prism-card group flex w-full flex-col gap-1 rounded-xl p-3 text-left transition-all hover:bg-[var(--bg-surface-2)]/75"
+                      title={`${f.filePath}:${f.line}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex min-w-0 items-center gap-1.5 font-mono text-[10.5px] font-semibold text-amber-700 dark:text-amber-300">
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${sev.dotClass}`} />
+                          <span className="truncate">
+                            {fileBasename(f.filePath)}:{f.line}
+                          </span>
+                        </span>
+                        <span className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-muted)]">
+                          {f.ruleId}
+                        </span>
+                      </div>
+                      <div className="line-clamp-2 text-[11.5px] font-medium text-[var(--text-primary)]">
+                        {f.title}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -561,31 +649,68 @@ const BlastRadiusPanel: React.FC<{
   onOpenInEditor,
   editorLabel
 }) => {
-  const compilerBanner = compilerCheck?.ran ? (
-    <div
-      className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px] font-semibold ${
-        compilerCheck.brokenExternalCallers > 0
-          ? 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
-          : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-      }`}
-    >
-      <span className="inline-flex items-center gap-1.5">
-        {compilerCheck.brokenExternalCallers > 0 ? (
-          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-        ) : (
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-        )}
-        <span>
-          {compilerCheck.brokenExternalCallers > 0
-            ? `${compilerCheck.tool === 'none' ? 'tsc/ngc' : compilerCheck.tool}: ${compilerCheck.brokenExternalCallers} caller vỡ build`
-            : `✓ Build sạch (0 caller vỡ)`}
+  const compilerToolName =
+    compilerCheck && compilerCheck.tool !== 'none' ? compilerCheck.tool : 'tsc';
+  const compilerBanner = compilerCheck ? (
+    compilerCheck.ran ? (
+      <div
+        className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px] font-semibold ${
+          compilerCheck.brokenExternalCallers > 0
+            ? 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
+            : compilerCheck.totalErrors > 0
+              ? 'bg-amber-500/14 text-amber-800 dark:text-amber-300'
+              : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+        }`}
+      >
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          {compilerCheck.brokenExternalCallers > 0 ? (
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+          ) : compilerCheck.totalErrors > 0 ? (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+          )}
+          <span className="truncate">
+            {compilerCheck.brokenExternalCallers > 0
+              ? `${compilerToolName}: ${compilerCheck.brokenExternalCallers} caller vỡ build (Toàn PR)`
+              : compilerCheck.totalErrors > 0
+                ? `${compilerCheck.totalErrors} lỗi TS (0 caller ngoài PR vỡ · Toàn PR)`
+                : `✓ Build sạch · 0 caller vỡ (Toàn PR)`}
+          </span>
         </span>
-      </span>
-      <span className="font-mono text-[10px] font-normal opacity-80 tabular-nums">
-        {compilerCheck.tool !== 'none' ? compilerCheck.tool : 'tsc'}
-        {compilerCheck.durationMs > 0 ? ` · ${(compilerCheck.durationMs / 1000).toFixed(1)}s` : ''}
-      </span>
-    </div>
+        <span className="shrink-0 font-mono text-[10px] font-normal opacity-80 tabular-nums">
+          {compilerToolName}
+          {compilerCheck.durationMs > 0 ? ` · ${(compilerCheck.durationMs / 1000).toFixed(1)}s` : ''}
+        </span>
+      </div>
+    ) : (
+      <div
+        title={compilerCheck.error || `Chưa chạy kiểm tra ${compilerToolName}`}
+        className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px] font-medium ${
+          compilerCheck.error
+            ? 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
+            : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+        }`}
+      >
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          {compilerCheck.error ? (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <MinusCircle className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          )}
+          <span className="truncate">
+            {compilerCheck.error
+              ? `Không thể chạy ${compilerToolName} (Toàn PR)`
+              : `Chưa chạy kiểm tra ${compilerToolName} (Toàn PR)`}
+          </span>
+        </span>
+        {compilerCheck.error && (
+          <span className="max-w-[110px] shrink-0 truncate font-mono text-[10px] opacity-80">
+            {compilerCheck.error}
+          </span>
+        )}
+      </div>
+    )
   ) : null;
 
   if (!unit) {
@@ -607,8 +732,8 @@ const BlastRadiusPanel: React.FC<{
         {compilerBanner}
         <EmptyInspector
           icon={<Radio className="h-6 w-6 text-emerald-700 dark:text-emerald-400" />}
-          title="Phạm vi ảnh hưởng an toàn"
-          sub={`Không tìm thấy file nào bên ngoài PR đang gọi trực tiếp symbol đã thay đổi trong ${unit.name}.`}
+          title="Unit này không có caller bị ảnh hưởng"
+          sub={`Không tìm thấy file nào bên ngoài PR đang gọi trực tiếp symbol đã thay đổi trong ${unit.name} (Unit đang chọn).`}
         />
       </div>
     );
@@ -773,7 +898,7 @@ const BlastRadiusPanel: React.FC<{
 const AcceptedQueuePanel: React.FC<{
   accepted: Finding[];
   onUnaccept: (findingId: string) => void;
-  onJumpToFile: (filePath: string, findingId: string) => void;
+  onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
   onOpenExport: (initialTab: 'github' | 'prompt') => void;
   appliedPatches?: Record<string, AppliedLocalPatchSummary>;
   applyingFindingId?: string | null;
@@ -843,7 +968,7 @@ const AcceptedQueuePanel: React.FC<{
                     <div className="flex min-w-0 items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => onJumpToFile(f.filePath, f.id)}
+                        onClick={() => onJumpToFile(f.filePath, f.id, f.line)}
                         className="flex min-w-0 items-center gap-1.5 text-left"
                         title={`${f.filePath}:${f.line}`}
                       >
@@ -876,7 +1001,7 @@ const AcceptedQueuePanel: React.FC<{
 
                     <button
                       type="button"
-                      onClick={() => onJumpToFile(f.filePath, f.id)}
+                      onClick={() => onJumpToFile(f.filePath, f.id, f.line)}
                       className="mt-1 block w-full text-left"
                     >
                       <div className="line-clamp-2 text-xs font-medium text-[var(--text-primary)]">

@@ -37,6 +37,13 @@ interface StoredLocalPatch {
   afterContent: string;
   afterSha256: string;
   fileMode: number;
+  beforeLines: string[];
+  afterLines: string[];
+  /** Optional secondary import edit applied for ng-missing-onpush so targeted hunk undo can revert cleanly */
+  secondaryImportEdit?: {
+    beforeImportText: string;
+    afterImportText: string;
+  };
 }
 
 const MAX_STORED_PATCHES = 100;
@@ -44,7 +51,27 @@ const AST_GREP_LINE_TOLERANCE = 2;
 const DEGENERATE_META_ONLY_RE = /^[\s;]*(?:\$\$\$|\$)[A-Z0-9_]*[\s;]*$/;
 
 const localPatchStore = new Map<string, StoredLocalPatch>();
+const fileLockQueues = new Map<string, Promise<void>>();
 let cachedSgModule: AstGrepModule | null | undefined;
+
+async function withFileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const previous = fileLockQueues.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => next);
+  fileLockQueues.set(lockKey, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (fileLockQueues.get(lockKey) === chained) {
+      fileLockQueues.delete(lockKey);
+    }
+  }
+}
 
 function getAstGrepModule(): AstGrepModule | null {
   if (cachedSgModule !== undefined) {
@@ -136,6 +163,13 @@ async function resolveContainedTargetFile(
   }
 
   const relativePosixPath = path.relative(repoReal, targetReal).split(path.sep).join('/');
+  const pathSegments = relativePosixPath.split('/');
+  if (pathSegments.some((seg) => seg === '.git')) {
+    throw new Error(
+      `Security violation: modifying files inside ".git/" ("${relativePosixPath}") is forbidden.`,
+    );
+  }
+
   return {
     repoReal,
     targetReal,
@@ -474,6 +508,170 @@ function tryAstGrepRewrite(
   return null;
 }
 
+function extractEmbeddedMarkdownFence(raw: string): string | null {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const trimmedLines = normalized.split('\n');
+  for (let i = 0; i < trimmedLines.length; i++) {
+    const m = trimmedLines[i].match(/^[ \t]*(`{3,})[^`]*$/);
+    if (!m) continue;
+    const fence = m[1];
+    const closeRe = new RegExp(`^[ \\t]*${fence}[ \\t]*$`);
+    for (let j = i + 1; j < trimmedLines.length; j++) {
+      if (closeRe.test(trimmedLines[j])) {
+        return trimmedLines.slice(i + 1, j).join('\n');
+      }
+    }
+  }
+  return null;
+}
+
+const VIETNAMESE_DIACRITIC_RE =
+  /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+
+const PROSE_LEADING_RE =
+  /^(?:nên|hãy|cần|không\s+nên|không\s+được|sử\s+dụng|thêm|xóa|bọc|thay|đổi|kiểm\s+tra|chuyển|đưa|tách|gỡ|cân\s+nhắc|lưu\s+ý|ensure|consider|please|avoid|prefer|replace|remove|refactor|should|must|check\s+that|make\s+sure|remember\s+to)\b/i;
+
+function stripQuotedLiteralsAndComments(line: string): string {
+  return line
+    .replace(/\/\/.*$/, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""');
+}
+
+function isLikelyProseNotCode(text: string): boolean {
+  const lines = text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length === 0) return false;
+
+  for (const line of lines) {
+    // Allow explicit code comments
+    if (/^(?:\/\/|\/\*|\*|<!--)/.test(line)) continue;
+    const withoutStrings = stripQuotedLiteralsAndComments(line).trim();
+    if (!withoutStrings) continue;
+
+    // Vietnamese diacritics outside strings/comments are never valid TypeScript/HTML/CSS code
+    if (VIETNAMESE_DIACRITIC_RE.test(withoutStrings)) {
+      return true;
+    }
+
+    // Natural-language imperative sentence lacking code syntax punctuation
+    if (
+      PROSE_LEADING_RE.test(withoutStrings) &&
+      withoutStrings.split(/\s+/).length >= 4 &&
+      !/[=;{}[\]()<>:]/.test(withoutStrings)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertNotProseCode(code: string, sourceLabel: string): void {
+  if (isLikelyProseNotCode(code)) {
+    throw new Error(
+      `Refusing to write natural-language prose (${sourceLabel}) into source file. Only verified code snippets or structured fixes may be auto-applied.`,
+    );
+  }
+}
+
+function normalizeLineForDriftCheck(text: string): string {
+  return text.trim().replace(/\s+/g, ' ');
+}
+
+function verifyDiskLinesMatchFinding(
+  diskLines: string[],
+  finding: Finding,
+): void {
+  const expectedRaw = (finding.codeSnippet ?? finding.evidenceQuote ?? '').trim();
+  if (!expectedRaw) return;
+
+  const normExpected = normalizeLineForDriftCheck(expectedRaw);
+  if (normExpected.length === 0) return;
+
+  const normDisk = normalizeLineForDriftCheck(diskLines.join('\n'));
+  if (!normDisk) {
+    const err = new Error(
+      `File "${finding.filePath}" line ${finding.line} changed externally (empty line on disk, expected "${normExpected.slice(0, 80)}"). Rescan before applying fix.`,
+    ) as Error & { statusCode?: number };
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const matches =
+    normDisk === normExpected ||
+    normDisk.includes(normExpected) ||
+    normExpected.includes(normDisk);
+
+  if (!matches) {
+    const err = new Error(
+      `File "${finding.filePath}" changed externally near line ${finding.line} (409 Conflict): disk content no longer matches expected snippet "${normExpected.slice(0, 80)}". Please rescan before auto-fixing.`,
+    ) as Error & { statusCode?: number };
+    err.statusCode = 409;
+    throw err;
+  }
+}
+
+function ensureAngularOnPushImport(
+  content: string,
+  eol: string,
+): {
+  nextContent: string;
+  secondaryImportEdit?: { beforeImportText: string; afterImportText: string };
+} {
+  // Already has ChangeDetectionStrategy imported or referenced in an import statement
+  if (/import\s*\{[^}]*\bChangeDetectionStrategy\b[^}]*\}\s*from\s*['"]@angular\/core['"]/.test(content)) {
+    return { nextContent: content };
+  }
+
+  const importRe = /import\s*\{([^}]*)\}\s*from\s*(['"])@angular\/core\2\s*;?/;
+  const match = content.match(importRe);
+  if (match && match.index !== undefined) {
+    const beforeImportText = match[0];
+    const inner = match[1];
+    const quote = match[2];
+    const hasTrailingSemicolon = beforeImportText.trimEnd().endsWith(';');
+
+    let afterImportText: string;
+    if (inner.includes('\n')) {
+      const innerLines = inner.split(/\r?\n/);
+      const indentMatch = innerLines.find((l) => l.trim().length > 0)?.match(/^([ \t]+)/);
+      const memberIndent = indentMatch?.[1] ?? '  ';
+      const cleanedInner = inner.replace(/\s+$/, '');
+      const needsComma = cleanedInner.trim().length > 0 && !cleanedInner.trimEnd().endsWith(',');
+      afterImportText = `import {${cleanedInner}${needsComma ? ',' : ''}${eol}${memberIndent}ChangeDetectionStrategy${eol}} from ${quote}@angular/core${quote}${hasTrailingSemicolon ? ';' : ''}`;
+    } else {
+      const symbols = inner
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!symbols.includes('ChangeDetectionStrategy')) {
+        symbols.push('ChangeDetectionStrategy');
+      }
+      afterImportText = `import { ${symbols.join(', ')} } from ${quote}@angular/core${quote}${hasTrailingSemicolon ? ';' : ''}`;
+    }
+
+    const nextContent =
+      content.slice(0, match.index) +
+      afterImportText +
+      content.slice(match.index + beforeImportText.length);
+    return {
+      nextContent,
+      secondaryImportEdit: { beforeImportText, afterImportText },
+    };
+  }
+
+  // Fallback: prepend dedicated import line at the top of the file
+  const importLine = `import { ChangeDetectionStrategy } from '@angular/core';`;
+  return {
+    nextContent: `${importLine}${eol}${content}`,
+    secondaryImportEdit: { beforeImportText: '', afterImportText: `${importLine}${eol}` },
+  };
+}
+
 interface ResolvedReplacementSpec {
   cleanedCode: string;
   startLine: number;
@@ -484,12 +682,14 @@ interface ResolvedReplacementSpec {
 function resolveLineReplacementSpec(
   finding: Finding,
   suggestedCodeOverride?: string,
+  allowSuggestionFenceFallback = true,
 ): ResolvedReplacementSpec {
   if (suggestedCodeOverride !== undefined) {
     const cleaned = stripMarkdownCodeFences(suggestedCodeOverride, false);
     if (cleaned.trim().length === 0) {
       throw new Error('Suggested code override is empty or contains only whitespace.');
     }
+    assertNotProseCode(cleaned, 'suggestedCodeOverride');
     return {
       cleanedCode: cleaned,
       startLine: finding.line,
@@ -506,6 +706,7 @@ function resolveLineReplacementSpec(
         `Finding "${finding.id}" has an empty or whitespace-only suggestedCode value.`,
       );
     }
+    assertNotProseCode(cleaned, 'suggestedCode');
     return {
       cleanedCode: cleaned,
       startLine: finding.line,
@@ -532,6 +733,7 @@ function resolveLineReplacementSpec(
         `Finding "${finding.id}" has an empty or whitespace-only githubSuggestion replacement.`,
       );
     }
+    assertNotProseCode(cleaned, 'githubSuggestion');
     return {
       cleanedCode: cleaned,
       startLine,
@@ -540,11 +742,13 @@ function resolveLineReplacementSpec(
     };
   }
 
-  if (typeof finding.suggestion === 'string') {
-    const cleaned = stripMarkdownCodeFences(finding.suggestion, true);
-    if (cleaned.trim().length > 0) {
+  // Only extract explicit markdown fenced code blocks from finding.suggestion — NEVER write unfenced prose!
+  if (allowSuggestionFenceFallback && typeof finding.suggestion === 'string') {
+    const fenced = extractEmbeddedMarkdownFence(finding.suggestion);
+    if (fenced !== null && fenced.trim().length > 0) {
+      assertNotProseCode(fenced, 'suggestion code block');
       return {
-        cleanedCode: cleaned,
+        cleanedCode: fenced,
         startLine: finding.line,
         endLine: finding.endLine ?? finding.line,
         allowEmptyDeletion: false,
@@ -553,13 +757,14 @@ function resolveLineReplacementSpec(
   }
 
   throw new Error(
-    `Finding "${finding.id}" does not contain suggested code to apply. Provide suggestedCodeOverride or configure a rule fixPattern.`,
+    `Finding "${finding.id}" does not contain verified replacement code to apply. Provide suggestedCodeOverride, a fenced code block, githubSuggestion, or configure a rule fixPattern.`,
   );
 }
 
 function applyLineReplaceRewrite(
   originalContent: string,
   spec: ResolvedReplacementSpec,
+  finding: Finding,
 ): PatchRewriteResult {
   const eol = originalContent.includes('\r\n') ? '\r\n' : '\n';
   const hasTrailingNewline = originalContent.endsWith('\n');
@@ -571,12 +776,26 @@ function applyLineReplaceRewrite(
     : originalContent;
 
   const lines =
-    originalContent.length === 0 ? [''] : bodyWithoutTrailingNewline.split(/\r?\n/);
+    originalContent.length === 0 ? [] : bodyWithoutTrailingNewline.split(/\r?\n/);
 
-  const startIdx = Math.max(0, Math.min(lines.length - 1, spec.startLine - 1));
-  const endIdx = Math.max(startIdx, Math.min(lines.length - 1, spec.endLine - 1));
+  if (
+    !Number.isInteger(spec.startLine) ||
+    !Number.isInteger(spec.endLine) ||
+    spec.startLine < 1 ||
+    spec.endLine < spec.startLine ||
+    spec.endLine > lines.length
+  ) {
+    throw new Error(
+      `Out-of-bounds line range (${spec.startLine}-${spec.endLine}) for "${finding.filePath}" which has ${lines.length} line(s). File may have changed externally; please rescan.`,
+    );
+  }
+
+  const startIdx = spec.startLine - 1;
+  const endIdx = spec.endLine - 1;
 
   const beforeLines = lines.slice(startIdx, endIdx + 1);
+  verifyDiskLinesMatchFinding(beforeLines, finding);
+
   let replacementLines: string[];
 
   if (spec.allowEmptyDeletion && spec.cleanedCode === '') {
@@ -634,6 +853,9 @@ async function writeFileAtomically(
 
   try {
     await fs.writeFile(tmpPath, buf, mode !== undefined ? { mode } : undefined);
+    if (mode !== undefined) {
+      await fs.chmod(tmpPath, mode).catch(() => {});
+    }
     await fs.rename(tmpPath, filePath);
     return buf.byteLength;
   } catch (err) {
@@ -651,6 +873,87 @@ function rememberLocalPatch(record: StoredLocalPatch): void {
   }
 }
 
+function splitContentLinesPreservingMeta(content: string): {
+  lines: string[];
+  eol: string;
+  hasTrailingNewline: boolean;
+} {
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const hasTrailingNewline = content.endsWith('\n');
+  const body = hasTrailingNewline
+    ? content.endsWith('\r\n')
+      ? content.slice(0, -2)
+      : content.slice(0, -1)
+    : content;
+  const lines = content.length === 0 ? [] : body.split(/\r?\n/);
+  return { lines, eol, hasTrailingNewline };
+}
+
+function linesSliceEquals(lines: string[], startIdx: number, expected: string[]): boolean {
+  if (startIdx < 0 || startIdx + expected.length > lines.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    if (lines[startIdx + i] !== expected[i]) return false;
+  }
+  return true;
+}
+
+function tryTargetedHunkRevert(
+  currentContent: string,
+  record: StoredLocalPatch,
+): string | null {
+  if (record.afterLines.length === 0) {
+    return null;
+  }
+
+  let workingContent = currentContent;
+
+  // 1. Revert secondary import edit first if applicable (e.g. ng-missing-onpush)
+  if (record.secondaryImportEdit) {
+    const { beforeImportText, afterImportText } = record.secondaryImportEdit;
+    const firstIdx = workingContent.indexOf(afterImportText);
+    if (firstIdx === -1 || workingContent.indexOf(afterImportText, firstIdx + 1) !== -1) {
+      return null;
+    }
+    workingContent =
+      workingContent.slice(0, firstIdx) +
+      beforeImportText +
+      workingContent.slice(firstIdx + afterImportText.length);
+  }
+
+  const { lines, eol, hasTrailingNewline } = splitContentLinesPreservingMeta(workingContent);
+  const expectedStartIdx = record.summary.line - 1;
+  let targetIdx = -1;
+
+  if (linesSliceEquals(lines, expectedStartIdx, record.afterLines)) {
+    targetIdx = expectedStartIdx;
+  } else {
+    const matches: number[] = [];
+    for (let i = 0; i <= lines.length - record.afterLines.length; i++) {
+      if (linesSliceEquals(lines, i, record.afterLines)) {
+        matches.push(i);
+        if (matches.length > 1) break;
+      }
+    }
+    if (matches.length === 1) {
+      targetIdx = matches[0];
+    }
+  }
+
+  if (targetIdx === -1) {
+    return null;
+  }
+
+  const revertedLines = [
+    ...lines.slice(0, targetIdx),
+    ...record.beforeLines,
+    ...lines.slice(targetIdx + record.afterLines.length),
+  ];
+
+  return revertedLines.length === 0
+    ? ''
+    : `${revertedLines.join(eol)}${hasTrailingNewline ? eol : ''}`;
+}
+
 export async function applyFindingFixToLocalFile(
   params: ApplyFindingFixParams,
 ): Promise<AppliedLocalPatchSummary> {
@@ -660,52 +963,88 @@ export async function applyFindingFixToLocalFile(
     finding.filePath,
   );
 
-  const beforeContent = await fs.readFile(targetReal, 'utf8');
+  return withFileLock(targetReal, async () => {
+    const beforeContent = await fs.readFile(targetReal, 'utf8');
 
-  let rewrite: PatchRewriteResult | null = null;
-  if (
-    suggestedCodeOverride === undefined &&
-    rule?.engine === 'ast-grep' &&
-    Boolean(rule.pattern?.trim()) &&
-    Boolean(rule.fixPattern?.trim())
-  ) {
-    rewrite = tryAstGrepRewrite(beforeContent, finding, rule);
-  }
+    const isAstGrepRule =
+      suggestedCodeOverride === undefined &&
+      rule?.engine === 'ast-grep' &&
+      Boolean(rule.pattern?.trim()) &&
+      Boolean(rule.fixPattern?.trim());
 
-  if (!rewrite) {
-    const spec = resolveLineReplacementSpec(finding, suggestedCodeOverride);
-    rewrite = applyLineReplaceRewrite(beforeContent, spec);
-  }
+    let rewrite: PatchRewriteResult | null = null;
+    if (isAstGrepRule && rule) {
+      rewrite = tryAstGrepRewrite(beforeContent, finding, rule);
+      if (!rewrite) {
+        // Only fall back to verified githubSuggestion — NEVER silently fall back to prose suggestion!
+        if (finding.githubSuggestion !== undefined) {
+          const spec = resolveLineReplacementSpec(finding, undefined, false);
+          rewrite = applyLineReplaceRewrite(beforeContent, spec, finding);
+        } else {
+          throw new Error(
+            `ast-grep rewrite could not locate a matching AST node near line ${finding.line} in "${relativePosixPath}". The file may have changed externally; refusing to fall back to prose suggestion.`,
+          );
+        }
+      }
+    }
 
-  const bytesWritten = await writeFileAtomically(targetReal, rewrite.nextContent, fileMode);
-  const afterSha256 = sha256Hex(rewrite.nextContent);
+    if (!rewrite) {
+      const spec = resolveLineReplacementSpec(finding, suggestedCodeOverride, true);
+      rewrite = applyLineReplaceRewrite(beforeContent, spec, finding);
+    }
 
-  const summary: AppliedLocalPatchSummary = {
-    patchId: crypto.randomUUID(),
-    findingId: finding.id,
-    filePath: relativePosixPath,
-    line: rewrite.line,
-    endLine: rewrite.endLine,
-    strategy: rewrite.strategy,
-    beforeSnippet: rewrite.beforeSnippet,
-    afterSnippet: rewrite.afterSnippet,
-    bytesWritten,
-    appliedAt: new Date().toISOString(),
-    canUndo: true,
-  };
+    // For ng-missing-onpush, ensure ChangeDetectionStrategy is imported from @angular/core (S2-C3-NEW-02)
+    let finalNextContent = rewrite.nextContent;
+    let secondaryImportEdit: { beforeImportText: string; afterImportText: string } | undefined;
+    if (
+      finding.ruleId === 'ng-missing-onpush' &&
+      finalNextContent.includes('ChangeDetectionStrategy.OnPush') &&
+      !/\bChangeDetectionStrategy\b/.test(beforeContent)
+    ) {
+      const eol = beforeContent.includes('\r\n') ? '\r\n' : '\n';
+      const importFixed = ensureAngularOnPushImport(finalNextContent, eol);
+      finalNextContent = importFixed.nextContent;
+      secondaryImportEdit = importFixed.secondaryImportEdit;
+    }
 
-  rememberLocalPatch({
-    summary,
-    repoReal,
-    repoPathRaw: path.resolve(repoPath),
-    absoluteFilePath: targetReal,
-    beforeContent,
-    afterContent: rewrite.nextContent,
-    afterSha256,
-    fileMode,
+    const bytesWritten = await writeFileAtomically(targetReal, finalNextContent, fileMode);
+    const afterSha256 = sha256Hex(finalNextContent);
+
+    const beforeLines =
+      rewrite.beforeSnippet === '' ? [] : rewrite.beforeSnippet.split(/\r?\n/);
+    const afterLines =
+      rewrite.afterSnippet === '' ? [] : rewrite.afterSnippet.split(/\r?\n/);
+
+    const summary: AppliedLocalPatchSummary = {
+      patchId: crypto.randomUUID(),
+      findingId: finding.id,
+      filePath: relativePosixPath,
+      line: rewrite.line,
+      endLine: rewrite.endLine,
+      strategy: rewrite.strategy,
+      beforeSnippet: rewrite.beforeSnippet,
+      afterSnippet: rewrite.afterSnippet,
+      bytesWritten,
+      appliedAt: new Date().toISOString(),
+      canUndo: true,
+    };
+
+    rememberLocalPatch({
+      summary,
+      repoReal,
+      repoPathRaw: path.resolve(repoPath),
+      absoluteFilePath: targetReal,
+      beforeContent,
+      afterContent: finalNextContent,
+      afterSha256,
+      fileMode,
+      beforeLines,
+      afterLines,
+      ...(secondaryImportEdit ? { secondaryImportEdit } : {}),
+    });
+
+    return { ...summary };
   });
-
-  return { ...summary };
 }
 
 export async function undoLocalPatch(
@@ -723,53 +1062,70 @@ export async function undoLocalPatch(
     );
   }
 
-  let currentContent: string | null = null;
-  try {
-    const resolvedCurrent = await fs.realpath(record.absoluteFilePath);
-    if (!isContainedInRepo(resolvedCurrent, record.repoReal)) {
+  return withFileLock(record.absoluteFilePath, async () => {
+    // Re-check store inside lock in case concurrent undo already reverted this patch
+    if (!localPatchStore.has(patchId)) {
       throw new Error(
-        `Security violation: "${record.summary.filePath}" now resolves outside repository root.`,
+        `Patch "${patchId}" không tồn tại hoặc đã được hoàn tác (Patch not found or already reverted).`,
       );
     }
-    currentContent = await fs.readFile(resolvedCurrent, 'utf8');
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT') {
-      if (!opts?.force) {
+
+    let currentContent: string | null = null;
+    try {
+      const resolvedCurrent = await fs.realpath(record.absoluteFilePath);
+      if (!isContainedInRepo(resolvedCurrent, record.repoReal)) {
         throw new Error(
-          `File "${record.summary.filePath}" đã bị xóa hoặc di chuyển bên ngoài sau khi áp dụng patch (File changed externally). Dùng force=true để khôi phục.`,
+          `Security violation: "${record.summary.filePath}" now resolves outside repository root.`,
         );
       }
-      const parentReal = await fs.realpath(path.dirname(record.absoluteFilePath));
-      if (parentReal !== record.repoReal && !isContainedInRepo(parentReal, record.repoReal)) {
-        throw new Error(
-          `Security violation: parent directory of "${record.summary.filePath}" escapes repository root.`,
-        );
+      currentContent = await fs.readFile(resolvedCurrent, 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        if (!opts?.force) {
+          throw new Error(
+            `File "${record.summary.filePath}" đã bị xóa hoặc di chuyển bên ngoài sau khi áp dụng patch (File changed externally). Dùng force=true để khôi phục.`,
+          );
+        }
+        const parentReal = await fs.realpath(path.dirname(record.absoluteFilePath));
+        if (parentReal !== record.repoReal && !isContainedInRepo(parentReal, record.repoReal)) {
+          throw new Error(
+            `Security violation: parent directory of "${record.summary.filePath}" escapes repository root.`,
+          );
+        }
+      } else {
+        throw err;
       }
-    } else {
-      throw err;
     }
-  }
 
-  if (currentContent !== null && !opts?.force) {
-    const currentSha256 = sha256Hex(currentContent);
-    if (currentSha256 !== record.afterSha256) {
-      throw new Error(
-        `File "${record.summary.filePath}" đã bị chỉnh sửa bên ngoài sau khi áp dụng patch (File changed externally since patch was applied). Không thể hoàn tác an toàn trừ khi bật force.`,
-      );
+    let contentToWrite = record.beforeContent;
+
+    if (currentContent !== null && !opts?.force) {
+      const currentSha256 = sha256Hex(currentContent);
+      if (currentSha256 !== record.afterSha256) {
+        // Safe targeted hunk revert when another non-overlapping patch modified a different line (S1-C6-06)
+        const targetedRevert = tryTargetedHunkRevert(currentContent, record);
+        if (targetedRevert !== null) {
+          contentToWrite = targetedRevert;
+        } else {
+          throw new Error(
+            `File "${record.summary.filePath}" đã bị chỉnh sửa bên ngoài sau khi áp dụng patch (File changed externally since patch was applied). Không thể hoàn tác an toàn trừ khi bật force.`,
+          );
+        }
+      }
     }
-  }
 
-  await writeFileAtomically(record.absoluteFilePath, record.beforeContent, record.fileMode);
-  localPatchStore.delete(patchId);
+    await writeFileAtomically(record.absoluteFilePath, contentToWrite, record.fileMode);
+    localPatchStore.delete(patchId);
 
-  return {
-    patchId: record.summary.patchId,
-    findingId: record.summary.findingId,
-    filePath: record.summary.filePath,
-    restored: true,
-    revertedAt: new Date().toISOString(),
-  };
+    return {
+      patchId: record.summary.patchId,
+      findingId: record.summary.findingId,
+      filePath: record.summary.filePath,
+      restored: true,
+      revertedAt: new Date().toISOString(),
+    };
+  });
 }
 
 export function listLocalPatchesForRun(repoPath: string): AppliedLocalPatchSummary[] {

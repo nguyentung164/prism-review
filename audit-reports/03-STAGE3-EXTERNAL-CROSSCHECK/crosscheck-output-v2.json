@@ -1,0 +1,719 @@
+{
+  "run_id": "run-mxav8vgu-76f879",
+  "1_git_vs_engine": {
+    "MATCH_file_count": true,
+    "git_file_count": 129,
+    "engine_unit_file_count": 129,
+    "engine_summary_totalFiles": 129,
+    "MATCH_additions": true,
+    "git_total_add": 2886,
+    "engine_total_add": 2886,
+    "MATCH_deletions": true,
+    "git_total_del": 35,
+    "engine_total_del": 35,
+    "engine_noise_count_computed": 44,
+    "engine_summary_noiseFilesCollapsed": 44,
+    "MATCH_noise_count": true,
+    "missing_in_engine": [],
+    "extra_in_engine": [],
+    "dup_in_engine": [],
+    "mismatched_line_counts": []
+  },
+  "2_graph_and_blast": {
+    "independent_cycles_scc": [
+      [
+        "src/app/features/crm/services/crm-export.service.ts",
+        "src/app/features/crm/services/crm-sync.service.ts"
+      ]
+    ],
+    "engine_circular_edges": [
+      {
+        "id": "edge-circular-unit-service-src-app-features-crm-services-crm-export-service-ts__unit-service-src-app-features-crm-services-crm-sync-service-ts",
+        "source": "unit-service-src-app-features-crm-services-crm-export-service-ts",
+        "target": "unit-service-src-app-features-crm-services-crm-sync-service-ts",
+        "kind": "circular",
+        "label": "Circular",
+        "bidirectional": true
+      }
+    ],
+    "engine_arch_stats": {
+      "totalNodes": 42,
+      "prNodeCount": 28,
+      "externalImpactCount": 14,
+      "importEdgeCount": 22,
+      "circularEdgeCount": 1,
+      "blastRadiusEdgeCount": 28,
+      "crossFeatureEdgeCount": 4,
+      "omittedPrUnits": 17
+    },
+    "archify_validation": {
+      "valid": true,
+      "score": 74,
+      "edgeCrossingsEstimate": 400,
+      "labelOverlapCount": 0,
+      "issues": [
+        {
+          "code": "CIRCULAR_DEPENDENCY",
+          "severity": "warning",
+          "message": "Phát hiện 1 vòng lặp phụ thuộc (Circular): CrmExportService ⇄ CrmSyncService."
+        },
+        {
+          "code": "HIGH_FANOUT_HUB",
+          "severity": "warning",
+          "message": "Node hub \"BaseApiService\" có 14 cạnh đi ra (> 6) — dễ tạo nút thắt phụ thuộc; nên bật bộ lọc hoặc tách trách nhiệm."
+        },
+        {
+          "code": "HIGH_FANOUT_HUB",
+          "severity": "warning",
+          "message": "Node hub \"order.constants.ts\" có 14 cạnh đi ra (> 6) — dễ tạo nút thắt phụ thuộc; nên bật bộ lọc hoặc tách trách nhiệm."
+        },
+        {
+          "code": "CROSS_FEATURE_COUPLING",
+          "severity": "warning",
+          "message": "Có 4 cạnh import chéo giữa các feature — nên đưa contract dùng chung về shared/."
+        },
+        {
+          "code": "CROSS_LANE_BLAST_RADIUS",
+          "severity": "info",
+          "message": "Có 28 cạnh Blast Radius vượt nhiều làn; pill nhãn đã được neo vào rãnh trống sát đích để tránh đè lên thẻ trung gian.",
+          "resolvedByLayout": true
+        },
+        {
+          "code": "OMITTED_LOW_RISK_UNITS",
+          "severity": "info",
+          "message": "Đã tự động ẩn 17 đơn vị rủi ro thấp (giữ lại top 28 node) để đảm bảo sơ đồ rõ nét.",
+          "resolvedByLayout": true
+        },
+        {
+          "code": "EDGE_CROSSINGS",
+          "severity": "warning",
+          "message": "Ước tính 400 điểm giao cắt cạnh xuyên làn; nhấn vào bất kỳ node nào để kích hoạt Click-to-Trace cô lập luồng."
+        }
+      ]
+    },
+    "independent_ext_caller_files_count": 21,
+    "engine_blast_ext_files_count": 34,
+    "ext_callers_only_in_independent": [],
+    "ext_callers_only_in_engine": [
+      "src/app/features/checkout/checkout.routes.ts",
+      "src/app/features/checkout/components/billing-address-form/billing-address-form.component.ts",
+      "src/app/features/checkout/components/cart-line-item/cart-line-item.component.ts",
+      "src/app/features/checkout/components/cart-summary/cart-summary.component.ts",
+      "src/app/features/checkout/components/checkout-shell/checkout-shell.component.ts",
+      "src/app/features/checkout/components/checkout-summary/checkout-summary.component.ts",
+      "src/app/features/checkout/components/coupon-input/coupon-input.component.ts",
+      "src/app/features/checkout/services/checkout-facade.service.ts",
+      "src/app/features/crm/components/crm-table/crm-table.component.ts",
+      "src/app/features/crm/components/customer-table/crm-checkout-bridge.service.ts",
+      "src/app/features/crm/crm.routes.ts",
+      "src/app/features/crm/services/crm-export.service.ts",
+      "src/app/features/crm/services/crm-sync.service.ts"
+    ],
+    "engine_blast_by_unit": {
+      "unit-comp-src-app-features-checkout-components-cart-summary-cart-summary": {
+        "unitName": "CartSummaryComponent",
+        "files": [
+          "src/app/features/checkout/components/cart-summary/cart-summary.component.ts",
+          "src/app/features/checkout/components/cart-summary/cart-summary.component.html",
+          "src/app/features/checkout/components/cart-summary/cart-summary.component.scss"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/crm/components/customer-table/crm-checkout-bridge.service.ts"
+        ]
+      },
+      "unit-comp-src-app-features-checkout-components-order-confirmation-banner-order-confirmation-banner": {
+        "unitName": "OrderConfirmationBannerComponent",
+        "files": [
+          "src/app/features/checkout/components/order-confirmation-banner/order-confirmation-banner.component.ts",
+          "src/app/features/checkout/components/order-confirmation-banner/order-confirmation-banner.component.html",
+          "src/app/features/checkout/components/order-confirmation-banner/order-confirmation-banner.component.scss"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/checkout/checkout.routes.ts"
+        ]
+      },
+      "unit-constant-file-src-app-features-checkout-components-checkout-summary-checkout-status-const-ts": {
+        "unitName": "checkout-status.const.ts",
+        "files": [
+          "src/app/features/checkout/components/checkout-summary/checkout-status.const.ts"
+        ],
+        "count": 2,
+        "externalFiles": [
+          "src/app/features/checkout/components/checkout-summary/checkout-summary.component.ts",
+          "src/app/features/crm/components/customer-table/crm-checkout-bridge.service.ts"
+        ]
+      },
+      "unit-service-src-app-features-crm-services-crm-export-service-ts": {
+        "unitName": "CrmExportService",
+        "files": [
+          "src/app/features/crm/services/crm-export.service.ts"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/crm/services/crm-sync.service.ts"
+        ]
+      },
+      "unit-service-src-app-features-crm-services-crm-sync-service-ts": {
+        "unitName": "CrmSyncService",
+        "files": [
+          "src/app/features/crm/services/crm-sync.service.ts"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/crm/services/crm-export.service.ts"
+        ]
+      },
+      "unit-comp-src-app-features-checkout-components-checkout-shell-checkout-shell": {
+        "unitName": "CheckoutShellComponent",
+        "files": [
+          "src/app/features/checkout/components/checkout-shell/checkout-shell.component.ts",
+          "src/app/features/checkout/components/checkout-shell/checkout-shell.component.html",
+          "src/app/features/checkout/components/checkout-shell/checkout-shell.component.scss"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/checkout/checkout.routes.ts"
+        ]
+      },
+      "unit-model-file-src-app-features-checkout-components-cart-summary-cart-item-model-ts": {
+        "unitName": "cart-item.model.ts",
+        "files": [
+          "src/app/features/checkout/components/cart-summary/cart-item.model.ts"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/crm/services/crm-export.service.ts"
+        ]
+      },
+      "unit-model-file-src-app-features-checkout-models-checkout-model-ts": {
+        "unitName": "checkout.model.ts",
+        "files": [
+          "src/app/features/checkout/models/checkout.model.ts"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/checkout/services/checkout-facade.service.ts"
+        ]
+      },
+      "unit-comp-src-app-features-crm-components-customer-table-customer-table": {
+        "unitName": "CustomerTableComponent",
+        "files": [
+          "src/app/features/crm/components/customer-table/customer-table.component.ts",
+          "src/app/features/crm/components/customer-table/customer-table.component.html",
+          "src/app/features/crm/components/customer-table/customer-table.component.scss"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/crm/crm.routes.ts"
+        ]
+      },
+      "unit-comp-src-app-features-crm-components-lead-pipeline-lead-pipeline": {
+        "unitName": "LeadPipelineComponent",
+        "files": [
+          "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+          "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.html",
+          "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.scss"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/crm/crm.routes.ts"
+        ]
+      },
+      "unit-comp-src-app-features-crm-components-ticket-escalation-modal-ticket-escalation-modal": {
+        "unitName": "TicketEscalationModalComponent",
+        "files": [
+          "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts",
+          "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.html",
+          "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.scss"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/crm/crm.routes.ts"
+        ]
+      },
+      "unit-service-src-app-core-services-base-api-service-ts": {
+        "unitName": "BaseApiService",
+        "files": [
+          "src/app/core/services/base-api.service.ts"
+        ],
+        "count": 25,
+        "externalFiles": [
+          "src/app/features/checkout/components/billing-address-form/billing-address-form.component.ts",
+          "src/app/features/checkout/components/cart-line-item/cart-line-item.component.ts",
+          "src/app/features/checkout/components/cart-summary/cart-summary.component.ts",
+          "src/app/features/checkout/components/checkout-shell/checkout-shell.component.ts",
+          "src/app/features/checkout/components/coupon-input/coupon-input.component.ts",
+          "src/app/features/dashboard/components/channel-breakdown/channel-breakdown.component.ts",
+          "src/app/features/dashboard/components/fulfillment-sla/fulfillment-sla.component.ts",
+          "src/app/features/dashboard/components/recent-activity-feed/recent-activity-feed.component.ts",
+          "src/app/features/dashboard/services/dashboard-metrics.service.ts",
+          "src/app/features/dashboard/services/dashboard-orders.service.ts",
+          "src/app/features/inventory/components/batch-expiry-list/batch-expiry-list.component.ts",
+          "src/app/features/inventory/components/reorder-threshold-badge/reorder-threshold-badge.component.ts",
+          "src/app/features/inventory/components/sku-detail-drawer/sku-detail-drawer.component.ts",
+          "src/app/features/inventory/components/stock-level-table/stock-level-table.component.ts",
+          "src/app/features/inventory/components/stock-movement-log/stock-movement-log.component.ts",
+          "src/app/features/inventory/components/supplier-summary/supplier-summary.component.ts",
+          "src/app/features/inventory/components/warehouse-selector/warehouse-selector.component.ts",
+          "src/app/features/reports/services/fulfillment-report.service.ts",
+          "src/app/features/reports/services/revenue-report.service.ts",
+          "src/app/features/settings/components/api-keys-manager/api-keys-manager.component.ts",
+          "src/app/features/settings/components/billing-plan-card/billing-plan-card.component.ts",
+          "src/app/features/settings/components/notification-preferences/notification-preferences.component.ts",
+          "src/app/features/settings/components/org-profile-form/org-profile-form.component.ts",
+          "src/app/features/settings/components/team-members-list/team-members-list.component.ts",
+          "src/app/features/settings/components/webhook-endpoints/webhook-endpoints.component.ts"
+        ]
+      },
+      "unit-standalone-src-app-features-checkout-utils-money-helper-ts": {
+        "unitName": "money-helper.ts",
+        "files": [
+          "src/app/features/checkout/utils/money-helper.ts"
+        ],
+        "count": 2,
+        "externalFiles": [
+          "src/app/features/checkout/components/checkout-summary/checkout-summary.component.ts",
+          "src/app/features/crm/services/crm-sync.service.ts"
+        ]
+      },
+      "unit-constant-file-src-app-shared-constants-order-constants-ts": {
+        "unitName": "order.constants.ts",
+        "files": [
+          "src/app/shared/constants/order.constants.ts"
+        ],
+        "count": 25,
+        "externalFiles": [
+          "src/app/features/checkout/components/billing-address-form/billing-address-form.component.ts",
+          "src/app/features/checkout/components/cart-line-item/cart-line-item.component.ts",
+          "src/app/features/checkout/components/cart-summary/cart-summary.component.ts",
+          "src/app/features/checkout/components/checkout-shell/checkout-shell.component.ts",
+          "src/app/features/dashboard/components/channel-breakdown/channel-breakdown.component.ts",
+          "src/app/features/dashboard/components/fulfillment-sla/fulfillment-sla.component.ts",
+          "src/app/features/dashboard/components/recent-activity-feed/recent-activity-feed.component.ts",
+          "src/app/features/dashboard/services/dashboard-metrics.service.ts",
+          "src/app/features/dashboard/services/dashboard-orders.service.ts",
+          "src/app/features/inventory/components/batch-expiry-list/batch-expiry-list.component.ts",
+          "src/app/features/inventory/components/reorder-threshold-badge/reorder-threshold-badge.component.ts",
+          "src/app/features/inventory/components/sku-detail-drawer/sku-detail-drawer.component.ts",
+          "src/app/features/inventory/components/stock-level-table/stock-level-table.component.ts",
+          "src/app/features/inventory/components/stock-movement-log/stock-movement-log.component.ts",
+          "src/app/features/inventory/components/supplier-summary/supplier-summary.component.ts",
+          "src/app/features/inventory/components/warehouse-selector/warehouse-selector.component.ts",
+          "src/app/features/reports/services/fulfillment-report.service.ts",
+          "src/app/features/reports/services/revenue-report.service.ts",
+          "src/app/features/settings/components/api-keys-manager/api-keys-manager.component.ts",
+          "src/app/features/settings/components/billing-plan-card/billing-plan-card.component.ts",
+          "src/app/features/settings/components/notification-preferences/notification-preferences.component.ts",
+          "src/app/features/settings/components/org-profile-form/org-profile-form.component.ts",
+          "src/app/features/settings/components/team-members-list/team-members-list.component.ts",
+          "src/app/features/settings/components/webhook-endpoints/webhook-endpoints.component.ts",
+          "src/app/shared/models/order.model.ts"
+        ]
+      },
+      "unit-model-file-src-app-features-crm-components-crm-table-crm-customer-model-ts": {
+        "unitName": "crm-customer.model.ts",
+        "files": [
+          "src/app/features/crm/components/crm-table/crm-customer.model.ts"
+        ],
+        "count": 1,
+        "externalFiles": [
+          "src/app/features/crm/components/crm-table/crm-table.component.ts"
+        ]
+      }
+    }
+  },
+  "3_consistency_drift": {
+    "independent": {
+      "inject_di": 17,
+      "new_control_flow": 10,
+      "signals": 18,
+      "onpush": 15,
+      "base_api_service": 16,
+      "legacy_ng_directives": 9,
+      "constructor_di": 10,
+      "behavior_subject": 8,
+      "default_cd": 9,
+      "direct_http_client": 10
+    },
+    "engine_consistencyMetrics": [
+      {
+        "id": "di-style",
+        "name": "Kiểu Dependency Injection",
+        "description": "So sánh việc dùng inject() hiện đại với constructor injection truyền thống.",
+        "canonicalLabel": "inject()",
+        "repoBaseline": "inject() (39 inject / 10 constructor)",
+        "variants": [
+          {
+            "label": "inject()",
+            "count": 11,
+            "percentage": 52,
+            "isCanonical": true,
+            "files": [
+              "src/app/features/checkout/components/billing-address-form/billing-address-form.component.ts",
+              "src/app/features/checkout/components/cart-line-item/cart-line-item.component.ts",
+              "src/app/features/checkout/components/cart-summary/cart-summary.component.ts",
+              "src/app/features/checkout/components/coupon-input/coupon-input.component.ts",
+              "src/app/features/checkout/components/order-confirmation-banner/order-confirmation-banner.component.ts",
+              "src/app/features/checkout/components/order-review-panel/order-review-panel.component.ts",
+              "src/app/features/checkout/components/payment-qr-modal/payment-qr-modal.component.ts",
+              "src/app/features/checkout/components/payment-selector/payment-selector.component.ts",
+              "src/app/features/checkout/components/shipping-tier-picker/shipping-tier-picker.component.ts",
+              "src/app/features/checkout/services/checkout-facade.service.ts",
+              "src/app/features/checkout/services/coupon-validation.service.ts"
+            ]
+          },
+          {
+            "label": "constructor DI",
+            "count": 10,
+            "percentage": 48,
+            "isCanonical": false,
+            "files": [
+              "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+              "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+              "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts",
+              "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts",
+              "src/app/features/crm/components/customer-table/customer-table.component.ts",
+              "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts",
+              "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+              "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts",
+              "src/app/features/crm/services/crm-export.service.ts",
+              "src/app/features/crm/services/crm-sync.service.ts"
+            ]
+          }
+        ],
+        "outlierFiles": [
+          "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+          "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+          "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts",
+          "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts",
+          "src/app/features/crm/components/customer-table/customer-table.component.ts",
+          "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts",
+          "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+          "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts",
+          "src/app/features/crm/services/crm-export.service.ts",
+          "src/app/features/crm/services/crm-sync.service.ts"
+        ],
+        "driftScore": 48
+      },
+      {
+        "id": "state-style",
+        "name": "Quản lý State",
+        "description": "So sánh việc quản lý state bằng Angular Signals với RxJS BehaviorSubject/Subject.",
+        "canonicalLabel": "Signals",
+        "repoBaseline": "Signals (34 Signals / 8 Subject)",
+        "variants": [
+          {
+            "label": "Signals",
+            "count": 12,
+            "percentage": 60,
+            "isCanonical": true,
+            "files": [
+              "src/app/features/checkout/components/billing-address-form/billing-address-form.component.ts",
+              "src/app/features/checkout/components/cart-line-item/cart-line-item.component.ts",
+              "src/app/features/checkout/components/cart-summary/cart-summary.component.ts",
+              "src/app/features/checkout/components/checkout-shell/checkout-shell.component.ts",
+              "src/app/features/checkout/components/checkout-summary/checkout-summary.component.ts",
+              "src/app/features/checkout/components/coupon-input/coupon-input.component.ts",
+              "src/app/features/checkout/components/order-confirmation-banner/order-confirmation-banner.component.ts",
+              "src/app/features/checkout/components/order-review-panel/order-review-panel.component.ts",
+              "src/app/features/checkout/components/payment-qr-modal/payment-qr-modal.component.ts",
+              "src/app/features/checkout/components/payment-selector/payment-selector.component.ts",
+              "src/app/features/checkout/components/shipping-tier-picker/shipping-tier-picker.component.ts",
+              "src/app/features/checkout/services/checkout-facade.service.ts"
+            ]
+          },
+          {
+            "label": "BehaviorSubject / Subject",
+            "count": 8,
+            "percentage": 40,
+            "isCanonical": false,
+            "files": [
+              "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+              "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+              "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts",
+              "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts",
+              "src/app/features/crm/components/customer-table/customer-table.component.ts",
+              "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts",
+              "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+              "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts"
+            ]
+          }
+        ],
+        "outlierFiles": [
+          "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+          "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+          "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts",
+          "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts",
+          "src/app/features/crm/components/customer-table/customer-table.component.ts",
+          "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts",
+          "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+          "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts"
+        ],
+        "driftScore": 40
+      },
+      {
+        "id": "control-flow",
+        "name": "Cú pháp Control Flow Template",
+        "description": "So sánh cú pháp built-in control flow (@if/@for) với structural directives cũ (*ngIf/*ngFor).",
+        "canonicalLabel": "@if / @for",
+        "repoBaseline": "@if / @for (30 modern / 9 legacy)",
+        "variants": [
+          {
+            "label": "@if / @for",
+            "count": 9,
+            "percentage": 50,
+            "isCanonical": true,
+            "files": [
+              "src/app/features/checkout/components/billing-address-form/billing-address-form.component.html",
+              "src/app/features/checkout/components/cart-line-item/cart-line-item.component.html",
+              "src/app/features/checkout/components/cart-summary/cart-summary.component.html",
+              "src/app/features/checkout/components/coupon-input/coupon-input.component.html",
+              "src/app/features/checkout/components/order-confirmation-banner/order-confirmation-banner.component.html",
+              "src/app/features/checkout/components/order-review-panel/order-review-panel.component.html",
+              "src/app/features/checkout/components/payment-qr-modal/payment-qr-modal.component.html",
+              "src/app/features/checkout/components/payment-selector/payment-selector.component.html",
+              "src/app/features/checkout/components/shipping-tier-picker/shipping-tier-picker.component.html"
+            ]
+          },
+          {
+            "label": "*ngIf / *ngFor",
+            "count": 9,
+            "percentage": 50,
+            "isCanonical": false,
+            "files": [
+              "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.html",
+              "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.html",
+              "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.html",
+              "src/app/features/crm/components/crm-table/crm-table.component.html",
+              "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.html",
+              "src/app/features/crm/components/customer-table/customer-table.component.html",
+              "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.html",
+              "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.html",
+              "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.html"
+            ]
+          }
+        ],
+        "outlierFiles": [
+          "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.html",
+          "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.html",
+          "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.html",
+          "src/app/features/crm/components/crm-table/crm-table.component.html",
+          "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.html",
+          "src/app/features/crm/components/customer-table/customer-table.component.html",
+          "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.html",
+          "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.html",
+          "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.html"
+        ],
+        "driftScore": 50
+      },
+      {
+        "id": "change-detection",
+        "name": "Change Detection Strategy",
+        "description": "So sánh tỷ lệ Component khai báo ChangeDetectionStrategy.OnPush và Default.",
+        "canonicalLabel": "OnPush",
+        "repoBaseline": "31/40 component dùng OnPush",
+        "variants": [
+          {
+            "label": "OnPush",
+            "count": 10,
+            "percentage": 53,
+            "isCanonical": true,
+            "files": [
+              "src/app/features/checkout/components/billing-address-form/billing-address-form.component.ts",
+              "src/app/features/checkout/components/cart-line-item/cart-line-item.component.ts",
+              "src/app/features/checkout/components/cart-summary/cart-summary.component.ts",
+              "src/app/features/checkout/components/checkout-summary/checkout-summary.component.ts",
+              "src/app/features/checkout/components/coupon-input/coupon-input.component.ts",
+              "src/app/features/checkout/components/order-confirmation-banner/order-confirmation-banner.component.ts",
+              "src/app/features/checkout/components/order-review-panel/order-review-panel.component.ts",
+              "src/app/features/checkout/components/payment-qr-modal/payment-qr-modal.component.ts",
+              "src/app/features/checkout/components/payment-selector/payment-selector.component.ts",
+              "src/app/features/checkout/components/shipping-tier-picker/shipping-tier-picker.component.ts"
+            ]
+          },
+          {
+            "label": "Default",
+            "count": 9,
+            "percentage": 47,
+            "isCanonical": false,
+            "files": [
+              "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+              "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+              "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts",
+              "src/app/features/crm/components/crm-table/crm-table.component.ts",
+              "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts",
+              "src/app/features/crm/components/customer-table/customer-table.component.ts",
+              "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts",
+              "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+              "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts"
+            ]
+          }
+        ],
+        "outlierFiles": [
+          "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+          "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+          "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts",
+          "src/app/features/crm/components/crm-table/crm-table.component.ts",
+          "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts",
+          "src/app/features/crm/components/customer-table/customer-table.component.ts",
+          "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts",
+          "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+          "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts"
+        ],
+        "driftScore": 47
+      },
+      {
+        "id": "http-layer",
+        "name": "Tầng gọi HTTP API",
+        "description": "So sánh gọi API qua BaseApiService chuẩn của dự án với inject HttpClient trực tiếp.",
+        "canonicalLabel": "BaseApiService",
+        "repoBaseline": "Chuẩn hóa qua BaseApiService",
+        "variants": [
+          {
+            "label": "BaseApiService",
+            "count": 11,
+            "percentage": 52,
+            "isCanonical": true,
+            "files": [
+              "src/app/features/checkout/components/billing-address-form/billing-address-form.component.ts",
+              "src/app/features/checkout/components/cart-line-item/cart-line-item.component.ts",
+              "src/app/features/checkout/components/cart-summary/cart-summary.component.ts",
+              "src/app/features/checkout/components/coupon-input/coupon-input.component.ts",
+              "src/app/features/checkout/components/order-confirmation-banner/order-confirmation-banner.component.ts",
+              "src/app/features/checkout/components/order-review-panel/order-review-panel.component.ts",
+              "src/app/features/checkout/components/payment-qr-modal/payment-qr-modal.component.ts",
+              "src/app/features/checkout/components/payment-selector/payment-selector.component.ts",
+              "src/app/features/checkout/components/shipping-tier-picker/shipping-tier-picker.component.ts",
+              "src/app/features/checkout/services/checkout-facade.service.ts",
+              "src/app/features/checkout/services/coupon-validation.service.ts"
+            ]
+          },
+          {
+            "label": "HttpClient trực tiếp",
+            "count": 10,
+            "percentage": 48,
+            "isCanonical": false,
+            "files": [
+              "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+              "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+              "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts",
+              "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts",
+              "src/app/features/crm/components/customer-table/customer-table.component.ts",
+              "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts",
+              "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+              "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts",
+              "src/app/features/crm/services/crm-export.service.ts",
+              "src/app/features/crm/services/crm-sync.service.ts"
+            ]
+          }
+        ],
+        "outlierFiles": [
+          "src/app/features/crm/components/account-owner-assigner/account-owner-assigner.component.ts",
+          "src/app/features/crm/components/campaign-metrics/campaign-metrics.component.ts",
+          "src/app/features/crm/components/crm-role-badge/crm-role-badge.component.ts",
+          "src/app/features/crm/components/customer-detail-card/customer-detail-card.component.ts",
+          "src/app/features/crm/components/customer-table/customer-table.component.ts",
+          "src/app/features/crm/components/deal-activity-log/deal-activity-log.component.ts",
+          "src/app/features/crm/components/lead-pipeline/lead-pipeline.component.ts",
+          "src/app/features/crm/components/ticket-escalation-modal/ticket-escalation-modal.component.ts",
+          "src/app/features/crm/services/crm-export.service.ts",
+          "src/app/features/crm/services/crm-sync.service.ts"
+        ],
+        "driftScore": 48
+      }
+    ]
+  },
+  "4_self_healing": {
+    "independent_broken_testids": [
+      "coupon-apply-btn",
+      "checkout-submit-btn"
+    ],
+    "engine_brokenSelectorsFound": 2,
+    "engine_proposals": [
+      {
+        "orig": "[data-testid=\"coupon-apply-btn\"]",
+        "healed": "[data-testid=\"promo-code-apply-btn\"]",
+        "line": 13,
+        "confidence": 0.99
+      },
+      {
+        "orig": "getByTestId('checkout-submit-btn')",
+        "healed": "getByTestId('checkout-confirm-order-btn')",
+        "line": 14,
+        "confidence": 0.99
+      }
+    ],
+    "MATCH_broken_count": true
+  },
+  "5_findings_math": {
+    "total_findings": 262,
+    "summary_countsByCategory": {
+      "duplicate": 10,
+      "structure": 33,
+      "consistency": 46,
+      "ast": 171,
+      "ai-logic": 0,
+      "security": 2
+    },
+    "calc_countsByCategory": {
+      "ast": 171,
+      "security": 2,
+      "structure": 33,
+      "duplicate": 10,
+      "consistency": 46
+    },
+    "summary_countsBySeverity": {
+      "critical": 10,
+      "high": 34,
+      "medium": 154,
+      "low": 64,
+      "info": 0
+    },
+    "calc_countsBySeverity": {
+      "critical": 10,
+      "high": 34,
+      "medium": 154,
+      "low": 64
+    },
+    "summary_countsByDecision": {
+      "pending": 262,
+      "accepted": 0,
+      "dismissed": 0,
+      "false-positive": 0
+    },
+    "calc_countsByDecision": {
+      "pending": 262
+    },
+    "outside_diff_hunk_count": 0,
+    "outside_diff_hunk_sample": [],
+    "out_of_file_bounds_count": 0,
+    "out_of_file_bounds": [],
+    "unit_findingCount_mismatches": [],
+    "duplicates_reported_count": 7,
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 199,
+      "totalErrors": 7,
+      "brokenExternalCallers": 4
+    }
+  },
+  "6_security": {
+    "dotdot_etc_hosts": {
+      "status": 403,
+      "leaked": false,
+      "body": "{\"error\":\"Access denied: filePath must stay within repoPath\"}"
+    },
+    "abs_etc_hosts": {
+      "status": 403,
+      "leaked": false,
+      "body": "{\"error\":\"Access denied: filePath must stay within repoPath\"}"
+    },
+    "cors_evil_origin": {
+      "status": 200,
+      "acao": "*"
+    }
+  }
+}

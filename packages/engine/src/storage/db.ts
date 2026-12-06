@@ -40,12 +40,20 @@ export interface CachedAiUnitEntry {
 export interface FindingPatch {
   decision?: FindingDecision;
   editedMessage?: string;
+  suppressionId?: string | null;
 }
 
 interface DecisionRow {
   finding_id: string;
   decision: string;
   edited_message: string | null;
+  suppression_id?: string | null;
+}
+
+export interface StoredDecisionOverride {
+  decision: FindingDecision;
+  editedMessage?: string;
+  suppressionId?: string;
 }
 
 interface CachedRunMeta {
@@ -61,6 +69,7 @@ interface PreparedStatements {
   upsertRun: StatementSync;
   clearDecisionsForRun: StatementSync;
   upsertDecision: StatementSync;
+  updateDecisionSuppressionId: StatementSync;
   deleteDecision: StatementSync;
   getDecision: StatementSync;
   getDecisionsForRun: StatementSync;
@@ -93,6 +102,8 @@ interface PreparedStatements {
   countAiUnitCache: StatementSync;
   insertAiUsageLog: StatementSync;
   getAiUsageRecent: StatementSync;
+  getAiUsageRecentLive: StatementSync;
+  getAiUsageRecentCachedGrouped: StatementSync;
   getAiUsageSummaryInRange: StatementSync;
   getAiUsageAllSaved: StatementSync;
   deleteAiUsageInRange: StatementSync;
@@ -254,6 +265,7 @@ function computeFindingSummaryMetrics(
   };
 
   for (const f of findings) {
+    if (f.shadow === true) continue;
     countsByCategory[f.category] = (countsByCategory[f.category] ?? 0) + 1;
     countsBySeverity[f.severity] = (countsBySeverity[f.severity] ?? 0) + 1;
     const decision = decisionOverrides?.get(f.id)?.decision ?? f.decision;
@@ -298,6 +310,7 @@ function recomputeUnitAndClusterCounts(run: ReviewRun): void {
   }
 
   for (const f of run.findings) {
+    if (f.shadow === true) continue;
     const uc = unitCounts.get(f.unitId);
     if (!uc) continue;
     uc.total++;
@@ -372,6 +385,7 @@ export class PrismDatabase {
         repo_path TEXT,
         rule_id TEXT,
         source TEXT,
+        suppression_id TEXT,
         PRIMARY KEY (run_id, finding_id)
       );
 
@@ -464,6 +478,9 @@ export class PrismDatabase {
     if (!fdCols.some((c) => c.name === 'source')) {
       this.db.exec(`ALTER TABLE finding_decisions ADD COLUMN source TEXT;`);
     }
+    if (!fdCols.some((c) => c.name === 'suppression_id')) {
+      this.db.exec(`ALTER TABLE finding_decisions ADD COLUMN suppression_id TEXT;`);
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_finding_decisions_repo_rule
         ON finding_decisions(repo_path, rule_id);
@@ -500,16 +517,21 @@ export class PrismDatabase {
           rule_id = COALESCE(excluded.rule_id, finding_decisions.rule_id),
           source = COALESCE(excluded.source, finding_decisions.source)
       `),
+      updateDecisionSuppressionId: this.db.prepare(`
+        UPDATE finding_decisions
+        SET suppression_id = ?
+        WHERE run_id = ? AND finding_id = ?
+      `),
       deleteDecision: this.db.prepare(
         `DELETE FROM finding_decisions WHERE run_id = ? AND finding_id = ?`
       ),
       getDecision: this.db.prepare(`
-        SELECT finding_id, decision, edited_message
+        SELECT finding_id, decision, edited_message, suppression_id
         FROM finding_decisions
         WHERE run_id = ? AND finding_id = ?
       `),
       getDecisionsForRun: this.db.prepare(`
-        SELECT finding_id, decision, edited_message
+        SELECT finding_id, decision, edited_message, suppression_id
         FROM finding_decisions
         WHERE run_id = ?
       `),
@@ -653,6 +675,40 @@ export class PrismDatabase {
         ORDER BY created_at DESC
         LIMIT ?
       `),
+      getAiUsageRecentLive: this.db.prepare(`
+        SELECT id, run_id, batch_id, repo_name, provider, model,
+               input_tokens, output_tokens, cache_read_tokens, saved_input_tokens,
+               cost_usd, saved_cost_usd, cached, created_at
+        FROM ai_usage_log
+        WHERE cached = 0
+        ORDER BY created_at DESC
+        LIMIT ?
+      `),
+      getAiUsageRecentCachedGrouped: this.db.prepare(`
+        SELECT
+          MAX(id) AS id,
+          run_id,
+          CASE
+            WHEN COUNT(*) > 1 THEN 'cache (' || COUNT(*) || ' units)'
+            ELSE MAX(batch_id)
+          END AS batch_id,
+          MAX(repo_name) AS repo_name,
+          provider,
+          model,
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+          COALESCE(SUM(saved_input_tokens), 0) AS saved_input_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd,
+          COALESCE(SUM(saved_cost_usd), 0) AS saved_cost_usd,
+          1 AS cached,
+          MAX(created_at) AS created_at
+        FROM ai_usage_log
+        WHERE cached = 1
+        GROUP BY run_id, provider, model
+        ORDER BY MAX(created_at) DESC
+        LIMIT ?
+      `),
       getAiUsageSummaryInRange: this.db.prepare(`
         SELECT
           COALESCE(SUM(input_tokens), 0) AS input_tokens,
@@ -661,7 +717,7 @@ export class PrismDatabase {
           COALESCE(SUM(saved_input_tokens), 0) AS saved_tokens,
           COALESCE(SUM(saved_cost_usd), 0) AS saved_cost_usd,
           COUNT(DISTINCT run_id) AS runs_count,
-          COUNT(*) AS batches_count,
+          COALESCE(SUM(CASE WHEN cached = 0 THEN 1 ELSE 0 END), 0) AS batches_count,
           COALESCE(SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
           COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN cost_usd ELSE 0 END), 0) AS claude_cost_usd,
           COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS claude_tokens,
@@ -701,13 +757,15 @@ export class PrismDatabase {
     reviewableUnits: number
   ): CachedRunMeta {
     const findingsById = new Map<string, Finding>();
+    let nonShadowCount = 0;
     for (const f of findings) {
       findingsById.set(f.id, f);
+      if (f.shadow !== true) nonShadowCount++;
     }
     const meta: CachedRunMeta = {
       status,
       completedAt,
-      totalFindings: findings.length,
+      totalFindings: nonShadowCount,
       findings,
       findingsById,
       reviewableUnits
@@ -722,18 +780,38 @@ export class PrismDatabase {
     return meta;
   }
 
-  private loadDecisionMap(
-    runId: string
-  ): Map<string, { decision: FindingDecision; editedMessage?: string }> {
+  private loadDecisionMap(runId: string): Map<string, StoredDecisionOverride> {
     const rows = this.stmts.getDecisionsForRun.all(runId) as unknown as DecisionRow[];
-    const map = new Map<string, { decision: FindingDecision; editedMessage?: string }>();
+    const map = new Map<string, StoredDecisionOverride>();
     for (const row of rows) {
+      const cleanedMsg =
+        row.edited_message !== null && row.edited_message.trim().length > 0
+          ? row.edited_message
+          : undefined;
       map.set(row.finding_id, {
         decision: row.decision as FindingDecision,
-        ...(row.edited_message !== null ? { editedMessage: row.edited_message } : {})
+        ...(cleanedMsg !== undefined ? { editedMessage: cleanedMsg } : {}),
+        ...(row.suppression_id ? { suppressionId: row.suppression_id } : {})
       });
     }
     return map;
+  }
+
+  public getDecisionMap(runId: string): Map<string, StoredDecisionOverride> {
+    return this.loadDecisionMap(runId);
+  }
+
+  public getFindingSuppressionId(runId: string, findingId: string): string | null {
+    const row = this.stmts.getDecision.get(runId, findingId) as DecisionRow | undefined;
+    return row?.suppression_id ?? null;
+  }
+
+  public setFindingSuppressionId(
+    runId: string,
+    findingId: string,
+    suppressionId: string | null
+  ): void {
+    this.stmts.updateDecisionSuppressionId.run(suppressionId ?? null, runId, findingId);
   }
 
   private loadManualFindings(runId: string): Finding[] {
@@ -826,32 +904,70 @@ export class PrismDatabase {
     let cachedFindings: Finding[] = stripped.findings;
     const reviewableUnits = countReviewableUnits(stripped);
     try {
-      // Keep manual_findings solely in the manual_findings table (avoid duplicating inside data_json)
+      const runAlreadyExists = Boolean(this.stmts.getRunStatus.get(stripped.id));
+
+      // CRITICAL: Load existing user triage decisions BEFORE writing so saveRun NEVER wipes
+      // user Accept/Dismiss/Edit/FP decisions made during Live Streaming Review or Single-Unit AI Review.
+      const existingDecisions = this.loadDecisionMap(stripped.id);
+
+      // Keep manual_findings solely in the manual_findings table (avoid duplicating inside data_json
+      // or resurrecting a manual comment that the user deleted while AI was running)
       const manualIdRows = this.stmts.getManualFindingIdsForRun.all(stripped.id) as Array<{
         id: string;
       }>;
       const manualIdSet = new Set(manualIdRows.map((r) => r.id));
-      const baseFindings =
-        manualIdSet.size > 0
-          ? stripped.findings.filter((f) => !manualIdSet.has(f.id))
-          : stripped.findings;
+      const rawBaseFindings = stripped.findings.filter((f) => {
+        if (manualIdSet.has(f.id)) return false;
+        if (runAlreadyExists && f.source === 'human') return false;
+        return true;
+      });
 
-      const manualFindings = manualIdSet.size > 0 ? this.loadManualFindings(stripped.id) : [];
+      const applyExistingDecision = (f: Finding): Finding => {
+        const existing = existingDecisions.get(f.id);
+        if (!existing) return f;
+        const mergedDecision =
+          f.decision === 'pending' && existing.decision !== 'pending'
+            ? existing.decision
+            : existing.decision;
+        const mergedFinding: Finding = {
+          ...f,
+          decision: mergedDecision
+        };
+        if (existing.editedMessage !== undefined) {
+          mergedFinding.editedMessage = existing.editedMessage;
+        } else if (f.editedMessage !== undefined && f.editedMessage.trim().length > 0 && existing.decision === f.decision) {
+          mergedFinding.editedMessage = f.editedMessage;
+        } else {
+          delete mergedFinding.editedMessage;
+        }
+        return mergedFinding;
+      };
+
+      const baseFindings = rawBaseFindings.map(applyExistingDecision);
+      const manualFindings = (manualIdSet.size > 0 ? this.loadManualFindings(stripped.id) : []).map(
+        applyExistingDecision
+      );
       cachedFindings = this.mergeFindingsWithManual(baseFindings, manualFindings);
 
-      const summaryRun: ReviewRun =
-        manualFindings.length > 0
-          ? {
-              ...stripped,
-              summary: {
-                ...stripped.summary,
-                ...computeFindingSummaryMetrics(cachedFindings, null, reviewableUnits)
-              }
-            }
-          : stripped;
+      const recomputedMetrics = computeFindingSummaryMetrics(cachedFindings, null, reviewableUnits);
+      const mergedSummary: ReviewRunSummary = {
+        ...stripped.summary,
+        logicalUnits: reviewableUnits,
+        countsByCategory: recomputedMetrics.countsByCategory,
+        countsBySeverity: recomputedMetrics.countsBySeverity,
+        countsByDecision: recomputedMetrics.countsByDecision,
+        healthScore: recomputedMetrics.healthScore
+      };
 
-      const runForDataJson: ReviewRun =
-        manualIdSet.size > 0 ? { ...stripped, findings: baseFindings } : stripped;
+      const runForDataJson: ReviewRun = {
+        ...stripped,
+        findings: baseFindings,
+        summary: mergedSummary
+      };
+      const summaryRun: ReviewRun = {
+        ...stripped,
+        summary: mergedSummary
+      };
 
       const summaryProjection = buildRunSummaryProjection(summaryRun);
 
@@ -866,8 +982,22 @@ export class PrismDatabase {
         JSON.stringify(summaryProjection)
       );
 
-      this.stmts.clearDecisionsForRun.run(stripped.id);
-      for (const f of stripped.findings) {
+      // Preserve existing finding_decisions rows; ONLY remove rows for finding IDs that no longer exist
+      // in this run (once findings have been populated), and upsert any new non-pending decisions.
+      const validFindingIds = new Set(cachedFindings.map((f) => f.id));
+      if (validFindingIds.size > 0) {
+        for (const existingFindingId of existingDecisions.keys()) {
+          if (!validFindingIds.has(existingFindingId)) {
+            this.stmts.deleteDecision.run(stripped.id, existingFindingId);
+          }
+        }
+      }
+
+      for (const f of cachedFindings) {
+        if (existingDecisions.has(f.id)) {
+          // Existing DB decision row is authoritative (preserves user triage + suppression_id)
+          continue;
+        }
         if (f.decision !== 'pending' || f.editedMessage !== undefined) {
           this.stmts.upsertDecision.run(
             stripped.id,
@@ -879,24 +1009,6 @@ export class PrismDatabase {
             f.ruleId ?? null,
             f.source ?? null
           );
-        }
-      }
-      // Preserve decisions for manual findings if they weren't in stripped.findings
-      if (manualFindings.length > 0) {
-        const strippedIds = new Set(stripped.findings.map((f) => f.id));
-        for (const mf of manualFindings) {
-          if (!strippedIds.has(mf.id) && (mf.decision !== 'pending' || mf.editedMessage !== undefined)) {
-            this.stmts.upsertDecision.run(
-              stripped.id,
-              mf.id,
-              mf.decision,
-              mf.editedMessage ?? null,
-              nowIso,
-              stripped.repoPath,
-              mf.ruleId ?? null,
-              mf.source ?? null
-            );
-          }
         }
       }
 
@@ -999,16 +1111,34 @@ export class PrismDatabase {
         const f = run.findings[i];
         const ov = decisionMap.get(f.id);
         if (ov) {
-          run.findings[i] = {
+          const nextFinding: Finding = {
             ...f,
-            decision: ov.decision,
-            ...(ov.editedMessage !== undefined ? { editedMessage: ov.editedMessage } : {})
+            decision: ov.decision
           };
+          if (ov.editedMessage !== undefined && ov.editedMessage.trim().length > 0) {
+            nextFinding.editedMessage = ov.editedMessage;
+          } else {
+            delete nextFinding.editedMessage;
+          }
+          run.findings[i] = nextFinding;
         }
       }
     }
 
-    if (manualFindings.length > 0) {
+    // Hydrate live checkpoints from batch_checkpoints table so Checkpoint Grid & orphan recovery work
+    const dbCheckpoints = this.getCheckpoints(id);
+    if (dbCheckpoints.length > 0) {
+      const byBatchId = new Map<string, BatchCheckpoint>();
+      for (const cp of run.checkpoints ?? []) {
+        byBatchId.set(cp.batchId, cp);
+      }
+      for (const cp of dbCheckpoints) {
+        byBatchId.set(cp.batchId, cp);
+      }
+      run.checkpoints = Array.from(byBatchId.values());
+    }
+
+    if (manualFindings.length > 0 || run.findings.some((f) => f.shadow === true)) {
       recomputeUnitAndClusterCounts(run);
     }
 
@@ -1353,11 +1483,11 @@ export class PrismDatabase {
     return nextSummary;
   }
 
-  public updateFindingDecision(
+  public updateFindingDecisionWithSummary(
     runId: string,
     findingId: string,
     patch: FindingPatch
-  ): Finding | null {
+  ): { finding: Finding; summary: ReviewRunSummary } | null {
     const loaded = this.loadRunMetaAndSummary(runId);
     if (!loaded) return null;
 
@@ -1368,6 +1498,7 @@ export class PrismDatabase {
     const nowIso = new Date().toISOString();
     let nextDecision!: FindingDecision;
     let nextEditedMessage: string | undefined;
+    let nextSummary!: ReviewRunSummary;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1380,12 +1511,20 @@ export class PrismDatabase {
             ? (existingRow.decision as FindingDecision)
             : baseFinding.decision;
 
-      nextEditedMessage =
-        patch.editedMessage !== undefined
-          ? patch.editedMessage
-          : existingRow && existingRow.edited_message !== null
+      if (patch.editedMessage !== undefined) {
+        const trimmedMsg = patch.editedMessage.trim();
+        nextEditedMessage = trimmedMsg.length > 0 ? trimmedMsg : undefined;
+      } else if (existingRow) {
+        nextEditedMessage =
+          existingRow.edited_message !== null && existingRow.edited_message.trim().length > 0
             ? existingRow.edited_message
-            : baseFinding.editedMessage;
+            : undefined;
+      } else {
+        nextEditedMessage =
+          baseFinding.editedMessage && baseFinding.editedMessage.trim().length > 0
+            ? baseFinding.editedMessage
+            : undefined;
+      }
 
       this.stmts.upsertDecision.run(
         runId,
@@ -1398,16 +1537,24 @@ export class PrismDatabase {
         baseFinding.source ?? null
       );
 
+      if (patch.suppressionId !== undefined) {
+        this.stmts.updateDecisionSuppressionId.run(patch.suppressionId ?? null, runId, findingId);
+      }
+
       const decisionMap = this.loadDecisionMap(runId);
       const metrics = computeFindingSummaryMetrics(meta.findings, decisionMap, meta.reviewableUnits);
 
+      nextSummary = {
+        ...summaryProjection.summary,
+        countsByCategory: metrics.countsByCategory,
+        countsBySeverity: metrics.countsBySeverity,
+        countsByDecision: metrics.countsByDecision,
+        healthScore: metrics.healthScore
+      };
+
       const nextProjection: ReviewRun = {
         ...summaryProjection,
-        summary: {
-          ...summaryProjection.summary,
-          countsByDecision: metrics.countsByDecision,
-          healthScore: metrics.healthScore
-        }
+        summary: nextSummary
       };
 
       this.stmts.updateRunSummary.run(JSON.stringify(nextProjection), runId);
@@ -1417,11 +1564,25 @@ export class PrismDatabase {
       throw err;
     }
 
-    return {
-      ...baseFinding,
+    const { editedMessage: _prevEdited, ...findingBase } = baseFinding;
+    const updatedFinding: Finding = {
+      ...findingBase,
       decision: nextDecision,
       ...(nextEditedMessage !== undefined ? { editedMessage: nextEditedMessage } : {})
     };
+
+    return {
+      finding: updatedFinding,
+      summary: nextSummary
+    };
+  }
+
+  public updateFindingDecision(
+    runId: string,
+    findingId: string,
+    patch: FindingPatch
+  ): Finding | null {
+    return this.updateFindingDecisionWithSummary(runId, findingId, patch)?.finding ?? null;
   }
 
   public batchUpdateFindingDecisions(
@@ -1452,10 +1613,18 @@ export class PrismDatabase {
             ? item.decision
             : current?.decision ?? baseFinding.decision;
 
-        const nextEditedMessage: string | undefined =
-          item.editedMessage !== undefined
-            ? item.editedMessage
-            : current?.editedMessage ?? baseFinding.editedMessage;
+        let nextEditedMessage: string | undefined;
+        if (item.editedMessage !== undefined) {
+          const trimmedMsg = item.editedMessage.trim();
+          nextEditedMessage = trimmedMsg.length > 0 ? trimmedMsg : undefined;
+        } else if (current) {
+          nextEditedMessage = current.editedMessage;
+        } else {
+          nextEditedMessage =
+            baseFinding.editedMessage && baseFinding.editedMessage.trim().length > 0
+              ? baseFinding.editedMessage
+              : undefined;
+        }
 
         this.stmts.upsertDecision.run(
           runId,
@@ -1470,11 +1639,13 @@ export class PrismDatabase {
 
         decisionMap.set(item.findingId, {
           decision: nextDecision,
-          ...(nextEditedMessage !== undefined ? { editedMessage: nextEditedMessage } : {})
+          ...(nextEditedMessage !== undefined ? { editedMessage: nextEditedMessage } : {}),
+          ...(current?.suppressionId ? { suppressionId: current.suppressionId } : {})
         });
 
+        const { editedMessage: _prevEdited, ...findingBase } = baseFinding;
         updatedById.set(item.findingId, {
-          ...baseFinding,
+          ...findingBase,
           decision: nextDecision,
           ...(nextEditedMessage !== undefined ? { editedMessage: nextEditedMessage } : {})
         });
@@ -1484,6 +1655,8 @@ export class PrismDatabase {
 
       nextSummary = {
         ...summaryProjection.summary,
+        countsByCategory: metrics.countsByCategory,
+        countsBySeverity: metrics.countsBySeverity,
         countsByDecision: metrics.countsByDecision,
         healthScore: metrics.healthScore
       };
@@ -1702,6 +1875,11 @@ export class PrismDatabase {
   }
 
   public recordAiUsage(entry: AiUsageLogEntry): void {
+    const parsedTs = Date.parse(entry.createdAt);
+    const normalizedCreatedAt = Number.isFinite(parsedTs)
+      ? new Date(parsedTs).toISOString()
+      : new Date().toISOString();
+
     this.stmts.insertAiUsageLog.run(
       entry.id,
       entry.runId,
@@ -1716,7 +1894,7 @@ export class PrismDatabase {
       Number(entry.costUsd.toFixed(6)),
       Number(entry.savedCostUsd.toFixed(6)),
       entry.cached ? 1 : 0,
-      entry.createdAt
+      normalizedCreatedAt
     );
   }
 
@@ -1777,7 +1955,7 @@ export class PrismDatabase {
       codexTokens: Number(dayRow?.codex_tokens ?? 0)
     };
 
-    const recentRows = this.stmts.getAiUsageRecent.all(15) as Array<{
+    interface UsageLogRow {
       id: string;
       run_id: string;
       batch_id: string;
@@ -1792,9 +1970,14 @@ export class PrismDatabase {
       saved_cost_usd: number;
       cached: number;
       created_at: string;
-    }>;
+    }
 
-    const recentLogs: AiUsageLogEntry[] = recentRows.map((r) => ({
+    // Fetch live paid calls separately from grouped cache hits so bulk cache hits
+    // never evict real live AI calls from the 15-row Recent Logs ledger.
+    const liveRows = this.stmts.getAiUsageRecentLive.all(15) as unknown as UsageLogRow[];
+    const cachedSummaryRows = this.stmts.getAiUsageRecentCachedGrouped.all(5) as unknown as UsageLogRow[];
+
+    const mapUsageRow = (r: UsageLogRow): AiUsageLogEntry => ({
       id: r.id,
       runId: r.run_id,
       batchId: r.batch_id,
@@ -1809,7 +1992,15 @@ export class PrismDatabase {
       savedCostUsd: Number(r.saved_cost_usd ?? 0),
       cached: r.cached === 1,
       createdAt: r.created_at
-    }));
+    });
+
+    const maxCachedSlots = liveRows.length > 10 ? 15 - Math.min(liveRows.length, 12) : 5;
+    const selectedCached = cachedSummaryRows.slice(0, maxCachedSlots).map(mapUsageRow);
+    const selectedLive = liveRows.slice(0, 15 - selectedCached.length).map(mapUsageRow);
+
+    const recentLogs: AiUsageLogEntry[] = [...selectedLive, ...selectedCached]
+      .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
+      .slice(0, 15);
 
     return {
       settings,

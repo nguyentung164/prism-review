@@ -57,10 +57,29 @@ async function loadDemoFixturesModule(): Promise<DemoRepoModule> {
   );
 }
 
+function readCliVersion(): string {
+  try {
+    const { engineRoot } = getCliDirs();
+    const pkgPath = path.join(engineRoot, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+      if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+        return parsed.version.trim();
+      }
+    }
+  } catch {
+    // ignore and use fallback version
+  }
+  return '0.1.0';
+}
+
 function printHelp(): void {
-  console.log(`PrismReview CLI — Local-first Angular PR Review Engine
+  console.log(`PrismReview CLI v${readCliVersion()} — Local-first Angular PR Review Engine
 
 Usage:
+  prism --version | -v
+      Print PrismReview CLI version.
+
   prism . [options]
   prism open [repoPath] [options]
       Open PrismReview Desktop directly into a repository, PR, or working tree.
@@ -112,6 +131,7 @@ Usage:
 
 const PURE_BOOLEAN_FLAGS = new Set([
   'help',
+  'version',
   'staged',
   'unstaged',
   'fix-prompt',
@@ -119,20 +139,56 @@ const PURE_BOOLEAN_FLAGS = new Set([
   'skill'
 ]);
 
+const VALUE_FLAGS = new Set([
+  'pr',
+  'base',
+  'head',
+  'port',
+  'provider',
+  'claude-model',
+  'codex-model',
+  'lang'
+]);
+
+const QUICK_OPEN_FLAGS = new Set([
+  'working-tree',
+  'staged',
+  'unstaged',
+  'pr',
+  'base',
+  'head',
+  'port'
+]);
+
 const WORKING_TREE_MODES = new Set<WorkingTreeMode>(['all', 'staged', 'unstaged']);
 
 const KNOWN_COMMANDS = new Set(['serve', 'mcp', 'dna', 'review', 'demo', 'open', 'install-cli']);
 
-function parseFlags(args: string[]): { positionals: string[]; flags: Map<string, string | boolean> } {
+function parseFlags(args: string[]): {
+  positionals: string[];
+  flags: Map<string, string | boolean>;
+  unknownFlags: string[];
+} {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
+  const unknownFlags: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
+    if (token === '--') {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
     if (token.startsWith('--')) {
       const eqIdx = token.indexOf('=');
       if (eqIdx > 2) {
-        flags.set(token.slice(2, eqIdx), token.slice(eqIdx + 1));
+        const key = token.slice(2, eqIdx);
+        const val = token.slice(eqIdx + 1);
+        if (!PURE_BOOLEAN_FLAGS.has(key) && !VALUE_FLAGS.has(key) && key !== 'working-tree') {
+          unknownFlags.push(`--${key}`);
+        } else {
+          flags.set(key, val);
+        }
       } else {
         const key = token.slice(2);
         const next = args[i + 1];
@@ -145,28 +201,39 @@ function parseFlags(args: string[]): { positionals: string[]; flags: Map<string,
           } else {
             flags.set(key, true);
           }
-        } else if (next && !next.startsWith('--')) {
-          flags.set(key, next);
-          i++;
+        } else if (VALUE_FLAGS.has(key)) {
+          if (next && !next.startsWith('--')) {
+            flags.set(key, next);
+            i++;
+          } else {
+            throw new Error(`Flag --${key} requires a value.`);
+          }
         } else {
-          flags.set(key, true);
+          unknownFlags.push(`--${key}`);
         }
       }
     } else if (token === '-h') {
       flags.set('help', true);
+    } else if (token === '-v' || token === '-V') {
+      flags.set('version', true);
+    } else if (token.startsWith('-') && token.length > 1) {
+      unknownFlags.push(token);
     } else {
       positionals.push(token);
     }
   }
 
-  return { positionals, flags };
+  return { positionals, flags, unknownFlags };
 }
 
 function parseProvider(value: string | boolean | undefined): ReviewProvider {
+  if (value === undefined) return 'ast-only';
   if (value === 'claude-cli' || value === 'codex-cli' || value === 'both' || value === 'ast-only') {
     return value;
   }
-  return 'ast-only';
+  throw new Error(
+    `Invalid --provider "${String(value)}". Valid options: ast-only, claude-cli, codex-cli, both.`
+  );
 }
 
 function parseWorkingTreeMode(flags: Map<string, string | boolean>): WorkingTreeMode | undefined {
@@ -284,8 +351,12 @@ function isQuickOpenInvocation(argv: string[]): boolean {
   const first = argv[0];
   if (!first || KNOWN_COMMANDS.has(first)) return false;
 
-  // Flags like `prism --working-tree`, `prism --staged`, `prism --pr 42`
-  if (first.startsWith('--')) return true;
+  // Only treat whitelisted `open` flags as quick-open (never `--version` or unknown `--foo`)
+  if (first.startsWith('--')) {
+    const key = first.slice(2).split('=')[0];
+    return QUICK_OPEN_FLAGS.has(key);
+  }
+  if (first.startsWith('-')) return false;
 
   // Explicit path syntax (`.`, `..`, `./...`, `../...`, `/...`, `~/...`)
   if (
@@ -310,6 +381,11 @@ async function handleOpenCommand(
   flags: Map<string, string | boolean>
 ): Promise<void> {
   const repoPath = path.resolve(expandHome(positionals[0] || '.'));
+  if (!fs.existsSync(repoPath)) {
+    console.error(`[PrismReview] Error: repository path does not exist: ${repoPath}`);
+    process.exitCode = 1;
+    return;
+  }
   const prFlag = flags.get('pr');
   const parsedPr = typeof prFlag === 'string' ? Number(prFlag) : undefined;
   const prNumber = parsedPr !== undefined && Number.isFinite(parsedPr) ? parsedPr : undefined;
@@ -401,7 +477,7 @@ async function handleOpenCommand(
   };
 
   console.log(`[PrismReview] Launching ${appPath}...`);
-  const launchResult = spawnSync('open', ['-n', '-a', appPath, '--args', ...appArgs], {
+  const launchResult = spawnSync('open', ['-a', appPath, '--args', ...appArgs], {
     env: launchEnv,
     stdio: 'inherit'
   });
@@ -414,7 +490,6 @@ async function handleOpenCommand(
 
   const becameReachable = await waitForEngine(engineUrl, 5000);
   if (becameReachable) {
-    await postLaunchTarget(engineUrl, launchTarget);
     console.log(`[PrismReview] Desktop app ready: ${describeLaunchTarget(launchTarget)}`);
   } else {
     console.log(
@@ -533,14 +608,29 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (argv[0] === '--version' || argv[0] === '-v' || argv[0] === '-V') {
+    console.log(`prism-review v${readCliVersion()}`);
+    return;
+  }
+
   if (isQuickOpenInvocation(argv)) {
-    const { positionals, flags } = parseFlags(argv);
+    const { positionals, flags, unknownFlags } = parseFlags(argv);
+    if (unknownFlags.length > 0) {
+      console.error(`Error: unknown option(s): ${unknownFlags.join(', ')}`);
+      process.exitCode = 1;
+      return;
+    }
     await handleOpenCommand(positionals, flags);
     return;
   }
 
   const command = argv[0];
-  const { positionals, flags } = parseFlags(argv.slice(1));
+  const { positionals, flags, unknownFlags } = parseFlags(argv.slice(1));
+  if (unknownFlags.length > 0) {
+    console.error(`Error: unknown option(s): ${unknownFlags.join(', ')}`);
+    process.exitCode = 1;
+    return;
+  }
 
   if (command === 'open') {
     await handleOpenCommand(positionals, flags);
@@ -561,7 +651,21 @@ async function main(): Promise<void> {
           plan ?? generatePrTestPlan(run, { baseUrl: request?.baseUrl });
         return runPrRuntimeVerification(run, effectivePlan, request);
       },
-      analyzeSelfHealing: analyzePrSelfHealing
+      analyzeSelfHealing: async (run, opts) => {
+        const analyze = analyzePrSelfHealing as (
+          targetRun: ReviewRun,
+          options?: { specGlob?: string }
+        ) => ReturnType<typeof analyzePrSelfHealing>;
+        const report = await analyze(run, opts);
+        const glob = opts?.specGlob?.trim();
+        if (!glob) return report;
+        const filtered = report.proposals.filter((p) => p.specFilePath.includes(glob));
+        return {
+          ...report,
+          brokenSelectorsFound: filtered.length,
+          proposals: filtered
+        };
+      }
     });
     return;
   }
@@ -633,6 +737,12 @@ async function main(): Promise<void> {
     );
 
     printRunSummary(run);
+    if (run.status !== 'completed') {
+      if (run.error) {
+        console.error(`[PrismReview] Run finished with status "${run.status}": ${run.error}`);
+      }
+      process.exitCode = 1;
+    }
 
     if (flags.get('fix-prompt') === true) {
       const lang = flags.get('lang') === 'en' ? 'en' : 'vi';
@@ -676,6 +786,12 @@ async function main(): Promise<void> {
     );
 
     printRunSummary(run);
+    if (run.status !== 'completed') {
+      if (run.error) {
+        console.error(`[PrismReview] Demo run finished with status "${run.status}": ${run.error}`);
+      }
+      process.exitCode = 1;
+    }
 
     if (flags.get('fix-prompt') === true) {
       const lang = flags.get('lang') === 'en' ? 'en' : 'vi';

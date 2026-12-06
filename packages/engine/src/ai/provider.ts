@@ -18,6 +18,7 @@ export interface AiCallUsageMetrics {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens?: number;
   costUsd?: number;
   model?: string;
   estimatedOnly?: boolean;
@@ -71,9 +72,9 @@ export class CliExecutionError extends Error {
 
 const RATE_LIMIT_PATTERNS: RegExp[] = [
   /rate[\s_-]?limit/i,
-  /\b429\b/,
+  /(?:http|status|error|code|response)[\s:=]*429\b|\b429\s+too\s+many\b/i,
   /too many requests/i,
-  /quota[\s_-]?(exceeded|reached|limit|exhausted)?/i,
+  /quota[\s_-]+(?:exceeded|reached|limit|exhausted)\b/i,
   /usage limit/i,
   /limit reached/i,
   /hit your limit/i,
@@ -118,24 +119,13 @@ export function extractJsonFromText(text: string): unknown {
     }
   }
 
-  // 3. Balanced outermost JSON object or array scan
-  const startObj = trimmed.indexOf('{');
-  const startArr = trimmed.indexOf('[');
-  let startIdx = -1;
-  let openChar = '{';
-  let closeChar = '}';
+  // 3. Scan for the first valid balanced JSON object or array (skips leading non-JSON like "[Warning] ...")
+  for (let startIdx = 0; startIdx < trimmed.length; startIdx++) {
+    const ch0 = trimmed[startIdx];
+    if (ch0 !== '{' && ch0 !== '[') continue;
+    const openChar = ch0;
+    const closeChar = ch0 === '{' ? '}' : ']';
 
-  if (startObj !== -1 && (startArr === -1 || startObj < startArr)) {
-    startIdx = startObj;
-    openChar = '{';
-    closeChar = '}';
-  } else if (startArr !== -1) {
-    startIdx = startArr;
-    openChar = '[';
-    closeChar = ']';
-  }
-
-  if (startIdx !== -1) {
     let depth = 0;
     let inString = false;
     let escaped = false;

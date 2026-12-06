@@ -823,12 +823,12 @@ export class OrderListComponent {
       const fixableFinding =
         latestRun.findings.find(
           (f) =>
-            Boolean(f.githubSuggestion?.replacement) &&
+            f.githubSuggestion !== undefined &&
             fs.existsSync(path.resolve(demoInfo.repoPath, f.filePath))
         ) ??
         latestRun.findings.find(
           (f) =>
-            Boolean((f as { suggestedCode?: string }).suggestedCode || f.suggestion) &&
+            Boolean((f as { suggestedCode?: string }).suggestedCode || (f.suggestion && /```[\s\S]+?```/.test(f.suggestion))) &&
             fs.existsSync(path.resolve(demoInfo.repoPath, f.filePath))
         );
       expect(fixableFinding).toBeDefined();

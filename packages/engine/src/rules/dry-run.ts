@@ -34,8 +34,9 @@ const OVERLY_BROAD_PATTERNS = new Set([
   '\\s*',
   '[\\s\\S]+',
   '[\\s\\S]*',
-  '^.*$',
 ]);
+
+const MAX_DRY_RUN_AST_GREP_MATCHES_PER_FILE = 8;
 
 interface GroupFrame {
   hasQuantifier: boolean;
@@ -137,14 +138,18 @@ function detectCatastrophicBacktracking(pattern: string): string | null {
 
     if (ch === '(') {
       let advance = 1;
-      // Skip non-capturing / lookahead prefixes like (?:, (?=, (?!, (?<=, (?<!
+      // Skip non-capturing / lookahead / named capture group prefixes: (?:, (?=, (?!, (?<=, (?<!, (?<name>
       if (pattern[i + 1] === '?') {
         const prefix = pattern.slice(i, i + 4);
         if (prefix.startsWith('(?<=') || prefix.startsWith('(?<!')) {
           advance = 4;
+        } else if (pattern[i + 2] === '<') {
+          const closeAngle = pattern.indexOf('>', i + 3);
+          if (closeAngle !== -1) {
+            advance = closeAngle - i + 1;
+          }
         } else if (
           prefix.startsWith('(?:') ||
-          prefix.startsWith('(?= ') ||
           prefix.startsWith('(?=') ||
           prefix.startsWith('(?!')
         ) {
@@ -202,6 +207,14 @@ function detectCatastrophicBacktracking(pattern: string): string | null {
     stack[stack.length - 1].currentBranch += ch;
     justClosedGroup = null;
     i++;
+  }
+
+  // Detect quantified backreferences e.g. (\w+)\1+ and adjacent overlapping unbounded wildcards e.g. .*.*foo or \w+\w+x
+  if (/\\[1-9](?:[+*]|\{\s*\d+\s*,\s*\d*\s*\})/.test(pattern)) {
+    return 'Quantified backreference detected (catastrophic backtracking / ReDoS risk).';
+  }
+  if (/(?:^|[^\\])(?:\.[+*]\??\.[+*]|\\w[+*]\??\\w[+*]|\\d[+*]\??\\d[+*]|\\s[+*]\??\\s[+*]|\\S[+*]\??\\S[+*])/.test(pattern)) {
+    return 'Adjacent overlapping unbounded quantifiers detected (polynomial ReDoS risk), e.g. .*.* or \\w+\\w+.';
   }
 
   return null;
@@ -393,9 +406,15 @@ function getFileContentForDryRun(file: ParsedFileDiff, repoPath: string): string
   }
   if (repoPath) {
     try {
-      const abs = path.join(repoPath, file.path);
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-        return fs.readFileSync(abs, 'utf8');
+      const repoReal = fs.realpathSync(repoPath);
+      const abs = path.resolve(repoReal, file.path);
+      const targetReal = fs.realpathSync(abs);
+      const rel = path.relative(repoReal, targetReal);
+      if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        return null;
+      }
+      if (fs.statSync(targetReal).isFile()) {
+        return fs.readFileSync(targetReal, 'utf8');
       }
     } catch {
       // fall back to hunk lines
@@ -425,11 +444,17 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
   let regexWarning: string | undefined;
   let compiledRegex: RegExp | null = null;
 
+  const isBuiltInNonPatternEngine =
+    rule.engine === 'ast-builtin' || rule.engine === 'duplicate' || rule.engine === 'consistency';
+
   if (rule.engine === 'ast-grep') {
     const validation = validateAstGrepPattern(rule.pattern ?? '', inferRuleAstGrepLanguage(rule));
     regexSafe = validation.valid;
     regexWarning = validation.error;
-  } else if (rule.engine === 'ast-regex' || (rule.pattern && rule.pattern.trim().length > 0)) {
+  } else if (
+    rule.engine === 'ast-regex' ||
+    (rule.engine === 'structure' && Boolean(rule.pattern && rule.pattern.trim().length > 0))
+  ) {
     const safety = checkRegexSafety(rule.pattern ?? '');
     regexSafe = safety.safe;
     regexWarning = safety.warning;
@@ -438,30 +463,34 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
     }
   }
 
-  // 1. Evaluate mustMatch / mustNotMatch testbench samples
-  const mustMatchSamples = (
-    req.mustMatch && req.mustMatch.length > 0
-      ? req.mustMatch
-      : rule.mustMatch && rule.mustMatch.length > 0
-        ? rule.mustMatch
-        : rule.badExample
-          ? [rule.badExample]
-          : []
-  )
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  // 1. Evaluate mustMatch / mustNotMatch testbench samples (skip synthetic fails for dedicated built-in engines)
+  const mustMatchSamples = isBuiltInNonPatternEngine
+    ? []
+    : (
+        req.mustMatch && req.mustMatch.length > 0
+          ? req.mustMatch
+          : rule.mustMatch && rule.mustMatch.length > 0
+            ? rule.mustMatch
+            : rule.badExample
+              ? [rule.badExample]
+              : []
+      )
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
 
-  const mustNotMatchSamples = (
-    req.mustNotMatch && req.mustNotMatch.length > 0
-      ? req.mustNotMatch
-      : rule.mustNotMatch && rule.mustNotMatch.length > 0
-        ? rule.mustNotMatch
-        : rule.goodExample
-          ? [rule.goodExample]
-          : []
-  )
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  const mustNotMatchSamples = isBuiltInNonPatternEngine
+    ? []
+    : (
+        req.mustNotMatch && req.mustNotMatch.length > 0
+          ? req.mustNotMatch
+          : rule.mustNotMatch && rule.mustNotMatch.length > 0
+            ? rule.mustNotMatch
+            : rule.goodExample
+              ? [rule.goodExample]
+              : []
+      )
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
 
   const testResults: DryRunRuleTestResult[] = [];
 
@@ -618,7 +647,9 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
               fileLang,
               rule.fixPattern,
             );
+            let fileHits = 0;
             for (const m of matches) {
+              if (fileHits >= MAX_DRY_RUN_AST_GREP_MATCHES_PER_FILE) break;
               const overlaps =
                 file.status === 'added' ||
                 rangeOverlapsLineSet(m.startLine, m.endLine, addedLineSet);
@@ -634,9 +665,12 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
                 line: m.startLine,
                 snippet: snippet.slice(0, 240),
               });
+              fileHits++;
             }
           } else if (addedEntries.length > 0) {
+            let fileHits = 0;
             for (const hunk of file.hunks) {
+              if (fileHits >= MAX_DRY_RUN_AST_GREP_MATCHES_PER_FILE) break;
               const hunkLines: Array<{ line: number; content: string; isAdd: boolean }> = [];
               for (const dl of hunk.lines) {
                 if (dl.type !== 'del' && dl.newLineNumber !== null) {
@@ -656,6 +690,7 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
                 rule.fixPattern,
               );
               for (const m of matches) {
+                if (fileHits >= MAX_DRY_RUN_AST_GREP_MATCHES_PER_FILE) break;
                 const startIdx = Math.max(0, m.startLine - 1);
                 const endIdx = Math.min(hunkLines.length - 1, m.endLine - 1);
                 let touchesAdd = file.status === 'added';
@@ -678,6 +713,7 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
                   line: mappedLine,
                   snippet: snippet.slice(0, 240),
                 });
+                fileHits++;
               }
             }
           }
@@ -710,6 +746,11 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
   }
 
   const warnings: string[] = [];
+  if (isBuiltInNonPatternEngine) {
+    warnings.push(
+      `Rule engine "${rule.engine}" runs via the dedicated TypeScript AST / Repo DNA / Consistency analyzer during full PR scans (pattern dry-run is not applicable).`,
+    );
+  }
   if (!regexSafe && regexWarning) {
     warnings.push(regexWarning);
   }

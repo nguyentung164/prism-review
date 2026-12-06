@@ -9,6 +9,8 @@ import type {
   ReviewRule
 } from '@prism/shared';
 import { compileNaturalLanguageRule } from '../ai/rule-compiler.js';
+import { validateAstGrepPattern } from '../analyzer/ast-grep-runner.js';
+import type { PrismDatabase } from '../storage/db.js';
 import { checkRegexSafety } from './dry-run.js';
 import { loadEffectiveRules, saveRule } from './loader.js';
 
@@ -371,12 +373,22 @@ export function extractDirectiveStatements(
   return directives.slice(0, MAX_DIRECTIVES_PER_IMPORT);
 }
 
-async function readFileCapped(
+function isContainedRealpath(targetReal: string, repoReal: string): boolean {
+  const rel = path.relative(repoReal, targetReal);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+async function readFileCappedContained(
   fullPath: string,
+  repoReal: string,
   maxBytes = MAX_FILE_BYTES
 ): Promise<{ content: string; sizeBytes: number } | null> {
   try {
-    const stat = await fs.stat(fullPath);
+    const targetReal = await fs.realpath(fullPath);
+    if (!isContainedRealpath(targetReal, repoReal)) {
+      return null;
+    }
+    const stat = await fs.stat(targetReal);
     if (!stat.isFile()) return null;
 
     const sizeBytes = stat.size;
@@ -385,7 +397,7 @@ async function readFileCapped(
       return { content: '', sizeBytes };
     }
 
-    const handle = await fs.open(fullPath, 'r');
+    const handle = await fs.open(targetReal, 'r');
     try {
       const buffer = Buffer.alloc(bytesToRead);
       const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
@@ -401,30 +413,64 @@ async function readFileCapped(
   }
 }
 
-async function collectCandidateSpecs(rootDir: string): Promise<CandidateSpec[]> {
+async function collectCandidateSpecs(rootDir: string, repoReal: string): Promise<CandidateSpec[]> {
   const candidates: CandidateSpec[] = [...STATIC_CANDIDATES];
 
   const cursorRulesDir = path.join(rootDir, '.cursor', 'rules');
-  try {
-    const entries = await fs.readdir(cursorRulesDir, { withFileTypes: true });
-    const ruleFiles = entries
-      .filter((entry) => {
-        if (!entry.isFile() && !entry.isSymbolicLink()) return false;
-        const lower = entry.name.toLowerCase();
-        return lower.endsWith('.mdc') || lower.endsWith('.md');
-      })
-      .map((entry) => entry.name)
-      .sort((a, b) => a.localeCompare(b))
-      .slice(0, MAX_CURSOR_RULE_FILES);
+  const collectedRulePaths: string[] = [];
+  const visitedDirs = new Set<string>();
 
-    for (const fileName of ruleFiles) {
-      candidates.push({
-        relativePath: toPosixRelative(path.posix.join('.cursor/rules', fileName)),
-        kind: 'cursor-rule'
-      });
+  const walkCursorRules = async (dirPath: string, relPrefix: string, depth: number): Promise<void> => {
+    if (depth > 3 || collectedRulePaths.length >= MAX_CURSOR_RULE_FILES) return;
+    let dirReal: string;
+    try {
+      dirReal = await fs.realpath(dirPath);
+    } catch {
+      return;
     }
-  } catch {
-    // Missing or unreadable .cursor/rules directory is completely normal
+    if (!isContainedRealpath(dirReal, repoReal) || visitedDirs.has(dirReal)) return;
+    visitedDirs.add(dirReal);
+
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = await fs.readdir(dirReal, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (collectedRulePaths.length >= MAX_CURSOR_RULE_FILES) break;
+      const childAbs = path.join(dirReal, entry.name);
+      const childRel = path.posix.join(relPrefix, entry.name);
+      if (entry.isDirectory()) {
+        await walkCursorRules(childAbs, childRel, depth + 1);
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
+        const lower = entry.name.toLowerCase();
+        if (!lower.endsWith('.mdc') && !lower.endsWith('.md')) continue;
+        try {
+          const entryReal = await fs.realpath(childAbs);
+          if (!isContainedRealpath(entryReal, repoReal)) continue;
+          const st = await fs.stat(entryReal);
+          if (st.isDirectory()) {
+            await walkCursorRules(entryReal, childRel, depth + 1);
+          } else if (st.isFile()) {
+            collectedRulePaths.push(toPosixRelative(childRel));
+          }
+        } catch {
+          // ignore broken symlinks
+        }
+      }
+    }
+  };
+
+  await walkCursorRules(cursorRulesDir, '.cursor/rules', 0);
+
+  for (const relPath of collectedRulePaths.slice(0, MAX_CURSOR_RULE_FILES)) {
+    candidates.push({
+      relativePath: relPath,
+      kind: 'cursor-rule'
+    });
   }
 
   return candidates;
@@ -434,14 +480,16 @@ async function loadAllRepoInstructionFiles(repoPath: string): Promise<LoadedInst
   if (!repoPath || !repoPath.trim()) return [];
 
   const rootDir = path.resolve(repoPath);
+  let repoReal: string;
   try {
-    const rootStat = await fs.stat(rootDir);
+    repoReal = await fs.realpath(rootDir);
+    const rootStat = await fs.stat(repoReal);
     if (!rootStat.isDirectory()) return [];
   } catch {
     return [];
   }
 
-  const candidates = await collectCandidateSpecs(rootDir);
+  const candidates = await collectCandidateSpecs(rootDir, repoReal);
   const loaded: LoadedInstructionFile[] = [];
   const seenPaths = new Set<string>();
 
@@ -449,8 +497,8 @@ async function loadAllRepoInstructionFiles(repoPath: string): Promise<LoadedInst
     const relPosix = toPosixRelative(candidate.relativePath);
     if (seenPaths.has(relPosix)) continue;
 
-    const fullPath = path.join(rootDir, ...relPosix.split('/'));
-    const fileData = await readFileCapped(fullPath, MAX_FILE_BYTES);
+    const fullPath = path.join(repoReal, ...relPosix.split('/'));
+    const fileData = await readFileCappedContained(fullPath, repoReal, MAX_FILE_BYTES);
     if (!fileData) continue;
 
     seenPaths.add(relPosix);
@@ -633,6 +681,12 @@ function isPatternBroad(rule: ReviewRule): boolean {
   const pattern = rule.pattern?.trim();
   if (!pattern) return false;
 
+  // Never run JS RegExp safety checks on structural ast-grep patterns (S1-C7-11)
+  if (rule.engine === 'ast-grep') {
+    const validation = validateAstGrepPattern(pattern, rule.astGrepLanguage ?? 'typescript');
+    return !validation.valid;
+  }
+
   const safety = checkRegexSafety(pattern);
   if (!safety.safe) return true;
 
@@ -665,8 +719,23 @@ function isPatternBroad(rule: ReviewRule): boolean {
   return false;
 }
 
+function matchesBuiltinEquivalent(text: string, existingIds: Set<string>): boolean {
+  const lower = text.toLowerCase();
+  const checks: Array<{ builtinId: string; re: RegExp }> = [
+    { builtinId: 'ts-console-log', re: /\bconsole\.log\b/i },
+    { builtinId: 'ng-missing-onpush', re: /\bchangedetectionstrategy\.onpush\b|\bonpush\b/i },
+    { builtinId: 'ng-xss-innerhtml', re: /\binnerhtml\b/i },
+    {
+      builtinId: 'ng-component-direct-http',
+      re: /\bhttpclient\b.*\bcomponent\b|\bcomponent\b.*\bhttpclient\b/i
+    }
+  ];
+  return checks.some((c) => existingIds.has(c.builtinId) && c.re.test(lower));
+}
+
 export async function importRepoRules(
-  req: ImportRepoRulesRequest
+  req: ImportRepoRulesRequest,
+  db?: PrismDatabase
 ): Promise<ImportRepoRulesResponse> {
   const loadedAll = await loadAllRepoInstructionFiles(req.repoPath);
 
@@ -749,16 +818,20 @@ export async function importRepoRules(
     if (
       existingIds.has(deterministicId.toLowerCase()) ||
       existingNames.has(normDirective) ||
-      existingDescriptions.has(normDirective)
+      existingDescriptions.has(normDirective) ||
+      matchesBuiltinEquivalent(directive.text, existingIds)
     ) {
       continue;
     }
 
-    const compiled = await compileNaturalLanguageRule({
-      repoPath: req.repoPath,
-      naturalLanguage: directive.text,
-      provider
-    });
+    const compiled = await compileNaturalLanguageRule(
+      {
+        repoPath: req.repoPath,
+        naturalLanguage: directive.text,
+        provider
+      },
+      db
+    );
 
     const rawRule = compiled.rule;
     const normCompiledName = normalizeForDedupe(rawRule.name);

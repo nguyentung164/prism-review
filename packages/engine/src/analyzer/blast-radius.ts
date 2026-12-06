@@ -43,6 +43,15 @@ function extractExportedSymbols(
   const symbols = new Set<string>();
 
   for (const stmt of sf.statements) {
+    // Handle `export { Foo, Bar as Baz }`
+    if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        const exported = el.name.text;
+        if (exported.length >= 3) symbols.add(exported);
+      }
+      continue;
+    }
+
     if (!hasExportModifier(stmt)) continue;
 
     if (
@@ -68,10 +77,48 @@ function extractExportedSymbols(
   return Array.from(symbols);
 }
 
+/**
+ * Extracts exported symbol names from deleted diff lines so renaming or removing
+ * an exported class/function/const/type/enum still computes its external Blast Radius (S1-C4-22).
+ */
+function extractDeletedExportedSymbols(hunks: AngularUnit['files'][number]['hunks']): string[] {
+  const symbols = new Set<string>();
+  const exportDeclRe =
+    /\bexport\s+(?:default\s+)?(?:abstract\s+)?(?:declare\s+)?(?:async\s+)?(?:class|function|interface|type|enum|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{2,})\b/g;
+  const exportListRe = /\bexport\s+(?:type\s+)?\{([^}]+)\}/g;
+
+  for (const h of hunks) {
+    for (const line of h.lines) {
+      if (line.type !== 'del') continue;
+      const trimmed = line.content.trim();
+      if (!trimmed || isCommentLine(trimmed)) continue;
+
+      exportDeclRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = exportDeclRe.exec(trimmed)) !== null) {
+        symbols.add(m[1]);
+      }
+
+      exportListRe.lastIndex = 0;
+      while ((m = exportListRe.exec(trimmed)) !== null) {
+        for (const item of m[1].split(',')) {
+          const parts = item.trim().split(/\s+as\s+/);
+          const name = (parts[1] ?? parts[0] ?? '').replace(/^type\s+/, '').trim();
+          if (/^[A-Za-z_$][A-Za-z0-9_$]{2,}$/.test(name)) {
+            symbols.add(name);
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(symbols);
+}
+
 interface UnitTarget {
   unit: AngularUnit;
   ownFiles: Set<string>;
-  seenFiles: Set<string>;
+  callerByFile: Map<string, { caller: BlastRadiusCaller; isImportOnly: boolean }>;
   externalCallers: BlastRadiusCaller[];
   inPrCallers: BlastRadiusCaller[];
 }
@@ -81,8 +128,73 @@ function isCommentLine(trimmed: string): boolean {
     !trimmed ||
     trimmed.startsWith('//') ||
     trimmed.startsWith('/*') ||
-    trimmed.startsWith('*')
+    trimmed.startsWith('*') ||
+    trimmed.startsWith('<!--')
   );
+}
+
+/**
+ * Strips inline comments (`// ...`, `/* ... *\/`, `<!-- ... -->`) and string literals from a single line
+ * so comment-only and string-only grep matches are skipped (S1-C4-22).
+ */
+function stripInlineCommentsAndStrings(line: string, isHtml: boolean): string {
+  if (isHtml) {
+    return line.replace(/<!--[\s\S]*?-->/g, ' ');
+  }
+  let out = '';
+  let i = 0;
+  const len = line.length;
+  let quote: '"' | "'" | '`' | null = null;
+  let inBlockComment = false;
+
+  while (i < len) {
+    const ch = line[i];
+    const next = line[i + 1];
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        out += ' ';
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+
+    if (quote) {
+      if (ch === '\\' && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        out += ' ';
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      break;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      out += ' ';
+      i++;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
 }
 
 function isExcludedPath(relPath: string): boolean {
@@ -108,20 +220,38 @@ function recordLineMatches(
   const trimmed = rawLine.trim();
   if (isCommentLine(trimmed)) return;
 
+  const isHtml = relPath.toLowerCase().endsWith('.html');
+  const codeOnly = stripInlineCommentsAndStrings(trimmed, isHtml);
+  if (!codeOnly.trim()) return;
+
+  const isImportLine = !isHtml && /^\s*(?:import|export)\b/.test(trimmed);
+
   IDENTIFIER_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = IDENTIFIER_RE.exec(trimmed)) !== null) {
+  while ((match = IDENTIFIER_RE.exec(codeOnly)) !== null) {
     const ident = match[0];
     if (!allWatchedSymbols.has(ident)) continue;
     const owners = symbolToTargets.get(ident);
     if (!owners) continue;
 
     for (const target of owners) {
-      if (target.ownFiles.has(relPath) || target.seenFiles.has(relPath)) continue;
+      if (target.ownFiles.has(relPath)) continue;
+
+      const existing = target.callerByFile.get(relPath);
+      if (existing) {
+        // Upgrade from an `import` line to the first real usage/call-site line in the same file (S1-C4-22)
+        if (existing.isImportOnly && !isImportLine) {
+          existing.caller.line = lineNum;
+          existing.caller.symbol = ident;
+          existing.caller.snippet = trimmed.slice(0, 160);
+          existing.isImportOnly = false;
+        }
+        continue;
+      }
+
       if (!inPr && target.externalCallers.length >= MAX_CALLERS_PER_UNIT) continue;
       if (inPr && target.inPrCallers.length >= MAX_CALLERS_PER_UNIT) continue;
 
-      target.seenFiles.add(relPath);
       const caller: BlastRadiusCaller = {
         filePath: relPath,
         line: lineNum,
@@ -129,6 +259,7 @@ function recordLineMatches(
         snippet: trimmed.slice(0, 160),
         inPr,
       };
+      target.callerByFile.set(relPath, { caller, isImportOnly: isImportLine });
       if (inPr) {
         target.inPrCallers.push(caller);
       } else {
@@ -366,12 +497,21 @@ export async function computeBlastRadius(
     const symbolSet = new Set<string>();
 
     for (const f of unit.files) {
-      const norm = f.path.replace(/\\/g, '/');
+      const norm = f.path.replace(/\\/g, '/').replace(/^\.\//, '');
       ownFiles.add(norm);
-      if (norm.endsWith('.ts') && !norm.endsWith('.spec.ts') && f.newContent) {
-        for (const sym of extractExportedSymbols(norm, f.newContent, sourceFileCache)) {
-          symbolSet.add(sym);
-          allWatchedSymbols.add(sym);
+      if (norm.endsWith('.ts') && !norm.endsWith('.spec.ts')) {
+        if (f.newContent) {
+          for (const sym of extractExportedSymbols(norm, f.newContent, sourceFileCache)) {
+            symbolSet.add(sym);
+            allWatchedSymbols.add(sym);
+          }
+        }
+        // Also extract symbols from deleted diff lines (catches renamed/removed exports — S1-C4-22!)
+        if (f.hunks && f.hunks.length > 0) {
+          for (const sym of extractDeletedExportedSymbols(f.hunks)) {
+            symbolSet.add(sym);
+            allWatchedSymbols.add(sym);
+          }
         }
       }
     }
@@ -385,7 +525,7 @@ export async function computeBlastRadius(
     const target: UnitTarget = {
       unit,
       ownFiles,
-      seenFiles: new Set<string>(),
+      callerByFile: new Map<string, { caller: BlastRadiusCaller; isImportOnly: boolean }>(),
       externalCallers: [],
       inPrCallers: [],
     };
@@ -417,7 +557,7 @@ export async function computeBlastRadius(
   if (!gitOk) {
     // Clear any partial results from failed git invocation and run async fs fallback
     for (const target of targets) {
-      target.seenFiles.clear();
+      target.callerByFile.clear();
       target.externalCallers.length = 0;
       target.inPrCallers.length = 0;
     }

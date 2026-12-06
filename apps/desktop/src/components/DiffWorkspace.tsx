@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertOctagon,
   AlertTriangle,
@@ -108,18 +109,46 @@ function hasApplicableLocalFix(finding: Finding): boolean {
   ) {
     return true;
   }
-  if (finding.suggestion) {
-    const s = finding.suggestion.trim();
-    if (/```[\s\S]+?```/.test(s)) return true;
-    if (
-      /^(import|export|const|let|var|return|this\.|@|<|readonly\b|private\b|public\b|protected\b)/.test(
-        s
-      )
-    ) {
+  return false;
+}
+
+function formatInlineIgnoreDirective(filePath: string, ruleId: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.html') || lower.endsWith('.htm') || lower.endsWith('.svg')) {
+    return `<!-- prism-ignore-next-line ${ruleId} -->`;
+  }
+  if (lower.endsWith('.css') || lower.endsWith('.scss') || lower.endsWith('.less')) {
+    return `/* prism-ignore-next-line ${ruleId} */`;
+  }
+  return `// prism-ignore-next-line ${ruleId}`;
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
       return true;
+    } catch {
+      // Fallback below when Clipboard API is denied in WebView/non-secure context
     }
   }
-  return false;
+  if (typeof document === 'undefined') return false;
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 function renderInlineMarkdown(text: string): React.ReactNode {
@@ -226,6 +255,7 @@ function buildSplitRows(lines: DiffLine[], tokenRows: SyntaxToken[][]): SplitRow
         lineNumbers.push(line.newLineNumber);
       }
       if (line.oldLineNumber !== null) {
+        anchorKeys.push(`L:${line.oldLineNumber}`);
         lineNumbers.push(line.oldLineNumber);
       }
       rows.push({
@@ -398,6 +428,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const aiPopoverRef = useRef<HTMLDivElement | null>(null);
     const editorMenuRef = useRef<HTMLDivElement | null>(null);
+    const riskPopoverRef = useRef<HTMLDivElement | null>(null);
+    const lastConsumedHighlightSeqRef = useRef<number | null>(null);
 
     const [viewportWidth, setViewportWidth] = useState<number>(0);
     const [wrapLines, setWrapLines] = useState<boolean>(false);
@@ -442,7 +474,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
 
     // Close popovers on outside click
     useEffect(() => {
-      if (!aiPopoverOpen && !editorMenuOpen) return;
+      if (!aiPopoverOpen && !editorMenuOpen && !riskPopoverOpen) return;
       const onDocClick = (e: MouseEvent) => {
         if (aiPopoverOpen && aiPopoverRef.current && !aiPopoverRef.current.contains(e.target as Node)) {
           setAiPopoverOpen(false);
@@ -450,10 +482,13 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         if (editorMenuOpen && editorMenuRef.current && !editorMenuRef.current.contains(e.target as Node)) {
           setEditorMenuOpen(false);
         }
+        if (riskPopoverOpen && riskPopoverRef.current && !riskPopoverRef.current.contains(e.target as Node)) {
+          setRiskPopoverOpen(false);
+        }
       };
       window.addEventListener('mousedown', onDocClick);
       return () => window.removeEventListener('mousedown', onDocClick);
-    }, [aiPopoverOpen, editorMenuOpen]);
+    }, [aiPopoverOpen, editorMenuOpen, riskPopoverOpen]);
 
     // Fetch exact per-unit AI token & USD cost estimates when the "Soi AI" popover opens
     useEffect(() => {
@@ -703,12 +738,17 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return { topGithubComments: top, lineGithubCommentsMap: byKey };
     }, [activeFile, githubComments]);
 
-    // Auto-expand visibleLineCap if focusedFindingId or highlightLineRequest targets a later line
+    // Auto-expand visibleLineCap if an unconsumed highlightLineRequest or focusedFindingId targets a later line
     useEffect(() => {
       if (!activeFile || totalFileLines <= LARGE_FILE_THRESHOLD) return;
       let targetLine: number | null = null;
-      if (highlightLineRequest && highlightLineRequest.filePath === activeFile.path) {
-        targetLine = highlightLineRequest.line;
+      const hasUnconsumedHighlight =
+        Boolean(highlightLineRequest) &&
+        highlightLineRequest!.filePath === activeFile.path &&
+        highlightLineRequest!.seq !== lastConsumedHighlightSeqRef.current;
+
+      if (hasUnconsumedHighlight) {
+        targetLine = highlightLineRequest!.line;
       } else if (focusedFindingId) {
         const found = fileFindings.find((f) => f.id === focusedFindingId);
         if (found && found.line > 0) targetLine = found.line;
@@ -743,18 +783,29 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return () => window.clearTimeout(timer);
     }, [focusedFindingId, activeFile?.path, visibleLineCap]);
 
-    // Smooth scroll to specific line when jumping from Blast Radius / Diff Search / Inspector
+    // Smooth scroll to specific line when jumping from Blast Radius / Diff Search / Inspector (consume once per seq!)
     useEffect(() => {
-      if (!highlightLineRequest || !activeFile || highlightLineRequest.filePath !== activeFile.path) {
+      if (
+        !highlightLineRequest ||
+        !activeFile ||
+        highlightLineRequest.filePath !== activeFile.path ||
+        lastConsumedHighlightSeqRef.current === highlightLineRequest.seq
+      ) {
         return;
       }
-      setTempHighlightLine(highlightLineRequest.line);
+      const reqSeq = highlightLineRequest.seq;
+      const reqLine = highlightLineRequest.line;
+      setTempHighlightLine(reqLine);
       const timer = window.setTimeout(() => {
-        const el = scrollContainerRef.current?.querySelector<HTMLElement>(
-          `[data-diff-line="${highlightLineRequest.line}"]`
-        );
+        const container = scrollContainerRef.current;
+        const el =
+          container?.querySelector<HTMLElement>(`[data-diff-line="${reqLine}"]`) ??
+          container?.querySelector<HTMLElement>(`[data-diff-old-line="${reqLine}"]`);
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          lastConsumedHighlightSeqRef.current = reqSeq;
+        } else if (totalFileLines <= LARGE_FILE_THRESHOLD || visibleLineCap >= totalFileLines) {
+          lastConsumedHighlightSeqRef.current = reqSeq;
         }
       }, 45);
       const clearTimer = window.setTimeout(() => setTempHighlightLine(null), 2400);
@@ -762,7 +813,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         window.clearTimeout(timer);
         window.clearTimeout(clearTimer);
       };
-    }, [highlightLineRequest, activeFile, visibleLineCap]);
+    }, [highlightLineRequest, activeFile, totalFileLines, visibleLineCap]);
 
     // Stable callbacks for React.memo children (zero inline arrows!)
     const handleToggleResolvedExpanded = useCallback((id: string) => {
@@ -773,7 +824,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       (lineNum: number, side: 'RIGHT' | 'LEFT', rowKey: string) => {
         if (lineNum <= 0) return;
         setCommentComposer((prev) =>
-          prev && prev.rowKey === rowKey ? null : { rowKey, line: lineNum, side }
+          prev && prev.rowKey === rowKey && prev.side === side
+            ? null
+            : { rowKey, line: lineNum, side }
         );
       },
       []
@@ -812,7 +865,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
           fileFindings.find((f) => f.id === focusedFindingId)?.line ??
           activeFile.hunks[0]?.newStart ??
           1;
-        void openExternalUrl(`${editor}://file${encodeURI(normalized)}:${Math.max(1, focusedLine)}`);
+        const encodedPath = encodeURI(normalized).replace(/#/g, '%23').replace(/\?/g, '%3F');
+        void openExternalUrl(`${editor}://file${encodedPath}:${Math.max(1, focusedLine)}`);
       },
       [activeFile, preferredEditor, repoPath, fileFindings, focusedFindingId]
     );
@@ -907,18 +961,30 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     ) => {
       if (anchoredFindings.length === 0) return null;
 
-      // Collapsed cards mode (`c` hotkey): slim inline marker pill
+      // Collapsed cards mode (`c` hotkey): slim inline marker pill with data-finding-id anchors
       if (cardsCollapsed) {
         const pendingInCluster = anchoredFindings.filter((f) => f.decision === 'pending').length;
+        const containsFocused = anchoredFindings.some((f) => f.id === focusedFindingId);
+        const primary = anchoredFindings.find((f) => f.id === focusedFindingId) ?? anchoredFindings[0];
         return (
           <div
             style={stickyStyle}
+            data-finding-id={primary.id}
             className="sticky left-0 z-10 bg-[var(--bg-canvas)]/90 px-4 py-1 font-sans"
           >
+            {anchoredFindings.map((f) =>
+              f.id === primary.id ? null : (
+                <span key={f.id} data-finding-id={f.id} className="sr-only" />
+              )
+            )}
             <button
               type="button"
               onClick={onToggleCardsCollapsed}
-              className="inline-flex items-center gap-2 rounded-md bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+              className={`inline-flex items-center gap-2 rounded-md px-2.5 py-0.5 text-[11px] transition-colors ${
+                containsFocused
+                  ? 'bg-violet-500/14 text-[var(--text-primary)] ring-1 ring-violet-500/55'
+                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+              }`}
             >
               <span className="h-2 w-2 rounded-full bg-violet-500" />
               <span className="font-semibold text-[var(--text-primary)]">
@@ -1062,7 +1128,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       );
     };
 
-    const effectiveFocusMode = focusMode && (fileFindings.length > 0 || lineGithubCommentsMap.size > 0);
+    const effectiveFocusMode =
+      focusMode && (lineFindingsMap.size > 0 || lineGithubCommentsMap.size > 0);
     const hiddenCleanHunkIndices = new Set<number>();
     if (effectiveFocusMode) {
       activeFile.hunks.forEach((hunk, hIdx) => {
@@ -1071,7 +1138,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
           const lKey = line.oldLineNumber !== null ? `L:${line.oldLineNumber}` : '';
           return (
             (rKey && (lineFindingsMap.has(rKey) || (lineGithubCommentsMap.get(rKey)?.some((c) => !c.isResolved) ?? false))) ||
-            (lKey && line.type === 'del' && (lineFindingsMap.has(lKey) || (lineGithubCommentsMap.get(lKey)?.some((c) => !c.isResolved) ?? false)))
+            (lKey && (line.type === 'del' || line.type === 'context') && (lineFindingsMap.has(lKey) || (lineGithubCommentsMap.get(lKey)?.some((c) => !c.isResolved) ?? false)))
           );
         });
         if (!hasAnchor && !expandedCleanHunks[`${activeFile.path}:${hIdx}`]) {
@@ -1080,8 +1147,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       });
     }
 
-    // Track cumulative lines rendered across hunks for large-file capping
+    // Track cumulative lines rendered and actual raw diff lines consumed across hunks
     let cumulativeLinesRendered = 0;
+    let rawLinesConsumed = 0;
+    let hasTruncatedLines = false;
 
     return (
       <main
@@ -1103,9 +1172,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               </span>
 
               {/* Risk Badge with Popover for riskReasons */}
-              <div className="relative shrink-0">
+              <div className="relative shrink-0" ref={riskPopoverRef}>
                 <button
                   type="button"
+                  aria-expanded={riskPopoverOpen}
+                  aria-haspopup="dialog"
                   onClick={() => setRiskPopoverOpen((v) => !v)}
                   onMouseEnter={() => {
                     if (unit.riskReasons.length > 0) setRiskPopoverOpen(true);
@@ -1123,6 +1194,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
 
                 {riskPopoverOpen && unit.riskReasons.length > 0 && (
                   <div
+                    data-prism-popover="true"
                     onMouseEnter={() => setRiskPopoverOpen(true)}
                     onMouseLeave={() => setRiskPopoverOpen(false)}
                     className="prism-modal animate-fade-slide-up absolute left-0 top-7 z-40 w-72 rounded-xl p-2.5 text-left"
@@ -1179,6 +1251,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   type="button"
                   disabled={!canStepPrevUnit}
                   onClick={() => onStepUnit(-1)}
+                  aria-label="Nhóm trước"
                   title="Nhóm trước (Phím k)"
                   className="rounded-md px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
                 >
@@ -1188,6 +1261,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   type="button"
                   disabled={!canStepNextUnit}
                   onClick={() => onStepUnit(1)}
+                  aria-label="Nhóm tiếp theo"
                   title="Nhóm tiếp theo (Phím j)"
                   className="rounded-md px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
                 >
@@ -1200,6 +1274,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 <button
                   type="button"
                   disabled={Boolean(aiReviewingUnitId)}
+                  aria-expanded={aiPopoverOpen}
+                  aria-haspopup="dialog"
                   onClick={handleAiDeepDiveClick}
                   title="Chạy AI soi sâu logic nghiệp vụ, race condition & bảo mật riêng cho nhóm này"
                   className="inline-flex items-center gap-1 rounded-lg bg-violet-500/14 px-2.5 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 disabled:opacity-55 dark:text-violet-300"
@@ -1215,7 +1291,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 </button>
 
                 {aiPopoverOpen && (
-                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-8 z-40 w-80 rounded-xl p-2.5">
+                  <div
+                    data-prism-popover="true"
+                    className="prism-modal animate-fade-slide-up absolute right-0 top-8 z-40 w-80 rounded-xl p-2.5"
+                  >
                     <div className="px-1 pb-2">
                       <div className="flex items-center justify-between gap-2">
                         <label className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -1231,7 +1310,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         value={aiCustomFocus}
                         onChange={(e) => setAiCustomFocus(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && preferredAiProvider) {
+                          if (
+                            e.key === 'Enter' &&
+                            preferredAiProvider &&
+                            !unitAiEstimates[preferredAiProvider]?.wouldBlock
+                          ) {
                             e.preventDefault();
                             triggerUnitAiReview(preferredAiProvider);
                           } else if (e.key === 'Escape') {
@@ -1240,7 +1323,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                           }
                         }}
                         placeholder="VD: Soi race condition khi bấm thanh toán 2 lần"
-                        className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)]/75 px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                        className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)]/75 px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/60"
                       />
                     </div>
 
@@ -1254,34 +1337,47 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       ).map(([id, label, ready]) => {
                         const isPreferred = preferredAiProvider === id;
                         const est = unitAiEstimates[id];
+                        const hasCustomFocus = aiCustomFocus.trim().length > 0;
+                        const isOverBudget = Boolean(est?.wouldBlock);
                         const isCacheHit = Boolean(
                           est &&
                             est.cachedUnits > 0 &&
                             est.estimatedBatches === 0 &&
-                            aiCustomFocus.trim().length === 0
+                            !hasCustomFocus
                         );
+                        const cacheBypassedByFocus = Boolean(
+                          est &&
+                            est.cachedUnits > 0 &&
+                            est.estimatedBatches === 0 &&
+                            hasCustomFocus
+                        );
+                        const canTrigger = ready && !isOverBudget;
                         return (
                           <button
                             key={id}
                             type="button"
-                            disabled={!ready}
+                            disabled={!canTrigger}
                             title={
                               !ready
                                 ? 'Chưa cài CLI trên máy'
-                                : est
-                                  ? `${label}: ~${formatCompactTokens(est.totalTokens)} tok (${formatUsd(est.costUsd)} ≈ ${formatVnd(est.costVnd)})${est.warningMessage ? ` · ${est.warningMessage}` : ''}`
-                                  : `Chạy ${label} trên ${unit.name}`
+                                : isOverBudget
+                                  ? est?.warningMessage || 'Đã vượt hạn mức ngân sách AI — mở Hạn mức AI để điều chỉnh'
+                                  : cacheBypassedByFocus
+                                    ? `${label}: Nhập trọng tâm tùy chỉnh sẽ bỏ qua cache và gọi AI live (high effort)`
+                                    : est
+                                      ? `${label}: ~${formatCompactTokens(est.totalTokens)} tok (${formatUsd(est.costUsd)} ≈ ${formatVnd(est.costVnd)})${est.warningMessage ? ` · ${est.warningMessage}` : ''}`
+                                      : `Chạy ${label} trên ${unit.name}`
                             }
                             onClick={() => {
-                              if (!ready) return;
+                              if (!canTrigger) return;
                               triggerUnitAiReview(id);
                             }}
                             className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
-                              ready
+                              canTrigger
                                 ? isPreferred
                                   ? 'bg-violet-500/14 font-semibold text-violet-700 hover:bg-violet-500/22 dark:text-violet-300'
                                   : 'bg-[var(--bg-canvas)]/55 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
-                                : 'cursor-not-allowed text-[var(--text-muted)] opacity-50'
+                                : 'cursor-not-allowed text-[var(--text-muted)] opacity-55'
                             }`}
                           >
                             <div className="min-w-0">
@@ -1291,6 +1387,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                                   {isCacheHit ? (
                                     <span className="font-semibold text-emerald-700 dark:text-emerald-300">
                                       ✓ Cache Hit · 0 tok · $0.00
+                                    </span>
+                                  ) : cacheBypassedByFocus ? (
+                                    <span className="font-sans font-medium text-amber-700 dark:text-amber-300">
+                                      Bỏ qua cache (soi live · high effort)
                                     </span>
                                   ) : (
                                     <>
@@ -1315,7 +1415,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                               <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-700 dark:text-amber-300">
                                 Chưa cài
                               </span>
-                            ) : est?.wouldBlock ? (
+                            ) : isOverBudget ? (
                               <span className="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-rose-700 dark:text-rose-300">
                                 Quá trần
                               </span>
@@ -1333,9 +1433,15 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/65 px-2.5 py-1.5 text-[10px]">
                       <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
                         <Coins className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                        {unitAiEstimates['claude-cli']?.savingsPercent
-                          ? `Tiết kiệm ~${unitAiEstimates['claude-cli'].savingsPercent}% token`
-                          : 'Tối ưu CLI & Cache bật'}
+                        {(() => {
+                          const preferredEst =
+                            (preferredAiProvider && unitAiEstimates[preferredAiProvider]) ||
+                            unitAiEstimates['claude-cli'] ||
+                            unitAiEstimates['codex-cli'];
+                          return preferredEst?.savingsPercent
+                            ? `Tiết kiệm ~${preferredEst.savingsPercent}% token`
+                            : 'Tối ưu CLI & Cache bật';
+                        })()}
                       </span>
                       {onOpenAiBudget && (
                         <button
@@ -1470,10 +1576,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             </span>
             <button
               type="button"
-              onClick={() => {
-                void navigator.clipboard.writeText(activeFile.path);
-                onCopySuccess('Đã copy đường dẫn file');
+              onClick={async () => {
+                const ok = await copyTextWithFallback(activeFile.path);
+                if (ok) onCopySuccess('Đã copy đường dẫn file');
               }}
+              aria-label="Copy đường dẫn file"
               className="shrink-0 rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               title="Copy đường dẫn file"
             >
@@ -1493,6 +1600,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 <button
                   type="button"
                   onClick={() => onStepFinding(-1)}
+                  aria-label="Lỗi trước"
                   title="Lỗi trước (Phím p)"
                   className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
@@ -1501,6 +1609,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 <button
                   type="button"
                   onClick={() => onStepFinding(1)}
+                  aria-label="Lỗi tiếp theo"
                   title="Lỗi tiếp theo (Phím n)"
                   className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
@@ -1528,6 +1637,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               <button
                 type="button"
                 onClick={() => onChangeDiffViewMode('unified')}
+                aria-label="Xem Diff gộp (Unified)"
+                aria-pressed={diffViewMode === 'unified'}
                 title="Xem Diff gộp (Unified)"
                 className={`flex h-5 w-6 items-center justify-center rounded transition-colors ${
                   diffViewMode === 'unified'
@@ -1540,6 +1651,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               <button
                 type="button"
                 onClick={() => onChangeDiffViewMode('split')}
+                aria-label="Xem Diff song song (Split)"
+                aria-pressed={diffViewMode === 'split'}
                 title="Xem Diff song song (Split)"
                 className={`flex h-5 w-6 items-center justify-center rounded transition-colors ${
                   diffViewMode === 'split'
@@ -1555,6 +1668,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             <button
               type="button"
               onClick={() => setWrapLines((v) => !v)}
+              aria-label="Tự động xuống dòng"
+              aria-pressed={wrapLines}
               title={wrapLines ? 'Đang bật xuống dòng (Wrap) — bấm để cuộn ngang không cắt từ' : 'Đang tắt xuống dòng (No-Wrap) — bấm để tự động xuống dòng'}
               className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                 wrapLines
@@ -1570,6 +1685,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               <button
                 type="button"
                 onClick={handleToggleSemanticDiff}
+                aria-label="Bật hoặc tắt Semantic Diff"
+                aria-pressed={semanticDiffEnabled}
                 title={
                   semanticDiffEnabled
                     ? `Semantic Diff đang bật (${formatOnlyHunkSet.size} hunk chỉ đổi format, ${movedBlocks.length} khối di chuyển) — bấm để xem diff gốc`
@@ -1591,6 +1708,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 <button
                   type="button"
                   onClick={onToggleFocusMode}
+                  aria-label="Chế độ tập trung lỗi"
+                  aria-pressed={focusMode}
                   title="Chỉ hiện lỗi — thu gọn các đoạn code sạch (±4 dòng quanh lỗi)"
                   className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                     focusMode
@@ -1604,6 +1723,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 <button
                   type="button"
                   onClick={onToggleCardsCollapsed}
+                  aria-label={cardsCollapsed ? 'Hiện thẻ nhận xét' : 'Ẩn thẻ nhận xét'}
+                  aria-pressed={cardsCollapsed}
                   title={cardsCollapsed ? 'Hiện thẻ nhận xét (Phím c)' : 'Ẩn thẻ nhận xét để đọc code thuần (Phím c)'}
                   className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                     cardsCollapsed
@@ -1624,6 +1745,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             {onOpenInEditor ? (
               <button
                 type="button"
+                disabled={activeFile.status === 'deleted'}
                 onClick={() => {
                   const firstFindingLine =
                     fileFindings.find((f) => f.id === focusedFindingId)?.line ??
@@ -1632,8 +1754,12 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     1;
                   onOpenInEditor(activeFile.path, Math.max(1, firstFindingLine || 1));
                 }}
-                title="Mở file này trong Editor (phím O)"
-                className="inline-flex h-6 items-center gap-1 rounded-md bg-sky-500/14 px-2 text-[10.5px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/22 dark:text-sky-300"
+                title={
+                  activeFile.status === 'deleted'
+                    ? 'File đã bị xóa trong PR — không thể mở trên đĩa'
+                    : 'Mở file này trong Editor (phím O)'
+                }
+                className="inline-flex h-6 items-center gap-1 rounded-md bg-sky-500/14 px-2 text-[10.5px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/22 disabled:cursor-not-allowed disabled:opacity-45 dark:text-sky-300"
               >
                 <ExternalLink className="h-3 w-3 shrink-0" />
                 <span className="whitespace-nowrap">Mở {editorLabel || 'Editor'}</span>
@@ -1701,42 +1827,80 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               style={stickyStyle}
               className="sticky left-0 z-10 flex flex-col gap-2 bg-[var(--bg-canvas)]/80 px-4 py-3"
             >
-              <div className="mx-auto flex w-full max-w-4xl flex-col gap-2">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  Nhận xét cấp file ({topFindings.length})
-                </div>
-                {topFindings.map((finding) => {
-                  const appliedPatch = appliedPatches?.[finding.id];
-                  return (
-                    <InlineFindingCard
-                      key={finding.id}
-                      finding={finding}
-                      focused={finding.id === focusedFindingId}
-                      isAnchored={false}
-                      manualExpanded={Boolean(expandedResolvedIds[finding.id])}
-                      onToggleExpand={handleToggleResolvedExpanded}
-                      sameRulePendingCount={pendingByRuleId.get(finding.ruleId) ?? 0}
-                      batchBusy={batchBusy}
-                      onFocus={onFocusFinding}
-                      onUpdate={onUpdateFinding}
-                      onDeleteManual={onDeleteManualFinding}
-                      onBatchUpdateRule={onBatchUpdateRule}
-                      onPeekFile={onPeekFile}
-                      onCreateRule={onCreateRuleFromFinding}
-                      onCopySuccess={onCopySuccess}
-                      appliedPatch={appliedPatch}
-                      isApplyingFix={applyingFindingId === finding.id}
-                      isUndoingPatch={Boolean(
-                        appliedPatch && undoingPatchId === appliedPatch.patchId
+              {cardsCollapsed ? (() => {
+                const pendingTop = topFindings.filter((f) => f.decision === 'pending').length;
+                const focusedInTop = topFindings.some((f) => f.id === focusedFindingId);
+                const primaryTop =
+                  topFindings.find((f) => f.id === focusedFindingId) ?? topFindings[0];
+                return (
+                  <div className="mx-auto w-full max-w-4xl" data-finding-id={primaryTop.id}>
+                    {topFindings.map((f) =>
+                      f.id === primaryTop.id ? null : (
+                        <span key={f.id} data-finding-id={f.id} className="sr-only" />
+                      )
+                    )}
+                    <button
+                      type="button"
+                      onClick={onToggleCardsCollapsed}
+                      className={`inline-flex items-center gap-2 rounded-md px-2.5 py-1 text-[11px] transition-colors ${
+                        focusedInTop
+                          ? 'bg-violet-500/14 text-[var(--text-primary)] ring-1 ring-violet-500/55'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <span className="h-2 w-2 rounded-full bg-violet-500" />
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        {topFindings.length} nhận xét cấp file
+                      </span>
+                      {pendingTop > 0 && (
+                        <span className="text-amber-700 dark:text-amber-300">
+                          ({pendingTop} chờ xử lý)
+                        </span>
                       )}
-                      onApplyLocalFix={onApplyLocalFix}
-                      onUndoLocalPatch={onUndoLocalPatch}
-                      onOpenInEditor={onOpenInEditor}
-                      editorLabel={editorLabel}
-                    />
-                  );
-                })}
-              </div>
+                      <span className="text-[10px] text-[var(--text-muted)]">
+                        · Bấm hoặc phím c để mở
+                      </span>
+                    </button>
+                  </div>
+                );
+              })() : (
+                <div className="mx-auto flex w-full max-w-4xl flex-col gap-2">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Nhận xét cấp file ({topFindings.length})
+                  </div>
+                  {topFindings.map((finding) => {
+                    const appliedPatch = appliedPatches?.[finding.id];
+                    return (
+                      <InlineFindingCard
+                        key={finding.id}
+                        finding={finding}
+                        focused={finding.id === focusedFindingId}
+                        isAnchored={false}
+                        manualExpanded={Boolean(expandedResolvedIds[finding.id])}
+                        onToggleExpand={handleToggleResolvedExpanded}
+                        sameRulePendingCount={pendingByRuleId.get(finding.ruleId) ?? 0}
+                        batchBusy={batchBusy}
+                        onFocus={onFocusFinding}
+                        onUpdate={onUpdateFinding}
+                        onDeleteManual={onDeleteManualFinding}
+                        onBatchUpdateRule={onBatchUpdateRule}
+                        onPeekFile={onPeekFile}
+                        onCreateRule={onCreateRuleFromFinding}
+                        onCopySuccess={onCopySuccess}
+                        appliedPatch={appliedPatch}
+                        isApplyingFix={applyingFindingId === finding.id}
+                        isUndoingPatch={Boolean(
+                          appliedPatch && undoingPatchId === appliedPatch.patchId
+                        )}
+                        onApplyLocalFix={onApplyLocalFix}
+                        onUndoLocalPatch={onUndoLocalPatch}
+                        onOpenInEditor={onOpenInEditor}
+                        editorLabel={editorLabel}
+                      />
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -1767,7 +1931,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               Không có hunk diff văn bản cho file này.
             </div>
           ) : (
-            <div className="min-w-full pb-14 font-mono text-[12px] leading-[1.6]">
+            <div
+              className={`${
+                diffViewMode === 'unified' && !wrapLines ? 'w-max min-w-full' : 'min-w-full'
+              } pb-14 font-mono text-[12px] leading-[1.6]`}
+            >
               {/* Compact Semantic Diff Banner for Moved Code Blocks */}
               {movedBlocks.length > 0 && (
                 <div
@@ -1794,13 +1962,30 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                             type="button"
                             onClick={() => {
                               const nextVal = !isBlockShown;
-                              setExpandedMovedBlocks((prev) => ({
-                                ...prev,
-                                [oldKey]: nextVal,
-                                [newKey]: nextVal
-                              }));
                               if (!nextVal && !semanticDiffEnabled) {
+                                // Keep all OTHER moved blocks & format-only hunks expanded when re-enabling Semantic Diff for this one block (S1-C3-19)
+                                const nextBlocks: Record<string, boolean> = { ...expandedMovedBlocks };
+                                movedBlocks.forEach((_, idx) => {
+                                  const oKey = makeMovedBlockToggleKey(activeFile.path, idx, 'old');
+                                  const nKey = makeMovedBlockToggleKey(activeFile.path, idx, 'new');
+                                  nextBlocks[oKey] = idx !== bIdx;
+                                  nextBlocks[nKey] = idx !== bIdx;
+                                });
+                                setExpandedMovedBlocks(nextBlocks);
+                                if (formatOnlyHunkSet.size > 0) {
+                                  const nextFormat: Record<string, boolean> = { ...expandedFormatHunks };
+                                  formatOnlyHunkSet.forEach((fhIdx) => {
+                                    nextFormat[`${activeFile.path}:${fhIdx}`] = true;
+                                  });
+                                  setExpandedFormatHunks(nextFormat);
+                                }
                                 handleToggleSemanticDiff();
+                              } else {
+                                setExpandedMovedBlocks((prev) => ({
+                                  ...prev,
+                                  [oldKey]: nextVal,
+                                  [newKey]: nextVal
+                                }));
                               }
                             }}
                             title={`Bấm để ${isBlockShown ? 'thu gọn' : 'xem chi tiết'} ${block.symbolName} (dòng ${block.oldStartLine}→${block.newStartLine}, giống ${Math.round(block.similarity * 100)}%)`}
@@ -1875,6 +2060,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
 
                 // Chunked large-file line cap enforcement
                 if (isLargeFile && cumulativeLinesRendered >= effectiveLineCap) {
+                  hasTruncatedLines = true;
                   return null;
                 }
 
@@ -1887,7 +2073,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       (lineFindingsMap.has(rKey) ||
                         (lineGithubCommentsMap.get(rKey)?.some((c) => !c.isResolved) ?? false))) ||
                     (lKey &&
-                      line.type === 'del' &&
+                      (line.type === 'del' || line.type === 'context') &&
                       (lineFindingsMap.has(lKey) ||
                         (lineGithubCommentsMap.get(lKey)?.some((c) => !c.isResolved) ?? false)))
                   );
@@ -1908,6 +2094,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     else if (l.type === 'del') delCount++;
                   }
                   cumulativeLinesRendered += 1;
+                  rawLinesConsumed += hunk.lines.length;
                   return (
                     <div
                       key={`fmt-hunk-${hunk.header}-${hIdx}`}
@@ -1957,18 +2144,35 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
 
                 if (diffViewMode === 'split') {
                   const allRows = splitHunks[hIdx] ?? [];
-                  const rows =
-                    allRows.length > remainingBudget
-                      ? allRows.slice(0, remainingBudget)
-                      : allRows;
+                  const isHunkTruncated = allRows.length > remainingBudget;
+                  const rows = isHunkTruncated
+                    ? allRows.slice(0, remainingBudget)
+                    : allRows;
                   cumulativeLinesRendered += rows.length;
+                  if (isHunkTruncated) {
+                    hasTruncatedLines = true;
+                    rawLinesConsumed += Math.min(
+                      hunk.lines.length - 1,
+                      Math.round((rows.length / Math.max(1, allRows.length)) * hunk.lines.length)
+                    );
+                  } else {
+                    rawLinesConsumed += hunk.lines.length;
+                  }
 
                   const splitFindingRowIndices: number[] = [];
                   const splitFindingsPerRow: Finding[][] = rows.map((row, rIdx) => {
                     const anchored: Finding[] = [];
+                    const seenIds = new Set<string>();
                     for (const k of row.anchorKeys) {
                       const list = lineFindingsMap.get(k);
-                      if (list) anchored.push(...list);
+                      if (list) {
+                        for (const item of list) {
+                          if (!seenIds.has(item.id)) {
+                            seenIds.add(item.id);
+                            anchored.push(item);
+                          }
+                        }
+                      }
                     }
                     if (anchored.length > 0) splitFindingRowIndices.push(rIdx);
                     return anchored;
@@ -1976,9 +2180,17 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
 
                   const splitGithubPerRow: GitHubReviewComment[][] = rows.map((row, rIdx) => {
                     const anchored: GitHubReviewComment[] = [];
+                    const seenIds = new Set<string>();
                     for (const k of row.anchorKeys) {
                       const list = lineGithubCommentsMap.get(k);
-                      if (list) anchored.push(...list);
+                      if (list) {
+                        for (const item of list) {
+                          if (!seenIds.has(item.id)) {
+                            seenIds.add(item.id);
+                            anchored.push(item);
+                          }
+                        }
+                      }
                     }
                     if (anchored.some((c) => !c.isResolved) && !splitFindingRowIndices.includes(rIdx)) {
                       splitFindingRowIndices.push(rIdx);
@@ -2312,11 +2524,17 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 }
 
                 // Unified Diff Mode (with Focus Mode ±4 line folding, Semantic Diff & large-file cap)
-                const linesToRender =
-                  hunk.lines.length > remainingBudget
-                    ? hunk.lines.slice(0, remainingBudget)
-                    : hunk.lines;
+                const isUnifiedTruncated = hunk.lines.length > remainingBudget;
+                const linesToRender = isUnifiedTruncated
+                  ? hunk.lines.slice(0, remainingBudget)
+                  : hunk.lines;
                 cumulativeLinesRendered += linesToRender.length;
+                if (isUnifiedTruncated) {
+                  hasTruncatedLines = true;
+                  rawLinesConsumed += linesToRender.length;
+                } else {
+                  rawLinesConsumed += hunk.lines.length;
+                }
 
                 const lineTokensList = tokenizedHunks[hIdx] ?? [];
                 const findingLineIndices: number[] = [];
@@ -2327,7 +2545,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   if (keyRight && lineFindingsMap.has(keyRight)) {
                     anchored.push(...(lineFindingsMap.get(keyRight) ?? []));
                   }
-                  if (keyLeft && line.type === 'del' && lineFindingsMap.has(keyLeft)) {
+                  if (
+                    keyLeft &&
+                    (line.type === 'del' || line.type === 'context') &&
+                    lineFindingsMap.has(keyLeft)
+                  ) {
                     anchored.push(...(lineFindingsMap.get(keyLeft) ?? []));
                   }
                   if (anchored.length > 0) findingLineIndices.push(lIdx);
@@ -2341,7 +2563,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   if (keyRight && lineGithubCommentsMap.has(keyRight)) {
                     anchored.push(...(lineGithubCommentsMap.get(keyRight) ?? []));
                   }
-                  if (keyLeft && line.type === 'del' && lineGithubCommentsMap.has(keyLeft)) {
+                  if (
+                    keyLeft &&
+                    (line.type === 'del' || line.type === 'context') &&
+                    lineGithubCommentsMap.has(keyLeft)
+                  ) {
                     anchored.push(...(lineGithubCommentsMap.get(keyLeft) ?? []));
                   }
                   if (anchored.some((c) => !c.isResolved) && !findingLineIndices.includes(lIdx)) {
@@ -2682,13 +2908,13 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               })}
 
               {/* Large File Progressive Expansion Bar */}
-              {isLargeFile && !focusMode && totalFileLines > cumulativeLinesRendered && (
+              {isLargeFile && !focusMode && hasTruncatedLines && totalFileLines > rawLinesConsumed && (
                 <div
                   style={stickyStyle}
                   className="sticky left-0 z-10 flex flex-wrap items-center justify-center gap-3 bg-[var(--bg-surface)] px-4 py-3 font-sans text-xs"
                 >
                   <span className="text-[var(--text-muted)] tabular-nums">
-                    Đang hiển thị {cumulativeLinesRendered}/{totalFileLines} dòng (tối ưu 60fps cho file lớn)
+                    Đang hiển thị {rawLinesConsumed}/{totalFileLines} dòng (tối ưu 60fps cho file lớn)
                   </span>
                   <button
                     type="button"
@@ -2696,7 +2922,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     className="rounded-lg bg-violet-500/15 px-3 py-1 font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
                   >
                     Hiển thị thêm {INITIAL_LINE_CAP} dòng (còn{' '}
-                    {totalFileLines - cumulativeLinesRendered} dòng)
+                    {totalFileLines - rawLinesConsumed} dòng)
                   </button>
                   <button
                     type="button"
@@ -2795,7 +3021,7 @@ const InlineCommentComposer: React.FC<{
             }
           }}
           placeholder="Viết nhận xét review cho dòng code này (hỗ trợ `code` và **in đậm**)... Nhấn ⌘↵ để lưu & chốt ngay."
-          className="mt-2 w-full rounded-lg bg-[var(--bg-surface-2)]/75 p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
+          className="mt-2 w-full rounded-lg bg-[var(--bg-surface-2)]/75 p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60"
         />
 
         <div className="mt-2 flex items-center justify-end gap-2">
@@ -2840,9 +3066,10 @@ const UnifiedDiffLineRow = React.memo<{
       ? 'diff-gutter-add'
       : line.type === 'del'
         ? 'diff-gutter-del'
-        : 'bg-[var(--bg-elevated)]/40 text-[var(--text-muted)]/65';
+        : 'bg-[var(--bg-elevated)]/40 text-[var(--text-secondary)]/85 dark:text-[var(--text-muted)]';
   const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ';
   const dataLine = line.newLineNumber ?? line.oldLineNumber ?? undefined;
+  const dataOldLine = line.oldLineNumber ?? undefined;
   const commentSide: 'RIGHT' | 'LEFT' =
     line.type === 'del' || line.newLineNumber === null ? 'LEFT' : 'RIGHT';
   const commentLine = commentSide === 'LEFT' ? line.oldLineNumber : line.newLineNumber;
@@ -2850,6 +3077,7 @@ const UnifiedDiffLineRow = React.memo<{
   return (
     <div
       data-diff-line={dataLine}
+      data-diff-old-line={dataOldLine}
       className={`group flex items-stretch transition-colors hover:bg-[var(--bg-hover)] ${
         wrapLines ? 'w-full' : 'min-w-max'
       } ${rowBg} ${highlighted ? 'bg-violet-500/18' : ''}`}
@@ -2860,6 +3088,8 @@ const UnifiedDiffLineRow = React.memo<{
         {commentLine !== null && (
           <button
             type="button"
+            tabIndex={-1}
+            aria-label={`Thêm nhận xét tại dòng ${commentLine}`}
             onClick={() => onStartComment(commentLine, commentSide, rowKey)}
             title={`Thêm nhận xét tại dòng ${commentLine}`}
             className="absolute left-1 top-1/2 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded bg-sky-500 text-white opacity-0 shadow-sm transition-opacity hover:bg-sky-600 group-hover:opacity-100 focus:opacity-100"
@@ -2935,9 +3165,17 @@ const SplitDiffLineRow = React.memo<{
       ? 'diff-gutter-add'
       : isDel
         ? 'diff-gutter-del'
-        : 'bg-[var(--bg-elevated)]/40 text-[var(--text-muted)]/65';
+        : 'bg-[var(--bg-elevated)]/40 text-[var(--text-secondary)]/85 dark:text-[var(--text-muted)]';
     const lineNum = side === 'left' ? line.oldLineNumber : line.newLineNumber;
-    const commentSide: 'LEFT' | 'RIGHT' = side === 'left' ? 'LEFT' : 'RIGHT';
+    // Normalize context-line comments to RIGHT (newLineNumber) per GitHub PR review convention (S1-C3-01)
+    const commentSide: 'LEFT' | 'RIGHT' =
+      line.type === 'context' && line.newLineNumber !== null
+        ? 'RIGHT'
+        : side === 'left'
+          ? 'LEFT'
+          : 'RIGHT';
+    const commentLineNum =
+      commentSide === 'RIGHT' ? (line.newLineNumber ?? lineNum) : lineNum;
     const sign = isAdd ? '+' : isDel ? '-' : ' ';
 
     return (
@@ -2950,11 +3188,13 @@ const SplitDiffLineRow = React.memo<{
           <span
             className={`relative w-11 shrink-0 select-none px-2 text-right text-[11px] tabular-nums ${gutter}`}
           >
-            {lineNum !== null && (
+            {commentLineNum !== null && (
               <button
                 type="button"
-                onClick={() => onStartComment(lineNum, commentSide, rowKey)}
-                title={`Thêm nhận xét tại dòng ${lineNum}`}
+                tabIndex={-1}
+                aria-label={`Thêm nhận xét tại dòng ${commentLineNum}`}
+                onClick={() => onStartComment(commentLineNum, commentSide, rowKey)}
+                title={`Thêm nhận xét tại dòng ${commentLineNum}`}
                 className="absolute left-0.5 top-1/2 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded bg-sky-500 text-white opacity-0 shadow-sm transition-opacity hover:bg-sky-600 group-hover/cell:opacity-100 focus:opacity-100"
               >
                 <Plus className="h-3 w-3 stroke-[2.5]" />
@@ -2998,6 +3238,7 @@ const SplitDiffLineRow = React.memo<{
   return (
     <div
       data-diff-line={primaryLine || undefined}
+      data-diff-old-line={row.left?.line.oldLineNumber ?? undefined}
       className="grid w-full grid-cols-2 gap-[3px] bg-[var(--bg-elevated)]"
     >
       {renderCell(row.left, 'left')}
@@ -3071,27 +3312,65 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     onOpenAiBudget
   }) => {
     const [editing, setEditing] = useState(false);
-    const [draftMsg, setDraftMsg] = useState(finding.editedMessage ?? finding.message);
+    const [draftMsg, setDraftMsg] = useState(finding.editedMessage?.trim() || finding.message);
     const [reportingFp, setReportingFp] = useState(false);
     const [fpScope, setFpScope] = useState<SuppressionScope>('line');
     const [fpReason, setFpReason] = useState('');
     const [moreOpen, setMoreOpen] = useState(false);
+    const [moreMenuPos, setMoreMenuPos] = useState<{
+      top?: number;
+      bottom?: number;
+      right: number;
+    } | null>(null);
     const [busy, setBusy] = useState(false);
     const moreRef = useRef<HTMLDivElement | null>(null);
+    const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+    const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
-      setDraftMsg(finding.editedMessage ?? finding.message);
+      setDraftMsg(finding.editedMessage?.trim() || finding.message);
     }, [finding.editedMessage, finding.message]);
 
     useEffect(() => {
       if (!moreOpen) return;
+      const updatePos = () => {
+        const btn = moreBtnRef.current;
+        if (!btn) return;
+        const rect = btn.getBoundingClientRect();
+        const right = Math.max(8, window.innerWidth - rect.right);
+        const openDownward = rect.top < 220;
+        if (openDownward) {
+          setMoreMenuPos({ top: rect.bottom + 4, right });
+        } else {
+          setMoreMenuPos({ bottom: window.innerHeight - rect.top + 4, right });
+        }
+      };
+      updatePos();
       const onDocClick = (e: MouseEvent) => {
-        if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        const target = e.target as Node;
+        const inTrigger = Boolean(moreRef.current?.contains(target));
+        const inMenu = Boolean(moreMenuRef.current?.contains(target));
+        if (!inTrigger && !inMenu) {
           setMoreOpen(false);
         }
       };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          setMoreOpen(false);
+        }
+      };
+      const onScrollOrResize = () => setMoreOpen(false);
       window.addEventListener('mousedown', onDocClick);
-      return () => window.removeEventListener('mousedown', onDocClick);
+      window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('scroll', onScrollOrResize, true);
+      window.addEventListener('resize', onScrollOrResize);
+      return () => {
+        window.removeEventListener('mousedown', onDocClick);
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('scroll', onScrollOrResize, true);
+        window.removeEventListener('resize', onScrollOrResize);
+      };
     }, [moreOpen]);
 
     const sourceMeta = SOURCE_META[finding.source] ?? SOURCE_META['ast-100'];
@@ -3371,59 +3650,95 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
         </div>
 
         {/* Title & Explanation */}
-        <h4 className="mt-2 text-[13px] font-semibold leading-snug text-[var(--text-primary)]">
-          {renderInlineMarkdown(finding.title)}
-        </h4>
+        {(() => {
+          const displayMessage = finding.editedMessage?.trim() || finding.message;
+          const displayTitle =
+            finding.source === 'human' && finding.editedMessage?.trim()
+              ? finding.editedMessage.trim().split('\n')[0].slice(0, 120)
+              : finding.title;
+          const hideDuplicateHumanBody =
+            !editing &&
+            finding.source === 'human' &&
+            displayTitle.trim() === displayMessage.trim();
+          const trimmedDraft = draftMsg.trim();
+          return (
+            <>
+              <h4 className="mt-2 text-[13px] font-semibold leading-snug text-[var(--text-primary)]">
+                {renderInlineMarkdown(displayTitle)}
+              </h4>
 
-        {editing ? (
-          <div className="mt-2 flex flex-col gap-2">
-            <textarea
-              rows={3}
-              value={draftMsg}
-              onChange={(e) => setDraftMsg(e.target.value)}
-              className="w-full rounded-lg bg-[var(--bg-surface-2)]/80 p-2.5 text-xs text-[var(--text-primary)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
-            />
-            <div className="flex items-center justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setEditing(false);
-                  setDraftMsg(finding.editedMessage ?? finding.message);
-                }}
-                className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
-              >
-                Hủy
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={async () => {
-                  await runPatch({ editedMessage: draftMsg.trim() });
-                  setEditing(false);
-                }}
-                className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105"
-              >
-                Lưu
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={async () => {
-                  await runPatch({ editedMessage: draftMsg.trim(), decision: 'accepted' });
-                  setEditing(false);
-                }}
-                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/16 px-3 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 dark:text-emerald-300"
-              >
-                <Check className="h-3 w-3" />
-                Lưu &amp; Chấp nhận
-              </button>
-            </div>
-          </div>
-        ) : (
-          <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-[var(--text-secondary)]">
-            {renderInlineMarkdown(finding.editedMessage ?? finding.message)}
-          </p>
-        )}
+              {editing ? (
+                <div className="mt-2 flex flex-col gap-2" onClick={(e) => e.stopPropagation()}>
+                  <textarea
+                    autoFocus
+                    rows={3}
+                    value={draftMsg}
+                    onChange={(e) => setDraftMsg(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setEditing(false);
+                        setDraftMsg(finding.editedMessage?.trim() || finding.message);
+                      } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (trimmedDraft && !busy) {
+                          void (async () => {
+                            await runPatch({ editedMessage: trimmedDraft });
+                            setEditing(false);
+                          })();
+                        }
+                      }
+                    }}
+                    className="w-full rounded-lg bg-[var(--bg-surface-2)]/80 p-2.5 text-xs text-[var(--text-primary)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/60"
+                  />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditing(false);
+                        setDraftMsg(finding.editedMessage?.trim() || finding.message);
+                      }}
+                      className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
+                    >
+                      Hủy (Esc)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !trimmedDraft}
+                      onClick={async () => {
+                        if (!trimmedDraft) return;
+                        await runPatch({ editedMessage: trimmedDraft });
+                        setEditing(false);
+                      }}
+                      className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105 disabled:opacity-45"
+                    >
+                      ⌘↵ Lưu
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !trimmedDraft}
+                      onClick={async () => {
+                        if (!trimmedDraft) return;
+                        await runPatch({ editedMessage: trimmedDraft, decision: 'accepted' });
+                        setEditing(false);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/16 px-3 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 disabled:opacity-45 dark:text-emerald-300"
+                    >
+                      <Check className="h-3 w-3" />
+                      Lưu &amp; Chấp nhận
+                    </button>
+                  </div>
+                </div>
+              ) : !hideDuplicateHumanBody ? (
+                <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-[var(--text-secondary)]">
+                  {renderInlineMarkdown(displayMessage)}
+                </p>
+              ) : null}
+            </>
+          );
+        })()}
 
         {/* Duplicate Match Comparison Strip */}
         {dup && (
@@ -3596,18 +3911,28 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                 })}
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(`// prism-ignore-next-line ${finding.ruleId}`);
-                  onCopySuccess('Đã copy // prism-ignore-next-line');
-                }}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-                title={`Copy "// prism-ignore-next-line ${finding.ruleId}"`}
-              >
-                <Copy className="h-2.5 w-2.5" />
-                Copy // prism-ignore-next-line
-              </button>
+              {(() => {
+                const ignoreDirective = formatInlineIgnoreDirective(
+                  finding.filePath,
+                  finding.ruleId
+                );
+                return (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await copyTextWithFallback(ignoreDirective);
+                      if (ok) {
+                        onCopySuccess(`Đã copy ${ignoreDirective}`);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                    title={`Copy "${ignoreDirective}"`}
+                  >
+                    <Copy className="h-2.5 w-2.5" />
+                    Copy ignore comment
+                  </button>
+                );
+              })()}
             </div>
 
             <div className="flex items-center gap-2">
@@ -3634,7 +3959,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   }
                 }}
                 placeholder="Lý do báo sai để lần sau không lặp lại (tùy chọn)..."
-                className="min-w-0 flex-1 rounded-md bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                className="min-w-0 flex-1 rounded-md bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/60"
               />
               <button
                 type="button"
@@ -3778,10 +4103,14 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             )}
           </div>
 
-          {/* Secondary Actions Dropdown (`⋯`) */}
+          {/* Secondary Actions Dropdown (`⋯`) — Portaled to body to never clip on short cards or viewport edges */}
           <div className="relative" ref={moreRef}>
             <button
+              ref={moreBtnRef}
               type="button"
+              aria-label="Thao tác khác"
+              aria-expanded={moreOpen}
+              aria-haspopup="menu"
               onClick={(e) => {
                 e.stopPropagation();
                 setMoreOpen((v) => !v);
@@ -3792,134 +4121,104 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               <MoreHorizontal className="h-4 w-4" />
             </button>
 
-            {moreOpen && (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="prism-modal animate-fade-slide-up absolute bottom-8 right-0 z-40 w-48 rounded-xl p-1"
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoreOpen(false);
-                    setEditing((v) => !v);
+            {moreOpen &&
+              moreMenuPos &&
+              typeof document !== 'undefined' &&
+              createPortal(
+                <div
+                  ref={moreMenuRef}
+                  data-prism-popover="true"
+                  role="menu"
+                  style={{
+                    position: 'fixed',
+                    right: `${moreMenuPos.right}px`,
+                    ...(moreMenuPos.top !== undefined
+                      ? { top: `${moreMenuPos.top}px` }
+                      : { bottom: `${moreMenuPos.bottom}px` })
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  onClick={(e) => e.stopPropagation()}
+                  className="prism-modal animate-fade-slide-up z-[80] w-52 rounded-xl p-1"
                 >
-                  <Edit3 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  <span>Sửa nội dung</span>
-                </button>
-
-                {finding.source !== 'human' && (
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       setMoreOpen(false);
-                      setReportingFp((v) => !v);
+                      setEditing((v) => !v);
                     }}
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                   >
-                    <Flag className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
-                    <span>Báo sai (False Positive)</span>
+                    <Edit3 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    <span>Sửa nội dung</span>
                   </button>
-                )}
 
-                {/* 1-Click Apply Local Fix + Inline Undo */}
-            {appliedPatch ? (
-              <div className="inline-flex items-center gap-1.5">
-                <span
-                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/18 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
-                  title={`Đã ghi bản sửa vào ${appliedPatch.filePath} (dòng ${appliedPatch.line})`}
-                >
-                  ✓ Đã ghi file
-                </span>
-                {onUndoLocalPatch && appliedPatch.canUndo !== false && (
+                  {finding.source !== 'human' && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        setReportingFp((v) => !v);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <Flag className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+                      <span>Báo sai (False Positive)</span>
+                    </button>
+                  )}
+
+                  {finding.decision === 'pending' && sameRulePendingCount >= 2 && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={batchBusy}
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onBatchUpdateRule(finding.ruleId, 'dismissed');
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    >
+                      <XCircle className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                      <span>Bỏ qua cả {sameRulePendingCount} cùng rule</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    disabled={isUndoingPatch}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onUndoLocalPatch(appliedPatch.patchId, finding.id);
-                    }}
-                    title="Hoàn tác thay đổi vừa ghi vào file local"
-                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500/14 px-2.5 py-1 text-[11px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/24 disabled:opacity-50 dark:text-amber-300"
-                  >
-                    {isUndoingPatch ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RotateCcw className="h-3.5 w-3.5" />
-                    )}
-                    <span>Hoàn tác (Undo)</span>
-                  </button>
-                )}
-              </div>
-            ) : canApplyLocalFix && onApplyLocalFix ? (
-              <button
-                type="button"
-                disabled={isApplyingFix || busy}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onApplyLocalFix(finding);
-                }}
-                title="Áp dụng bản sửa trực tiếp vào file trên máy (có thể hoàn tác 1-click)"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/24 disabled:opacity-50 dark:text-emerald-300"
-              >
-                {isApplyingFix ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Wand2 className="h-3.5 w-3.5" />
-                )}
-                <span>{isApplyingFix ? 'Đang ghi file...' : 'Áp dụng sửa file'}</span>
-              </button>
-            ) : null}
-
-            {finding.decision === 'pending' && sameRulePendingCount >= 2 && (
-                  <button
-                    type="button"
-                    disabled={batchBusy}
+                    role="menuitem"
                     onClick={() => {
                       setMoreOpen(false);
-                      onBatchUpdateRule(finding.ruleId, 'dismissed');
+                      onCreateRule(finding);
                     }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-violet-700 transition-colors hover:bg-violet-500/12 dark:text-violet-300"
                   >
-                    <XCircle className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                    <span>Bỏ qua cả {sameRulePendingCount} cùng rule</span>
+                    <BookPlus className="h-3.5 w-3.5" />
+                    <span>Tạo Rule từ lỗi này</span>
                   </button>
-                )}
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoreOpen(false);
-                    onCreateRule(finding);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-violet-700 transition-colors hover:bg-violet-500/12 dark:text-violet-300"
-                >
-                  <BookPlus className="h-3.5 w-3.5" />
-                  <span>Tạo Rule từ lỗi này</span>
-                </button>
-
-                {finding.source === 'human' && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={async () => {
-                      setMoreOpen(false);
-                      setBusy(true);
-                      try {
-                        await onDeleteManual(finding.id);
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                    className="mt-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-rose-700 transition-colors hover:bg-rose-500/12 dark:text-rose-300"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>Xóa nhận xét</span>
-                  </button>
-                )}
-              </div>
-            )}
+                  {finding.source === 'human' && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={busy}
+                      onClick={async () => {
+                        setMoreOpen(false);
+                        setBusy(true);
+                        try {
+                          await onDeleteManual(finding.id);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="mt-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-rose-700 transition-colors hover:bg-rose-500/12 dark:text-rose-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Xóa nhận xét</span>
+                    </button>
+                  )}
+                </div>,
+                document.body
+              )}
           </div>
         </div>
       </article>

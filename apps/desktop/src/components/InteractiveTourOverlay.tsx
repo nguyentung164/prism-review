@@ -116,6 +116,7 @@ const TOUR_STEPS: TourStepDef[] = [
     keys: ['a', 'd', 'Z', 'O'],
     requiresActiveRun: true,
     selectorCockpit: '[data-tour="diff-workspace"]',
+    fallbackSelector: 'main',
     preferredSide: 'bottom',
     clampHeight: 330,
     accentBg: 'bg-emerald-500/16',
@@ -217,7 +218,27 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
     w: typeof window !== 'undefined' ? window.innerWidth : 1440,
     h: typeof window !== 'undefined' ? window.innerHeight : 920
   }));
+  const [cardHeight, setCardHeight] = useState<number>(CARD_ESTIMATED_HEIGHT);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const scrolledStepRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      scrolledStepRef.current = null;
+      return;
+    }
+    const el = cardRef.current;
+    if (!el) return;
+    const syncHeight = () => {
+      const h = el.offsetHeight;
+      if (h > 0) setCardHeight(h);
+    };
+    syncHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [open, safeIndex, needsDemoBridge, hasActiveRun]);
 
   // Ensure Cockpit sidebar is visible when spotlighting Sidebar step
   useEffect(() => {
@@ -253,23 +274,51 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
       return;
     }
 
-    const raw = el.getBoundingClientRect();
+    const isTitlebarTarget = Boolean(el.closest('header'));
+    const safeTopEdge = isTitlebarTarget ? 4 : 44;
+
+    let raw = el.getBoundingClientRect();
+    const stepKey = `${step.id}:${hasActiveRun ? 'c' : 'l'}`;
+    if (
+      !isTitlebarTarget &&
+      scrolledStepRef.current !== stepKey &&
+      (raw.top < safeTopEdge || raw.bottom > vh - 12)
+    ) {
+      scrolledStepRef.current = stepKey;
+      try {
+        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+        raw = el.getBoundingClientRect();
+      } catch {
+        // ignore
+      }
+    }
+
     if (raw.width < 4 || raw.height < 4) {
       setTargetRect(null);
       return;
     }
 
-    const clampedHeight = step.clampHeight ? Math.min(raw.height, step.clampHeight) : raw.height;
-    const top = Math.max(4, raw.top);
-    const maxVisibleH = Math.max(32, Math.min(clampedHeight, vh - top - 12));
+    const clampedTop = Math.max(safeTopEdge, raw.top);
+    const visibleBottom = Math.min(vh - 12, raw.bottom);
+    const availableH = visibleBottom - clampedTop;
+    if (availableH < 24) {
+      setTargetRect(null);
+      return;
+    }
+
+    const clampedHeight = step.clampHeight ? Math.min(availableH, step.clampHeight) : availableH;
     const left = Math.max(4, raw.left);
-    const maxVisibleW = Math.max(32, Math.min(raw.width, vw - left - 8));
+    const maxVisibleW = Math.min(vw - left - 8, raw.right - left);
+    if (maxVisibleW < 24) {
+      setTargetRect(null);
+      return;
+    }
 
     setTargetRect({
       left,
-      top,
+      top: clampedTop,
       width: maxVisibleW,
-      height: maxVisibleH
+      height: Math.max(24, clampedHeight)
     });
   }, [open, needsDemoBridge, hasActiveRun, step]);
 
@@ -296,6 +345,7 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -303,6 +353,26 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
         return;
       }
       if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (safeIndex < TOUR_STEPS.length - 1) {
+          onChangeStep(safeIndex + 1);
+        } else {
+          onClose(true);
+        }
+        return;
+      }
+      if (e.key === 'Enter') {
+        const activeTag = document.activeElement?.tagName;
+        if (
+          activeTag === 'BUTTON' ||
+          activeTag === 'A' ||
+          activeTag === 'INPUT' ||
+          activeTag === 'TEXTAREA' ||
+          activeTag === 'SELECT'
+        ) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         if (safeIndex < TOUR_STEPS.length - 1) {
@@ -335,7 +405,7 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
 
   const cardPosition = useMemo<{ left: number; top: number }>(() => {
     const cardW = Math.min(CARD_WIDTH, viewport.w - VIEWPORT_MARGIN * 2);
-    const cardH = cardRef.current?.offsetHeight ?? CARD_ESTIMATED_HEIGHT;
+    const cardH = cardHeight || CARD_ESTIMATED_HEIGHT;
 
     if (!spotlightBox) {
       return {
@@ -379,7 +449,7 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
       left: Math.round(clamp(chosen.left, VIEWPORT_MARGIN, viewport.w - cardW - VIEWPORT_MARGIN)),
       top: Math.round(clamp(chosen.top, VIEWPORT_MARGIN, viewport.h - cardH - VIEWPORT_MARGIN))
     };
-  }, [spotlightBox, viewport, step.preferredSide]);
+  }, [spotlightBox, viewport, step.preferredSide, cardHeight]);
 
   if (!open) return null;
 

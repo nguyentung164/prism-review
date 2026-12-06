@@ -52,8 +52,23 @@ function readJsonFileSafe<T>(filePath: string): T | null {
 }
 
 function writeJsonFile(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
 export function matchesGlobs(filePath: string, globs: string[]): boolean {
@@ -188,10 +203,7 @@ export function deleteRule(repoPath: string, ruleId: string): ReviewRule[] {
 
   if (builtin) {
     const idx = existing.findIndex((r) => r.id === ruleId);
-    if (idx >= 0 && existing[idx].enabled === false) {
-      // Already disabled override; remove override to restore default
-      existing.splice(idx, 1);
-    } else if (idx >= 0) {
+    if (idx >= 0) {
       existing[idx] = { ...builtin, ...existing[idx], enabled: false };
     } else {
       existing.push({ ...builtin, enabled: false });
@@ -230,10 +242,11 @@ function snippetsMatch(a: string, b: string): boolean {
   const normB = normalizeSnippetForMatch(b);
   if (!normA || !normB) return false;
   if (normA === normB) return true;
-  if (normA.includes(normB) || (normA.length >= 8 && normB.includes(normA))) return true;
   const tightA = normA.replace(/\s+/g, '');
   const tightB = normB.replace(/\s+/g, '');
-  if (tightA.length >= 8 && tightB.length >= 8) {
+  const minTight = Math.min(tightA.length, tightB.length);
+  if (minTight >= 12) {
+    if (normA.includes(normB) || normB.includes(normA)) return true;
     if (tightA === tightB || tightA.includes(tightB) || tightB.includes(tightA)) return true;
   }
   return false;
@@ -304,13 +317,23 @@ export function removeMatchingSuppression(
   repoPath: string,
   ruleId: string,
   filePath: string,
-  snippet?: string
+  snippet?: string,
+  opts?: { suppressionId?: string; scope?: FalsePositiveSuppression['scope'] }
 ): FalsePositiveSuppression[] {
   const existing = loadSuppressions(repoPath);
   if (existing.length === 0) return existing;
 
+  if (opts?.suppressionId) {
+    const filteredById = existing.filter((sup) => sup.id !== opts.suppressionId);
+    if (filteredById.length !== existing.length) {
+      writeJsonFile(getSuppressionsFilePath(repoPath), filteredById);
+    }
+    return filteredById;
+  }
+
   const normPath = filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim();
   const normSnippet = snippet ? normalizeSnippetForMatch(snippet) : '';
+  const requestedScope = opts?.scope;
 
   const filtered = existing.filter((sup) => {
     if (sup.ruleId !== ruleId) return true;
@@ -318,15 +341,27 @@ export function removeMatchingSuppression(
     const scope = sup.scope;
     const pattern = sup.filePattern.replace(/\\/g, '/').replace(/^\.\//, '').trim();
 
+    if (requestedScope && scope && scope !== requestedScope) {
+      return true;
+    }
+
     if (scope === 'repo') {
-      return !(pattern === '*' || pattern === '**/*');
+      // Never accidentally wipe a team-wide repo suppression during a line/file undo unless explicitly requested
+      if (requestedScope !== 'repo' && normPath !== '*' && normPath !== '**' && normPath !== '**/*') {
+        return true;
+      }
+      return !(pattern === '*' || pattern === '**' || pattern === '**/*');
     }
 
     if (scope === 'folder') {
+      if (requestedScope !== 'folder' && normSnippet.length > 0) {
+        return true;
+      }
       return !matchesSinglePathOrGlob(normPath, pattern);
     }
 
     if (scope === 'file') {
+      if (requestedScope === 'line') return true;
       return !(pattern === normPath || matchesSinglePathOrGlob(normPath, pattern));
     }
 
@@ -339,7 +374,7 @@ export function removeMatchingSuppression(
       return !snippetsMatch(sup.symbolOrSnippet, snippet ?? '');
     }
 
-    return false;
+    return scope === 'line';
   });
 
   if (filtered.length !== existing.length) {
@@ -386,22 +421,38 @@ export function isFindingSuppressed(
     // Scope: 'line' or legacy default
     const fileMatches =
       pattern === '*' ||
+      pattern === '**' ||
       pattern === '**/*' ||
       pattern === normPath ||
       matchesSinglePathOrGlob(normPath, pattern);
     if (!fileMatches) continue;
 
-    if (sup.symbolOrSnippet && sup.symbolOrSnippet.trim().length > 0) {
-      const rawHaystacks = [
-        finding.codeSnippet ?? '',
-        finding.evidenceQuote ?? '',
-        finding.title ?? '',
-        finding.message ?? '',
-        finding.duplicateMatch?.newSymbol ?? ''
-      ];
-      const symbolMatches = rawHaystacks.some((h) => snippetsMatch(h, sup.symbolOrSnippet!));
-      if (!symbolMatches) continue;
+    const sym = sup.symbolOrSnippet?.trim() ?? '';
+    if (!sym) {
+      // Never escalate an empty-snippet `scope: 'line'` suppression to file-level!
+      if (scope === 'line') {
+        continue;
+      }
+      return true;
     }
+
+    // Support explicit line:<N> anchor when snippet is unavailable
+    const lineAnchorMatch = sym.match(/^line:(\d+)$/i);
+    if (lineAnchorMatch) {
+      if (finding.line === Number(lineAnchorMatch[1])) {
+        return true;
+      }
+      continue;
+    }
+
+    // Match ONLY against codeSnippet / evidenceQuote / duplicate newSymbol (never generic title/message!)
+    const rawHaystacks = [
+      finding.codeSnippet ?? '',
+      finding.evidenceQuote ?? '',
+      finding.duplicateMatch?.newSymbol ?? ''
+    ];
+    const symbolMatches = rawHaystacks.some((h) => snippetsMatch(h, sym));
+    if (!symbolMatches) continue;
 
     return true;
   }

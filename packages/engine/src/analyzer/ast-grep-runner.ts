@@ -20,6 +20,8 @@ export interface AstGrepMatch {
 interface DetailedAstGrepMatch extends AstGrepMatch {
   startColumn: number;
   endColumn: number;
+  /** For effect-signal-write matches, exact line of the inner .set()/.update() call */
+  focusLine?: number;
 }
 
 const MAX_FINDINGS_PER_RULE_PER_FILE = 8;
@@ -348,6 +350,69 @@ function isEffectSignalWriteRulePattern(parts: string[]): boolean {
   );
 }
 
+const NON_SIGNAL_RECEIVER_RE =
+  /^(?:window\.|globalThis\.)?(?:localStorage|sessionStorage|Reflect|document\.cookie)$|\b(?:Map|WeakMap|URLSearchParams|HttpHeaders|FormData|Headers)\s*\(/i;
+
+const NON_SIGNAL_VAR_SUFFIX_RE =
+  /(?:^|\.)(?:headers|httpHeaders|params|searchParams|queryParams|formData|localStorage|sessionStorage|weakMap|cacheMap|map)$/i;
+
+function isNonSignalReceiver(sigText: string): boolean {
+  const cleaned = sigText.trim();
+  if (!cleaned) return true;
+  if (NON_SIGNAL_RECEIVER_RE.test(cleaned)) return true;
+  if (NON_SIGNAL_VAR_SUFFIX_RE.test(cleaned)) return true;
+  return false;
+}
+
+/**
+ * Checks whether a matched `.set(...)` / `.update(...)` node inside an `effect(...)`
+ * is a TRUE synchronous signal write (not inside `untracked(...)` or a nested callback
+ * like `setTimeout(() => ...)` / `onCleanup(() => ...)` / `ResizeObserver(() => ...)`),
+ * and has a single argument (excluding 2-arg `Map.set(k, v)`, `HttpHeaders.set(k, v)`, etc.).
+ */
+function isValidSyncEffectSignalWrite(writeNode: SgNode): boolean {
+  const sigMatch = writeNode.getMatch('SIG');
+  if (sigMatch && isNonSignalReceiver(sigMatch.text())) {
+    return false;
+  }
+
+  // Enforce single-argument call (Angular WritableSignal.set(val) and .update(fn) always take 1 arg)
+  const argsNode = writeNode.field('arguments');
+  if (argsNode) {
+    const namedArgs = argsNode.children().filter((c) => c.isNamed());
+    if (namedArgs.length !== 1) return false;
+  }
+
+  // Walk upward to the enclosing `effect(...)` call expression:
+  // - Reject if inside `untracked(...)`
+  // - Reject if more than 1 function boundary sits between writeNode and `effect(...)`
+  //   (the 1 boundary is effect's own callback `effect(() => { ... })`; any inner arrow/fn is an async/cleanup callback).
+  let fnBoundaries = 0;
+  let cur: SgNode | null = writeNode.parent();
+  while (cur) {
+    const kind = cur.kind();
+    if (
+      kind === 'arrow_function' ||
+      kind === 'function_expression' ||
+      kind === 'function_declaration' ||
+      kind === 'method_definition'
+    ) {
+      fnBoundaries++;
+    } else if (kind === 'call_expression') {
+      const fnNode = cur.field('function');
+      const fnName = fnNode?.text().trim() ?? '';
+      if (fnName === 'untracked' || fnName.endsWith('.untracked')) {
+        return false;
+      }
+      if (fnName === 'effect' || fnName.endsWith('.effect')) {
+        return fnBoundaries <= 1;
+      }
+    }
+    cur = cur.parent();
+  }
+  return false;
+}
+
 function matchAstGrepDetailed(
   content: string,
   pattern: string,
@@ -366,6 +431,9 @@ function matchAstGrepDetailed(
   const { parts, hasEmptyBranch } = splitMultiPatterns(trimmed);
   if (hasEmptyBranch) return [];
 
+  const isEffectRule =
+    (langKey === 'typescript' || langKey === 'tsx') && isEffectSignalWriteRulePattern(parts);
+
   const candidatePatterns: string[] = [];
   const seenCandidates = new Set<string>();
   const addCandidate = (p: string): void => {
@@ -378,13 +446,18 @@ function matchAstGrepDetailed(
 
   for (const part of parts) {
     if (isDegenerateMetaOnly(part)) continue;
-    const normalized = normalizeBlockMetaVars(part, langKey);
+    // For ng-effect-signal-write, tighten variadic `.set($$$VAL)` to 1-arg `.set($VAL)` so
+    // 2-arg `Map.set(k, v)`, `HttpHeaders.set(k, v)`, `URLSearchParams.set(k, v)`, `FormData.set(k, v)` never match!
+    const tightenedPart = isEffectRule
+      ? part.replace(/\.(set|update)\s*\(\s*\$\$\$([A-Z0-9_]*)\s*\)/g, '.$1($$$2)')
+      : part;
+    const normalized = normalizeBlockMetaVars(tightenedPart, langKey);
     addCandidate(normalized);
-    if (normalized !== part) {
-      addCandidate(part);
+    if (normalized !== tightenedPart) {
+      addCandidate(tightenedPart);
     }
     // Automatically catch `.update(` sibling writes inside `effect(() => { ... })` when pattern checks `.set(`
-    if (isEffectSignalSetPattern(part) && !hasExplicitUpdate) {
+    if (isEffectSignalSetPattern(tightenedPart) && !hasExplicitUpdate) {
       const updateVariant = normalized.replace(/\.set\s*\(/g, '.update(');
       addCandidate(updateVariant);
     }
@@ -403,7 +476,7 @@ function matchAstGrepDetailed(
   const seenSpans = new Set<string>();
   const matchedEffectRanges: Array<{ start: number; end: number }> = [];
 
-  const recordNode = (node: SgNode, allowFix: boolean): void => {
+  const recordNode = (node: SgNode, allowFix: boolean, focusLine?: number): void => {
     const range = node.range();
     const startLine = range.start.line + 1;
     const endLine = range.end.line + 1;
@@ -423,6 +496,7 @@ function matchAstGrepDetailed(
       endColumn: range.end.column,
       text: node.text(),
       ...(replacement !== undefined ? { replacement } : {}),
+      ...(focusLine !== undefined ? { focusLine } : {}),
     });
   };
 
@@ -434,19 +508,30 @@ function matchAstGrepDetailed(
       continue;
     }
     for (const node of nodes) {
-      const r = node.range();
-      if (isEffectSignalWriteRulePattern(parts)) {
+      let focusLine: number | undefined;
+      if (isEffectRule) {
+        const sigMatch = node.getMatch('SIG');
+        if (sigMatch) {
+          if (isNonSignalReceiver(sigMatch.text())) continue;
+          // Find the exact `.set()`/`.update()` call node inside this matched `effect(...)`
+          const innerWrites = node.findAll({
+            rule: {
+              any: [{ pattern: '$SIG.set($VAL)' }, { pattern: '$SIG.update($VAL)' }],
+            },
+          });
+          const validInner = innerWrites.find((w) => isValidSyncEffectSignalWrite(w));
+          if (!validInner) continue;
+          focusLine = validInner.range().start.line + 1;
+        }
+        const r = node.range();
         matchedEffectRanges.push({ start: r.start.index, end: r.end.index });
       }
-      recordNode(node, true);
+      recordNode(node, true, focusLine);
     }
   }
 
   // Fallback for `ng-effect-signal-write` (nested blocks like `if (...) { sig.set(...) }` or 2-arg `effect(..., opts)`)
-  if (
-    (langKey === 'typescript' || langKey === 'tsx') &&
-    isEffectSignalWriteRulePattern(parts)
-  ) {
+  if (isEffectRule) {
     try {
       const nestedWrites = root.findAll({
         rule: {
@@ -458,12 +543,13 @@ function matchAstGrepDetailed(
         },
       });
       for (const writeNode of nestedWrites) {
+        if (!isValidSyncEffectSignalWrite(writeNode)) continue;
         const wr = writeNode.range();
         const alreadyCovered = matchedEffectRanges.some(
           (er) => wr.start.index >= er.start && wr.end.index <= er.end,
         );
         if (!alreadyCovered) {
-          recordNode(writeNode, false);
+          recordNode(writeNode, false, wr.start.line + 1);
         }
       }
     } catch {
@@ -501,13 +587,35 @@ function getAddedLineSet(file: ParsedFileDiff): Set<number> {
   return lines;
 }
 
-function rangeOverlapsAddedLines(
+function firstAddedLineInRange(
   startLine: number,
   endLine: number,
   addedLines: Set<number>,
-): boolean {
+): number | null {
   for (let ln = startLine; ln <= endLine; ln++) {
-    if (addedLines.has(ln)) return true;
+    if (addedLines.has(ln)) return ln;
+  }
+  return null;
+}
+
+function isRangeInsideSingleHunk(
+  file: ParsedFileDiff,
+  startLine: number,
+  endLine: number,
+): boolean {
+  if (file.status === 'added') return true;
+  for (const hunk of file.hunks) {
+    let minNew = Infinity;
+    let maxNew = -Infinity;
+    for (const dl of hunk.lines) {
+      if (dl.newLineNumber !== null) {
+        if (dl.newLineNumber < minNew) minNew = dl.newLineNumber;
+        if (dl.newLineNumber > maxNew) maxNew = dl.newLineNumber;
+      }
+    }
+    if (startLine >= minNew && endLine <= maxNew) {
+      return true;
+    }
   }
   return false;
 }
@@ -568,12 +676,32 @@ export async function runAstGrepRules(
       for (const match of matches) {
         if (emittedForRule >= MAX_FINDINGS_PER_RULE_PER_FILE) break;
 
-        const overlaps =
-          file.status === 'added' ||
-          rangeOverlapsAddedLines(match.startLine, match.endLine, addedLines);
-        if (!overlaps) continue;
+        // Anchor multiline matches strictly inside the file's diff hunks on modified files (S2-C4-NEW-08)
+        let anchorLine = match.startLine;
+        let anchorEndLine = match.endLine;
 
-        const fullLinesReplacement = buildFullLinesReplacement(contentLines, match);
+        if (file.status !== 'added') {
+          if (match.focusLine !== undefined) {
+            if (!addedLines.has(match.focusLine) && !addedLines.has(match.startLine)) {
+              continue;
+            }
+            anchorLine = addedLines.has(match.focusLine) ? match.focusLine : match.startLine;
+            anchorEndLine = anchorLine;
+          } else {
+            const firstAdded = firstAddedLineInRange(match.startLine, match.endLine, addedLines);
+            if (firstAdded === null) continue;
+            if (!addedLines.has(match.startLine)) {
+              anchorLine = firstAdded;
+              if (!isRangeInsideSingleHunk(file, match.startLine, match.endLine)) {
+                anchorEndLine = firstAdded;
+              }
+            }
+          }
+        }
+
+        const fullLinesReplacement = isRangeInsideSingleHunk(file, match.startLine, match.endLine)
+          ? buildFullLinesReplacement(contentLines, match)
+          : undefined;
         const githubSuggestion: Finding['githubSuggestion'] | undefined =
           fullLinesReplacement !== undefined
             ? {
@@ -600,12 +728,12 @@ export async function runAstGrepRules(
               : undefined;
 
         findings.push({
-          id: `ast-grep-${rule.id}-${runId}-${normPath}-${match.startLine}-${emittedForRule}`,
+          id: `ast-grep-${rule.id}-${runId}-${normPath}-${anchorLine}-${emittedForRule}`,
           runId,
           unitId,
           filePath: normPath,
-          line: match.startLine,
-          ...(match.endLine > match.startLine ? { endLine: match.endLine } : {}),
+          line: anchorLine,
+          ...(anchorEndLine > anchorLine ? { endLine: anchorEndLine } : {}),
           side: 'RIGHT',
           category: rule.category,
           severity: rule.severity,

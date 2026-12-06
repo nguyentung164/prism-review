@@ -44,7 +44,7 @@ const FALLBACK_MAX_SCAN_FILES = 5000;
 const FALLBACK_READ_CONCURRENCY = 16;
 
 // Circular dependency detector limits
-const MAX_GRAPH_DEPTH = 4;
+const MAX_GRAPH_DEPTH = 5;
 const MAX_GRAPH_EXTERNAL_FILES = 200;
 const MAX_CYCLE_LENGTH = 6;
 const MAX_CYCLES_PER_PR = 15;
@@ -379,25 +379,29 @@ async function isReExportedByDiskBarrel(
 ): Promise<boolean> {
   const dir = path.posix.dirname(normPath);
   const stem = path.posix.basename(normPath, '.ts');
-  const indexRel = dir === '.' ? 'index.ts' : `${dir}/index.ts`;
-  if (indexRel === normPath) return false;
-
-  let indexContent = barrelCache.get(indexRel);
-  if (indexContent === undefined) {
-    try {
-      indexContent = await fs.readFile(path.resolve(resolvedRoot, indexRel), 'utf8');
-    } catch {
-      indexContent = null;
-    }
-    barrelCache.set(indexRel, indexContent);
-  }
-  if (!indexContent) return false;
-
   const escapedStem = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const starRe = new RegExp(
     `export\\s*\\*\\s*(?:as\\s+[A-Za-z_$][\\w$]*\\s*)?from\\s*['"]\\.\\/${escapedStem}(?:\\.js|\\.ts)?['"]`,
   );
-  return starRe.test(indexContent);
+
+  for (const barrelName of ['index.ts', 'public-api.ts']) {
+    const barrelRel = dir === '.' ? barrelName : `${dir}/${barrelName}`;
+    if (barrelRel === normPath) continue;
+
+    let barrelContent = barrelCache.get(barrelRel);
+    if (barrelContent === undefined) {
+      try {
+        barrelContent = await fs.readFile(path.resolve(resolvedRoot, barrelRel), 'utf8');
+      } catch {
+        barrelContent = null;
+      }
+      barrelCache.set(barrelRel, barrelContent);
+    }
+    if (barrelContent && starRe.test(barrelContent)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function recordExternalSymbolHits(
@@ -784,13 +788,15 @@ interface ImportEdge {
   target: string;
   line: number;
   specifier: string;
+  /** Present ONLY when the import/export uses exclusively named non-type-prefixed bindings (for implicit type-only filtering) */
+  namedBindings?: string[];
 }
 
 async function readTsConfigRecursive(
   configAbsPath: string,
   depth = 0,
 ): Promise<{ baseUrl?: string; paths?: Record<string, string[]> }> {
-  if (depth > 3) return {};
+  if (depth > 4) return {};
   let raw: string;
   try {
     raw = await fs.readFile(configAbsPath, 'utf8');
@@ -811,23 +817,31 @@ async function readTsConfigRecursive(
     };
   };
 
-  let inherited: { baseUrl?: string; paths?: Record<string, string[]> } = {};
-  if (typeof config.extends === 'string' && config.extends.startsWith('.')) {
-    const extPath = config.extends.endsWith('.json')
-      ? config.extends
-      : `${config.extends}.json`;
-    inherited = await readTsConfigRecursive(
+  let inheritedBaseUrl: string | undefined;
+  let inheritedPaths: Record<string, string[]> = {};
+  const extendsList = Array.isArray(config.extends)
+    ? config.extends
+    : typeof config.extends === 'string'
+      ? [config.extends]
+      : [];
+
+  for (const ext of extendsList) {
+    if (typeof ext !== 'string' || !ext.startsWith('.')) continue;
+    const extPath = ext.endsWith('.json') ? ext : `${ext}.json`;
+    const parentRes = await readTsConfigRecursive(
       path.resolve(path.dirname(configAbsPath), extPath),
       depth + 1,
     );
+    if (parentRes.baseUrl) inheritedBaseUrl = parentRes.baseUrl;
+    if (parentRes.paths) inheritedPaths = { ...inheritedPaths, ...parentRes.paths };
   }
 
   const ownBaseUrl = config.compilerOptions?.baseUrl;
   const ownPaths = config.compilerOptions?.paths;
 
   return {
-    baseUrl: ownBaseUrl ?? inherited.baseUrl,
-    paths: ownPaths ? { ...(inherited.paths ?? {}), ...ownPaths } : inherited.paths,
+    baseUrl: ownBaseUrl ?? inheritedBaseUrl,
+    paths: ownPaths ? { ...inheritedPaths, ...ownPaths } : Object.keys(inheritedPaths).length > 0 ? inheritedPaths : undefined,
   };
 }
 
@@ -842,8 +856,8 @@ async function loadTsPathConfig(resolvedRoot: string): Promise<TsPathConfig> {
       mergedBaseUrl = res.baseUrl;
     }
     if (res.paths && Object.keys(res.paths).length > 0) {
+      // Earlier candidates take precedence over later fallback configs, while merging ALL unique aliases (S1-C5-02)
       mergedPaths = { ...res.paths, ...mergedPaths };
-      break;
     }
   }
 
@@ -910,25 +924,155 @@ function extractRuntimeImportSpecifiers(
   normPath: string,
   content: string,
   sourceFileCache?: Map<string, ts.SourceFile>,
-): Array<{ specifier: string; line: number }> {
+): Array<{ specifier: string; line: number; namedBindings?: string[] }> {
   const sf = getOrParseSourceFile(normPath, content, sourceFileCache);
-  const imports: Array<{ specifier: string; line: number }> = [];
+  const imports: Array<{ specifier: string; line: number; namedBindings?: string[] }> = [];
 
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt)) {
       if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
       if (isTypeOnlyImportDeclaration(stmt)) continue;
       const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
-      imports.push({ specifier: stmt.moduleSpecifier.text, line });
+      const clause = stmt.importClause;
+      let namedBindings: string[] | undefined;
+      if (
+        clause &&
+        !clause.name &&
+        clause.namedBindings &&
+        ts.isNamedImports(clause.namedBindings) &&
+        clause.namedBindings.elements.length > 0
+      ) {
+        namedBindings = clause.namedBindings.elements
+          .filter((el) => !el.isTypeOnly)
+          .map((el) => (el.propertyName ?? el.name).text);
+      }
+      imports.push({
+        specifier: stmt.moduleSpecifier.text,
+        line,
+        ...(namedBindings ? { namedBindings } : {}),
+      });
     } else if (ts.isExportDeclaration(stmt)) {
       if (!stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
       if (isTypeOnlyExportDeclaration(stmt)) continue;
       const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
-      imports.push({ specifier: stmt.moduleSpecifier.text, line });
+      let namedBindings: string[] | undefined;
+      if (
+        stmt.exportClause &&
+        ts.isNamedExports(stmt.exportClause) &&
+        stmt.exportClause.elements.length > 0
+      ) {
+        namedBindings = stmt.exportClause.elements
+          .filter((el) => !el.isTypeOnly)
+          .map((el) => (el.propertyName ?? el.name).text);
+      }
+      imports.push({
+        specifier: stmt.moduleSpecifier.text,
+        line,
+        ...(namedBindings ? { namedBindings } : {}),
+      });
     }
   }
 
   return imports;
+}
+
+interface ExportKindMap {
+  typeOnlyNames: Set<string>;
+  valueNames: Set<string>;
+}
+
+function collectExportKindMap(
+  normPath: string,
+  content: string,
+  sourceFileCache?: Map<string, ts.SourceFile>,
+): ExportKindMap {
+  const sf = getOrParseSourceFile(normPath, content, sourceFileCache);
+  const typeOnlyNames = new Set<string>();
+  const valueNames = new Set<string>();
+
+  for (const stmt of sf.statements) {
+    if (ts.isInterfaceDeclaration(stmt) && hasModifier(stmt, ts.SyntaxKind.ExportKeyword)) {
+      typeOnlyNames.add(stmt.name.text);
+    } else if (ts.isTypeAliasDeclaration(stmt) && hasModifier(stmt, ts.SyntaxKind.ExportKeyword)) {
+      typeOnlyNames.add(stmt.name.text);
+    } else if (
+      (ts.isClassDeclaration(stmt) ||
+        ts.isFunctionDeclaration(stmt) ||
+        ts.isEnumDeclaration(stmt)) &&
+      stmt.name &&
+      hasModifier(stmt, ts.SyntaxKind.ExportKeyword)
+    ) {
+      valueNames.add(stmt.name.text);
+    } else if (ts.isVariableStatement(stmt) && hasModifier(stmt, ts.SyntaxKind.ExportKeyword)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name)) valueNames.add(decl.name.text);
+      }
+    } else if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        if (stmt.isTypeOnly || el.isTypeOnly) {
+          typeOnlyNames.add(el.name.text);
+        } else {
+          valueNames.add(el.name.text);
+        }
+      }
+    }
+  }
+
+  return { typeOnlyNames, valueNames };
+}
+
+function computeTarjanSccs(adjacency: Map<string, ImportEdge[]>): Map<string, Set<string>> {
+  let indexCounter = 0;
+  const indexMap = new Map<string, number>();
+  const lowLink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const nodeToScc = new Map<string, Set<string>>();
+
+  const strongConnect = (v: string): void => {
+    indexMap.set(v, indexCounter);
+    lowLink.set(v, indexCounter);
+    indexCounter++;
+    stack.push(v);
+    onStack.add(v);
+
+    for (const edge of adjacency.get(v) ?? []) {
+      const w = edge.target;
+      if (!adjacency.has(w)) continue;
+      if (!indexMap.has(w)) {
+        strongConnect(w);
+        lowLink.set(v, Math.min(lowLink.get(v)!, lowLink.get(w)!));
+      } else if (onStack.has(w)) {
+        lowLink.set(v, Math.min(lowLink.get(v)!, indexMap.get(w)!));
+      }
+    }
+
+    if (lowLink.get(v) === indexMap.get(v)) {
+      const scc = new Set<string>();
+      while (stack.length > 0) {
+        const w = stack.pop()!;
+        onStack.delete(w);
+        scc.add(w);
+        if (w === v) break;
+      }
+      // Keep only non-trivial SCCs (size >= 2) or self-loops
+      const hasSelfLoop =
+        scc.size === 1 && (adjacency.get(v)?.some((e) => e.target === v) ?? false);
+      if (scc.size >= 2 || hasSelfLoop) {
+        for (const member of scc) {
+          nodeToScc.set(member, scc);
+        }
+      }
+    }
+  };
+
+  for (const node of adjacency.keys()) {
+    if (!indexMap.has(node)) {
+      strongConnect(node);
+    }
+  }
+
+  return nodeToScc;
 }
 
 async function resolveImportTarget(
@@ -1133,7 +1277,7 @@ async function detectCircularDependencies(
 
       const rawImports = extractRuntimeImportSpecifiers(currPath, content, sourceFileCache);
       const edges: ImportEdge[] = [];
-      const seenTargets = new Set<string>();
+      const edgeByTarget = new Map<string, ImportEdge>();
 
       for (const imp of rawImports) {
         const target = await resolveImportTarget(
@@ -1144,9 +1288,27 @@ async function detectCircularDependencies(
           filesByPath,
           existsCache,
         );
-        if (!target || seenTargets.has(target)) continue;
-        seenTargets.add(target);
-        edges.push({ target, line: imp.line, specifier: imp.specifier });
+        if (!target) continue;
+
+        const existingEdge = edgeByTarget.get(target);
+        if (existingEdge) {
+          // If a second import from the same file is non-named (e.g. default/side-effect), clear namedBindings
+          if (!imp.namedBindings) {
+            existingEdge.namedBindings = undefined;
+          } else if (existingEdge.namedBindings) {
+            existingEdge.namedBindings.push(...imp.namedBindings);
+          }
+          continue;
+        }
+
+        const edge: ImportEdge = {
+          target,
+          line: imp.line,
+          specifier: imp.specifier,
+          ...(imp.namedBindings ? { namedBindings: [...imp.namedBindings] } : {}),
+        };
+        edgeByTarget.set(target, edge);
+        edges.push(edge);
 
         if (depth < MAX_GRAPH_DEPTH && !visited.has(target)) {
           visited.add(target);
@@ -1160,13 +1322,52 @@ async function detectCircularDependencies(
     frontier = nextFrontier;
   }
 
-  // Clean bounded DFS to find elementary cycles involving at least one PR seed file
+  // Filter out IMPLICIT TypeScript type-only imports (e.g. `import { SomeInterface } from './b'`)
+  // where 100% of imported names are `interface`/`type` in the target file (S2-C4-NEW-10).
+  const exportKindsCache = new Map<string, ExportKindMap | null>();
+  const getExportKindsForTarget = async (targetPath: string): Promise<ExportKindMap | null> => {
+    if (exportKindsCache.has(targetPath)) return exportKindsCache.get(targetPath)!;
+    const content = await getFileContent(targetPath);
+    if (content === null) {
+      exportKindsCache.set(targetPath, null);
+      return null;
+    }
+    const map = collectExportKindMap(targetPath, content, sourceFileCache);
+    exportKindsCache.set(targetPath, map);
+    return map;
+  };
+
+  for (const [srcPath, edges] of adjacency.entries()) {
+    const runtimeEdges: ImportEdge[] = [];
+    for (const edge of edges) {
+      if (edge.namedBindings && edge.namedBindings.length > 0) {
+        const targetKinds = await getExportKindsForTarget(edge.target);
+        if (
+          targetKinds &&
+          edge.namedBindings.every(
+            (name) => targetKinds.typeOnlyNames.has(name) && !targetKinds.valueNames.has(name),
+          )
+        ) {
+          // Pure implicit type-only import -> erased by TypeScript at compile time (0 runtime cycle!)
+          continue;
+        }
+      }
+      runtimeEdges.push(edge);
+    }
+    adjacency.set(srcPath, runtimeEdges);
+  }
+
+  // Tarjan SCC pruning (O(V+E)): completely eliminate dense acyclic DAG nodes before elementary cycle search (S1-C5-02)
+  const nodeToScc = computeTarjanSccs(adjacency);
+
+  // Bounded DFS scoped strictly inside each PR seed's non-trivial SCC
   const uniqueCycles = new Map<string, string[]>();
   const sortedSeeds = Array.from(prSeedPaths).sort();
 
   for (const startNode of sortedSeeds) {
     if (uniqueCycles.size >= MAX_CYCLES_PER_PR) break;
-    if (!adjacency.has(startNode)) continue;
+    const scc = nodeToScc.get(startNode);
+    if (!scc) continue;
 
     const pathStack: string[] = [startNode];
     const onStack = new Set<string>([startNode]);
@@ -1183,8 +1384,9 @@ async function detectCircularDependencies(
         if (uniqueCycles.size >= MAX_CYCLES_PER_PR || steps >= MAX_DFS_STEPS_PER_START) {
           return;
         }
-        steps++;
         const next = edge.target;
+        if (!scc.has(next)) continue; // Never leave the SCC!
+        steps++;
 
         if (next === startNode) {
           const { key, rotated } = canonicalizeCycle(pathStack);
@@ -1223,10 +1425,14 @@ async function detectCircularDependencies(
     // Choose the best PR file in the cycle as the anchor
     let anchorIdx = -1;
     let anchorOnAddedLine = false;
+    let anyNodeAddedInPr = false;
 
     for (let i = 0; i < cycleNodes.length; i++) {
       const node = cycleNodes[i];
       if (!prSeedPaths.has(node)) continue;
+
+      const f = filesByPath.get(node);
+      if (f?.status === 'added') anyNodeAddedInPr = true;
 
       const nextNode = cycleNodes[(i + 1) % cycleNodes.length];
       const edge = adjacency.get(node)?.find((e) => e.target === nextNode);
@@ -1239,6 +1445,8 @@ async function detectCircularDependencies(
     }
 
     if (anchorIdx === -1) continue;
+    // Skip untouched pre-existing cycles on modified files so we don't flag old imports outside diff hunks (S1-C4-27)
+    if (!anchorOnAddedLine && !anyNodeAddedInPr) continue;
 
     // Rotate cycle to start at anchor
     const ordered = [
@@ -1356,6 +1564,32 @@ function tokenizeBlockToNormalizedLines(
 
   let kind = scanner.scan();
   while (kind !== ts.SyntaxKind.EndOfFileToken) {
+    // Re-scan regex literal after expression-starting tokens so `/don't/` doesn't break tokenization (S2-C4-NEW-10)
+    if (
+      (kind === ts.SyntaxKind.SlashToken || kind === ts.SyntaxKind.SlashEqualsToken) &&
+      (prevNonTriviaKind === null ||
+        prevNonTriviaKind === ts.SyntaxKind.OpenParenToken ||
+        prevNonTriviaKind === ts.SyntaxKind.OpenBracketToken ||
+        prevNonTriviaKind === ts.SyntaxKind.OpenBraceToken ||
+        prevNonTriviaKind === ts.SyntaxKind.CommaToken ||
+        prevNonTriviaKind === ts.SyntaxKind.SemicolonToken ||
+        prevNonTriviaKind === ts.SyntaxKind.ColonToken ||
+        prevNonTriviaKind === ts.SyntaxKind.QuestionToken ||
+        prevNonTriviaKind === ts.SyntaxKind.EqualsToken ||
+        prevNonTriviaKind === ts.SyntaxKind.EqualsGreaterThanToken ||
+        prevNonTriviaKind === ts.SyntaxKind.ExclamationToken ||
+        prevNonTriviaKind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        prevNonTriviaKind === ts.SyntaxKind.BarBarToken ||
+        prevNonTriviaKind === ts.SyntaxKind.QuestionQuestionToken ||
+        prevNonTriviaKind === ts.SyntaxKind.ReturnKeyword ||
+        prevNonTriviaKind === ts.SyntaxKind.CaseKeyword ||
+        prevNonTriviaKind === ts.SyntaxKind.ThrowKeyword ||
+        prevNonTriviaKind === ts.SyntaxKind.InKeyword ||
+        prevNonTriviaKind === ts.SyntaxKind.OfKeyword)
+    ) {
+      kind = scanner.reScanSlashToken();
+    }
+
     const raw = scanner.getTokenText();
 
     if (

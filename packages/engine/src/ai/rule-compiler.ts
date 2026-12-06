@@ -14,11 +14,22 @@ import type { PrismDatabase } from '../storage/db.js';
 import { runClaudeStructured } from './claude-cli.js';
 import { runCodexStructured } from './codex-cli.js';
 import {
+  BASE_CLI_HARNESS_TOKENS_CLAUDE,
+  BASE_CLI_HARNESS_TOKENS_CODEX,
   calculateCostUsd,
+  estimateTokensFromText,
+  evaluateBudgetGuard,
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
   resolveModelRates
 } from './pricing.js';
+
+class RuleCompilerBudgetBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RuleCompilerBudgetBlockedError';
+  }
+}
 
 interface CompiledRulePayload {
   explanation: string;
@@ -302,61 +313,149 @@ const AST_GREP_HEURISTIC_TEMPLATES: AstGrepHeuristicTemplate[] = [
     }),
   },
   {
-    test: (text) => /\blocalstorage(?:\.(?:setitem|getitem|removeitem))?\b/i.test(text),
+    test: (text) => /\blocalstorage(?:\.(?:setitem|getitem|removeitem|clear))?\b/i.test(text),
     build: (text) => {
-      const onlyGet =
-        /\blocalstorage\.getitem\b/i.test(text) && !/\blocalstorage\.setitem\b/i.test(text);
-      const replacementCall = extractReplacementCall(text, onlyGet ? 'get' : 'set');
-      const pattern = onlyGet
-        ? 'localStorage.getItem($KEY)'
-        : 'localStorage.setItem($KEY, $VAL)';
-      const fixPattern = replacementCall
-        ? onlyGet
-          ? `${replacementCall}($KEY)`
-          : `${replacementCall}($KEY, $VAL)`
-        : undefined;
+      const mentionsGet = /\blocalstorage\.getitem\b/i.test(text);
+      const mentionsSet = /\blocalstorage\.setitem\b/i.test(text);
+      const mentionsRemove = /\blocalstorage\.removeitem\b/i.test(text);
+      const mentionsClear = /\blocalstorage\.clear\b/i.test(text);
+      const specificCount =
+        Number(mentionsGet) + Number(mentionsSet) + Number(mentionsRemove) + Number(mentionsClear);
+
+      if (specificCount === 1) {
+        const replacementCall = extractReplacementCall(
+          text,
+          mentionsGet ? 'get' : mentionsRemove ? 'remove' : mentionsClear ? 'clear' : 'set'
+        );
+        if (mentionsGet) {
+          return {
+            pattern: 'localStorage.getItem($KEY)',
+            astGrepLanguage: 'typescript',
+            ...(replacementCall ? { fixPattern: `${replacementCall}($KEY)` } : {}),
+            label: 'localStorage.getItem direct access',
+            bad: `const token = localStorage.getItem('access_token');`,
+            good: replacementCall
+              ? `const token = ${replacementCall}('access_token');`
+              : `const token = this.authStorageService.get('access_token');`,
+          };
+        }
+        if (mentionsSet) {
+          return {
+            pattern: 'localStorage.setItem($KEY, $VAL)',
+            astGrepLanguage: 'typescript',
+            ...(replacementCall ? { fixPattern: `${replacementCall}($KEY, $VAL)` } : {}),
+            label: 'localStorage.setItem direct access',
+            bad: `localStorage.setItem('access_token', token);`,
+            good: replacementCall
+              ? `${replacementCall}('access_token', token);`
+              : `this.authStorageService.setSession(session);`,
+          };
+        }
+        if (mentionsRemove) {
+          return {
+            pattern: 'localStorage.removeItem($KEY)',
+            astGrepLanguage: 'typescript',
+            ...(replacementCall ? { fixPattern: `${replacementCall}($KEY)` } : {}),
+            label: 'localStorage.removeItem direct access',
+            bad: `localStorage.removeItem('access_token');`,
+            good: replacementCall
+              ? `${replacementCall}('access_token');`
+              : `this.authStorageService.remove('access_token');`,
+          };
+        }
+        return {
+          pattern: 'localStorage.clear()',
+          astGrepLanguage: 'typescript',
+          ...(replacementCall ? { fixPattern: `${replacementCall}()` } : {}),
+          label: 'localStorage.clear direct access',
+          bad: `localStorage.clear();`,
+          good: replacementCall ? `${replacementCall}();` : `this.authStorageService.clear();`,
+        };
+      }
+
+      const replacementCall = extractReplacementCall(text, 'set');
       return {
-        pattern,
+        pattern:
+          'localStorage.getItem($KEY) || localStorage.setItem($KEY, $VAL) || localStorage.removeItem($KEY) || localStorage.clear()',
         astGrepLanguage: 'typescript',
-        ...(fixPattern ? { fixPattern } : {}),
         label: 'localStorage direct access',
-        bad: onlyGet
-          ? `const token = localStorage.getItem('access_token');`
-          : `localStorage.setItem('access_token', token);`,
+        bad: `localStorage.setItem('access_token', token);`,
         good: replacementCall
-          ? onlyGet
-            ? `const token = ${replacementCall}('access_token');`
-            : `${replacementCall}('access_token', token);`
+          ? `${replacementCall}('access_token', token);`
           : `this.authStorageService.setSession(session);`,
       };
     },
   },
   {
-    test: (text) => /\bsessionstorage(?:\.(?:setitem|getitem|removeitem))?\b/i.test(text),
+    test: (text) => /\bsessionstorage(?:\.(?:setitem|getitem|removeitem|clear))?\b/i.test(text),
     build: (text) => {
-      const onlyGet =
-        /\bsessionstorage\.getitem\b/i.test(text) && !/\bsessionstorage\.setitem\b/i.test(text);
-      const replacementCall = extractReplacementCall(text, onlyGet ? 'get' : 'set');
-      const pattern = onlyGet
-        ? 'sessionStorage.getItem($KEY)'
-        : 'sessionStorage.setItem($KEY, $VAL)';
-      const fixPattern = replacementCall
-        ? onlyGet
-          ? `${replacementCall}($KEY)`
-          : `${replacementCall}($KEY, $VAL)`
-        : undefined;
+      const mentionsGet = /\bsessionstorage\.getitem\b/i.test(text);
+      const mentionsSet = /\bsessionstorage\.setitem\b/i.test(text);
+      const mentionsRemove = /\bsessionstorage\.removeitem\b/i.test(text);
+      const mentionsClear = /\bsessionstorage\.clear\b/i.test(text);
+      const specificCount =
+        Number(mentionsGet) + Number(mentionsSet) + Number(mentionsRemove) + Number(mentionsClear);
+
+      if (specificCount === 1) {
+        const replacementCall = extractReplacementCall(
+          text,
+          mentionsGet ? 'get' : mentionsRemove ? 'remove' : mentionsClear ? 'clear' : 'set'
+        );
+        if (mentionsGet) {
+          return {
+            pattern: 'sessionStorage.getItem($KEY)',
+            astGrepLanguage: 'typescript',
+            ...(replacementCall ? { fixPattern: `${replacementCall}($KEY)` } : {}),
+            label: 'sessionStorage.getItem direct access',
+            bad: `const val = sessionStorage.getItem('key');`,
+            good: replacementCall
+              ? `const val = ${replacementCall}('key');`
+              : `const val = this.storageService.get('key');`,
+          };
+        }
+        if (mentionsSet) {
+          return {
+            pattern: 'sessionStorage.setItem($KEY, $VAL)',
+            astGrepLanguage: 'typescript',
+            ...(replacementCall ? { fixPattern: `${replacementCall}($KEY, $VAL)` } : {}),
+            label: 'sessionStorage.setItem direct access',
+            bad: `sessionStorage.setItem('key', value);`,
+            good: replacementCall
+              ? `${replacementCall}('key', value);`
+              : `this.storageService.set('key', value);`,
+          };
+        }
+        if (mentionsRemove) {
+          return {
+            pattern: 'sessionStorage.removeItem($KEY)',
+            astGrepLanguage: 'typescript',
+            ...(replacementCall ? { fixPattern: `${replacementCall}($KEY)` } : {}),
+            label: 'sessionStorage.removeItem direct access',
+            bad: `sessionStorage.removeItem('key');`,
+            good: replacementCall
+              ? `${replacementCall}('key');`
+              : `this.storageService.remove('key');`,
+          };
+        }
+        return {
+          pattern: 'sessionStorage.clear()',
+          astGrepLanguage: 'typescript',
+          ...(replacementCall ? { fixPattern: `${replacementCall}()` } : {}),
+          label: 'sessionStorage.clear direct access',
+          bad: `sessionStorage.clear();`,
+          good: replacementCall ? `${replacementCall}();` : `this.storageService.clear();`,
+        };
+      }
+
+      const replacementCall = extractReplacementCall(text, 'set');
       return {
-        pattern,
+        pattern:
+          'sessionStorage.getItem($KEY) || sessionStorage.setItem($KEY, $VAL) || sessionStorage.removeItem($KEY) || sessionStorage.clear()',
         astGrepLanguage: 'typescript',
-        ...(fixPattern ? { fixPattern } : {}),
         label: 'sessionStorage direct access',
-        bad: onlyGet
-          ? `const val = sessionStorage.getItem('key');`
-          : `sessionStorage.setItem('key', value);`,
+        bad: `sessionStorage.setItem('key', value);`,
         good: replacementCall
-          ? onlyGet
-            ? `const val = ${replacementCall}('key');`
-            : `${replacementCall}('key', value);`
+          ? `${replacementCall}('key', value);`
           : `this.storageService.set('key', value);`,
       };
     },
@@ -451,17 +550,29 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
 
   // Detect file globs from phrasing
   const globs: string[] = [];
-  if (/\b(html|template|@if|@for|ngif|ngfor|innerhtml)\b/i.test(lower)) {
+  if (
+    /\b(html|template|@if|@for|ngif|ngfor|innerhtml|button|submit|disabled|form)\b/i.test(lower) ||
+    /(?:^|[\s,.;:!?()[\]{}"'`])nút(?=$|[\s,.;:!?()[\]{}"'`])/iu.test(lower)
+  ) {
     globs.push('**/*.component.html');
   }
   if (/\b(scss|css|style|hex|color|màu)\b/i.test(lower)) {
     globs.push('**/*.scss');
   }
-  if (/\b(service|api|http|endpoint)\b/i.test(lower)) {
-    globs.push('**/*.service.ts');
-  }
-  if (/\b(component|onpush|lifecycle)\b/i.test(lower) && globs.length === 0) {
+
+  const mentionsComponent = /\b(component|onpush|lifecycle)\b/i.test(lower);
+  const mentionsService = /\bservice\b/i.test(lower);
+  const targetsComponent =
+    mentionsComponent &&
+    (/(?:trong|in|tại|at)\s+(?:các\s+)?component/i.test(lower) ||
+      /\bcomponent\b[^,.;]*(?:không|cấm|never|must not|forbid|avoid|should not)/i.test(lower) ||
+      (/\bhttpclient\b/i.test(lower) && !mentionsService));
+
+  if (mentionsComponent) {
     globs.push('**/*.component.ts');
+  }
+  if (/\b(service|api|http|httpclient|endpoint)\b/i.test(lower) && (!targetsComponent || mentionsService)) {
+    globs.push('**/*.service.ts');
   }
   if (/\b(route|guard|interceptor|auth)\b/i.test(lower)) {
     globs.push('**/*route*.ts', '**/*guard*.ts', '**/*interceptor*.ts');
@@ -477,7 +588,7 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
     if (/(xss|password|secret|auth bypass|critical|sql|injection)/i.test(lower)) {
       severity = 'critical';
     }
-  } else if (/(cấm|không được|forbid|never|must not|prohibit|ban)/i.test(lower)) {
+  } else if (/(cấm|không được|không gọi|không dùng|forbid|never|must not|prohibit|ban|don't|do not)/i.test(lower)) {
     severity = 'high';
   } else if (/(nên|recommend|prefer|warning|cảnh báo)/i.test(lower)) {
     severity = 'medium';
@@ -496,13 +607,24 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
   }
 
   // Check if rule maps cleanly to a deterministic regex pattern (non-ast-grep fallbacks)
+  const mentionedConsoleMethods = Array.from(
+    new Set(
+      Array.from(text.matchAll(/\bconsole\.(log|debug|info|warn|error)\b/gi))
+        .map((m) => m[1]?.toLowerCase())
+        .filter((m): m is string => Boolean(m))
+    )
+  );
+
   const knownTokenMatchers: Array<{ test: RegExp; regex: string; label: string; bad: string; good: string }> = [
     {
-      test: /\bconsole\.(warn|error|debug)\b/i,
-      regex: '\\bconsole\\.(log|debug|info)\\s*\\(',
-      label: 'console debug/info usage',
-      bad: `console.debug('debug', payload);`,
-      good: `this.logger.debug('payload', payload);`
+      test: /\bconsole\.(warn|error|debug|info)\b/i,
+      regex:
+        mentionedConsoleMethods.length > 0
+          ? `\\bconsole\\.(${mentionedConsoleMethods.join('|')})\\s*\\(`
+          : '\\bconsole\\.(log|debug|info|warn|error)\\s*\\(',
+      label: `console.${mentionedConsoleMethods.join('/') || 'error/warn/debug'} usage`,
+      bad: `console.${mentionedConsoleMethods[0] ?? 'error'}('debug', payload);`,
+      good: `this.logger.${mentionedConsoleMethods[0] === 'error' ? 'error' : mentionedConsoleMethods[0] === 'warn' ? 'warn' : 'debug'}('payload', payload);`
     },
     {
       test: /\bmoment\b/i,
@@ -512,7 +634,14 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
       good: `import { formatDate } from '@shared/utils/date.util';`
     },
     {
-      test: /\bwindow\.(location|alert|confirm|prompt)\b|\balert\(/i,
+      test: /\bwindow\.location\b/i,
+      regex: '\\bwindow\\.location\\b',
+      label: 'direct window.location access',
+      bad: `window.location.href = '/login';`,
+      good: `this.router.navigateByUrl('/login');`
+    },
+    {
+      test: /\b(?:window\.)?(alert|confirm|prompt)\b|\balert\(/i,
       regex: '\\b(window\\.)?(alert|confirm|prompt)\\s*\\(',
       label: 'browser alert/confirm/prompt',
       bad: `window.confirm('Are you sure?');`,
@@ -694,8 +823,43 @@ export async function compileNaturalLanguageRule(
   ].join('\n');
 
   try {
-    const budgetSettings = db?.getAiBudgetSettings();
+    const budgetStatus = db?.getAiBudgetStatus();
+    const budgetSettings = budgetStatus?.settings;
     const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
+
+    // Enforce AI Budget Guard BEFORE spawning CLI sub-process (S1-C8-01 / S1-C7-09)
+    if (budgetStatus && budgetSettings) {
+      const harnessTok =
+        req.provider === 'claude-cli'
+          ? BASE_CLI_HARNESS_TOKENS_CLAUDE
+          : BASE_CLI_HARNESS_TOKENS_CODEX;
+      const unleanOverhead = leanCliFlags
+        ? 0
+        : req.provider === 'claude-cli'
+          ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
+          : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX;
+      const estIn =
+        estimateTokensFromText(systemPrompt) +
+        estimateTokensFromText(userPrompt) +
+        harnessTok +
+        unleanOverhead;
+      const estOut = 600;
+      const estCost = calculateCostUsd(req.provider, undefined, estIn, estOut, 0, budgetSettings);
+      const guard = evaluateBudgetGuard(budgetStatus, estCost, estIn + estOut, req.provider);
+      if (guard.wouldBlock) {
+        if (budgetSettings.onLimitAction === 'block') {
+          throw new RuleCompilerBudgetBlockedError(
+            guard.warningMessage ?? 'Đã chặn biên dịch rule bằng AI do vượt hạn mức ngân sách.'
+          );
+        }
+        const fallback = compileRuleHeuristically(req);
+        return {
+          rule: fallback.rule,
+          explanation: `${fallback.explanation} (Fallback từ ${req.provider} do chạm hạn mức AI: ${guard.warningMessage ?? 'đã vượt ngân sách'})`
+        };
+      }
+    }
+
     const callOpts = {
       repoPath: req.repoPath,
       systemPrompt,
@@ -713,6 +877,7 @@ export async function compileNaturalLanguageRule(
 
     if (db && budgetSettings) {
       const rates = resolveModelRates(req.provider, res.usage.model, budgetSettings);
+      const callCacheWrite = res.usage.cacheWriteTokens ?? 0;
       const claudeCustomizedRates =
         req.provider === 'claude-cli' &&
         (budgetSettings.accounts.claude.inputPricePer1M !== 3.0 ||
@@ -728,7 +893,8 @@ export async function compileNaturalLanguageRule(
               res.usage.inputTokens,
               res.usage.outputTokens,
               res.usage.cacheReadTokens,
-              budgetSettings
+              budgetSettings,
+              callCacheWrite
             );
       const savedTok = leanCliFlags
         ? req.provider === 'claude-cli'
@@ -750,7 +916,7 @@ export async function compileNaturalLanguageRule(
         repoName: req.repoPath.split(/[/\\]/).filter(Boolean).pop() || 'repo',
         provider: req.provider,
         model: rates.modelLabel,
-        inputTokens: res.usage.inputTokens,
+        inputTokens: res.usage.inputTokens + callCacheWrite,
         outputTokens: res.usage.outputTokens,
         cacheReadTokens: res.usage.cacheReadTokens,
         savedInputTokens: savedTok,
@@ -878,6 +1044,9 @@ export async function compileNaturalLanguageRule(
       explanation: `${payload.explanation?.trim() || `Compiled with ${req.provider} into an ${rule.engine} rule.`}${safetyNote}`
     };
   } catch (err) {
+    if (err instanceof RuleCompilerBudgetBlockedError) {
+      throw err;
+    }
     const fallback = compileRuleHeuristically(req);
     const reason = err instanceof Error ? err.message : String(err);
     return {

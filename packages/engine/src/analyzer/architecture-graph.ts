@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
+import ts from 'typescript';
 import type {
   AngularUnit,
   ArchitectureGraph,
@@ -60,15 +62,23 @@ const LANE_SUBGRAPH_IDS: Record<ArchitectureGraphLane, string> = {
 const TS_DIAGNOSTIC_RE = /\bTS\d{4,5}\b/;
 const COMPILER_CODE_RE = /\b(?:TS|NG)\d{4,5}\b/;
 const TS_FILE_EXT_RE = /\.(?:ts|tsx|mts|cts)$/i;
+const TEST_FILE_RE = /\.(?:spec|test)\.[a-z0-9]+$/i;
 const CODE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
-const IMPORT_FROM_RE =
-  /(?:^|[\n;])[ \t]*(?:import|export)[ \t]+(?:(type)[ \t]+)?(\*(?:[ \t]+as[ \t]+[A-Za-z_$][\w$]*)?|\{[^;{}]{0,600}\}|[A-Za-z_$][\w$]*(?:[ \t]*,[ \t]*(?:\*[ \t]+as[ \t]+[A-Za-z_$][\w$]*|\{[^;{}]{0,600}\}))?)[ \t]+from[ \t]+['"]([^'"\n]+)['"]/g;
-const SIDE_EFFECT_IMPORT_RE = /(?:^|[\n;])[ \t]*import[ \t]+['"]([^'"\n]+)['"]/g;
+const LOCAL_ALIAS_PREFIX_RE =
+  /^(?:@(?:app|src|shared|core|features|modules|pages|env|libs?)\/|~\/|@\/)/;
+const LOCAL_ROOT_PREFIX_RE = /^(?:src|app|apps|packages|libs)\//i;
 const ARROW_CHAIN_RE =
   /([A-Za-z0-9_@./\\-]+\.[A-Za-z0-9]+(?:\s*(?:->|→)\s*[A-Za-z0-9_@./\\-]+\.[A-Za-z0-9]+)+)/g;
 const BACKTICK_ARROW_CHAIN_RE = /`([^`\n]*(?:->|→)[^`\n]*)`/g;
 const CROSS_FEATURE_NAME_RE =
   /(?:từ|thuộc|from|target)\s+feature\s+[`'"]?([A-Za-z0-9_-]+)[`'"]?/i;
+
+export type ArchitectureGraphStatsExtended = ArchitectureGraph['stats'] & {
+  totalExternalImpactCount?: number;
+  omittedExternalNodes?: number;
+  brokenExternalCount?: number;
+  circularCycleCount?: number;
+};
 
 type ExtendedCaller = BlastRadiusCaller & {
   diagnosticCode?: string;
@@ -191,8 +201,19 @@ function getCallerDiagnosticCode(caller: BlastRadiusCaller): string | undefined 
   return undefined;
 }
 
+function isExcludedFinding(finding: Finding): boolean {
+  return Boolean(
+    finding.shadow ||
+      finding.decision === 'dismissed' ||
+      finding.decision === 'false-positive',
+  );
+}
+
 function isCallerCompilerBroken(caller: BlastRadiusCaller): boolean {
-  return Boolean(caller.compilerBroken || getCallerDiagnosticCode(caller));
+  if (typeof caller.compilerBroken === 'boolean') {
+    return caller.compilerBroken;
+  }
+  return Boolean(getCallerDiagnosticCode(caller));
 }
 
 function getPrimaryFilePath(unit: AngularUnit): string {
@@ -268,23 +289,11 @@ function makeSlug(input: string, maxLen = 40): string {
   return slug.length > maxLen ? slug.slice(0, maxLen).replace(/-+$/g, '') : slug;
 }
 
-function stripBlockComments(text: string): string {
-  return text.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, ' '));
-}
-
-function isNamedTypeOnlyClause(clause: string): boolean {
-  const match = clause.match(/^\{\s*([\s\S]*?)\s*\}$/);
-  if (!match) return false;
-  const specifiers = match[1]
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (specifiers.length === 0) return false;
-  return specifiers.every((spec) => /^type\s+/.test(spec));
+function shortPathHash(input: string): string {
+  return crypto.createHash('sha1').update(input).digest('hex').slice(0, 8);
 }
 
 function extractImportsFromSource(source: string): ExtractedImport[] {
-  const cleaned = stripBlockComments(source);
   const results: ExtractedImport[] = [];
   const seen = new Map<string, boolean>(); // specifier -> isTypeOnly (false wins over true)
 
@@ -297,19 +306,47 @@ function extractImportsFromSource(source: string): ExtractedImport[] {
     }
   };
 
-  IMPORT_FROM_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = IMPORT_FROM_RE.exec(cleaned)) !== null) {
-    const typeKeyword = match[1];
-    const clause = (match[2] ?? '').trim();
-    const specifier = (match[3] ?? '').trim();
-    const isTypeOnly = Boolean(typeKeyword) || (clause.length > 0 && isNamedTypeOnlyClause(clause));
-    record(specifier, isTypeOnly);
-  }
+  const sf = ts.createSourceFile('snippet.ts', source, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
 
-  SIDE_EFFECT_IMPORT_RE.lastIndex = 0;
-  while ((match = SIDE_EFFECT_IMPORT_RE.exec(cleaned)) !== null) {
-    record(match[1] ?? '', false);
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const specifier = stmt.moduleSpecifier.text;
+      const clause = stmt.importClause;
+      if (!clause) {
+        // Side-effect import: `import './polyfill';`
+        record(specifier, false);
+        continue;
+      }
+      if (clause.isTypeOnly) {
+        record(specifier, true);
+        continue;
+      }
+      if (!clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        const elems = clause.namedBindings.elements;
+        // `import {} from './x'` has 0 elements -> keep as runtime side-effect import
+        const allTypeOnly = elems.length > 0 && elems.every((el) => el.isTypeOnly);
+        record(specifier, allTypeOnly);
+        continue;
+      }
+      record(specifier, false);
+    } else if (
+      ts.isExportDeclaration(stmt) &&
+      stmt.moduleSpecifier &&
+      ts.isStringLiteral(stmt.moduleSpecifier)
+    ) {
+      const specifier = stmt.moduleSpecifier.text;
+      if (stmt.isTypeOnly) {
+        record(specifier, true);
+        continue;
+      }
+      if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        const elems = stmt.exportClause.elements;
+        const allTypeOnly = elems.length > 0 && elems.every((el) => el.isTypeOnly);
+        record(specifier, allTypeOnly);
+        continue;
+      }
+      record(specifier, false);
+    }
   }
 
   for (const [specifier, isTypeOnly] of seen.entries()) {
@@ -321,7 +358,7 @@ function extractImportsFromSource(source: string): ExtractedImport[] {
 function extractImportsFromFileDiff(file: ParsedFileDiff): ExtractedImport[] {
   if (file.status === 'deleted' || file.isBinary) return [];
   const norm = normalizePath(file.path);
-  if (!TS_FILE_EXT_RE.test(norm)) return [];
+  if (!TS_FILE_EXT_RE.test(norm) || TEST_FILE_RE.test(norm)) return [];
 
   const combined = new Map<string, boolean>();
   const merge = (items: ExtractedImport[]): void => {
@@ -532,7 +569,7 @@ function resolveCandidateToNodeId(
   const base = path.posix.basename(lower);
   const baseNoExt = stripCodeExtension(base);
 
-  if (base && base.includes('.')) {
+  if (base && CODE_EXT_RE.test(base)) {
     const exactBaseSet = index.byBasename.get(base);
     if (exactBaseSet) {
       const candidates = Array.from(exactBaseSet).filter((id) => id !== excludeNodeId);
@@ -541,12 +578,13 @@ function resolveCandidateToNodeId(
   }
 
   if (baseNoExt && baseNoExt !== 'index' && baseNoExt.length >= 3) {
-    // Only use basenameNoExt fallback when the specifier looks local/aliased/file-like, not bare npm packages like "rxjs"
-    const looksResolvable =
-      cleanedRaw.startsWith('.') ||
-      cleanedRaw.startsWith('@') ||
-      cleanedRaw.includes('/') ||
-      base.includes('.');
+    // Only use basenameNoExt fallback when the specifier clearly looks local/aliased/code-file-like.
+    // Explicitly skip bare and scoped/subpath npm packages (e.g., "rxjs", "rxjs/operators", "@angular/common/http").
+    const isRelative = cleanedRaw.startsWith('./') || cleanedRaw.startsWith('../');
+    const isLocalAlias = LOCAL_ALIAS_PREFIX_RE.test(cleanedRaw);
+    const isLocalRootPath = LOCAL_ROOT_PREFIX_RE.test(norm);
+    const hasCodeFileExt = CODE_EXT_RE.test(base);
+    const looksResolvable = isRelative || isLocalAlias || isLocalRootPath || hasCodeFileExt;
     if (looksResolvable) {
       const baseSet = index.byBasenameNoExt.get(baseNoExt);
       if (baseSet) {
@@ -747,6 +785,118 @@ function buildMermaidDiagram(
   return lines.join('\n');
 }
 
+function canonicalizeCycleKey(nodes: string[]): string | null {
+  if (nodes.length < 2) return null;
+  let minIdx = 0;
+  for (let i = 1; i < nodes.length; i++) {
+    if (nodes[i] < nodes[minIdx]) {
+      minIdx = i;
+    }
+  }
+  const rotated = [...nodes.slice(minIdx), ...nodes.slice(0, minIdx)];
+  return rotated.join('->');
+}
+
+function findStronglyConnectedComponents(
+  nodeIds: string[],
+  adj: Map<string, Set<string>>,
+): string[][] {
+  let indexCounter = 0;
+  const indices = new Map<string, number>();
+  const lowlink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const sccs: string[][] = [];
+
+  const strongConnect = (v: string): void => {
+    indices.set(v, indexCounter);
+    lowlink.set(v, indexCounter);
+    indexCounter++;
+    stack.push(v);
+    onStack.add(v);
+
+    const neighbors = adj.get(v);
+    if (neighbors) {
+      for (const w of Array.from(neighbors).sort()) {
+        if (!indices.has(w)) {
+          strongConnect(w);
+          lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
+        } else if (onStack.has(w)) {
+          lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
+        }
+      }
+    }
+
+    if (lowlink.get(v) === indices.get(v)) {
+      const scc: string[] = [];
+      let w: string;
+      do {
+        w = stack.pop()!;
+        onStack.delete(w);
+        scc.push(w);
+      } while (w !== v);
+      if (scc.length >= 2) {
+        sccs.push(scc.sort());
+      }
+    }
+  };
+
+  for (const id of nodeIds) {
+    if (!indices.has(id)) {
+      strongConnect(id);
+    }
+  }
+
+  return sccs;
+}
+
+function findElementaryCyclesInScc(
+  scc: string[],
+  adj: Map<string, Set<string>>,
+  maxCycles = 32,
+  maxDepth = 8,
+): string[][] {
+  const sccSet = new Set<string>(scc);
+  const cycles: string[][] = [];
+  const seenKeys = new Set<string>();
+
+  for (let startIdx = 0; startIdx < scc.length && cycles.length < maxCycles; startIdx++) {
+    const start = scc[startIdx];
+    const allowed = new Set<string>(scc.slice(startIdx));
+    const pathStack: string[] = [start];
+    const visited = new Set<string>([start]);
+    let steps = 0;
+    const MAX_STEPS = 500;
+
+    const dfs = (curr: string): void => {
+      if (cycles.length >= maxCycles || steps >= MAX_STEPS) return;
+      steps++;
+      const neighbors = adj.get(curr);
+      if (!neighbors) return;
+      for (const next of Array.from(neighbors).sort()) {
+        if (!sccSet.has(next) || !allowed.has(next)) continue;
+        if (next === start && pathStack.length >= 2) {
+          const key = canonicalizeCycleKey(pathStack);
+          if (key && !seenKeys.has(key)) {
+            seenKeys.add(key);
+            cycles.push([...pathStack]);
+          }
+        } else if (!visited.has(next) && pathStack.length < maxDepth) {
+          visited.add(next);
+          pathStack.push(next);
+          dfs(next);
+          pathStack.pop();
+          visited.delete(next);
+        }
+      }
+    };
+
+    dfs(start);
+  }
+
+  return cycles;
+}
+
 export function buildArchitectureGraph(
   input: Pick<ReviewRun, 'units' | 'findings' | 'consistencyMetrics' | 'repoPath'>,
 ): ArchitectureGraph {
@@ -784,9 +934,8 @@ export function buildArchitectureGraph(
     }
   }
 
-  // Group findings by reviewable unit ID and collect compiler codes by file
+  // Group active findings by reviewable unit ID (excluding shadow/dismissed/false-positive)
   const findingsByUnitId = new Map<string, Finding[]>();
-  const compilerCodeByFile = new Map<string, string>();
   const circularUnitIdsFromChains = new Set<string>();
 
   // Lightweight path/basename index across all reviewable units so cycle partners also get hasCircular priority
@@ -813,6 +962,8 @@ export function buildArchitectureGraph(
   }
 
   for (const finding of allFindings) {
+    if (isExcludedFinding(finding)) continue;
+
     const normPath = normalizePath(finding.filePath);
     const resolvedUnitId = unitById.has(finding.unitId)
       ? finding.unitId
@@ -842,11 +993,6 @@ export function buildArchitectureGraph(
           }
         }
       }
-    }
-
-    const compCode = extractCompilerFindingCode(finding);
-    if (compCode && normPath && !compilerCodeByFile.has(normPath)) {
-      compilerCodeByFile.set(normPath, compCode);
     }
   }
 
@@ -893,8 +1039,8 @@ export function buildArchitectureGraph(
     let sampleSymbol: string | undefined;
 
     for (const caller of callers) {
-      const code = getCallerDiagnosticCode(caller);
       const isBroken = isCallerCompilerBroken(caller);
+      const code = isBroken ? getCallerDiagnosticCode(caller) : undefined;
       if (isBroken) {
         compilerErrorKeys.add(
           `${normalizePath(caller.filePath)}:${caller.line}:${code ?? 'BROKEN'}`,
@@ -1080,8 +1226,9 @@ export function buildArchitectureGraph(
         externalMap.set(normCallerPath, candidate);
       }
 
-      const diagCode = getCallerDiagnosticCode(caller) ?? compilerCodeByFile.get(normCallerPath);
-      const isBroken = Boolean(caller.compilerBroken || diagCode);
+      // Strictly read compilerBroken/compilerCode per (unit, caller) pair — never bleed across units by file path!
+      const isBroken = isCallerCompilerBroken(caller);
+      const diagCode = isBroken ? getCallerDiagnosticCode(caller) : undefined;
       const symbol = getCallerSymbol(caller);
 
       candidate.refs.push({
@@ -1124,6 +1271,10 @@ export function buildArchitectureGraph(
     c.selectedReferencingUnitIds.size * 25 +
     c.referencingUnitIds.size * 5;
 
+  const totalExternalImpactCount = externalMap.size;
+  const brokenExternalCount = Array.from(externalMap.values()).filter(
+    (c) => c.compilerErrorKeys.size > 0,
+  ).length;
   const selectedExternals = Array.from(externalMap.values())
     .sort(
       (a, b) =>
@@ -1133,12 +1284,13 @@ export function buildArchitectureGraph(
         a.filePath.localeCompare(b.filePath),
     )
     .slice(0, MAX_EXTERNAL_NODES);
+  const omittedExternalNodes = Math.max(0, totalExternalImpactCount - selectedExternals.length);
 
   const externalNodes: ArchitectureGraphNode[] = [];
   const externalNodeIdByPath = new Map<string, string>();
 
   for (const ext of selectedExternals) {
-    const id = uniqueNodeId(`ext-${makeSlug(ext.filePath, 44)}`);
+    const id = uniqueNodeId(`ext-${makeSlug(ext.filePath, 36)}-${shortPathHash(ext.filePath)}`);
     const errCount = ext.compilerErrorKeys.size;
     const refCount = Math.max(ext.selectedReferencingUnitIds.size, ext.referencingUnitIds.size);
     const riskTier: RiskTier =
@@ -1194,9 +1346,10 @@ export function buildArchitectureGraph(
       if (!targetNodeId) continue;
 
       const pairKey = `${sourceNodeId}->${targetNodeId}`;
-      const diagCode = getCallerDiagnosticCode(caller) ?? compilerCodeByFile.get(normCallerPath);
+      // Strictly per (unit, caller) pair — never bleed compiler diagnostic across units by file path!
+      const broken = isCallerCompilerBroken(caller);
+      const diagCode = broken ? getCallerDiagnosticCode(caller) : undefined;
       const symbol = getCallerSymbol(caller);
-      const broken = Boolean(caller.compilerBroken || diagCode);
 
       const existing = blastEdgeMap.get(pairKey);
       if (!existing) {
@@ -1267,45 +1420,79 @@ export function buildArchitectureGraph(
     if (allTargets.size > 0) allStaticImportAdj.set(sourceNodeId, allTargets);
   }
 
-  // 6b. Circular edges: from hygiene-circular-dependency findings + mutual static imports
+  // 6b. Circular edges: from hygiene-circular-dependency findings + Tarjan SCC on runtime imports
   const circularDirected = new Set<string>();
+  const distinctCycles = new Set<string>();
   const addCircularDirected = (source: string, target: string): void => {
     if (source === target || !nodeById.has(source) || !nodeById.has(target)) return;
     circularDirected.add(`${source}->${target}`);
   };
 
   for (const finding of allFindings) {
+    if (isExcludedFinding(finding)) continue;
     if (finding.ruleId !== 'hygiene-circular-dependency') continue;
     const chains = extractArrowChains(finding);
     for (const chain of chains) {
-      const resolvedNodes: string[] = [];
-      for (const token of chain) {
-        const nodeId = resolveCandidateToNodeId(token, unitIndex, finding.filePath);
-        if (nodeId) {
-          if (resolvedNodes[resolvedNodes.length - 1] !== nodeId) {
-            resolvedNodes.push(nodeId);
-          }
+      // Preserve null slots for unresolved/external/omitted nodes so we NEVER fabricate shortcut edges!
+      const mapped = chain.map((token) =>
+        resolveCandidateToNodeId(token, unitIndex, finding.filePath),
+      );
+      for (let i = 0; i < mapped.length - 1; i++) {
+        const fromId = mapped[i];
+        const toId = mapped[i + 1];
+        if (fromId && toId && fromId !== toId) {
+          addCircularDirected(fromId, toId);
         }
       }
-      if (resolvedNodes.length >= 2) {
-        for (let i = 0; i < resolvedNodes.length - 1; i++) {
-          addCircularDirected(resolvedNodes[i], resolvedNodes[i + 1]);
+
+      // Canonicalize the full cycle (including external/omitted nodes by normalized token) for distinct cycle count
+      const normalizedTokens = chain.map((token, idx) => {
+        if (mapped[idx]) return mapped[idx]!;
+        const clean = normalizePath(token.replace(/^['"`]+|['"`.,;:)]+$/g, '')).toLowerCase();
+        return `ext:${stripCodeExtension(path.posix.basename(clean) || clean)}`;
+      });
+      if (
+        normalizedTokens.length >= 3 &&
+        normalizedTokens[0] === normalizedTokens[normalizedTokens.length - 1]
+      ) {
+        normalizedTokens.pop();
+      }
+      const dedupedSeq: string[] = [];
+      for (const tok of normalizedTokens) {
+        if (dedupedSeq[dedupedSeq.length - 1] !== tok) {
+          dedupedSeq.push(tok);
         }
+      }
+      const cycleKey = canonicalizeCycleKey(dedupedSeq);
+      if (cycleKey) {
+        distinctCycles.add(cycleKey);
       }
     }
   }
 
-  // Detect mutual runtime static imports between any two selected PR nodes
+  // Detect ALL runtime import cycles (2-node and 3+ node) between selected PR nodes via Tarjan SCC
   const prNodeIdsSorted = prNodes.map((n) => n.id).sort();
-  for (const nodeA of prNodeIdsSorted) {
-    const targetsA = runtimeImportAdj.get(nodeA);
-    if (!targetsA) continue;
-    for (const nodeB of targetsA) {
-      if (nodeA >= nodeB) continue;
-      if (runtimeImportAdj.get(nodeB)?.has(nodeA)) {
-        addCircularDirected(nodeA, nodeB);
-        addCircularDirected(nodeB, nodeA);
+  const sccs = findStronglyConnectedComponents(prNodeIdsSorted, runtimeImportAdj);
+  for (const scc of sccs) {
+    const sccSet = new Set<string>(scc);
+    for (const u of scc) {
+      const targets = runtimeImportAdj.get(u);
+      if (!targets) continue;
+      for (const v of targets) {
+        if (u !== v && sccSet.has(v)) {
+          addCircularDirected(u, v);
+        }
       }
+    }
+    const elementaryCycles = findElementaryCyclesInScc(scc, runtimeImportAdj);
+    if (elementaryCycles.length > 0) {
+      for (const cycle of elementaryCycles) {
+        const key = canonicalizeCycleKey(cycle);
+        if (key) distinctCycles.add(key);
+      }
+    } else {
+      const fallbackKey = canonicalizeCycleKey(scc);
+      if (fallbackKey) distinctCycles.add(fallbackKey);
     }
   }
 
@@ -1357,6 +1544,7 @@ export function buildArchitectureGraph(
   const crossFeatureEdges: ArchitectureGraphEdge[] = [];
 
   for (const finding of allFindings) {
+    if (isExcludedFinding(finding)) continue;
     if (!isCrossFeatureRule(finding.ruleId)) continue;
 
     const normFindingFile = normalizePath(finding.filePath);
@@ -1368,7 +1556,7 @@ export function buildArchitectureGraph(
     const sourceNodeId = nodeIdByUnitId.get(sourceUnitId);
     if (!sourceNodeId) continue;
 
-    const { specifiers, featureNames } = extractCrossFeatureTargets(finding);
+    const { specifiers } = extractCrossFeatureTargets(finding);
     let targetNodeId: string | null = null;
 
     for (const spec of specifiers) {
@@ -1376,17 +1564,9 @@ export function buildArchitectureGraph(
       if (targetNodeId) break;
     }
 
-    if (!targetNodeId) {
-      for (const featName of featureNames) {
-        const featureNodes = unitIndex.nodesByFeature.get(featName);
-        if (!featureNodes) continue;
-        const candidate = featureNodes.find((id) => id !== sourceNodeId);
-        if (candidate) {
-          targetNodeId = candidate;
-          break;
-        }
-      }
-    }
+    // Do NOT fabricate a cross-feature edge to an arbitrary node in nodesByFeature if target isn't in PR
+    const srcNode = nodeById.get(sourceNodeId);
+    if (srcNode) srcNode.hasCrossFeature = true;
 
     if (!targetNodeId || targetNodeId === sourceNodeId) continue;
     const pairKey = `${sourceNodeId}->${targetNodeId}`;
@@ -1401,9 +1581,7 @@ export function buildArchitectureGraph(
       label: 'Import chéo',
     });
 
-    const srcNode = nodeById.get(sourceNodeId);
     const dstNode = nodeById.get(targetNodeId);
-    if (srcNode) srcNode.hasCrossFeature = true;
     if (dstNode) dstNode.hasCrossFeature = true;
   }
 
@@ -1481,20 +1659,34 @@ export function buildArchitectureGraph(
 
   const mermaid = buildMermaidDiagram(nodes, edges);
 
+  const circularCycleCount =
+    distinctCycles.size > 0
+      ? distinctCycles.size
+      : circularEdges.length > 0
+        ? circularEdges.filter((e) => e.bidirectional).length +
+          (circularEdges.some((e) => !e.bidirectional) ? 1 : 0)
+        : 0;
+
+  const stats: ArchitectureGraphStatsExtended = {
+    totalNodes: nodes.length,
+    prNodeCount: prNodes.length,
+    externalImpactCount: externalNodes.length,
+    totalExternalImpactCount,
+    omittedExternalNodes,
+    brokenExternalCount,
+    importEdgeCount: importEdges.length,
+    circularEdgeCount: circularEdges.length,
+    circularCycleCount,
+    blastRadiusEdgeCount: blastRadiusEdges.length,
+    crossFeatureEdgeCount: crossFeatureEdges.length,
+    omittedPrUnits,
+  };
+
   return {
     generatedAt: new Date().toISOString(),
     nodes,
     edges,
     mermaid,
-    stats: {
-      totalNodes: nodes.length,
-      prNodeCount: prNodes.length,
-      externalImpactCount: externalNodes.length,
-      importEdgeCount: importEdges.length,
-      circularEdgeCount: circularEdges.length,
-      blastRadiusEdgeCount: blastRadiusEdges.length,
-      crossFeatureEdgeCount: crossFeatureEdges.length,
-      omittedPrUnits,
-    },
+    stats,
   };
 }

@@ -23,10 +23,17 @@ export const ToastHost: React.FC<ToastHostProps> = React.memo(({ toasts, onDismi
   if (toasts.length === 0) return null;
 
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-[90] flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-2">
+    <div
+      role="region"
+      aria-label="Thông báo"
+      aria-live="polite"
+      aria-atomic="false"
+      className="pointer-events-none fixed bottom-14 right-4 z-[90] flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-2"
+    >
       {toasts.map((toast) => (
         <div
           key={toast.id}
+          role={toast.kind === 'error' ? 'alert' : 'status'}
           className="prism-modal animate-fade-slide-up pointer-events-auto flex items-start gap-2.5 rounded-xl px-3.5 py-2.5"
         >
           {toast.kind === 'success' && (
@@ -64,6 +71,8 @@ export const ToastHost: React.FC<ToastHostProps> = React.memo(({ toasts, onDismi
           <button
             type="button"
             onClick={() => onDismiss(toast.id)}
+            aria-label="Đóng thông báo"
+            title="Đóng thông báo"
             className="rounded p-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3.5 w-3.5" />

@@ -39,19 +39,73 @@ function sortFindings(list: Finding[]): Finding[] {
   });
 }
 
+function formatLocation(f: Finding): string {
+  return f.endLine && f.endLine > f.line ? `${f.filePath}:${f.line}-${f.endLine}` : `${f.filePath}:${f.line}`;
+}
+
+function inferFenceLang(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'ts';
+  if (lower.endsWith('.js') || lower.endsWith('.jsx')) return 'js';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
+  if (lower.endsWith('.scss')) return 'scss';
+  if (lower.endsWith('.css')) return 'css';
+  if (lower.endsWith('.json')) return 'json';
+  return '';
+}
+
+function buildSafeCodeFence(code: string, lang = '', indent = '     '): string[] {
+  const normalized = code.replace(/\r\n/g, '\n');
+  let maxBackticks = 0;
+  for (const m of normalized.matchAll(/`+/g)) {
+    if (m[0].length > maxBackticks) maxBackticks = m[0].length;
+  }
+  const fence = '`'.repeat(Math.max(3, maxBackticks + 1));
+  const out: string[] = [`${indent}${fence}${lang}`];
+  for (const line of normalized.split('\n')) {
+    out.push(`${indent}${line}`);
+  }
+  out.push(`${indent}${fence}`);
+  return out;
+}
+
+function appendCodeSnippetLines(lines: string[], snippet: string, filePath: string): void {
+  const trimmed = snippet.trim();
+  if (!trimmed) return;
+  if (!trimmed.includes('\n') && !trimmed.includes('`')) {
+    lines.push(`   - **Code:** \`${trimmed}\``);
+  } else {
+    lines.push('   - **Code:**');
+    lines.push(...buildSafeCodeFence(trimmed, inferFenceLang(filePath)));
+  }
+}
+
+function appendGithubSuggestionLines(lines: string[], f: Finding, isVi: boolean): void {
+  if (!f.githubSuggestion) return;
+  const rep = f.githubSuggestion.replacement;
+  const label = isVi ? 'Đề xuất thay thế chính xác' : 'Exact replacement suggestion';
+  if (rep === '') {
+    lines.push(`   - **${label}:** ${isVi ? '(Xóa dòng này)' : '(Delete this line)'}`);
+    return;
+  }
+  lines.push(`   - **${label}:**`);
+  lines.push(...buildSafeCodeFence(rep, inferFenceLang(f.filePath)));
+}
+
 function selectTargetFindings(run: ReviewRun, opts: FixPromptOptions): Finding[] {
   if (opts.findingIds && opts.findingIds.length > 0) {
     const wanted = new Set(opts.findingIds);
     return sortFindings(run.findings.filter((f) => wanted.has(f.id)));
   }
 
-  const accepted = run.findings.filter((f) => f.decision === 'accepted');
+  const nonShadow = run.findings.filter((f) => f.shadow !== true);
+  const accepted = nonShadow.filter((f) => f.decision === 'accepted');
   if (accepted.length > 0) {
     return sortFindings(accepted);
   }
 
   return sortFindings(
-    run.findings.filter((f) => f.decision !== 'dismissed' && f.decision !== 'false-positive')
+    nonShadow.filter((f) => f.decision !== 'dismissed' && f.decision !== 'false-positive')
   );
 }
 
@@ -136,9 +190,13 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
     for (let i = 0; i < duplicateFindings.length; i++) {
       const f = duplicateFindings[i];
       const msg = f.editedMessage?.trim() || f.message;
-      lines.push(`${i + 1}. **${severityBadge(f.severity)} \`${f.filePath}:${f.line}\`** — ${f.title}`);
+      const hasEdited = Boolean(f.editedMessage && f.editedMessage.trim().length > 0);
+      lines.push(`${i + 1}. **${severityBadge(f.severity)} \`${formatLocation(f)}\`** — ${f.title}`);
       if (f.duplicateMatch) {
         const dm = f.duplicateMatch;
+        if (hasEdited) {
+          lines.push(`   - **${isVi ? 'Yêu cầu chỉnh sửa từ Reviewer' : 'Reviewer note'}:** ${msg}`);
+        }
         if (isVi) {
           lines.push(
             `   - **Đã có sẵn trong repo:** \`${dm.existingAsset.name}\` tại \`${dm.existingAsset.filePath}:${dm.existingAsset.line}\` (độ trùng ${(Math.round(dm.similarity * 100))}%, kiểu: \`${dm.matchType}\`)`
@@ -167,6 +225,10 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
       } else {
         lines.push(`   - ${msg}`);
       }
+      if (f.codeSnippet) {
+        appendCodeSnippetLines(lines, f.codeSnippet, f.filePath);
+      }
+      appendGithubSuggestionLines(lines, f, isVi);
       if (f.suggestion) {
         lines.push(`   - **${isVi ? 'Gợi ý sửa' : 'Suggested fix'}:** ${f.suggestion}`);
       }
@@ -203,9 +265,13 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
       const f = structureAndConsistency[i];
       const msg = f.editedMessage?.trim() || f.message;
       lines.push(
-        `${i + 1}. **${severityBadge(f.severity)} \`${f.filePath}:${f.line}\`** (\`${f.ruleId}\`) — ${f.title}`
+        `${i + 1}. **${severityBadge(f.severity)} \`${formatLocation(f)}\`** (\`${f.ruleId}\`) — ${f.title}`
       );
       lines.push(`   - **${isVi ? 'Chi tiết' : 'Details'}:** ${msg}`);
+      if (f.codeSnippet) {
+        appendCodeSnippetLines(lines, f.codeSnippet, f.filePath);
+      }
+      appendGithubSuggestionLines(lines, f, isVi);
       if (f.suggestion) {
         lines.push(`   - **${isVi ? 'Cách sửa' : 'How to fix'}:** ${f.suggestion}`);
       }
@@ -225,18 +291,23 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
       const f = logicAstSecurity[i];
       const msg = f.editedMessage?.trim() || f.message;
       if (f.source === 'human') {
+        const displayTitle = f.editedMessage?.trim() ? msg.split('\n')[0].slice(0, 120) : f.title;
         lines.push(
-          `${i + 1}. **${severityBadge(f.severity)} [Reviewer] \`${f.filePath}:${f.line}\`** — ${f.title}`
+          `${i + 1}. **${severityBadge(f.severity)} [Reviewer] \`${formatLocation(f)}\`** — ${displayTitle}`
         );
+        if (msg.trim() !== displayTitle.trim()) {
+          lines.push(`   - **${isVi ? 'Vấn đề' : 'Issue'}:** ${msg}`);
+        }
       } else {
         lines.push(
-          `${i + 1}. **${severityBadge(f.severity)} \`${f.filePath}:${f.line}\`** (\`${f.ruleId}\`, source: \`${f.source}\`) — ${f.title}`
+          `${i + 1}. **${severityBadge(f.severity)} \`${formatLocation(f)}\`** (\`${f.ruleId}\`, source: \`${f.source}\`) — ${f.title}`
         );
+        lines.push(`   - **${isVi ? 'Vấn đề' : 'Issue'}:** ${msg}`);
       }
-      lines.push(`   - **${isVi ? 'Vấn đề' : 'Issue'}:** ${msg}`);
       if (f.codeSnippet) {
-        lines.push(`   - **Code:** \`${f.codeSnippet.replace(/`/g, "'")}\``);
+        appendCodeSnippetLines(lines, f.codeSnippet, f.filePath);
       }
+      appendGithubSuggestionLines(lines, f, isVi);
       if (f.suggestion) {
         lines.push(`   - **${isVi ? 'Hướng dẫn sửa' : 'Fix instruction'}:** ${f.suggestion}`);
       }

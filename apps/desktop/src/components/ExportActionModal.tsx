@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -59,8 +59,12 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   const [includeBlueprint, setIncludeBlueprint] = useState(true);
   const [usePendingFallback, setUsePendingFallback] = useState(false);
   const [loadingPrompt, setLoadingPrompt] = useState(false);
+  const [promptError, setPromptError] = useState<string | null>(null);
+  const [promptRetryTick, setPromptRetryTick] = useState(0);
   const [promptResult, setPromptResult] = useState<FixPromptResult | null>(null);
+  const [editablePrompt, setEditablePrompt] = useState('');
   const [copied, setCopied] = useState(false);
+  const lastResetKeyRef = useRef<string | null>(null);
 
   const acceptedFindings = useMemo(
     () => (run ? run.findings.filter((f) => f.decision === 'accepted' && !f.shadow) : []),
@@ -94,7 +98,10 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   }, [acceptedFindings]);
 
   const severityFilteredFindings = useMemo(
-    () => acceptedFindings.filter((f) => selectedSeverities.has(f.severity)),
+    () =>
+      acceptedFindings.filter(
+        (f) => f.source === 'human' || selectedSeverities.has(f.severity)
+      ),
     [acceptedFindings, selectedSeverities]
   );
 
@@ -103,15 +110,26 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     [severityFilteredFindings, excludedIds]
   );
 
+  const excludedVisibleCount = Math.max(0, severityFilteredFindings.length - githubFindings.length);
+
   const suggestionCount = useMemo(
     () => githubFindings.filter((f) => Boolean(f.githubSuggestion)).length,
     [githubFindings]
   );
 
-  // Reset modal state & smart default tab/severity filter when modal opens
+  // Reset modal state ONLY when freshly opened or when switching to a different run.id
+  // (preserves user edits, selected event, and exclusions on background run updates)
   useEffect(() => {
-    if (!open || !run) return;
-    // Automatically default to 'prompt' tab for local/demo branches with no PR number
+    if (!open || !run) {
+      lastResetKeyRef.current = null;
+      return;
+    }
+    const resetKey = `${run.id}:${initialTab}`;
+    if (lastResetKeyRef.current === resetKey) {
+      return;
+    }
+    lastResetKeyRef.current = resetKey;
+
     const smartInitialTab: 'github' | 'prompt' = !run.pr.number ? 'prompt' : initialTab;
     setTab(smartInitialTab);
     setPublishResult(null);
@@ -121,6 +139,8 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     setPreviewCommentsOpen(false);
     setUsePendingFallback(false);
     setPromptResult(null);
+    setEditablePrompt('');
+    setPromptError(null);
 
     if (acceptedFindings.length > 15) {
       setSelectedSeverities(new Set<FindingSeverity>(['critical', 'high']));
@@ -129,7 +149,8 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
         new Set<FindingSeverity>(['critical', 'high', 'medium', 'low', 'info'])
       );
     }
-  }, [open, initialTab, run, acceptedFindings.length]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialTab, run?.id]);
 
   const defaultSummary = useMemo(() => {
     if (!run) return '';
@@ -156,6 +177,8 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
 
     if (targetIds.length === 0) {
       setPromptResult(null);
+      setEditablePrompt('');
+      setPromptError(null);
       setLoadingPrompt(false);
       return;
     }
@@ -163,20 +186,22 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     let cancelled = false;
     const generate = async () => {
       setLoadingPrompt(true);
+      setPromptError(null);
       try {
         const res = await apiClient.generateFixPrompt(run.id, {
           findingIds: targetIds,
           language,
           includeRepoBlueprint: includeBlueprint
         });
-        if (!cancelled) setPromptResult(res);
+        if (!cancelled) {
+          setPromptResult(res);
+          setEditablePrompt(res.markdown);
+        }
       } catch (err) {
         if (!cancelled) {
-          onNotify(
-            'error',
-            'Không thể sinh Fix Prompt',
-            err instanceof Error ? err.message : undefined
-          );
+          const msg = err instanceof Error ? err.message : 'Lỗi không xác định';
+          setPromptError(msg);
+          onNotify('error', 'Không thể sinh Fix Prompt', msg);
         }
       } finally {
         if (!cancelled) setLoadingPrompt(false);
@@ -195,6 +220,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     acceptedFindings,
     pendingFindings,
     usePendingFallback,
+    promptRetryTick,
     onNotify
   ]);
 
@@ -249,13 +275,47 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   };
 
   const handleCopyPrompt = async () => {
-    if (!promptResult?.markdown) return;
-    await navigator.clipboard.writeText(promptResult.markdown);
+    const textToCopy = editablePrompt || promptResult?.markdown || '';
+    if (!textToCopy) return;
+    let ok = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(textToCopy);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = textToCopy;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) {
+      onNotify(
+        'error',
+        'Không thể copy vào Clipboard',
+        'Hãy chọn nội dung trong ô Fix Prompt và nhấn ⌘C thủ công.'
+      );
+      return;
+    }
     setCopied(true);
     onNotify(
       'success',
       'Đã copy Fix Prompt vào Clipboard!',
-      `${promptResult.findingCount} vấn đề trên ${promptResult.fileCount} file sẵn sàng dán cho member.`
+      promptResult
+        ? `${promptResult.findingCount} vấn đề trên ${promptResult.fileCount} file sẵn sàng dán cho member.`
+        : 'Nội dung Fix Prompt đã sẵn sàng dán cho member.'
     );
     window.setTimeout(() => setCopied(false), 2200);
   };
@@ -266,6 +326,9 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Xuất kết quả Review"
         className="prism-modal animate-fade-slide-up flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -340,7 +403,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                       </span>
                       {acceptedFindings.length > 15 && (
                         <span className="ml-2 text-[10.5px] text-amber-700 dark:text-amber-300">
-                          Mặc định chọn Critical + High (&gt;15 lỗi) để tránh spam PR
+                          Mặc định chọn Critical + High (&gt;15 lỗi) &amp; giữ toàn bộ nhận xét thủ công
                         </span>
                       )}
                     </div>
@@ -421,9 +484,9 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                           )}
                           Xem trước {githubFindings.length} comment sẽ đẩy lên GitHub
                         </span>
-                        {excludedIds.size > 0 && (
+                        {excludedVisibleCount > 0 && (
                           <span className="font-mono text-[10px] text-amber-700 dark:text-amber-300">
-                            Đã bỏ chọn {excludedIds.size}
+                            Đã bỏ chọn {excludedVisibleCount}
                           </span>
                         )}
                       </button>
@@ -462,6 +525,11 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                                 <span className="min-w-0 flex-1 truncate font-medium">
                                   {f.title}
                                 </span>
+                                {f.source === 'human' && (
+                                  <span className="shrink-0 rounded-full bg-sky-500/14 px-1.5 py-0 text-[9.5px] font-semibold text-sky-700 dark:text-sky-300">
+                                    Thủ công
+                                  </span>
+                                )}
                                 {f.githubSuggestion && (
                                   <span className="shrink-0 rounded-full bg-emerald-500/14 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
                                     1-click
@@ -600,9 +668,26 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                         <CheckCircle2 className="h-4 w-4 shrink-0" />
                         <span>
                           Đã đẩy thành công {publishResult.postedComments} comment
-                          {publishResult.skippedComments > 0
-                            ? ` (bỏ qua ${publishResult.skippedComments} comment ngoài diff)`
-                            : ''}
+                          {(() => {
+                            const extended = publishResult as GitHubPublishResult & {
+                              skippedDuplicates?: number;
+                              skippedOutOfDiff?: number;
+                            };
+                            const parts: string[] = [];
+                            if (typeof extended.skippedDuplicates === 'number' && extended.skippedDuplicates > 0) {
+                              parts.push(`${extended.skippedDuplicates} trùng lặp`);
+                            }
+                            if (typeof extended.skippedOutOfDiff === 'number' && extended.skippedOutOfDiff > 0) {
+                              parts.push(`${extended.skippedOutOfDiff} ngoài diff`);
+                            }
+                            if (parts.length > 0) {
+                              return ` (bỏ qua ${parts.join(', ')})`;
+                            }
+                            if (publishResult.skippedComments > 0) {
+                              return ` (bỏ qua ${publishResult.skippedComments} comment trùng lặp/ngoài diff)`;
+                            }
+                            return '';
+                          })()}
                           !
                         </span>
                       </div>
@@ -746,34 +831,75 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
               ) : (
                 <>
                   {/* Prompt Metadata Strip */}
-                  {promptResult && (
-                    <div className="flex items-center justify-between gap-3 text-[11px] text-[var(--text-muted)]">
-                      <span>
-                        {acceptedFindings.length > 0
-                          ? 'Gom các lỗi đã chốt: '
-                          : 'Đang tạo từ toàn bộ lỗi đang chờ: '}
-                        <strong className="font-mono text-[var(--text-primary)] tabular-nums">
-                          {promptResult.findingCount} vấn đề
-                        </strong>{' '}
-                        trên{' '}
-                        <strong className="font-mono text-[var(--text-primary)] tabular-nums">
-                          {promptResult.fileCount} files
-                        </strong>
-                      </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {promptResult && (
+                        <span>
+                          {acceptedFindings.length > 0
+                            ? 'Gom các lỗi đã chốt: '
+                            : 'Đang tạo từ toàn bộ lỗi đang chờ: '}
+                          <strong className="font-mono text-[var(--text-primary)] tabular-nums">
+                            {promptResult.findingCount} vấn đề
+                          </strong>{' '}
+                          trên{' '}
+                          <strong className="font-mono text-[var(--text-primary)] tabular-nums">
+                            {promptResult.fileCount} files
+                          </strong>
+                        </span>
+                      )}
+                      {editablePrompt && (
+                        <span className="rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[10px] tabular-nums">
+                          {editablePrompt.length.toLocaleString()} ký tự · ~
+                          {Math.max(1, Math.round(editablePrompt.length / 3.8)).toLocaleString()} tok
+                        </span>
+                      )}
                     </div>
-                  )}
+                    <div className="flex items-center gap-2">
+                      {acceptedFindings.length === 0 && usePendingFallback && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUsePendingFallback(false);
+                            setPromptResult(null);
+                            setEditablePrompt('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Quay lại
+                        </button>
+                      )}
+                    </div>
+                  </div>
 
-                  {/* Live Markdown Preview */}
-                  <div className="relative max-h-[420px] overflow-auto rounded-xl bg-[var(--bg-code)] p-4">
+                  {/* Live Editable Markdown Preview */}
+                  <div className="relative rounded-xl bg-[var(--bg-code)] p-3">
                     {loadingPrompt ? (
                       <div className="flex items-center justify-center py-14 text-xs text-[var(--text-muted)]">
                         <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-700 dark:text-violet-300" />
                         Đang tạo Fix Prompt chuẩn hóa cho member dán vào Cursor / Claude Code...
                       </div>
+                    ) : promptError ? (
+                      <div className="flex flex-col items-center justify-center gap-2 py-10 text-center text-xs">
+                        <p className="text-rose-700 dark:text-rose-300">{promptError}</p>
+                        <button
+                          type="button"
+                          onClick={() => setPromptRetryTick((t) => t + 1)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500/15 px-3 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-500/24 dark:text-violet-300"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Thử lại
+                        </button>
+                      </div>
                     ) : (
-                      <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)]">
-                        {promptResult?.markdown || 'Chưa có nội dung Fix Prompt.'}
-                      </pre>
+                      <textarea
+                        rows={16}
+                        value={editablePrompt}
+                        onChange={(e) => setEditablePrompt(e.target.value)}
+                        aria-label="Nội dung Fix Prompt Markdown"
+                        placeholder="Chưa có nội dung Fix Prompt."
+                        className="max-h-[420px] min-h-[260px] w-full resize-y bg-transparent font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)] focus:outline-none"
+                      />
                     )}
                   </div>
                 </>

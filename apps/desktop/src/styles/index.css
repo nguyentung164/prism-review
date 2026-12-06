@@ -44,7 +44,7 @@ html.dark {
   --tok-keyword: #c084fc;
   --tok-string: #86efac;
   --tok-number: #fdba74;
-  --tok-comment: #64748b;
+  --tok-comment: #8b97b0;
   --tok-decorator: #f472b6;
   --tok-type: #67e8f9;
   --tok-tag: #f87171;
@@ -95,7 +95,7 @@ html.light {
   --tok-keyword: #7c3aed;
   --tok-string: #15803d;
   --tok-number: #c2410c;
-  --tok-comment: #64748b;
+  --tok-comment: #475569;
   --tok-decorator: #be185d;
   --tok-type: #0369a1;
   --tok-tag: #b91c1c;
@@ -167,95 +167,104 @@ pre,
   background-clip: padding-box;
 }
 
-/* Borderless tonal surface helpers */
-.prism-glass {
-  background: var(--bg-glass);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  box-shadow: var(--shadow-glass);
-}
+@layer components {
+  /* Borderless tonal surface helpers (layered so Tailwind v4 utilities always win) */
+  .prism-glass {
+    background: var(--bg-glass);
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    box-shadow: var(--shadow-glass);
+  }
 
-.prism-card {
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-card);
-}
+  .prism-card {
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-card);
+  }
 
-.prism-modal {
-  background: var(--bg-glass-strong);
-  backdrop-filter: blur(26px) saturate(175%);
-  -webkit-backdrop-filter: blur(26px) saturate(175%);
-  box-shadow: var(--shadow-modal);
-}
+  .prism-panel {
+    background: var(--bg-elevated);
+  }
 
-.prism-btn-glow {
-  background: linear-gradient(135deg, #7c3aed 0%, #6366f1 55%, #06b6d4 100%);
-  color: #ffffff;
-  box-shadow: 0 6px 20px -6px rgba(124, 58, 237, 0.65);
-  transition:
-    transform 140ms ease,
-    box-shadow 180ms ease,
-    filter 160ms ease;
-}
+  .prism-modal {
+    background: var(--bg-glass-strong);
+    backdrop-filter: blur(26px) saturate(175%);
+    -webkit-backdrop-filter: blur(26px) saturate(175%);
+    box-shadow: var(--shadow-modal);
+  }
 
-.prism-btn-glow:hover:not(:disabled) {
-  filter: brightness(1.07);
-  box-shadow: 0 10px 26px -6px rgba(124, 58, 237, 0.78);
-}
+  .prism-btn-glow {
+    background: linear-gradient(135deg, #7c3aed 0%, #6366f1 55%, #06b6d4 100%);
+    color: #ffffff;
+    box-shadow: 0 6px 20px -6px rgba(124, 58, 237, 0.65);
+    transition:
+      transform 140ms ease,
+      box-shadow 180ms ease,
+      filter 160ms ease;
+  }
 
-.prism-btn-glow:active:not(:disabled) {
-  transform: translateY(0.5px) scale(0.99);
-}
+  .prism-btn-glow:hover:not(:disabled) {
+    filter: brightness(1.07);
+    box-shadow: 0 10px 26px -6px rgba(124, 58, 237, 0.78);
+  }
 
-.prism-btn-glow:disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
-}
+  .prism-btn-glow:active:not(:disabled) {
+    transform: translateY(0.5px) scale(0.99);
+  }
 
-/* Subtle radial prism hero aura */
-.prism-aura {
-  background:
-    radial-gradient(640px 280px at 50% 0%, rgba(139, 92, 246, 0.19), transparent 72%),
-    radial-gradient(420px 220px at 22% 10%, rgba(34, 211, 238, 0.11), transparent 70%),
-    radial-gradient(420px 220px at 78% 12%, rgba(244, 114, 182, 0.1), transparent 70%);
-}
+  .prism-btn-glow:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
 
-html.light .prism-aura {
-  background:
-    radial-gradient(640px 280px at 50% 0%, rgba(124, 58, 237, 0.12), transparent 72%),
-    radial-gradient(420px 220px at 22% 10%, rgba(8, 145, 178, 0.08), transparent 70%),
-    radial-gradient(420px 220px at 78% 12%, rgba(236, 72, 153, 0.07), transparent 70%);
-}
+  /* Subtle radial prism hero aura */
+  .prism-aura {
+    background:
+      radial-gradient(640px 280px at 50% 0%, rgba(139, 92, 246, 0.19), transparent 72%),
+      radial-gradient(420px 220px at 22% 10%, rgba(34, 211, 238, 0.11), transparent 70%),
+      radial-gradient(420px 220px at 78% 12%, rgba(244, 114, 182, 0.1), transparent 70%);
+  }
 
-/* Diff line tokens */
-.diff-line-add {
-  background: var(--diff-add-bg);
-}
-.diff-line-del {
-  background: var(--diff-del-bg);
-}
-.diff-gutter-add {
-  background: var(--diff-add-gutter);
-  color: var(--diff-add-text);
-}
-.diff-gutter-del {
-  background: var(--diff-del-gutter);
-  color: var(--diff-del-text);
-}
-.diff-hunk-row {
-  background: var(--diff-hunk-bg);
-  color: var(--diff-hunk-text);
-}
-.diff-hunk-chunk {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 440px;
-}
-.diff-finding-card {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 168px;
-}
-.diff-finding-card-compact {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 34px;
+  html.light .prism-aura {
+    background:
+      radial-gradient(640px 280px at 50% 0%, rgba(124, 58, 237, 0.12), transparent 72%),
+      radial-gradient(420px 220px at 22% 10%, rgba(8, 145, 178, 0.08), transparent 70%),
+      radial-gradient(420px 220px at 78% 12%, rgba(236, 72, 153, 0.07), transparent 70%);
+  }
+
+  /* Diff line tokens */
+  .diff-line-add {
+    background: var(--diff-add-bg);
+  }
+  .diff-line-del {
+    background: var(--diff-del-bg);
+  }
+  .diff-gutter-add {
+    background: var(--diff-add-gutter);
+    color: var(--diff-add-text);
+  }
+  .diff-gutter-del {
+    background: var(--diff-del-gutter);
+    color: var(--diff-del-text);
+  }
+  .diff-hunk-row {
+    background: var(--diff-hunk-bg);
+    color: var(--diff-hunk-text);
+  }
+
+  /* Pane drag resize handle */
+  .pane-resize-handle {
+    width: 4px;
+    cursor: col-resize;
+    background: transparent;
+    transition: background-color 140ms ease;
+    flex-shrink: 0;
+    position: relative;
+    z-index: 20;
+  }
+  .pane-resize-handle:hover,
+  .pane-resize-handle[data-dragging="true"] {
+    background: rgba(139, 92, 246, 0.45);
+  }
 }
 
 /* Syntax highlighter classes */
@@ -289,20 +298,7 @@ html.light .prism-aura {
   font-weight: 500;
 }
 
-/* Pane drag resize handle */
-.pane-resize-handle {
-  width: 4px;
-  cursor: col-resize;
-  background: transparent;
-  transition: background-color 140ms ease;
-  flex-shrink: 0;
-  position: relative;
-  z-index: 20;
-}
-.pane-resize-handle:hover,
-.pane-resize-handle[data-dragging="true"] {
-  background: rgba(139, 92, 246, 0.45);
-}
+
 
 /* Subtle animations */
 @keyframes prismPulse {

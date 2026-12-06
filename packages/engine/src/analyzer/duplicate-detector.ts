@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type ts from 'typescript';
+import ts from 'typescript';
 import type {
   AssetKind,
   DuplicateMatch,
@@ -15,6 +15,65 @@ import {
   getOrParseSourceFile,
   splitIdentifierTokens,
 } from './repo-dna.js';
+
+function normalizePath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+const DOMAIN_STATUS_LITERALS = new Set([
+  'pending',
+  'active',
+  'inactive',
+  'draft',
+  'done',
+  'open',
+  'closed',
+  'created',
+  'updated',
+  'deleted',
+]);
+
+const GENERIC_HELPER_TOKENS = new Set([
+  'get',
+  'set',
+  'is',
+  'has',
+  'to',
+  'from',
+  'do',
+  'on',
+  'by',
+  'of',
+  'in',
+  'for',
+  'with',
+  'and',
+  'or',
+  'util',
+  'helper',
+  'fn',
+  'func',
+  'handle',
+  'check',
+  'create',
+  'build',
+  'make',
+  'update',
+  'delete',
+  'remove',
+  'add',
+  'list',
+  'item',
+  'items',
+  'data',
+  'value',
+  'values',
+  'result',
+  'input',
+  'output',
+]);
+
+const HTTP_CODE_CONTEXT_RE = /\b(http|status|error|err|code|codes|api|response|auth)\b/i;
 
 const TRIVIAL_LITERALS = new Set([
   '',
@@ -62,11 +121,18 @@ function isDomainSpecificLiteral(raw: string): boolean {
   const trimmed = raw.trim();
   // Multi-word / compound tokens (snake_case, kebab-case, paths, namespaces, spaces)
   if (/[_\-/.:\s]/.test(trimmed) && trimmed.length >= 5) return true;
-  // HTTP status codes (e.g. 401, 403, 404, 409, 429, 500)
-  if (/^[1-5]\d{2}$/.test(trimmed)) return true;
   // Longer non-trivial domain enum words (e.g. CANCELLED, REFUNDED, SHIPPING)
-  if (trimmed.length >= 7) return true;
+  if (!/^-?\d+(?:\.\d+)?$/.test(trimmed) && trimmed.length >= 7) return true;
   return false;
+}
+
+function isNumericLiteralString(raw: string): boolean {
+  return /^-?\d+(?:\.\d+)?$/.test(raw.trim());
+}
+
+function hasHttpOrStatusContext(asset: RepoAsset): boolean {
+  if (HTTP_CODE_CONTEXT_RE.test(asset.name)) return true;
+  return asset.tokens.some((t) => HTTP_CODE_CONTEXT_RE.test(t));
 }
 
 function calibrateDuplicateConfidence(match: DuplicateMatch): number {
@@ -127,18 +193,38 @@ function jaccard(a: Set<string>, b: Set<string>): number {
   return union === 0 ? 0 : intersection / union;
 }
 
-function meaningfulLiterals(values: string[]): Map<string, string> {
+function meaningfulLiterals(values: string[], keepDomainStatusWords = false): Map<string, string> {
   const map = new Map<string, string>();
+  let hasNonTrivial = false;
+  const rescuedStatus: Array<[string, string]> = [];
+
   for (const raw of values) {
     const norm = raw.trim().toLowerCase();
-    if (!norm || TRIVIAL_LITERALS.has(norm)) continue;
+    if (!norm) continue;
+    if (TRIVIAL_LITERALS.has(norm)) {
+      if (keepDomainStatusWords && DOMAIN_STATUS_LITERALS.has(norm)) {
+        rescuedStatus.push([norm, raw]);
+      }
+      continue;
+    }
+    hasNonTrivial = true;
     map.set(norm, raw);
+  }
+
+  // Keep domain status words like `'pending'`/`'draft'` when they appear alongside at least one
+  // non-trivial domain literal (e.g. `{ PENDING: 'PENDING', PAID: 'PAID' }` — S1-C4-13).
+  if (keepDomainStatusWords && hasNonTrivial && rescuedStatus.length > 0) {
+    for (const [norm, raw] of rescuedStatus) {
+      if (!map.has(norm)) {
+        map.set(norm, raw);
+      }
+    }
   }
   return map;
 }
 
 function computeImportPath(fromFile: string, targetFile: string): string {
-  const normTarget = targetFile.replace(/\\/g, '/').replace(/\.ts$/, '');
+  const normTarget = normalizePath(targetFile).replace(/\.ts$/, '');
   const sharedMatch = normTarget.match(/(?:^|\/)src\/app\/shared\/(.+)$/);
   if (sharedMatch?.[1]) {
     return `@shared/${sharedMatch[1]}`;
@@ -147,7 +233,7 @@ function computeImportPath(fromFile: string, targetFile: string): string {
   if (coreMatch?.[1]) {
     return `@core/${coreMatch[1]}`;
   }
-  const fromDir = path.posix.dirname(fromFile.replace(/\\/g, '/'));
+  const fromDir = path.posix.dirname(normalizePath(fromFile));
   let rel = path.posix.relative(fromDir, normTarget);
   if (!rel.startsWith('.')) rel = `./${rel}`;
   return rel;
@@ -165,10 +251,34 @@ function getAddedLineSet(file: ParsedFileDiff): Set<number> {
   return set;
 }
 
-function isAssetTouchedInDiff(asset: RepoAsset, file: ParsedFileDiff, addedLines: Set<number>): boolean {
+function buildAssetEndLineMap(sf: ts.SourceFile): Map<number, number> {
+  const endByStartLine = new Map<number, number>();
+  const record = (node: ts.Node): void => {
+    const startLn = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+    const endLn = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+    const prev = endByStartLine.get(startLn) ?? startLn;
+    if (endLn > prev) endByStartLine.set(startLn, endLn);
+  };
+  for (const stmt of sf.statements) {
+    record(stmt);
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        record(decl);
+      }
+    }
+  }
+  return endByStartLine;
+}
+
+function isAssetTouchedInDiff(
+  asset: RepoAsset,
+  file: ParsedFileDiff,
+  addedLines: Set<number>,
+  assetEndLines?: Map<number, number>,
+): boolean {
   if (file.status === 'added') return true;
-  // Check if asset's declaration line or the following few lines (body) were added
-  for (let ln = asset.line; ln <= asset.line + 6; ln++) {
+  const endLine = assetEndLines?.get(asset.line) ?? asset.line + 6;
+  for (let ln = asset.line; ln <= endLine; ln++) {
     if (addedLines.has(ln)) return true;
   }
   return false;
@@ -230,8 +340,11 @@ function evaluateCandidate(
     existing.literalValues.length >= 2 &&
     (newAsset.kind === 'constant' || newAsset.kind === 'enum' || newAsset.kind === 'type')
   ) {
-    const newVals = meaningfulLiterals(newAsset.literalValues);
-    const existingVals = meaningfulLiterals(existing.literalValues);
+    const isStatusContext =
+      /(status|state|stage|phase|order|payment)/i.test(newAsset.name) ||
+      /(status|state|stage|phase|order|payment)/i.test(existing.name);
+    const newVals = meaningfulLiterals(newAsset.literalValues, isStatusContext);
+    const existingVals = meaningfulLiterals(existing.literalValues, isStatusContext);
     if (newVals.size >= 2 && existingVals.size >= 2) {
       const overlap: string[] = [];
       for (const [normVal, rawVal] of newVals.entries()) {
@@ -239,26 +352,63 @@ function evaluateCandidate(
           overlap.push(rawVal);
         }
       }
-      const coverageOfNew = overlap.length / newVals.size;
-      const minCoverage = overlap.length / Math.min(newVals.size, existingVals.size);
-      const overlapRatio = Math.max(coverageOfNew, minCoverage);
-      const hasStrongThreePlus = overlap.length >= 3 && overlapRatio >= 0.5;
-      const hasDomainSpecificTwo =
-        overlap.length >= 2 &&
-        overlapRatio >= 0.75 &&
-        overlap.some((v) => isDomainSpecificLiteral(v));
-      if (hasStrongThreePlus || hasDomainSpecificTwo) {
-        const similarity = Number(Math.min(0.99, overlapRatio).toFixed(2));
-        return {
-          newSymbol: newAsset.name,
-          newKind: newAsset.kind,
-          newFilePath: newAsset.filePath,
-          newLine: newAsset.line,
-          matchType: 'value-overlap',
-          similarity,
-          overlappingValues: overlap,
-          existingAsset: existing,
-        };
+      if (overlap.length >= 2) {
+        const unionSize = newVals.size + existingVals.size - overlap.length;
+        const jaccardRatio = unionSize > 0 ? overlap.length / unionSize : 0;
+        const coverageOfNew = overlap.length / newVals.size;
+        const coverageOfExisting = overlap.length / existingVals.size;
+        const sizeRatio =
+          Math.max(newVals.size, existingVals.size) / Math.min(newVals.size, existingVals.size);
+
+        // Guard (S1-C4-15): numeric-only arrays/objects (e.g. [10, 20, 50, 100] or [300, 400])
+        // must NOT match unrelated numeric constants unless they share HTTP/status context or key overlap!
+        const allNumericOverlap = overlap.every((v) => isNumericLiteralString(v));
+        const sharedKeyTokens = newAsset.tokens.filter((t) =>
+          existing.tokens.some((et) => et.toLowerCase() === t.toLowerCase()),
+        );
+        const numericContextOk =
+          !allNumericOverlap ||
+          (hasHttpOrStatusContext(newAsset) && hasHttpOrStatusContext(existing)) ||
+          sharedKeyTokens.length >= 2;
+
+        // Guard (S2-C4-NEW-06): require symmetric Jaccard + coverageOfNew + reasonable size ratio
+        // so a 20-element array (CANVAS_DIMS) NEVER matches a 2-element array (AUTH_CODES) at 99%!
+        const hasStrongThreePlus =
+          overlap.length >= 3 &&
+          numericContextOk &&
+          coverageOfNew >= 0.5 &&
+          jaccardRatio >= 0.45 &&
+          sizeRatio <= 3.0;
+        const hasDomainSpecificTwo =
+          overlap.length >= 2 &&
+          numericContextOk &&
+          coverageOfNew >= 0.65 &&
+          jaccardRatio >= 0.4 &&
+          sizeRatio <= 2.5 &&
+          (overlap.some((v) => isDomainSpecificLiteral(v)) ||
+            (isStatusContext && overlap.length >= 2 && coverageOfNew >= 0.8) ||
+            (allNumericOverlap &&
+              hasHttpOrStatusContext(newAsset) &&
+              hasHttpOrStatusContext(existing) &&
+              overlap.every((v) => /^[1-5]\d{2}$/.test(v.trim()))));
+
+        if (hasStrongThreePlus || hasDomainSpecificTwo) {
+          const symmetricSim = Math.max(
+            jaccardRatio,
+            (coverageOfNew + coverageOfExisting) / 2,
+          );
+          const similarity = Number(Math.min(0.99, symmetricSim).toFixed(2));
+          return {
+            newSymbol: newAsset.name,
+            newKind: newAsset.kind,
+            newFilePath: newAsset.filePath,
+            newLine: newAsset.line,
+            matchType: 'value-overlap',
+            similarity,
+            overlappingValues: overlap,
+            existingAsset: existing,
+          };
+        }
       }
     }
   }
@@ -301,13 +451,26 @@ function evaluateCandidate(
     const newNameTokens = new Set(splitIdentifierTokens(newAsset.name));
     const existingNameTokens = new Set(splitIdentifierTokens(existing.name));
     const nameTokenSim = jaccard(newNameTokens, existingNameTokens);
+    const sharedNameTokens = Array.from(newNameTokens).filter((t) => existingNameTokens.has(t));
+    // Dice coefficient on helper/pipe names catches `formatVndPrice` vs `formatCurrencyVnd` (S1-C4-13)
+    const nameDiceSim =
+      newNameTokens.size > 0 && existingNameTokens.size > 0
+        ? (2 * sharedNameTokens.length) / (newNameTokens.size + existingNameTokens.size)
+        : 0;
+    const hasSpecificHelperToken = sharedNameTokens.some((t) => !GENERIC_HELPER_TOKENS.has(t));
 
     const allNewTokens = new Set(newAsset.tokens.map((t) => t.toLowerCase()));
     const allExistingTokens = new Set(existing.tokens.map((t) => t.toLowerCase()));
     const fullTokenSim = jaccard(allNewTokens, allExistingTokens);
 
     const trigramSim = jaccard(trigrams(newAsset.name), trigrams(existing.name));
-    const bestSim = Math.max(nameTokenSim, fullTokenSim, trigramSim);
+    const helperTokenBoost =
+      (newAsset.kind === 'helper' || newAsset.kind === 'pipe') &&
+      sharedNameTokens.length >= 2 &&
+      hasSpecificHelperToken
+        ? nameDiceSim
+        : 0;
+    const bestSim = Math.max(nameTokenSim, fullTokenSim, trigramSim, helperTokenBoost);
 
     const sharedTokens = Array.from(allNewTokens).filter((t) => allExistingTokens.has(t));
     if (bestSim >= 0.65 && (sharedTokens.length >= 2 || trigramSim >= 0.7)) {
@@ -432,7 +595,7 @@ function buildDnaAssetIndexes(dnaAssets: RepoAsset[]): DnaAssetIndexes {
       asset.literalValues.length >= 2 &&
       (asset.kind === 'constant' || asset.kind === 'enum' || asset.kind === 'type')
     ) {
-      for (const normVal of meaningfulLiterals(asset.literalValues).keys()) {
+      for (const normVal of meaningfulLiterals(asset.literalValues, true).keys()) {
         addToIndex(byLiteralValue, normVal, i);
       }
     }
@@ -480,7 +643,7 @@ function collectCandidateIndices(
     newAsset.literalValues.length >= 2 &&
     (newAsset.kind === 'constant' || newAsset.kind === 'enum' || newAsset.kind === 'type')
   ) {
-    for (const normVal of meaningfulLiterals(newAsset.literalValues).keys()) {
+    for (const normVal of meaningfulLiterals(newAsset.literalValues, true).keys()) {
       addList(indexes.byLiteralValue.get(normVal));
     }
   }
@@ -534,11 +697,18 @@ export function detectDuplicateAssets(
     filesByPath.set(f.path.replace(/\\/g, '/').replace(/^\.\//, ''), f);
   }
 
-  // Consider existing assets in RepoDNA (exclude files newly added in this same PR)
-  const addedPathsInPr = new Set(
-    files.filter((f) => f.status === 'added').map((f) => f.path),
-  );
-  const dnaAssets = dna.assets.filter((a) => !addedPathsInPr.has(a.filePath));
+  // Exclude added, deleted, and renamed (both oldPath & newPath) files from RepoDNA
+  // so moving/refactoring/renaming a constant NEVER self-flags as 100% duplicate (S2-C4-NEW-07).
+  const excludedDnaPaths = new Set<string>();
+  for (const f of files) {
+    if (f.status === 'added' || f.status === 'deleted' || f.status === 'renamed') {
+      excludedDnaPaths.add(normalizePath(f.path));
+    }
+    if (f.status === 'renamed' && f.oldPath) {
+      excludedDnaPaths.add(normalizePath(f.oldPath));
+    }
+  }
+  const dnaAssets = dna.assets.filter((a) => !excludedDnaPaths.has(normalizePath(a.filePath)));
   if (dnaAssets.length === 0) {
     return { matches, findings };
   }
@@ -547,20 +717,26 @@ export function detectDuplicateAssets(
 
   for (const file of files) {
     if (file.status === 'deleted' || file.isNoise || file.isBinary) continue;
-    if (!file.path.endsWith('.ts') || file.path.endsWith('.spec.ts') || file.path.endsWith('.test.ts')) {
+    const normFilePath = normalizePath(file.path);
+    if (
+      !normFilePath.endsWith('.ts') ||
+      normFilePath.endsWith('.spec.ts') ||
+      normFilePath.endsWith('.test.ts')
+    ) {
       continue;
     }
     if (!file.newContent) continue;
 
     const addedLines = getAddedLineSet(file);
-    const sf = getOrParseSourceFile(file.path, file.newContent, sourceFileCache);
-    const prAssets = extractAssetsFromSource(file.path, file.newContent, sf).filter((a) =>
-      isAssetTouchedInDiff(a, file, addedLines),
-    );
+    const sf = getOrParseSourceFile(normFilePath, file.newContent, sourceFileCache);
+    const assetEndLines = buildAssetEndLineMap(sf);
+    const prAssets = extractAssetsFromSource(normFilePath, file.newContent, sf, {
+      includeTopLevelLocals: true,
+    }).filter((a) => isAssetTouchedInDiff(a, file, addedLines, assetEndLines));
     if (prAssets.length === 0) continue;
 
     const contentLines = file.newContent.split('\n');
-    const unitId = unitByFile.get(file.path) ?? file.path;
+    const unitId = unitByFile.get(file.path) ?? unitByFile.get(normFilePath) ?? normFilePath;
 
     for (const newAsset of prAssets) {
       // Skip Angular components/services/directives unless exact duplicate in shared location
@@ -577,7 +753,7 @@ export function detectDuplicateAssets(
 
       for (const idx of candidateIndices) {
         const existing = dnaAssets[idx];
-        if (existing.filePath === file.path) continue;
+        if (normalizePath(existing.filePath) === normFilePath) continue;
         // Skip comparing shared-to-shared unless exact same symbol name in another file
         const candidate = evaluateCandidate(newAsset, existing);
         if (!candidate) continue;
@@ -608,7 +784,7 @@ export function detectDuplicateAssets(
         const dupRule = ruleById.get(dupRuleId);
         if (dupRule) {
           if (!dupRule.enabled) continue;
-          if (!matchesRuleGlobs(file.path, dupRule.globs ?? [], dupRule.excludeGlobs)) continue;
+          if (!matchesRuleGlobs(normFilePath, dupRule.globs ?? [], dupRule.excludeGlobs)) continue;
         }
         matches.push(bestMatch);
         findings.push(buildDuplicateFinding(bestMatch, runId, unitId, contentLines, dupRule));
@@ -616,5 +792,12 @@ export function detectDuplicateAssets(
     }
   }
 
-  return { matches, findings: stripInlineIgnoredFindings(findings, filesByPath) };
+  const keptFindings = stripInlineIgnoredFindings(findings, filesByPath);
+  const keptMatches =
+    keptFindings.length === findings.length
+      ? matches
+      : keptFindings
+          .map((f) => f.duplicateMatch)
+          .filter((m): m is DuplicateMatch => Boolean(m));
+  return { matches: keptMatches, findings: keptFindings };
 }

@@ -23,6 +23,7 @@ type AnchorKind =
   | 'data-test'
   | 'id'
   | 'aria-label'
+  | 'placeholder'
   | 'class'
   | 'visible-text';
 
@@ -134,8 +135,71 @@ const GENERIC_CSS_TOKENS = new Set([
 const UTILITY_CLASS_RE =
   /^(?:[mp][xytrbl]?|gap|space-[xy]|w|h|min-[wh]|max-[wh]|text|font|leading|tracking|bg|border|rounded|shadow|opacity|z|inset|top|right|bottom|left|col-span|row-span|grid-cols|items|justify|self|place|overflow|cursor|select|transition|duration|ease|scale|rotate|translate|ring|outline|fill|stroke|sr-only)-?[a-z0-9/[\].%]*$/i;
 
+const PRIORITY_TEST_DIRS = new Set([
+  'e2e',
+  'tests',
+  'test',
+  'playwright',
+  'cypress',
+  '__tests__',
+  'spec',
+  'specs',
+]);
+
+const SELECTOR_CALL_CONTEXT_RE =
+  /(?:\b(?:locator|querySelector|querySelectorAll|By\.css|get|find|closest|matches|\$\$?)\s*\(|\b(?:selector|css)\s*:)/;
+
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function escapeJsString(value: string, quote: string): string {
+  let out = value.replace(/\\/g, '\\\\').replace(/\r?\n/g, ' ');
+  if (quote === "'") {
+    out = out.replace(/'/g, "\\'");
+  } else if (quote === '"') {
+    out = out.replace(/"/g, '\\"');
+  } else if (quote === '`') {
+    out = out.replace(/`/g, '\\`').replace(/\$\{/g, '\\${');
+  }
+  return out;
+}
+
+function escapeRegexBody(value: string): string {
+  return escapeRegex(value).replace(/\//g, '\\/');
+}
+
+function globToRegExp(glob: string): RegExp {
+  const normalized = glob.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  let regexStr = '^';
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i];
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          regexStr += '(?:.*/)?';
+          i += 3;
+          continue;
+        }
+        regexStr += '.*';
+        i += 2;
+        continue;
+      }
+      regexStr += '[^/]*';
+      i++;
+      continue;
+    }
+    if (ch === '?') {
+      regexStr += '[^/]';
+      i++;
+      continue;
+    }
+    regexStr += escapeRegex(ch);
+    i++;
+  }
+  regexStr += '$';
+  return new RegExp(regexStr, 'i');
 }
 
 function toPosixPath(p: string): string {
@@ -255,10 +319,11 @@ function extractAnchorsFromLine(
   hunkIndex: number,
   lineIndexInHunk: number,
   lineNumber: number,
+  fallbackTagName?: string,
 ): ExtractedAnchor[] {
   const anchors: ExtractedAnchor[] = [];
   const seen = new Set<string>();
-  const tagName = extractLeadingTagName(line);
+  const tagName = extractLeadingTagName(line) ?? fallbackTagName;
 
   const pushAnchor = (
     kind: AnchorKind,
@@ -324,6 +389,21 @@ function extractAnchorsFromLine(
       const val = m[1] ?? m[2] ?? '';
       if (val.trim().length >= 2) {
         pushAnchor('aria-label', val, { attrName: 'aria-label' });
+      }
+    }
+  }
+
+  // 3b. placeholder="..."
+  const placeholderPatterns = [
+    /(?<![\w-])placeholder\s*=\s*(?:"([^"]+)"|'([^']+)')/g,
+    /\[\s*(?:attr\.)?placeholder\s*\]\s*=\s*(?:"'([^']+)'"|'"([^"]+)"')/g,
+  ];
+  for (const re of placeholderPatterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line)) !== null) {
+      const val = m[1] ?? m[2] ?? '';
+      if (val.trim().length >= 2) {
+        pushAnchor('placeholder', val, { attrName: 'placeholder' });
       }
     }
   }
@@ -401,9 +481,15 @@ function stillExistsInNewFileContent(anchor: ExtractedAnchor, newContent: string
       );
       return re.test(newContent);
     }
+    case 'placeholder': {
+      const re = new RegExp(
+        `(?:(?<![\\w-])placeholder\\s*=\\s*["']${escaped}["']|\\[\\s*(?:attr\\.)?placeholder\\s*\\]\\s*=\\s*(?:"'${escaped}'"|'"${escaped}"'))`,
+      );
+      return re.test(newContent);
+    }
     case 'class': {
       const re = new RegExp(
-        `(?:(?:class|className)\\s*=\\s*["'][^"']*\\b${escaped}\\b[^"']*["']|\\[\\s*class\\.${escaped}\\s*\\])`,
+        `(?:(?:class|className)\\s*=\\s*["'][^"']*(?<![\\w-])${escaped}(?![\\w-])[^"']*["']|\\[\\s*class\\.${escaped}\\s*\\])`,
       );
       return re.test(newContent);
     }
@@ -432,7 +518,7 @@ function inferStrategyAndConfidence(
     return { strategy, confidence: roundConfidence(clamp(raw, 0.80, 0.99)) };
   }
 
-  if (newAnchor.kind === 'aria-label') {
+  if (newAnchor.kind === 'aria-label' || newAnchor.kind === 'placeholder') {
     const raw = 0.74 + lexSim * 0.14 + blockBonus + tagBonus;
     return { strategy: 'aria-role', confidence: roundConfidence(clamp(raw, 0.75, 0.95)) };
   }
@@ -469,6 +555,127 @@ function isTemplateOrUiFile(file: ParsedFileDiff): boolean {
   return false;
 }
 
+const MULTILINE_TEXT_TAGS = new Set([
+  'button',
+  'a',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'label',
+  'th',
+  'summary',
+  'mat-button',
+  'p-button',
+]);
+
+/**
+ * Walks one side ('old' = context+del, 'new' = context+add) of a diff hunk so
+ * multiline HTML opening tags propagate their `tagName` to attributes on subsequent
+ * lines and multiline button/heading text nodes are extracted accurately.
+ */
+function extractAnchorsFromHunkSide(
+  hunk: DiffHunk,
+  hunkIndex: number,
+  filePath: string,
+  side: 'old' | 'new',
+): ExtractedAnchor[] {
+  const anchors: ExtractedAnchor[] = [];
+  const targetType = side === 'old' ? 'del' : 'add';
+
+  let openOpeningTag: string | undefined;
+  let enclosingTextTag: string | undefined;
+
+  hunk.lines.forEach((line, lineIndexInHunk) => {
+    if (line.type !== 'context' && line.type !== targetType) return;
+
+    const text = line.content;
+    const trimmed = text.trim();
+
+    if (line.type === targetType) {
+      const lineNum =
+        side === 'old'
+          ? (line.oldLineNumber ?? hunk.oldStart)
+          : (line.newLineNumber ?? hunk.newStart);
+
+      const lineAnchors = extractAnchorsFromLine(
+        text,
+        filePath,
+        hunkIndex,
+        lineIndexInHunk,
+        lineNum,
+        openOpeningTag,
+      );
+      anchors.push(...lineAnchors);
+
+      // Multiline visible text line inside an already-opened <button>/<h1>/<a>/<label>
+      if (
+        enclosingTextTag &&
+        !trimmed.includes('<') &&
+        !trimmed.includes('>') &&
+        !isDynamicExpression(trimmed)
+      ) {
+        const cleanText = trimmed.replace(/\s+/g, ' ');
+        if (
+          cleanText.length >= 2 &&
+          cleanText.length <= 64 &&
+          /[a-zA-Z\u00C0-\u024F\u1E00-\u1EFF]/.test(cleanText)
+        ) {
+          anchors.push({
+            kind: 'visible-text',
+            value: cleanText,
+            tagName: enclosingTextTag,
+            filePath,
+            hunkIndex,
+            lineIndexInHunk,
+            lineNumber: lineNum,
+            rawLine: text,
+          });
+        }
+      }
+    }
+
+    // Update multiline tag state for subsequent lines
+    const openMatch = text.match(/<\s*([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*$/);
+    if (openMatch) {
+      openOpeningTag = openMatch[1].toLowerCase();
+    } else if (openOpeningTag && text.includes('>')) {
+      const completedTag = openOpeningTag;
+      openOpeningTag = undefined;
+      if (
+        MULTILINE_TEXT_TAGS.has(completedTag) &&
+        !text.includes('/>') &&
+        !new RegExp(`</\\s*${completedTag}\\s*>`, 'i').test(text)
+      ) {
+        enclosingTextTag = completedTag;
+      }
+    }
+
+    // Also detect single-line opening tag whose closing tag is on a later line
+    const fullOpenMatch = text.match(/<\s*(button|a|h[1-6]|label|th|summary|mat-button|p-button)\b[^>]*>/gi);
+    if (fullOpenMatch) {
+      const lastOpen = fullOpenMatch[fullOpenMatch.length - 1];
+      const tagMatch = lastOpen.match(/<\s*([a-zA-Z][a-zA-Z0-9-]*)/);
+      const tag = tagMatch?.[1]?.toLowerCase();
+      if (
+        tag &&
+        !lastOpen.endsWith('/>') &&
+        !new RegExp(`</\\s*${tag}\\s*>`, 'i').test(text.slice(text.lastIndexOf(lastOpen)))
+      ) {
+        enclosingTextTag = tag;
+      }
+    }
+
+    if (enclosingTextTag && new RegExp(`</\\s*${enclosingTextTag}\\s*>`, 'i').test(text)) {
+      enclosingTextTag = undefined;
+    }
+  });
+
+  return anchors;
+}
+
 function extractAnchorRenamesFromPr(run: ReviewRun): AnchorRename[] {
   const renames: AnchorRename[] = [];
   const seenFiles = new Set<string>();
@@ -483,19 +690,8 @@ function extractAnchorRenamesFromPr(run: ReviewRun): AnchorRename[] {
       const addedAnchors: ExtractedAnchor[] = [];
 
       file.hunks.forEach((hunk, hunkIndex) => {
-        hunk.lines.forEach((line, lineIndexInHunk) => {
-          if (line.type === 'del') {
-            const lineNum = line.oldLineNumber ?? hunk.oldStart;
-            deletedAnchors.push(
-              ...extractAnchorsFromLine(line.content, file.path, hunkIndex, lineIndexInHunk, lineNum),
-            );
-          } else if (line.type === 'add') {
-            const lineNum = line.newLineNumber ?? hunk.newStart;
-            addedAnchors.push(
-              ...extractAnchorsFromLine(line.content, file.path, hunkIndex, lineIndexInHunk, lineNum),
-            );
-          }
-        });
+        deletedAnchors.push(...extractAnchorsFromHunkSide(hunk, hunkIndex, file.path, 'old'));
+        addedAnchors.push(...extractAnchorsFromHunkSide(hunk, hunkIndex, file.path, 'new'));
       });
 
       if (deletedAnchors.length === 0 || addedAnchors.length === 0) continue;
@@ -629,20 +825,30 @@ function extractAnchorRenamesFromPr(run: ReviewRun): AnchorRename[] {
 // Step B: Recursive Spec File Discovery (Local Repo + PR Changed Spec Files)
 // ============================================================================
 
-async function walkSpecFiles(repoPath: string, limit: number): Promise<string[]> {
+async function walkSpecFiles(
+  repoPath: string,
+  limit: number,
+  specGlob?: string,
+): Promise<{ paths: string[]; truncated: boolean }> {
   const discovered: string[] = [];
+  let truncated = false;
+  const globRe = specGlob && specGlob.trim().length > 0 ? globToRegExp(specGlob) : null;
 
   let rootReal: string;
   try {
     rootReal = await fs.realpath(repoPath);
     const stat = await fs.stat(rootReal);
-    if (!stat.isDirectory()) return [];
+    if (!stat.isDirectory()) return { paths: [], truncated: false };
   } catch {
-    return [];
+    return { paths: [], truncated: false };
   }
 
   const queue: string[] = [rootReal];
-  while (queue.length > 0 && discovered.length < limit) {
+  while (queue.length > 0) {
+    if (discovered.length >= limit) {
+      truncated = true;
+      break;
+    }
     const currentDir = queue.shift();
     if (!currentDir) break;
 
@@ -653,11 +859,15 @@ async function walkSpecFiles(repoPath: string, limit: number): Promise<string[]>
       continue;
     }
 
-    // Sort deterministically so results are reproducible
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    // Prioritize e2e / tests / playwright directories before regular folders, deterministically sorted
+    entries.sort((a, b) => {
+      const aPrio = a.isDirectory() && PRIORITY_TEST_DIRS.has(a.name.toLowerCase()) ? 0 : 1;
+      const bPrio = b.isDirectory() && PRIORITY_TEST_DIRS.has(b.name.toLowerCase()) ? 0 : 1;
+      if (aPrio !== bPrio) return aPrio - bPrio;
+      return a.name.localeCompare(b.name);
+    });
 
     for (const entry of entries) {
-      if (discovered.length >= limit) break;
       if (entry.isSymbolicLink()) continue;
 
       const fullPath = path.join(currentDir, entry.name);
@@ -670,21 +880,62 @@ async function walkSpecFiles(repoPath: string, limit: number): Promise<string[]>
 
       if (entry.isFile() && SPEC_FILE_RE.test(entry.name)) {
         const rel = toPosixPath(path.relative(rootReal, fullPath));
+        if (globRe && !globRe.test(rel)) continue;
+        if (discovered.length >= limit) {
+          truncated = true;
+          break;
+        }
         discovered.push(rel);
       }
     }
   }
 
-  return discovered;
+  return { paths: discovered, truncated };
 }
 
-async function collectSpecFilesToScan(run: ReviewRun): Promise<SpecFileContent[]> {
+/**
+ * Reusable repo-wide spec file search for runtime self-healing (e.g. Playwright runner)
+ * to locate real 1-based line numbers in `e2e/*.spec.ts` files outside the PR diff.
+ */
+export async function findSpecFileMatchForSelector(
+  repoPath: string,
+  selector: string,
+): Promise<{ specFilePath: string; specLine: number; beforeSpecLine: string } | null> {
+  if (!repoPath || !repoPath.trim() || !selector || !selector.trim()) return null;
+  const { paths } = await walkSpecFiles(repoPath, MAX_SPEC_FILES);
+  for (const relPath of paths) {
+    try {
+      const content = await fs.readFile(path.resolve(repoPath, relPath), 'utf8');
+      if (!content.includes(selector)) continue;
+      const lines = content.split(/\r?\n/);
+      const idx = lines.findIndex((l) => l.includes(selector));
+      if (idx >= 0) {
+        return {
+          specFilePath: relPath,
+          specLine: idx + 1,
+          beforeSpecLine: lines[idx],
+        };
+      }
+    } catch {
+      // Ignore unreadable files
+    }
+  }
+  return null;
+}
+
+async function collectSpecFilesToScan(
+  run: ReviewRun,
+  specGlob?: string,
+): Promise<{ files: SpecFileContent[]; truncated: boolean }> {
   const specMap = new Map<string, SpecFileContent>();
+  let truncated = false;
+  const globRe = specGlob && specGlob.trim().length > 0 ? globToRegExp(specGlob) : null;
 
   // 1. Recursively scan local repository spec/test files
   if (run.repoPath && run.repoPath.trim().length > 0) {
-    const repoSpecPaths = await walkSpecFiles(run.repoPath, MAX_SPEC_FILES);
-    for (const relPath of repoSpecPaths) {
+    const walked = await walkSpecFiles(run.repoPath, MAX_SPEC_FILES, specGlob);
+    truncated = walked.truncated;
+    for (const relPath of walked.paths) {
       try {
         const fullPath = path.resolve(run.repoPath, relPath);
         const content = await fs.readFile(fullPath, 'utf8');
@@ -702,6 +953,7 @@ async function collectSpecFilesToScan(run: ReviewRun): Promise<SpecFileContent[]
       if (file.role !== 'spec' && !SPEC_FILE_RE.test(file.path)) continue;
 
       const normalizedPath = toPosixPath(file.path);
+      if (globRe && !globRe.test(normalizedPath)) continue;
       if (specMap.has(normalizedPath)) continue;
 
       let content: string | undefined;
@@ -721,7 +973,7 @@ async function collectSpecFilesToScan(run: ReviewRun): Promise<SpecFileContent[]
     }
   }
 
-  return Array.from(specMap.values());
+  return { files: Array.from(specMap.values()), truncated };
 }
 
 // ============================================================================
@@ -734,16 +986,20 @@ interface LineSelectorMatch {
   afterSpecLine: string;
 }
 
-function formatCssSelectorForAnchor(anchor: ExtractedAnchor): string {
+function formatCssSelectorForAnchor(anchor: ExtractedAnchor, outerQuote?: string): string {
+  const innerQuote = outerQuote === '"' ? "'" : '"';
+  const safeVal = escapeJsString(anchor.value, innerQuote);
   switch (anchor.kind) {
     case 'data-testid':
     case 'data-cy':
     case 'data-test':
-      return `[${anchor.attrName ?? anchor.kind}="${anchor.value}"]`;
+      return `[${anchor.attrName ?? anchor.kind}=${innerQuote}${safeVal}${innerQuote}]`;
     case 'id':
       return `#${anchor.value}`;
     case 'aria-label':
-      return `[aria-label="${anchor.value}"]`;
+      return `[aria-label=${innerQuote}${safeVal}${innerQuote}]`;
+    case 'placeholder':
+      return `[placeholder=${innerQuote}${safeVal}${innerQuote}]`;
     case 'class':
       return `.${anchor.value}`;
     case 'visible-text':
@@ -751,11 +1007,47 @@ function formatCssSelectorForAnchor(anchor: ExtractedAnchor): string {
   }
 }
 
+/**
+ * Finds the JS string literal quote character (`'`, `"`, or `` ` ``) enclosing `offset` in `line`,
+ * if any, so CSS attribute replacements never introduce colliding unescaped quotes.
+ */
+function findEnclosingJsQuote(line: string, offset: number): "'" | '"' | '`' | null {
+  let quote: "'" | '"' | '`' | null = null;
+  for (let i = 0; i < offset && i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+    } else if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    }
+  }
+  return quote;
+}
+
+function makeCssSafeForOuterQuote(css: string, outerQuote: string | null): string {
+  if (!outerQuote) return css;
+  if (outerQuote === '"') {
+    return css.replace(/"/g, "'");
+  }
+  if (outerQuote === "'") {
+    return css.replace(/'/g, "\\'");
+  }
+  if (outerQuote === '`') {
+    return css.replace(/`/g, '\\`').replace(/\$\{/g, '\\${');
+  }
+  return css;
+}
+
 function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorMatch | null {
   const { oldAnchor, newAnchor } = rename;
   const oldEsc = escapeRegex(oldAnchor.value);
   const newVal = newAnchor.value;
   const newCss = formatCssSelectorForAnchor(newAnchor);
+  const isTestingLibrary = /\b(?:screen|within\([^)]*\))\./.test(line);
 
   // 1. data-testid / data-cy / data-test references
   if (isTestIdKind(oldAnchor.kind)) {
@@ -764,29 +1056,35 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
 
     // 1a. getByTestId('old') / findByTestId('old') / queryByTestId('old')
     const getByTestIdRe = new RegExp(
-      `\\b((?:get|find|query)(?:All)?ByTestId)\\(\\s*(['"\`])${oldEsc}\\2\\s*\\)`,
+      `\\b((?:get|find|query)(?:All)?)ByTestId\\(\\s*(['"\`])${oldEsc}\\2\\s*\\)`,
       'g',
     );
     if (getByTestIdRe.test(line)) {
       let healedSelector: string;
       let afterSpecLine: string;
-      if (isTestIdKind(newAnchor.kind)) {
-        healedSelector = `getByTestId('${newVal}')`;
+      if (newAnchor.kind === 'data-testid') {
+        healedSelector = `getByTestId('${escapeJsString(newVal, "'")}')`;
         afterSpecLine = line.replace(
           getByTestIdRe,
-          (_m, fnName: string, quote: string) => `${fnName}(${quote}${newVal}${quote})`,
+          (_m, prefix: string, quote: string) =>
+            `${prefix}ByTestId(${quote}${escapeJsString(newVal, quote)}${quote})`,
         );
       } else if (newAnchor.kind === 'aria-label') {
-        healedSelector = `getByLabel('${newVal}')`;
+        const labelSuffix = isTestingLibrary ? 'ByLabelText' : 'ByLabel';
+        healedSelector = `${isTestingLibrary ? 'getByLabelText' : 'getByLabel'}('${escapeJsString(newVal, "'")}')`;
         afterSpecLine = line.replace(
           getByTestIdRe,
-          (_m, _fnName: string, quote: string) => `getByLabel(${quote}${newVal}${quote})`,
+          (_m, prefix: string, quote: string) =>
+            `${prefix}${labelSuffix}(${quote}${escapeJsString(newVal, quote)}${quote})`,
         );
       } else {
-        healedSelector = `locator('${newCss}')`;
+        // data-cy / data-test / id / class: Playwright getByTestId only matches data-testid
+        if (isTestingLibrary) return null;
+        const cssForSingle = formatCssSelectorForAnchor(newAnchor, "'");
+        healedSelector = `locator('${escapeJsString(cssForSingle, "'")}')`;
         afterSpecLine = line.replace(
           getByTestIdRe,
-          () => `locator('${newCss.replace(/'/g, "\\'")}')`,
+          () => `locator('${escapeJsString(cssForSingle, "'")}')`,
         );
       }
       if (afterSpecLine !== line) {
@@ -804,14 +1102,20 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
       'g',
     );
     if (attrSelectorRe.test(line)) {
-      const afterSpecLine = line.replace(attrSelectorRe, (_m, innerQuote: string) => {
-        if (isTestIdKind(newAnchor.kind)) {
-          const targetAttr = newAnchor.attrName ?? newAnchor.kind;
-          const q = innerQuote || '"';
-          return `[${targetAttr}=${q}${newVal}${q}]`;
-        }
-        return newCss;
-      });
+      const afterSpecLine = line.replace(
+        attrSelectorRe,
+        (_m, innerQuote: string, offset: number) => {
+          const outerQuote = findEnclosingJsQuote(line, offset);
+          if (isTestIdKind(newAnchor.kind)) {
+            const targetAttr = newAnchor.attrName ?? newAnchor.kind;
+            const q = innerQuote || (outerQuote === '"' ? "'" : '"');
+            const safeVal = escapeJsString(newVal, q);
+            const rawAttr = `[${targetAttr}=${q}${safeVal}${q}]`;
+            return makeCssSafeForOuterQuote(rawAttr, outerQuote);
+          }
+          return formatCssSelectorForAnchor(newAnchor, outerQuote ?? undefined);
+        },
+      );
       if (afterSpecLine !== line) {
         return {
           originalSelector: `[${oldAttr}="${oldAnchor.value}"]`,
@@ -831,7 +1135,7 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
     if (getByIdRe.test(line) && newAnchor.kind === 'id') {
       const afterSpecLine = line.replace(
         getByIdRe,
-        (_m, quote: string) => `getElementById(${quote}${newVal}${quote})`,
+        (_m, quote: string) => `getElementById(${quote}${escapeJsString(newVal, quote)}${quote})`,
       );
       if (afterSpecLine !== line) {
         return {
@@ -844,9 +1148,17 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
 
     const idAttrRe = new RegExp(`\\[\\s*id\\s*=\\s*(["']?)${oldEsc}\\1\\s*\\]`, 'g');
     if (idAttrRe.test(line)) {
-      const afterSpecLine = line.replace(idAttrRe, (_m, q: string) =>
-        newAnchor.kind === 'id' ? `[id=${q || '"'}${newVal}${q || '"'}]` : newCss,
-      );
+      const afterSpecLine = line.replace(idAttrRe, (_m, q: string, offset: number) => {
+        const outerQuote = findEnclosingJsQuote(line, offset);
+        if (newAnchor.kind === 'id') {
+          const attrQ = q || (outerQuote === '"' ? "'" : '"');
+          return makeCssSafeForOuterQuote(
+            `[id=${attrQ}${escapeJsString(newVal, attrQ)}${attrQ}]`,
+            outerQuote,
+          );
+        }
+        return formatCssSelectorForAnchor(newAnchor, outerQuote ?? undefined);
+      });
       if (afterSpecLine !== line) {
         return {
           originalSelector: `[id="${oldAnchor.value}"]`,
@@ -856,44 +1168,47 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
       }
     }
 
-    // #old-id inside selector calls or quoted CSS strings
-    const hashIdRe = new RegExp(
-      `(['"\`][^'"\`]*?)(?<![\\w-])#${oldEsc}(?![\\w-])([^'"\`]*?\\1)`,
-      'g',
-    );
-    if (hashIdRe.test(line)) {
-      const afterSpecLine = line.replace(
-        hashIdRe,
-        (_m, prefix: string, suffix: string) => `${prefix}${newCss}${suffix}`,
+    // #old-id inside selector calls only (avoid rewriting test names/descriptions)
+    if (SELECTOR_CALL_CONTEXT_RE.test(line) && !/^\s*import\s+/.test(line) && !/\brequire\s*\(/.test(line)) {
+      const hashIdRe = new RegExp(
+        `(['"\`][^'"\`]*?)(?<![\\w-])#${oldEsc}(?![\\w-])([^'"\`]*?\\1)`,
+        'g',
       );
-      if (afterSpecLine !== line) {
-        return {
-          originalSelector: `#${oldAnchor.value}`,
-          healedSelector: newCss,
-          afterSpecLine,
-        };
+      if (hashIdRe.test(line)) {
+        const afterSpecLine = line.replace(
+          hashIdRe,
+          (_m, prefix: string, suffix: string) => {
+            const outerQuote = prefix[0];
+            const safeReplacement = formatCssSelectorForAnchor(newAnchor, outerQuote);
+            return `${prefix}${safeReplacement}${suffix}`;
+          },
+        );
+        if (afterSpecLine !== line) {
+          return {
+            originalSelector: `#${oldAnchor.value}`,
+            healedSelector: newCss,
+            afterSpecLine,
+          };
+        }
       }
     }
   }
 
   // 3. CSS class references: .old-class inside locator/querySelector/By.css/cy.get/$ or toHaveClass/classList
   if (oldAnchor.kind === 'class') {
-    const dotClassRe = new RegExp(
-      `(['"\`][^'"\`]*?)(?<![\\w-])\\.${oldEsc}(?![\\w-])([^'"\`]*?\\1)`,
-      'g',
-    );
-    if (dotClassRe.test(line)) {
-      // Avoid rewriting file paths/imports (e.g. './foo.old-class.ts' or import statements)
-      if (!/^\s*import\s+/.test(line) && !/\brequire\s*\(/.test(line)) {
-        const afterSpecLine = line.replace(dotClassRe, (full, prefix: string, suffix: string) => {
-          // Ensure outer quote doesn't collide with quotes inside newCss (e.g. [data-testid="..."])
+    if (
+      SELECTOR_CALL_CONTEXT_RE.test(line) &&
+      !/^\s*import\s+/.test(line) &&
+      !/\brequire\s*\(/.test(line)
+    ) {
+      const dotClassRe = new RegExp(
+        `(['"\`][^'"\`]*?)(?<![\\w-])\\.${oldEsc}(?![\\w-])([^'"\`]*?\\1)`,
+        'g',
+      );
+      if (dotClassRe.test(line)) {
+        const afterSpecLine = line.replace(dotClassRe, (_full, prefix: string, suffix: string) => {
           const outerQuote = prefix[0];
-          let safeReplacement = newCss;
-          if (outerQuote === '"' && safeReplacement.includes('"')) {
-            safeReplacement = safeReplacement.replace(/"/g, "'");
-          } else if (outerQuote === "'" && safeReplacement.includes("'")) {
-            safeReplacement = safeReplacement.replace(/'/g, '"');
-          }
+          const safeReplacement = formatCssSelectorForAnchor(newAnchor, outerQuote);
           return `${prefix}${safeReplacement}${suffix}`;
         });
         if (afterSpecLine !== line) {
@@ -914,7 +1229,8 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
       if (classMethodRe.test(line)) {
         const afterSpecLine = line.replace(
           classMethodRe,
-          (_m, method: string, quote: string) => `${method}(${quote}${newVal}${quote})`,
+          (_m, method: string, quote: string) =>
+            `${method}(${quote}${escapeJsString(newVal, quote)}${quote})`,
         );
         if (afterSpecLine !== line) {
           return {
@@ -927,41 +1243,86 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
     }
   }
 
-  // 4. aria-label references: getByLabel('old'), getByRole(..., { name: 'old' }), [aria-label="old"]
+  // 4. aria-label references: getByLabel('old'), getByRole(..., { name: 'old' | /old/i }), [aria-label="old"]
   if (oldAnchor.kind === 'aria-label') {
     const getByLabelRe = new RegExp(
-      `\\b((?:get|find|query)(?:All)?ByLabel(?:Text)?)\\(\\s*(['"\`])${oldEsc}\\2`,
+      `\\b((?:get|find|query)(?:All)?)(ByLabel(?:Text)?)\\(\\s*(['"\`])${oldEsc}\\3(\\s*\\))`,
       'g',
     );
     if (getByLabelRe.test(line)) {
-      const afterSpecLine = line.replace(
-        getByLabelRe,
-        (_m, fnName: string, quote: string) => `${fnName}(${quote}${newVal}${quote}`,
-      );
+      let healedSelector: string;
+      let afterSpecLine: string;
+      if (newAnchor.kind === 'aria-label') {
+        healedSelector = `${isTestingLibrary ? 'getByLabelText' : 'getByLabel'}('${escapeJsString(newVal, "'")}')`;
+        afterSpecLine = line.replace(
+          getByLabelRe,
+          (_m, prefix: string, suffix: string, quote: string, closeParen: string) =>
+            `${prefix}${suffix}(${quote}${escapeJsString(newVal, quote)}${quote}${closeParen}`,
+        );
+      } else if (newAnchor.kind === 'data-testid') {
+        // Never put a data-testid inside getByLabel! Switch cleanly to *ByTestId(...)
+        healedSelector = `getByTestId('${escapeJsString(newVal, "'")}')`;
+        afterSpecLine = line.replace(
+          getByLabelRe,
+          (_m, prefix: string, _suffix: string, quote: string, closeParen: string) =>
+            `${prefix}ByTestId(${quote}${escapeJsString(newVal, quote)}${quote}${closeParen}`,
+        );
+      } else {
+        if (isTestingLibrary) return null;
+        const cssForSingle = formatCssSelectorForAnchor(newAnchor, "'");
+        healedSelector = `locator('${escapeJsString(cssForSingle, "'")}')`;
+        afterSpecLine = line.replace(
+          getByLabelRe,
+          () => `locator('${escapeJsString(cssForSingle, "'")}')`,
+        );
+      }
       if (afterSpecLine !== line) {
         return {
           originalSelector: `getByLabel('${oldAnchor.value}')`,
-          healedSelector: `getByLabel('${newVal}')`,
+          healedSelector,
           afterSpecLine,
         };
       }
     }
 
-    const roleNameRe = new RegExp(
-      `\\b((?:get|find|query)(?:All)?ByRole\\([^)]*\\bname\\s*:\\s*)(['"\`])${oldEsc}\\2`,
-      'g',
-    );
-    if (roleNameRe.test(line)) {
-      const afterSpecLine = line.replace(
-        roleNameRe,
-        (_m, prefix: string, quote: string) => `${prefix}${quote}${newVal}${quote}`,
+    // Only keep getByRole(..., { name: ... }) when the replacement is an accessible name (aria-label / visible-text)
+    if (newAnchor.kind === 'aria-label' || newAnchor.kind === 'visible-text') {
+      const roleNameStrRe = new RegExp(
+        `\\b((?:get|find|query)(?:All)?ByRole\\([^)]*\\bname\\s*:\\s*)(['"\`])${oldEsc}\\2`,
+        'g',
       );
-      if (afterSpecLine !== line) {
-        return {
-          originalSelector: `getByRole(..., { name: '${oldAnchor.value}' })`,
-          healedSelector: `getByRole(..., { name: '${newVal}' })`,
-          afterSpecLine,
-        };
+      if (roleNameStrRe.test(line)) {
+        const afterSpecLine = line.replace(
+          roleNameStrRe,
+          (_m, prefix: string, quote: string) =>
+            `${prefix}${quote}${escapeJsString(newVal, quote)}${quote}`,
+        );
+        if (afterSpecLine !== line) {
+          return {
+            originalSelector: `getByRole(..., { name: '${oldAnchor.value}' })`,
+            healedSelector: `getByRole(..., { name: '${escapeJsString(newVal, "'")}' })`,
+            afterSpecLine,
+          };
+        }
+      }
+
+      const roleNameRegexRe = new RegExp(
+        `\\b((?:get|find|query)(?:All)?ByRole\\([^)]*\\bname\\s*:\\s*)\\/(\\^?)${oldEsc}(\\$?)\\/([gimsuy]*)`,
+        'g',
+      );
+      if (roleNameRegexRe.test(line)) {
+        const afterSpecLine = line.replace(
+          roleNameRegexRe,
+          (_m, prefix: string, caret: string, dollar: string, flags: string) =>
+            `${prefix}/${caret}${escapeRegexBody(newVal)}${dollar}/${flags}`,
+        );
+        if (afterSpecLine !== line) {
+          return {
+            originalSelector: `getByRole(..., { name: /${oldAnchor.value}/ })`,
+            healedSelector: `getByRole(..., { name: /${escapeRegexBody(newVal)}/ })`,
+            afterSpecLine,
+          };
+        }
       }
     }
 
@@ -970,11 +1331,17 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
       'g',
     );
     if (ariaAttrRe.test(line)) {
-      const afterSpecLine = line.replace(ariaAttrRe, (_m, q: string) =>
-        newAnchor.kind === 'aria-label'
-          ? `[aria-label=${q || '"'}${newVal}${q || '"'}]`
-          : newCss,
-      );
+      const afterSpecLine = line.replace(ariaAttrRe, (_m, q: string, offset: number) => {
+        const outerQuote = findEnclosingJsQuote(line, offset);
+        if (newAnchor.kind === 'aria-label') {
+          const attrQ = q || (outerQuote === '"' ? "'" : '"');
+          return makeCssSafeForOuterQuote(
+            `[aria-label=${attrQ}${escapeJsString(newVal, attrQ)}${attrQ}]`,
+            outerQuote,
+          );
+        }
+        return formatCssSelectorForAnchor(newAnchor, outerQuote ?? undefined);
+      });
       if (afterSpecLine !== line) {
         return {
           originalSelector: `[aria-label="${oldAnchor.value}"]`,
@@ -985,21 +1352,88 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
     }
   }
 
-  // 5. visible-text references: getByRole(..., { name: 'old' }), getByText('old'), contains('old'), text=old
-  if (oldAnchor.kind === 'visible-text') {
-    const roleNameRe = new RegExp(
+  // 4b. placeholder references: getByPlaceholder('old'), [placeholder="old"]
+  if (oldAnchor.kind === 'placeholder') {
+    const getByPlaceholderRe = new RegExp(
+      `\\b((?:get|find|query)(?:All)?ByPlaceholder(?:Text)?)\\(\\s*(['"\`])${oldEsc}\\2`,
+      'g',
+    );
+    if (getByPlaceholderRe.test(line) && newAnchor.kind === 'placeholder') {
+      const afterSpecLine = line.replace(
+        getByPlaceholderRe,
+        (_m, fnName: string, quote: string) =>
+          `${fnName}(${quote}${escapeJsString(newVal, quote)}${quote}`,
+      );
+      if (afterSpecLine !== line) {
+        return {
+          originalSelector: `getByPlaceholder('${oldAnchor.value}')`,
+          healedSelector: `getByPlaceholder('${escapeJsString(newVal, "'")}')`,
+          afterSpecLine,
+        };
+      }
+    }
+
+    const placeholderAttrRe = new RegExp(
+      `\\[\\s*placeholder\\s*=\\s*(["']?)${oldEsc}\\1\\s*\\]`,
+      'g',
+    );
+    if (placeholderAttrRe.test(line)) {
+      const afterSpecLine = line.replace(placeholderAttrRe, (_m, q: string, offset: number) => {
+        const outerQuote = findEnclosingJsQuote(line, offset);
+        if (newAnchor.kind === 'placeholder') {
+          const attrQ = q || (outerQuote === '"' ? "'" : '"');
+          return makeCssSafeForOuterQuote(
+            `[placeholder=${attrQ}${escapeJsString(newVal, attrQ)}${attrQ}]`,
+            outerQuote,
+          );
+        }
+        return formatCssSelectorForAnchor(newAnchor, outerQuote ?? undefined);
+      });
+      if (afterSpecLine !== line) {
+        return {
+          originalSelector: `[placeholder="${oldAnchor.value}"]`,
+          healedSelector: newCss,
+          afterSpecLine,
+        };
+      }
+    }
+  }
+
+  // 5. visible-text references: getByRole(..., { name: 'old' | /old/i }), getByText('old' | /old/i), :has-text("old"), { hasText: 'old' }, text=old
+  if (oldAnchor.kind === 'visible-text' && (newAnchor.kind === 'visible-text' || newAnchor.kind === 'aria-label')) {
+    const roleNameStrRe = new RegExp(
       `\\b((?:get|find|query)(?:All)?ByRole\\([^)]*\\bname\\s*:\\s*)(['"\`])${oldEsc}\\2`,
       'g',
     );
-    if (roleNameRe.test(line)) {
+    if (roleNameStrRe.test(line)) {
       const afterSpecLine = line.replace(
-        roleNameRe,
-        (_m, prefix: string, quote: string) => `${prefix}${quote}${newVal}${quote}`,
+        roleNameStrRe,
+        (_m, prefix: string, quote: string) =>
+          `${prefix}${quote}${escapeJsString(newVal, quote)}${quote}`,
       );
       if (afterSpecLine !== line) {
         return {
           originalSelector: `getByRole(..., { name: '${oldAnchor.value}' })`,
-          healedSelector: `getByRole(..., { name: '${newVal}' })`,
+          healedSelector: `getByRole(..., { name: '${escapeJsString(newVal, "'")}' })`,
+          afterSpecLine,
+        };
+      }
+    }
+
+    const roleNameRegexRe = new RegExp(
+      `\\b((?:get|find|query)(?:All)?ByRole\\([^)]*\\bname\\s*:\\s*)\\/(\\^?)${oldEsc}(\\$?)\\/([gimsuy]*)`,
+      'g',
+    );
+    if (roleNameRegexRe.test(line)) {
+      const afterSpecLine = line.replace(
+        roleNameRegexRe,
+        (_m, prefix: string, caret: string, dollar: string, flags: string) =>
+          `${prefix}/${caret}${escapeRegexBody(newVal)}${dollar}/${flags}`,
+      );
+      if (afterSpecLine !== line) {
+        return {
+          originalSelector: `getByRole(..., { name: /${oldAnchor.value}/ })`,
+          healedSelector: `getByRole(..., { name: /${escapeRegexBody(newVal)}/ })`,
           afterSpecLine,
         };
       }
@@ -1012,7 +1446,8 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
     if (textQueryRe.test(line)) {
       const afterSpecLine = line.replace(
         textQueryRe,
-        (_m, fnName: string, quote: string) => `${fnName}(${quote}${newVal}${quote}`,
+        (_m, fnName: string, quote: string) =>
+          `${fnName}(${quote}${escapeJsString(newVal, quote)}${quote}`,
       );
       if (afterSpecLine !== line) {
         return {
@@ -1023,11 +1458,92 @@ function matchAndHealSpecLine(line: string, rename: AnchorRename): LineSelectorM
       }
     }
 
+    const textQueryRegexRe = new RegExp(
+      `\\b((?:get|find|query)(?:All)?ByText|toHaveText)\\(\\s*\\/(\\^?)${oldEsc}(\\$?)\\/([gimsuy]*)`,
+      'g',
+    );
+    if (textQueryRegexRe.test(line)) {
+      const afterSpecLine = line.replace(
+        textQueryRegexRe,
+        (_m, fnName: string, caret: string, dollar: string, flags: string) =>
+          `${fnName}(/${caret}${escapeRegexBody(newVal)}${dollar}/${flags}`,
+      );
+      if (afterSpecLine !== line) {
+        return {
+          originalSelector: `text=/${oldAnchor.value}/`,
+          healedSelector: `text=/${escapeRegexBody(newVal)}/`,
+          afterSpecLine,
+        };
+      }
+    }
+
+    // Playwright :has-text("old") / :has-text('old')
+    const hasTextPseudoRe = new RegExp(
+      `:has-text\\(\\s*(["'])${oldEsc}\\1\\s*\\)`,
+      'g',
+    );
+    if (hasTextPseudoRe.test(line)) {
+      const afterSpecLine = line.replace(
+        hasTextPseudoRe,
+        (_m, q: string, offset: number) => {
+          const outerQuote = findEnclosingJsQuote(line, offset);
+          const safeVal = escapeJsString(newVal, q);
+          return makeCssSafeForOuterQuote(`:has-text(${q}${safeVal}${q})`, outerQuote);
+        },
+      );
+      if (afterSpecLine !== line) {
+        return {
+          originalSelector: `:has-text("${oldAnchor.value}")`,
+          healedSelector: `:has-text("${newVal}")`,
+          afterSpecLine,
+        };
+      }
+    }
+
+    // Playwright locator(..., { hasText: 'old' | /old/i })
+    const hasTextOptionStrRe = new RegExp(
+      `(\\bhasText\\s*:\\s*)(['"\`])${oldEsc}\\2`,
+      'g',
+    );
+    if (hasTextOptionStrRe.test(line)) {
+      const afterSpecLine = line.replace(
+        hasTextOptionStrRe,
+        (_m, prefix: string, quote: string) =>
+          `${prefix}${quote}${escapeJsString(newVal, quote)}${quote}`,
+      );
+      if (afterSpecLine !== line) {
+        return {
+          originalSelector: `{ hasText: '${oldAnchor.value}' }`,
+          healedSelector: `{ hasText: '${escapeJsString(newVal, "'")}' }`,
+          afterSpecLine,
+        };
+      }
+    }
+
+    const hasTextOptionRegexRe = new RegExp(
+      `(\\bhasText\\s*:\\s*)\\/(\\^?)${oldEsc}(\\$?)\\/([gimsuy]*)`,
+      'g',
+    );
+    if (hasTextOptionRegexRe.test(line)) {
+      const afterSpecLine = line.replace(
+        hasTextOptionRegexRe,
+        (_m, prefix: string, caret: string, dollar: string, flags: string) =>
+          `${prefix}/${caret}${escapeRegexBody(newVal)}${dollar}/${flags}`,
+      );
+      if (afterSpecLine !== line) {
+        return {
+          originalSelector: `{ hasText: /${oldAnchor.value}/ }`,
+          healedSelector: `{ hasText: /${escapeRegexBody(newVal)}/ }`,
+          afterSpecLine,
+        };
+      }
+    }
+
     const pwTextLocatorRe = new RegExp(`(['"\`])text=${oldEsc}\\1`, 'g');
     if (pwTextLocatorRe.test(line)) {
       const afterSpecLine = line.replace(
         pwTextLocatorRe,
-        (_m, quote: string) => `${quote}text=${newVal}${quote}`,
+        (_m, quote: string) => `${quote}text=${escapeJsString(newVal, quote)}${quote}`,
       );
       if (afterSpecLine !== line) {
         return {
@@ -1090,12 +1606,14 @@ function pathProximityBonus(specFilePath: string, templateFilePath: string): num
   return shared >= 3 ? 0.02 : 0;
 }
 
-export async function analyzePrSelfHealing(run: ReviewRun): Promise<SelfHealingReport> {
+export async function analyzePrSelfHealing(
+  run: ReviewRun,
+  options?: { specGlob?: string },
+): Promise<SelfHealingReport & { truncated?: boolean }> {
   const anchorRenames = extractAnchorRenamesFromPr(run);
-  const specFiles = await collectSpecFilesToScan(run);
+  const { files: specFiles, truncated } = await collectSpecFilesToScan(run, options?.specGlob);
 
   const proposals: SelfHealingProposal[] = [];
-  const seenProposalKeys = new Set<string>();
 
   if (anchorRenames.length > 0 && specFiles.length > 0) {
     for (const spec of specFiles) {
@@ -1109,8 +1627,8 @@ export async function analyzePrSelfHealing(run: ReviewRun): Promise<SelfHealingR
       });
 
       for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        const trimmed = line.trim();
+        const originalLine = lines[i];
+        const trimmed = originalLine.trim();
         if (
           trimmed.length === 0 ||
           trimmed.startsWith('//') ||
@@ -1122,37 +1640,58 @@ export async function analyzePrSelfHealing(run: ReviewRun): Promise<SelfHealingR
 
         const specLine = i + 1;
 
+        // Sequentially apply all matching renames on this single line so 2 selectors on
+        // the same line produce 1 non-conflicting combined patch instead of clobbering each other.
+        let workingLine = originalLine;
+        const matchedEntries: Array<{
+          rename: AnchorRename;
+          match: LineSelectorMatch;
+          confidence: number;
+        }> = [];
+        const seenOriginalOnLine = new Set<string>();
+
         for (const rename of rankedRenames) {
-          const matched = matchAndHealSpecLine(line, rename);
+          const matched = matchAndHealSpecLine(workingLine, rename);
           if (!matched) continue;
+          if (seenOriginalOnLine.has(matched.originalSelector)) continue;
+          seenOriginalOnLine.add(matched.originalSelector);
 
-          const dedupeKey = `${spec.relativePath}:${specLine}:${matched.originalSelector}`;
-          if (seenProposalKeys.has(dedupeKey)) continue;
-          seenProposalKeys.add(dedupeKey);
-
+          workingLine = matched.afterSpecLine;
           const proximityBoost = pathProximityBonus(spec.relativePath, rename.oldAnchor.filePath);
           const finalConfidence = roundConfidence(rename.confidence + proximityBoost);
-          const id = `heal-${shortHash(
-            `${run.id}:${spec.relativePath}:${specLine}:${matched.originalSelector}->${matched.healedSelector}`,
-          )}`;
-
-          proposals.push({
-            id,
-            specFilePath: spec.relativePath,
-            specLine,
-            specEndLine: specLine,
-            originalSelector: matched.originalSelector,
-            healedSelector: matched.healedSelector,
-            strategy: rename.strategy,
-            confidence: finalConfidence,
-            reason: buildVietnameseReason(rename),
-            sourceTemplateFile: rename.newAnchor.filePath,
-            sourceTemplateLine: rename.newAnchor.lineNumber,
-            beforeSpecLine: line,
-            afterSpecLine: matched.afterSpecLine,
-            canAutoPatch: true,
-          });
+          matchedEntries.push({ rename, match: matched, confidence: finalConfidence });
         }
+
+        if (matchedEntries.length === 0 || workingLine === originalLine) continue;
+
+        const primary = matchedEntries[0];
+        const originalSelector = matchedEntries.map((e) => e.match.originalSelector).join(' & ');
+        const healedSelector = matchedEntries.map((e) => e.match.healedSelector).join(' & ');
+        const combinedReason =
+          matchedEntries.length === 1
+            ? buildVietnameseReason(primary.rename)
+            : matchedEntries.map((e) => buildVietnameseReason(e.rename)).join(' · ');
+        const minConfidence = Math.min(...matchedEntries.map((e) => e.confidence));
+        const id = `heal-${shortHash(
+          `${run.id}:${spec.relativePath}:${specLine}:${originalSelector}->${healedSelector}`,
+        )}`;
+
+        proposals.push({
+          id,
+          specFilePath: spec.relativePath,
+          specLine,
+          specEndLine: specLine,
+          originalSelector,
+          healedSelector,
+          strategy: primary.rename.strategy,
+          confidence: minConfidence,
+          reason: combinedReason,
+          sourceTemplateFile: primary.rename.newAnchor.filePath,
+          sourceTemplateLine: primary.rename.newAnchor.lineNumber,
+          beforeSpecLine: originalLine,
+          afterSpecLine: workingLine,
+          canAutoPatch: true,
+        });
       }
     }
   }
@@ -1170,6 +1709,7 @@ export async function analyzePrSelfHealing(run: ReviewRun): Promise<SelfHealingR
     scannedSpecFiles: specFiles.length,
     brokenSelectorsFound: proposals.length,
     proposals,
+    ...(truncated ? { truncated: true } : {}),
   };
 }
 
@@ -1181,8 +1721,16 @@ export async function applySelfHealingProposal(
   repoPath: string,
   proposal: SelfHealingProposal,
 ): Promise<AppliedLocalPatchSummary> {
-  if (!proposal || !proposal.specFilePath || !Number.isFinite(proposal.specLine)) {
-    throw new Error('Invalid SelfHealingProposal: specFilePath and specLine are required.');
+  if (!proposal || !proposal.specFilePath || !Number.isInteger(proposal.specLine) || proposal.specLine < 1) {
+    throw new Error('Invalid SelfHealingProposal: valid specFilePath and positive integer specLine are required.');
+  }
+  const normalizedSpecPath = proposal.specFilePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (
+    !SPEC_FILE_RE.test(normalizedSpecPath) ||
+    normalizedSpecPath.startsWith('/') ||
+    normalizedSpecPath.split('/').some((seg) => seg === '..' || seg.toLowerCase() === '.git')
+  ) {
+    throw new Error(`Rejected unsafe or non-spec target path "${proposal.specFilePath}".`);
   }
   if (!proposal.canAutoPatch) {
     throw new Error(`Proposal "${proposal.id}" is marked as non-auto-patchable.`);
@@ -1191,13 +1739,60 @@ export async function applySelfHealingProposal(
     throw new Error(`Proposal "${proposal.id}" is missing a valid replacement spec line.`);
   }
 
-  const endLine = proposal.specEndLine ?? proposal.specLine;
+  // Verify the target spec line on disk matches proposal.beforeSpecLine before patching
+  let effectiveLine = proposal.specLine;
+  const repoReal = await fs.realpath(repoPath);
+  const fullTargetPath = path.resolve(repoReal, normalizedSpecPath);
+  const targetReal = await fs.realpath(fullTargetPath);
+  const relFromRepo = path.relative(repoReal, targetReal);
+  if (
+    relFromRepo.startsWith('..') ||
+    path.isAbsolute(relFromRepo) ||
+    relFromRepo.split(path.sep).some((seg) => seg.toLowerCase() === '.git')
+  ) {
+    throw new Error(`Rejected unsafe target path outside repository: "${proposal.specFilePath}".`);
+  }
+  const currentContent = await fs.readFile(targetReal, 'utf8');
+  const diskLines = currentContent.split(/\r?\n/);
+
+  if (typeof proposal.beforeSpecLine === 'string' && proposal.beforeSpecLine.length > 0) {
+    const lineAtSpec =
+      effectiveLine >= 1 && effectiveLine <= diskLines.length
+        ? diskLines[effectiveLine - 1]
+        : undefined;
+
+    if (lineAtSpec !== proposal.beforeSpecLine) {
+      // Attempt safe unique relocation within ±20 lines
+      const searchStart = Math.max(0, effectiveLine - 21);
+      const searchEnd = Math.min(diskLines.length - 1, effectiveLine + 19);
+      const matchingLines: number[] = [];
+      for (let idx = searchStart; idx <= searchEnd; idx++) {
+        if (diskLines[idx] === proposal.beforeSpecLine) {
+          matchingLines.push(idx + 1);
+        }
+      }
+      if (matchingLines.length === 1) {
+        effectiveLine = matchingLines[0];
+      } else {
+        throw new Error(
+          `409 Conflict: Dòng ${proposal.specLine} trong ${normalizedSpecPath} đã thay đổi so với lúc quét. Vui lòng bấm "Quét lại" trước khi vá.`,
+        );
+      }
+    }
+  } else if (effectiveLine > diskLines.length) {
+    throw new Error(
+      `409 Conflict: Dòng ${proposal.specLine} vượt quá độ dài file ${normalizedSpecPath} (${diskLines.length} dòng).`,
+    );
+  }
+
+  const lineSpan = Math.max(0, (proposal.specEndLine ?? proposal.specLine) - proposal.specLine);
+  const endLine = effectiveLine + lineSpan;
   const syntheticFinding: Finding = {
     id: `self-heal:${proposal.id}`,
     runId: 'self-healing',
     unitId: 'self-healing',
-    filePath: proposal.specFilePath,
-    line: proposal.specLine,
+    filePath: normalizedSpecPath,
+    line: effectiveLine,
     endLine,
     side: 'RIGHT',
     category: 'consistency',

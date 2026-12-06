@@ -24,20 +24,60 @@ const JSX_EXT_RE = /\.(tsx|jsx)$/i;
 // A. Format-Only Hunk Detection
 // ----------------------------------------------------------------------------
 
+const ASI_SENSITIVE_PREV_KINDS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.ReturnKeyword,
+  ts.SyntaxKind.ThrowKeyword,
+  ts.SyntaxKind.BreakKeyword,
+  ts.SyntaxKind.ContinueKeyword,
+  ts.SyntaxKind.YieldKeyword,
+]);
+
 function normalizeTsFragment(text: string, isJsx: boolean): string {
   const variant = isJsx ? ts.LanguageVariant.JSX : ts.LanguageVariant.Standard;
   const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, variant, text);
   const rawTokens: Array<{ kind: ts.SyntaxKind; value: string }> = [];
+  let prevNonTriviaKind: ts.SyntaxKind | null = null;
+  let sawNewlineAfterAsiKeyword = false;
 
   while (true) {
-    const kind = scanner.scan();
+    let kind = scanner.scan();
     if (kind === ts.SyntaxKind.EndOfFileToken) break;
 
+    if (kind === ts.SyntaxKind.WhitespaceTrivia) {
+      continue;
+    }
+
+    if (kind === ts.SyntaxKind.NewLineTrivia) {
+      if (prevNonTriviaKind !== null && ASI_SENSITIVE_PREV_KINDS.has(prevNonTriviaKind)) {
+        sawNewlineAfterAsiKeyword = true;
+      }
+      continue;
+    }
+
+    // Re-scan regex literal after expression-starting tokens so `/don't/` isn't corrupted
     if (
-      kind === ts.SyntaxKind.WhitespaceTrivia ||
-      kind === ts.SyntaxKind.NewLineTrivia ||
-      kind === ts.SyntaxKind.SemicolonToken
+      (kind === ts.SyntaxKind.SlashToken || kind === ts.SyntaxKind.SlashEqualsToken) &&
+      (prevNonTriviaKind === null ||
+        prevNonTriviaKind === ts.SyntaxKind.OpenParenToken ||
+        prevNonTriviaKind === ts.SyntaxKind.OpenBracketToken ||
+        prevNonTriviaKind === ts.SyntaxKind.OpenBraceToken ||
+        prevNonTriviaKind === ts.SyntaxKind.CommaToken ||
+        prevNonTriviaKind === ts.SyntaxKind.SemicolonToken ||
+        prevNonTriviaKind === ts.SyntaxKind.ColonToken ||
+        prevNonTriviaKind === ts.SyntaxKind.EqualsToken ||
+        prevNonTriviaKind === ts.SyntaxKind.EqualsGreaterThanToken ||
+        prevNonTriviaKind === ts.SyntaxKind.ReturnKeyword ||
+        prevNonTriviaKind === ts.SyntaxKind.ExclamationToken ||
+        prevNonTriviaKind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        prevNonTriviaKind === ts.SyntaxKind.BarBarToken)
     ) {
+      kind = scanner.reScanSlashToken();
+    }
+
+    if (kind === ts.SyntaxKind.SemicolonToken) {
+      // Explicit semicolon terminates an ASI-sensitive statement cleanly
+      sawNewlineAfterAsiKeyword = false;
+      prevNonTriviaKind = kind;
       continue;
     }
 
@@ -52,13 +92,21 @@ function normalizeTsFragment(text: string, isJsx: boolean): string {
       continue;
     }
 
+    // Preserve ASI-sensitive newline (`return\nvalue` != `return value` — fixes S1-C3-05!)
+    if (sawNewlineAfterAsiKeyword) {
+      rawTokens.push({ kind: ts.SyntaxKind.NewLineTrivia, value: 'ASI_NL' });
+      sawNewlineAfterAsiKeyword = false;
+    }
+
     if (kind === ts.SyntaxKind.StringLiteral) {
       // Normalize single vs double quotes while preserving exact string contents
       rawTokens.push({ kind, value: `STR:${scanner.getTokenValue()}` });
+      prevNonTriviaKind = kind;
       continue;
     }
 
     rawTokens.push({ kind, value: scanner.getTokenText() });
+    prevNonTriviaKind = kind;
   }
 
   // Drop trailing commas immediately before '}', ']', or ')'
@@ -83,77 +131,88 @@ function normalizeTsFragment(text: string, isJsx: boolean): string {
 }
 
 function normalizeGenericFragment(text: string): string {
-  // Preserve quoted string contents intact while normalizing single/double quotes,
-  // stripping whitespace, optional semicolons, and trailing commas before } ] ) outside strings.
-  const out: string[] = [];
-  let i = 0;
-  const len = text.length;
+  // For CSS/SCSS/HTML/JSON/YAML: NEVER strip whitespace completely (would collapse `.a .b` into `.a.b`
+  // or `<p>Confirm Order</p>` into `<p>ConfirmOrder</p>`) and NEVER strip `;` (meaningful in CSS/SCSS).
+  // Only normalize indentation (leading/trailing whitespace per line) and collapse non-quoted runs of spaces
+  // to a single space while preserving quoted string contents intact (fixes S1-C3-05).
+  const lines = text.split(/\r?\n/);
+  const normalizedLines: string[] = [];
 
-  while (i < len) {
-    const ch = text[i];
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
 
-    if (ch === '"' || ch === "'") {
-      // Only treat as string literal if a matching unescaped closing quote exists on the same line
-      let j = i + 1;
-      let closed = false;
-      let inner = '';
-      while (j < len && text[j] !== '\n' && text[j] !== '\r') {
-        const c = text[j];
-        if (c === '\\' && j + 1 < len) {
-          inner += c + text[j + 1];
-          j += 2;
+    let out = '';
+    let i = 0;
+    const len = trimmed.length;
+    let inSpace = false;
+
+    while (i < len) {
+      const ch = trimmed[i];
+      if (ch === '"' || ch === "'") {
+        let j = i + 1;
+        let closed = false;
+        let inner = '';
+        while (j < len) {
+          const c = trimmed[j];
+          if (c === '\\' && j + 1 < len) {
+            inner += c + trimmed[j + 1];
+            j += 2;
+            continue;
+          }
+          if (c === ch) {
+            closed = true;
+            j++;
+            break;
+          }
+          inner += c;
+          j++;
+        }
+        if (closed) {
+          if (inSpace) {
+            out += ' ';
+            inSpace = false;
+          }
+          out += `${ch}${inner}${ch}`;
+          i = j;
           continue;
         }
-        if (c === ch) {
-          closed = true;
-          j++;
-          break;
-        }
-        inner += c;
-        j++;
       }
 
-      if (closed) {
-        out.push(`"${inner}"`);
-        i = j;
+      if (ch === ' ' || ch === '\t') {
+        inSpace = true;
+        i++;
         continue;
       }
-    }
 
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ';') {
+      if (inSpace) {
+        out += ' ';
+        inSpace = false;
+      }
+      out += ch;
       i++;
-      continue;
     }
 
-    out.push(ch);
-    i++;
+    normalizedLines.push(out);
   }
 
-  // Strip trailing commas before }, ], ) outside quoted strings
-  const result: string[] = [];
-  for (let k = 0; k < out.length; k++) {
-    const token = out[k];
-    if (token === ',') {
-      const next = out[k + 1];
-      if (next === '}' || next === ']' || next === ')') {
-        continue;
-      }
-    }
-    result.push(token);
-  }
-
-  return result.join('');
+  return normalizedLines.join('\n');
 }
 
-function isFormatOnlyHunk(hunk: DiffHunk, isTsOrJs: boolean, isJsx: boolean): boolean {
-  const delLines: string[] = [];
-  const addLines: string[] = [];
-
-  for (const line of hunk.lines) {
-    if (line.type === 'del') delLines.push(line.content);
-    else if (line.type === 'add') addLines.push(line.content);
+function isFormatOnlyChangeBlock(
+  delLines: string[],
+  addLines: string[],
+  isTsOrJs: boolean,
+  isJsx: boolean,
+): boolean {
+  // Pure blank-line insertion/deletion within a hunk is formatting-only
+  const allDelBlank = delLines.every((l) => l.trim() === '');
+  const allAddBlank = addLines.every((l) => l.trim() === '');
+  if (allDelBlank && allAddBlank) {
+    return true;
   }
 
+  // Non-blank pure insertion or pure deletion is NEVER format-only
   if (delLines.length === 0 || addLines.length === 0) {
     return false;
   }
@@ -178,10 +237,46 @@ function isFormatOnlyHunk(hunk: DiffHunk, isTsOrJs: boolean, isJsx: boolean): bo
   }
 
   if (normDel.length === 0 && normAdd.length === 0) {
-    return delLines.every((l) => l.trim() === '') && addLines.every((l) => l.trim() === '');
+    return allDelBlank && allAddBlank;
   }
 
   return normDel === normAdd;
+}
+
+function isFormatOnlyHunk(hunk: DiffHunk, isTsOrJs: boolean, isJsx: boolean): boolean {
+  // CRITICAL (S1-C3-05): Split hunk into contiguous change blocks separated by `context` lines.
+  // NEVER combine `del` and `add` lines across intervening `context` lines (moving a guard past
+  // a context statement like `deleteAllOrders()` is a CRITICAL logic change, NOT formatting!).
+  const blocks: Array<{ delLines: string[]; addLines: string[] }> = [];
+  let curDel: string[] = [];
+  let curAdd: string[] = [];
+
+  const flushBlock = (): void => {
+    if (curDel.length > 0 || curAdd.length > 0) {
+      blocks.push({ delLines: curDel, addLines: curAdd });
+      curDel = [];
+      curAdd = [];
+    }
+  };
+
+  for (const line of hunk.lines) {
+    if (line.type === 'del') {
+      curDel.push(line.content);
+    } else if (line.type === 'add') {
+      curAdd.push(line.content);
+    } else {
+      flushBlock();
+    }
+  }
+  flushBlock();
+
+  if (blocks.length === 0) {
+    return false;
+  }
+
+  return blocks.every((block) =>
+    isFormatOnlyChangeBlock(block.delLines, block.addLines, isTsOrJs, isJsx),
+  );
 }
 
 function detectFormatOnlyHunks(file: ParsedFileDiff): number[] {
@@ -552,11 +647,41 @@ async function fetchOldFileContent(
 // Public Entry Point
 // ----------------------------------------------------------------------------
 
+async function resolveMergeBaseRef(
+  repoPath: string,
+  baseRef?: string,
+  headRef?: string,
+): Promise<string> {
+  const cleanedBase = baseRef?.trim();
+  if (!cleanedBase || cleanedBase === 'HEAD') {
+    return 'HEAD';
+  }
+  const cleanedHead = headRef?.trim() || 'HEAD';
+  const baseCandidates = cleanedBase.startsWith('origin/')
+    ? [cleanedBase]
+    : [cleanedBase, `origin/${cleanedBase}`];
+
+  for (const cand of baseCandidates) {
+    try {
+      const { stdout } = await execFile('git', ['merge-base', cand, cleanedHead], {
+        cwd: repoPath,
+        timeout: GIT_SHOW_TIMEOUT_MS,
+      });
+      const sha = stdout.trim();
+      if (sha) return sha;
+    } catch {
+      // try next candidate
+    }
+  }
+  return cleanedBase;
+}
+
 export async function analyzeSemanticDiff(
   files: ParsedFileDiff[],
   repoPath: string,
   baseRef?: string,
   sourceFileCache?: Map<string, ts.SourceFile>,
+  headRef?: string,
 ): Promise<void> {
   try {
     const eligibleFiles = files
@@ -598,7 +723,7 @@ export async function analyzeSemanticDiff(
       return;
     }
 
-    const ref = baseRef && baseRef.trim() ? baseRef.trim() : 'HEAD';
+    const ref = await resolveMergeBaseRef(repoPath, baseRef, headRef);
     let cursor = 0;
     const workerCount = Math.min(GIT_SHOW_CONCURRENCY, movedBlockCandidates.length);
 

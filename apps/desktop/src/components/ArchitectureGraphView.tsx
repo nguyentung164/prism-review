@@ -333,6 +333,130 @@ function escapeMermaidLabel(raw: string): string {
   return raw.replace(/"/g, "'").replace(/[\r\n]+/g, ' ');
 }
 
+function escapeMermaidSequenceText(raw: string): string {
+  return raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[;#]/g, ' ')
+    .replace(/:/g, ' ·')
+    .replace(/"/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+type ArchitectureGraphStatsMeta = ArchitectureGraph['stats'] & {
+  totalExternalImpactCount?: number;
+  omittedExternalNodes?: number;
+  brokenExternalCount?: number;
+  circularCycleCount?: number;
+};
+
+type BeforeAfterItemWithLine = ArchifyBeforeAfterItem & {
+  line?: number;
+};
+
+interface SvgSemanticPalette {
+  rose: string;
+  amber: string;
+  purple: string;
+  cyan: string;
+  emerald: string;
+  sky: string;
+  slate: string;
+}
+
+function getSvgSemanticPalette(isLight: boolean): SvgSemanticPalette {
+  if (isLight) {
+    // WCAG AA >= 4.5:1 text contrast on white & pastel light tint badges
+    return {
+      rose: '#be123c',
+      amber: '#b45309',
+      purple: '#7e22ce',
+      cyan: '#0e7490',
+      emerald: '#047857',
+      sky: '#0369a1',
+      slate: '#334155'
+    };
+  }
+  return {
+    rose: '#fb7185',
+    amber: '#fbbf24',
+    purple: '#c084fc',
+    cyan: '#22d3ee',
+    emerald: '#34d399',
+    sky: '#38bdf8',
+    slate: '#94a3b8'
+  };
+}
+
+function getLaneTextColor(laneId: ArchitectureGraphLane, palette: SvgSemanticPalette): string {
+  switch (laneId) {
+    case 'contracts':
+      return palette.sky;
+    case 'core-services':
+      return palette.purple;
+    case 'routing-auth':
+      return palette.amber;
+    case 'ui-components':
+      return palette.emerald;
+    case 'config-tests':
+      return palette.slate;
+    case 'external':
+      return palette.rose;
+  }
+}
+
+function getRiskTextColor(tier: RiskTier, palette: SvgSemanticPalette): string {
+  switch (tier) {
+    case 'critical':
+      return palette.rose;
+    case 'high':
+      return palette.amber;
+    case 'medium':
+      return palette.purple;
+    case 'low':
+      return palette.emerald;
+    case 'noise':
+      return palette.slate;
+  }
+}
+
+function getRoleTextColor(
+  role: ArchifySequenceParticipant['role'],
+  palette: SvgSemanticPalette
+): string {
+  switch (role) {
+    case 'route':
+      return palette.amber;
+    case 'ui':
+      return palette.emerald;
+    case 'service':
+      return palette.purple;
+    case 'state':
+      return palette.cyan;
+    case 'api':
+      return palette.sky;
+    case 'external':
+      return palette.rose;
+  }
+}
+
+function getStepKindTextColor(
+  kind: ArchifySequenceStep['kind'],
+  palette: SvgSemanticPalette
+): string {
+  switch (kind) {
+    case 'call':
+      return palette.purple;
+    case 'http':
+      return palette.sky;
+    case 'signal':
+      return palette.cyan;
+    case 'broken':
+    case 'circular':
+      return palette.rose;
+  }
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -401,7 +525,7 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
     { total: number; critical: number; hasCircular: boolean; hasDrift: boolean }
   >();
   for (const f of run.findings) {
-    if (f.shadow) continue;
+    if (f.shadow || f.decision === 'dismissed' || f.decision === 'false-positive') continue;
     const cur = findingsByUnit.get(f.unitId) ?? {
       total: 0,
       critical: 0,
@@ -409,7 +533,7 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
       hasDrift: false
     };
     cur.total++;
-    if (f.severity === 'critical') cur.critical++;
+    if (f.severity === 'critical' || f.severity === 'high') cur.critical++;
     if (/circular|cycle/i.test(`${f.ruleId} ${f.ruleName} ${f.title}`)) {
       cur.hasCircular = true;
     }
@@ -470,20 +594,38 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
       const norm = normalizePosixPath(file.path);
       filePathToNodeId.set(norm, nodeId);
       stemToNodeId.set(stripTsExt(norm), nodeId);
-      const base = stripTsExt(fileBasename(norm));
-      if (base && !stemToNodeId.has(base)) {
-        stemToNodeId.set(base, nodeId);
-      }
     }
   }
 
-  // Extract directed PR-to-PR imports from newContent or diff lines
-  const directedImports = new Map<string, { source: string; target: string; crossFeature: boolean }>();
-  const IMPORT_RE = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+  // Extract directed PR-to-PR imports from newContent or diff lines (skipping .spec/.test files & distinguishing import type)
+  const directedImports = new Map<
+    string,
+    { source: string; target: string; crossFeature: boolean; isTypeOnly: boolean }
+  >();
+  const TEST_FILE_RE = /\.(?:spec|test)\.[a-z0-9]+$/i;
+  const LOCAL_ALIAS_RE = /^(?:@(?:app|src|shared|core|features|modules|pages|env|libs?)\/|~\/|@\/)/;
+  const IMPORT_FROM_RE =
+    /(?:^|[\n;])[ \t]*(?:import|export)[ \t]+(?:(type)[ \t]+)?(\*(?:[ \t]+as[ \t]+[A-Za-z_$][\w$]*)?|\{[^;{}]*\}|[A-Za-z_$][\w$]*(?:[ \t]*,[ \t]*(?:\*[ \t]+as[ \t]+[A-Za-z_$][\w$]*|\{[^;{}]*\}))?)[ \t]+from[ \t]+['"]([^'"\n]+)['"]/g;
+  const SIDE_EFFECT_IMPORT_RE = /(?:^|[\n;])[ \t]*import[ \t]+['"]([^'"\n]+)['"]/g;
+
+  const stripCommentsForImports = (src: string): string =>
+    src
+      .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+      .replace(/\/\/[^\n]*/g, '');
+
+  const isNamedTypeOnlyClause = (clause: string): boolean => {
+    const m = clause.match(/^\{\s*([\s\S]*?)\s*\}$/);
+    if (!m) return false;
+    const specs = m[1]
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return specs.length > 0 && specs.every((s) => /^type\s+/.test(s));
+  };
 
   const resolveImportTarget = (fromFile: string, specifier: string): string | null => {
     if (!specifier) return null;
-    if (specifier.startsWith('.')) {
+    if (specifier.startsWith('./') || specifier.startsWith('../')) {
       const dir = normalizePosixPath(fromFile).split('/').slice(0, -1).join('/');
       const joined = normalizePosixPath(dir ? `${dir}/${specifier}` : specifier);
       return (
@@ -493,11 +635,17 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
         null
       );
     }
+    // Skip bare / scoped npm packages (e.g., "rxjs", "uuid", "@angular/common/http", "rxjs/operators")
+    if (!LOCAL_ALIAS_RE.test(specifier) && !/^(?:src|app|apps|packages|libs)\//i.test(specifier)) {
+      return null;
+    }
     const cleaned = specifier
       .replace(/^@app\//, 'src/app/')
+      .replace(/^@src\//, 'src/')
       .replace(/^@shared\//, 'src/app/shared/')
       .replace(/^@core\//, 'src/app/core/')
-      .replace(/^@\//, 'src/');
+      .replace(/^@features\//, 'src/app/features/')
+      .replace(/^(?:@\/|~\/)/, 'src/');
     const norm = normalizePosixPath(cleaned);
     const direct =
       filePathToNodeId.get(norm) ??
@@ -517,7 +665,7 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
   for (const unit of selectedUnits) {
     const sourceId = `unit:${unit.id}`;
     for (const file of unit.files) {
-      if (!/\.(tsx?|jsx?|mjs|cjs)$/i.test(file.path)) continue;
+      if (!/\.(tsx?|jsx?|mjs|cjs)$/i.test(file.path) || TEST_FILE_RE.test(file.path)) continue;
       const text =
         file.newContent ??
         file.hunks
@@ -525,11 +673,10 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
           .join('\n');
       if (!text) continue;
 
-      IMPORT_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = IMPORT_RE.exec(text)) !== null) {
-        const targetId = resolveImportTarget(file.path, match[1]);
-        if (!targetId || targetId === sourceId) continue;
+      const cleanedText = stripCommentsForImports(text);
+      const recordImport = (specifier: string, isTypeOnly: boolean) => {
+        const targetId = resolveImportTarget(file.path, specifier);
+        if (!targetId || targetId === sourceId) return;
         const targetUnit = unitByNodeId.get(targetId);
         const crossFeature =
           Boolean(targetUnit) &&
@@ -539,15 +686,47 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
 
         const key = `${sourceId}->${targetId}`;
         const existing = directedImports.get(key);
-        if (!existing || (crossFeature && !existing.crossFeature)) {
-          directedImports.set(key, { source: sourceId, target: targetId, crossFeature });
+        if (!existing) {
+          directedImports.set(key, {
+            source: sourceId,
+            target: targetId,
+            crossFeature,
+            isTypeOnly
+          });
+        } else {
+          if (crossFeature) existing.crossFeature = true;
+          if (!isTypeOnly) existing.isTypeOnly = false;
         }
+      };
+
+      IMPORT_FROM_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = IMPORT_FROM_RE.exec(cleanedText)) !== null) {
+        const typeKw = match[1];
+        const clause = (match[2] ?? '').trim();
+        const spec = (match[3] ?? '').trim();
+        const isTypeOnly = Boolean(typeKw) || (clause.length > 0 && isNamedTypeOnlyClause(clause));
+        recordImport(spec, isTypeOnly);
+      }
+
+      SIDE_EFFECT_IMPORT_RE.lastIndex = 0;
+      while ((match = SIDE_EFFECT_IMPORT_RE.exec(cleanedText)) !== null) {
+        recordImport((match[1] ?? '').trim(), false);
       }
     }
   }
 
   const edges: ArchitectureGraphEdge[] = [];
   const edgeIds = new Set<string>();
+  const extErrorKeysById = new Map<string, Set<string>>();
+  const extLineIsBrokenById = new Map<string, boolean>();
+  const allExternalPaths = new Set<string>();
+
+  for (const u of candidates) {
+    for (const c of u.blastRadius) {
+      if (!c.inPr) allExternalPaths.add(normalizePosixPath(c.filePath));
+    }
+  }
 
   for (const unit of selectedUnits) {
     const prNodeId = `unit:${unit.id}`;
@@ -565,7 +744,12 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
             callerUnit!.featureCluster !== unit.featureCluster;
           const key = `${callerNodeId}->${prNodeId}`;
           if (!directedImports.has(key)) {
-            directedImports.set(key, { source: callerNodeId, target: prNodeId, crossFeature });
+            directedImports.set(key, {
+              source: callerNodeId,
+              target: prNodeId,
+              crossFeature,
+              isTypeOnly: false
+            });
           }
         }
         continue;
@@ -573,6 +757,18 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
 
       const extNorm = normalizePosixPath(caller.filePath);
       const extId = `ext:${extNorm}`;
+      const isBroken = Boolean(caller.compilerBroken);
+      const diagCode = isBroken ? (caller.compilerCode || 'TS-ERR') : undefined;
+
+      let errKeys = extErrorKeysById.get(extId);
+      if (!errKeys) {
+        errKeys = new Set<string>();
+        extErrorKeysById.set(extId, errKeys);
+      }
+      if (isBroken) {
+        errKeys.add(`${caller.line}:${diagCode ?? 'BROKEN'}`);
+      }
+
       let extNode = nodeMap.get(extId);
       if (!extNode) {
         const dirParts = extNorm.split('/');
@@ -585,24 +781,41 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
           lane: 'external',
           filePath: caller.filePath,
           line: caller.line,
-          riskTier: caller.compilerBroken ? 'critical' : 'high',
-          riskScore: caller.compilerBroken ? 94 : 68,
-          findingCount: 0,
-          criticalCount: 0,
+          riskTier: isBroken ? 'critical' : 'high',
+          riskScore: isBroken ? 94 : 68,
+          findingCount: errKeys.size,
+          criticalCount: errKeys.size,
           fileCount: 1,
           isExternal: true,
           hasCircular: false,
           hasBlastRadius: true,
           hasCrossFeature: false,
           hasDrift: false,
-          compilerErrorCount: caller.compilerBroken ? 1 : 0,
+          compilerErrorCount: errKeys.size,
           sampleSymbol: caller.symbol
         };
+        extLineIsBrokenById.set(extId, isBroken);
         nodeMap.set(extId, extNode);
-      } else if (caller.compilerBroken) {
-        extNode.compilerErrorCount += 1;
-        extNode.riskTier = 'critical';
-        extNode.riskScore = Math.max(extNode.riskScore, 94);
+      } else {
+        extNode.compilerErrorCount = errKeys.size;
+        extNode.findingCount = errKeys.size;
+        extNode.criticalCount = errKeys.size;
+        const prevBroken = extLineIsBrokenById.get(extId) ?? false;
+        if (caller.line > 0) {
+          if (
+            !extNode.line ||
+            (isBroken && !prevBroken) ||
+            (isBroken === prevBroken && caller.line < extNode.line)
+          ) {
+            extNode.line = caller.line;
+            extLineIsBrokenById.set(extId, isBroken);
+          }
+        }
+        if (isBroken) {
+          extNode.riskTier = 'critical';
+          extNode.riskScore = Math.max(extNode.riskScore, 94);
+          if (caller.symbol) extNode.sampleSymbol = caller.symbol;
+        }
       }
 
       const eid = `blast:${prNodeId}->${extId}:${caller.symbol}`;
@@ -614,30 +827,89 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
           target: extId,
           kind: 'blast-radius',
           label: caller.symbol || undefined,
-          diagnosticCode: caller.compilerCode || (caller.compilerBroken ? 'TS-ERR' : undefined)
+          diagnosticCode: diagCode
         });
+      }
+    }
+  }
+
+  // Detect ALL runtime cycles (2-node and 3+ node) via Tarjan SCC on non-type-only imports
+  const runtimeAdj = new Map<string, Set<string>>();
+  for (const imp of directedImports.values()) {
+    if (imp.isTypeOnly) continue;
+    const set = runtimeAdj.get(imp.source) ?? new Set<string>();
+    set.add(imp.target);
+    runtimeAdj.set(imp.source, set);
+  }
+  const sccIndex = new Map<string, number>();
+  const sccLow = new Map<string, number>();
+  const sccOnStack = new Set<string>();
+  const sccStack: string[] = [];
+  let sccCounter = 0;
+  const sccs: string[][] = [];
+  const tarjanVisit = (v: string) => {
+    sccIndex.set(v, sccCounter);
+    sccLow.set(v, sccCounter);
+    sccCounter++;
+    sccStack.push(v);
+    sccOnStack.add(v);
+    for (const w of runtimeAdj.get(v) ?? []) {
+      if (!sccIndex.has(w)) {
+        tarjanVisit(w);
+        sccLow.set(v, Math.min(sccLow.get(v)!, sccLow.get(w)!));
+      } else if (sccOnStack.has(w)) {
+        sccLow.set(v, Math.min(sccLow.get(v)!, sccIndex.get(w)!));
+      }
+    }
+    if (sccLow.get(v) === sccIndex.get(v)) {
+      const comp: string[] = [];
+      let w: string;
+      do {
+        w = sccStack.pop()!;
+        sccOnStack.delete(w);
+        comp.push(w);
+      } while (w !== v);
+      if (comp.length >= 2) sccs.push(comp);
+    }
+  };
+  for (const nid of nodeMap.keys()) {
+    if (!sccIndex.has(nid)) tarjanVisit(nid);
+  }
+
+  const circularDirectedSet = new Set<string>();
+  for (const comp of sccs) {
+    const compSet = new Set(comp);
+    for (const u of comp) {
+      for (const v of runtimeAdj.get(u) ?? []) {
+        if (u !== v && compSet.has(v)) {
+          circularDirectedSet.add(`${u}->${v}`);
+        }
       }
     }
   }
 
   const handledCircularPairs = new Set<string>();
   for (const imp of directedImports.values()) {
+    const fwdKey = `${imp.source}->${imp.target}`;
     const reverseKey = `${imp.target}->${imp.source}`;
     const pairKey = [imp.source, imp.target].sort().join('<->');
-    if (directedImports.has(reverseKey)) {
-      if (handledCircularPairs.has(pairKey)) continue;
-      handledCircularPairs.add(pairKey);
+    if (circularDirectedSet.has(fwdKey)) {
+      const isBidirectional = circularDirectedSet.has(reverseKey);
+      if (isBidirectional) {
+        if (handledCircularPairs.has(pairKey)) continue;
+        handledCircularPairs.add(pairKey);
+      }
       const srcNode = nodeMap.get(imp.source);
       const tgtNode = nodeMap.get(imp.target);
       if (srcNode) srcNode.hasCircular = true;
       if (tgtNode) tgtNode.hasCircular = true;
       edges.push({
-        id: `circ:${pairKey}`,
+        id: isBidirectional ? `circ:${pairKey}` : `circ:${fwdKey}`,
         source: imp.source,
         target: imp.target,
         kind: 'circular',
         label: 'Circular',
-        bidirectional: true
+        ...(isBidirectional ? { bidirectional: true } : {})
       });
       continue;
     }
@@ -663,9 +935,11 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
 
   const nodes = Array.from(nodeMap.values());
   const prNodeCount = nodes.filter((n) => !n.isExternal).length;
-  const externalImpactCount = nodes.filter((n) => n.isExternal).length;
+  const renderedExternalCount = nodes.filter((n) => n.isExternal).length;
+  const totalExternalImpactCount = Math.max(renderedExternalCount, allExternalPaths.size);
   const importEdgeCount = edges.filter((e) => e.kind === 'import').length;
   const circularEdgeCount = edges.filter((e) => e.kind === 'circular').length;
+  const circularCycleCount = sccs.length;
   const blastRadiusEdgeCount = edges.filter((e) => e.kind === 'blast-radius').length;
   const crossFeatureEdgeCount = edges.filter((e) => e.kind === 'cross-feature').length;
 
@@ -673,7 +947,9 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
   for (const laneId of LANE_ORDER) {
     const laneNodes = nodes.filter((n) => n.lane === laneId);
     if (laneNodes.length === 0) continue;
-    mermaidLines.push(`  subgraph ${laneId}["${escapeMermaidLabel(LANE_META[laneId].title)}"]`);
+    mermaidLines.push(
+      `  subgraph ${sanitizeMermaidId(laneId)}["${escapeMermaidLabel(LANE_META[laneId].title)}"]`
+    );
     for (const n of laneNodes) {
       const mid = sanitizeMermaidId(n.id);
       const suffix = n.compilerErrorCount > 0 ? ' [TS Error]' : n.hasCircular ? ' [Circular]' : '';
@@ -685,7 +961,8 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
     const s = sanitizeMermaidId(e.source);
     const t = sanitizeMermaidId(e.target);
     if (e.kind === 'circular') {
-      mermaidLines.push(`  ${s} <==>|Circular| ${t}`);
+      const arrow = e.bidirectional ? '<==>' : '==>';
+      mermaidLines.push(`  ${s} ${arrow}|Circular| ${t}`);
     } else if (e.kind === 'blast-radius') {
       const lbl = e.diagnosticCode || e.label || 'Blast Radius';
       mermaidLines.push(`  ${s} -.->|"${escapeMermaidLabel(lbl)}"| ${t}`);
@@ -696,21 +973,26 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
     }
   }
 
+  const fallbackStats: ArchitectureGraphStatsMeta = {
+    totalNodes: nodes.length,
+    prNodeCount,
+    externalImpactCount: renderedExternalCount,
+    totalExternalImpactCount,
+    omittedExternalNodes: Math.max(0, totalExternalImpactCount - renderedExternalCount),
+    circularCycleCount,
+    importEdgeCount,
+    circularEdgeCount,
+    blastRadiusEdgeCount,
+    crossFeatureEdgeCount,
+    omittedPrUnits
+  };
+
   return {
     generatedAt: run.completedAt ?? run.startedAt ?? new Date().toISOString(),
     nodes,
     edges,
     mermaid: mermaidLines.join('\n'),
-    stats: {
-      totalNodes: nodes.length,
-      prNodeCount,
-      externalImpactCount,
-      importEdgeCount,
-      circularEdgeCount,
-      blastRadiusEdgeCount,
-      crossFeatureEdgeCount,
-      omittedPrUnits
-    }
+    stats: fallbackStats
   };
 }
 
@@ -818,16 +1100,18 @@ export function buildFallbackArchifyBundle(
           ? `Phụ thuộc vòng hai chiều giữa ${srcNode?.label ?? ''} và ${tgtNode?.label ?? ''}`
           : `Luồng tương tác từ ${srcNode?.label ?? ''} sang ${tgtNode?.label ?? ''}`;
 
+    // Match Engine Sequence direction: for blast-radius edges, external caller invokes PR unit (External -> PR)
+    const isBlastEdge = e.kind === 'blast-radius' && Boolean(tgtNode?.isExternal);
     steps.push({
       id: `seq-${idx + 1}-${e.id}`,
       order: idx + 1,
-      fromId: e.source,
-      toId: e.target,
+      fromId: isBlastEdge ? e.target : e.source,
+      toId: isBlastEdge ? e.source : e.target,
       label: stepLabel,
       detail,
       kind,
-      filePath: tgtNode?.isExternal ? tgtNode.filePath : srcNode?.filePath,
-      line: tgtNode?.isExternal ? tgtNode.line : srcNode?.line,
+      filePath: isBlastEdge ? tgtNode?.filePath : srcNode?.filePath,
+      line: isBlastEdge ? tgtNode?.line : srcNode?.line,
       diagnosticCode: e.diagnosticCode
     });
   });
@@ -844,18 +1128,20 @@ export function buildFallbackArchifyBundle(
     const arrow =
       s.kind === 'broken' ? '--x' : s.kind === 'circular' ? '-->>' : s.kind === 'signal' ? '-->' : '->>';
     const lbl = s.diagnosticCode ? `[${s.diagnosticCode}] ${s.label}` : s.label;
-    seqMermaid.push(`  ${f}${arrow}${t}: ${escapeMermaidLabel(lbl)}`);
+    seqMermaid.push(`  ${f}${arrow}${t}: ${escapeMermaidSequenceText(lbl)}`);
   }
 
   // 2. Before ↔ After IR
-  const beforeAfterItems: ArchifyBeforeAfterItem[] = [];
+  const beforeAfterItems: BeforeAfterItemWithLine[] = [];
   const unitById = new Map(run.units.map((u) => [u.id, u]));
 
   for (const node of archGraph.nodes) {
     if (node.isExternal) {
+      // ONLY tag external callers with actual compiler errors as 'broken-external' (never clean external callers!)
+      if (node.compilerErrorCount <= 0) continue;
       const brokenEdge = archGraph.edges.find(
-        (e) => e.target === node.id && e.kind === 'blast-radius'
-      );
+        (e) => e.target === node.id && e.kind === 'blast-radius' && Boolean(e.diagnosticCode)
+      ) ?? archGraph.edges.find((e) => e.target === node.id && e.kind === 'blast-radius');
       const srcLabel = brokenEdge ? nodeById.get(brokenEdge.source)?.label : undefined;
       beforeAfterItems.push({
         id: `ba-${node.id}`,
@@ -864,11 +1150,9 @@ export function buildFallbackArchifyBundle(
         status: 'broken-external',
         chapter: 'external',
         filePath: node.filePath,
+        ...(node.line && node.line > 0 ? { line: node.line } : {}),
         beforeSummary: `Caller ngoài PR gọi ${node.sampleSymbol || srcLabel || 'symbol'} hoạt động bình thường trên ${run.pr.baseRef}.`,
-        afterSummary:
-          node.compilerErrorCount > 0
-            ? `Phát hiện ${node.compilerErrorCount} lỗi biên dịch${brokenEdge?.diagnosticCode ? ` (${brokenEdge.diagnosticCode})` : ''} tại dòng ${node.line ?? 1} do thay đổi trong ${srcLabel || 'PR'}.`
-            : `Chịu ảnh hưởng trực tiếp (Blast Radius) tại dòng ${node.line ?? 1} từ thay đổi của ${srcLabel || 'PR'}.`,
+        afterSummary: `Phát hiện ${node.compilerErrorCount} lỗi biên dịch${brokenEdge?.diagnosticCode ? ` (${brokenEdge.diagnosticCode})` : ''} tại dòng ${node.line ?? 1} do thay đổi trong ${srcLabel || 'PR'}.`,
         deltaLines: { added: 0, removed: 0 },
         findingCount: node.compilerErrorCount,
         isExternal: true
@@ -923,12 +1207,13 @@ export function buildFallbackArchifyBundle(
       b.deltaLines.added + b.deltaLines.removed - (a.deltaLines.added + a.deltaLines.removed)
   );
 
+  const fallbackGraphStats = archGraph.stats as ArchitectureGraphStatsMeta;
   const baSummary = {
     added: beforeAfterItems.filter((i) => i.status === 'added').length,
     modified: beforeAfterItems.filter((i) => i.status === 'modified').length,
     removed: beforeAfterItems.filter((i) => i.status === 'removed').length,
     brokenExternal: beforeAfterItems.filter((i) => i.status === 'broken-external').length,
-    circularPairs: archGraph.stats.circularEdgeCount
+    circularPairs: fallbackGraphStats.circularCycleCount ?? archGraph.stats.circularEdgeCount
   };
 
   const baMermaid: string[] = ['flowchart LR'];
@@ -1139,56 +1424,70 @@ interface NodeBadge {
   width: number;
 }
 
-function buildNodeBadges(node: ArchitectureGraphNode): NodeBadge[] {
+function buildNodeBadges(node: ArchitectureGraphNode, isLight = false): NodeBadge[] {
+  const palette = getSvgSemanticPalette(isLight);
   const badges: NodeBadge[] = [];
   if (node.compilerErrorCount > 0) {
     const text = node.compilerErrorCount > 1 ? `TS ×${node.compilerErrorCount}` : 'TS Error';
     badges.push({
       text,
-      bg: 'rgba(244, 63, 94, 0.22)',
-      fg: '#fb7185',
+      bg: isLight ? 'rgba(225, 29, 72, 0.14)' : 'rgba(244, 63, 94, 0.22)',
+      fg: palette.rose,
       width: Math.max(46, text.length * 6.2 + 12)
     });
   }
   if (node.hasCircular) {
     badges.push({
       text: 'Circular ↻',
-      bg: 'rgba(244, 63, 94, 0.18)',
-      fg: '#fb7185',
+      bg: isLight ? 'rgba(225, 29, 72, 0.12)' : 'rgba(244, 63, 94, 0.18)',
+      fg: palette.rose,
       width: 62
     });
   }
-  if (node.findingCount > 0) {
+  if (node.findingCount > 0 && !node.isExternal) {
     const text = `${node.findingCount} lỗi`;
     const isCrit = node.criticalCount > 0;
     badges.push({
       text,
-      bg: isCrit ? 'rgba(244, 63, 94, 0.18)' : 'rgba(245, 158, 11, 0.18)',
-      fg: isCrit ? '#fb7185' : '#f59e0b',
+      bg: isCrit
+        ? isLight
+          ? 'rgba(225, 29, 72, 0.12)'
+          : 'rgba(244, 63, 94, 0.18)'
+        : isLight
+          ? 'rgba(217, 119, 6, 0.14)'
+          : 'rgba(245, 158, 11, 0.18)',
+      fg: isCrit ? palette.rose : palette.amber,
       width: Math.max(38, text.length * 6 + 12)
     });
   }
   if (node.isExternal) {
     const text = node.line ? `Blast · L${node.line}` : 'Blast Radius';
+    const hasErr = node.compilerErrorCount > 0;
     badges.push({
       text,
-      bg: 'rgba(244, 63, 94, 0.16)',
-      fg: '#fb7185',
+      bg: hasErr
+        ? isLight
+          ? 'rgba(225, 29, 72, 0.12)'
+          : 'rgba(244, 63, 94, 0.16)'
+        : isLight
+          ? 'rgba(217, 119, 6, 0.14)'
+          : 'rgba(245, 158, 11, 0.16)',
+      fg: hasErr ? palette.rose : palette.amber,
       width: Math.max(66, text.length * 5.8 + 12)
     });
   } else if (node.hasBlastRadius) {
     badges.push({
       text: 'Blast Radius',
-      bg: 'rgba(245, 158, 11, 0.17)',
-      fg: '#f59e0b',
+      bg: isLight ? 'rgba(217, 119, 6, 0.14)' : 'rgba(245, 158, 11, 0.17)',
+      fg: palette.amber,
       width: 68
     });
   }
   if (node.hasCrossFeature && badges.length < 3) {
     badges.push({
       text: 'Import chéo',
-      bg: 'rgba(192, 132, 252, 0.18)',
-      fg: '#c084fc',
+      bg: isLight ? 'rgba(126, 34, 206, 0.12)' : 'rgba(192, 132, 252, 0.18)',
+      fg: palette.purple,
       width: 66
     });
   }
@@ -1299,10 +1598,13 @@ function buildBeforeAfterShareSvg(
 ): { markup: string; width: number; height: number } {
   const width = 1040;
   const visible = items.slice(0, 10);
+  const omittedCount = Math.max(0, items.length - visible.length);
   const rowH = 74;
   const headerH = 128;
-  const height = headerH + Math.max(1, visible.length) * (rowH + 10) + 32;
+  const extraFooterH = omittedCount > 0 ? 28 : 0;
+  const height = headerH + Math.max(1, visible.length) * (rowH + 10) + 32 + extraFooterH;
 
+  const palette = getSvgSemanticPalette(isLight);
   const surface = isLight ? '#ffffff' : '#151822';
   const elevated = isLight ? '#e7eaf2' : '#0e1017';
   const textPrimary = isLight ? '#0f172a' : '#f1f3f9';
@@ -1310,10 +1612,10 @@ function buildBeforeAfterShareSvg(
   const textMuted = isLight ? '#64748b' : '#8690a8';
 
   const kpis = [
-    { label: `+${bundle.beforeAfter.summary.added} Thêm mới`, color: '#10b981', bg: 'rgba(16,185,129,0.14)' },
-    { label: `~${bundle.beforeAfter.summary.modified} Thay đổi`, color: '#8b5cf6', bg: 'rgba(139,92,246,0.14)' },
-    { label: `⚠ ${bundle.beforeAfter.summary.brokenExternal} Vỡ ngoài PR`, color: '#f43f5e', bg: 'rgba(244,63,94,0.16)' },
-    { label: `↻ ${bundle.beforeAfter.summary.circularPairs} Circular`, color: '#fb7185', bg: 'rgba(244,63,94,0.14)' }
+    { label: `+${bundle.beforeAfter.summary.added} Thêm mới`, color: palette.emerald, bg: 'rgba(16,185,129,0.14)' },
+    { label: `~${bundle.beforeAfter.summary.modified} Thay đổi`, color: palette.purple, bg: 'rgba(139,92,246,0.14)' },
+    { label: `⚠ ${bundle.beforeAfter.summary.brokenExternal} Vỡ ngoài PR`, color: palette.rose, bg: 'rgba(244,63,94,0.16)' },
+    { label: `↻ ${bundle.beforeAfter.summary.circularPairs} Circular`, color: palette.rose, bg: 'rgba(244,63,94,0.14)' }
   ];
 
   const kpiSvg = kpis
@@ -1326,10 +1628,18 @@ function buildBeforeAfterShareSvg(
     })
     .join('');
 
+  const statusTextColor = (st: ArchifyBeforeAfterItem['status']): string => {
+    if (st === 'broken-external' || st === 'circular') return palette.rose;
+    if (st === 'added') return palette.emerald;
+    if (st === 'modified') return palette.purple;
+    return palette.slate;
+  };
+
   const rowsSvg = visible
     .map((item, idx) => {
       const y = headerH + idx * (rowH + 10);
       const meta = BEFORE_AFTER_STATUS_META[item.status];
+      const fgColor = statusTextColor(item.status);
       const rightTint =
         item.status === 'broken-external' || item.status === 'circular'
           ? 'rgba(244,63,94,0.13)'
@@ -1339,13 +1649,13 @@ function buildBeforeAfterShareSvg(
       return `
         <g transform="translate(28, ${y})">
           <rect x="0" y="0" width="984" height="${rowH}" rx="14" fill="${surface}" />
-          <rect x="14" y="12" width="110" height="20" rx="10" fill="${meta.accentHex}" fill-opacity="0.18" />
-          <text x="69" y="25.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="${meta.accentHex}">${escapeHtml(meta.label)}</text>
+          <rect x="14" y="12" width="110" height="20" rx="10" fill="${meta.accentHex}" fill-opacity="0.16" />
+          <text x="69" y="25.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="${fgColor}">${escapeHtml(meta.label)}</text>
           <text x="136" y="26" font-size="12.5" font-weight="700" fill="${textPrimary}">${escapeHtml(truncateText(item.label, 38))}</text>
           <text x="970" y="25" text-anchor="end" font-size="11" font-weight="700" font-family="JetBrains Mono, monospace" fill="${textMuted}">+${item.deltaLines.added} / -${item.deltaLines.removed}</text>
           <rect x="14" y="38" width="452" height="26" rx="8" fill="${elevated}" />
           <text x="24" y="55" font-size="10.5" fill="${textSecondary}">Trước: ${escapeHtml(truncateText(item.beforeSummary, 58))}</text>
-          <text x="492" y="55" text-anchor="middle" font-size="13" font-weight="700" fill="${meta.accentHex}">→</text>
+          <text x="492" y="55" text-anchor="middle" font-size="13" font-weight="700" fill="${fgColor}">→</text>
           <rect x="518" y="38" width="452" height="26" rx="8" fill="${rightTint}" />
           <text x="528" y="55" font-size="10.5" fill="${textPrimary}">Sau: ${escapeHtml(truncateText(item.afterSummary, 58))}</text>
         </g>
@@ -1353,11 +1663,17 @@ function buildBeforeAfterShareSvg(
     })
     .join('');
 
+  const omittedNoteSvg =
+    omittedCount > 0
+      ? `<text x="520" y="${height - 16}" text-anchor="middle" font-size="11" font-weight="600" fill="${textMuted}">+${omittedCount} mục thay đổi khác (xem đầy đủ trong HTML Export hoặc ứng dụng)</text>`
+      : '';
+
   const markup = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif;">
     <text x="28" y="34" font-size="16" font-weight="700" fill="${textPrimary}">Trước ↔ Sau PR · ${escapeHtml(truncateText(bundle.prTitle, 64))}</text>
     <text x="28" y="54" font-size="11.5" fill="${textMuted}">${escapeHtml(bundle.repoName)} · Archify Pro Quality ${bundle.validation.score}/100</text>
     ${kpiSvg}
     ${rowsSvg}
+    ${omittedNoteSvg}
   </svg>`;
 
   return { markup, width, height };
@@ -1366,7 +1682,7 @@ function buildBeforeAfterShareSvg(
 function buildFallbackInteractiveHtml(
   run: ReviewRun,
   bundle: ArchifyDiagramBundle,
-  activeSvgMarkup: string | null
+  svgs: { archSvgMarkup: string | null; seqSvgMarkup: string | null }
 ): string {
   const title = `PrismReview Archify Pro — ${run.pr.number ? `#${run.pr.number} ` : ''}${run.pr.title}`;
   const isLight = typeof document !== 'undefined' && document.documentElement.classList.contains('light');
@@ -1455,10 +1771,11 @@ function buildFallbackInteractiveHtml(
     </div>
 
     <div id="tab-arch" class="panel active">
-      ${activeSvgMarkup ?? '<p class="muted">Xem Mermaid Source để nhúng sơ đồ kiến trúc.</p>'}
+      ${svgs.archSvgMarkup ?? '<p class="muted">Xem Mermaid Source để nhúng sơ đồ kiến trúc (chuyển sang tab Kiến trúc trước khi xuất HTML offline).</p>'}
     </div>
 
     <div id="tab-seq" class="panel">
+      ${svgs.seqSvgMarkup ? `<div style="margin-bottom:14px;">${svgs.seqSvgMarkup}</div>` : ''}
       <table>
         <thead><tr><th>#</th><th>Loại</th><th>Hành động</th><th>Chẩn đoán</th><th>Chi tiết</th></tr></thead>
         <tbody>${sequenceRows || '<tr><td colspan="5" class="muted">Không có bước sequence.</td></tr>'}</tbody>
@@ -1531,6 +1848,13 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const [exportedHtml, setExportedHtml] = useState(false);
   const [exportingPng, setExportingPng] = useState(false);
   const [exportedPng, setExportedPng] = useState(false);
+  const [pngExportError, setPngExportError] = useState<string | null>(null);
+
+  // Reactive Light/Dark mode detection for WCAG AA SVG contrast
+  const [isLight, setIsLight] = useState<boolean>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('light')
+  );
+  const svgPalette = useMemo(() => getSvgSemanticPalette(isLight), [isLight]);
 
   // Viewport & drag-to-pan
   const [viewportWidth, setViewportWidth] = useState(960);
@@ -1577,8 +1901,26 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   );
   const effectiveBundle = archifyBundle ?? fallbackBundle;
 
-  // Reset selections when run changes
+  // Observe html.light class changes so SVG pills & badges maintain >= 4.5:1 contrast in Light Mode
   useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const root = document.documentElement;
+    const syncTheme = () => setIsLight(root.classList.contains('light'));
+    syncTheme();
+    if (typeof MutationObserver === 'undefined') return;
+    const mo = new MutationObserver(syncTheme);
+    mo.observe(root, { attributes: true, attributeFilter: ['class'] });
+    return () => mo.disconnect();
+  }, []);
+
+  // Reset selections, filters, tab, zoom & scroll cleanly when run changes
+  useEffect(() => {
+    setActiveMode('architecture');
+    setFilterMode('all');
+    setSeqFilterMode('all');
+    setBeforeAfterFilter('all');
+    setZoomMode('fit');
+    setSeqZoomMode('fit');
     setSelectedNodeId(null);
     setHoveredNodeId(null);
     setSelectedStepId(null);
@@ -1586,6 +1928,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     setHoveredStepId(null);
     setSearchQuery('');
     setValidationOpen(false);
+    setPngExportError(null);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollLeft = 0;
+      scrollContainerRef.current.scrollTop = 0;
+    }
   }, [run.id]);
 
   // Clean up feedback timers on unmount
@@ -1728,6 +2075,55 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       visibleEdges: edges.filter((e) => expandedIds.has(e.source) && expandedIds.has(e.target))
     };
   }, [effectiveGraph, filterMode]);
+
+  // Auto-clear selectedNodeId if filter switch hides it (prevents dimming the whole canvas)
+  useEffect(() => {
+    if (selectedNodeId && !visibleNodes.some((n) => n.id === selectedNodeId)) {
+      setSelectedNodeId(null);
+    }
+  }, [selectedNodeId, visibleNodes]);
+
+  // Layered Escape handling: clear local popover / search / trace FIRST before App.tsx closes PrBriefingModal
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      // Never intercept Escape if a higher-z modal (e.g., CodePeekModal at z-50) is stacked on top
+      const hasHigherOverlay = Boolean(
+        document.querySelector('.fixed.inset-0.z-50, .fixed.inset-0.z-\\[50\\], .fixed.inset-0.z-\\[60\\]')
+      );
+      if (hasHigherOverlay) return;
+
+      if (validationOpen) {
+        e.preventDefault();
+        setValidationOpen(false);
+        return;
+      }
+      if (searchQuery.trim().length > 0) {
+        e.preventDefault();
+        setSearchQuery('');
+        return;
+      }
+      if (activeMode === 'architecture' && selectedNodeId) {
+        e.preventDefault();
+        setSelectedNodeId(null);
+        return;
+      }
+      if (activeMode === 'sequence' && (selectedStepId || selectedParticipantId)) {
+        e.preventDefault();
+        setSelectedStepId(null);
+        setSelectedParticipantId(null);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [
+    validationOpen,
+    searchQuery,
+    activeMode,
+    selectedNodeId,
+    selectedStepId,
+    selectedParticipantId
+  ]);
 
   // Live node search matching
   const normalizedSearch = searchQuery.trim().toLowerCase();
@@ -2063,16 +2459,20 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     for (const edge of effectiveGraph.edges) {
       if (edge.target === node.id) {
         const peer = nodeById.get(edge.source);
-        if (peer) incoming.push({ edge, peer });
+        if (peer && !incoming.some((x) => x.peer.id === peer.id && x.edge.id === edge.id)) {
+          incoming.push({ edge, peer });
+        }
+        if (edge.bidirectional && peer && !outgoing.some((x) => x.peer.id === peer.id && x.edge.id === edge.id)) {
+          outgoing.push({ edge, peer });
+        }
       }
       if (edge.source === node.id) {
         const peer = nodeById.get(edge.target);
-        if (peer) outgoing.push({ edge, peer });
-      }
-      if (edge.bidirectional && edge.target === node.id) {
-        const peer = nodeById.get(edge.source);
-        if (peer && !outgoing.some((x) => x.peer.id === peer.id)) {
+        if (peer && !outgoing.some((x) => x.peer.id === peer.id && x.edge.id === edge.id)) {
           outgoing.push({ edge, peer });
+        }
+        if (edge.bidirectional && peer && !incoming.some((x) => x.peer.id === peer.id && x.edge.id === edge.id)) {
+          incoming.push({ edge, peer });
         }
       }
     }
@@ -2084,18 +2484,183 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     const map = new Map<string, ReturnType<typeof buildNodeBadges>>();
     for (const lane of layout.lanes) {
       for (const { node } of lane.nodes) {
-        map.set(node.id, buildNodeBadges(node));
+        map.set(node.id, buildNodeBadges(node, isLight));
       }
     }
     return map;
-  }, [layout.lanes]);
+  }, [layout.lanes, isLight]);
+
+  const renderedEdgePills = useMemo(() => {
+    interface RenderedEdgePill {
+      key: string;
+      text: string;
+      labelX: number;
+      labelY: number;
+      pillW: number;
+      pillH: number;
+      bgFill: string;
+      fgFill: string;
+      solidFill: boolean;
+      isDimmed: boolean;
+    }
+
+    interface GutterBucket {
+      targetId: string;
+      effectiveText: string;
+      count: number;
+      isBrokenBlast: boolean;
+      anyFocused: boolean;
+      anySearchMatch: boolean;
+    }
+
+    const pills: RenderedEdgePill[] = [];
+    const pillH = 18;
+    const focusedGutterBuckets = new Map<string, GutterBucket>();
+    const unfocusedGutterBuckets = new Map<string, GutterBucket>();
+
+    for (const {
+      edge,
+      labelX,
+      labelY,
+      pillText,
+      isBrokenBlast,
+      isGutterPlaced
+    } of layout.routedEdges) {
+      const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
+      const touchesSearchMatch = searchMatchedNodeIds
+        ? searchMatchedNodeIds.has(edge.source) || searchMatchedNodeIds.has(edge.target)
+        : false;
+      const isDimmed = focusedEdgeIds
+        ? !isFocused
+        : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
+
+      const alwaysShow = edge.kind === 'circular' || isBrokenBlast;
+      const showOnCleanCanvas = isFocused || alwaysShow || layout.routedEdges.length <= 12;
+      const effectiveText = showOnCleanCanvas
+        ? (pillText ?? (isFocused && edge.label ? truncateText(edge.label, 14) : null))
+        : null;
+      if (!effectiveText) continue;
+
+      if (isGutterPlaced && layout.nodePosMap.has(edge.target)) {
+        const groupKey = `${edge.target}::${effectiveText}`;
+        const bucketMap =
+          focusedEdgeIds && isFocused ? focusedGutterBuckets : unfocusedGutterBuckets;
+        const existing = bucketMap.get(groupKey);
+        if (existing) {
+          existing.count += 1;
+          existing.isBrokenBlast = existing.isBrokenBlast || isBrokenBlast;
+          existing.anyFocused = existing.anyFocused || isFocused;
+          existing.anySearchMatch = existing.anySearchMatch || touchesSearchMatch;
+        } else {
+          bucketMap.set(groupKey, {
+            targetId: edge.target,
+            effectiveText,
+            count: 1,
+            isBrokenBlast,
+            anyFocused: isFocused,
+            anySearchMatch: touchesSearchMatch
+          });
+        }
+        continue;
+      }
+
+      const pillW = Math.max(46, effectiveText.length * 5.8 + 14);
+      const solidFill = isBrokenBlast || edge.kind === 'circular';
+      const bgFill =
+        edge.kind === 'circular' || isBrokenBlast
+          ? '#f43f5e'
+          : edge.kind === 'blast-radius'
+            ? '#f59e0b'
+            : '#8b5cf6';
+      const fgFill = solidFill
+        ? '#ffffff'
+        : edge.kind === 'blast-radius'
+          ? svgPalette.amber
+          : svgPalette.purple;
+
+      pills.push({
+        key: `lbl-${edge.id}`,
+        text: effectiveText,
+        labelX,
+        labelY,
+        pillW,
+        pillH,
+        bgFill,
+        fgFill,
+        solidFill,
+        isDimmed
+      });
+    }
+
+    const mergedGutterByTarget = new Map<string, Array<GutterBucket & { isDimmed: boolean }>>();
+
+    const pushBucket = (bucket: GutterBucket, isDimmed: boolean) => {
+      const list = mergedGutterByTarget.get(bucket.targetId) ?? [];
+      list.push({ ...bucket, isDimmed });
+      mergedGutterByTarget.set(bucket.targetId, list);
+    };
+
+    for (const [key, bucket] of unfocusedGutterBuckets.entries()) {
+      if (focusedEdgeIds && focusedGutterBuckets.has(key)) continue;
+      const isDimmed = focusedEdgeIds
+        ? true
+        : Boolean(searchMatchedNodeIds) && !bucket.anySearchMatch;
+      pushBucket(bucket, isDimmed);
+    }
+
+    for (const bucket of focusedGutterBuckets.values()) {
+      pushBucket(bucket, false);
+    }
+
+    for (const [targetId, buckets] of mergedGutterByTarget.entries()) {
+      const tgtPos = layout.nodePosMap.get(targetId);
+      if (!tgtPos) continue;
+      buckets.sort(
+        (a, b) =>
+          Number(b.anyFocused) - Number(a.anyFocused) ||
+          Number(b.isBrokenBlast) - Number(a.isBrokenBlast) ||
+          a.effectiveText.localeCompare(b.effectiveText)
+      );
+      const baseCenterY = tgtPos.y + NODE_H / 2;
+
+      buckets.forEach((bucket, idx) => {
+        // Clamp gutter pill text so pillW <= 68px and stays strictly inside the 80px inter-lane gutter!
+        const displayText =
+          bucket.count > 1
+            ? `${truncateText(bucket.effectiveText, 7)} ×${bucket.count}`
+            : truncateText(bucket.effectiveText, 9);
+        const pillW = Math.min(68, Math.max(44, displayText.length * 5.6 + 12));
+        const labelX = tgtPos.x - pillW / 2 - 10;
+        const staggerY = buckets.length > 1 ? (idx - (buckets.length - 1) / 2) * 20 : 0;
+        const labelY = baseCenterY + staggerY;
+        const solidFill = bucket.isBrokenBlast;
+        const bgFill = bucket.isBrokenBlast ? '#f43f5e' : '#f59e0b';
+        const fgFill = solidFill ? '#ffffff' : svgPalette.amber;
+
+        pills.push({
+          key: `lbl-gutter-${targetId}-${bucket.effectiveText}-${bucket.anyFocused ? 'f' : 'u'}`,
+          text: displayText,
+          labelX,
+          labelY,
+          pillW,
+          pillH,
+          bgFill,
+          fgFill,
+          solidFill,
+          isDimmed: bucket.isDimmed
+        });
+      });
+    }
+
+    return pills;
+  }, [layout.routedEdges, layout.nodePosMap, focusedEdgeIds, searchMatchedNodeIds, svgPalette]);
 
   const zoomScale = useMemo(() => {
     if (zoomMode === '70') return 0.7;
     if (zoomMode === '100') return 1;
     if (zoomMode === '125') return 1.25;
-    const available = Math.max(360, viewportWidth - 20);
-    return Math.min(1.06, Math.max(0.55, available / layout.totalWidth));
+    const available = Math.max(320, viewportWidth - 20);
+    return Math.min(1.06, Math.max(0.32, available / layout.totalWidth));
   }, [zoomMode, viewportWidth, layout.totalWidth]);
 
   // ---------------------------------------------------------------------------
@@ -2135,12 +2700,20 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       (s) => colPositions.has(s.fromId) && colPositions.has(s.toId)
     );
 
+    const lastParticipantId = participants.length > 0 ? participants[participants.length - 1].id : null;
+    const hasRightSelfCall = Boolean(
+      lastParticipantId &&
+        validSteps.some((s) => s.fromId === lastParticipantId && s.toId === lastParticipantId)
+    );
+    const extraRightPad = hasRightSelfCall ? 185 : 0;
+
     const totalWidth = Math.max(
       620,
       SEQ_PAD_X * 2 +
         participants.length * SEQ_COL_W +
         Math.max(0, participants.length - 1) * SEQ_COL_GAP +
-        36
+        36 +
+        extraRightPad
     );
     const totalHeight = Math.max(
       320,
@@ -2171,8 +2744,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     if (seqZoomMode === '70') return 0.7;
     if (seqZoomMode === '100') return 1;
     if (seqZoomMode === '125') return 1.25;
-    const available = Math.max(360, viewportWidth - 20);
-    return Math.min(1.06, Math.max(0.58, available / sequenceData.totalWidth));
+    const available = Math.max(320, viewportWidth - 20);
+    return Math.min(1.06, Math.max(0.32, available / sequenceData.totalWidth));
   }, [seqZoomMode, viewportWidth, sequenceData.totalWidth]);
 
   const selectedSequenceStep = useMemo(() => {
@@ -2212,8 +2785,43 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   }, [effectiveBundle?.beforeAfter.items, beforeAfterFilter, normalizedSearch]);
 
   // ---------------------------------------------------------------------------
-  // Canvas Panning & Interactions
+  // Canvas Panning & Interactions (window-level mousemove/mouseup prevents stuck pan on mouse leave)
   // ---------------------------------------------------------------------------
+  const stopPanning = useCallback(() => {
+    if (panStateRef.current.active) {
+      panStateRef.current.active = false;
+      setIsPanning(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isPanning) return;
+    const onWinMouseMove = (e: MouseEvent) => {
+      const pan = panStateRef.current;
+      if (!pan.active) return;
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const dx = e.clientX - pan.startX;
+      const dy = e.clientY - pan.startY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+        pan.moved = true;
+      }
+      el.scrollLeft = pan.scrollLeft - dx;
+      el.scrollTop = pan.scrollTop - dy;
+    };
+    const onWinMouseUp = () => {
+      stopPanning();
+    };
+    window.addEventListener('mousemove', onWinMouseMove);
+    window.addEventListener('mouseup', onWinMouseUp);
+    window.addEventListener('blur', onWinMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onWinMouseMove);
+      window.removeEventListener('mouseup', onWinMouseUp);
+      window.removeEventListener('blur', onWinMouseUp);
+    };
+  }, [isPanning, stopPanning]);
+
   const handleCanvasMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | SVGElement;
@@ -2231,27 +2839,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     setIsPanning(true);
   }, []);
 
-  const handleCanvasMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    const pan = panStateRef.current;
-    if (!pan.active) return;
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const dx = e.clientX - pan.startX;
-    const dy = e.clientY - pan.startY;
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-      pan.moved = true;
-    }
-    el.scrollLeft = pan.scrollLeft - dx;
-    el.scrollTop = pan.scrollTop - dy;
-  }, []);
-
-  const stopPanning = useCallback(() => {
-    if (panStateRef.current.active) {
-      panStateRef.current.active = false;
-      setIsPanning(false);
-    }
-  }, []);
-
   const scrollNodeIntoView = useCallback(
     (nodeId: string) => {
       const pos = layout.nodePosMap.get(nodeId);
@@ -2264,10 +2851,46 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     [layout.nodePosMap, zoomScale]
   );
 
+  // Resolve exact broken/affected line for external or PR files (used by Before/After & Sequence CTAs)
+  const resolveEntityLine = useCallback(
+    (filePath?: string, explicitLine?: number): number | undefined => {
+      if (explicitLine && explicitLine > 0) return explicitLine;
+      if (!filePath) return undefined;
+      const norm = normalizePosixPath(filePath);
+      let bestLine: number | undefined;
+      let bestBroken = false;
+      for (const u of run.units) {
+        for (const c of u.blastRadius) {
+          if (normalizePosixPath(c.filePath) !== norm || c.line <= 0) continue;
+          const broken = Boolean(c.compilerBroken);
+          if (
+            bestLine === undefined ||
+            (broken && !bestBroken) ||
+            (broken === bestBroken && c.line < bestLine)
+          ) {
+            bestLine = c.line;
+            bestBroken = broken;
+          }
+        }
+      }
+      if (bestLine !== undefined) return bestLine;
+      const node = effectiveGraph?.nodes.find((n) => normalizePosixPath(n.filePath) === norm);
+      return node?.line && node.line > 0 ? node.line : undefined;
+    },
+    [run.units, effectiveGraph?.nodes]
+  );
+
   const handleSearchKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       if (e.key === 'Escape') {
-        setSearchQuery('');
+        e.preventDefault();
+        e.stopPropagation();
+        e.nativeEvent.stopPropagation();
+        if (searchQuery) {
+          setSearchQuery('');
+        } else {
+          e.currentTarget.blur();
+        }
         return;
       }
       if (e.key === 'Enter' && activeMode === 'architecture' && searchMatchedNodes.length > 0) {
@@ -2277,7 +2900,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         scrollNodeIntoView(first.id);
       }
     },
-    [activeMode, searchMatchedNodes, scrollNodeIntoView]
+    [activeMode, searchQuery, searchMatchedNodes, scrollNodeIntoView]
   );
 
   const handleNodeDoubleClick = useCallback(
@@ -2390,14 +3013,18 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       }
 
       if (!htmlContent) {
-        const activeSvg =
-          activeMode === 'sequence'
-            ? seqSvgRef.current
-            : activeMode === 'architecture'
-              ? archSvgRef.current
-              : null;
-        const resolvedSvg = activeSvg ? resolveCssVariablesInSvg(activeSvg).markup : null;
-        htmlContent = buildFallbackInteractiveHtml(run, effectiveBundle, resolvedSvg);
+        const archSvgMarkup =
+          activeMode === 'architecture' && archSvgRef.current
+            ? resolveCssVariablesInSvg(archSvgRef.current).markup
+            : null;
+        const seqSvgMarkup =
+          activeMode === 'sequence' && seqSvgRef.current
+            ? resolveCssVariablesInSvg(seqSvgRef.current).markup
+            : null;
+        htmlContent = buildFallbackInteractiveHtml(run, effectiveBundle, {
+          archSvgMarkup,
+          seqSvgMarkup
+        });
       }
 
       const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
@@ -2417,6 +3044,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const handleExportPng = useCallback(async () => {
     if (!effectiveBundle || exportingPng) return;
     setExportingPng(true);
+    setPngExportError(null);
     try {
       const isLight = document.documentElement.classList.contains('light');
       const backdropHex = isLight ? '#f8fafc' : '#0c0e14';
@@ -2512,18 +3140,30 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         pngTimerRef.current = null;
         setExportedPng(false);
       }, 2400);
-    } catch {
-      // Silently ignore if browser blocks rasterization
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không thể xuất ảnh PNG';
+      setPngExportError(msg);
+      if (pngTimerRef.current !== null) window.clearTimeout(pngTimerRef.current);
+      pngTimerRef.current = window.setTimeout(() => {
+        pngTimerRef.current = null;
+        setPngExportError(null);
+      }, 3200);
     } finally {
       setExportingPng(false);
     }
   }, [activeMode, beforeAfterItems, effectiveBundle, exportingPng, run]);
 
-  const stats = effectiveGraph?.stats;
-  const circularCount = stats?.circularEdgeCount ?? 0;
-  const blastCount = Math.max(stats?.blastRadiusEdgeCount ?? 0, stats?.externalImpactCount ?? 0);
+  const stats = effectiveGraph?.stats as ArchitectureGraphStatsMeta | undefined;
+  const circularCount = stats?.circularCycleCount ?? stats?.circularEdgeCount ?? 0;
+  const blastCount = stats?.totalExternalImpactCount ?? stats?.externalImpactCount ?? 0;
+  const renderedExternalNodeCount = useMemo(
+    () => (effectiveGraph?.nodes ?? []).filter((n) => n.isExternal).length,
+    [effectiveGraph?.nodes]
+  );
+  const omittedExternalNodes =
+    stats?.omittedExternalNodes ?? Math.max(0, blastCount - renderedExternalNodeCount);
   const crossCount = stats?.crossFeatureEdgeCount ?? 0;
-  const hasExternalImpacts = (stats?.externalImpactCount ?? 0) > 0;
+  const hasExternalImpacts = blastCount > 0;
   const validation = effectiveBundle?.validation ?? null;
 
   // Loading state (only if no fallback graph available yet)
@@ -2865,20 +3505,26 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             onClick={() => void handleExportPng()}
             disabled={!effectiveBundle || exportingPng}
             className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
-              exportedPng
-                ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
-                : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
+              pngExportError
+                ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
+                : exportedPng
+                  ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
             }`}
-            title="Tải ảnh PNG độ phân giải 2x Retina của chế độ hiện tại"
+            title={pngExportError ?? 'Tải ảnh PNG độ phân giải 2x Retina của chế độ hiện tại'}
           >
             {exportingPng ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600 dark:text-violet-300" />
+            ) : pngExportError ? (
+              <AlertTriangle className="h-3.5 w-3.5" />
             ) : exportedPng ? (
               <Check className="h-3.5 w-3.5" />
             ) : (
               <ImageDown className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
             )}
-            <span>{exportedPng ? '✓ Đã tải PNG' : 'Tải PNG'}</span>
+            <span>
+              {pngExportError ? 'Lỗi xuất PNG' : exportedPng ? '✓ Đã tải PNG' : 'Tải PNG'}
+            </span>
           </button>
 
           {/* Copy Mermaid (for current mode) */}
@@ -3054,11 +3700,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             <div
               ref={scrollContainerRef}
               onMouseDown={handleCanvasMouseDown}
-              onMouseMove={handleCanvasMouseMove}
-              onMouseUp={stopPanning}
-              onMouseLeave={stopPanning}
               onClick={(e) => {
-                if (panStateRef.current.moved) return;
+                if (panStateRef.current.moved) {
+                  panStateRef.current.moved = false;
+                  return;
+                }
                 const target = e.target as HTMLElement | SVGElement;
                 if (!target.closest('[data-graph-node="true"]')) {
                   setSelectedNodeId(null);
@@ -3085,8 +3731,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   viewBox={`0 0 ${layout.totalWidth} ${layout.totalHeight}`}
                   className="block shrink-0 text-[var(--text-primary)]"
                   style={{
-                    transform: 'translateZ(0)',
-                    willChange: 'transform',
                     contain: 'layout style paint'
                   }}
                   role="img"
@@ -3256,7 +3900,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           fontSize="10"
                           fontWeight="700"
                           fontFamily="JetBrains Mono, ui-monospace, monospace"
-                          fill={lane.meta.accentHex}
+                          fill={getLaneTextColor(lane.meta.id, svgPalette)}
                         >
                           {lane.nodes.length}
                         </text>
@@ -3405,13 +4049,31 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           <g
                             key={node.id}
                             data-graph-node="true"
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`${node.label}, ${node.filePath}, rủi ro ${node.riskScore}`}
                             transform={`translate(${x}, ${y})`}
                             opacity={isDimmed ? 0.16 : 1}
-                            style={{ cursor: 'pointer' }}
+                            style={{ cursor: 'pointer', outline: 'none' }}
                             onMouseEnter={() => setHoveredNodeId(node.id)}
                             onMouseLeave={() =>
                               setHoveredNodeId((cur) => (cur === node.id ? null : cur))
                             }
+                            onFocus={() => setHoveredNodeId(node.id)}
+                            onBlur={() =>
+                              setHoveredNodeId((cur) => (cur === node.id ? null : cur))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (selectedNodeId === node.id && e.key === 'Enter') {
+                                  handleNodeDoubleClick(node);
+                                } else {
+                                  setSelectedNodeId(node.id);
+                                }
+                              }
+                            }}
                             onClick={(e) => {
                               e.stopPropagation();
                               setSelectedNodeId(node.id);
@@ -3514,7 +4176,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                               fontSize="9.5"
                               fontWeight="700"
                               fontFamily="JetBrains Mono, ui-monospace, monospace"
-                              fill={riskHex}
+                              fill={getRiskTextColor(node.riskTier, svgPalette)}
                             >
                               {node.riskScore}
                             </text>
@@ -3565,205 +4227,40 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     )}
                   </g>
 
-                  {/* Layer 4: Floating Edge Pills (Circular, Deduplicated Gutter TS Error Pills, Blast Labels) */}
+                  {/* Layer 4: Floating Edge Pills (Memoized — Circular, Deduplicated Gutter TS Error Pills, Blast Labels) */}
                   <g pointerEvents="none">
-                    {(() => {
-                      interface RenderedEdgePill {
-                        key: string;
-                        text: string;
-                        labelX: number;
-                        labelY: number;
-                        pillW: number;
-                        pillH: number;
-                        bgFill: string;
-                        solidFill: boolean;
-                        isDimmed: boolean;
-                      }
-
-                      interface GutterBucket {
-                        targetId: string;
-                        effectiveText: string;
-                        count: number;
-                        isBrokenBlast: boolean;
-                        anyFocused: boolean;
-                        anySearchMatch: boolean;
-                      }
-
-                      const pills: RenderedEdgePill[] = [];
-                      const pillH = 18;
-                      const focusedGutterBuckets = new Map<string, GutterBucket>();
-                      const unfocusedGutterBuckets = new Map<string, GutterBucket>();
-
-                      for (const {
-                        edge,
-                        labelX,
-                        labelY,
-                        pillText,
-                        isBrokenBlast,
-                        isGutterPlaced
-                      } of layout.routedEdges) {
-                        const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
-                        const touchesSearchMatch = searchMatchedNodeIds
-                          ? searchMatchedNodeIds.has(edge.source) ||
-                            searchMatchedNodeIds.has(edge.target)
-                          : false;
-                        const isDimmed = focusedEdgeIds
-                          ? !isFocused
-                          : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
-
-                        const alwaysShow = edge.kind === 'circular' || isBrokenBlast;
-                        const showOnCleanCanvas =
-                          isFocused || alwaysShow || layout.routedEdges.length <= 12;
-                        const effectiveText = showOnCleanCanvas
-                          ? (pillText ??
-                            (isFocused && edge.label ? truncateText(edge.label, 16) : null))
-                          : null;
-                        if (!effectiveText) continue;
-
-                        if (isGutterPlaced && layout.nodePosMap.has(edge.target)) {
-                          const groupKey = `${edge.target}::${effectiveText}`;
-                          const bucketMap =
-                            focusedEdgeIds && isFocused
-                              ? focusedGutterBuckets
-                              : unfocusedGutterBuckets;
-                          const existing = bucketMap.get(groupKey);
-                          if (existing) {
-                            existing.count += 1;
-                            existing.isBrokenBlast = existing.isBrokenBlast || isBrokenBlast;
-                            existing.anyFocused = existing.anyFocused || isFocused;
-                            existing.anySearchMatch = existing.anySearchMatch || touchesSearchMatch;
-                          } else {
-                            bucketMap.set(groupKey, {
-                              targetId: edge.target,
-                              effectiveText,
-                              count: 1,
-                              isBrokenBlast,
-                              anyFocused: isFocused,
-                              anySearchMatch: touchesSearchMatch
-                            });
-                          }
-                          continue;
-                        }
-
-                        const pillW = Math.max(46, effectiveText.length * 5.8 + 14);
-                        const solidFill = isBrokenBlast || edge.kind === 'circular';
-                        const bgFill =
-                          edge.kind === 'circular' || isBrokenBlast
-                            ? '#f43f5e'
-                            : edge.kind === 'blast-radius'
-                              ? '#f59e0b'
-                              : '#8b5cf6';
-
-                        pills.push({
-                          key: `lbl-${edge.id}`,
-                          text: effectiveText,
-                          labelX,
-                          labelY,
-                          pillW,
-                          pillH,
-                          bgFill,
-                          solidFill,
-                          isDimmed
-                        });
-                      }
-
-                      // Deduplicate multi-source gutter pills per (target, effectiveText).
-                      // When a node is hovered/selected, focused buckets supersede unfocused siblings.
-                      const mergedGutterByTarget = new Map<
-                        string,
-                        Array<GutterBucket & { isDimmed: boolean }>
-                      >();
-
-                      const pushBucket = (bucket: GutterBucket, isDimmed: boolean) => {
-                        const list = mergedGutterByTarget.get(bucket.targetId) ?? [];
-                        list.push({ ...bucket, isDimmed });
-                        mergedGutterByTarget.set(bucket.targetId, list);
-                      };
-
-                      for (const [key, bucket] of unfocusedGutterBuckets.entries()) {
-                        if (focusedEdgeIds && focusedGutterBuckets.has(key)) continue;
-                        const isDimmed = focusedEdgeIds
-                          ? true
-                          : Boolean(searchMatchedNodeIds) && !bucket.anySearchMatch;
-                        pushBucket(bucket, isDimmed);
-                      }
-
-                      for (const bucket of focusedGutterBuckets.values()) {
-                        pushBucket(bucket, false);
-                      }
-
-                      for (const [targetId, buckets] of mergedGutterByTarget.entries()) {
-                        const tgtPos = layout.nodePosMap.get(targetId);
-                        if (!tgtPos) continue;
-                        buckets.sort(
-                          (a, b) =>
-                            Number(b.anyFocused) - Number(a.anyFocused) ||
-                            Number(b.isBrokenBlast) - Number(a.isBrokenBlast) ||
-                            a.effectiveText.localeCompare(b.effectiveText)
-                        );
-                        const baseCenterY = tgtPos.y + NODE_H / 2;
-
-                        buckets.forEach((bucket, idx) => {
-                          const displayText =
-                            bucket.count > 1
-                              ? `${bucket.effectiveText} ×${bucket.count}`
-                              : bucket.effectiveText;
-                          const pillW = Math.max(46, displayText.length * 5.8 + 14);
-                          // Right edge stays strictly 10px before target card so it never clips/overlaps
-                          const labelX = tgtPos.x - pillW / 2 - 10;
-                          const staggerY =
-                            buckets.length > 1 ? (idx - (buckets.length - 1) / 2) * 22 : 0;
-                          const labelY = baseCenterY + staggerY;
-                          const solidFill = bucket.isBrokenBlast;
-                          const bgFill = bucket.isBrokenBlast ? '#f43f5e' : '#f59e0b';
-
-                          pills.push({
-                            key: `lbl-gutter-${targetId}-${bucket.effectiveText}-${bucket.anyFocused ? 'f' : 'u'}`,
-                            text: displayText,
-                            labelX,
-                            labelY,
-                            pillW,
-                            pillH,
-                            bgFill,
-                            solidFill,
-                            isDimmed: bucket.isDimmed
-                          });
-                        });
-                      }
-
-                      return pills.map((p) => (
-                        <g key={p.key} opacity={p.isDimmed ? 0.14 : 1}>
-                          <rect
-                            x={p.labelX - p.pillW / 2}
-                            y={p.labelY - p.pillH / 2}
-                            width={p.pillW}
-                            height={p.pillH}
-                            rx="9"
-                            fill="var(--bg-surface)"
-                          />
-                          <rect
-                            x={p.labelX - p.pillW / 2}
-                            y={p.labelY - p.pillH / 2}
-                            width={p.pillW}
-                            height={p.pillH}
-                            rx="9"
-                            fill={p.bgFill}
-                            fillOpacity={p.solidFill ? 0.92 : 0.2}
-                          />
-                          <text
-                            x={p.labelX}
-                            y={p.labelY + 3.2}
-                            textAnchor="middle"
-                            fontSize="9.2"
-                            fontWeight="700"
-                            fontFamily="JetBrains Mono, ui-monospace, monospace"
-                            fill={p.solidFill ? '#ffffff' : p.bgFill}
-                          >
-                            {p.text}
-                          </text>
-                        </g>
-                      ));
-                    })()}
+                    {renderedEdgePills.map((p) => (
+                      <g key={p.key} opacity={p.isDimmed ? 0.14 : 1}>
+                        <rect
+                          x={p.labelX - p.pillW / 2}
+                          y={p.labelY - p.pillH / 2}
+                          width={p.pillW}
+                          height={p.pillH}
+                          rx="9"
+                          fill="var(--bg-surface)"
+                        />
+                        <rect
+                          x={p.labelX - p.pillW / 2}
+                          y={p.labelY - p.pillH / 2}
+                          width={p.pillW}
+                          height={p.pillH}
+                          rx="9"
+                          fill={p.bgFill}
+                          fillOpacity={p.solidFill ? 0.92 : isLight ? 0.16 : 0.2}
+                        />
+                        <text
+                          x={p.labelX}
+                          y={p.labelY + 3.2}
+                          textAnchor="middle"
+                          fontSize="9.2"
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, ui-monospace, monospace"
+                          fill={p.fgFill}
+                        >
+                          {p.text}
+                        </text>
+                      </g>
+                    ))}
                   </g>
                 </svg>
               </div>
@@ -3778,10 +4275,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   <Network className="h-3 w-3 text-violet-600 dark:text-violet-300" />
                   {stats?.prNodeCount ?? 0} PR node
                 </span>
-                {(stats?.externalImpactCount ?? 0) > 0 && (
+                {blastCount > 0 && (
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/14 px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
                     <Radio className="h-3 w-3 animate-pulse" />
-                    {stats?.externalImpactCount} ngoài PR
+                    {blastCount} ngoài PR
+                  </span>
+                )}
+                {omittedExternalNodes > 0 && (
+                  <span className="rounded-full bg-amber-500/12 px-2 py-0.5 font-mono text-[10px] font-medium text-amber-800 tabular-nums dark:text-amber-300">
+                    +{omittedExternalNodes} ngoài PR thu gọn
                   </span>
                 )}
                 {circularCount > 0 && (
@@ -4044,7 +4546,12 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           <button
                             key={`in-${edge.id}-${peer.id}`}
                             type="button"
-                            onClick={() => setSelectedNodeId(peer.id)}
+                            onClick={() => {
+                              if (!visibleNodes.some((n) => n.id === peer.id)) {
+                                setFilterMode('all');
+                              }
+                              setSelectedNodeId(peer.id);
+                            }}
                             className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-hover)]"
                           >
                             <span
@@ -4082,7 +4589,12 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           <button
                             key={`out-${edge.id}-${peer.id}`}
                             type="button"
-                            onClick={() => setSelectedNodeId(peer.id)}
+                            onClick={() => {
+                              if (!visibleNodes.some((n) => n.id === peer.id)) {
+                                setFilterMode('all');
+                              }
+                              setSelectedNodeId(peer.id);
+                            }}
                             className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-hover)]"
                           >
                             <span
@@ -4299,11 +4811,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             <div
               ref={scrollContainerRef}
               onMouseDown={handleCanvasMouseDown}
-              onMouseMove={handleCanvasMouseMove}
-              onMouseUp={stopPanning}
-              onMouseLeave={stopPanning}
               onClick={(e) => {
-                if (panStateRef.current.moved) return;
+                if (panStateRef.current.moved) {
+                  panStateRef.current.moved = false;
+                  return;
+                }
                 const target = e.target as HTMLElement | SVGElement;
                 if (!target.closest('[data-graph-node="true"]')) {
                   setSelectedStepId(null);
@@ -4331,8 +4843,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   viewBox={`0 0 ${sequenceData.totalWidth} ${sequenceData.totalHeight}`}
                   className="block shrink-0 text-[var(--text-primary)]"
                   style={{
-                    transform: 'translateZ(0)',
-                    willChange: 'transform',
                     contain: 'layout style paint'
                   }}
                   role="img"
@@ -4521,7 +5031,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           y="15.5"
                           fontSize="9.5"
                           fontWeight="700"
-                          fill={roleMeta.accentHex}
+                          fill={getRoleTextColor(p.role, svgPalette)}
                         >
                           {roleMeta.label}
                         </text>
@@ -4574,6 +5084,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
                     const kindMeta = SEQUENCE_STEP_KIND_META[step.kind];
                     const strokeColor = kindMeta.colorHex;
+                    const pillFgColor = getStepKindTextColor(step.kind, svgPalette);
                     const isBroken = step.kind === 'broken';
                     const isCircular = step.kind === 'circular';
                     const isSelfCall = step.fromId === step.toId;
@@ -4596,10 +5107,14 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           ? '4 3'
                           : undefined;
 
+                    const maxSpanPx = isSelfCall
+                      ? 176
+                      : Math.min(260, Math.max(150, Math.abs(toPos.cx - fromPos.cx) - 24));
+                    const maxLabelChars = Math.max(16, Math.min(30, Math.floor((maxSpanPx - 20) / 5.9)));
                     const rawLabel = step.diagnosticCode
-                      ? `${step.diagnosticCode} · ${truncateText(step.label, 24)}`
-                      : truncateText(step.label, 30);
-                    const pillW = Math.min(260, Math.max(76, rawLabel.length * 5.9 + 20));
+                      ? truncateText(`${step.diagnosticCode} · ${step.label}`, maxLabelChars)
+                      : truncateText(step.label, maxLabelChars);
+                    const pillW = Math.min(maxSpanPx, Math.max(76, rawLabel.length * 5.9 + 20));
                     const pillH = 21;
 
                     if (isSelfCall) {
@@ -4678,7 +5193,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             fontSize="9.8"
                             fontWeight="700"
                             fontFamily="JetBrains Mono, ui-monospace, monospace"
-                            fill={isBroken ? '#ffffff' : strokeColor}
+                            fill={isBroken ? '#ffffff' : pillFgColor}
                           >
                             {rawLabel}
                           </text>
@@ -4767,7 +5282,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           strokeDasharray={dashArray}
                           strokeLinecap="round"
                           markerEnd={markerEnd}
-                          markerStart={isCircular ? 'url(#seq-arrow-circular)' : undefined}
                         />
 
                         {/* Numbered step circle */}
@@ -4819,7 +5333,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           fontSize="9.8"
                           fontWeight="700"
                           fontFamily="JetBrains Mono, ui-monospace, monospace"
-                          fill={isBroken || isCircular ? '#ffffff' : strokeColor}
+                          fill={isBroken || isCircular ? '#ffffff' : pillFgColor}
                         >
                           {rawLabel}
                         </text>
@@ -4907,11 +5421,32 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
               <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                 {(() => {
-                  const targetIsExternal = selectedSequenceStep.to?.role === 'external';
-                  const targetFile =
-                    selectedSequenceStep.step.filePath ??
-                    selectedSequenceStep.to?.filePath ??
-                    selectedSequenceStep.from?.filePath;
+                  const externalParticipant =
+                    selectedSequenceStep.from?.role === 'external'
+                      ? selectedSequenceStep.from
+                      : selectedSequenceStep.to?.role === 'external'
+                        ? selectedSequenceStep.to
+                        : null;
+                  const stepFileNorm = selectedSequenceStep.step.filePath
+                    ? normalizePosixPath(selectedSequenceStep.step.filePath)
+                    : undefined;
+                  const stepFileInPr = stepFileNorm
+                    ? run.units.some((u) =>
+                        u.files.some((f) => normalizePosixPath(f.path) === stepFileNorm)
+                      )
+                    : false;
+                  const targetIsExternal = Boolean(
+                    externalParticipant && (!stepFileNorm || !stepFileInPr)
+                  );
+                  const targetFile = targetIsExternal
+                    ? (selectedSequenceStep.step.filePath ?? externalParticipant?.filePath)
+                    : (selectedSequenceStep.step.filePath ??
+                        selectedSequenceStep.from?.filePath ??
+                        selectedSequenceStep.to?.filePath);
+                  const targetLine = resolveEntityLine(
+                    targetFile,
+                    selectedSequenceStep.step.line
+                  );
                   const targetUnit = targetIsExternal
                     ? undefined
                     : (selectedSequenceStep.from?.unitId ?? selectedSequenceStep.to?.unitId);
@@ -4924,8 +5459,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             handleOpenEntity({
                               filePath: targetFile,
                               unitId: targetUnit,
-                              line: selectedSequenceStep.step.line,
-                              label: selectedSequenceStep.step.label,
+                              line: targetLine,
+                              label: externalParticipant?.label ?? selectedSequenceStep.step.label,
                               isExternal: targetIsExternal,
                               subtitle: selectedSequenceStep.step.diagnosticCode
                                 ? `Sequence · ${selectedSequenceStep.step.diagnosticCode}`
@@ -4954,9 +5489,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       {onOpenInEditor && targetFile && (
                         <button
                           type="button"
-                          onClick={() =>
-                            onOpenInEditor(targetFile, selectedSequenceStep.step.line ?? 1)
-                          }
+                          onClick={() => onOpenInEditor(targetFile, targetLine ?? 1)}
                           className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                         >
                           <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
@@ -5013,6 +5546,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       handleOpenEntity({
                         filePath: selectedSequenceParticipant.participant.filePath,
                         unitId: selectedSequenceParticipant.participant.unitId,
+                        line: resolveEntityLine(selectedSequenceParticipant.participant.filePath),
                         label: selectedSequenceParticipant.participant.label,
                         isExternal: selectedSequenceParticipant.participant.role === 'external'
                       })
@@ -5040,7 +5574,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   <button
                     type="button"
                     onClick={() =>
-                      onOpenInEditor(selectedSequenceParticipant.participant.filePath!, 1)
+                      onOpenInEditor(
+                        selectedSequenceParticipant.participant.filePath!,
+                        resolveEntityLine(selectedSequenceParticipant.participant.filePath) ?? 1
+                      )
                     }
                     className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                   >
@@ -5296,6 +5833,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               {beforeAfterItems.map((item) => {
                 const statusMeta = BEFORE_AFTER_STATUS_META[item.status];
                 const chapterMeta = LANE_META[item.chapter] ?? LANE_META['config-tests'];
+                const itemLine = resolveEntityLine(
+                  item.filePath,
+                  (item as BeforeAfterItemWithLine).line
+                );
 
                 return (
                   <div
@@ -5346,6 +5887,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             handleOpenEntity({
                               filePath: item.filePath,
                               unitId: item.unitId,
+                              line: itemLine,
                               label: item.label,
                               isExternal: item.isExternal || item.status === 'broken-external',
                               subtitle: `Trước ↔ Sau PR · ${statusMeta.label}`
@@ -5373,7 +5915,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         {onOpenInEditor && (
                           <button
                             type="button"
-                            onClick={() => onOpenInEditor(item.filePath, 1)}
+                            onClick={() => onOpenInEditor(item.filePath, itemLine ?? 1)}
                             className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                           >
                             <ExternalLink className="h-3 w-3 text-violet-600 dark:text-violet-300" />

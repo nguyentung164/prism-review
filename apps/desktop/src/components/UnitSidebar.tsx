@@ -31,6 +31,7 @@ import {
 export type SidebarGroupMode = 'risk' | 'cluster' | 'chapters';
 
 interface UnitSidebarProps {
+  runId?: string;
   width: number;
   units: AngularUnit[];
   orderedUnits: AngularUnit[];
@@ -38,6 +39,7 @@ interface UnitSidebarProps {
   findings: Finding[];
   activeTab: ReviewFilterTab;
   selectedUnitId: string | null;
+  selectedFilePath?: string | null;
   groupMode: SidebarGroupMode;
   onChangeGroupMode: (mode: SidebarGroupMode) => void;
   search: string;
@@ -54,10 +56,12 @@ interface UnitSidebarProps {
   onToggleOnlyChangedSincePrevRun: () => void;
   reviewedUnitIds: Set<string>;
   onSelectUnit: (unitId: string, filePath?: string) => void;
+  onResetFilters?: () => void;
 }
 
 export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
   ({
+    runId,
     width,
     units,
     orderedUnits,
@@ -65,6 +69,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     findings,
     activeTab,
     selectedUnitId,
+    selectedFilePath,
     groupMode,
     onChangeGroupMode,
     search,
@@ -80,11 +85,51 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     onlyChangedSincePrevRun,
     onToggleOnlyChangedSincePrevRun,
     reviewedUnitIds,
-    onSelectUnit
+    onSelectUnit,
+    onResetFilters
   }) => {
     const [noiseOpen, setNoiseOpen] = useState(false);
     const [collapsedChapters, setCollapsedChapters] = useState<Record<string, boolean>>({});
     const listContainerRef = useRef<HTMLDivElement | null>(null);
+    const prevRunIdRef = useRef<string | undefined>(runId);
+    const prevUnitIdsRef = useRef<Set<string>>(new Set(units.map((u) => u.id)));
+
+    // Reset local drawer/chapter state when switching to a different review run (S1-C2-12)
+    useEffect(() => {
+      if (runId !== undefined) {
+        if (prevRunIdRef.current !== runId) {
+          prevRunIdRef.current = runId;
+          setNoiseOpen(false);
+          setCollapsedChapters({});
+        }
+        return;
+      }
+      const nextIds = new Set(units.map((u) => u.id));
+      const prevIds = prevUnitIdsRef.current;
+      if (prevIds.size > 0 && nextIds.size > 0) {
+        let hasOverlap = false;
+        for (const id of nextIds) {
+          if (prevIds.has(id)) {
+            hasOverlap = true;
+            break;
+          }
+        }
+        if (!hasOverlap) {
+          setNoiseOpen(false);
+          setCollapsedChapters({});
+        }
+      }
+      prevUnitIdsRef.current = nextIds;
+    }, [runId, units]);
+
+    // Auto-expand collapsed chapter when j/k or navigation lands on a unit inside it (S1-C2-14)
+    useEffect(() => {
+      if (groupMode !== 'chapters' || !selectedUnitId) return;
+      const selected = orderedUnits.find((u) => u.id === selectedUnitId);
+      if (!selected) return;
+      const chapterId = inferUnitChapter(selected);
+      setCollapsedChapters((prev) => (prev[chapterId] ? { ...prev, [chapterId]: false } : prev));
+    }, [groupMode, selectedUnitId, orderedUnits]);
 
     // Keep selected unit visible when navigating with j/k or switching groupMode
     useEffect(() => {
@@ -114,19 +159,23 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       if (target) {
         target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       }
-    }, [selectedUnitId, groupMode]);
+    }, [selectedUnitId, groupMode, collapsedChapters]);
 
     const findingsByUnit = useMemo(() => {
       const map = new Map<string, Finding[]>();
+      const filterByChanged =
+        onlyChangedSincePrevRun && Boolean(changedFilesSet && changedFilesSet.size > 0);
       for (const f of findings) {
+        if (f.shadow) continue;
         if (!matchesFilterTab(f, activeTab)) continue;
         if (onlyHighSeverity && f.severity !== 'critical' && f.severity !== 'high') continue;
+        if (filterByChanged && !changedFilesSet!.has(f.filePath)) continue;
         const list = map.get(f.unitId) ?? [];
         list.push(f);
         map.set(f.unitId, list);
       }
       return map;
-    }, [findings, activeTab, onlyHighSeverity]);
+    }, [findings, activeTab, onlyHighSeverity, onlyChangedSincePrevRun, changedFilesSet]);
 
     const activeUnitsCount = useMemo(
       () => units.filter((u) => !(u.riskTier === 'noise' || u.files.every((f) => f.isNoise))).length,
@@ -230,11 +279,18 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       const risk = RISK_META[unit.riskTier];
       const hasCritical = pendingFindings.some((f) => f.severity === 'critical');
       const hasDuplicate = pendingFindings.some((f) => f.category === 'duplicate');
-      const displayedFiles =
-        onlyChangedSincePrevRun && changedFilesSet && changedFilesSet.size > 0
-          ? unit.files.filter((f) => changedFilesSet.has(f.path))
-          : unit.files;
+      const filterByChanged =
+        onlyChangedSincePrevRun && Boolean(changedFilesSet && changedFilesSet.size > 0);
+      const displayedFiles = filterByChanged
+        ? unit.files.filter((f) => changedFilesSet!.has(f.path))
+        : unit.files;
       const roleFiles = displayedFiles.length > 0 ? displayedFiles : unit.files;
+      const displayAdditions = filterByChanged
+        ? roleFiles.reduce((sum, f) => sum + f.additions, 0)
+        : unit.totalAdditions;
+      const displayDeletions = filterByChanged
+        ? roleFiles.reduce((sum, f) => sum + f.deletions, 0)
+        : unit.totalDeletions;
 
       return (
         <button
@@ -302,8 +358,8 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums">
-              <span className="text-emerald-700 dark:text-emerald-400">+{unit.totalAdditions}</span>
-              <span className="text-rose-700 dark:text-rose-400">-{unit.totalDeletions}</span>
+              <span className="text-emerald-700 dark:text-emerald-400">+{displayAdditions}</span>
+              <span className="text-rose-700 dark:text-rose-400">-{displayDeletions}</span>
             </div>
           </div>
         </button>
@@ -462,8 +518,33 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                 Không có Angular Unit khớp bộ lọc
               </p>
               <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                Thử chuyển sang tab “Tất cả”, tắt “Ẩn đã xem” hoặc xóa từ khóa tìm kiếm.
+                Thử chuyển sang tab “Tất cả”, tắt “Ẩn xem” hoặc xóa từ khóa tìm kiếm.
               </p>
+              {(Boolean(search) ||
+                onlyWithFindings ||
+                onlyHighSeverity ||
+                hideReviewed ||
+                onlyChangedSincePrevRun ||
+                Boolean(onResetFilters)) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onResetFilters) {
+                      onResetFilters();
+                    } else {
+                      if (search) onChangeSearch('');
+                      if (onlyWithFindings) onToggleOnlyWithFindings();
+                      if (onlyHighSeverity) onToggleOnlyHighSeverity();
+                      if (hideReviewed) onToggleHideReviewed();
+                      if (onlyChangedSincePrevRun) onToggleOnlyChangedSincePrevRun();
+                    }
+                  }}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-violet-500/14 px-2.5 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
+                >
+                  <X className="h-3 w-3" />
+                  Đặt lại bộ lọc
+                </button>
+              )}
             </div>
           ) : groupMode === 'risk' ? (
             <div className="flex flex-col gap-0.5">{orderedUnits.map(renderUnitCard)}</div>
@@ -571,20 +652,29 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
 
             {noiseOpen && (
               <div className="max-h-44 overflow-y-auto px-2 pb-1.5">
-                {noiseFiles.map((nf) => (
-                  <button
-                    key={`${nf.unitId}-${nf.path}`}
-                    type="button"
-                    onClick={() => onSelectUnit(nf.unitId, nf.path)}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    title={nf.path}
-                  >
-                    <span className="truncate font-mono">{fileBasename(nf.path)}</span>
-                    <span className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[9px]">
-                      {nf.reason ? NOISE_REASON_LABEL[nf.reason] : 'Nhiễu'}
-                    </span>
-                  </button>
-                ))}
+                {noiseFiles.map((nf) => {
+                  const isNoiseSelected =
+                    nf.unitId === selectedUnitId &&
+                    (!selectedFilePath || nf.path === selectedFilePath);
+                  return (
+                    <button
+                      key={`${nf.unitId}-${nf.path}`}
+                      type="button"
+                      onClick={() => onSelectUnit(nf.unitId, nf.path)}
+                      className={`relative flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[11px] transition-colors ${
+                        isNoiseSelected
+                          ? 'bg-[var(--bg-active)] font-semibold text-[var(--text-primary)] before:absolute before:inset-y-1 before:left-0 before:w-[2.5px] before:rounded-r-full before:bg-violet-500'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                      title={nf.path}
+                    >
+                      <span className="truncate font-mono">{fileBasename(nf.path)}</span>
+                      <span className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[9px] font-medium text-[var(--text-muted)]">
+                        {nf.reason ? NOISE_REASON_LABEL[nf.reason] : 'Nhiễu'}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>

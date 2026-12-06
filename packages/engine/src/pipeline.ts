@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import type ts from 'typescript';
 import type {
@@ -63,6 +64,16 @@ import { computeHealthScore, type PrismDatabase } from './storage/db.js';
 
 const DNA_CACHE_TTL_MS = 30 * 60 * 1000;
 const PROGRESS_HISTORY_TTL_MS = 5 * 60 * 1000;
+const MAX_TRACKED_DELETED_RUNS = 500;
+
+class PipelineStatusError extends Error {
+  public readonly statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.name = 'PipelineStatusError';
+    this.statusCode = statusCode;
+  }
+}
 
 function emptySummary(): ReviewRunSummary {
   return {
@@ -143,6 +154,7 @@ export function attachFindingCountsAndSummary(
   };
 
   for (const f of findings) {
+    if (f.shadow === true) continue;
     countsByCategory[f.category] = (countsByCategory[f.category] ?? 0) + 1;
     countsBySeverity[f.severity] = (countsBySeverity[f.severity] ?? 0) + 1;
     countsByDecision[f.decision] = (countsByDecision[f.decision] ?? 0) + 1;
@@ -223,7 +235,11 @@ function applyIncrementalDelta(
 
   for (const pf of prevAutomated) {
     const fp = findingFingerprint(pf);
-    prevCounts.set(fp, (prevCounts.get(fp) ?? 0) + 1);
+    // Exclude shadow & false-positive findings from prevCounts so suppressed false positives
+    // are never falsely counted as "fixed" on re-scan
+    if (pf.shadow !== true && pf.decision !== 'false-positive') {
+      prevCounts.set(fp, (prevCounts.get(fp) ?? 0) + 1);
+    }
 
     if (pf.decision === 'dismissed' || pf.decision === 'false-positive') {
       exactDismissed.set(`${fp}::${pf.line}`, pf.decision);
@@ -260,7 +276,7 @@ function applyIncrementalDelta(
   let carriedOverDismissed = 0;
   const curCounts = new Map<string, number>();
   const updatedFindings = findings.map((f, idx) => {
-    if (f.source !== 'human') {
+    if (f.source !== 'human' && f.shadow !== true) {
       const fp = findingFingerprint(f);
       curCounts.set(fp, (curCounts.get(fp) ?? 0) + 1);
     }
@@ -331,7 +347,22 @@ function isRuleEnabled(ruleId: string, rules: ReviewRule[]): boolean {
   return found ? found.enabled : true;
 }
 
+function hasHydratedFileContents(run: ReviewRun): boolean {
+  for (const unit of run.units) {
+    for (const file of unit.files) {
+      if (typeof file.newContent === 'string' && file.newContent.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function buildArchitectureGraphSafe(run: ReviewRun): ReviewRun['architectureGraph'] {
+  // Never overwrite a valid stored architectureGraph using a stripped run whose `newContent` is missing
+  if (run.architectureGraph && !hasHydratedFileContents(run)) {
+    return run.architectureGraph;
+  }
   try {
     return buildArchitectureGraph(run);
   } catch {
@@ -339,11 +370,63 @@ function buildArchitectureGraphSafe(run: ReviewRun): ReviewRun['architectureGrap
   }
 }
 
+async function hydrateFilesForInlineIgnore(
+  repoPath: string,
+  files: ParsedFileDiff[]
+): Promise<Map<string, ParsedFileDiff>> {
+  const result = new Map<string, ParsedFileDiff>();
+  let repoReal: string | null = null;
+  try {
+    repoReal = await fs.realpath(repoPath);
+  } catch {
+    repoReal = null;
+  }
+
+  for (const f of files) {
+    if (f.newContent !== undefined || f.isBinary || f.status === 'deleted' || !repoReal) {
+      result.set(f.path, f);
+      continue;
+    }
+    try {
+      const candidate = path.resolve(repoReal, f.path);
+      const rel = path.relative(repoReal, candidate);
+      if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        result.set(f.path, f);
+        continue;
+      }
+      const realTarget = await fs.realpath(candidate);
+      const realRel = path.relative(repoReal, realTarget);
+      if (
+        realRel === '' ||
+        realRel === '..' ||
+        realRel.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(realRel)
+      ) {
+        result.set(f.path, f);
+        continue;
+      }
+      const stat = await fs.stat(realTarget);
+      if (stat.isFile() && stat.size <= 2 * 1024 * 1024) {
+        const content = await fs.readFile(realTarget, 'utf8');
+        result.set(f.path, { ...f, newContent: content });
+        continue;
+      }
+    } catch {
+      // Fall back to hunk-only file entry
+    }
+    result.set(f.path, f);
+  }
+
+  return result;
+}
+
 export class ReviewPipelineManager extends EventEmitter {
   private readonly db: PrismDatabase;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly progressHistory = new Map<string, ScanProgressEvent[]>();
   private readonly progressCleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly deletedRunIds = new Set<string>();
+  private readonly inFlightUnitAiRuns = new Set<string>();
 
   constructor(db: PrismDatabase) {
     super();
@@ -356,6 +439,82 @@ export class ReviewPipelineManager extends EventEmitter {
 
   public isRunning(runId: string): boolean {
     return this.activeControllers.has(runId);
+  }
+
+  public markRunDeleted(runId: string): void {
+    this.deletedRunIds.add(runId);
+    if (this.deletedRunIds.size > MAX_TRACKED_DELETED_RUNS) {
+      const oldest = this.deletedRunIds.values().next().value;
+      if (oldest !== undefined) {
+        this.deletedRunIds.delete(oldest);
+      }
+    }
+
+    const controller = this.activeControllers.get(runId);
+    if (controller) {
+      controller.abort();
+      this.activeControllers.delete(runId);
+    }
+    this.clearProgressCleanupTimer(runId);
+    this.progressHistory.delete(runId);
+  }
+
+  public cancelAllRuns(): void {
+    for (const [runId, controller] of [...this.activeControllers.entries()]) {
+      try {
+        controller.abort();
+      } catch {
+        // ignore abort errors during shutdown
+      }
+      this.activeControllers.delete(runId);
+      this.clearProgressCleanupTimer(runId);
+    }
+  }
+
+  private hydrateDecisionsFromDb(
+    runId: string,
+    findings: Finding[],
+    priorDecisionsByFingerprint?: Map<string, { decision: FindingDecision; editedMessage?: string }>
+  ): Finding[] {
+    const decisionMap = this.db.getDecisionMap(runId);
+    if (decisionMap.size === 0 && (!priorDecisionsByFingerprint || priorDecisionsByFingerprint.size === 0)) {
+      return findings;
+    }
+
+    return findings.map((f) => {
+      const byId = decisionMap.get(f.id);
+      if (byId) {
+        const next: Finding = {
+          ...f,
+          decision: byId.decision
+        };
+        if (byId.editedMessage !== undefined) {
+          next.editedMessage = byId.editedMessage;
+        } else {
+          delete next.editedMessage;
+        }
+        return next;
+      }
+
+      if (priorDecisionsByFingerprint && f.decision === 'pending') {
+        const fp = findingFingerprint(f);
+        const byFp =
+          priorDecisionsByFingerprint.get(`${fp}::${f.line}`) ??
+          priorDecisionsByFingerprint.get(fp);
+        if (byFp) {
+          const next: Finding = {
+            ...f,
+            decision: byFp.decision
+          };
+          if (byFp.editedMessage !== undefined) {
+            next.editedMessage = byFp.editedMessage;
+          }
+          return next;
+        }
+      }
+
+      return f;
+    });
   }
 
   private clearProgressCleanupTimer(runId: string): void {
@@ -414,6 +573,10 @@ export class ReviewPipelineManager extends EventEmitter {
 
   private persistRun(run: ReviewRun): ReviewRun {
     const stripped = stripNewContentFromRun(run);
+    // Guard against deleted run resurrection from an in-flight cancelling pipeline
+    if (this.deletedRunIds.has(stripped.id)) {
+      return stripped;
+    }
     this.db.saveRun(stripped);
     return stripped;
   }
@@ -430,7 +593,7 @@ export class ReviewPipelineManager extends EventEmitter {
       this.activeControllers.delete(runId);
     }
 
-    if (run) {
+    if (run && !this.deletedRunIds.has(runId)) {
       const updated: ReviewRun = {
         ...run,
         status: 'cancelled',
@@ -457,89 +620,151 @@ export class ReviewPipelineManager extends EventEmitter {
     unitId: string,
     req: UnitAiReviewRequest
   ): Promise<UnitAiReviewResponse> {
+    if (this.inFlightUnitAiRuns.has(runId)) {
+      throw new PipelineStatusError(
+        409,
+        `An AI review is already in progress for run ${runId}. Please wait for it to finish.`
+      );
+    }
+
     const run = this.db.getRun(runId);
     if (!run) {
-      throw new Error(`Run ${runId} not found`);
+      throw new PipelineStatusError(404, `Run ${runId} not found`);
     }
 
     const unit = run.units.find((u) => u.id === unitId);
     if (!unit) {
-      throw new Error(`Unit ${unitId} not found in run ${runId}`);
+      throw new PipelineStatusError(404, `Unit ${unitId} not found in run ${runId}`);
     }
 
-    const [dna, repoGuidelines] = await Promise.all([
-      this.getOrScanRepoDNA(run.repoPath),
-      readCombinedRepoGuidelines(run.repoPath, 3500).catch(() => '')
-    ]);
-    const rules = loadEffectiveRules(run.repoPath);
-    const suppressions = loadSuppressions(run.repoPath);
+    this.inFlightUnitAiRuns.add(runId);
+    try {
+      const [dna, repoGuidelines] = await Promise.all([
+        this.getOrScanRepoDNA(run.repoPath),
+        readCombinedRepoGuidelines(run.repoPath, 3500).catch(() => '')
+      ]);
+      const rules = loadEffectiveRules(run.repoPath);
+      const suppressions = loadSuppressions(run.repoPath);
 
-    const prefix = `deepdive-${Date.now().toString(36)}`;
-    const batches = buildReviewBatches([unit], req.provider, false).map((b) => ({
-      ...b,
-      batchId: `${prefix}-${b.batchId}`
-    }));
+      const prefix = `deepdive-${Date.now().toString(36)}`;
+      const batches = buildReviewBatches([unit], req.provider, false).map((b) => ({
+        ...b,
+        batchId: `${prefix}-${b.batchId}`
+      }));
 
-    const aiResult = await runAiBatches({
-      runId,
-      repoPath: run.repoPath,
-      repoName: run.repoName,
-      units: [unit],
-      batches,
-      rules,
-      dna,
-      existingFindings: run.findings,
-      provider: req.provider,
-      claudeModel: req.claudeModel ?? run.claudeModel,
-      codexModel: req.codexModel ?? run.codexModel,
-      concurrency: 2,
-      smartScope: false,
-      existingCheckpoints: [],
-      suppressions,
-      customFocus: req.customFocus,
-      repoGuidelines: repoGuidelines || undefined,
-      db: this.db
-    });
+      const aiResult = await runAiBatches({
+        runId,
+        repoPath: run.repoPath,
+        repoName: run.repoName,
+        units: [unit],
+        batches,
+        rules,
+        dna,
+        existingFindings: run.findings,
+        provider: req.provider,
+        claudeModel: req.claudeModel ?? run.claudeModel,
+        codexModel: req.codexModel ?? run.codexModel,
+        concurrency: 2,
+        smartScope: false,
+        existingCheckpoints: [],
+        suppressions,
+        customFocus: req.customFocus,
+        repoGuidelines: repoGuidelines || undefined,
+        initialRunCostUsd: run.aiUsage?.costUsd ?? 0,
+        db: this.db
+      });
 
-    const allFiles = run.units.flatMap((u) => u.files);
-    const filesByPath = new Map(allFiles.map((f) => [f.path, f]));
-    const filteredNew = applySuppressions(
-      stripInlineIgnoredFindings(aiResult.findings, filesByPath),
-      suppressions
-    );
-    const existingIds = new Set(run.findings.map((f) => f.id));
-    const mergedFindings = deduplicateFindings([...run.findings, ...filteredNew]);
-    const addedFindings = mergedFindings.filter((f) => !existingIds.has(f.id));
+      // Propagate rate-limit / CLI failures instead of swallowing into a fake empty 200 OK
+      const failedCheckpoints = aiResult.checkpoints.filter((c) => c.status === 'failed');
+      const completedCheckpoints = aiResult.checkpoints.filter((c) => c.status === 'completed');
+      const cachedUnits = aiResult.usage?.cachedUnits ?? 0;
 
-    const updatedSummary = attachFindingCountsAndSummary(
-      allFiles,
-      run.units,
-      run.clusters,
-      mergedFindings,
-      run.consistencyMetrics
-    );
+      if (aiResult.pausedRateLimit && completedCheckpoints.length === 0 && cachedUnits === 0) {
+        throw new PipelineStatusError(
+          429,
+          aiResult.rateLimitError ??
+            'AI CLI subscription rate limit reached. Please retry after quota resets.'
+        );
+      }
 
-    const mergedRunAiUsage = mergeAiUsage(run.aiUsage, aiResult.usage);
-    const updatedRun: ReviewRun = {
-      ...run,
-      findings: mergedFindings,
-      summary: updatedSummary,
-      checkpoints: [...run.checkpoints, ...aiResult.checkpoints],
-      aiUsage: mergedRunAiUsage
-    };
-    updatedRun.architectureGraph = buildArchitectureGraphSafe(updatedRun);
+      if (
+        failedCheckpoints.length > 0 &&
+        completedCheckpoints.length === 0 &&
+        cachedUnits === 0 &&
+        !aiResult.usage?.budgetNotice
+      ) {
+        const errorReasons = Array.from(
+          new Set(failedCheckpoints.map((c) => c.error?.trim()).filter(Boolean))
+        );
+        throw new PipelineStatusError(
+          502,
+          errorReasons.length > 0
+            ? errorReasons.join('; ')
+            : 'AI CLI review failed without returning results.'
+        );
+      }
 
-    const persisted = this.persistRun(updatedRun);
-    this.emitRunUpdated(persisted);
+      // Reload LATEST run state from SQLite so any user triage (Accept/Dismiss/Edit/FP)
+      // or manual comments created/edited/deleted while waiting for AI are 100% preserved!
+      if (this.deletedRunIds.has(runId)) {
+        throw new PipelineStatusError(404, `Run ${runId} was deleted while AI review was running`);
+      }
+      const latestRun = this.db.getRun(runId);
+      if (!latestRun) {
+        throw new PipelineStatusError(404, `Run ${runId} not found`);
+      }
 
-    return {
-      unitId,
-      addedFindings,
-      findings: mergedFindings,
-      summary: updatedSummary,
-      aiUsage: aiResult.usage,
-      runAiUsage: mergedRunAiUsage
-    };
+      const allFiles = latestRun.units.flatMap((u) => u.files);
+      const latestUnit = latestRun.units.find((u) => u.id === unitId);
+      // Hydrate unit files from disk (safely) so `// prism-ignore-file` directives are honored
+      const unitFilesHydrated = await hydrateFilesForInlineIgnore(
+        latestRun.repoPath,
+        latestUnit ? latestUnit.files : allFiles
+      );
+      const filesByPath = new Map(allFiles.map((f) => [f.path, unitFilesHydrated.get(f.path) ?? f]));
+      const filteredNew = applySuppressions(
+        stripInlineIgnoredFindings(aiResult.findings, filesByPath),
+        suppressions
+      );
+
+      const existingIds = new Set(latestRun.findings.map((f) => f.id));
+      const mergedFindingsRaw = deduplicateFindings([...latestRun.findings, ...filteredNew]);
+      const mergedFindings = this.hydrateDecisionsFromDb(runId, mergedFindingsRaw);
+      const addedFindings = mergedFindings.filter((f) => !existingIds.has(f.id));
+
+      const updatedSummary = attachFindingCountsAndSummary(
+        allFiles,
+        latestRun.units,
+        latestRun.clusters,
+        mergedFindings,
+        latestRun.consistencyMetrics
+      );
+
+      const mergedRunAiUsage = mergeAiUsage(latestRun.aiUsage, aiResult.usage);
+      const updatedRun: ReviewRun = {
+        ...latestRun,
+        findings: mergedFindings,
+        summary: updatedSummary,
+        checkpoints: [...latestRun.checkpoints, ...aiResult.checkpoints],
+        aiUsage: mergedRunAiUsage
+      };
+      // Preserve existing valid architectureGraph (do NOT overwrite from stripped newContent run)
+      updatedRun.architectureGraph = buildArchitectureGraphSafe(updatedRun);
+
+      const persisted = this.persistRun(updatedRun);
+      this.emitRunUpdated(persisted);
+
+      return {
+        unitId,
+        addedFindings,
+        findings: mergedFindings,
+        summary: updatedSummary,
+        aiUsage: aiResult.usage,
+        runAiUsage: mergedRunAiUsage
+      };
+    } finally {
+      this.inFlightUnitAiRuns.delete(runId);
+    }
   }
 
   public async startReview(req: StartReviewRequest): Promise<{ runId: string }> {
@@ -547,14 +772,23 @@ export class ReviewPipelineManager extends EventEmitter {
     let runId: string;
     let resumeCheckpoints: BatchCheckpoint[] = [];
     let priorAiFindings: Finding[] = [];
+    let priorDecisionsByFingerprint:
+      | Map<string, { decision: FindingDecision; editedMessage?: string }>
+      | undefined;
     let initialRun: ReviewRun;
 
     if (req.resumeRunId) {
+      // Single-flight guard: prevent double-click Resume from spawning parallel pipelines for same runId
+      if (this.activeControllers.has(req.resumeRunId)) {
+        return { runId: req.resumeRunId };
+      }
+
       const existing = this.db.getRun(req.resumeRunId);
       if (!existing) {
         throw new Error(`Cannot resume: run ${req.resumeRunId} not found`);
       }
       runId = existing.id;
+      this.deletedRunIds.delete(runId);
       resumeCheckpoints = this.db.getCheckpoints(runId);
       if (resumeCheckpoints.length === 0 && existing.checkpoints.length > 0) {
         resumeCheckpoints = existing.checkpoints;
@@ -562,6 +796,23 @@ export class ReviewPipelineManager extends EventEmitter {
       priorAiFindings = existing.findings.filter(
         (f) => f.source === 'claude-cli' || f.source === 'codex-cli'
       );
+
+      // Snapshot prior user triage decisions by fingerprint so regenerated AST IDs on Resume keep triage
+      priorDecisionsByFingerprint = new Map();
+      for (const f of existing.findings) {
+        if (f.decision !== 'pending' || f.editedMessage !== undefined) {
+          const entry = {
+            decision: f.decision,
+            ...(f.editedMessage !== undefined ? { editedMessage: f.editedMessage } : {})
+          };
+          const fp = findingFingerprint(f);
+          priorDecisionsByFingerprint.set(`${fp}::${f.line}`, entry);
+          if (!priorDecisionsByFingerprint.has(fp)) {
+            priorDecisionsByFingerprint.set(fp, entry);
+          }
+        }
+      }
+
       initialRun = {
         ...existing,
         provider: req.provider ?? existing.provider,
@@ -644,9 +895,12 @@ export class ReviewPipelineManager extends EventEmitter {
       initialRun,
       resumeCheckpoints,
       priorAiFindings,
-      controller.signal
+      controller.signal,
+      priorDecisionsByFingerprint
     ).finally(() => {
-      this.activeControllers.delete(runId);
+      if (this.activeControllers.get(runId) === controller) {
+        this.activeControllers.delete(runId);
+      }
       this.scheduleProgressCleanup(runId);
     });
 
@@ -705,13 +959,14 @@ export class ReviewPipelineManager extends EventEmitter {
     run: ReviewRun,
     resumeCheckpoints: BatchCheckpoint[],
     priorAiFindings: Finding[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    priorDecisionsByFingerprint?: Map<string, { decision: FindingDecision; editedMessage?: string }>
   ): Promise<void> {
     const runId = run.id;
     const repoPath = run.repoPath;
 
     const checkCancelled = () => {
-      if (signal.aborted) {
+      if (signal.aborted || this.deletedRunIds.has(runId)) {
         throw new Error('Review run cancelled');
       }
     };
@@ -737,11 +992,12 @@ export class ReviewPipelineManager extends EventEmitter {
           ? fetchGitHubPrComments(repoPath, prNumber).catch(() => [])
           : Promise.resolve(undefined);
 
-      const [{ pr, rawDiff }, repoName] = await Promise.all([
+      const [diffPayload, repoName] = await Promise.all([
         req.workingTreeMode
           ? fetchWorkingTreeDiff(repoPath, req.workingTreeMode).then(({ pr: wtPr, diffText }) => ({
               pr: wtPr,
-              rawDiff: diffText
+              rawDiff: diffText,
+              headCommitSha: undefined as string | undefined
             }))
           : fetchPrDiff(repoPath, {
               prNumber,
@@ -750,6 +1006,7 @@ export class ReviewPipelineManager extends EventEmitter {
             }),
         getRepoName(repoPath).catch(() => path.basename(repoPath))
       ]);
+      const { pr, rawDiff, headCommitSha: prHeadCommitSha } = diffPayload;
       checkCancelled();
 
       run.pr = pr;
@@ -766,11 +1023,20 @@ export class ReviewPipelineManager extends EventEmitter {
         timestamp: new Date().toISOString()
       });
 
-      const parsedFiles = parseUnifiedDiff(rawDiff, repoPath);
+      const parsedFiles = parseUnifiedDiff(rawDiff, repoPath, {
+        headRef: pr.source === 'working-tree' ? undefined : (prHeadCommitSha || pr.headRef),
+        isWorkingTree: pr.source === 'working-tree'
+      });
       const filesByPath = new Map(parsedFiles.map((f) => [f.path, f]));
       // Shared TypeScript AST cache across Semantic Diff, Blast Radius, AST Rules, Hygiene, Duplicates & Drift
       const sourceFileCache = new Map<string, ts.SourceFile>();
-      await analyzeSemanticDiff(parsedFiles, repoPath, pr.baseRef, sourceFileCache);
+      await analyzeSemanticDiff(
+        parsedFiles,
+        repoPath,
+        pr.baseRef,
+        sourceFileCache,
+        pr.source === 'working-tree' ? undefined : (prHeadCommitSha || pr.headRef)
+      );
       checkCancelled();
 
       // ── Stage 3: Scan or Load Cached Repo DNA ────────────────────────────
@@ -782,12 +1048,13 @@ export class ReviewPipelineManager extends EventEmitter {
         timestamp: new Date().toISOString()
       });
 
-      const [dna, headCommitSha] = await Promise.all([
+      const [dna, localHeadCommitSha] = await Promise.all([
         this.getOrScanRepoDNA(repoPath),
         getHeadCommitSha(repoPath, pr.source === 'working-tree' ? 'HEAD' : pr.headRef).catch(
           () => undefined
         )
       ]);
+      const headCommitSha = localHeadCommitSha ?? prHeadCommitSha;
       checkCancelled();
 
       if (headCommitSha) {
@@ -936,6 +1203,7 @@ export class ReviewPipelineManager extends EventEmitter {
           headCommitSha
         );
       }
+      checkCancelled();
       const changedSincePrevSet = new Set(run.changedFilesSincePrevRun ?? []);
 
       // Carry over human inline comments from previousRun (or reuse already-carried ones on resume)
@@ -981,10 +1249,28 @@ export class ReviewPipelineManager extends EventEmitter {
           }
         : undefined;
 
-      // Persist intermediate snapshot so UI can immediately inspect AST/DNA results
+      // Single consolidated Stage 6 persist (eliminates redundant triple SQLite writes):
+      // Keep priorAiFindings on Resume so interrupting Stage 7 never loses previous AI work,
+      // and hydrate any existing triage decisions before saving.
+      if (shouldInsertCarriedManual) {
+        for (const carriedFinding of carriedHumanFindings) {
+          this.db.addManualFinding(runId, carriedFinding);
+        }
+      }
+
+      const stage6CombinedFindings = this.hydrateDecisionsFromDb(
+        runId,
+        deduplicateFindings([
+          ...deterministicDelta.findings,
+          ...priorAiFindings,
+          ...carriedHumanFindings
+        ]),
+        priorDecisionsByFingerprint
+      );
+
       run.duplicates = duplicateMatches;
       run.consistencyMetrics = consistencyMetrics;
-      run.findings = deterministicDelta.findings;
+      run.findings = stage6CombinedFindings;
       run.previousRunId = deterministicDelta.previousRunId;
       run.deltaSummary = deterministicDeltaSummary;
       run.summary = attachFindingCountsAndSummary(
@@ -994,37 +1280,12 @@ export class ReviewPipelineManager extends EventEmitter {
         run.findings,
         consistencyMetrics
       );
-      let persistedDeterministic = this.persistRun(run);
 
-      if (shouldInsertCarriedManual) {
-        for (const carriedFinding of carriedHumanFindings) {
-          this.db.addManualFinding(runId, carriedFinding);
-        }
-        run.findings = [...deterministicDelta.findings, ...carriedHumanFindings];
-        run.summary = attachFindingCountsAndSummary(
-          parsedFiles,
-          units,
-          clusters,
-          run.findings,
-          consistencyMetrics
-        );
-        persistedDeterministic = this.persistRun(run);
-      } else if (carriedHumanFindings.length > 0) {
-        run.findings = [...deterministicDelta.findings, ...carriedHumanFindings];
-        run.summary = attachFindingCountsAndSummary(
-          parsedFiles,
-          units,
-          clusters,
-          run.findings,
-          consistencyMetrics
-        );
-        persistedDeterministic = this.persistRun(run);
-      }
-
-      // Streaming Review: emit partial run-updated before AI batches start so Desktop enters cockpit immediately
+      checkCancelled();
       if (req.provider !== 'ast-only') {
         run.architectureGraph = buildArchitectureGraphSafe(run);
-        persistedDeterministic = this.persistRun(run);
+        const persistedDeterministic = this.persistRun(run);
+        // Streaming Review: emit partial run-updated before AI batches start so Desktop enters cockpit immediately
         this.emitRunUpdated(persistedDeterministic);
       }
 
@@ -1042,6 +1303,7 @@ export class ReviewPipelineManager extends EventEmitter {
         });
 
         const repoGuidelines = await readCombinedRepoGuidelines(repoPath, 3500).catch(() => '');
+        checkCancelled();
 
         const aiResult = await runAiBatches({
           runId,
@@ -1059,8 +1321,17 @@ export class ReviewPipelineManager extends EventEmitter {
           existingCheckpoints: resumeCheckpoints,
           suppressions,
           repoGuidelines: repoGuidelines || undefined,
+          initialRunCostUsd: req.resumeRunId ? (run.aiUsage?.costUsd ?? 0) : 0,
           db: this.db,
           signal,
+          onCheckpoint: (cp) => {
+            const idx = run.checkpoints.findIndex((c) => c.batchId === cp.batchId);
+            if (idx >= 0) {
+              run.checkpoints[idx] = cp;
+            } else {
+              run.checkpoints.push(cp);
+            }
+          },
           onProgress: (info) => {
             const ratio = info.totalBatches > 0 ? info.completedBatches / info.totalBatches : 1;
             const percent = Math.min(90, Math.round(66 + ratio * 24));
@@ -1104,15 +1375,20 @@ export class ReviewPipelineManager extends EventEmitter {
         );
         const mergedAllRaw = deduplicateFindings([...deterministicRawFindings, ...mergedAi]);
         const finalDelta = applyIncrementalDelta(mergedAllRaw, previousRun);
+        // Reload latest manual comments AND latest user triage decisions from SQLite
+        // so triage performed during Streaming Live Review is never wiped!
         const currentManualFindings = this.db.getManualFindings(runId);
-
-        finalFindings = deduplicateFindings([...finalDelta.findings, ...currentManualFindings]);
+        finalFindings = this.hydrateDecisionsFromDb(
+          runId,
+          deduplicateFindings([...finalDelta.findings, ...currentManualFindings]),
+          priorDecisionsByFingerprint
+        );
         run.findings = finalFindings;
         run.previousRunId = finalDelta.previousRunId;
         run.deltaSummary = finalDelta.deltaSummary
           ? {
               ...finalDelta.deltaSummary,
-              carriedOverHuman: carriedHumanFindings.length
+              carriedOverHuman: currentManualFindings.length
             }
           : undefined;
         run.summary = attachFindingCountsAndSummary(
@@ -1124,6 +1400,7 @@ export class ReviewPipelineManager extends EventEmitter {
         );
 
         if (aiResult.pausedRateLimit) {
+          checkCancelled();
           run.status = 'paused-rate-limit';
           run.error =
             aiResult.rateLimitError ??
@@ -1148,6 +1425,16 @@ export class ReviewPipelineManager extends EventEmitter {
       }
 
       // ── Stage 9: Completed ───────────────────────────────────────────────
+      checkCancelled();
+      // Final reload of latest decisions & manual findings right before completing
+      const latestManualAtComplete = this.db.getManualFindings(runId);
+      const nonHumanFinal = finalFindings.filter((f) => f.source !== 'human');
+      finalFindings = this.hydrateDecisionsFromDb(
+        runId,
+        deduplicateFindings([...nonHumanFinal, ...latestManualAtComplete]),
+        priorDecisionsByFingerprint
+      );
+
       run.findings = finalFindings;
       run.summary = attachFindingCountsAndSummary(
         parsedFiles,
@@ -1160,6 +1447,7 @@ export class ReviewPipelineManager extends EventEmitter {
       run.completedAt = new Date().toISOString();
       run.error = undefined;
       run.architectureGraph = buildArchitectureGraphSafe(run);
+      checkCancelled();
       const persistedDone = this.persistRun(run);
 
       this.emitProgress({
@@ -1173,8 +1461,8 @@ export class ReviewPipelineManager extends EventEmitter {
       });
       this.emitRunUpdated(persistedDone);
     } catch (err) {
-      if (signal.aborted) {
-        return; // cancelRun already updated status and emitted events
+      if (signal.aborted || this.deletedRunIds.has(runId)) {
+        return; // cancelRun / markRunDeleted already handled status and cleanup
       }
       const message = err instanceof Error ? err.message : String(err);
       run.status = 'failed';

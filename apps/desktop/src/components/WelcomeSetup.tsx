@@ -39,6 +39,7 @@ import type {
 import {
   apiClient,
   ENGINE_URL,
+  isTauri,
   openExternalUrl,
   pickDirectoryNative,
   type RepoInfoResponse
@@ -113,7 +114,7 @@ const CLI_SETUP_COMMANDS: Record<
   'prism-cli': {
     title: 'Cài đặt Terminal CLI (prism .) & Skill Claude Code (/prism-review)',
     command: 'node packages/engine/dist/cli.js install-cli',
-    note: 'Chạy từ thư mục PrismReview để cài lệnh `prism .`, `prism pr <số>` vào PATH và đăng ký skill `/prism-review` cho Claude Code.'
+    note: 'Chạy từ thư mục PrismReview để cài lệnh `prism .`, `prism . --pr <số>` vào PATH và đăng ký skill `/prism-review` cho Claude Code.'
   }
 };
 
@@ -132,11 +133,13 @@ function sumRecordValues(obj?: Record<string, number>): number {
   return total;
 }
 
+function normalizeRepoPathKey(p?: string): string {
+  return (p ?? '').trim().replace(/\/+$/, '');
+}
+
 function getRunModeBadge(run: ReviewRun): { label: string; cls: string; title: string } {
   const isWorkingTree =
-    run.pr.source === 'working-tree' ||
-    run.pr.headRef === 'WORKING_TREE' ||
-    run.pr.title.includes('Working Tree');
+    run.pr.source === 'working-tree' || run.pr.headRef === 'WORKING_TREE';
 
   if (isWorkingTree) {
     return {
@@ -220,7 +223,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   const [inboxSearch, setInboxSearch] = useState('');
   const [browseHint, setBrowseHint] = useState<string | null>(null);
   const [setupPopover, setSetupPopover] = useState<'gh' | 'claude' | 'codex' | 'prism-cli' | null>(null);
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedCmdKey, setCopiedCmdKey] = useState<string | null>(null);
   const [costEstimate, setCostEstimate] = useState<AiEstimateResponse | null>(null);
   const [loadingEstimate, setLoadingEstimate] = useState(false);
 
@@ -228,6 +231,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   const setupPopoverRef = useRef<HTMLDivElement | null>(null);
   const inboxReqSeqRef = useRef(0);
   const estimateSeqRef = useRef(0);
+  const loadedRepoKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     setPathInput(repoPath);
@@ -242,19 +246,33 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.stopPropagation();
         setSetupPopover(null);
       }
     };
     window.addEventListener('mousedown', onDocClick);
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('mousedown', onDocClick);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [setupPopover]);
 
+  // Reset PR/branch selection ONLY when switching to a different repository (NOT on Repo DNA refresh — S1-C1-15)
   useEffect(() => {
-    if (!repoInfo) return;
+    if (!repoInfo) {
+      loadedRepoKeyRef.current = null;
+      return;
+    }
+    const nextRepoKey = `${normalizeRepoPathKey(repoPath)}::${repoInfo.repoName}`;
+    if (loadedRepoKeyRef.current === nextRepoKey) {
+      // Keep current tab/selection intact; only reconcile selectedPr if it vanished
+      setSelectedPr((prev) =>
+        prev && repoInfo.prs.some((p) => p.id === prev.id) ? prev : (repoInfo.prs[0] ?? null)
+      );
+      return;
+    }
+    loadedRepoKeyRef.current = nextRepoKey;
     setSelectedPr(repoInfo.prs[0] ?? null);
     setPrSearch('');
     setWorkingTreeMode('all');
@@ -276,7 +294,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     } else if (repoInfo.branches.length > 0) {
       setSourceTab('branches');
     }
-  }, [repoInfo]);
+  }, [repoInfo, repoPath]);
 
   const fetchInbox = useCallback(async () => {
     if (engineOffline) return;
@@ -304,11 +322,15 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     }
   }, [engineOffline, recentRepos, repoPath]);
 
-  const handleSelectRightTab = (next: 'recent' | 'inbox') => {
-    setRightTab(next);
-    if (next === 'inbox') {
+  // Auto-refresh Inbox when user is on Inbox tab and Engine comes online or local repos change (S1-C1-16, S2-C1-NEW-09)
+  useEffect(() => {
+    if (rightTab === 'inbox' && !engineOffline) {
       void fetchInbox();
     }
+  }, [rightTab, engineOffline, fetchInbox]);
+
+  const handleSelectRightTab = (next: 'recent' | 'inbox') => {
+    setRightTab(next);
   };
 
   const handleReviewInboxItem = (item: InboxPrItem) => {
@@ -333,6 +355,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     if (picked) {
       setPathInput(picked);
       onLoadRepo(picked);
+      return;
+    }
+    // In Tauri desktop, null simply means user pressed Cancel in native Finder dialog (S1-C1-24)
+    if (isTauri()) {
       return;
     }
     pathInputRef.current?.focus();
@@ -375,10 +401,16 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     );
   }, [repoInfo, prSearch]);
 
+  const normalizedRepoPath = normalizeRepoPathKey(repoPath);
+
   const filteredRuns = useMemo(() => {
     const q = runSearch.trim().toLowerCase();
     return recentRuns.filter((r) => {
-      if (runScope === 'repo' && repoPath && r.repoPath !== repoPath) {
+      if (
+        runScope === 'repo' &&
+        normalizedRepoPath &&
+        normalizeRepoPathKey(r.repoPath) !== normalizedRepoPath
+      ) {
         return false;
       }
       if (!q) return true;
@@ -388,7 +420,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
         (r.pr.number ? `#${r.pr.number}`.includes(q) || String(r.pr.number).includes(q) : false)
       );
     });
-  }, [recentRuns, runSearch, runScope, repoPath]);
+  }, [recentRuns, runSearch, runScope, normalizedRepoPath]);
 
   const filteredInboxItems = useMemo(() => {
     const items = inboxData?.items ?? [];
@@ -421,9 +453,15 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     return workingTree.totalFiles;
   }, [workingTree, workingTreeMode]);
 
+  const sameBranches = Boolean(
+    sourceTab === 'branches' && baseBranch && headBranch && baseBranch === headBranch
+  );
+
   // Live pre-scan AI token & USD/VND cost estimator (updates whenever provider, target, or budget/cache state changes)
   useEffect(() => {
     if (engineOffline) {
+      estimateSeqRef.current++;
+      setLoadingEstimate(false);
       setCostEstimate(null);
       return;
     }
@@ -432,8 +470,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
       repoInfo &&
       ((sourceTab === 'prs' && !selectedPr) ||
         (sourceTab === 'working-tree' && workingTreeModeCount === 0) ||
-        (sourceTab === 'branches' && (!baseBranch || !headBranch)))
+        (sourceTab === 'branches' && (!baseBranch || !headBranch || baseBranch === headBranch)))
     ) {
+      estimateSeqRef.current++;
+      setLoadingEstimate(false);
       setCostEstimate(null);
       return;
     }
@@ -522,20 +562,26 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   const claudeReady = Boolean(envStatus?.claude.installed);
   const codexReady = Boolean(envStatus?.codex.installed);
 
-  const handleCopyCliCmd = async (cmd: string) => {
+  const handleCopyCliCmd = async (key: string, cmd: string) => {
     try {
       await navigator.clipboard.writeText(cmd);
-      setCopiedCmd(true);
+      setCopiedCmdKey(key);
       onNotify('success', 'Đã copy lệnh cài đặt vào Clipboard');
-      window.setTimeout(() => setCopiedCmd(false), 1800);
+      window.setTimeout(() => {
+        setCopiedCmdKey((prev) => (prev === key ? null : prev));
+      }, 1800);
     } catch {
       onNotify('error', 'Không thể copy vào Clipboard', cmd);
     }
   };
 
+  const hasRealGitHubPrs = Boolean(repoInfo?.prs.some((p) => p.source === 'github-pr'));
+  const prTabLabel =
+    repoInfo && repoInfo.prs.length > 0 && !hasRealGitHubPrs ? 'Nhánh PR Local' : 'GitHub PRs';
+
   return (
-    <div className="prism-aura relative flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-5">
-      <div className="mx-auto flex min-h-full w-full max-w-6xl flex-1 flex-col gap-5 pb-3">
+    <div className="prism-aura relative flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-4">
+      <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col gap-4 pb-2">
         {/* Offline Engine Warning */}
         {engineOffline && (
           <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-500/12 px-4 py-2.5">
@@ -709,10 +755,12 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   </code>
                   <button
                     type="button"
-                    onClick={() => void handleCopyCliCmd(CLI_SETUP_COMMANDS[setupPopover].command)}
+                    onClick={() =>
+                      void handleCopyCliCmd(setupPopover, CLI_SETUP_COMMANDS[setupPopover].command)
+                    }
                     className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
                   >
-                    {copiedCmd ? (
+                    {copiedCmdKey === setupPopover ? (
                       <Check className="h-3 w-3 text-emerald-500" />
                     ) : (
                       <Copy className="h-3 w-3" />
@@ -777,12 +825,12 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           </div>
         )}
 
-        {/* Primary 2-Column Workspace (fills ~82% of viewport height) */}
-        <div className="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Primary 2-Column Workspace — fits comfortably above 1440×900 fold (S2-C1-NEW-01 / UI-10) */}
+        <div className="grid min-h-0 flex-1 grid-cols-1 items-start gap-4 lg:grid-cols-12">
           {/* Left Column (7 cols): Mở Git Repository */}
           <section
             data-tour="launchpad-repo"
-            className="prism-card flex min-h-[480px] flex-col rounded-2xl p-5 lg:col-span-7"
+            className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-7"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
@@ -853,16 +901,17 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 <span className="text-[11px] text-[var(--text-muted)]">Gần đây:</span>
                 {recentRepos.slice(0, 4).map((rp) => {
                   const name = rp.split('/').filter(Boolean).pop() || rp;
-                  const active = rp === repoPath;
+                  const active = normalizeRepoPathKey(rp) === normalizedRepoPath;
                   return (
                     <button
                       key={rp}
                       type="button"
+                      disabled={loadingRepo || engineOffline}
                       onClick={() => {
                         setPathInput(rp);
                         onLoadRepo(rp);
                       }}
-                      className={`rounded-md px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                      className={`rounded-md px-2 py-0.5 font-mono text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                         active
                           ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
                           : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
@@ -884,8 +933,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
             {/* Loaded Repo PRs, Branches & Working Tree */}
             {repoInfo ? (
-              <div className="mt-4 flex flex-1 flex-col">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5">
+              <div className="mt-3.5 flex flex-col">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -897,7 +946,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       }`}
                     >
                       <GitPullRequest className="h-3.5 w-3.5" />
-                      GitHub PRs
+                      {prTabLabel}
                       <span className="rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
                         {repoInfo.prs.length}
                       </span>
@@ -968,36 +1017,39 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
                 {sourceTab === 'prs' ? (
                   repoInfo.prs.length > 0 ? (
-                    <div className="mt-1 flex flex-1 flex-col gap-2">
+                    <div className="mt-1 flex flex-col gap-2">
                       {/* PR Search Input */}
-                      <div className="relative">
-                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-                        <input
-                          type="text"
-                          value={prSearch}
-                          onChange={(e) => setPrSearch(e.target.value)}
-                          placeholder="Tìm theo #PR, tiêu đề, tác giả, nhánh..."
-                          className="w-full rounded-lg bg-[var(--bg-surface-2)]/75 py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
-                        />
-                        {prSearch.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setPrSearch('')}
-                            className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        )}
-                      </div>
+                      {repoInfo.prs.length > 1 && (
+                        <div className="relative">
+                          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                          <input
+                            type="text"
+                            value={prSearch}
+                            onChange={(e) => setPrSearch(e.target.value)}
+                            placeholder="Tìm theo #PR, tiêu đề, tác giả, nhánh..."
+                            className="w-full rounded-lg bg-[var(--bg-surface-2)]/75 py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                          />
+                          {prSearch.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setPrSearch('')}
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      )}
 
-                      <div className="flex max-h-[340px] flex-1 flex-col gap-1.5 overflow-y-auto pr-1 lg:max-h-[calc(100vh-390px)] lg:min-h-[180px]">
+                      <div className="flex max-h-[280px] flex-col gap-1.5 overflow-y-auto pr-1 lg:max-h-[calc(100vh-440px)]">
                         {filteredPrs.length === 0 ? (
-                          <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+                          <div className="py-6 text-center text-xs text-[var(--text-muted)]">
                             Không có PR nào khớp “{prSearch}”.
                           </div>
                         ) : (
                           filteredPrs.map((pr) => {
                             const isSelected = selectedPr?.id === pr.id;
+                            const isLocalBranchPr = pr.source !== 'github-pr';
                             return (
                               <button
                                 key={pr.id}
@@ -1010,10 +1062,14 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                 }`}
                               >
                                 <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-2">
+                                  <div className="flex items-center gap-1.5">
                                     {pr.number ? (
                                       <span className="font-mono text-xs font-semibold text-violet-700 tabular-nums dark:text-violet-300">
                                         #{pr.number}
+                                      </span>
+                                    ) : isLocalBranchPr ? (
+                                      <span className="shrink-0 rounded bg-amber-500/16 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-amber-800 dark:text-amber-300">
+                                        LOCAL
                                       </span>
                                     ) : null}
                                     <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
@@ -1102,13 +1158,23 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         </select>
                       </div>
                     </div>
-                    <div className="rounded-xl bg-[var(--bg-surface-2)]/45 px-3.5 py-3 text-[11.5px] text-[var(--text-muted)]">
-                      So sánh trực tiếp diff cục bộ giữa{' '}
-                      <code className="font-mono text-[var(--text-primary)]">{baseBranch || 'main'}</code>{' '}
-                      →{' '}
-                      <code className="font-mono text-[var(--text-primary)]">{headBranch || 'HEAD'}</code>{' '}
-                      không cần đẩy nhánh lên GitHub.
-                    </div>
+                    {sameBranches ? (
+                      <div className="flex items-center gap-2 rounded-xl bg-amber-500/12 px-3.5 py-2.5 text-[11.5px] text-amber-800 dark:text-amber-300">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          Nhánh gốc (Base) và nhánh cần review (Head) đang trùng nhau (
+                          <code className="font-mono">{baseBranch}</code>) — hãy chọn 2 nhánh khác nhau.
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl bg-[var(--bg-surface-2)]/45 px-3.5 py-2.5 text-[11.5px] text-[var(--text-muted)]">
+                        So sánh trực tiếp diff cục bộ giữa{' '}
+                        <code className="font-mono text-[var(--text-primary)]">{baseBranch || 'main'}</code>{' '}
+                        →{' '}
+                        <code className="font-mono text-[var(--text-primary)]">{headBranch || 'HEAD'}</code>{' '}
+                        không cần đẩy nhánh lên GitHub.
+                      </div>
+                    )}
                   </div>
                 ) : workingTreeTotal === 0 || !workingTree ? (
                   <div className="mt-2 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 px-4 py-8 text-center">
@@ -1228,8 +1294,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   </div>
                 )}
 
-                {/* Start Review Action Bar + Live Pre-Scan Token & Cost Estimate */}
-                <div className="mt-auto flex flex-col gap-2 pt-4">
+                {/* Start Review Action Bar + Live Pre-Scan Token & Cost Estimate (no excessive mt-auto void — stays above 1440×900 fold!) */}
+                <div className="mt-3 flex flex-col gap-2 pt-2">
                   {/* Live Token & USD/VND Projection Strip */}
                   {costEstimate && (
                     <button
@@ -1268,12 +1334,12 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                               (≈ {formatVnd(costEstimate.costVnd)})
                             </span>
                             {costEstimate.savingsPercent > 0 && (
-                              <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
                                 -{costEstimate.savingsPercent}% tối ưu
                               </span>
                             )}
                             {costEstimate.cachedUnits > 0 && (
-                              <span className="rounded-full bg-cyan-500/15 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-cyan-700 dark:text-cyan-300">
+                              <span className="rounded-full bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-cyan-700 dark:text-cyan-300">
                                 {costEstimate.cachedUnits} cache
                               </span>
                             )}
@@ -1324,7 +1390,9 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       disabled={
                         starting ||
                         engineOffline ||
-                        (sourceTab === 'prs' ? !selectedPr : !baseBranch || !headBranch)
+                        (sourceTab === 'prs'
+                          ? !selectedPr
+                          : !baseBranch || !headBranch || sameBranches)
                       }
                       onClick={() => {
                         if (sourceTab === 'prs' && selectedPr) {
@@ -1335,7 +1403,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                             headRef: selectedPr.headRef,
                             provider
                           });
-                        } else {
+                        } else if (!sameBranches) {
                           onStartPrReview({
                             repoPath,
                             baseRef: baseBranch,
@@ -1431,7 +1499,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         : `~${formatCompactTokens(costEstimate.totalTokens)} tok · ${formatUsd(costEstimate.costUsd)} (≈ ${formatVnd(costEstimate.costVnd)})`}
                     </span>
                     {provider !== 'ast-only' && costEstimate.savingsPercent > 0 && (
-                      <span className="rounded-full bg-emerald-500/14 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                      <span className="rounded-full bg-emerald-500/14 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
                         -{costEstimate.savingsPercent}%
                       </span>
                     )}
@@ -1442,7 +1510,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           </section>
 
           {/* Right Column (5 cols): Phiên gần đây & Inbox PR */}
-          <section className="prism-card flex min-h-[480px] flex-col rounded-2xl p-5 lg:col-span-5">
+          <section className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
                 <button
@@ -1575,9 +1643,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     )}
                   </div>
                 ) : (
-                  <div className="mt-3 flex max-h-[460px] flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-280px)] lg:min-h-[260px]">
+                  <div className="mt-3 flex max-h-[420px] flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-350px)] lg:min-h-[200px]">
                     {filteredRuns.map((run) => {
-                      const score = run.summary?.healthScore ?? 0;
+                      const hasValidScore =
+                        run.status === 'completed' || run.status === 'paused-rate-limit';
+                      const score = hasValidScore ? (run.summary?.healthScore ?? 0) : 0;
                       const scoreMeta = healthScoreColor(score);
                       const isPaused = run.status === 'paused-rate-limit';
                       const modeBadge = getRunModeBadge(run);
@@ -1616,20 +1686,22 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                 strokeWidth="3"
                                 className="text-[var(--bg-surface)]"
                               />
-                              <circle
-                                cx="18"
-                                cy="18"
-                                r="14"
-                                fill="none"
-                                stroke={scoreMeta.stroke}
-                                strokeWidth="3"
-                                strokeDasharray={circumference}
-                                strokeDashoffset={dashOffset}
-                                strokeLinecap="round"
-                              />
+                              {hasValidScore && (
+                                <circle
+                                  cx="18"
+                                  cy="18"
+                                  r="14"
+                                  fill="none"
+                                  stroke={scoreMeta.stroke}
+                                  strokeWidth="3"
+                                  strokeDasharray={circumference}
+                                  strokeDashoffset={dashOffset}
+                                  strokeLinecap="round"
+                                />
+                              )}
                             </svg>
                             <span className="absolute font-mono text-[10px] font-bold tabular-nums text-[var(--text-primary)]">
-                              {score}
+                              {hasValidScore ? score : '—'}
                             </span>
                           </div>
 
@@ -1683,11 +1755,12 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                             {isPaused ? (
                               <button
                                 type="button"
+                                disabled={starting || engineOffline}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onResumeRun(run);
                                 }}
-                                className="inline-flex items-center gap-1 rounded-lg bg-amber-500/16 px-2 py-1 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                                className="inline-flex items-center gap-1 rounded-lg bg-amber-500/16 px-2 py-1 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45 dark:text-amber-300"
                               >
                                 <RotateCcw className="h-3 w-3" />
                                 Tiếp tục
@@ -1804,7 +1877,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </p>
                   </div>
                 ) : (
-                  <div className="flex max-h-[460px] flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-280px)] lg:min-h-[260px]">
+                  <div className="flex max-h-[420px] flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-350px)] lg:min-h-[200px]">
                     {filteredInboxItems.map((item) => {
                       const ciMeta =
                         item.ciStatus === 'passing'
@@ -1881,17 +1954,21 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                   {ciMeta.label}
                                 </span>
                               )}
-                              <span className="whitespace-nowrap font-mono text-[10px] tabular-nums">
-                                <span className="text-emerald-700 dark:text-emerald-400">
-                                  +{item.additions}
-                                </span>{' '}
-                                <span className="text-rose-700 dark:text-rose-400">
-                                  -{item.deletions}
+                              {(item.additions > 0 ||
+                                item.deletions > 0 ||
+                                item.changedFiles > 0) && (
+                                <span className="whitespace-nowrap font-mono text-[10px] tabular-nums">
+                                  <span className="text-emerald-700 dark:text-emerald-400">
+                                    +{item.additions}
+                                  </span>{' '}
+                                  <span className="text-rose-700 dark:text-rose-400">
+                                    -{item.deletions}
+                                  </span>
+                                  <span className="ml-1 text-[var(--text-secondary)]">
+                                    {item.changedFiles}f
+                                  </span>
                                 </span>
-                                <span className="ml-1 text-[var(--text-secondary)]">
-                                  {item.changedFiles}f
-                                </span>
-                              </span>
+                              )}
                             </div>
 
                             {item.localRepoPath ? (

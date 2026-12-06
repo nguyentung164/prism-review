@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckSquare,
+  FileDiff,
   Inbox,
-  LogOut,
   Moon,
   Network,
+  RefreshCw,
+  Settings,
   Sparkles,
   Sun,
   Wifi
@@ -12,9 +14,11 @@ import {
 import type {
   ArchifyDiagramBundle,
   AutopilotStatusResponse,
+  Finding,
   FindingDecision,
   PrWalkthroughBundle,
-  ReviewRun
+  ReviewRun,
+  ReviewRunSummary
 } from '@prism/shared';
 import {
   CompanionApiClient,
@@ -26,13 +30,16 @@ import {
   type CompanionHostProfile
 } from './api/companionClient';
 import { ArchitectureTab } from './components/ArchitectureTab';
-import { FloatingNavDock } from './components/FloatingNavDock';
+import { FilesDiffTab } from './components/FilesDiffTab';
+import { FloatingNavDock, type FloatingNavTabId } from './components/FloatingNavDock';
 import { InboxTab } from './components/InboxTab';
 import { PairingView } from './components/PairingView';
+import { SettingsSheet } from './components/SettingsSheet';
 import { TriageTab } from './components/TriageTab';
 import { WalkthroughTab } from './components/WalkthroughTab';
+import { triggerHaptic } from './utils/haptics';
 
-type CompanionTab = 'inbox' | 'walkthrough' | 'triage' | 'architecture';
+type CompanionTab = FloatingNavTabId;
 
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -58,6 +65,7 @@ export const App: React.FC = () => {
   }, []);
 
   const [forcePairingView, setForcePairingView] = useState<boolean>(() => Boolean(initialQrPayload));
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<CompanionTab>('inbox');
 
   const [runs, setRuns] = useState<ReviewRun[]>([]);
@@ -66,6 +74,13 @@ export const App: React.FC = () => {
   const [autopilot, setAutopilot] = useState<AutopilotStatusResponse | null>(null);
   const [walkthrough, setWalkthrough] = useState<PrWalkthroughBundle | null>(null);
   const [archify, setArchify] = useState<ArchifyDiagramBundle | null>(null);
+  const [liveConnected, setLiveConnected] = useState(false);
+
+  // Cross-tab deep jump state
+  const [diffTarget, setDiffTarget] = useState<{ filePath: string; line?: number | null } | null>(
+    null
+  );
+  const [triageModuleFilter, setTriageModuleFilter] = useState<string | null>(null);
 
   const [loadingRuns, setLoadingRuns] = useState(false);
   const [pollingAutopilot, setPollingAutopilot] = useState(false);
@@ -74,6 +89,15 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(
     null
   );
+
+  // Pull-to-Refresh gesture state on <main>
+  const mainRef = useRef<HTMLElement | null>(null);
+  const pullStartYRef = useRef<number | null>(null);
+  const pullThresholdHapticRef = useRef(false);
+  const [pullDistance, setPullDistance] = useState(0);
+
+  const activeRunIdRef = useRef<string | null>(null);
+  activeRunIdRef.current = activeRunId;
 
   const activeProfile = useMemo(
     () => profiles.find((p) => p.id === activeProfileId) ?? null,
@@ -132,8 +156,13 @@ export const App: React.FC = () => {
       ]);
       setRuns(runsList);
       setAutopilot(apStatus);
-      if (runsList.length > 0 && !activeRunId) {
+      if (runsList.length > 0 && !activeRunIdRef.current) {
         setActiveRunId(runsList[0].id);
+      } else if (activeRunIdRef.current) {
+        void client
+          .getRun(activeRunIdRef.current)
+          .then((detail) => setActiveRun(detail))
+          .catch(() => {});
       }
     } catch (err) {
       const status = (err as { status?: number })?.status;
@@ -146,7 +175,7 @@ export const App: React.FC = () => {
     } finally {
       setLoadingRuns(false);
     }
-  }, [client, activeRunId, notify]);
+  }, [client, notify]);
 
   useEffect(() => {
     if (client && !forcePairingView) {
@@ -154,12 +183,74 @@ export const App: React.FC = () => {
     }
   }, [client, forcePairingView, loadWorkspace]);
 
+  // 2-Way Realtime Sync SSE (Desktop -> Mobile)
+  useEffect(() => {
+    if (!client || forcePairingView) {
+      setLiveConnected(false);
+      return;
+    }
+    let active = true;
+    const unsub = client.subscribeMobileSync((ev) => {
+      if (!active) return;
+      if (ev.type === 'connected') {
+        setLiveConnected(true);
+      } else if (ev.type === 'runs_changed') {
+        void client
+          .listRuns()
+          .then((list) => {
+            if (!active) return;
+            setRuns(list);
+            if (!activeRunIdRef.current && list.length > 0) {
+              setActiveRunId(list[0].id);
+            }
+          })
+          .catch(() => {});
+        if (ev.runId && ev.runId === activeRunIdRef.current) {
+          void client
+            .getRun(ev.runId)
+            .then((detail) => {
+              if (active && activeRunIdRef.current === ev.runId) {
+                setActiveRun(detail);
+              }
+            })
+            .catch(() => {});
+        }
+      } else if (ev.type === 'finding_updated') {
+        if (ev.runId === activeRunIdRef.current) {
+          void client
+            .getRun(ev.runId)
+            .then((detail) => {
+              if (active && activeRunIdRef.current === ev.runId) {
+                setActiveRun(detail);
+              }
+            })
+            .catch(() => {});
+        }
+      } else if (ev.type === 'autopilot_updated') {
+        void client
+          .getAutopilotStatus()
+          .then((ap) => {
+            if (active) setAutopilot(ap);
+          })
+          .catch(() => {});
+      }
+    });
+
+    return () => {
+      active = false;
+      setLiveConnected(false);
+      unsub();
+    };
+  }, [client, forcePairingView]);
+
   // Load full run details whenever activeRunId changes
   useEffect(() => {
     if (!client || !activeRunId || forcePairingView) return;
     let cancelled = false;
     setWalkthrough(null);
     setArchify(null);
+    setDiffTarget(null);
+    setTriageModuleFilter(null);
     void client
       .getRun(activeRunId)
       .then((detail) => {
@@ -214,6 +305,7 @@ export const App: React.FC = () => {
   }, [activeTab, client, activeRunId, archify, notify]);
 
   const handlePaired = (profile: CompanionHostProfile) => {
+    triggerHaptic('success');
     setProfiles((prev) => {
       const next = [profile, ...prev.filter((p) => p.hostUrl !== profile.hostUrl)];
       saveHostProfiles(next);
@@ -228,9 +320,11 @@ export const App: React.FC = () => {
   };
 
   const handleSelectProfile = (profile: CompanionHostProfile) => {
+    triggerHaptic('selection');
     setActiveProfileId(profile.id);
     saveActiveHostId(profile.id);
     setForcePairingView(false);
+    setSettingsOpen(false);
     setActiveRunId(null);
     setActiveRun(null);
   };
@@ -253,6 +347,7 @@ export const App: React.FC = () => {
     try {
       const res = await client.pollAutopilotNow();
       setAutopilot(res.status);
+      triggerHaptic(res.newEvents.length > 0 ? 'success' : 'light');
       notify(
         'success',
         res.newEvents.length > 0
@@ -261,23 +356,92 @@ export const App: React.FC = () => {
       );
       await loadWorkspace();
     } catch (err) {
+      triggerHaptic('error');
       notify('error', err instanceof Error ? err.message : 'Không thể quét Autopilot');
     } finally {
       setPollingAutopilot(false);
     }
   };
 
-  const handleUpdateDecision = async (findingId: string, decision: FindingDecision) => {
+  const handleUpdateFinding = async (
+    findingId: string,
+    patch: { decision?: FindingDecision; editedMessage?: string; falsePositiveReason?: string }
+  ) => {
     if (!client || !activeRun) return;
-    const updated = await client.updateFinding(activeRun.id, findingId, { decision });
+    const updated = await client.updateFinding(activeRun.id, findingId, patch);
     setActiveRun((prev) =>
       prev
         ? {
             ...prev,
-            findings: prev.findings.map((f) => (f.id === findingId ? updated : f))
+            findings: prev.findings.map((f) => (f.id === findingId ? { ...f, ...updated } : f))
           }
         : prev
     );
+  };
+
+  const handleBatchUpdated = useCallback((findings: Finding[], summary: ReviewRunSummary) => {
+    setActiveRun((prev) => (prev ? { ...prev, findings, summary } : prev));
+  }, []);
+
+  const handleFindingCreated = useCallback((finding: Finding, summary: ReviewRunSummary) => {
+    setActiveRun((prev) =>
+      prev ? { ...prev, findings: [finding, ...prev.findings], summary } : prev
+    );
+  }, []);
+
+  const handleOpenFileInDiff = useCallback((filePath: string, line?: number) => {
+    setDiffTarget({ filePath, line: line ?? null });
+    setActiveTab('diff');
+  }, []);
+
+  const handleFilterTriageByNode = useCallback((nodeLabel: string, filePath?: string) => {
+    const query = filePath ? filePath.split('/').slice(-2).join('/') : nodeLabel;
+    setTriageModuleFilter(query);
+    setActiveTab('triage');
+  }, []);
+
+  // Touch Pull-to-Refresh handlers on <main>
+  const handleTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    if (activeTab === 'architecture') return;
+    const el = mainRef.current;
+    if (!el || el.scrollTop > 0) {
+      pullStartYRef.current = null;
+      return;
+    }
+    pullStartYRef.current = e.touches[0]?.clientY ?? null;
+    pullThresholdHapticRef.current = false;
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLElement>) => {
+    if (pullStartYRef.current === null) return;
+    const el = mainRef.current;
+    if (!el || el.scrollTop > 0) {
+      pullStartYRef.current = null;
+      setPullDistance(0);
+      return;
+    }
+    const dy = (e.touches[0]?.clientY ?? 0) - pullStartYRef.current;
+    if (dy <= 0) {
+      setPullDistance(0);
+      return;
+    }
+    const damped = Math.min(84, dy * 0.45);
+    setPullDistance(damped);
+    if (damped >= 58 && !pullThresholdHapticRef.current) {
+      pullThresholdHapticRef.current = true;
+      triggerHaptic('selection');
+    }
+  };
+
+  const handleTouchEnd = () => {
+    if (pullStartYRef.current === null) return;
+    const shouldRefresh = pullDistance >= 58;
+    pullStartYRef.current = null;
+    setPullDistance(0);
+    if (shouldRefresh && !loadingRuns) {
+      triggerHaptic('medium');
+      void loadWorkspace();
+    }
   };
 
   if (!activeProfile || forcePairingView) {
@@ -294,6 +458,10 @@ export const App: React.FC = () => {
     );
   }
 
+  const changedFileCount = activeRun
+    ? activeRun.units.reduce((sum, u) => sum + u.files.length, 0)
+    : undefined;
+
   const navItems: Array<{ id: CompanionTab; label: string; icon: React.ReactNode; badge?: number }> =
     [
       {
@@ -304,12 +472,21 @@ export const App: React.FC = () => {
       },
       { id: 'walkthrough', label: '60s PR', icon: <Sparkles className="h-5 w-5" /> },
       {
+        id: 'diff',
+        label: 'Diff',
+        icon: <FileDiff className="h-5 w-5" />,
+        badge: changedFileCount && changedFileCount > 0 ? changedFileCount : undefined
+      },
+      {
         id: 'triage',
         label: 'Triage',
         icon: <CheckSquare className="h-5 w-5" />,
         badge: activeRun
           ? activeRun.findings.filter(
-              (f) => !f.shadow && f.decision === 'pending' && (f.severity === 'critical' || f.severity === 'high')
+              (f) =>
+                !f.shadow &&
+                f.decision === 'pending' &&
+                (f.severity === 'critical' || f.severity === 'high')
             ).length || undefined
           : undefined
       },
@@ -331,7 +508,10 @@ export const App: React.FC = () => {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => {
+                  triggerHaptic('selection');
+                  setActiveTab(item.id);
+                }}
                 className={`relative flex h-14 w-14 flex-col items-center justify-center gap-1 rounded-xl text-[10px] font-semibold transition-colors ${
                   activeTab === item.id
                     ? 'bg-violet-500/16 text-violet-600 dark:text-violet-300'
@@ -341,8 +521,8 @@ export const App: React.FC = () => {
                 {item.icon}
                 <span>{item.label}</span>
                 {item.badge && (
-                  <span className="absolute right-1.5 top-1.5 rounded-full bg-rose-500 px-1.5 text-[9px] font-bold text-white">
-                    {item.badge}
+                  <span className="absolute right-1 top-1 min-w-[16px] rounded-full bg-rose-500 px-1 text-center text-[9px] font-bold text-white">
+                    {item.badge > 99 ? '99+' : item.badge}
                   </span>
                 )}
               </button>
@@ -353,7 +533,10 @@ export const App: React.FC = () => {
         <div className="flex flex-col items-center gap-2">
           <button
             type="button"
-            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            onClick={() => {
+              triggerHaptic('selection');
+              setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+            }}
             aria-label="Đổi giao diện"
             className="flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
           >
@@ -361,11 +544,14 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setForcePairingView(true)}
-            aria-label="Đổi máy chủ"
+            onClick={() => {
+              triggerHaptic('light');
+              setSettingsOpen(true);
+            }}
+            aria-label="Cài đặt & Hạn mức AI"
             className="flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
           >
-            <LogOut className="h-4 w-4" />
+            <Settings className="h-4 w-4" />
           </button>
         </div>
       </aside>
@@ -376,6 +562,13 @@ export const App: React.FC = () => {
         <header className="safe-top-header flex shrink-0 items-center justify-between gap-2 bg-[var(--bg-glass)] px-4 backdrop-blur-xl">
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  liveConnected
+                    ? 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.85)]'
+                    : 'bg-amber-400'
+                }`}
+              />
               <Wifi className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
               <span className="truncate text-xs font-bold text-[var(--text-primary)]">
                 {activeRun ? activeRun.pr.title : activeProfile.hostName}
@@ -383,14 +576,18 @@ export const App: React.FC = () => {
             </div>
             <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
               {activeProfile.hostName} ·{' '}
-              {activeProfile.permissionMode === 'triage-only' ? 'Triage-Only' : 'Full'}
+              {activeProfile.permissionMode === 'triage-only' ? 'Triage-Only' : 'Full Control'}
+              {liveConnected ? ' · Live' : ''}
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-1 md:hidden">
             <button
               type="button"
-              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              onClick={() => {
+                triggerHaptic('selection');
+                setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+              }}
               aria-label="Đổi giao diện"
               className="rounded-lg p-2 text-[var(--text-secondary)]"
             >
@@ -398,30 +595,58 @@ export const App: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setForcePairingView(true)}
-              aria-label="Đổi máy chủ"
+              onClick={() => {
+                triggerHaptic('light');
+                setSettingsOpen(true);
+              }}
+              aria-label="Cài đặt & Hạn mức AI"
               className="rounded-lg p-2 text-[var(--text-secondary)]"
             >
-              <LogOut className="h-4 w-4" />
+              <Settings className="h-4 w-4" />
             </button>
           </div>
         </header>
 
-        {/* Scrollable Content Stage (extra bottom clearance for floating dock + Home Indicator on phones) */}
-        <main className="safe-main-bottom min-h-0 flex-1 overflow-y-auto">
+        {/* Pull-to-Refresh Indicator */}
+        {pullDistance > 6 && (
+          <div
+            className="flex shrink-0 items-center justify-center overflow-hidden transition-[height]"
+            style={{ height: `${Math.round(pullDistance)}px` }}
+          >
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-semibold text-[var(--text-secondary)] shadow-[var(--shadow-card)]">
+              <RefreshCw
+                className={`h-3 w-3 text-violet-500 ${pullDistance >= 58 ? 'animate-spin' : ''}`}
+              />
+              <span>{pullDistance >= 58 ? 'Thả để đồng bộ' : 'Kéo xuống để làm mới'}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Scrollable Content Stage */}
+        <main
+          ref={mainRef}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          className="safe-main-bottom min-h-0 flex-1 overflow-y-auto"
+        >
           {activeTab === 'inbox' && (
             <InboxTab
               runs={runs}
               activeRunId={activeRunId}
               autopilot={autopilot}
+              client={client}
+              permissionMode={activeProfile.permissionMode}
               loading={loadingRuns}
               polling={pollingAutopilot}
               onRefresh={() => void loadWorkspace()}
               onPollAutopilot={() => void handlePollAutopilot()}
+              onAutopilotChange={setAutopilot}
               onSelectRun={(id) => {
                 setActiveRunId(id);
                 setActiveTab('walkthrough');
               }}
+              onNotify={notify}
             />
           )}
 
@@ -430,7 +655,22 @@ export const App: React.FC = () => {
               run={activeRun}
               bundle={walkthrough}
               loading={loadingWalkthrough}
+              client={client}
               onJumpToTriage={() => setActiveTab('triage')}
+              onOpenFileInDiff={handleOpenFileInDiff}
+              onRunUpdated={(updatedRun) => setActiveRun(updatedRun)}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === 'diff' && (
+            <FilesDiffTab
+              run={activeRun}
+              client={client}
+              initialFilePath={diffTarget?.filePath ?? null}
+              initialLine={diffTarget?.line ?? null}
+              onFindingCreated={handleFindingCreated}
+              onNotify={notify}
             />
           )}
 
@@ -438,13 +678,23 @@ export const App: React.FC = () => {
             <TriageTab
               run={activeRun}
               client={client}
-              onUpdateDecision={handleUpdateDecision}
+              initialModuleFilter={triageModuleFilter}
+              onClearModuleFilter={() => setTriageModuleFilter(null)}
+              onUpdateFinding={handleUpdateFinding}
+              onBatchUpdated={handleBatchUpdated}
+              onOpenInDiff={handleOpenFileInDiff}
               onNotify={notify}
             />
           )}
 
           {activeTab === 'architecture' && (
-            <ArchitectureTab run={activeRun} bundle={archify} loading={loadingArchify} />
+            <ArchitectureTab
+              run={activeRun}
+              bundle={archify}
+              loading={loadingArchify}
+              onFilterTriageByNode={handleFilterTriageByNode}
+              onOpenFileInDiff={(filePath) => handleOpenFileInDiff(filePath)}
+            />
           )}
         </main>
 
@@ -455,6 +705,23 @@ export const App: React.FC = () => {
           onSelectTab={setActiveTab}
         />
       </div>
+
+      {/* Settings, Live Ping & AI Budget Sheet */}
+      <SettingsSheet
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        profile={activeProfile}
+        profiles={profiles}
+        client={client}
+        liveConnected={liveConnected}
+        onSelectProfile={handleSelectProfile}
+        onOpenPairing={() => {
+          setSettingsOpen(false);
+          setForcePairingView(true);
+        }}
+      />
 
       {/* Floating Toast */}
       {toast && (

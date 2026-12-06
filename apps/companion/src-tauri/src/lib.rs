@@ -110,6 +110,82 @@ fn sync_ios_appearance(window: tauri::WebviewWindow, is_dark: bool) {
     apply_ios_viewport_and_theme(&window, is_dark);
 }
 
+#[tauri::command]
+fn trigger_ios_haptic(window: tauri::WebviewWindow, style: String) {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::msg_send;
+        use objc2::rc::autoreleasepool;
+        use objc2::runtime::{AnyClass, AnyObject};
+
+        let _ = window.with_webview(move |_| {
+            autoreleasepool(|_| unsafe {
+                match style.as_str() {
+                    "selection" => {
+                        if let Some(cls) = AnyClass::get(c"UISelectionFeedbackGenerator") {
+                            let alloc_obj: *mut AnyObject = msg_send![cls, alloc];
+                            if !alloc_obj.is_null() {
+                                let generator: *mut AnyObject = msg_send![alloc_obj, init];
+                                if !generator.is_null() {
+                                    let _: () = msg_send![generator, prepare];
+                                    let _: () = msg_send![generator, selectionChanged];
+                                    let _: () = msg_send![generator, release];
+                                }
+                            }
+                        }
+                    }
+                    "success" | "warning" | "error" => {
+                        if let Some(cls) = AnyClass::get(c"UINotificationFeedbackGenerator") {
+                            // UINotificationFeedbackType: Success = 0, Warning = 1, Error = 2
+                            let feedback_type: isize = match style.as_str() {
+                                "success" => 0,
+                                "warning" => 1,
+                                _ => 2,
+                            };
+                            let alloc_obj: *mut AnyObject = msg_send![cls, alloc];
+                            if !alloc_obj.is_null() {
+                                let generator: *mut AnyObject = msg_send![alloc_obj, init];
+                                if !generator.is_null() {
+                                    let _: () = msg_send![generator, prepare];
+                                    let _: () =
+                                        msg_send![generator, notificationOccurred: feedback_type];
+                                    let _: () = msg_send![generator, release];
+                                }
+                            }
+                        }
+                    }
+                    impact => {
+                        if let Some(cls) = AnyClass::get(c"UIImpactFeedbackGenerator") {
+                            // UIImpactFeedbackStyle: Light = 0, Medium = 1, Heavy = 2
+                            let impact_style: isize = match impact {
+                                "light" => 0,
+                                "medium" => 1,
+                                "heavy" => 2,
+                                _ => 0,
+                            };
+                            let alloc_obj: *mut AnyObject = msg_send![cls, alloc];
+                            if !alloc_obj.is_null() {
+                                let generator: *mut AnyObject =
+                                    msg_send![alloc_obj, initWithStyle: impact_style];
+                                if !generator.is_null() {
+                                    let _: () = msg_send![generator, prepare];
+                                    let _: () = msg_send![generator, impactOccurred];
+                                    let _: () = msg_send![generator, release];
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (&window, &style);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -123,7 +199,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_companion_runtime_info,
-            sync_ios_appearance
+            sync_ios_appearance,
+            trigger_ios_haptic
         ])
         .run(tauri::generate_context!())
         .expect("error while running PrismReview Companion Tauri application");

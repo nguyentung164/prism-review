@@ -1513,7 +1513,11 @@ export function createPrismServer(
         }
         const resolvedRepoPath = validated.realRepoPath;
 
-        const allowedOrigin = getAllowedRequestOrigin(req);
+        const allowedOrigin = isCompanion
+          ? typeof req.headers.origin === 'string' && req.headers.origin.trim()
+            ? req.headers.origin.trim()
+            : '*'
+          : getAllowedRequestOrigin(req);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -1523,7 +1527,8 @@ export function createPrismServer(
             ? {
                 'Access-Control-Allow-Origin': allowedOrigin,
                 'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-                'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Prism-Token'
+                'Access-Control-Allow-Headers':
+                  'Content-Type, Authorization, X-Requested-With, X-Prism-Token, X-Prism-Companion-Token'
               }
             : {})
         });
@@ -1628,6 +1633,21 @@ export function createPrismServer(
           repoPath: effectiveRepoPath,
           provider: body.provider ?? 'ast-only'
         });
+        companionBridge.broadcastToMobile({
+          type: 'runs_changed',
+          runId: result.runId,
+          ts: Date.now()
+        });
+        const unsubDone = pipeline.subscribe(result.runId, (ev) => {
+          if (ev.stage === 'completed' || ev.stage === 'error' || ev.stage === 'paused-rate-limit') {
+            companionBridge.broadcastToMobile({
+              type: 'runs_changed',
+              runId: result.runId,
+              ts: Date.now()
+            });
+            unsubDone();
+          }
+        });
         await replyJson(200, result);
         return;
       }
@@ -1675,7 +1695,11 @@ export function createPrismServer(
           return;
         }
 
-        const allowedOrigin = getAllowedRequestOrigin(req);
+        const allowedOrigin = isCompanion
+          ? typeof req.headers.origin === 'string' && req.headers.origin.trim()
+            ? req.headers.origin.trim()
+            : '*'
+          : getAllowedRequestOrigin(req);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -1685,7 +1709,8 @@ export function createPrismServer(
             ? {
                 'Access-Control-Allow-Origin': allowedOrigin,
                 'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-                'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Prism-Token'
+                'Access-Control-Allow-Headers':
+                  'Content-Type, Authorization, X-Requested-With, X-Prism-Token, X-Prism-Companion-Token'
               }
             : {})
         });
@@ -1880,6 +1905,12 @@ export function createPrismServer(
             findingId: finding.id
           });
         }
+        companionBridge.broadcastToMobile({
+          type: 'finding_updated',
+          runId,
+          findingId: finding.id,
+          ts: Date.now()
+        });
         await replyJson(200, resp);
         return;
       }
@@ -1994,6 +2025,11 @@ export function createPrismServer(
             count: body.updates.length
           });
         }
+        companionBridge.broadcastToMobile({
+          type: 'finding_updated',
+          runId,
+          ts: Date.now()
+        });
 
         await replyJson(200, result);
         return;
@@ -2178,6 +2214,13 @@ export function createPrismServer(
             decision: body.decision
           });
         }
+        companionBridge.broadcastToMobile({
+          type: 'finding_updated',
+          runId,
+          findingId,
+          decision: body.decision,
+          ts: Date.now()
+        });
 
         // Return both `{ finding, summary, suppressionId? }` and backward-compatible top-level Finding fields
         await replyJson(200, {

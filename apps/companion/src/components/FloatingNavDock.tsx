@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { triggerHaptic } from '../utils/haptics';
 
-export type FloatingNavTabId = 'inbox' | 'walkthrough' | 'triage' | 'architecture';
+export type FloatingNavTabId = 'inbox' | 'walkthrough' | 'diff' | 'triage' | 'architecture';
 
 export interface FloatingNavItem {
   id: FloatingNavTabId;
@@ -26,9 +27,11 @@ const TabIcon: React.FC<{ id: FloatingNavTabId; animKey: number; active: boolean
         ? 'dock-anim-inbox'
         : id === 'walkthrough'
           ? 'dock-anim-star'
-          : id === 'triage'
-            ? 'dock-anim-check'
-            : 'dock-anim-net';
+          : id === 'diff'
+            ? 'dock-anim-diff'
+            : id === 'triage'
+              ? 'dock-anim-check'
+              : 'dock-anim-net';
 
   if (id === 'inbox') {
     return (
@@ -63,6 +66,28 @@ const TabIcon: React.FC<{ id: FloatingNavTabId; animKey: number; active: boolean
         aria-hidden="true"
       >
         <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+      </svg>
+    );
+  }
+
+  if (id === 'diff') {
+    return (
+      <svg
+        key={animKey}
+        className={`h-[19px] w-[19px] ${animClass}`}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+        <path d="M14 2v6h6" />
+        <path d="M9 13h6" />
+        <path d="M12 10v6" />
+        <path d="M9 18h6" />
       </svg>
     );
   }
@@ -142,18 +167,13 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
   const [animKeys, setAnimKeys] = useState<Record<FloatingNavTabId, number>>({
     inbox: 0,
     walkthrough: 0,
+    diff: 0,
     triage: 0,
     architecture: 0
   });
 
-  const triggerHaptic = () => {
-    try {
-      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-        navigator.vibrate(8);
-      }
-    } catch {
-      // ignore unsupported platforms
-    }
+  const fireDockHaptic = () => {
+    triggerHaptic('selection');
   };
 
   const bumpIconAnim = useCallback((id: FloatingNavTabId) => {
@@ -272,7 +292,7 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
     const nearest = Math.round(p.target);
     const nextItem = items[nearest];
     if (nextItem && nextItem.id !== activeTab) {
-      triggerHaptic();
+      fireDockHaptic();
       bumpIconAnim(nextItem.id);
       onSelectTab(nextItem.id);
     }
@@ -301,7 +321,7 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
     }
     physRef.current.target = idx;
     if (item.id !== activeTab) {
-      triggerHaptic();
+      fireDockHaptic();
       bumpIconAnim(item.id);
       onSelectTab(item.id);
     }
@@ -328,7 +348,8 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
-          className="pointer-events-auto relative grid h-[58px] touch-pan-y select-none grid-cols-4 rounded-full bg-[var(--bg-dock)] p-[5px] shadow-[var(--shadow-dock)] backdrop-blur-2xl"
+          style={{ gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` }}
+          className="pointer-events-auto relative grid h-[58px] touch-pan-y select-none rounded-full bg-[var(--bg-dock)] p-[5px] shadow-[var(--shadow-dock)] backdrop-blur-2xl"
         >
           {/* Matte Frosted Neutral Elastic Pill */}
           <div

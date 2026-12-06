@@ -1,18 +1,30 @@
 import type {
+  AiBudgetStatusResponse,
+  AiSlopRadarReport,
   ArchifyDiagramBundle,
   AutopilotEvent,
   AutopilotStatusResponse,
+  BatchFindingUpdateItem,
+  BatchFindingUpdateResponse,
   CompanionDevicePlatform,
+  CompanionMobileSyncEvent,
   CompanionPairResponse,
   CompanionPermissionMode,
   CompanionVerifyResponse,
+  CreateManualFindingRequest,
+  CreateManualFindingResponse,
+  CrossExamReport,
   FileSliceResponse,
   Finding,
   FindingDecision,
   FixPromptResult,
+  FullStackMonorepoReport,
   GitHubPublishResult,
+  InboxPrItem,
   PrWalkthroughBundle,
-  ReviewRun
+  ReviewRun,
+  ScanProgressEvent,
+  StartReviewRequest
 } from '@prism/shared';
 
 export interface CompanionHostProfile {
@@ -219,12 +231,31 @@ export class CompanionApiClient {
     return this.request<CompanionVerifyResponse>('/api/companion/verify');
   }
 
+  async pingLatency(): Promise<number> {
+    const start = performance.now();
+    await fetch(`${this.profile.hostUrl}/api/ping`, { cache: 'no-store' });
+    return Math.max(1, Math.round(performance.now() - start));
+  }
+
+  getProfile(): CompanionHostProfile {
+    return this.profile;
+  }
+
   listRuns(): Promise<ReviewRun[]> {
     return this.request<ReviewRun[]>('/api/runs');
   }
 
   getRun(runId: string): Promise<ReviewRun> {
     return this.request<ReviewRun>(`/api/runs/${encodeURIComponent(runId)}`);
+  }
+
+  getGitHubInbox(repoPaths: string[]): Promise<InboxPrItem[]> {
+    const q = new URLSearchParams();
+    for (const p of repoPaths) {
+      if (p.trim()) q.append('repoPath', p.trim());
+    }
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return this.request<InboxPrItem[]>(`/api/inbox${suffix}`);
   }
 
   getAutopilotStatus(): Promise<AutopilotStatusResponse> {
@@ -238,6 +269,27 @@ export class CompanionApiClient {
     });
   }
 
+  markAllAutopilotRead(): Promise<AutopilotStatusResponse> {
+    return this.request<AutopilotStatusResponse>('/api/autopilot/events/read-all', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  }
+
+  markAutopilotEventRead(eventId: string): Promise<AutopilotStatusResponse> {
+    return this.request<AutopilotStatusResponse>(
+      `/api/autopilot/events/${encodeURIComponent(eventId)}/read`,
+      {
+        method: 'POST',
+        body: JSON.stringify({})
+      }
+    );
+  }
+
+  getAiBudget(): Promise<AiBudgetStatusResponse> {
+    return this.request<AiBudgetStatusResponse>('/api/ai/budget');
+  }
+
   async getWalkthrough(runId: string): Promise<PrWalkthroughBundle> {
     const res = await this.request<{ walkthrough: PrWalkthroughBundle }>(
       `/api/runs/${encodeURIComponent(runId)}/walkthrough`
@@ -247,6 +299,32 @@ export class CompanionApiClient {
 
   getArchify(runId: string): Promise<ArchifyDiagramBundle> {
     return this.request<ArchifyDiagramBundle>(`/api/runs/${encodeURIComponent(runId)}/archify`);
+  }
+
+  getSlopRadar(runId: string): Promise<AiSlopRadarReport> {
+    return this.request<AiSlopRadarReport>(`/api/runs/${encodeURIComponent(runId)}/slop-radar`);
+  }
+
+  getCrossExam(runId: string): Promise<{ report: CrossExamReport | null }> {
+    return this.request<{ report: CrossExamReport | null }>(
+      `/api/runs/${encodeURIComponent(runId)}/cross-exam`
+    );
+  }
+
+  runCrossExam(runId: string): Promise<{ report: CrossExamReport; run: ReviewRun }> {
+    return this.request<{ report: CrossExamReport; run: ReviewRun }>(
+      `/api/runs/${encodeURIComponent(runId)}/cross-exam`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ defenseProvider: 'auto' })
+      }
+    );
+  }
+
+  getFullStack(runId: string): Promise<FullStackMonorepoReport> {
+    return this.request<FullStackMonorepoReport>(
+      `/api/runs/${encodeURIComponent(runId)}/fullstack`
+    );
   }
 
   getFileSlice(
@@ -276,6 +354,145 @@ export class CompanionApiClient {
         body: JSON.stringify(patch)
       }
     );
+  }
+
+  batchUpdateFindings(
+    runId: string,
+    updates: BatchFindingUpdateItem[]
+  ): Promise<BatchFindingUpdateResponse> {
+    return this.request<BatchFindingUpdateResponse>(
+      `/api/runs/${encodeURIComponent(runId)}/findings/batch`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ updates })
+      }
+    );
+  }
+
+  createManualFinding(
+    runId: string,
+    payload: CreateManualFindingRequest
+  ): Promise<CreateManualFindingResponse> {
+    return this.request<CreateManualFindingResponse>(
+      `/api/runs/${encodeURIComponent(runId)}/findings`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
+  }
+
+  startRemoteScan(payload: StartReviewRequest): Promise<{ runId: string; status: string }> {
+    return this.request<{ runId: string; status: string }>('/api/runs/start', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  subscribeRunStream(
+    runId: string,
+    onEvent: (ev: ScanProgressEvent) => void,
+    onDone?: () => void
+  ): () => void {
+    const url = `${this.profile.hostUrl}/api/runs/${encodeURIComponent(runId)}/stream?companionToken=${encodeURIComponent(this.profile.token)}`;
+    let closed = false;
+    const es = new EventSource(url);
+    const handle = (rawEvent: Event) => {
+      if (closed) return;
+      const data = (rawEvent as MessageEvent<string>).data;
+      if (!data) return;
+      try {
+        const parsed = JSON.parse(data) as ScanProgressEvent;
+        onEvent(parsed);
+        if (
+          parsed.stage === 'completed' ||
+          parsed.stage === 'error' ||
+          parsed.stage === 'paused-rate-limit'
+        ) {
+          closed = true;
+          es.close();
+          onDone?.();
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+    for (const evName of ['progress', 'completed', 'error', 'done']) {
+      es.addEventListener(evName, handle);
+    }
+    es.onmessage = handle;
+    es.onerror = () => {
+      if (closed) return;
+      closed = true;
+      es.close();
+      onDone?.();
+    };
+    return () => {
+      closed = true;
+      es.close();
+    };
+  }
+
+  subscribeMobileSync(onEvent: (ev: CompanionMobileSyncEvent) => void): () => void {
+    let closed = false;
+    let es: EventSource | null = null;
+    let retryTimer: number | null = null;
+    let delay = 2000;
+
+    const handle = (rawEvent: Event) => {
+      if (closed) return;
+      const data = (rawEvent as MessageEvent<string>).data;
+      if (!data) return;
+      try {
+        const parsed = JSON.parse(data) as CompanionMobileSyncEvent;
+        if (parsed && typeof parsed === 'object' && 'type' in parsed) {
+          onEvent(parsed);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    const connect = () => {
+      if (closed) return;
+      const url = `${this.profile.hostUrl}/api/companion/live?companionToken=${encodeURIComponent(this.profile.token)}`;
+      try {
+        es?.close();
+        es = new EventSource(url);
+        es.onopen = () => {
+          delay = 2000;
+        };
+        for (const name of ['connected', 'runs_changed', 'finding_updated', 'autopilot_updated']) {
+          es.addEventListener(name, handle);
+        }
+        es.onmessage = handle;
+        es.onerror = () => {
+          if (closed) return;
+          es?.close();
+          es = null;
+          if (retryTimer === null) {
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              delay = Math.min(delay * 1.5, 12_000);
+              connect();
+            }, delay);
+          }
+        };
+      } catch {
+        // ignore
+      }
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      es?.close();
+      es = null;
+    };
   }
 
   generateFixPrompt(runId: string): Promise<FixPromptResult> {

@@ -1978,3 +1978,27 @@ export type CompanionRealtimeEvent =
       type: 'status_changed';
       status: CompanionStatusResponse;
     };
+
+export type CompanionMobileSyncEvent =
+  | {
+      type: 'connected';
+      ts: number;
+      hostName: string;
+    }
+  | {
+      type: 'runs_changed';
+      runId?: string;
+      ts: number;
+    }
+  | {
+      type: 'finding_updated';
+      runId: string;
+      findingId?: string;
+      decision?: FindingDecision;
+      ts: number;
+    }
+  | {
+      type: 'autopilot_updated';
+      unreadCount: number;
+      ts: number;
+    };

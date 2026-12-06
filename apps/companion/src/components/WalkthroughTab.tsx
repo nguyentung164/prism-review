@@ -5,25 +5,38 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  ExternalLink,
   Loader2,
   ShieldAlert,
   Sparkles
 } from 'lucide-react';
 import type { PrWalkthroughBundle, ReviewRun } from '@prism/shared';
+import type { CompanionApiClient } from '../api/companionClient';
+import { triggerHaptic } from '../utils/haptics';
+import { AiInsightsPanel } from './AiInsightsPanel';
 
 interface WalkthroughTabProps {
   run: ReviewRun | null;
   bundle: PrWalkthroughBundle | null;
   loading: boolean;
+  client?: CompanionApiClient | null;
   onJumpToTriage: () => void;
+  onOpenFileInDiff?: (filePath: string, line?: number) => void;
+  onRunUpdated?: (run: ReviewRun) => void;
+  onNotify?: (kind: 'success' | 'error' | 'info', text: string) => void;
 }
 
 export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
   run,
   bundle,
   loading,
-  onJumpToTriage
+  client = null,
+  onJumpToTriage,
+  onOpenFileInDiff,
+  onRunUpdated,
+  onNotify
 }) => {
+  const [subView, setSubView] = useState<'story' | 'insights'>('story');
   const [chapterIndex, setChapterIndex] = useState(0);
   const [checkedQa, setCheckedQa] = useState<Record<string, boolean>>({});
 
@@ -77,7 +90,48 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
 
   return (
     <div className="mx-auto max-w-3xl space-y-4 px-4 py-4">
-      {/* Merge Recommendation Banner */}
+      {/* Sub-view Switcher: 60s PR Story vs AI Slop Radar & Cross-Exam */}
+      <div className="grid grid-cols-2 gap-1 rounded-2xl bg-[var(--bg-elevated)] p-1">
+        <button
+          type="button"
+          onClick={() => {
+            triggerHaptic('selection');
+            setSubView('story');
+          }}
+          className={`h-9 rounded-xl text-xs font-semibold transition-colors ${
+            subView === 'story'
+              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
+              : 'text-[var(--text-muted)]'
+          }`}
+        >
+          Trình chiếu 60s
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            triggerHaptic('selection');
+            setSubView('insights');
+          }}
+          className={`h-9 rounded-xl text-xs font-semibold transition-colors ${
+            subView === 'insights'
+              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
+              : 'text-[var(--text-muted)]'
+          }`}
+        >
+          AI Slop &amp; Thẩm phán AI
+        </button>
+      </div>
+
+      {subView === 'insights' ? (
+        <AiInsightsPanel
+          run={run}
+          client={client}
+          onRunUpdated={onRunUpdated}
+          onNotify={onNotify ?? (() => {})}
+        />
+      ) : (
+        <>
+          {/* Merge Recommendation Banner */}
       <div className={`flex items-start gap-2.5 rounded-2xl p-3.5 ${recBadge.cls}`}>
         <div className="mt-0.5">{recBadge.icon}</div>
         <div className="min-w-0 flex-1">
@@ -173,12 +227,28 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
                     )}
                   </div>
                   <p className="mt-1 text-xs leading-snug text-[var(--text-secondary)]">{h.detail}</p>
-                  {h.filePath && (
-                    <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                      {h.filePath}
-                      {h.line ? `:${h.line}` : ''}
-                    </div>
-                  )}
+                  {h.filePath &&
+                    (onOpenFileInDiff ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light');
+                          onOpenFileInDiff(h.filePath!, h.line);
+                        }}
+                        className="mt-1.5 inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-1 font-mono text-[10.5px] text-violet-600 transition-colors active:scale-[0.98] dark:text-violet-300"
+                      >
+                        <span className="truncate">
+                          {h.filePath}
+                          {h.line ? `:${h.line}` : ''}
+                        </span>
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </button>
+                    ) : (
+                      <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                        {h.filePath}
+                        {h.line ? `:${h.line}` : ''}
+                      </div>
+                    ))}
                 </div>
               ))}
             </div>
@@ -230,7 +300,10 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setCheckedQa((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                onClick={() => {
+                  triggerHaptic('selection');
+                  setCheckedQa((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
+                }}
                 className="flex w-full items-start gap-2.5 rounded-xl bg-[var(--bg-elevated)] p-2.5 text-left"
               >
                 <span
@@ -253,6 +326,8 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
             );
           })}
         </div>
+      )}
+        </>
       )}
     </div>
   );

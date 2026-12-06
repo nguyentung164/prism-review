@@ -200,22 +200,39 @@ async function main() {
     assert(!cleanedUrl.includes('code='), `Expected sensitive PIN stripped from URL, got ${cleanedUrl}`);
     log('Auto-paired via QR URL & loaded Inbox cleanly.');
 
-    // 4. Open PR -> 60s Walkthrough tab
+    // 4. Open PR -> 60s Walkthrough tab + AI Slop & Cross-Exam sub-view
     await page.locator('button:has-text("demo-angular-repo")').first().click();
     await page.waitForSelector('text=Chương 1/', { timeout: 15000 });
-    log('60s PR Walkthrough tab loaded.');
+    await page.locator('button:has-text("AI Slop")').first().click();
+    await page.waitForSelector('text=AI Slop Radar', { timeout: 15000 });
+    log('60s PR Walkthrough & AI Insights (Slop Radar + Cross-Exam) verified.');
 
-    // 5. Switch to Triage tab -> expand code diff -> tap Chấp nhận
+    // 5. Switch to Diff tab (Files & Unified Diff)
+    await page.locator('nav button:has-text("Diff"):visible').click();
+    await page.waitForSelector('input[placeholder*="Tìm"]', { timeout: 10000 });
+    log('Files & Unified Diff tab verified.');
+
+    // 6. Switch to Triage tab -> verify List & Swipe Deck + Accept decision
     await page.locator('nav button:has-text("Triage"):visible').click();
     await page.waitForSelector('button:has-text("Chấp nhận")', { timeout: 10000 });
     await page.locator('button:has-text("Chấp nhận")').first().click();
     await page.waitForSelector('text=Đã chọn', { timeout: 10000 });
-    log('Triage tab & Accept decision verified over X-Prism-Companion-Token.');
+    await page.locator('button:has-text("Vuốt thẻ")').first().click();
+    await page.waitForSelector('text=Hoàn tác', { timeout: 10000 });
+    log('Triage tab (List + Swipe Deck + Accept decision) verified over X-Prism-Companion-Token.');
 
-    // 6. Switch to Sơ đồ tab
+    // 7. Switch to Sơ đồ tab -> verify Interactive SVG Graph + Layers list
     await page.locator('nav button:has-text("Sơ đồ"):visible').click();
-    await page.waitForSelector('text=Bản đồ các tầng Kiến trúc', { timeout: 15000 });
-    log('Architecture tab verified.');
+    await page.waitForSelector('text=Node trong PR', { timeout: 15000 });
+    await page.waitForSelector('button:has-text("Sơ đồ SVG")', { timeout: 10000 });
+    await page.waitForSelector('main svg:visible', { timeout: 10000 });
+    await page.locator('button:has-text("Danh sách tầng")').first().click();
+    log('Architecture tab (Interactive SVG Graph + Layers) verified.');
+
+    // 8. Open Settings & AI Budget Sheet
+    await page.locator('button[aria-label="Cài đặt & Hạn mức AI"]:visible').click();
+    await page.waitForSelector('text=Đồng bộ 2 chiều', { timeout: 10000 });
+    log('Settings & AI Budget Sheet verified.');
 
     assert(externalFonts.length === 0, `External Google Fonts detected: ${externalFonts.join(', ')}`);
     assert(pageErrors.length === 0, `Page errors: ${pageErrors.join(' | ')}`);

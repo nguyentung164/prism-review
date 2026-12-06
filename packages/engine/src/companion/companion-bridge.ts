@@ -15,6 +15,7 @@ import {
   type CompanionPairRequest,
   type CompanionPairResponse,
   type CompanionPermissionMode,
+  type CompanionMobileSyncEvent,
   type CompanionRealtimeEvent,
   type CompanionStatusResponse,
   type FindingDecision
@@ -181,6 +182,7 @@ export function isRouteAllowedForCompanion(
   if (
     (upper === 'POST' && pathname === '/api/companion/pair') ||
     (upper === 'GET' && pathname === '/api/companion/verify') ||
+    (upper === 'GET' && pathname === '/api/companion/live') ||
     (upper === 'GET' && pathname === '/api/ping')
   ) {
     return true;
@@ -220,6 +222,7 @@ export function isRouteAllowedForCompanion(
     if (
       pathname === '/api/autopilot/poll' ||
       pathname === '/api/autopilot/events/read-all' ||
+      /^\/api\/autopilot\/events\/[^/]+\/read$/.test(pathname) ||
       /^\/api\/runs\/[^/]+\/(publish-github|fix-prompt|findings|walkthrough|cross-exam)$/.test(pathname)
     ) {
       return true;
@@ -248,6 +251,7 @@ export class CompanionBridgeManager {
   private server: http.Server | null = null;
   private actualPort: number;
   private readonly listeners = new Set<(event: CompanionRealtimeEvent) => void>();
+  private readonly mobileListeners = new Set<(event: CompanionMobileSyncEvent) => void>();
   private lastSeenPersistAtMs = 0;
 
   constructor(options: CompanionBridgeOptions) {
@@ -321,6 +325,23 @@ export class CompanionBridgeManager {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  public subscribeMobileSync(listener: (event: CompanionMobileSyncEvent) => void): () => void {
+    this.mobileListeners.add(listener);
+    return () => {
+      this.mobileListeners.delete(listener);
+    };
+  }
+
+  public broadcastToMobile(event: CompanionMobileSyncEvent): void {
+    for (const listener of this.mobileListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate individual mobile listener errors
+      }
+    }
   }
 
   private emit(event: CompanionRealtimeEvent): void {
@@ -826,6 +847,35 @@ export class CompanionBridgeManager {
         hostName: os.hostname(),
         device,
         engineVersion: ENGINE_VERSION
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/companion/live') {
+      this.setCompanionCorsHeaders(req, res);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      const send = (ev: CompanionMobileSyncEvent) => {
+        if (res.writableEnded || res.destroyed) return;
+        res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+      };
+      send({ type: 'connected', ts: Date.now(), hostName: os.hostname() });
+      const unsub = this.subscribeMobileSync(send);
+      const ping = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(ping);
+          return;
+        }
+        res.write(': ping\n\n');
+      }, 25_000);
+      req.on('close', () => {
+        clearInterval(ping);
+        unsub();
       });
       return;
     }

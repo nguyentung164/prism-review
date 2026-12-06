@@ -1234,6 +1234,13 @@ function buildBusinessFlowTestCase(params: {
       value: nextUrl,
       label: `Verify follow-up flow route ${nextUrl}`,
     });
+    // Align trailing url-matches assertion with the final navigated route so multi-route flows
+    // don't false-fail by checking the initial route after transitioning to follow-up route.
+    const urlAssertion = assertions.find((a) => a.kind === 'url-matches');
+    if (urlAssertion) {
+      urlAssertion.expected = nextUrl;
+      urlAssertion.description = `Follow-up route ${nextUrl} loads cleanly for "${feature.title}"`;
+    }
     interactionPlaywrightLines.push(
       `  await page.goto(\`\${baseUrl}${escapeTemplateLiteral(nextUrl)}\`, { waitUntil: 'domcontentloaded' });`,
       `  await page.waitForLoadState('networkidle').catch(() => {});`,

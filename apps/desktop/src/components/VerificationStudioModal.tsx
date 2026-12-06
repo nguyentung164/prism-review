@@ -1588,41 +1588,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         </span>
                       </button>
 
-                      {/* Verification Engine v2 Power Panel (Dev Servers, Auth, PRD, Backend API, Auto-Heal Loop, Export) */}
-                      {run && (
-                        <div className="w-full pt-1">
-                          <VerificationPowerPanel
-                            run={run}
-                            liveBaseUrl={devServerUrl}
-                            onSelectBaseUrl={setDevServerUrl}
-                            selectedAuthProfileId={selectedAuthProfileId}
-                            onSelectAuthProfileId={setSelectedAuthProfileId}
-                            prdMarkdown={prdMarkdown}
-                            onChangePrdMarkdown={setPrdMarkdown}
-                            includeBackendApi={includeBackendApi}
-                            onToggleIncludeBackendApi={setIncludeBackendApi}
-                            apiBaseUrl={apiBaseUrl}
-                            onChangeApiBaseUrl={setApiBaseUrl}
-                            onPlanGenerated={(plan) => {
-                              setTestPlan(plan);
-                              setSelectedTestCaseId(plan.testCases[0]?.id ?? null);
-                              if (runId) testPlanCacheRef.current.set(runId, plan);
-                            }}
-                            onVerificationUpdated={(nextVerification) => {
-                              setVerification(nextVerification as VerificationRunWithFallback);
-                              if (runId) {
-                                setBoundedCache(
-                                  verificationCacheRef.current,
-                                  runId,
-                                  nextVerification as VerificationRunWithFallback
-                                );
-                              }
-                            }}
-                            onNotify={onNotify}
-                          />
-                        </div>
-                      )}
-
                       {/* Primary Run Chromium E2E CTA */}
                       <button
                         type="button"
@@ -1638,6 +1603,39 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         <span>{runningE2e ? 'Đang chạy Chromium...' : 'Chạy Chromium E2E'}</span>
                       </button>
                     </div>
+
+                    {/* Verification Engine v2 Power Panel (Dev Servers, Auth, PRD, Backend API, Auto-Heal Loop, Export) */}
+                    {run && (
+                      <VerificationPowerPanel
+                        run={run}
+                        liveBaseUrl={devServerUrl}
+                        onSelectBaseUrl={setDevServerUrl}
+                        selectedAuthProfileId={selectedAuthProfileId}
+                        onSelectAuthProfileId={setSelectedAuthProfileId}
+                        prdMarkdown={prdMarkdown}
+                        onChangePrdMarkdown={setPrdMarkdown}
+                        includeBackendApi={includeBackendApi}
+                        onToggleIncludeBackendApi={setIncludeBackendApi}
+                        apiBaseUrl={apiBaseUrl}
+                        onChangeApiBaseUrl={setApiBaseUrl}
+                        onPlanGenerated={(plan) => {
+                          setTestPlan(plan);
+                          setSelectedTestCaseId(plan.testCases[0]?.id ?? null);
+                          if (runId) testPlanCacheRef.current.set(runId, plan);
+                        }}
+                        onVerificationUpdated={(nextVerification) => {
+                          setVerification(nextVerification as VerificationRunWithFallback);
+                          if (runId) {
+                            setBoundedCache(
+                              verificationCacheRef.current,
+                              runId,
+                              nextVerification as VerificationRunWithFallback
+                            );
+                          }
+                        }}
+                        onNotify={onNotify}
+                      />
+                    )}
 
                     {/* Clear 1-line mode explanation: PR Sandbox vs Live Dev Server */}
                     <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-snug text-[var(--text-muted)]">

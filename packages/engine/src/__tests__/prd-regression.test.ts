@@ -841,4 +841,28 @@ describe('regression memory lifecycle & auto-promotion', () => {
     expect(matched[0].description).toContain('caught 3x');
     expect(matched[1].description).toContain('caught 2x');
   });
+
+  it('aligns trailing url-matches assertion to the final follow-up route in multi-route PRD business flows', async () => {
+    const run = createReviewRun();
+    const multiRoutePrd = `
+# Checkout Journey PRD
+## Features
+- Checkout on /orders/checkout and land on /orders/success
+  - Route: /orders/checkout
+  - Follow-up: /orders/success
+  - Acceptance:
+    - User submits order on /orders/checkout and transitions to /orders/success
+`;
+    const plan = await generateIntentDrivenTestPlan(run, {
+      prdMarkdown: multiRoutePrd,
+      includeRegressionMemory: false,
+    });
+    const flowCase = plan.testCases.find((tc) => tc.title.startsWith('PRD business flow:'));
+    expect(flowCase).toBeDefined();
+    const gotoSteps = flowCase!.steps.filter((s) => s.action === 'goto');
+    expect(gotoSteps.length).toBeGreaterThanOrEqual(2);
+    const lastGotoRoute = gotoSteps[gotoSteps.length - 1].value;
+    const urlAssertion = flowCase!.assertions.find((a) => a.kind === 'url-matches');
+    expect(urlAssertion?.expected).toBe(lastGotoRoute);
+  });
 });

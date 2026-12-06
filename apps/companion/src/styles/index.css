@@ -2,33 +2,46 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* ============================================================================
+ * PrismReview Companion — Borderless Tonal Surface
+ * Obsidian Dark × Apple Porcelain Light (matched 1:1 with PrismReview Desktop)
+ * ============================================================================ */
+
 :root,
 html.dark {
   color-scheme: dark;
-  --bg-canvas: #090a0e;
-  --bg-surface: #11131b;
-  --bg-surface-2: #191c28;
-  --bg-hover: rgba(255, 255, 255, 0.06);
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --bg-canvas: #08090d;
+  --bg-elevated: #0e1017;
+  --bg-surface: #151822;
+  --bg-surface-2: #1d2130;
+  --bg-code: #0b0d13;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(139, 92, 246, 0.16);
+  --bg-glass: rgba(14, 16, 23, 0.88);
+  --text-primary: #f1f3f9;
+  --text-secondary: #a1a8be;
+  --text-muted: #8690a8;
   --accent: #8b5cf6;
+  --shadow-card: 0 4px 18px -4px rgba(0, 0, 0, 0.45);
+  --shadow-bar: 0 -4px 20px -4px rgba(0, 0, 0, 0.42);
 }
 
 html.light {
   color-scheme: light;
-  --bg-canvas: #f6f7fb;
+  --bg-canvas: #f1f3f8;
+  --bg-elevated: #e7eaf2;
   --bg-surface: #ffffff;
-  --bg-surface-2: #eef1f7;
-  --bg-hover: rgba(15, 23, 42, 0.05);
-  --border-subtle: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.18);
+  --bg-surface-2: #e4e8f2;
+  --bg-code: #f4f6fb;
+  --bg-hover: rgba(15, 23, 42, 0.055);
+  --bg-active: rgba(124, 58, 237, 0.11);
+  --bg-glass: rgba(241, 243, 248, 0.9);
   --text-primary: #0f172a;
   --text-secondary: #475569;
   --text-muted: #64748b;
-  --accent: #6d28d9;
+  --accent: #7c3aed;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 18px -6px rgba(15, 23, 42, 0.07);
+  --shadow-bar: 0 -2px 14px -4px rgba(15, 23, 42, 0.07);
 }
 
 html,

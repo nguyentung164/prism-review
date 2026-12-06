@@ -300,7 +300,7 @@ export const App: React.FC = () => {
   return (
     <div className="flex h-full w-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] md:flex-row">
       {/* iPad / Tablet Left Rail */}
-      <aside className="safe-top hidden w-20 shrink-0 flex-col items-center justify-between border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] py-4 md:flex">
+      <aside className="safe-top hidden w-20 shrink-0 flex-col items-center justify-between bg-[var(--bg-elevated)] py-4 md:flex">
         <div className="flex flex-col items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500 to-cyan-400 font-bold text-white shadow">
             P
@@ -352,7 +352,7 @@ export const App: React.FC = () => {
       {/* Main Column */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Top Mobile Header */}
-        <header className="safe-top flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-4 py-2.5 backdrop-blur">
+        <header className="safe-top flex shrink-0 items-center justify-between gap-2 bg-[var(--bg-glass)] px-4 py-2.5 backdrop-blur-xl">
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <Wifi className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
@@ -428,7 +428,7 @@ export const App: React.FC = () => {
         </main>
 
         {/* Bottom Tab Bar on Phones (< md) */}
-        <nav className="safe-bottom grid shrink-0 grid-cols-4 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2 pt-1.5 backdrop-blur md:hidden">
+        <nav className="safe-bottom grid shrink-0 grid-cols-4 bg-[var(--bg-glass)] px-2 pt-1.5 shadow-[var(--shadow-bar)] backdrop-blur-xl md:hidden">
           {navItems.map((item) => (
             <button
               key={item.id}

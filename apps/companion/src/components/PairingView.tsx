@@ -192,7 +192,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
 
         {/* Saved Hosts Quick Reconnect */}
         {profiles.length > 0 && (
-          <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+          <div className="space-y-2 rounded-2xl bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-card)]">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               Máy chủ đã ghép đôi
             </div>
@@ -230,9 +230,9 @@ export const PairingView: React.FC<PairingViewProps> = ({
         )}
 
         {/* Pairing Card */}
-        <div className="space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xl">
+        <div className="space-y-4 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
           {error && (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/12 px-3 py-2.5 text-xs text-rose-600 dark:text-rose-300">
+            <div className="rounded-xl bg-rose-500/14 px-3 py-2.5 text-xs text-rose-600 dark:text-rose-300">
               {error}
             </div>
           )}
@@ -262,7 +262,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
                 setScannerMsg(null);
                 setScannerOpen(true);
               }}
-              className="flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-violet-500/35 bg-violet-500/12 text-xs font-semibold text-violet-700 transition-colors active:scale-[0.99] dark:text-violet-300"
+              className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-violet-500/14 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 active:scale-[0.99] dark:text-violet-300"
             >
               <Camera className="h-4 w-4" />
               <span>Quét mã QR từ PrismReview Desktop</span>
@@ -274,7 +274,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
               <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                 Địa chỉ máy chủ (LAN hoặc Tailscale)
               </label>
-              <div className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3">
+              <div className="flex items-center gap-2 rounded-xl bg-[var(--bg-surface-2)] px-3 transition-shadow focus-within:ring-2 focus-within:ring-violet-500/35">
                 <Server className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
                 <input
                   type="url"
@@ -291,7 +291,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
                 <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                   Mã PIN 6 số
                 </label>
-                <div className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3">
+                <div className="flex items-center gap-2 rounded-xl bg-[var(--bg-surface-2)] px-3 transition-shadow focus-within:ring-2 focus-within:ring-violet-500/35">
                   <KeyRound className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
                   <input
                     type="text"
@@ -314,7 +314,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
                   value={deviceName}
                   onChange={(e) => setDeviceName(e.target.value)}
                   placeholder="iPhone của tôi"
-                  className="h-11 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-xs text-[var(--text-primary)] outline-none"
+                  className="h-11 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 text-xs text-[var(--text-primary)] outline-none transition-shadow focus:ring-2 focus:ring-violet-500/35"
                 />
               </div>
             </div>

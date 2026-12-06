@@ -58,25 +58,25 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({ run, bundle, l
     <div className="mx-auto max-w-4xl space-y-4 px-4 py-4">
       {/* Architecture Stats Strip */}
       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+        <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
           <div className="text-[11px] text-[var(--text-muted)]">Node trong PR</div>
           <div className="mt-0.5 font-mono text-lg font-bold text-[var(--text-primary)]">
             {stats.prNodeCount}
           </div>
         </div>
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+        <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
           <div className="text-[11px] text-[var(--text-muted)]">Ảnh hưởng ngoài PR</div>
           <div className="mt-0.5 font-mono text-lg font-bold text-amber-600 dark:text-amber-400">
             {stats.externalImpactCount}
           </div>
         </div>
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+        <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
           <div className="text-[11px] text-[var(--text-muted)]">Vòng lặp Circular</div>
           <div className="mt-0.5 font-mono text-lg font-bold text-rose-600 dark:text-rose-400">
             {stats.circularEdgeCount}
           </div>
         </div>
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+        <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
           <div className="text-[11px] text-[var(--text-muted)]">Cross-Feature</div>
           <div className="mt-0.5 font-mono text-lg font-bold text-violet-600 dark:text-violet-400">
             {stats.crossFeatureEdgeCount}
@@ -86,7 +86,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({ run, bundle, l
 
       {/* Risk Edges List */}
       {riskEdges.length > 0 && (
-        <div className="space-y-2 rounded-2xl border border-rose-500/25 bg-[var(--bg-surface)] p-4">
+        <div className="space-y-2 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
           <div className="flex items-center gap-2 text-xs font-bold text-rose-600 dark:text-rose-300">
             <AlertTriangle className="h-4 w-4" />
             <span>Cảnh báo phụ thuộc &amp; Blast Radius ({riskEdges.length})</span>
@@ -98,7 +98,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({ run, bundle, l
               return (
                 <div
                   key={edge.id}
-                  className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[var(--bg-canvas)]/70 px-3 py-2 text-xs"
+                  className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs"
                 >
                   <span
                     className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
@@ -129,8 +129,8 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({ run, bundle, l
       )}
 
       {/* Zoomable Layered Architecture Map (great on iPad & phone scroll) */}
-      <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-2.5">
+      <div className="overflow-hidden rounded-2xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+        <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-4 py-2.5">
           <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
             <Network className="h-4 w-4 text-violet-500" />
             <span>Bản đồ các tầng Kiến trúc ({nodes.length} module)</span>
@@ -166,7 +166,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({ run, bundle, l
             {groupedByLayer.map(([layer, layerNodes]) => (
               <div
                 key={layer}
-                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3"
+                className="rounded-xl bg-[var(--bg-elevated)] p-3"
               >
                 <div className="mb-2 flex items-center justify-between">
                   <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-violet-600 dark:text-violet-300">

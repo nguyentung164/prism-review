@@ -60,25 +60,25 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
     bundle.mergeRecommendation === 'ready'
       ? {
           label: 'Sẵn sàng Merge',
-          cls: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+          cls: 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300',
           icon: <CheckCircle2 className="h-4 w-4 shrink-0" />
         }
       : bundle.mergeRecommendation === 'block'
         ? {
             label: 'Chặn Merge — Cần xử lý lỗi nghiêm trọng',
-            cls: 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300',
+            cls: 'bg-rose-500/14 text-rose-700 dark:text-rose-300',
             icon: <AlertOctagon className="h-4 w-4 shrink-0" />
           }
         : {
             label: 'Cần xem kỹ trước khi Merge',
-            cls: 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300',
+            cls: 'bg-amber-500/14 text-amber-700 dark:text-amber-300',
             icon: <ShieldAlert className="h-4 w-4 shrink-0" />
           };
 
   return (
     <div className="mx-auto max-w-3xl space-y-4 px-4 py-4">
       {/* Merge Recommendation Banner */}
-      <div className={`flex items-start gap-2.5 rounded-2xl border p-3.5 ${recBadge.cls}`}>
+      <div className={`flex items-start gap-2.5 rounded-2xl p-3.5 ${recBadge.cls}`}>
         <div className="mt-0.5">{recBadge.icon}</div>
         <div className="min-w-0 flex-1">
           <div className="text-xs font-bold">{recBadge.label}</div>
@@ -88,7 +88,7 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
 
       {/* Chapter Progress Pills */}
       {chapters.length > 0 && chapter && (
-        <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+        <div className="space-y-3 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold text-violet-600 dark:text-violet-300">
               <Sparkles className="h-3.5 w-3.5" />
@@ -160,7 +160,7 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
               {chapter.highlights.map((h, idx) => (
                 <div
                   key={`${h.title}-${idx}`}
-                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3"
+                  className="rounded-xl bg-[var(--bg-elevated)] p-3"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-[var(--text-primary)]">
@@ -190,7 +190,7 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
               type="button"
               disabled={safeIndex === 0}
               onClick={() => setChapterIndex((i) => Math.max(0, i - 1))}
-              className="inline-flex h-11 flex-1 items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/70 text-xs font-semibold text-[var(--text-primary)] disabled:opacity-40"
+              className="inline-flex h-11 flex-1 items-center justify-center gap-1 rounded-xl bg-[var(--bg-surface-2)] text-xs font-semibold text-[var(--text-primary)] disabled:opacity-40"
             >
               <ChevronLeft className="h-4 w-4" />
               <span>Trước</span>
@@ -220,7 +220,7 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
 
       {/* Interactive QA Checklist */}
       {bundle.qaChecklist.length > 0 && (
-        <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+        <div className="space-y-2 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
           <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             Checklist kiểm tra nhanh ({bundle.qaChecklist.length})
           </div>
@@ -231,13 +231,13 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setCheckedQa((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
-                className="flex w-full items-start gap-2.5 rounded-xl bg-[var(--bg-canvas)]/55 p-2.5 text-left"
+                className="flex w-full items-start gap-2.5 rounded-xl bg-[var(--bg-elevated)] p-2.5 text-left"
               >
                 <span
-                  className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] ${
+                  className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-bold transition-colors ${
                     done
-                      ? 'border-emerald-500 bg-emerald-500 text-white'
-                      : 'border-[var(--border-strong)]'
+                      ? 'bg-emerald-500 text-white'
+                      : 'bg-[var(--bg-surface-2)]'
                   }`}
                 >
                   {done ? '✓' : ''}

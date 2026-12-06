@@ -33,7 +33,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({
   return (
     <div className="mx-auto max-w-3xl space-y-4 px-4 py-4">
       {/* Autopilot Banner */}
-      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+      <div className="rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/14 text-emerald-600 dark:text-emerald-400">
@@ -84,7 +84,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({
       </div>
 
       {runs.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 px-5 py-10 text-center">
+        <div className="rounded-2xl bg-[var(--bg-surface)]/80 px-5 py-10 text-center shadow-[var(--shadow-card)]">
           <GitPullRequest className="mx-auto mb-2.5 h-8 w-8 text-[var(--text-muted)]" />
           <div className="text-sm font-semibold text-[var(--text-primary)]">
             Chưa có phiên Review nào trên máy chủ
@@ -107,10 +107,10 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                 key={run.id}
                 type="button"
                 onClick={() => onSelectRun(run.id)}
-                className={`flex w-full items-center justify-between gap-3 rounded-2xl border p-3.5 text-left transition-colors active:scale-[0.99] ${
+                className={`flex w-full items-center justify-between gap-3 rounded-2xl p-3.5 text-left shadow-[var(--shadow-card)] transition-colors active:scale-[0.99] ${
                   isSelected
-                    ? 'border-violet-500/45 bg-violet-500/10'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+                    ? 'bg-violet-500/16'
+                    : 'bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-2)]'
                 }`}
               >
                 <div className="min-w-0 flex-1 space-y-1.5">

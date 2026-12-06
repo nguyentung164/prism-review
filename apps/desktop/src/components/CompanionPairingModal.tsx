@@ -195,7 +195,7 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
     >
       <div className="prism-modal animate-fade-slide-up flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+        <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-violet-500/15 text-violet-600 dark:text-violet-300">
               <Smartphone className="h-4 w-4" />
@@ -222,13 +222,13 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {error && (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+            <div className="rounded-xl bg-rose-500/12 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
               {error}
             </div>
           )}
 
           {/* Top Control Bar: Enable Switch + Permission Mode */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-card)]">
             <div className="flex items-center gap-2.5">
               <span
                 className={`h-2.5 w-2.5 rounded-full ${
@@ -268,10 +268,10 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
               type="button"
               disabled={toggling}
               onClick={() => void handleChangePermission('triage-only')}
-              className={`flex items-start gap-2.5 rounded-xl border p-3 text-left transition-colors ${
+              className={`flex items-start gap-2.5 rounded-xl p-3 text-left transition-colors ${
                 (status?.permissionMode ?? 'triage-only') === 'triage-only'
-                  ? 'border-violet-500/45 bg-violet-500/10'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 hover:bg-[var(--bg-hover)]'
+                  ? 'bg-violet-500/14'
+                  : 'bg-[var(--bg-surface)]/70 hover:bg-[var(--bg-hover)]'
               }`}
             >
               <Shield className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
@@ -289,10 +289,10 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
               type="button"
               disabled={toggling}
               onClick={() => void handleChangePermission('full')}
-              className={`flex items-start gap-2.5 rounded-xl border p-3 text-left transition-colors ${
+              className={`flex items-start gap-2.5 rounded-xl p-3 text-left transition-colors ${
                 status?.permissionMode === 'full'
-                  ? 'border-amber-500/45 bg-amber-500/10'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 hover:bg-[var(--bg-hover)]'
+                  ? 'bg-amber-500/14'
+                  : 'bg-[var(--bg-surface)]/70 hover:bg-[var(--bg-hover)]'
               }`}
             >
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -309,12 +309,12 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
 
           {/* QR Code + Pairing PIN + Detected LAN / Tailscale Addresses */}
           {status?.running && (
-            <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-4 sm:grid-cols-[200px_1fr]">
+            <div className="grid grid-cols-1 gap-4 rounded-xl bg-[var(--bg-elevated)] p-4 sm:grid-cols-[200px_1fr]">
               <div className="flex flex-col items-center justify-center gap-2">
                 {offer && remainingSecs > 0 ? (
                   <>
                     <div
-                      className="overflow-hidden rounded-xl border border-slate-200 bg-white p-2 shadow-sm [&>svg]:h-44 [&>svg]:w-44"
+                      className="overflow-hidden rounded-xl bg-white p-2 shadow-[var(--shadow-card)] [&>svg]:h-44 [&>svg]:w-44"
                       dangerouslySetInnerHTML={{ __html: offer.qrSvg }}
                     />
                     <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
@@ -329,7 +329,7 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
                     type="button"
                     disabled={generatingQr}
                     onClick={() => void handleGenerateQr()}
-                    className="flex h-44 w-44 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]/60 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    className="flex h-44 w-44 flex-col items-center justify-center gap-2 rounded-xl bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     {generatingQr ? (
                       <Loader2 className="h-6 w-6 animate-spin text-violet-500" />
@@ -446,7 +446,7 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
             </div>
 
             {!status || status.devices.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-5 text-center text-xs text-[var(--text-muted)]">
+              <div className="rounded-xl bg-[var(--bg-surface)]/70 px-4 py-5 text-center text-xs text-[var(--text-muted)]">
                 Chưa có thiết bị di động nào được ghép đôi với máy này.
               </div>
             ) : (
@@ -454,7 +454,7 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
                 {status.devices.map((dev) => (
                   <div
                     key={dev.id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-2"
+                    className="flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-surface)] px-3 py-2 shadow-[var(--shadow-card)]"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
                       {dev.platform === 'ipados' ? (

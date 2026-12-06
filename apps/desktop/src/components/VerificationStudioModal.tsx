@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Bug,
   Camera,
@@ -64,6 +65,7 @@ export interface VerificationStudioModalProps {
   run: ReviewRun | null;
   theme: 'dark' | 'light';
   initialTab?: VerificationStudioTab;
+  embedded?: boolean;
   editorLabel?: string;
   onClose: () => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
@@ -294,6 +296,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   run,
   theme,
   initialTab = 'e2e',
+  embedded = false,
   editorLabel,
   onClose,
   onOpenInEditor,
@@ -485,23 +488,24 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     }
   }, [open, initialTab, theme, runId, visualCacheKey]);
 
-  // ESC closes lightbox first, then modal — capture phase + stopImmediatePropagation prevents App.tsx from closing the whole modal
+  // ESC closes lightbox first, then modal — in embedded page mode, let App.tsx close stacked overlay modals before returning to Code Diff
   useEffect(() => {
     if (!open) return;
+    if (embedded && !lightbox) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopImmediatePropagation();
         if (lightbox) {
           setLightbox(null);
-        } else {
+        } else if (!embedded) {
           onClose();
         }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, lightbox, onClose]);
+  }, [open, embedded, lightbox, onClose]);
 
   const handleRetryMcp = useCallback(() => {
     const seq = ++mcpReqSeqRef.current;
@@ -1283,68 +1287,83 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     activeVisualEntry && activeVisualEntry.changedRegions.length > 0 ? 360 : 400;
   const visualDiffMaxW = Math.round((visualDiffMaxH * visualViewportW) / visualViewportH);
 
-  return (
-    <div
-      className="fixed inset-0 z-[48] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-      onClick={onClose}
-    >
+  const studioSurface = (
+    <>
+      {/* Header */}
       <div
-        className="prism-modal animate-fade-slide-up flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl"
-        onClick={(e) => e.stopPropagation()}
+        className={`prism-aura flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-elevated)]/70 ${
+          embedded ? 'px-5 py-2.5 sm:px-6' : 'px-5 py-3.5'
+        }`}
       >
-        {/* Modal Header */}
-        <div className="prism-aura flex items-center justify-between gap-4 bg-[var(--bg-elevated)]/70 px-5 py-3.5">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/22 via-indigo-500/18 to-cyan-500/22 text-violet-700 shadow-xs dark:text-violet-300">
-              <FlaskConical className="h-4.5 w-4.5" />
-              <span className="absolute -right-1 -bottom-1 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
-                <ShieldCheck className="h-2.5 w-2.5" />
-              </span>
-            </div>
-            <div className="min-w-0">
-              <h2 className="truncate text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-                Trung tâm Xác minh Runtime &amp; Tự chữa AI
-              </h2>
-              <p className="truncate text-[11px] text-[var(--text-muted)]">
-                {run ? (
-                  <>
-                    <span className="font-semibold text-[var(--text-secondary)]">
-                      {run.repoName}
-                    </span>
-                    <span className="mx-1.5 opacity-60">·</span>
-                    {run.pr.number ? (
-                      <span className="mr-1 font-mono text-violet-700 dark:text-violet-300">
-                        #{run.pr.number}
-                      </span>
-                    ) : null}
-                    <span>{run.pr.title}</span>
-                  </>
-                ) : (
-                  'Local TestSprite · Autify Self-Healing · Pixelmatch Visual Diff · MCP Closed-Loop'
-                )}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            {verification && (
-              <span
-                className={`hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[10.5px] font-semibold sm:inline-flex ${
-                  verificationHasError
-                    ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
-                    : verification.browserInfo.mode === 'chromium-live'
-                      ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
-                }`}
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          {embedded && (
+            <>
+              <button
+                type="button"
+                onClick={onClose}
+                title="Quay lại trang Code Diff (ESC)"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
               >
-                <span className="h-1.5 w-1.5 rounded-full bg-current" />
-                {verificationHasError
-                  ? 'Chromium Lỗi'
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Code Diff</span>
+              </button>
+              <span
+                aria-hidden="true"
+                className="h-4 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
+              />
+            </>
+          )}
+          <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/22 via-indigo-500/18 to-cyan-500/22 text-violet-700 shadow-xs dark:text-violet-300">
+            <FlaskConical className="h-4 w-4" />
+            <span className="absolute -right-1 -bottom-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+              <ShieldCheck className="h-2.5 w-2.5" />
+            </span>
+          </div>
+          <div className="min-w-0">
+            <h2 className="truncate text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+              Trung tâm Xác minh Runtime &amp; Tự chữa AI
+            </h2>
+            <p className="truncate text-[11px] text-[var(--text-muted)]">
+              {run ? (
+                <>
+                  <span className="font-semibold text-[var(--text-secondary)]">
+                    {run.repoName}
+                  </span>
+                  <span className="mx-1.5 opacity-60">·</span>
+                  {run.pr.number ? (
+                    <span className="mr-1 font-mono text-violet-700 dark:text-violet-300">
+                      #{run.pr.number}
+                    </span>
+                  ) : null}
+                  <span>{run.pr.title}</span>
+                </>
+              ) : (
+                'Local TestSprite · Autify Self-Healing · Pixelmatch Visual Diff · MCP Closed-Loop'
+              )}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {verification && (
+            <span
+              className={`hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-[10.5px] font-semibold sm:inline-flex ${
+                verificationHasError
+                  ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
                   : verification.browserInfo.mode === 'chromium-live'
-                    ? 'Live Server'
-                    : 'PR Sandbox'}
-              </span>
-            )}
+                    ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
+              }`}
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-current" />
+              {verificationHasError
+                ? 'Chromium Lỗi'
+                : verification.browserInfo.mode === 'chromium-live'
+                  ? 'Live Server'
+                  : 'PR Sandbox'}
+            </span>
+          )}
+          {!embedded && (
             <button
               type="button"
               onClick={onClose}
@@ -1353,11 +1372,16 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
             >
               <X className="h-4 w-4" />
             </button>
-          </div>
+          )}
         </div>
+      </div>
 
-        {/* 4-Tab Borderless Tonal Bar */}
-        <div className="flex flex-wrap items-center gap-1.5 bg-[var(--bg-elevated)]/45 px-5 py-2">
+      {/* 4-Tab Borderless Tonal Bar */}
+      <div
+        className={`flex flex-wrap items-center gap-1.5 bg-[var(--bg-elevated)]/45 py-2 ${
+          embedded ? 'px-5 sm:px-6' : 'px-5'
+        }`}
+      >
           <StudioTabBtn
             active={activeTab === 'e2e'}
             onClick={() => setActiveTab('e2e')}
@@ -3446,51 +3470,76 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
             </>
           )}
         </div>
-      </div>
+    </>
+  );
 
-      {/* Full-Screen Screenshot Lightbox */}
-      {lightbox && (
-        <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/82 p-6 backdrop-blur-md"
-          onClick={(e) => {
-            e.stopPropagation();
-            setLightbox(null);
-          }}
-        >
-          <div
-            className="prism-modal animate-fade-slide-up flex max-h-[92vh] max-w-6xl flex-col overflow-hidden rounded-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-4 bg-[var(--bg-elevated)]/85 px-4 py-3">
-              <div className="min-w-0">
-                <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                  {lightbox.title}
-                </p>
-                {lightbox.subtitle && (
-                  <p className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                    {lightbox.subtitle}
-                  </p>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setLightbox(null)}
-                aria-label="Đóng xem ảnh phóng to"
-                className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-auto bg-[var(--bg-code)] p-3">
-              <img
-                src={lightbox.src}
-                alt={lightbox.title}
-                className="mx-auto max-h-[80vh] w-auto rounded-xl object-contain"
-              />
-            </div>
+  const lightboxOverlay = lightbox ? (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/82 p-6 backdrop-blur-md"
+      onClick={(e) => {
+        e.stopPropagation();
+        setLightbox(null);
+      }}
+    >
+      <div
+        className="prism-modal animate-fade-slide-up flex max-h-[92vh] max-w-6xl flex-col overflow-hidden rounded-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-4 bg-[var(--bg-elevated)]/85 px-4 py-3">
+          <div className="min-w-0">
+            <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+              {lightbox.title}
+            </p>
+            {lightbox.subtitle && (
+              <p className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                {lightbox.subtitle}
+              </p>
+            )}
           </div>
+          <button
+            type="button"
+            onClick={() => setLightbox(null)}
+            aria-label="Đóng xem ảnh phóng to"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
-      )}
+        <div className="flex-1 overflow-auto bg-[var(--bg-code)] p-3">
+          <img
+            src={lightbox.src}
+            alt={lightbox.title}
+            className="mx-auto max-h-[80vh] w-auto rounded-xl object-contain"
+          />
+        </div>
+      </div>
+    </div>
+  ) : null;
+
+  if (embedded) {
+    return (
+      <main
+        aria-label="Trung tâm Xác minh Runtime & Tự chữa AI"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]"
+      >
+        {studioSurface}
+        {lightboxOverlay}
+      </main>
+    );
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[48] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        className="prism-modal animate-fade-slide-up flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {studioSurface}
+      </div>
+      {lightboxOverlay}
     </div>
   );
 };

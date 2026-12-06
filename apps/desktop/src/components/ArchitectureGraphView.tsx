@@ -3793,7 +3793,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   setSelectedNodeId(null);
                 }
               }}
-              className={`relative max-h-[64vh] min-h-[410px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
+              className={`relative max-h-[72vh] min-h-[460px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
                 isPanning ? 'cursor-grabbing' : 'cursor-grab'
               }`}
             >
@@ -4992,7 +4992,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   setSelectedParticipantId(null);
                 }
               }}
-              className={`relative max-h-[54vh] min-h-[340px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
+              className={`relative max-h-[66vh] min-h-[400px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
                 isPanning ? 'cursor-grabbing' : 'cursor-grab'
               }`}
             >

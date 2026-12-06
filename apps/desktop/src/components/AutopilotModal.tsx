@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -7,6 +7,7 @@ import {
   CheckCheck,
   Clock,
   FolderGit2,
+  FolderOpen,
   GitCommitHorizontal,
   GitPullRequest,
   Info,
@@ -26,6 +27,7 @@ import type {
   AutopilotStatusResponse,
   AutopilotWatchedRepo
 } from '@prism/shared';
+import { isTauri, pickDirectoryNative } from '../api/client';
 import { formatRelativeTime, healthScoreColor } from '../utils/format';
 
 export interface AutopilotModalProps {
@@ -148,6 +150,12 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 }) => {
   const [manualRepoInput, setManualRepoInput] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [browseHint, setBrowseHint] = useState<string | null>(null);
+  const manualInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) setBrowseHint(null);
+  }, [isOpen]);
 
   // Layered Escape handling: close modal cleanly in capture phase so parent handlers never double-fire
   useEffect(() => {
@@ -199,10 +207,29 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     e.preventDefault();
     const trimmed = manualRepoInput.trim();
     if (!trimmed) return;
+    setBrowseHint(null);
     await runAction('add-manual-repo', async () => {
       await onAddRepo(trimmed);
       setManualRepoInput('');
     });
+  };
+
+  const handleBrowseFolder = async () => {
+    setBrowseHint(null);
+    const picked = await pickDirectoryNative();
+    if (picked) {
+      await runAction('pick-folder', async () => {
+        await onAddRepo(picked);
+        setManualRepoInput('');
+      });
+      return;
+    }
+    if (!isTauri()) {
+      setBrowseHint(
+        'Đang chạy chế độ trình duyệt web — hãy dán đường dẫn thư mục repo vào ô bên cạnh rồi bấm Thêm (trên app macOS sẽ mở hộp thoại Finder).'
+      );
+      manualInputRef.current?.focus();
+    }
   };
 
   const enabled = Boolean(config?.enabled);
@@ -465,7 +492,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
               {repos.length === 0 ? (
                 <div className="rounded-xl bg-[var(--bg-elevated)]/70 px-3 py-4 text-center text-[11px] text-[var(--text-muted)]">
-                  Chưa có repository nào được theo dõi. Thêm repo hiện tại hoặc dán đường dẫn local bên dưới.
+                  Chưa có repository nào được theo dõi. Bấm Chọn thư mục, thêm repo hiện tại hoặc dán đường dẫn local bên dưới.
                 </div>
               ) : (
                 <div className="flex max-h-52 flex-col gap-2 overflow-y-auto pr-0.5">
@@ -545,12 +572,30 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 </div>
               )}
 
-              {/* Quick manual path add */}
+              {/* Native macOS folder picker + manual path add */}
               <form onSubmit={(e) => void handleManualAddRepo(e)} className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={loading || busyAction === 'pick-folder'}
+                  onClick={() => void handleBrowseFolder()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105 disabled:opacity-45"
+                  title="Chọn thư mục repository bằng macOS Finder"
+                >
+                  {busyAction === 'pick-folder' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-700 dark:text-violet-300" />
+                  ) : (
+                    <FolderOpen className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+                  )}
+                  <span>Chọn thư mục</span>
+                </button>
                 <input
+                  ref={manualInputRef}
                   type="text"
                   value={manualRepoInput}
-                  onChange={(e) => setManualRepoInput(e.target.value)}
+                  onChange={(e) => {
+                    setManualRepoInput(e.target.value);
+                    if (browseHint) setBrowseHint(null);
+                  }}
                   placeholder="/đường/dẫn/tới/repo-local..."
                   className="min-w-0 flex-1 rounded-xl bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-violet-500/40"
                 />
@@ -563,6 +608,11 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                   Thêm
                 </button>
               </form>
+              {browseHint && (
+                <div className="rounded-lg bg-sky-500/12 px-2.5 py-1.5 text-[10.5px] leading-snug text-sky-700 dark:text-sky-300">
+                  {browseHint}
+                </div>
+              )}
             </div>
           </div>
 

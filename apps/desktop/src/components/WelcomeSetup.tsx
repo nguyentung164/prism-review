@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
-  Brain,
   Check,
   CheckCircle2,
   Coins,
@@ -18,7 +17,6 @@ import {
   Inbox,
   Loader2,
   Play,
-  Radio,
   RefreshCw,
   RotateCcw,
   Search,
@@ -211,11 +209,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   onOpenGuideHub,
   onDismissOnboarding,
   aiBudgetStatus,
-  onOpenAiBudget,
-  autopilotEnabled = false,
-  autopilotUnread = 0,
-  onOpenAutopilot,
-  onOpenTeamMemory
+  onOpenAiBudget
 }) => {
   const [pathInput, setPathInput] = useState(repoPath);
   const [selectedPr, setSelectedPr] = useState<PrSummary | null>(null);
@@ -590,8 +584,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     repoInfo && repoInfo.prs.length > 0 && !hasRealGitHubPrs ? 'Nhánh PR Local' : 'GitHub PRs';
 
   return (
-    <div className="prism-aura relative flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-4">
-      <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col gap-4 pb-2">
+    <div className="prism-aura relative flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4 sm:px-6">
+      <div className="flex min-h-0 w-full flex-1 flex-col gap-4 pb-2">
         {/* Offline Engine Warning */}
         {engineOffline && (
           <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-500/12 px-4 py-2.5">
@@ -617,8 +611,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           </div>
         )}
 
-        {/* Compact macOS Native Workspace Header (~60px) */}
-        <header className="flex min-h-[58px] flex-wrap items-center justify-between gap-3 py-0.5">
+        {/* Compact macOS Native Workspace Header (~56px, single row on desktop) */}
+        <header className="flex min-h-[52px] flex-wrap items-center justify-between gap-3 py-0.5">
           {/* Left: Subtle Prism Logo Tile + Workspace Title & Technical Subtitle */}
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
@@ -692,49 +686,6 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               <span className="font-bold opacity-75">&gt;_</span>
               <span className="whitespace-nowrap">prism .</span>
             </button>
-
-            {onOpenAutopilot && (
-              <button
-                type="button"
-                onClick={onOpenAutopilot}
-                title={
-                  autopilotEnabled
-                    ? 'Menu Bar Autopilot đang bật — tự quét nền 0đ cho PR mới & commit local'
-                    : 'Cấu hình macOS Menu Bar Autopilot (Quét nền 0đ AST)'
-                }
-                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
-                  autopilotEnabled
-                    ? 'bg-emerald-500/14 text-emerald-800 hover:bg-emerald-500/22 dark:text-emerald-200'
-                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <Radio
-                  className={`h-3 w-3 shrink-0 ${
-                    autopilotEnabled
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-[var(--text-muted)]'
-                  }`}
-                />
-                <span className="whitespace-nowrap">Autopilot</span>
-                {autopilotUnread > 0 && (
-                  <span className="rounded-full bg-rose-500/20 px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums text-rose-700 dark:text-rose-300">
-                    {autopilotUnread}
-                  </span>
-                )}
-              </button>
-            )}
-
-            {onOpenTeamMemory && repoInfo && (
-              <button
-                type="button"
-                onClick={onOpenTeamMemory}
-                title="Học bộ quy tắc review & biên giới kiến trúc từ lịch sử PR của repo hiện tại"
-                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-              >
-                <Brain className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
-                <span className="whitespace-nowrap">Team Memory</span>
-              </button>
-            )}
 
             {onOpenAiBudget && (
               <button
@@ -878,12 +829,12 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           </div>
         )}
 
-        {/* Primary 2-Column Workspace — fits comfortably above 1440×900 fold (S2-C1-NEW-01 / UI-10) */}
+        {/* Primary 2-Column Full-Width Workspace */}
         <div className="grid min-h-0 flex-1 grid-cols-1 items-start gap-4 lg:grid-cols-12">
-          {/* Left Column (7 cols): Mở Git Repository */}
+          {/* Left Column (7/8 cols): Mở Git Repository */}
           <section
             data-tour="launchpad-repo"
-            className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-7"
+            className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-7 xl:col-span-8"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
@@ -1562,8 +1513,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             )}
           </section>
 
-          {/* Right Column (5 cols): Phiên gần đây & Inbox PR */}
-          <section className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-5">
+          {/* Right Column (5/4 cols): Phiên gần đây & Inbox PR */}
+          <section className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-5 xl:col-span-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
                 <button

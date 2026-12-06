@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Dna,
   FolderGit2,
@@ -27,6 +28,7 @@ export interface PrBriefingModalProps {
   onSelectUnit: (unitId: string) => void;
   onJumpToFile: (filePath: string) => void;
   initialTab?: 'overview' | 'graph';
+  embedded?: boolean;
   onPeekExternalFile?: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
@@ -44,6 +46,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   onSelectUnit,
   onJumpToFile,
   initialTab = 'overview',
+  embedded = false,
   onPeekExternalFile,
   onOpenInEditor,
   editorLabel
@@ -368,64 +371,83 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   const score = Math.max(0, Math.min(100, Math.round(run.summary.healthScore)));
   const scoreMeta = healthScoreColor(score);
 
-  return (
-    <div
-      className="fixed inset-0 z-[45] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-      onClick={onClose}
-    >
+  const contentNode = (
+    <>
+      {/* Header */}
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Bản đồ PR: ${run.pr.title}`}
-        className={`prism-modal animate-fade-slide-up flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl transition-[max-width] duration-200 ${
-          activeTab === 'graph' ? 'max-w-6xl' : 'max-w-4xl'
-        }`}
-        onClick={(e) => e.stopPropagation()}
+        className={
+          embedded
+            ? 'flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-elevated)]/70 px-5 py-2.5 sm:px-6'
+            : 'flex flex-col gap-3 bg-[var(--bg-elevated)]/65 px-5 py-4'
+        }
       >
-        {/* Header */}
-        <div className="flex flex-col gap-3 bg-[var(--bg-elevated)]/65 px-5 py-4">
-          <div className="flex items-start justify-between gap-4">
-            <div className="flex min-w-0 items-start gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-700 dark:text-cyan-300">
-                <MapIcon className="h-4.5 w-4.5" />
+        <div
+          className={
+            embedded
+              ? 'flex min-w-0 flex-1 items-center gap-3'
+              : 'flex items-start justify-between gap-4'
+          }
+        >
+          {embedded && (
+            <>
+              <button
+                type="button"
+                onClick={onClose}
+                title="Quay lại trang Code Diff (ESC)"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Code Diff</span>
+              </button>
+              <span
+                aria-hidden="true"
+                className="h-4 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
+              />
+            </>
+          )}
+
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-700 dark:text-cyan-300">
+              <MapIcon className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-2">
+                <h2 className="min-w-0 truncate text-sm font-semibold text-[var(--text-primary)]">
+                  Bản đồ PR: {run.pr.number ? `#${run.pr.number} ` : ''}
+                  {run.pr.title}
+                </h2>
+                <span
+                  className={`shrink-0 rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${scoreMeta.text}`}
+                >
+                  Điểm {score}/100 · {scoreMeta.label}
+                </span>
               </div>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="truncate text-sm font-semibold text-[var(--text-primary)]">
-                    Bản đồ PR: {run.pr.number ? `#${run.pr.number} ` : ''}
-                    {run.pr.title}
-                  </h2>
-                  <span
-                    className={`rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${scoreMeta.text}`}
-                  >
-                    Điểm {score}/100 · {scoreMeta.label}
+              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                <span className="inline-flex items-center gap-1">
+                  <GitPullRequest className="h-3 w-3 text-violet-700 dark:text-violet-300" />
+                  @{run.pr.author}
+                </span>
+                <span>·</span>
+                <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
+                  <GitBranch className="h-3 w-3" />
+                  {run.pr.headRef} → {run.pr.baseRef}
+                </span>
+                <span>·</span>
+                <span className="font-mono tabular-nums">
+                  {run.summary.totalFiles} file → {reviewableUnitCount} nhóm (
+                  {run.summary.noiseFilesCollapsed} nhiễu)
+                </span>
+                {run.deltaSummary && (
+                  <span className="rounded-full bg-emerald-500/12 px-2 py-0 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    ✓ Sửa {run.deltaSummary.fixed} · Còn {run.deltaSummary.persisted} · +
+                    {run.deltaSummary.added} mới
                   </span>
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                  <span className="inline-flex items-center gap-1">
-                    <GitPullRequest className="h-3 w-3 text-violet-700 dark:text-violet-300" />
-                    @{run.pr.author}
-                  </span>
-                  <span>·</span>
-                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
-                    <GitBranch className="h-3 w-3" />
-                    {run.pr.headRef} → {run.pr.baseRef}
-                  </span>
-                  <span>·</span>
-                  <span className="font-mono tabular-nums">
-                    {run.summary.totalFiles} file → {reviewableUnitCount} nhóm (
-                    {run.summary.noiseFilesCollapsed} nhiễu)
-                  </span>
-                  {run.deltaSummary && (
-                    <span className="rounded-full bg-emerald-500/12 px-2 py-0 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                      ✓ Sửa {run.deltaSummary.fixed} · Còn {run.deltaSummary.persisted} · +
-                      {run.deltaSummary.added} mới
-                    </span>
-                  )}
-                </div>
+                )}
               </div>
             </div>
+          </div>
 
+          {!embedded && (
             <button
               type="button"
               onClick={onClose}
@@ -433,47 +455,48 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
             >
               <X className="h-4 w-4" />
             </button>
-          </div>
-
-          {/* Borderless Tonal Segmented Tab Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
-              <button
-                type="button"
-                onClick={() => setActiveTab('overview')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
-                  activeTab === 'overview'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <LayoutGrid className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />
-                <span>Tổng quan PR</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab('graph')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
-                  activeTab === 'graph'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                <span>Archify Studio · Kiến trúc &amp; Blast Radius</span>
-                {graphAlertBadgeCount > 0 && (
-                  <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
-                    {graphAlertBadgeCount}
-                  </span>
-                )}
-              </button>
-            </div>
-          </div>
+          )}
         </div>
 
-        {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5">
+        {/* Borderless Tonal Segmented Tab Bar */}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('overview')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+                activeTab === 'overview'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />
+              <span>Tổng quan PR</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('graph')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+                activeTab === 'graph'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+              <span>Archify Studio · Kiến trúc &amp; Blast Radius</span>
+              {graphAlertBadgeCount > 0 && (
+                <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
+                  {graphAlertBadgeCount}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div className={embedded ? 'flex-1 overflow-y-auto px-5 py-4 sm:px-6' : 'flex-1 overflow-y-auto p-5'}>
           {activeTab === 'graph' ? (
             <ArchitectureGraphView
               run={run}
@@ -702,7 +725,36 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
           </div>
             </div>
           )}
-        </div>
+      </div>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <main
+        aria-label={`Bản đồ PR: ${run.pr.title}`}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]"
+      >
+        {contentNode}
+      </main>
+    );
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[45] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Bản đồ PR: ${run.pr.title}`}
+        className={`prism-modal animate-fade-slide-up flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl transition-[max-width] duration-200 ${
+          activeTab === 'graph' ? 'max-w-6xl' : 'max-w-4xl'
+        }`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {contentNode}
       </div>
     </div>
   );

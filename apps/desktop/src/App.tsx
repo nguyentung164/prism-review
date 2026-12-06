@@ -65,7 +65,7 @@ import {
   sortFindingsDeterministic,
   type ReviewFilterTab
 } from './utils/format';
-import { TitleBar } from './components/TitleBar';
+import { TitleBar, type WorkspacePage } from './components/TitleBar';
 import { WelcomeSetup } from './components/WelcomeSetup';
 import { ScanProgressOverlay } from './components/ScanProgressOverlay';
 import { ReviewSummaryBar } from './components/ReviewSummaryBar';
@@ -530,9 +530,10 @@ export const App: React.FC = () => {
     open: boolean;
     mode: CommandPaletteMode;
   }>({ open: false, mode: 'all' });
-  const [briefingOpen, setBriefingOpen] = useState(false);
+  const [workspacePage, setWorkspacePage] = useState<WorkspacePage>('review');
+  const briefingOpen = workspacePage === 'briefing';
+  const verificationOpen = workspacePage === 'verification';
   const [briefingInitialTab, setBriefingInitialTab] = useState<'overview' | 'graph'>('overview');
-  const [verificationOpen, setVerificationOpen] = useState(false);
   const [verificationInitialTab, setVerificationInitialTab] =
     useState<VerificationStudioTab>('e2e');
   const [verificationMounted, setVerificationMounted] = useState(false);
@@ -746,6 +747,7 @@ export const App: React.FC = () => {
     setOnlyHighSeverity(false);
     setHideReviewed(false);
     setOnlyChangedSincePrevRun(false);
+    setWorkspacePage('review');
 
     if (saved?.selectedUnitId && run.units.some((u) => u.id === saved.selectedUnitId)) {
       const unit = run.units.find((u) => u.id === saved.selectedUnitId)!;
@@ -819,19 +821,19 @@ export const App: React.FC = () => {
           pendingGuideModalRef.current = null;
           if (pendingModal === 'archify') {
             setBriefingInitialTab('graph');
-            setBriefingOpen(true);
+            setWorkspacePage('briefing');
           } else if (pendingModal === 'verification-e2e') {
             setVerificationMounted(true);
             setVerificationInitialTab('e2e');
-            setVerificationOpen(true);
+            setWorkspacePage('verification');
           } else if (pendingModal === 'verification-heal') {
             setVerificationMounted(true);
             setVerificationInitialTab('self-healing');
-            setVerificationOpen(true);
+            setWorkspacePage('verification');
           } else if (pendingModal === 'verification-visual') {
             setVerificationMounted(true);
             setVerificationInitialTab('visual-diff');
-            setVerificationOpen(true);
+            setWorkspacePage('verification');
           } else if (pendingModal === 'export') {
             setExportModal({ open: true, tab: 'github' });
           }
@@ -1808,7 +1810,7 @@ export const App: React.FC = () => {
     setActiveRun(null);
     setScanProgress(null);
     setDismissedRunningOverlay(false);
-    setVerificationOpen(false);
+    setWorkspacePage('review');
     setCrossExamOpen(false);
     setPrHealerOpen(false);
     setWalkthroughOpen(false);
@@ -1872,7 +1874,7 @@ export const App: React.FC = () => {
     setActiveRun(null);
     setScanProgress(null);
     setDismissedRunningOverlay(false);
-    setVerificationOpen(false);
+    setWorkspacePage('review');
     setCrossExamOpen(false);
     setPrHealerOpen(false);
     setWalkthroughOpen(false);
@@ -2218,6 +2220,7 @@ export const App: React.FC = () => {
           }
         }
       }
+      setWorkspacePage('review');
       handleSelectUnit(unitId, filePath);
     },
     [
@@ -3136,6 +3139,7 @@ export const App: React.FC = () => {
   );
 
   const handleSelectClusterFromBriefing = useCallback((clusterName: string) => {
+    setWorkspacePage('review');
     setShowSidebar(true);
     setGroupMode('cluster');
     setSidebarSearch(clusterName);
@@ -3243,20 +3247,27 @@ export const App: React.FC = () => {
     setDiffViewMode((m) => (m === 'unified' ? 'split' : 'unified'));
   }, []);
 
+  const handleSelectWorkspacePage = useCallback((page: WorkspacePage) => {
+    if (page === 'verification') {
+      setVerificationMounted(true);
+    }
+    setWorkspacePage(page);
+  }, []);
+
   const handleOpenBriefingOverview = useCallback(() => {
     setBriefingInitialTab('overview');
-    setBriefingOpen(true);
+    setWorkspacePage('briefing');
   }, []);
 
   const handleOpenArchitectureGraph = useCallback(() => {
     setBriefingInitialTab('graph');
-    setBriefingOpen(true);
+    setWorkspacePage('briefing');
   }, []);
 
   const handleOpenVerificationStudio = useCallback((tab: VerificationStudioTab = 'e2e') => {
     setVerificationMounted(true);
     setVerificationInitialTab(tab);
-    setVerificationOpen(true);
+    setWorkspacePage('verification');
   }, []);
 
   // Next-Gen WOW Suite Modal Openers & Handlers (Features #1, #2, #4, #5, #7)
@@ -3731,8 +3742,7 @@ export const App: React.FC = () => {
     setTeamMemoryOpen(false);
     setWalkthroughOpen(false);
     setCommandState((prev) => (prev.open ? { ...prev, open: false } : prev));
-    setBriefingOpen(false);
-    setVerificationOpen(false);
+    setWorkspacePage('review');
     setRuleStudioOpen(false);
     setExportModal((prev) => (prev.open ? { ...prev, open: false } : prev));
     setCodePeek((prev) => (prev.open ? { ...prev, open: false } : prev));
@@ -4194,8 +4204,6 @@ export const App: React.FC = () => {
           setAutopilotOpen(false);
           setTeamMemoryOpen(false);
           setWalkthroughOpen(false);
-          setBriefingOpen(false);
-          setVerificationOpen(false);
           setRuleStudioOpen(false);
           setExportModal((m) => (m.open ? { ...m, open: false } : m));
           setCodePeek((m) => (m.open ? { ...m, open: false } : m));
@@ -4216,8 +4224,6 @@ export const App: React.FC = () => {
           setAutopilotOpen(false);
           setTeamMemoryOpen(false);
           setWalkthroughOpen(false);
-          setBriefingOpen(false);
-          setVerificationOpen(false);
           setRuleStudioOpen(false);
           setExportModal((m) => (m.open ? { ...m, open: false } : m));
           setCodePeek((m) => (m.open ? { ...m, open: false } : m));
@@ -4239,12 +4245,11 @@ export const App: React.FC = () => {
         else if (aiBudgetOpen) setAiBudgetOpen(false);
         else if (shortcutsHelpOpen) setShortcutsHelpOpen(false);
         else if (commandState.open) setCommandState((prev) => ({ ...prev, open: false }));
-        else if (verificationOpen) setVerificationOpen(false);
-        else if (briefingOpen) setBriefingOpen(false);
         else if (ruleStudioOpen) {
           setRuleStudioOpen(false);
           setRuleStudioDraft({});
         } else if (exportModal.open) setExportModal((prev) => ({ ...prev, open: false }));
+        else if (verificationOpen || briefingOpen) setWorkspacePage('review');
         else handled = false;
         if (handled) e.preventDefault();
         return;
@@ -4261,23 +4266,21 @@ export const App: React.FC = () => {
         (e.target as HTMLElement | null)?.isContentEditable;
       if (isTyping) return;
 
-      // `?` opens Guide Hub anywhere (when no other modal or scan overlay is open)
-      if (
-        e.key === '?' &&
-        !showScanOverlay &&
-        !commandState.open &&
-        !ruleStudioOpen &&
-        !exportModal.open &&
-        !codePeek.open &&
-        !briefingOpen &&
-        !verificationOpen &&
-        !aiBudgetOpen &&
-        !crossExamOpen &&
-        !prHealerOpen &&
-        !autopilotOpen &&
-        !teamMemoryOpen &&
-        !walkthroughOpen
-      ) {
+      const hasFloatingModal =
+        showScanOverlay ||
+        commandState.open ||
+        ruleStudioOpen ||
+        exportModal.open ||
+        codePeek.open ||
+        aiBudgetOpen ||
+        crossExamOpen ||
+        prHealerOpen ||
+        autopilotOpen ||
+        teamMemoryOpen ||
+        walkthroughOpen;
+
+      // `?` opens Guide Hub anywhere (when no floating overlay modal or scan overlay is open)
+      if (e.key === '?' && !hasFloatingModal) {
         e.preventDefault();
         if (shortcutsHelpOpen) {
           setShortcutsHelpOpen(false);
@@ -4287,27 +4290,31 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (
-        showScanOverlay ||
-        commandState.open ||
-        ruleStudioOpen ||
-        exportModal.open ||
-        codePeek.open ||
-        briefingOpen ||
-        verificationOpen ||
-        aiBudgetOpen ||
-        crossExamOpen ||
-        prHealerOpen ||
-        autopilotOpen ||
-        teamMemoryOpen ||
-        walkthroughOpen ||
-        shortcutsHelpOpen ||
-        !activeRun
-      ) {
+      if (hasFloatingModal || shortcutsHelpOpen || !activeRun) {
         return;
       }
 
       if (document.querySelector('[data-prism-popover="true"]')) {
+        return;
+      }
+
+      const k = e.key.toLowerCase();
+
+      // Workspace page switcher shortcuts work across all 3 active-run pages
+      if (k === 'g') {
+        e.preventDefault();
+        handleOpenArchitectureGraph();
+        return;
+      }
+
+      if (k === 't') {
+        e.preventDefault();
+        handleOpenVerificationStudio('e2e');
+        return;
+      }
+
+      // Code Diff triage shortcuts only apply on the Code Diff page
+      if (briefingOpen || verificationOpen) {
         return;
       }
 
@@ -4328,8 +4335,6 @@ export const App: React.FC = () => {
         handleChangeTab(map[digitMatch - 1]);
         return;
       }
-
-      const k = e.key.toLowerCase();
 
       if (k === 'j') {
         e.preventDefault();
@@ -4364,18 +4369,6 @@ export const App: React.FC = () => {
       if (k === 'c') {
         e.preventDefault();
         setCardsCollapsed((v) => !v);
-        return;
-      }
-
-      if (k === 'g') {
-        e.preventDefault();
-        handleOpenArchitectureGraph();
-        return;
-      }
-
-      if (k === 't') {
-        e.preventDefault();
-        handleOpenVerificationStudio('e2e');
         return;
       }
 
@@ -4487,6 +4480,8 @@ export const App: React.FC = () => {
         onOpenShortcutsHelp={() => handleOpenGuideHub('quickstart')}
         onStartTour={() => handleStartTour(0)}
         onOpenExportModal={() => setExportModal({ open: true, tab: 'github' })}
+        activeWorkspacePage={workspacePage}
+        onSelectWorkspacePage={handleSelectWorkspacePage}
         onOpenArchitectureGraph={handleOpenArchitectureGraph}
         graphAlertCount={graphAlertCount}
         onOpenVerificationStudio={handleOpenVerificationStudio}
@@ -4568,8 +4563,16 @@ export const App: React.FC = () => {
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* Single-Row Executive Triage Summary Bar */}
-          <ReviewSummaryBar
+          {/* Workspace Page 1: Code Diff 3-Pane Cockpit (kept mounted to preserve diff scroll & filter state) */}
+          <div
+            className={
+              workspacePage === 'review'
+                ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
+                : 'hidden'
+            }
+          >
+            {/* Single-Row Executive Triage Summary Bar */}
+            <ReviewSummaryBar
             run={activeRun}
             activeTab={activeTab}
             onChangeTab={handleChangeTab}
@@ -4735,6 +4738,62 @@ export const App: React.FC = () => {
               <span>Thoát chế độ Zen (Z)</span>
             </button>
           )}
+          </div>
+
+          {/* Workspace Page 2: Sơ đồ Kiến trúc & Bản đồ PR (Full-Bleed Workspace Page) */}
+          {briefingOpen && (
+            <Suspense
+              fallback={
+                <div className="flex min-h-0 flex-1 items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--text-muted)]">
+                  Đang mở trang Sơ đồ Kiến trúc...
+                </div>
+              }
+            >
+              <PrBriefingModal
+                open={briefingOpen}
+                embedded
+                run={activeRun}
+                initialTab={briefingInitialTab}
+                onClose={() => setWorkspacePage('review')}
+                onSelectCluster={handleSelectClusterFromBriefing}
+                onSelectUnit={(id) => handleNavigateToUnit(id)}
+                onJumpToFile={(fp) => handleJumpToFile(fp)}
+                onPeekExternalFile={handlePeekFile}
+                onOpenInEditor={handleOpenInEditor}
+                editorLabel={editorLabel}
+              />
+            </Suspense>
+          )}
+
+          {/* Workspace Page 3: Kiểm thử AI / Verification Studio (Full-Bleed Page, kept mounted once visited) */}
+          {verificationMounted && (
+            <Suspense
+              fallback={
+                verificationOpen ? (
+                  <div className="flex min-h-0 flex-1 items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--text-muted)]">
+                    Đang mở trang Kiểm thử AI...
+                  </div>
+                ) : null
+              }
+            >
+              <VerificationStudioModal
+                open={verificationOpen}
+                embedded
+                run={activeRun}
+                theme={theme}
+                initialTab={verificationInitialTab}
+                editorLabel={editorLabel}
+                onClose={() => setWorkspacePage('review')}
+                onOpenInEditor={handleOpenInEditor}
+                onJumpToFile={(filePath) => {
+                  setWorkspacePage('review');
+                  handleJumpToFile(filePath);
+                }}
+                onSelfHealingChanged={(remaining) => setBrokenSelectorCount(remaining)}
+                onNotify={handleVerificationNotify}
+              />
+            </Suspense>
+          )}
         </div>
       )}
 
@@ -4823,21 +4882,6 @@ export const App: React.FC = () => {
           />
         )}
 
-        {briefingOpen && (
-          <PrBriefingModal
-            open={briefingOpen}
-            run={activeRun}
-            initialTab={briefingInitialTab}
-            onClose={() => setBriefingOpen(false)}
-            onSelectCluster={handleSelectClusterFromBriefing}
-            onSelectUnit={(id) => handleNavigateToUnit(id)}
-            onJumpToFile={(fp) => handleJumpToFile(fp)}
-            onPeekExternalFile={handlePeekFile}
-            onOpenInEditor={handleOpenInEditor}
-            editorLabel={editorLabel}
-          />
-        )}
-
         {shortcutsHelpOpen && (
           <ShortcutsHelpModal
             open={shortcutsHelpOpen}
@@ -4892,19 +4936,20 @@ export const App: React.FC = () => {
           />
         )}
 
-        {verificationMounted && (
+        {(!activeRun || showScanOverlay) && verificationMounted && (
           <VerificationStudioModal
             open={verificationOpen}
             run={activeRun}
             theme={theme}
             initialTab={verificationInitialTab}
             editorLabel={editorLabel}
-            onClose={() => setVerificationOpen(false)}
+            onClose={() => setWorkspacePage('review')}
             onOpenInEditor={handleOpenInEditor}
             onJumpToFile={(filePath) => {
-              setVerificationOpen(false);
+              setWorkspacePage('review');
               handleJumpToFile(filePath);
             }}
+            onSelfHealingChanged={(remaining) => setBrokenSelectorCount(remaining)}
             onNotify={handleVerificationNotify}
           />
         )}

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Code2,
   Command,
+  FileDiff,
   FlaskConical,
   GitPullRequest,
   HelpCircle,
@@ -39,6 +40,8 @@ import { isTauri } from '../api/client';
 import { formatUsd, PROVIDER_META } from '../utils/format';
 import type { VerificationStudioTab } from './VerificationStudioModal';
 
+export type WorkspacePage = 'review' | 'briefing' | 'verification';
+
 interface TitleBarProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
@@ -65,6 +68,8 @@ interface TitleBarProps {
   onOpenShortcutsHelp: () => void;
   onStartTour?: () => void;
   onOpenExportModal: () => void;
+  activeWorkspacePage?: WorkspacePage;
+  onSelectWorkspacePage?: (page: WorkspacePage) => void;
   onOpenArchitectureGraph?: () => void;
   graphAlertCount?: number;
   onOpenVerificationStudio?: (tab?: VerificationStudioTab) => void;
@@ -165,6 +170,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenShortcutsHelp,
     onStartTour,
     onOpenExportModal,
+    activeWorkspacePage = 'review',
+    onSelectWorkspacePage,
     onOpenArchitectureGraph,
     graphAlertCount = 0,
     onOpenVerificationStudio,
@@ -324,49 +331,83 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 </span>
               </div>
 
-              {/* Center-Left Active-Run Studio Pills */}
+              {/* Center-Left Active-Run Workspace Page Switcher + AI Studio */}
               <div className="ml-0.5 flex shrink-0 items-center gap-1.5">
-                {onOpenArchitectureGraph && (
+                <div
+                  role="tablist"
+                  aria-label="Trang làm việc PR"
+                  className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-lg bg-[var(--bg-surface)] p-0.5 shadow-xs"
+                >
                   <button
                     type="button"
-                    data-tour="btn-archify"
-                    onClick={onOpenArchitectureGraph}
-                    title="Sơ đồ Kiến trúc & Blast Radius (phím G)"
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                    role="tab"
+                    aria-selected={activeWorkspacePage === 'review'}
+                    onClick={() => onSelectWorkspacePage?.('review')}
+                    title="Trang Code Diff & Triage 3 cột"
+                    className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all ${
+                      activeWorkspacePage === 'review'
+                        ? 'bg-[var(--bg-active)] font-semibold text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
                   >
-                    <Network className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
-                    <span className="hidden whitespace-nowrap md:inline">Sơ đồ</span>
-                    {graphAlertCount > 0 && (
-                      <span className="rounded-full bg-rose-500/16 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
-                        {graphAlertCount}
-                      </span>
-                    )}
+                    <FileDiff className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-300" />
+                    <span className="hidden whitespace-nowrap lg:inline">Code Diff</span>
                   </button>
-                )}
 
-                {onOpenVerificationStudio && (
-                  <button
-                    type="button"
-                    data-tour="btn-verification"
-                    onClick={() => onOpenVerificationStudio('e2e')}
-                    title="Trung tâm Xác minh E2E, Tự chữa Selector, Visual Diff & MCP (phím T)"
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-cyan-500/12 px-2.5 text-[11.5px] font-medium text-cyan-800 transition-colors hover:bg-cyan-500/20 dark:bg-cyan-500/15 dark:text-cyan-200 dark:hover:bg-cyan-500/24"
-                  >
-                    <FlaskConical className="h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" />
-                    <span className="hidden whitespace-nowrap md:inline">
-                      Kiểm thử<span className="hidden lg:inline"> AI</span>
-                    </span>
-                    {brokenSelectorCount > 0 && (
-                      <span
-                        className="rounded-full bg-rose-500/18 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:bg-amber-500/22 dark:text-amber-300"
-                        aria-label={`${brokenSelectorCount} selector E2E bị gãy`}
-                        title={`${brokenSelectorCount} selector E2E bị gãy`}
-                      >
-                        {brokenSelectorCount}
+                  {onOpenArchitectureGraph && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeWorkspacePage === 'briefing'}
+                      data-tour="btn-archify"
+                      onClick={onOpenArchitectureGraph}
+                      title="Trang Sơ đồ Kiến trúc & Blast Radius (phím G)"
+                      className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all ${
+                        activeWorkspacePage === 'briefing'
+                          ? 'bg-violet-500/18 font-semibold text-violet-800 shadow-xs dark:bg-violet-500/24 dark:text-violet-100'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Network className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                      <span className="hidden whitespace-nowrap md:inline">Sơ đồ</span>
+                      {graphAlertCount > 0 && (
+                        <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
+                          {graphAlertCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
+
+                  {onOpenVerificationStudio && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeWorkspacePage === 'verification'}
+                      data-tour="btn-verification"
+                      onClick={() => onOpenVerificationStudio('e2e')}
+                      title="Trang Kiểm thử AI: E2E Runtime, Tự chữa Selector, Visual Diff & MCP (phím T)"
+                      className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all ${
+                        activeWorkspacePage === 'verification'
+                          ? 'bg-cyan-500/20 font-semibold text-cyan-900 shadow-xs dark:bg-cyan-500/25 dark:text-cyan-100'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <FlaskConical className="h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" />
+                      <span className="hidden whitespace-nowrap md:inline">
+                        Kiểm thử<span className="hidden xl:inline"> AI</span>
                       </span>
-                    )}
-                  </button>
-                )}
+                      {brokenSelectorCount > 0 && (
+                        <span
+                          className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:bg-amber-500/22 dark:text-amber-300"
+                          aria-label={`${brokenSelectorCount} selector E2E bị gãy`}
+                          title={`${brokenSelectorCount} selector E2E bị gãy`}
+                        >
+                          {brokenSelectorCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
+                </div>
 
                 {hasAiStudioMenu && (
                   <div className="relative" ref={aiStudioRef} data-no-drag>

@@ -2,6 +2,36 @@
 
 Tiện ích macOS (Tauri v2 + TypeScript/Angular AST Engine + Claude Code & Codex CLI) chuyên trị **PR Angular / TypeScript 100–300 file** với 4 tầng kiểm tra chống bỏ sót rule và trị dứt điểm bệnh *"mỗi phiên AI code 1 kiểu, đẻ file const/helper trùng, đặt sai cấu trúc repo"*.
 
+<p align="center">
+  <img src="docs/screenshots/cockpit-dark-blast-radius.png" alt="PrismReview Cockpit — Obsidian Dark & Real tsc Blast Radius" width="100%" />
+  <br />
+  <em>Review Cockpit (Obsidian Dark): nén 129 file → 45 nhóm, phát hiện khối code di chuyển (Semantic Diff) và bắt chính xác 4 caller ngoài PR vỡ biên dịch <code>TS2554</code> bằng <code>tsc</code> thật.</em>
+</p>
+
+## Giao diện ứng dụng
+
+### 1. Review Cockpit — Apple Daylight Light, Angular Triplet & 5-Axis Consistency Drift
+Gom `.component.ts + .html + .scss` thành 1 tab Triplet thống nhất, hiển thị thẻ lỗi `[AST 100%]` ngay trên từng dòng diff kèm biểu đồ **5 trục lệch chuẩn** (`inject()`, `Signals`, `@if/@for`, `OnPush`, `BaseApiService`) so với Repo DNA.
+
+![PrismReview Cockpit Apple Daylight Light](docs/screenshots/cockpit-light-ast-drift.png)
+
+### 2. Archify Studio — Sơ đồ Kiến trúc 6 Làn & Blast Radius
+Vẽ bản đồ phụ thuộc tương tác theo 6 làn kiến trúc (`Contracts → Core Services → Routing → UI Components → Config/Tests → Ngoài PR`), tô nổi vòng lặp **Circular Dependency**, **Cross-Feature Import**, và mũi tên lỗi biên dịch `TS2554`, hỗ trợ **Xuất HTML độc lập / Tải PNG / Copy Mermaid**.
+
+![Archify Studio Architecture Graph](docs/screenshots/archify-architecture-graph.png)
+
+### 3. Bản đồ PR (PR Briefing) & Cổng sẵn sàng Merge (Merge Readiness Gate)
+Tổng hợp chốt chặn Merge (`Critical chưa xử lý`, `tsc vỡ caller ngoài PR`, `Thread GitHub`, `Trùng lặp tài sản`), cụm tính năng (`Feature Clusters`), Top rủi ro ngoài PR và đối chiếu trùng lặp Repo DNA.
+
+![PR Briefing & Merge Readiness Gate](docs/screenshots/pr-briefing-merge-gate.png)
+
+### 4. Verification Studio — TestSprite E2E, Autify Self-Healing & Visual Regression Diff
+Tự sinh kịch bản E2E Playwright từ diff PR, tự chữa selector E2E bị đổi tên (Autify-style Self-Healing), chụp & kéo thanh so sánh **Visual Diff Trước ↔ Sau** bằng headless Chromium thật, và cung cấp **MCP Server (7 tools)** kết nối trực tiếp với AI Agent.
+
+![Verification Studio Visual Regression Diff](docs/screenshots/verification-studio-visual-diff.png)
+
+---
+
 ## Tính năng chính
 
 1. **Angular Triplet Grouping & Nén nhiễu tự động (< 2 giây, $0):**

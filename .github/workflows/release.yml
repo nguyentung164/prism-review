@@ -94,6 +94,22 @@ jobs:
           security delete-keychain "$KEYCHAIN_PATH" || true
           rm -f "$CERT_PATH"
 
+      - name: Write App Store Connect API private key file for Notarization
+        id: apple_key
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_PRIVATE_KEY:-}" ]; then
+            KEY_DIR="${RUNNER_TEMP}/private_keys"
+            mkdir -p "$KEY_DIR"
+            chmod 700 "$KEY_DIR"
+            KEY_FILE="${KEY_DIR}/AuthKey_${APPLE_API_KEY}.p8"
+            printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            echo "path=$KEY_FILE" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Prepare Tauri release configuration overlay
         id: release_cfg
         env:
@@ -130,7 +146,7 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_API_KEY_PATH: ${{ steps.apple_key.outputs.path }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -165,3 +181,7 @@ jobs:
           if [ -d "$DMG_DIR" ]; then
             shasum -a 256 "$DMG_DIR"/*.dmg
           fi
+
+      - name: Cleanup temporary API key file
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/private_keys"

@@ -64,7 +64,9 @@ jobs:
         run: pnpm test
 
       - name: Check Tauri Rust backend
-        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: |
+          mkdir -p apps/desktop/src-tauri/resources/engine
+          cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
 
       - name: Run Desktop UI E2E smoke tests
         env:

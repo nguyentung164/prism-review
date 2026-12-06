@@ -43,11 +43,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck workspace
-        run: pnpm typecheck
-
       - name: Build workspace packages & frontend
         run: pnpm build
+
+      - name: Typecheck workspace
+        run: pnpm typecheck
 
       - name: Verify offline fonts & CSP-clean HTML
         run: |

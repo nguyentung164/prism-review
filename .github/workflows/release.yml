@@ -56,8 +56,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run workspace verification (typecheck & unit tests)
+      - name: Run workspace verification (build, typecheck & unit tests)
         run: |
+          pnpm build
           pnpm typecheck
           pnpm test
 

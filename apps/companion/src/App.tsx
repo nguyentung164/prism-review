@@ -408,7 +408,7 @@ export const App: React.FC = () => {
         </header>
 
         {/* Scrollable Content Stage (extra bottom clearance for floating dock + Home Indicator on phones) */}
-        <main className="min-h-0 flex-1 overflow-y-auto pb-[calc(env(safe-area-inset-bottom,0px)+88px)] md:pb-4">
+        <main className="safe-main-bottom min-h-0 flex-1 overflow-y-auto">
           {activeTab === 'inbox' && (
             <InboxTab
               runs={runs}

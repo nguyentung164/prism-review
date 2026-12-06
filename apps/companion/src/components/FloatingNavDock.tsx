@@ -313,14 +313,14 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
       {/* Soft Canvas Fade Floor (zero hard separator line) */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 bottom-0 h-28"
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-24"
         style={{
           background:
-            'linear-gradient(to top, var(--bg-canvas) 24%, color-mix(in srgb, var(--bg-canvas) 0%, transparent) 100%)'
+            'linear-gradient(to top, var(--bg-canvas) 22%, color-mix(in srgb, var(--bg-canvas) 0%, transparent) 100%)'
         }}
       />
 
-      <div className="safe-bottom-dock relative mx-auto max-w-md px-3.5 pt-2">
+      <div className="safe-bottom-dock relative mx-auto max-w-md px-3.5 pt-1.5">
         <nav
           ref={dockRef}
           aria-label="Điều hướng chính"

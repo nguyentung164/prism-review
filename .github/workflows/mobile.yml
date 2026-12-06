@@ -68,6 +68,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
+          key: android-ndk27
           workspaces: apps/companion/src-tauri -> target
 
       - name: Install dependencies & build Companion frontend
@@ -183,6 +184,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
+          key: ios-macos-26-xcode26
           workspaces: apps/companion/src-tauri -> target
 
       - name: Install dependencies & build Companion frontend

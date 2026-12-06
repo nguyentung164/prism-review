@@ -513,6 +513,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       setRiskPopoverOpen((prev) => (prev ? false : prev));
       setAiPopoverOpen((prev) => (prev ? false : prev));
       setAiCustomFocus((prev) => (prev ? '' : prev));
+      setUnitAiEstimates((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       setExpandedCleanHunks((prev) => (isRecordEmpty(prev) ? prev : {}));
       setExpandedCleanRanges((prev) => (isRecordEmpty(prev) ? prev : {}));
       setExpandedLineAccordions((prev) => (isRecordEmpty(prev) ? prev : {}));

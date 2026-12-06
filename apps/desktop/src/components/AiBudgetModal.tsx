@@ -110,13 +110,6 @@ const OPTIMIZATION_ITEMS: Array<{
   }
 ];
 
-function parseNonNegNumber(value: string, fallback = 0): number {
-  const cleaned = value.replace(/,/g, '').trim();
-  if (!cleaned) return 0;
-  const n = Number(cleaned);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
-}
-
 function progressTone(percent: number): string {
   if (percent >= 100) return 'bg-rose-500';
   if (percent >= 80) return 'bg-amber-500';
@@ -649,6 +642,8 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                         label="Tỷ giá quy đổi (VNĐ / 1$)"
                         hint="Hiển thị giá VNĐ tham khảo"
                         value={settings.usdToVndRate}
+                        min={1000}
+                        integer
                         step="500"
                         onChange={(v) =>
                           updateDraft((prev) => ({
@@ -969,10 +964,85 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
   );
 };
 
+interface EditableNumberInputProps {
+  value: number;
+  min?: number;
+  step?: string;
+  integer?: boolean;
+  onChange: (value: number) => void;
+  className: string;
+}
+
+/**
+ * Controlled numeric input that preserves raw text while focused so clearing
+ * and typing multi-digit numbers (e.g. "25500" -> "26000") never snaps mid-keystroke.
+ */
+const EditableNumberInput: React.FC<EditableNumberInputProps> = ({
+  value,
+  min = 0,
+  step = '1',
+  integer = false,
+  onChange,
+  className
+}) => {
+  const [focused, setFocused] = useState(false);
+  const [raw, setRaw] = useState(() => String(Number.isFinite(value) ? value : 0));
+
+  useEffect(() => {
+    if (!focused) {
+      setRaw(String(Number.isFinite(value) ? value : 0));
+    }
+  }, [value, focused]);
+
+  const commitValue = (text: string, clampMin: boolean) => {
+    const trimmed = text.replace(/,/g, '.').trim();
+    if (!trimmed) {
+      onChange(clampMin ? min : 0);
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return;
+    const normalized = integer ? Math.round(parsed) : parsed;
+    if (clampMin) {
+      onChange(Math.max(min, normalized));
+    } else if (normalized >= min) {
+      onChange(normalized);
+    }
+  };
+
+  return (
+    <input
+      type="number"
+      min={min}
+      step={step}
+      value={raw}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => {
+        const nextText = e.target.value;
+        setRaw(nextText);
+        commitValue(nextText, false);
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const trimmed = raw.replace(/,/g, '.').trim();
+        const parsed = trimmed === '' ? min : Number(trimmed);
+        const finalVal = Number.isFinite(parsed)
+          ? Math.max(min, integer ? Math.round(parsed) : parsed)
+          : Math.max(min, value);
+        onChange(finalVal);
+        setRaw(String(finalVal));
+      }}
+      className={className}
+    />
+  );
+};
+
 interface NumericFieldProps {
   label: string;
   hint: string;
   value: number;
+  min?: number;
+  integer?: boolean;
   step?: string;
   onChange: (value: number) => void;
 }
@@ -981,17 +1051,19 @@ const NumericField: React.FC<NumericFieldProps> = ({
   label,
   hint,
   value,
+  min = 0,
+  integer = false,
   step = '1',
   onChange
 }) => (
   <label className="flex flex-col gap-1 rounded-xl bg-[var(--bg-canvas)]/65 p-2.5">
     <span className="text-[11px] font-medium text-[var(--text-secondary)]">{label}</span>
-    <input
-      type="number"
-      min={0}
+    <EditableNumberInput
+      value={value}
+      min={min}
+      integer={integer}
       step={step}
-      value={Number.isFinite(value) ? value : 0}
-      onChange={(e) => onChange(parseNonNegNumber(e.target.value, value))}
+      onChange={onChange}
       className="w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs font-semibold tabular-nums text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
     />
     <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">{hint}</span>
@@ -1060,64 +1132,58 @@ const AccountQuotaCard: React.FC<AccountQuotaCardProps> = ({
         </div>
       </div>
 
-      <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-12">
-        <label className="col-span-2 flex flex-col gap-0.5 sm:col-span-5">
-          <span className="text-[10px] text-[var(--text-muted)]">Gói / Nhãn</span>
-          <input
-            type="text"
-            value={config.planLabel}
-            onChange={(e) => onChange({ ...config, planLabel: e.target.value })}
-            className="w-full rounded-lg bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
-          />
-        </label>
-        <label className="flex flex-col gap-0.5 sm:col-span-2">
-          <span className="whitespace-nowrap text-[10px] text-[var(--text-muted)]">In $/1M</span>
-          <input
-            type="number"
-            min={0}
-            step="0.1"
-            value={config.inputPricePer1M}
-            onChange={(e) =>
-              onChange({
-                ...config,
-                inputPricePer1M: parseNonNegNumber(e.target.value, config.inputPricePer1M)
-              })
-            }
-            className="w-full rounded-lg bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
-          />
-        </label>
-        <label className="flex flex-col gap-0.5 sm:col-span-2">
-          <span className="whitespace-nowrap text-[10px] text-[var(--text-muted)]">Out $/1M</span>
-          <input
-            type="number"
-            min={0}
-            step="0.5"
-            value={config.outputPricePer1M}
-            onChange={(e) =>
-              onChange({
-                ...config,
-                outputPricePer1M: parseNonNegNumber(e.target.value, config.outputPricePer1M)
-              })
-            }
-            className="w-full rounded-lg bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
-          />
-        </label>
-        <label className="col-span-2 flex flex-col gap-0.5 sm:col-span-3">
-          <span className="whitespace-nowrap text-[10px] text-[var(--text-muted)]">Trần tháng ($)</span>
-          <input
-            type="number"
-            min={0}
-            step="1"
-            value={config.monthlyLimitUsd}
-            onChange={(e) =>
-              onChange({
-                ...config,
-                monthlyLimitUsd: parseNonNegNumber(e.target.value, config.monthlyLimitUsd)
-              })
-            }
-            className="w-full rounded-lg bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
-          />
-        </label>
+      <div className="mt-2.5 flex flex-col gap-2">
+        <div className="grid grid-cols-12 gap-2">
+          <label className="col-span-12 flex flex-col gap-0.5 sm:col-span-6">
+            <span className="text-[10px] text-[var(--text-muted)]">Gói / Nhãn</span>
+            <input
+              type="text"
+              value={config.planLabel}
+              onChange={(e) => onChange({ ...config, planLabel: e.target.value })}
+              className="w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
+            />
+          </label>
+          <label className="col-span-6 flex flex-col gap-0.5 sm:col-span-3">
+            <span className="whitespace-nowrap text-[10px] text-[var(--text-muted)]">Input $/1M</span>
+            <EditableNumberInput
+              step="0.1"
+              value={config.inputPricePer1M}
+              onChange={(v) => onChange({ ...config, inputPricePer1M: v })}
+              className="w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
+            />
+          </label>
+          <label className="col-span-6 flex flex-col gap-0.5 sm:col-span-3">
+            <span className="whitespace-nowrap text-[10px] text-[var(--text-muted)]">Output $/1M</span>
+            <EditableNumberInput
+              step="0.5"
+              value={config.outputPricePer1M}
+              onChange={(v) => onChange({ ...config, outputPricePer1M: v })}
+              className="w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
+            />
+          </label>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-0.5">
+            <span className="whitespace-nowrap text-[10px] text-[var(--text-muted)]">Trần tháng (USD)</span>
+            <EditableNumberInput
+              step="1"
+              value={config.monthlyLimitUsd}
+              onChange={(v) => onChange({ ...config, monthlyLimitUsd: v })}
+              className="w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5">
+            <span className="whitespace-nowrap text-[10px] text-[var(--text-muted)]">Hạn mức Token / ngày</span>
+            <EditableNumberInput
+              step="25000"
+              integer
+              value={config.dailyTokenLimit}
+              onChange={(v) => onChange({ ...config, dailyTokenLimit: Math.round(v) })}
+              className="w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
+            />
+          </label>
+        </div>
       </div>
     </div>
   );

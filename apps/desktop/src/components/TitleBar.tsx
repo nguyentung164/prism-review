@@ -480,7 +480,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
-                  isProviderReady(provider) ? currentProviderMeta.dotClass : 'bg-amber-500'
+                  hasExceededBudget
+                    ? 'bg-rose-500'
+                    : isProviderReady(provider)
+                      ? currentProviderMeta.dotClass
+                      : 'bg-amber-500'
                 }`}
               />
               {!activeRun && (

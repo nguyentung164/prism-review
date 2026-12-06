@@ -16,9 +16,67 @@ import { estimateTokensFromText } from './pricing.js';
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 
+interface CodexJsonlParsed {
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  hasUsage: boolean;
+  lastAgentMessage: string;
+}
+
+export function parseCodexJsonlEvents(stdout: string): CodexJsonlParsed {
+  const result: CodexJsonlParsed = {
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    hasUsage: false,
+    lastAgentMessage: ''
+  };
+  if (!stdout) return result;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const ev = JSON.parse(line) as {
+        type?: string;
+        item?: { type?: string; text?: string };
+        usage?: {
+          input_tokens?: number;
+          cached_input_tokens?: number;
+          cache_write_input_tokens?: number;
+          output_tokens?: number;
+        };
+      };
+      if (
+        ev.type === 'item.completed' &&
+        ev.item?.type === 'agent_message' &&
+        typeof ev.item.text === 'string' &&
+        ev.item.text.trim().length > 0
+      ) {
+        result.lastAgentMessage = ev.item.text.trim();
+      }
+      if (ev.type === 'turn.completed' && ev.usage) {
+        const rawIn = Math.max(0, Number(ev.usage.input_tokens ?? 0));
+        const cachedIn = Math.max(0, Number(ev.usage.cached_input_tokens ?? 0));
+        const out = Math.max(0, Number(ev.usage.output_tokens ?? 0));
+        // Codex input_tokens includes cached_input_tokens; billable non-cached input = rawIn - cachedIn
+        const nonCachedIn = Math.max(0, rawIn - cachedIn);
+        result.inputTokens += nonCachedIn;
+        result.cacheReadTokens += cachedIn;
+        result.outputTokens += out;
+        result.hasUsage = true;
+      }
+    } catch {
+      // ignore non-JSON log lines
+    }
+  }
+  return result;
+}
+
 function parseCodexTokensFromLog(text: string): number | null {
   if (!text) return null;
-  const m = text.match(/tokens\s+used[:\s]+([\d,]+)/i);
+  const m = text.match(/tokens\s+used[\s:]+([\d,]+)/i);
   if (!m) return null;
   const n = Number(m[1].replace(/,/g, ''));
   return Number.isFinite(n) && n > 0 ? n : null;
@@ -62,6 +120,7 @@ export async function runCodexStructured<T>(
     '-C',
     cwd,
     '--skip-git-repo-check',
+    '--json',
     '--output-schema',
     schemaPath,
     '-o',
@@ -182,9 +241,14 @@ export async function runCodexStructured<T>(
       );
     }
 
+    const parsedJsonl = parseCodexJsonlEvents(stdout);
+
     let rawText = '';
     if (fs.existsSync(outputPath)) {
       rawText = fs.readFileSync(outputPath, 'utf8').trim();
+    }
+    if (!rawText && parsedJsonl.lastAgentMessage) {
+      rawText = parsedJsonl.lastAgentMessage;
     }
     if (!rawText) {
       rawText = stdout.trim();
@@ -219,21 +283,29 @@ export async function runCodexStructured<T>(
     const estInput = estimateTokensFromText(fullPrompt);
     const estOutput = estimateTokensFromText(rawText);
     const reportedTotal = parseCodexTokensFromLog(stderr) ?? parseCodexTokensFromLog(stdout);
-    const usage: AiCallUsageMetrics = reportedTotal
+    const usage: AiCallUsageMetrics = parsedJsonl.hasUsage
       ? {
-          inputTokens: Math.max(estInput, reportedTotal - estOutput),
-          outputTokens: Math.max(1, estOutput),
-          cacheReadTokens: 0,
+          inputTokens: parsedJsonl.inputTokens,
+          outputTokens: parsedJsonl.outputTokens,
+          cacheReadTokens: parsedJsonl.cacheReadTokens,
           model: opts.model || 'codex-default',
           estimatedOnly: false
         }
-      : {
-          inputTokens: estInput,
-          outputTokens: estOutput,
-          cacheReadTokens: 0,
-          model: opts.model || 'codex-default',
-          estimatedOnly: true
-        };
+      : reportedTotal
+        ? {
+            inputTokens: Math.max(estInput, reportedTotal - estOutput),
+            outputTokens: Math.max(1, estOutput),
+            cacheReadTokens: 0,
+            model: opts.model || 'codex-default',
+            estimatedOnly: false
+          }
+        : {
+            inputTokens: estInput,
+            outputTokens: estOutput,
+            cacheReadTokens: 0,
+            model: opts.model || 'codex-default',
+            estimatedOnly: true
+          };
 
     return {
       data,

@@ -93,6 +93,10 @@ interface PreparedStatements {
   countAiUnitCache: StatementSync;
   insertAiUsageLog: StatementSync;
   getAiUsageRecent: StatementSync;
+  getAiUsageSummaryInRange: StatementSync;
+  getAiUsageAllSaved: StatementSync;
+  deleteAiUsageInRange: StatementSync;
+  deleteAllAiUsage: StatementSync;
   getAiBudgetSettings: StatementSync;
   saveAiBudgetSettings: StatementSync;
 }
@@ -160,7 +164,31 @@ function buildRunSummaryProjection(run: ReviewRun): ReviewRun {
     ...(run.previousRunId !== undefined ? { previousRunId: run.previousRunId } : {}),
     ...(run.headCommitSha !== undefined ? { headCommitSha: run.headCommitSha } : {}),
     ...(run.deltaSummary !== undefined ? { deltaSummary: run.deltaSummary } : {}),
+    ...(run.aiUsage !== undefined ? { aiUsage: run.aiUsage } : {}),
     ...(run.error !== undefined ? { error: run.error } : {})
+  };
+}
+
+function getLocalPeriodBounds(now: Date = new Date()): {
+  monthKey: string;
+  dayKey: string;
+  monthStartUtc: string;
+  monthEndUtc: string;
+  dayStartUtc: string;
+  dayEndUtc: string;
+} {
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const d = now.getDate();
+  const monthKey = `${y}-${String(m + 1).padStart(2, '0')}`;
+  const dayKey = `${monthKey}-${String(d).padStart(2, '0')}`;
+  return {
+    monthKey,
+    dayKey,
+    monthStartUtc: new Date(y, m, 1, 0, 0, 0, 0).toISOString(),
+    monthEndUtc: new Date(y, m + 1, 1, 0, 0, 0, 0).toISOString(),
+    dayStartUtc: new Date(y, m, d, 0, 0, 0, 0).toISOString(),
+    dayEndUtc: new Date(y, m, d + 1, 0, 0, 0, 0).toISOString()
   };
 }
 
@@ -625,6 +653,33 @@ export class PrismDatabase {
         ORDER BY created_at DESC
         LIMIT ?
       `),
+      getAiUsageSummaryInRange: this.db.prepare(`
+        SELECT
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd,
+          COALESCE(SUM(saved_input_tokens), 0) AS saved_tokens,
+          COALESCE(SUM(saved_cost_usd), 0) AS saved_cost_usd,
+          COUNT(DISTINCT run_id) AS runs_count,
+          COUNT(*) AS batches_count,
+          COALESCE(SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
+          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN cost_usd ELSE 0 END), 0) AS claude_cost_usd,
+          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS claude_tokens,
+          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN cost_usd ELSE 0 END), 0) AS codex_cost_usd,
+          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS codex_tokens
+        FROM ai_usage_log
+        WHERE created_at >= ? AND created_at < ?
+      `),
+      getAiUsageAllSaved: this.db.prepare(`
+        SELECT
+          COALESCE(SUM(saved_input_tokens), 0) AS total_saved_tokens,
+          COALESCE(SUM(saved_cost_usd), 0) AS total_saved_cost_usd
+        FROM ai_usage_log
+      `),
+      deleteAiUsageInRange: this.db.prepare(`
+        DELETE FROM ai_usage_log WHERE created_at >= ? AND created_at < ?
+      `),
+      deleteAllAiUsage: this.db.prepare(`DELETE FROM ai_usage_log`),
       getAiBudgetSettings: this.db.prepare(`
         SELECT data_json FROM ai_budget_settings WHERE id = 1
       `),
@@ -1665,77 +1720,32 @@ export class PrismDatabase {
     );
   }
 
-  public resetAiUsageLogs(scope: 'month' | 'all' = 'month'): number {
+  public resetAiUsageLogs(scope: 'month' | 'all' = 'month', now: Date = new Date()): number {
     if (scope === 'all') {
-      const res = this.db.prepare(`DELETE FROM ai_usage_log`).run() as { changes?: number };
+      const res = this.stmts.deleteAllAiUsage.run() as { changes?: number };
       return Number(res.changes ?? 0);
     }
-    const now = new Date();
-    const monthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const res = this.db
-      .prepare(`DELETE FROM ai_usage_log WHERE substr(created_at, 1, 7) = ?`)
-      .run(monthPrefix) as { changes?: number };
+    const { monthStartUtc, monthEndUtc } = getLocalPeriodBounds(now);
+    const res = this.stmts.deleteAiUsageInRange.run(monthStartUtc, monthEndUtc) as {
+      changes?: number;
+    };
     return Number(res.changes ?? 0);
   }
 
-  public getAiBudgetStatus(): AiBudgetStatusResponse {
+  public getAiBudgetStatus(now: Date = new Date()): AiBudgetStatusResponse {
     const settings = this.getAiBudgetSettings();
-    const now = new Date();
-    const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const dayKey = `${monthKey}-${String(now.getDate()).padStart(2, '0')}`;
+    const { monthKey, dayKey, monthStartUtc, monthEndUtc, dayStartUtc, dayEndUtc } =
+      getLocalPeriodBounds(now);
 
-    const monthRow = this.db
-      .prepare(
-        `
-        SELECT
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cost_usd), 0) AS cost_usd,
-          COALESCE(SUM(saved_input_tokens), 0) AS saved_tokens,
-          COALESCE(SUM(saved_cost_usd), 0) AS saved_cost_usd,
-          COUNT(DISTINCT run_id) AS runs_count,
-          COUNT(*) AS batches_count,
-          COALESCE(SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
-          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN cost_usd ELSE 0 END), 0) AS claude_cost_usd,
-          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS claude_tokens,
-          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN cost_usd ELSE 0 END), 0) AS codex_cost_usd,
-          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS codex_tokens
-        FROM ai_usage_log
-        WHERE substr(created_at, 1, 7) = ?
-        `
-      )
-      .get(monthKey) as Record<string, number>;
-
-    const dayRow = this.db
-      .prepare(
-        `
-        SELECT
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cost_usd), 0) AS cost_usd,
-          COALESCE(SUM(saved_input_tokens), 0) AS saved_tokens,
-          COALESCE(SUM(saved_cost_usd), 0) AS saved_cost_usd,
-          COUNT(*) AS batches_count,
-          COALESCE(SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
-          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS claude_tokens,
-          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS codex_tokens
-        FROM ai_usage_log
-        WHERE substr(created_at, 1, 10) = ?
-        `
-      )
-      .get(dayKey) as Record<string, number>;
-
-    const allSavedRow = this.db
-      .prepare(
-        `
-        SELECT
-          COALESCE(SUM(saved_input_tokens), 0) AS total_saved_tokens,
-          COALESCE(SUM(saved_cost_usd), 0) AS total_saved_cost_usd
-        FROM ai_usage_log
-        `
-      )
-      .get() as Record<string, number>;
-
+    const monthRow = this.stmts.getAiUsageSummaryInRange.get(monthStartUtc, monthEndUtc) as Record<
+      string,
+      number
+    >;
+    const dayRow = this.stmts.getAiUsageSummaryInRange.get(dayStartUtc, dayEndUtc) as Record<
+      string,
+      number
+    >;
+    const allSavedRow = this.stmts.getAiUsageAllSaved.get() as Record<string, number>;
     const cacheCountRow = this.stmts.countAiUnitCache.get() as { cnt: number };
 
     const monthUsage = {

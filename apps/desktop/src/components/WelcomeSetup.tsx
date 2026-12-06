@@ -421,12 +421,23 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     return workingTree.totalFiles;
   }, [workingTree, workingTreeMode]);
 
-  // Live pre-scan AI token & USD/VND cost estimator (updates whenever provider, target, or budget config changes)
+  // Live pre-scan AI token & USD/VND cost estimator (updates whenever provider, target, or budget/cache state changes)
   useEffect(() => {
     if (engineOffline) {
       setCostEstimate(null);
       return;
     }
+    // Don't display a misleading estimate when the selected tab has nothing to review
+    if (
+      repoInfo &&
+      ((sourceTab === 'prs' && !selectedPr) ||
+        (sourceTab === 'working-tree' && workingTreeModeCount === 0) ||
+        (sourceTab === 'branches' && (!baseBranch || !headBranch)))
+    ) {
+      setCostEstimate(null);
+      return;
+    }
+
     const seq = ++estimateSeqRef.current;
     const timer = window.setTimeout(() => {
       setLoadingEstimate(true);
@@ -446,7 +457,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 provider,
                 mode: 'working-tree' as const,
                 repoPath,
-                changedFiles: Math.max(1, workingTreeModeCount),
+                changedFiles: workingTreeModeCount,
                 smartScope: true
               }
             : {
@@ -490,7 +501,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     sourceTab,
     selectedPr,
     workingTreeModeCount,
-    aiBudgetStatus?.settings.updatedAt
+    baseBranch,
+    headBranch,
+    aiBudgetStatus?.settings.updatedAt,
+    aiBudgetStatus?.cacheStats.cachedEntries,
+    aiBudgetStatus?.monthUsage.costUsd
   ]);
 
   const budgetAlertLevel = useMemo(() => {
@@ -1644,6 +1659,19 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                               <span className="shrink-0 whitespace-nowrap tabular-nums">
                                 {totalFindings} lỗi
                               </span>
+                              {run.aiUsage && (run.aiUsage.costUsd > 0 || run.aiUsage.cachedUnits > 0) && (
+                                <>
+                                  <span className="shrink-0">·</span>
+                                  <span
+                                    className="shrink-0 whitespace-nowrap font-mono tabular-nums text-violet-700 dark:text-violet-300"
+                                    title={`AI: ${formatCompactTokens(run.aiUsage.inputTokens + run.aiUsage.outputTokens)} tok · ${formatUsd(run.aiUsage.costUsd)}`}
+                                  >
+                                    {run.aiUsage.costUsd > 0
+                                      ? formatUsd(run.aiUsage.costUsd)
+                                      : `${run.aiUsage.cachedUnits} cache`}
+                                  </span>
+                                </>
+                              )}
                               <span className="shrink-0">·</span>
                               <span className="shrink-0 whitespace-nowrap">
                                 {formatRelativeTime(run.startedAt)}

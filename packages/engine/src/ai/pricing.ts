@@ -251,11 +251,25 @@ export function buildBudgetAlerts(
     fmtUsd
   );
   checkCap(
+    'claude',
+    todayUsage.claudeTokens,
+    settings.accounts.claude.dailyTokenLimit,
+    'Hạn mức token ngày Claude',
+    fmtTok
+  );
+  checkCap(
     'codex',
     monthUsage.codexCostUsd,
     settings.accounts.codex.monthlyLimitUsd,
     'Hạn mức tháng Codex',
     fmtUsd
+  );
+  checkCap(
+    'codex',
+    todayUsage.codexTokens,
+    settings.accounts.codex.dailyTokenLimit,
+    'Hạn mức token ngày Codex',
+    fmtTok
   );
 
   return alerts;
@@ -471,7 +485,8 @@ export function evaluateBudgetGuard(
   status: AiBudgetStatusResponse,
   projectedCostUsd: number,
   projectedTokens: number,
-  provider: ReviewProvider
+  provider: ReviewProvider,
+  runSpentSoFarUsd = 0
 ): {
   exceedsPerRunLimit: boolean;
   exceedsDailyLimit: boolean;
@@ -489,45 +504,63 @@ export function evaluateBudgetGuard(
   }
 
   const { settings, monthUsage, todayUsage } = status;
+  const totalRunCostUsd = runSpentSoFarUsd + projectedCostUsd;
   const exceedsPerRunLimit =
-    settings.maxPerRunUsd > 0 && projectedCostUsd > settings.maxPerRunUsd;
-  const exceedsDailyLimit =
+    settings.maxPerRunUsd > 0 && totalRunCostUsd > settings.maxPerRunUsd;
+  const exceedsGlobalDailyLimit =
     settings.dailyTokenLimit > 0 &&
     todayUsage.totalTokens + projectedTokens > settings.dailyTokenLimit;
-  const exceedsMonthlyLimit =
+  const exceedsGlobalMonthlyLimit =
     settings.monthlyLimitUsd > 0 &&
     monthUsage.costUsd + projectedCostUsd > settings.monthlyLimitUsd;
 
-  const accountClaudeExceeds =
+  const claudeAddedCost = provider === 'both' ? projectedCostUsd * 0.55 : projectedCostUsd;
+  const codexAddedCost = provider === 'both' ? projectedCostUsd * 0.45 : projectedCostUsd;
+  const claudeAddedTok = provider === 'both' ? Math.round(projectedTokens * 0.55) : projectedTokens;
+  const codexAddedTok = provider === 'both' ? Math.round(projectedTokens * 0.45) : projectedTokens;
+
+  const accountClaudeMonthlyExceeds =
     (provider === 'claude-cli' || provider === 'both') &&
     settings.accounts.claude.monthlyLimitUsd > 0 &&
-    monthUsage.claudeCostUsd + (provider === 'both' ? projectedCostUsd * 0.55 : projectedCostUsd) >
-      settings.accounts.claude.monthlyLimitUsd;
+    monthUsage.claudeCostUsd + claudeAddedCost > settings.accounts.claude.monthlyLimitUsd;
 
-  const accountCodexExceeds =
+  const accountCodexMonthlyExceeds =
     (provider === 'codex-cli' || provider === 'both') &&
     settings.accounts.codex.monthlyLimitUsd > 0 &&
-    monthUsage.codexCostUsd + (provider === 'both' ? projectedCostUsd * 0.45 : projectedCostUsd) >
-      settings.accounts.codex.monthlyLimitUsd;
+    monthUsage.codexCostUsd + codexAddedCost > settings.accounts.codex.monthlyLimitUsd;
 
-  const anyExceeded =
-    exceedsPerRunLimit ||
-    exceedsDailyLimit ||
-    exceedsMonthlyLimit ||
-    accountClaudeExceeds ||
-    accountCodexExceeds;
+  const accountClaudeDailyExceeds =
+    (provider === 'claude-cli' || provider === 'both') &&
+    settings.accounts.claude.dailyTokenLimit > 0 &&
+    todayUsage.claudeTokens + claudeAddedTok > settings.accounts.claude.dailyTokenLimit;
+
+  const accountCodexDailyExceeds =
+    (provider === 'codex-cli' || provider === 'both') &&
+    settings.accounts.codex.dailyTokenLimit > 0 &&
+    todayUsage.codexTokens + codexAddedTok > settings.accounts.codex.dailyTokenLimit;
+
+  const exceedsDailyLimit =
+    exceedsGlobalDailyLimit || accountClaudeDailyExceeds || accountCodexDailyExceeds;
+  const exceedsMonthlyLimit =
+    exceedsGlobalMonthlyLimit || accountClaudeMonthlyExceeds || accountCodexMonthlyExceeds;
+
+  const anyExceeded = exceedsPerRunLimit || exceedsDailyLimit || exceedsMonthlyLimit;
 
   let warningMessage: string | undefined;
   if (exceedsPerRunLimit) {
-    warningMessage = `Chi phí dự kiến ($${projectedCostUsd.toFixed(3)}) vượt trần mỗi PR ($${settings.maxPerRunUsd.toFixed(2)}).`;
-  } else if (exceedsMonthlyLimit) {
+    warningMessage = `Chi phí dự kiến ($${totalRunCostUsd.toFixed(3)}) vượt trần mỗi PR ($${settings.maxPerRunUsd.toFixed(2)}).`;
+  } else if (exceedsGlobalMonthlyLimit) {
     warningMessage = `Sẽ vượt hạn mức tháng ($${(monthUsage.costUsd + projectedCostUsd).toFixed(2)} / $${settings.monthlyLimitUsd.toFixed(2)}).`;
-  } else if (exceedsDailyLimit) {
+  } else if (exceedsGlobalDailyLimit) {
     warningMessage = `Sẽ vượt hạn mức token ngày (${Math.round((todayUsage.totalTokens + projectedTokens) / 1000)}K / ${Math.round(settings.dailyTokenLimit / 1000)}K tok).`;
-  } else if (accountClaudeExceeds) {
+  } else if (accountClaudeMonthlyExceeds) {
     warningMessage = `Tài khoản Claude sắp vượt hạn mức tháng ($${settings.accounts.claude.monthlyLimitUsd.toFixed(2)}).`;
-  } else if (accountCodexExceeds) {
+  } else if (accountCodexMonthlyExceeds) {
     warningMessage = `Tài khoản Codex sắp vượt hạn mức tháng ($${settings.accounts.codex.monthlyLimitUsd.toFixed(2)}).`;
+  } else if (accountClaudeDailyExceeds) {
+    warningMessage = `Tài khoản Claude sắp vượt hạn mức token ngày (${Math.round(settings.accounts.claude.dailyTokenLimit / 1000)}K tok).`;
+  } else if (accountCodexDailyExceeds) {
+    warningMessage = `Tài khoản Codex sắp vượt hạn mức token ngày (${Math.round(settings.accounts.codex.dailyTokenLimit / 1000)}K tok).`;
   }
 
   const wouldBlock = anyExceeded && settings.onLimitAction !== 'warn';
@@ -535,7 +568,7 @@ export function evaluateBudgetGuard(
   return {
     exceedsPerRunLimit,
     exceedsDailyLimit,
-    exceedsMonthlyLimit: exceedsMonthlyLimit || accountClaudeExceeds || accountCodexExceeds,
+    exceedsMonthlyLimit,
     wouldBlock,
     warningMessage
   };

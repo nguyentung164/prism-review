@@ -10,7 +10,12 @@ import {
   mergeAiUsage,
   createEmptyAiUsage
 } from '../ai/pricing.js';
-import { computeUnitAiCacheKey, estimateUnitsAiCost } from '../ai/batch-reviewer.js';
+import {
+  buildReviewBatches,
+  computeUnitAiCacheKey,
+  estimateUnitsAiCost
+} from '../ai/batch-reviewer.js';
+import { parseCodexJsonlEvents } from '../ai/codex-cli.js';
 import { parseUnifiedDiff } from '../git/index.js';
 import { groupIntoAngularUnits } from '../analyzer/index.js';
 import { PrismDatabase } from '../storage/db.js';
@@ -139,13 +144,15 @@ describe('AI Token Optimization, Cost Estimation & Account Quota Manager', () =>
       expect(before.cachedUnits).toBe(0);
       expect(before.totalTokens).toBeGreaterThan(0);
 
-      // Populate SQLite unit cache using exact cache key
+      // Populate SQLite unit cache using exact cache key (including batch auditorFocus)
+      const [singleBatch] = buildReviewBatches([unit], 'claude-cli', false);
       const cacheKey = computeUnitAiCacheKey({
         unit,
         provider: 'claude-cli',
         ruleIds: [],
         guidelinesHash: 'none',
-        stripSemanticNoise: true
+        stripSemanticNoise: true,
+        auditorFocus: singleBatch.auditorFocus
       });
       db.saveAiUnitCache({
         cacheKey,
@@ -290,6 +297,122 @@ describe('AI Token Optimization, Cost Estimation & Account Quota Manager', () =>
       expect(clearRes.clearedEntries).toBe(0);
     } finally {
       await srv.close();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles local-timezone midnight boundaries, Codex JSONL usage, per-account daily limits, and non-double-counted mid-run guards', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-ai-regress-'));
+    const db = new PrismDatabase(path.join(tmpDir, 'test.db'));
+
+    try {
+      // 1. Timezone boundary regression (01:30 AM local time on 1st of month -> previous UTC day/month in UTC+7!)
+      const localFirstMorning = new Date(2026, 11, 1, 1, 30, 0, 0); // Dec 1, 2026 01:30 local
+      const localSameDayNoon = new Date(2026, 11, 1, 12, 0, 0, 0);
+      db.recordAiUsage({
+        id: 'tz-edge-1',
+        runId: 'run-tz',
+        batchId: 'b1',
+        repoName: 'tz-repo',
+        provider: 'claude-cli',
+        model: 'claude-sonnet',
+        inputTokens: 12_000,
+        outputTokens: 1_500,
+        cacheReadTokens: 0,
+        savedInputTokens: 14_000,
+        costUsd: 5.5,
+        savedCostUsd: 0.042,
+        cached: false,
+        createdAt: localFirstMorning.toISOString()
+      });
+
+      const status = db.getAiBudgetStatus(localSameDayNoon);
+      expect(status.period.monthKey).toBe('2026-12');
+      expect(status.period.dayKey).toBe('2026-12-01');
+      expect(status.monthUsage.costUsd).toBeCloseTo(5.5, 4);
+      expect(status.todayUsage.totalTokens).toBe(13_500);
+
+      // 2. Mid-run budget guard MUST NOT double-count current run's cost against monthlyLimitUsd
+      db.saveAiBudgetSettings({
+        monthlyLimitUsd: 10,
+        maxPerRunUsd: 6,
+        dailyTokenLimit: 0,
+        onLimitAction: 'block',
+        accounts: {
+          claude: {
+            billingMode: 'subscription',
+            planLabel: 'Claude Sub',
+            inputPricePer1M: 3,
+            outputPricePer1M: 15,
+            monthlyLimitUsd: 10,
+            dailyTokenLimit: 20_000
+          },
+          codex: {
+            billingMode: 'subscription',
+            planLabel: 'Codex Sub',
+            inputPricePer1M: 2.5,
+            outputPricePer1M: 10,
+            monthlyLimitUsd: 10,
+            dailyTokenLimit: 20_000
+          }
+        }
+      });
+      const liveStatus = db.getAiBudgetStatus(localSameDayNoon);
+      // 5.50 already in month + 0.20 next batch = 5.70 (< $10 monthly AND < $6 per-run!)
+      const midOk = evaluateBudgetGuard(liveStatus, 0.2, 1_000, 'claude-cli', 5.5);
+      expect(midOk.exceedsMonthlyLimit).toBe(false);
+      expect(midOk.exceedsPerRunLimit).toBe(false);
+      expect(midOk.wouldBlock).toBe(false);
+
+      // 3. Per-account dailyTokenLimit (13.5K used + 8K next = 21.5K > 20K Claude daily cap) MUST block!
+      const dailyHit = evaluateBudgetGuard(liveStatus, 0.05, 8_000, 'claude-cli', 5.5);
+      expect(dailyHit.exceedsDailyLimit).toBe(true);
+      expect(dailyHit.wouldBlock).toBe(true);
+      expect(dailyHit.warningMessage).toContain('Claude');
+
+      // 4. Local-month reset deletes that 01:30 AM local entry cleanly
+      expect(db.resetAiUsageLogs('month', localSameDayNoon)).toBe(1);
+      expect(db.getAiBudgetStatus(localSameDayNoon).monthUsage.costUsd).toBe(0);
+
+      // 5. Codex JSONL parser extracts exact non-cached input, cached input, output & message
+      const sampleJsonl = [
+        '{"type":"thread.started","thread_id":"t1"}',
+        '{"type":"turn.started"}',
+        '{"type":"item.completed","item":{"id":"i0","type":"agent_message","text":"{\\"ok\\":true}"}}',
+        '{"type":"turn.completed","usage":{"input_tokens":20568,"cached_input_tokens":5000,"output_tokens":15}}'
+      ].join('\n');
+      const parsed = parseCodexJsonlEvents(sampleJsonl);
+      expect(parsed.hasUsage).toBe(true);
+      expect(parsed.inputTokens).toBe(15_568);
+      expect(parsed.cacheReadTokens).toBe(5_000);
+      expect(parsed.outputTokens).toBe(15);
+      expect(parsed.lastAgentMessage).toBe('{"ok":true}');
+
+      // 6. preBuiltBatches in 'both' mode never duplicates unit cost
+      const rawDiff = [
+        'diff --git a/src/app/features/auth/auth.guard.ts b/src/app/features/auth/auth.guard.ts',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ b/src/app/features/auth/auth.guard.ts',
+        '@@ -0,0 +1,5 @@',
+        '+export function authGuard() {',
+        '+  return localStorage.getItem("token") !== null;',
+        '+}'
+      ].join('\n');
+      const { units } = groupIntoAngularUnits(parseUnifiedDiff(rawDiff));
+      const bothBatches = buildReviewBatches(units, 'both', false);
+      expect(bothBatches).toHaveLength(2);
+      const exactEst = estimateUnitsAiCost({
+        units,
+        preBuiltBatches: bothBatches,
+        provider: 'both',
+        db,
+        smartScope: false
+      });
+      expect(exactEst.estimatedBatches).toBe(2);
+      expect(exactEst.scopedUnits).toBe(2); // 1 unit x 2 auditors, NOT 4!
+    } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

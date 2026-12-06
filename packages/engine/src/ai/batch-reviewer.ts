@@ -232,14 +232,17 @@ export function computeUnitAiCacheKey(params: {
   ruleIds: string[];
   guidelinesHash: string;
   stripSemanticNoise: boolean;
+  auditorFocus?: string;
 }): string {
   const hash = crypto.createHash('sha256');
-  hash.update('v1|');
+  hash.update('v2|');
   hash.update(params.provider);
   hash.update('|');
   hash.update(params.model || 'default');
   hash.update('|');
   hash.update(params.guidelinesHash);
+  hash.update('|');
+  hash.update(params.auditorFocus ? hashShortText(params.auditorFocus) : 'default');
   hash.update('|');
   hash.update([...params.ruleIds].sort().join(','));
   hash.update('|');
@@ -252,6 +255,10 @@ export function computeUnitAiCacheKey(params: {
     hash.update('\n---\n');
   }
   return hash.digest('hex');
+}
+
+function buildRuleCacheSignatures(rules: ReviewRule[]): string[] {
+  return rules.map((r) => `${r.id}:${hashShortText(r.promptInstruction || r.description || '')}`);
 }
 
 function hashShortText(text: string): string {
@@ -1018,6 +1025,8 @@ export function estimateUnitsAiCost(params: {
   claudeModel?: string;
   codexModel?: string;
   smartScope?: boolean;
+  /** Optional pre-built batches (prevents duplicating units in 'both' mode pre-flight checks) */
+  preBuiltBatches?: AiReviewBatch[];
 }): AiEstimateResponse {
   const status = params.db.getAiBudgetStatus();
   const { settings } = status;
@@ -1045,7 +1054,8 @@ export function estimateUnitsAiCost(params: {
     };
   }
 
-  const rawBatches = buildReviewBatches(params.units, params.provider, params.smartScope ?? true);
+  const rawBatches =
+    params.preBuiltBatches ?? buildReviewBatches(params.units, params.provider, params.smartScope ?? true);
   const rules = params.rules ?? [];
   const guidelinesHash = hashShortText(params.repoGuidelines ?? '');
   const useCache = settings.optimizations.unitDiffCache;
@@ -1065,7 +1075,7 @@ export function estimateUnitsAiCost(params: {
   for (const batch of rawBatches) {
     const model = batch.provider === 'claude-cli' ? params.claudeModel : params.codexModel;
     const relevantRules = selectRelevantRules(batch.units, rules);
-    const ruleIds = relevantRules.map((r) => r.id);
+    const ruleSigs = buildRuleCacheSignatures(relevantRules);
     const uncachedUnits: AngularUnit[] = [];
 
     for (const unit of batch.units) {
@@ -1079,9 +1089,10 @@ export function estimateUnitsAiCost(params: {
           unit,
           provider: batch.provider,
           model,
-          ruleIds,
+          ruleIds: ruleSigs,
           guidelinesHash,
-          stripSemanticNoise: stripNoise
+          stripSemanticNoise: stripNoise,
+          auditorFocus: batch.auditorFocus
         });
         const cached = params.db.getAiUnitCache(key);
         if (cached) {
@@ -1236,7 +1247,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
 
     const model = batch.provider === 'claude-cli' ? opts.claudeModel : opts.codexModel;
     const relevantRules = selectRelevantRules(batch.units, opts.rules);
-    const ruleIds = relevantRules.map((r) => r.id);
+    const ruleSigs = buildRuleCacheSignatures(relevantRules);
     const uncachedUnits: AngularUnit[] = [];
 
     for (const unit of batch.units) {
@@ -1245,9 +1256,10 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
           unit,
           provider: batch.provider,
           model,
-          ruleIds,
+          ruleIds: ruleSigs,
           guidelinesHash,
-          stripSemanticNoise
+          stripSemanticNoise,
+          auditorFocus: batch.auditorFocus
         });
         const cached = opts.db.getAiUnitCache(cacheKey);
         if (cached) {
@@ -1341,10 +1353,12 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
   let completedCount = batches.length - pendingBatches.length;
 
   // Step 2: Pre-flight budget guard check before spawning CLI sub-processes
+  // Pass exact `preBuiltBatches: pendingBatches` so 'both' mode never double-counts units!
   let budgetBlocked = false;
   if (pendingBatches.length > 0) {
     const preEstimate = estimateUnitsAiCost({
-      units: pendingBatches.flatMap((b) => b.units),
+      units: opts.units,
+      preBuiltBatches: pendingBatches,
       provider: opts.provider,
       db: opts.db,
       rules: opts.rules,
@@ -1381,9 +1395,27 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
         const batch = queue[cursor++];
         if (pausedProviders.has(batch.provider)) break;
 
-        // Re-check live per-run & account budget before each batch
+        // Re-check live per-run & account budget before each batch WITHOUT double-counting
+        // (liveStatus.monthUsage/todayUsage already include completed batches from SQLite)
         const liveStatus = opts.db.getAiBudgetStatus();
-        const midGuard = evaluateBudgetGuard(liveStatus, usage.costUsd, 0, batch.provider);
+        const nextBatchEstIn = Math.round(batch.estimatedBytes / 3.7);
+        const nextBatchEstOut = Math.min(2000, Math.max(450, batch.units.length * 320));
+        const nextBatchModel = batch.provider === 'claude-cli' ? opts.claudeModel : opts.codexModel;
+        const nextBatchEstCost = calculateCostUsd(
+          batch.provider,
+          nextBatchModel,
+          nextBatchEstIn,
+          nextBatchEstOut,
+          0,
+          liveStatus.settings
+        );
+        const midGuard = evaluateBudgetGuard(
+          liveStatus,
+          nextBatchEstCost,
+          nextBatchEstIn + nextBatchEstOut,
+          batch.provider,
+          usage.costUsd
+        );
         if (midGuard.wouldBlock) {
           budgetBlocked = true;
           usage.budgetNotice =
@@ -1448,12 +1480,19 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
           );
 
           // Accumulate exact token usage & USD cost equivalent
+          // Respect user-customized Claude pricing if changed from default Sonnet 3/15
           const callIn = res.usage.inputTokens;
           const callOut = res.usage.outputTokens;
           const callCacheRead = res.usage.cacheReadTokens;
           const resolvedRates = resolveModelRates(batch.provider, res.usage.model || model, budgetSettings);
+          const claudeCustomizedRates =
+            batch.provider === 'claude-cli' &&
+            (budgetSettings.accounts.claude.inputPricePer1M !== 3.0 ||
+              budgetSettings.accounts.claude.outputPricePer1M !== 15.0);
           const callCostUsd =
-            typeof res.usage.costUsd === 'number' && Number.isFinite(res.usage.costUsd)
+            !claudeCustomizedRates &&
+            typeof res.usage.costUsd === 'number' &&
+            Number.isFinite(res.usage.costUsd)
               ? Number(res.usage.costUsd.toFixed(6))
               : calculateCostUsd(
                   batch.provider,
@@ -1518,7 +1557,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
 
           // Persist per-unit results into SQLite Diff-Hash Cache for future re-reviews!
           if (useCache && batch.units.length > 0) {
-            const ruleIds = relevantRules.map((r) => r.id);
+            const ruleSigs = buildRuleCacheSignatures(relevantRules);
             const perUnitIn = Math.round(callIn / batch.units.length);
             const perUnitOut = Math.round(callOut / batch.units.length);
             const perUnitCost = Number((callCostUsd / batch.units.length).toFixed(6));
@@ -1529,9 +1568,10 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
                 unit,
                 provider: batch.provider,
                 model,
-                ruleIds,
+                ruleIds: ruleSigs,
                 guidelinesHash,
-                stripSemanticNoise
+                stripSemanticNoise,
+                auditorFocus: batch.auditorFocus
               });
               const unitFindings = verified.filter((f) => f.unitId === unit.id);
               opts.db.saveAiUnitCache({
@@ -1669,7 +1709,8 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
 
   const orderedCheckpoints = batches
     .map((b) => checkpointMap.get(b.batchId))
-    .filter((cp): cp is BatchCheckpoint => Boolean(cp));
+    .filter((cp): cp is BatchCheckpoint => Boolean(cp))
+    .filter((cp) => !(budgetBlocked && cp.status === 'pending'));
 
   return {
     findings: deduplicateFindings(collectedFindings),

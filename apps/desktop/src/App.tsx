@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import { Minimize2 } from 'lucide-react';
 import type {
+  AiBudgetStatusResponse,
   AngularUnit,
   AppliedLocalPatchSummary,
   BatchFindingUpdateItem,
@@ -40,6 +41,8 @@ import {
   countByTab,
   countPendingByTab,
   fileBasename,
+  formatCompactTokens,
+  formatUsd,
   inferUnitChapter,
   matchesFilterTab,
   READING_CHAPTER_ORDER,
@@ -115,6 +118,11 @@ const verificationStudioLazy = createPrefetchableLazy(() =>
     default: m.VerificationStudioModal
   }))
 );
+const aiBudgetLazy = createPrefetchableLazy(() =>
+  import('./components/AiBudgetModal').then((m) => ({
+    default: m.AiBudgetModal
+  }))
+);
 
 const RuleStudioModal = ruleStudioLazy.Component;
 const ExportActionModal = exportActionLazy.Component;
@@ -124,6 +132,7 @@ const PrBriefingModal = prBriefingLazy.Component;
 const ShortcutsHelpModal = shortcutsHelpLazy.Component;
 const InteractiveTourOverlay = interactiveTourLazy.Component;
 const VerificationStudioModal = verificationStudioLazy.Component;
+const AiBudgetModal = aiBudgetLazy.Component;
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
 const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
@@ -378,6 +387,8 @@ export const App: React.FC = () => {
   const lastSelfHealingRunIdRef = useRef<string | null>(null);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const [guideHubTab, setGuideHubTab] = useState<GuideHubTab>('quickstart');
+  const [aiBudgetOpen, setAiBudgetOpen] = useState(false);
+  const [aiBudgetStatus, setAiBudgetStatus] = useState<AiBudgetStatusResponse | null>(null);
   const [tourOpen, setTourOpen] = useState(false);
   const [tourStepIndex, setTourStepIndex] = useState(0);
   const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
@@ -488,6 +499,15 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const refreshAiBudgetStatus = useCallback(async () => {
+    try {
+      const status = await apiClient.getAiBudgetStatus();
+      setAiBudgetStatus(status);
+    } catch {
+      // ignore if engine offline
+    }
+  }, []);
+
   // Initialize or restore cockpit state for a loaded run
   const initializeRunCockpit = useCallback((run: ReviewRun) => {
     const saved = loadRunState(run.id);
@@ -552,6 +572,7 @@ export const App: React.FC = () => {
           initializeRunCockpit(updatedRun);
         }
         void refreshRuns();
+        void refreshAiBudgetStatus();
         if (fromStream) {
           notify(
             'success',
@@ -564,6 +585,7 @@ export const App: React.FC = () => {
       } else if (updatedRun.status === 'paused-rate-limit') {
         setDismissedRunningOverlay(false);
         void refreshRuns();
+        void refreshAiBudgetStatus();
         if (fromStream) {
           notify(
             'info',
@@ -578,7 +600,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [initializeRunCockpit, notify, refreshRuns]
+    [initializeRunCockpit, notify, refreshAiBudgetStatus, refreshRuns]
   );
 
   // Deduplicated full-run fetcher for lightweight SSE `run-updated` notifications
@@ -703,10 +725,11 @@ export const App: React.FC = () => {
 
     setEngineOffline(false);
     setEngineConnected(true);
-    // Fire runs + health in parallel immediately after sub-1ms ping!
+    // Fire runs + health + AI budget status in parallel immediately after sub-1ms ping!
     void loadHealthBackground();
     void refreshRuns();
-  }, [loadHealthBackground, refreshRuns]);
+    void refreshAiBudgetStatus();
+  }, [loadHealthBackground, refreshAiBudgetStatus, refreshRuns]);
 
   useEffect(() => {
     void bootEngine();
@@ -834,6 +857,7 @@ export const App: React.FC = () => {
       void codePeekLazy.preload().catch(() => {});
       void shortcutsHelpLazy.preload().catch(() => {});
       void interactiveTourLazy.preload().catch(() => {});
+      void aiBudgetLazy.preload().catch(() => {});
       void apiClient.getArchifyBundle(activeRunId).catch(() => {});
       void apiClient.generateTestPlan(activeRunId).catch(() => {});
       void apiClient.getMcpConfig().catch(() => {});
@@ -2071,24 +2095,38 @@ export const App: React.FC = () => {
             ...prev,
             summary: res.summary,
             units: nextUnits,
-            findings: res.findings
+            findings: res.findings,
+            ...(res.runAiUsage ? { aiUsage: res.runAiUsage } : {})
           };
         });
+        void refreshAiBudgetStatus();
 
-        if (res.addedFindings.length > 0) {
+        const usageTag = res.aiUsage
+          ? res.aiUsage.cachedUnits > 0 && res.aiUsage.inputTokens + res.aiUsage.outputTokens === 0
+            ? ' · Cache Hit (0 tok)'
+            : ` · ${formatCompactTokens(res.aiUsage.inputTokens + res.aiUsage.outputTokens)} tok (${formatUsd(res.aiUsage.costUsd)})`
+          : '';
+
+        if (res.aiUsage?.budgetNotice) {
+          notify(
+            'info',
+            `Soi AI dừng do Hạn mức trên ${targetUnit?.name ?? 'Unit'}`,
+            res.aiUsage.budgetNotice
+          );
+        } else if (res.addedFindings.length > 0) {
           const firstAdded = res.addedFindings[0];
           setSelectedFilePath(firstAdded.filePath);
           setFocusedFindingId(firstAdded.id);
           notify(
             'success',
             `Soi AI hoàn tất trên ${targetUnit?.name ?? 'Unit'}`,
-            `Phát hiện thêm ${res.addedFindings.length} vấn đề mới.`
+            `Phát hiện thêm ${res.addedFindings.length} vấn đề mới${usageTag}.`
           );
         } else {
           notify(
             'info',
             `Soi AI hoàn tất trên ${targetUnit?.name ?? 'Unit'}`,
-            'Không phát hiện thêm vấn đề logic hay bảo mật mới.'
+            `Không phát hiện thêm vấn đề logic hay bảo mật mới${usageTag}.`
           );
         }
       } catch (err) {
@@ -2101,7 +2139,7 @@ export const App: React.FC = () => {
         setAiReviewingUnitId(null);
       }
     },
-    [activeRun, aiReviewingUnitId, notify]
+    [activeRun, aiReviewingUnitId, notify, refreshAiBudgetStatus]
   );
 
   // Unified Single-Request Bulk Triage with 6-Second Undo Toast
@@ -2920,6 +2958,7 @@ export const App: React.FC = () => {
       if (e.key === 'Escape') {
         if (tourOpen) handleCloseTour(false);
         else if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
+        else if (aiBudgetOpen) setAiBudgetOpen(false);
         else if (shortcutsHelpOpen) setShortcutsHelpOpen(false);
         else if (commandState.open) setCommandState((prev) => ({ ...prev, open: false }));
         else if (verificationOpen) setVerificationOpen(false);
@@ -2948,7 +2987,8 @@ export const App: React.FC = () => {
         !exportModal.open &&
         !codePeek.open &&
         !briefingOpen &&
-        !verificationOpen
+        !verificationOpen &&
+        !aiBudgetOpen
       ) {
         e.preventDefault();
         if (shortcutsHelpOpen) {
@@ -2966,6 +3006,7 @@ export const App: React.FC = () => {
         codePeek.open ||
         briefingOpen ||
         verificationOpen ||
+        aiBudgetOpen ||
         shortcutsHelpOpen ||
         !activeRun
       ) {
@@ -3074,6 +3115,7 @@ export const App: React.FC = () => {
   }, [
     activeRun,
     activeFileFindings,
+    aiBudgetOpen,
     briefingOpen,
     codePeek.open,
     commandState.open,
@@ -3145,6 +3187,8 @@ export const App: React.FC = () => {
         editors={editors}
         selectedEditor={selectedEditor}
         onSelectEditor={handleSelectEditor}
+        aiBudgetStatus={aiBudgetStatus}
+        onOpenAiBudget={() => setAiBudgetOpen(true)}
       />
 
       {/* Main Content Stage: Launchpad | Scan Progress | 3-Pane Cockpit */}
@@ -3192,6 +3236,8 @@ export const App: React.FC = () => {
           onStartTour={() => handleStartTour(0)}
           onOpenGuideHub={() => handleOpenGuideHub('quickstart')}
           onDismissOnboarding={handleDismissOnboarding}
+          aiBudgetStatus={aiBudgetStatus}
+          onOpenAiBudget={() => setAiBudgetOpen(true)}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -3218,6 +3264,8 @@ export const App: React.FC = () => {
             externalBlastCount={externalBlastCount}
             circularCount={circularCount}
             brokenSelectorCount={brokenSelectorCount}
+            usdToVndRate={aiBudgetStatus?.settings.usdToVndRate}
+            onOpenAiBudget={() => setAiBudgetOpen(true)}
           />
 
           {/* 3-Pane Resizable Review Cockpit */}
@@ -3263,6 +3311,7 @@ export const App: React.FC = () => {
 
             {/* Center Pane: Triplet File Tabs + Unified/Split Diff + Inline Finding Cards */}
             <DiffWorkspace
+              runId={activeRun.id}
               repoPath={activeRun.repoPath}
               unit={effectiveSelectedUnit}
               selectedFilePath={effectiveFilePath}
@@ -3310,6 +3359,7 @@ export const App: React.FC = () => {
               onUndoLocalPatch={handleUndoLocalPatch}
               onOpenInEditor={handleOpenInEditor}
               editorLabel={editorLabel}
+              onOpenAiBudget={() => setAiBudgetOpen(true)}
             />
 
             {/* Right Pane: Drag-Resizable Collapsible Contextual Inspector */}
@@ -3423,6 +3473,7 @@ export const App: React.FC = () => {
               setRuleStudioDraft({});
               setRuleStudioOpen(true);
             }}
+            onOpenAiBudget={() => setAiBudgetOpen(true)}
             onOpenExport={handleOpenExport}
             onToggleTheme={handleToggleTheme}
             onToggleSidebar={handleToggleSidebar}
@@ -3487,6 +3538,16 @@ export const App: React.FC = () => {
               setRuleStudioDraft({});
               setRuleStudioOpen(true);
             }}
+          />
+        )}
+
+        {aiBudgetOpen && (
+          <AiBudgetModal
+            open={aiBudgetOpen}
+            initialStatus={aiBudgetStatus}
+            onClose={() => setAiBudgetOpen(false)}
+            onStatusChange={setAiBudgetStatus}
+            onNotify={notify}
           />
         )}
 

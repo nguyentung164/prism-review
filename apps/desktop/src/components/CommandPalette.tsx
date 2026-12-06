@@ -24,6 +24,7 @@ import {
   Send,
   Sparkles,
   Sun,
+  Wallet,
   Wand2
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
@@ -57,6 +58,7 @@ interface CommandPaletteProps {
   onOpenShortcutsHelp: () => void;
   onStartTour?: () => void;
   onOpenRuleStudio: () => void;
+  onOpenAiBudget?: () => void;
   onOpenExport: (tab: 'github' | 'prompt') => void;
   onToggleTheme: () => void;
   onToggleSidebar: () => void;
@@ -106,6 +108,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenShortcutsHelp,
   onStartTour,
   onOpenRuleStudio,
+  onOpenAiBudget,
   onOpenExport,
   onToggleTheme,
   onToggleSidebar,
@@ -181,6 +184,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
         run: onOpenRuleStudio
       },
+      ...(onOpenAiBudget
+        ? [
+            {
+              id: 'act-ai-budget',
+              group: 'Hành động nhanh',
+              label: 'Quản lý Hạn mức & Chi phí AI (Token · USD/VNĐ · Cache)',
+              hint: 'Quota AI',
+              icon: <Wallet className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
+              run: onOpenAiBudget
+            }
+          ]
+        : []),
       {
         id: 'act-help',
         group: 'Hành động nhanh',
@@ -447,7 +462,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onAcceptAllAstHigh,
     onOpenBriefing,
     onOpenShortcutsHelp,
+    onStartTour,
     onOpenRuleStudio,
+    onOpenAiBudget,
     onOpenExport,
     onToggleTheme,
     onToggleSidebar,

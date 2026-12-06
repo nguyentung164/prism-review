@@ -5,9 +5,11 @@ import {
   RateLimitError,
   extractJsonFromText,
   isRateLimitText,
+  type AiCallUsageMetrics,
   type AiStructuredCallOptions,
   type AiStructuredCallResult
 } from './provider.js';
+import { estimateTokensFromText } from './pricing.js';
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 
@@ -18,6 +20,22 @@ interface ClaudeJsonEnvelope {
   result?: unknown;
   structured_output?: unknown;
   error?: string;
+  total_cost_usd?: number;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
+  modelUsage?: Record<
+    string,
+    {
+      inputTokens?: number;
+      outputTokens?: number;
+      cacheReadInputTokens?: number;
+      costUSD?: number;
+    }
+  >;
 }
 
 export async function runClaudeStructured<T>(
@@ -30,6 +48,7 @@ export async function runClaudeStructured<T>(
     throw new Error('Claude CLI call aborted before start');
   }
 
+  const lean = opts.leanCliFlags !== false;
   const args = [
     '-p',
     '--output-format',
@@ -39,6 +58,17 @@ export async function runClaudeStructured<T>(
     '--no-session-persistence',
     '--permission-prompts',
     'none',
+    ...(lean
+      ? [
+          '--tools',
+          '',
+          '--strict-mcp-config',
+          '--disable-slash-commands',
+          '--setting-sources',
+          ''
+        ]
+      : []),
+    ...(opts.effort ? ['--effort', opts.effort] : []),
     '--system-prompt',
     opts.systemPrompt,
     ...(opts.model ? ['--model', opts.model] : [])
@@ -174,6 +204,7 @@ export async function runClaudeStructured<T>(
   }
 
   let data: T;
+  let usage: AiCallUsageMetrics | null = null;
   if (parsedEnvelope && typeof parsedEnvelope === 'object' && !Array.isArray(parsedEnvelope)) {
     const env = parsedEnvelope as ClaudeJsonEnvelope;
     if (env.is_error === true) {
@@ -190,6 +221,22 @@ export async function runClaudeStructured<T>(
       });
     }
 
+    if (env.usage && (typeof env.usage.input_tokens === 'number' || typeof env.usage.output_tokens === 'number')) {
+      const modelKeys = env.modelUsage ? Object.keys(env.modelUsage) : [];
+      usage = {
+        inputTokens:
+          Math.max(0, Number(env.usage.input_tokens ?? 0)) +
+          Math.max(0, Number(env.usage.cache_creation_input_tokens ?? 0)),
+        outputTokens: Math.max(0, Number(env.usage.output_tokens ?? 0)),
+        cacheReadTokens: Math.max(0, Number(env.usage.cache_read_input_tokens ?? 0)),
+        ...(typeof env.total_cost_usd === 'number' && Number.isFinite(env.total_cost_usd)
+          ? { costUsd: env.total_cost_usd }
+          : {}),
+        model: opts.model || modelKeys[0] || 'claude-sonnet',
+        estimatedOnly: false
+      };
+    }
+
     if (env.structured_output !== undefined && env.structured_output !== null) {
       data = env.structured_output as T;
     } else if (typeof env.result === 'string') {
@@ -203,10 +250,21 @@ export async function runClaudeStructured<T>(
     data = parsedEnvelope as T;
   }
 
+  if (!usage) {
+    usage = {
+      inputTokens: estimateTokensFromText(opts.systemPrompt) + estimateTokensFromText(opts.userPrompt),
+      outputTokens: estimateTokensFromText(stdout),
+      cacheReadTokens: 0,
+      model: opts.model || 'claude-sonnet',
+      estimatedOnly: true
+    };
+  }
+
   return {
     data,
     rawText: stdout,
     durationMs: Date.now() - startedAt,
-    provider: 'claude-cli'
+    provider: 'claude-cli',
+    usage
   };
 }

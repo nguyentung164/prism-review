@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import {
   DEFAULT_ENGINE_PORT,
+  type AiBudgetSettings,
+  type AiEstimateRequest,
   type ApplyLocalFixRequest,
   type ApplyLocalFixResponse,
   type ApplySelfHealingRequest,
@@ -37,7 +39,9 @@ import {
   type UnitAiReviewRequest,
   type VisualRegressionRequest
 } from '@prism/shared';
+import { estimateUnitsAiCost } from './ai/batch-reviewer.js';
 import { generateFixPrompt } from './ai/fix-prompt.js';
+import { estimateQuickAiCost } from './ai/pricing.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
 import {
   buildArchifyBundle,
@@ -70,7 +74,11 @@ import {
   type SuppressionInput
 } from './rules/loader.js';
 import { applyFindingFixToLocalFile, undoLocalPatch } from './rules/local-patch.js';
-import { discoverRepoInstructions, importRepoRules } from './rules/repo-guidelines.js';
+import {
+  discoverRepoInstructions,
+  importRepoRules,
+  readCombinedRepoGuidelines
+} from './rules/repo-guidelines.js';
 import { getDb, type PrismDatabase } from './storage/db.js';
 import { runPrRuntimeVerification } from './testing/playwright-runner.js';
 import { generatePrTestPlan } from './testing/pr-test-planner.js';
@@ -608,6 +616,171 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
       if (method === 'GET' && pathname === '/api/editors') {
         const editors = await detectInstalledEditors();
         await replyJson(200, editors);
+        return;
+      }
+
+      // ── GET /api/ai/budget ─────────────────────────────────────────────
+      if (method === 'GET' && pathname === '/api/ai/budget') {
+        const status = db.getAiBudgetStatus();
+        await replyJson(200, status);
+        return;
+      }
+
+      // ── PUT /api/ai/budget ─────────────────────────────────────────────
+      if (method === 'PUT' && pathname === '/api/ai/budget') {
+        let body: Partial<AiBudgetSettings>;
+        try {
+          body = await readJsonBody<Partial<AiBudgetSettings>>(req);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        db.saveAiBudgetSettings(body);
+        const status = db.getAiBudgetStatus();
+        await replyJson(200, status);
+        return;
+      }
+
+      // ── POST /api/ai/budget/reset ──────────────────────────────────────
+      if (method === 'POST' && pathname === '/api/ai/budget/reset') {
+        let body: { scope?: 'month' | 'all' } = {};
+        try {
+          body = await readJsonBody<{ scope?: 'month' | 'all' }>(req);
+        } catch {
+          body = {};
+        }
+        const scope = body?.scope === 'all' ? 'all' : 'month';
+        const deletedRows = db.resetAiUsageLogs(scope);
+        const status = db.getAiBudgetStatus();
+        await replyJson(200, { deletedRows, status });
+        return;
+      }
+
+      // ── POST /api/ai/cache/clear ───────────────────────────────────────
+      if (method === 'POST' && pathname === '/api/ai/cache/clear') {
+        const clearedEntries = db.clearAiUnitCache();
+        const status = db.getAiBudgetStatus();
+        await replyJson(200, { clearedEntries, status });
+        return;
+      }
+
+      // ── POST /api/ai/estimate ──────────────────────────────────────────
+      if (method === 'POST' && pathname === '/api/ai/estimate') {
+        let body: Partial<AiEstimateRequest>;
+        try {
+          body = await readJsonBody<Partial<AiEstimateRequest>>(req);
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        const provider: ReviewProvider =
+          body.provider === 'claude-cli' ||
+          body.provider === 'codex-cli' ||
+          body.provider === 'both' ||
+          body.provider === 'ast-only'
+            ? body.provider
+            : 'ast-only';
+
+        // Case 1: Exact estimation for a single unit ("Soi AI" popover)
+        if (body.mode === 'unit' && body.runId && body.unitId) {
+          const run = db.getRun(body.runId);
+          if (!run) {
+            await replyError(404, `Run ${body.runId} not found`);
+            return;
+          }
+          const unit = run.units.find((u) => u.id === body.unitId);
+          if (!unit) {
+            await replyError(404, `Unit ${body.unitId} not found in run ${body.runId}`);
+            return;
+          }
+          const rules = loadEffectiveRules(run.repoPath);
+          const dna = db.getRepoDNA(run.repoPath);
+          const repoGuidelines = await readCombinedRepoGuidelines(run.repoPath, 3500).catch(
+            () => ''
+          );
+          const estimate = estimateUnitsAiCost({
+            units: [unit],
+            provider,
+            db,
+            rules,
+            dna,
+            repoGuidelines: repoGuidelines || undefined,
+            claudeModel: body.claudeModel ?? run.claudeModel,
+            codexModel: body.codexModel ?? run.codexModel,
+            smartScope: false
+          });
+          await replyJson(200, estimate);
+          return;
+        }
+
+        // Case 2: Exact estimation for an existing runId (or cached demo run)
+        if (body.runId) {
+          const run = db.getRun(body.runId);
+          if (run && run.units.length > 0) {
+            const rules = loadEffectiveRules(run.repoPath);
+            const dna = db.getRepoDNA(run.repoPath);
+            const repoGuidelines = await readCombinedRepoGuidelines(run.repoPath, 3500).catch(
+              () => ''
+            );
+            const estimate = estimateUnitsAiCost({
+              units: run.units,
+              provider,
+              db,
+              rules,
+              dna,
+              repoGuidelines: repoGuidelines || undefined,
+              claudeModel: body.claudeModel ?? run.claudeModel,
+              codexModel: body.codexModel ?? run.codexModel,
+              smartScope: body.smartScope ?? true
+            });
+            await replyJson(200, estimate);
+            return;
+          }
+        }
+
+        // Case 3: Demo mode — reuse latest persisted demo run units for exact cache-aware estimate when available
+        if (body.mode === 'demo') {
+          const runs = db.listRuns();
+          const demoMeta = runs.find(
+            (r) =>
+              r.repoName.toLowerCase().includes('prism-demo') ||
+              r.repoPath.toLowerCase().includes('prism-demo')
+          );
+          if (demoMeta) {
+            const demoRun = db.getRun(demoMeta.id);
+            if (demoRun && demoRun.units.length > 0) {
+              const rules = loadEffectiveRules(demoRun.repoPath);
+              const dna = db.getRepoDNA(demoRun.repoPath);
+              const repoGuidelines = await readCombinedRepoGuidelines(demoRun.repoPath, 3500).catch(
+                () => ''
+              );
+              const estimate = estimateUnitsAiCost({
+                units: demoRun.units,
+                provider,
+                db,
+                rules,
+                dna,
+                repoGuidelines: repoGuidelines || undefined,
+                claudeModel: body.claudeModel,
+                codexModel: body.codexModel,
+                smartScope: body.smartScope ?? true
+              });
+              await replyJson(200, estimate);
+              return;
+            }
+          }
+        }
+
+        // Case 4: Fast pre-scan heuristic estimate for Launchpad (PR / Branches / Working Tree / Demo)
+        const status = db.getAiBudgetStatus();
+        const quickEstimate = estimateQuickAiCost(
+          {
+            ...body,
+            provider
+          },
+          status
+        );
+        await replyJson(200, quickEstimate);
         return;
       }
 

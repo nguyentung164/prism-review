@@ -517,6 +517,11 @@ export interface BatchCheckpoint {
   status: 'pending' | 'running' | 'completed' | 'paused-rate-limit' | 'failed';
   findingsCount: number;
   durationMs?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  costUsd?: number;
+  cached?: boolean;
   error?: string;
   updatedAt: string;
 }
@@ -577,6 +582,8 @@ export interface ReviewRun {
     carriedOverDismissed: number;
     carriedOverHuman?: number;
   };
+  /** Token usage, USD cost equivalent & cache savings for AI batches in this run */
+  aiUsage?: AiTokenUsage;
   error?: string;
 }
 
@@ -600,6 +607,7 @@ export interface ScanProgressEvent {
   completedBatches?: number;
   totalBatches?: number;
   findingsSoFar?: number;
+  aiUsage?: AiTokenUsage;
   timestamp: string;
 }
 
@@ -732,6 +740,10 @@ export interface UnitAiReviewResponse {
   addedFindings: Finding[];
   findings: Finding[];
   summary: ReviewRunSummary;
+  /** Token usage & USD cost of this specific unit deep-dive call */
+  aiUsage?: AiTokenUsage;
+  /** Cumulative AI usage across the entire review run */
+  runAiUsage?: AiTokenUsage;
 }
 
 // ----------------------------------------------------------------------------
@@ -1299,4 +1311,169 @@ export interface VisualRegressionReport {
     regressionAlerts: number;
     maxDiffPercent: number;
   };
+}
+
+// ----------------------------------------------------------------------------
+// AI Token Usage, Cost Estimation & Account Quota / Budget Management
+// ----------------------------------------------------------------------------
+
+export type AiAccountBillingMode = 'subscription' | 'api';
+export type AiBudgetLimitAction = 'warn' | 'fallback-ast' | 'block';
+
+export interface AiProviderUsageBreakdown {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  costUsd: number;
+  batches: number;
+}
+
+export interface AiTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  savedInputTokens: number;
+  costUsd: number;
+  savedCostUsd: number;
+  totalBatches: number;
+  liveBatches: number;
+  cachedUnits: number;
+  estimatedOnly?: boolean;
+  budgetNotice?: string;
+  byProvider: {
+    claude: AiProviderUsageBreakdown;
+    codex: AiProviderUsageBreakdown;
+  };
+}
+
+export interface AiAccountQuotaConfig {
+  billingMode: AiAccountBillingMode;
+  planLabel: string;
+  inputPricePer1M: number;
+  outputPricePer1M: number;
+  monthlyLimitUsd: number; // 0 = unlimited
+  dailyTokenLimit: number; // 0 = unlimited
+}
+
+export interface AiOptimizationSettings {
+  leanCliFlags: boolean;
+  unitDiffCache: boolean;
+  stripSemanticNoise: boolean;
+  tieredEffort: boolean;
+}
+
+export interface AiBudgetSettings {
+  monthlyLimitUsd: number; // 0 = unlimited
+  dailyTokenLimit: number; // 0 = unlimited
+  maxPerRunUsd: number; // 0 = unlimited
+  usdToVndRate: number;
+  onLimitAction: AiBudgetLimitAction;
+  optimizations: AiOptimizationSettings;
+  accounts: {
+    claude: AiAccountQuotaConfig;
+    codex: AiAccountQuotaConfig;
+  };
+  updatedAt: string;
+}
+
+export interface AiUsageLogEntry {
+  id: string;
+  runId: string;
+  batchId: string;
+  repoName: string;
+  provider: 'claude-cli' | 'codex-cli';
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  savedInputTokens: number;
+  costUsd: number;
+  savedCostUsd: number;
+  cached: boolean;
+  createdAt: string;
+}
+
+export interface AiBudgetAlert {
+  level: 'ok' | 'warning' | 'exceeded';
+  scope: 'monthly' | 'daily' | 'claude' | 'codex';
+  message: string;
+  percent: number;
+}
+
+export interface AiBudgetStatusResponse {
+  settings: AiBudgetSettings;
+  period: {
+    monthKey: string;
+    dayKey: string;
+  };
+  monthUsage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    costUsd: number;
+    savedTokens: number;
+    savedCostUsd: number;
+    runsCount: number;
+    batchesCount: number;
+    cacheHits: number;
+    claudeCostUsd: number;
+    claudeTokens: number;
+    codexCostUsd: number;
+    codexTokens: number;
+  };
+  todayUsage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    costUsd: number;
+    savedTokens: number;
+    savedCostUsd: number;
+    batchesCount: number;
+    cacheHits: number;
+    claudeTokens: number;
+    codexTokens: number;
+  };
+  cacheStats: {
+    cachedEntries: number;
+    totalSavedTokens: number;
+    totalSavedCostUsd: number;
+  };
+  alerts: AiBudgetAlert[];
+  recentLogs: AiUsageLogEntry[];
+}
+
+export interface AiEstimateRequest {
+  provider: ReviewProvider;
+  mode?: 'demo' | 'pr' | 'branches' | 'working-tree' | 'unit';
+  repoPath?: string;
+  runId?: string;
+  unitId?: string;
+  changedFiles?: number;
+  additions?: number;
+  deletions?: number;
+  claudeModel?: string;
+  codexModel?: string;
+  smartScope?: boolean;
+}
+
+export interface AiEstimateResponse {
+  provider: ReviewProvider;
+  estimatedBatches: number;
+  scopedUnits: number;
+  cachedUnits: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  costVnd: number;
+  unoptimizedInputTokens: number;
+  savedTokens: number;
+  savedCostUsd: number;
+  savingsPercent: number;
+  exceedsPerRunLimit: boolean;
+  exceedsDailyLimit: boolean;
+  exceedsMonthlyLimit: boolean;
+  wouldBlock: boolean;
+  warningMessage?: string;
+  note: string;
 }

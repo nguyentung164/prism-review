@@ -42,6 +42,7 @@ import {
   deduplicateFindings,
   runAiBatches
 } from './ai/batch-reviewer.js';
+import { mergeAiUsage } from './ai/pricing.js';
 import {
   fetchGitHubPrComments,
   fetchPrDiff,
@@ -482,6 +483,7 @@ export class ReviewPipelineManager extends EventEmitter {
     const aiResult = await runAiBatches({
       runId,
       repoPath: run.repoPath,
+      repoName: run.repoName,
       units: [unit],
       batches,
       rules,
@@ -517,11 +519,13 @@ export class ReviewPipelineManager extends EventEmitter {
       run.consistencyMetrics
     );
 
+    const mergedRunAiUsage = mergeAiUsage(run.aiUsage, aiResult.usage);
     const updatedRun: ReviewRun = {
       ...run,
       findings: mergedFindings,
       summary: updatedSummary,
-      checkpoints: [...run.checkpoints, ...aiResult.checkpoints]
+      checkpoints: [...run.checkpoints, ...aiResult.checkpoints],
+      aiUsage: mergedRunAiUsage
     };
     updatedRun.architectureGraph = buildArchitectureGraphSafe(updatedRun);
 
@@ -532,7 +536,9 @@ export class ReviewPipelineManager extends EventEmitter {
       unitId,
       addedFindings,
       findings: mergedFindings,
-      summary: updatedSummary
+      summary: updatedSummary,
+      aiUsage: aiResult.usage,
+      runAiUsage: mergedRunAiUsage
     };
   }
 
@@ -1040,6 +1046,7 @@ export class ReviewPipelineManager extends EventEmitter {
         const aiResult = await runAiBatches({
           runId,
           repoPath,
+          repoName: run.repoName,
           units,
           rules,
           dna,
@@ -1066,6 +1073,7 @@ export class ReviewPipelineManager extends EventEmitter {
               completedBatches: info.completedBatches,
               totalBatches: info.totalBatches,
               findingsSoFar: info.findingsSoFar,
+              aiUsage: info.aiUsage,
               timestamp: new Date().toISOString()
             });
           }
@@ -1073,6 +1081,7 @@ export class ReviewPipelineManager extends EventEmitter {
 
         checkCancelled();
         run.checkpoints = aiResult.checkpoints;
+        run.aiUsage = mergeAiUsage(req.resumeRunId ? run.aiUsage : undefined, aiResult.usage);
 
         // ── Stage 8: Verifying & Merging ───────────────────────────────────
         this.emitProgress({
@@ -1082,6 +1091,7 @@ export class ReviewPipelineManager extends EventEmitter {
           message: 'Verifying AI findings, filtering suppressions & computing health score...',
           findingsSoFar:
             deterministicRawFindings.length + priorAiFindings.length + aiResult.findings.length,
+          aiUsage: run.aiUsage,
           timestamp: new Date().toISOString()
         });
 
@@ -1129,6 +1139,7 @@ export class ReviewPipelineManager extends EventEmitter {
             completedBatches: aiResult.checkpoints.filter((c) => c.status === 'completed').length,
             totalBatches: aiResult.checkpoints.length,
             findingsSoFar: finalFindings.length,
+            aiUsage: run.aiUsage,
             timestamp: new Date().toISOString()
           });
           this.emitRunUpdated(persistedPaused);
@@ -1157,6 +1168,7 @@ export class ReviewPipelineManager extends EventEmitter {
         percent: 100,
         message: `Review complete — Health Score ${run.summary.healthScore}/100 (${finalFindings.length} findings across ${run.summary.logicalUnits} reviewable units)`,
         findingsSoFar: finalFindings.length,
+        aiUsage: run.aiUsage,
         timestamp: new Date().toISOString()
       });
       this.emitRunUpdated(persistedDone);

@@ -8,11 +8,21 @@ import {
   RateLimitError,
   extractJsonFromText,
   isRateLimitText,
+  type AiCallUsageMetrics,
   type AiStructuredCallOptions,
   type AiStructuredCallResult
 } from './provider.js';
+import { estimateTokensFromText } from './pricing.js';
 
 const DEFAULT_TIMEOUT_MS = 180_000;
+
+function parseCodexTokensFromLog(text: string): number | null {
+  if (!text) return null;
+  const m = text.match(/tokens\s+used[:\s]+([\d,]+)/i);
+  if (!m) return null;
+  const n = Number(m[1].replace(/,/g, ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
 
 function safeUnlink(filePath: string): void {
   try {
@@ -41,11 +51,14 @@ export async function runCodexStructured<T>(
   fs.writeFileSync(schemaPath, JSON.stringify(opts.schema, null, 2), 'utf8');
 
   const cwd = fs.existsSync(opts.repoPath) ? opts.repoPath : process.cwd();
+  const lean = opts.leanCliFlags !== false;
   const args = [
     'exec',
     '--ephemeral',
     '--sandbox',
     'read-only',
+    ...(lean ? ['--ignore-user-config', '--ignore-rules'] : []),
+    ...(opts.effort ? ['-c', `model_reasoning_effort="${opts.effort}"`] : []),
     '-C',
     cwd,
     '--skip-git-repo-check',
@@ -203,11 +216,31 @@ export async function runCodexStructured<T>(
       );
     }
 
+    const estInput = estimateTokensFromText(fullPrompt);
+    const estOutput = estimateTokensFromText(rawText);
+    const reportedTotal = parseCodexTokensFromLog(stderr) ?? parseCodexTokensFromLog(stdout);
+    const usage: AiCallUsageMetrics = reportedTotal
+      ? {
+          inputTokens: Math.max(estInput, reportedTotal - estOutput),
+          outputTokens: Math.max(1, estOutput),
+          cacheReadTokens: 0,
+          model: opts.model || 'codex-default',
+          estimatedOnly: false
+        }
+      : {
+          inputTokens: estInput,
+          outputTokens: estOutput,
+          cacheReadTokens: 0,
+          model: opts.model || 'codex-default',
+          estimatedOnly: true
+        };
+
     return {
       data,
       rawText,
       durationMs: Date.now() - startedAt,
-      provider: 'codex-cli'
+      provider: 'codex-cli',
+      usage
     };
   } finally {
     safeUnlink(schemaPath);

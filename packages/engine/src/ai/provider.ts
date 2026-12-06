@@ -1,4 +1,5 @@
 export type AiCliProvider = 'claude-cli' | 'codex-cli';
+export type AiReasoningEffort = 'low' | 'medium' | 'high';
 
 export interface AiStructuredCallOptions {
   repoPath: string;
@@ -6,8 +7,20 @@ export interface AiStructuredCallOptions {
   userPrompt: string;
   schema: Record<string, unknown>;
   model?: string;
+  effort?: AiReasoningEffort;
+  /** Disable default CLI tools, MCP servers, slash commands & user settings to save 10K-25K tokens/call (default true) */
+  leanCliFlags?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
+}
+
+export interface AiCallUsageMetrics {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  costUsd?: number;
+  model?: string;
+  estimatedOnly?: boolean;
 }
 
 export interface AiStructuredCallResult<T> {
@@ -15,6 +28,7 @@ export interface AiStructuredCallResult<T> {
   rawText: string;
   durationMs: number;
   provider: AiCliProvider;
+  usage: AiCallUsageMetrics;
 }
 
 export class RateLimitError extends Error {

@@ -13,6 +13,7 @@ import {
   ChevronRight,
   ChevronUp,
   Code2,
+  Coins,
   Columns2,
   Copy,
   Dna,
@@ -37,12 +38,14 @@ import {
   Sparkles,
   Trash2,
   User,
+  Wallet,
   Wand2,
   WrapText,
   X,
   XCircle
 } from 'lucide-react';
 import type {
+  AiEstimateResponse,
   AngularUnit,
   AppliedLocalPatchSummary,
   CreateManualFindingRequest,
@@ -57,13 +60,16 @@ import type {
   ReviewProvider,
   SuppressionScope
 } from '@prism/shared';
-import { openExternalUrl } from '../api/client';
+import { apiClient, openExternalUrl } from '../api/client';
 import { detectLanguage, tokenizeLine, type SyntaxToken } from '../utils/syntax';
 import {
   buildImportSuggestion,
   CATEGORY_LABEL,
   fileBasename,
+  formatCompactTokens,
   formatRelativeTime,
+  formatUsd,
+  formatVnd,
   matchesFilterTab,
   parseInlineMarkdown,
   RISK_META,
@@ -274,6 +280,7 @@ function isRecordEmpty(rec: Record<string, boolean>): boolean {
 // ============================================================================
 
 export interface DiffWorkspaceProps {
+  runId?: string;
   repoPath: string;
   unit: AngularUnit | null;
   selectedFilePath: string | null;
@@ -333,10 +340,12 @@ export interface DiffWorkspaceProps {
   onUndoLocalPatch?: (patchId: string, findingId: string) => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
+  onOpenAiBudget?: () => void;
 }
 
 export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
   ({
+    runId,
     repoPath,
     unit,
     selectedFilePath,
@@ -383,7 +392,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     onApplyLocalFix,
     onUndoLocalPatch,
     onOpenInEditor,
-    editorLabel
+    editorLabel,
+    onOpenAiBudget
   }) => {
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const aiPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -397,6 +407,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     const [editorMenuOpen, setEditorMenuOpen] = useState(false);
     const [aiPopoverOpen, setAiPopoverOpen] = useState(false);
     const [aiCustomFocus, setAiCustomFocus] = useState('');
+    const [unitAiEstimates, setUnitAiEstimates] = useState<
+      Partial<Record<'claude-cli' | 'codex-cli' | 'both', AiEstimateResponse>>
+    >({});
+    const [loadingUnitEstimate, setLoadingUnitEstimate] = useState(false);
     const [riskPopoverOpen, setRiskPopoverOpen] = useState(false);
     const [expandedCleanHunks, setExpandedCleanHunks] = useState<Record<string, boolean>>({});
     const [expandedCleanRanges, setExpandedCleanRanges] = useState<Record<string, boolean>>({});
@@ -440,6 +454,42 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       window.addEventListener('mousedown', onDocClick);
       return () => window.removeEventListener('mousedown', onDocClick);
     }, [aiPopoverOpen, editorMenuOpen]);
+
+    // Fetch exact per-unit AI token & USD cost estimates when the "Soi AI" popover opens
+    useEffect(() => {
+      if (!aiPopoverOpen || !runId || !unit?.id) return;
+      let cancelled = false;
+      setLoadingUnitEstimate(true);
+      const providers = ['claude-cli', 'codex-cli', 'both'] as const;
+      void Promise.all(
+        providers.map((p) =>
+          apiClient
+            .estimateAiCost({
+              mode: 'unit',
+              runId,
+              unitId: unit.id,
+              provider: p,
+              smartScope: false
+            })
+            .then((res) => [p, res] as const)
+            .catch(() => [p, null] as const)
+        )
+      )
+        .then((entries) => {
+          if (cancelled) return;
+          const next: Partial<Record<'claude-cli' | 'codex-cli' | 'both', AiEstimateResponse>> = {};
+          for (const [p, res] of entries) {
+            if (res) next[p] = res;
+          }
+          setUnitAiEstimates(next);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingUnitEstimate(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [aiPopoverOpen, runId, unit?.id]);
 
     const hasActiveUnit = Boolean(unit && unit.files.length > 0);
 
@@ -1164,11 +1214,16 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 </button>
 
                 {aiPopoverOpen && (
-                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-8 z-40 w-72 rounded-xl p-2">
-                    <div className="px-1.5 pb-1.5">
-                      <label className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                        Trọng tâm cần AI soi (tùy chọn)
-                      </label>
+                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-8 z-40 w-80 rounded-xl p-2.5">
+                    <div className="px-1 pb-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                          Trọng tâm cần AI soi (tùy chọn)
+                        </label>
+                        {loadingUnitEstimate && (
+                          <Loader2 className="h-3 w-3 animate-spin text-violet-600 dark:text-violet-300" />
+                        )}
+                      </div>
                       <input
                         autoFocus
                         type="text"
@@ -1188,7 +1243,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       />
                     </div>
 
-                    <div className="pt-1">
+                    <div className="flex flex-col gap-1 pt-0.5">
                       {(
                         [
                           ['claude-cli', 'Claude Sub', claudeInstalled],
@@ -1197,37 +1252,103 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         ] as const
                       ).map(([id, label, ready]) => {
                         const isPreferred = preferredAiProvider === id;
+                        const est = unitAiEstimates[id];
+                        const isCacheHit = Boolean(
+                          est &&
+                            est.cachedUnits > 0 &&
+                            est.estimatedBatches === 0 &&
+                            aiCustomFocus.trim().length === 0
+                        );
                         return (
                           <button
                             key={id}
                             type="button"
                             disabled={!ready}
-                            title={!ready ? 'Chưa cài CLI trên máy' : `Chạy ${label} trên ${unit.name}`}
+                            title={
+                              !ready
+                                ? 'Chưa cài CLI trên máy'
+                                : est
+                                  ? `${label}: ~${formatCompactTokens(est.totalTokens)} tok (${formatUsd(est.costUsd)} ≈ ${formatVnd(est.costVnd)})${est.warningMessage ? ` · ${est.warningMessage}` : ''}`
+                                  : `Chạy ${label} trên ${unit.name}`
+                            }
                             onClick={() => {
                               if (!ready) return;
                               triggerUnitAiReview(id);
                             }}
-                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
                               ready
                                 ? isPreferred
                                   ? 'bg-violet-500/14 font-semibold text-violet-700 hover:bg-violet-500/22 dark:text-violet-300'
-                                  : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                                  : 'bg-[var(--bg-canvas)]/55 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                                 : 'cursor-not-allowed text-[var(--text-muted)] opacity-50'
                             }`}
                           >
-                            <span>{label}</span>
+                            <div className="min-w-0">
+                              <div className="truncate">{label}</div>
+                              {est && ready && (
+                                <div className="mt-0.5 flex items-center gap-1 font-mono text-[10px] font-normal tabular-nums text-[var(--text-muted)]">
+                                  {isCacheHit ? (
+                                    <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                                      ✓ Cache Hit · 0 tok · $0.00
+                                    </span>
+                                  ) : (
+                                    <>
+                                      <span>~{formatCompactTokens(est.totalTokens)} tok</span>
+                                      <span>·</span>
+                                      <span
+                                        className={
+                                          est.wouldBlock || est.exceedsMonthlyLimit
+                                            ? 'font-semibold text-rose-700 dark:text-rose-300'
+                                            : 'text-[var(--text-secondary)]'
+                                        }
+                                      >
+                                        {formatUsd(est.costUsd)}
+                                      </span>
+                                      <span>({formatVnd(est.costVnd)})</span>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
                             {!ready ? (
-                              <span className="rounded bg-amber-500/15 px-1 py-0 text-[9px] text-amber-700 dark:text-amber-300">
+                              <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-700 dark:text-amber-300">
                                 Chưa cài
                               </span>
+                            ) : est?.wouldBlock ? (
+                              <span className="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-rose-700 dark:text-rose-300">
+                                Quá trần
+                              </span>
                             ) : isPreferred ? (
-                              <span className="rounded bg-violet-500/15 px-1.5 py-0 font-mono text-[9px] text-violet-700 dark:text-violet-300">
-                                ↵ Chạy ngay
+                              <span className="shrink-0 rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-violet-700 dark:text-violet-300">
+                                ↵ Chạy
                               </span>
                             ) : null}
                           </button>
                         );
                       })}
+                    </div>
+
+                    {/* Footer: Optimization hint + Direct link to AI Quota Manager */}
+                    <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/65 px-2.5 py-1.5 text-[10px]">
+                      <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
+                        <Coins className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        {unitAiEstimates['claude-cli']?.savingsPercent
+                          ? `Tiết kiệm ~${unitAiEstimates['claude-cli'].savingsPercent}% token`
+                          : 'Tối ưu CLI & Cache bật'}
+                      </span>
+                      {onOpenAiBudget && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAiPopoverOpen(false);
+                            onOpenAiBudget();
+                          }}
+                          className="inline-flex items-center gap-1 font-semibold text-violet-700 transition-colors hover:underline dark:text-violet-300"
+                        >
+                          <Wallet className="h-3 w-3" />
+                          Hạn mức AI
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -2920,6 +3041,7 @@ interface InlineFindingCardProps {
   onUndoLocalPatch?: (patchId: string, findingId: string) => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
+  onOpenAiBudget?: () => void;
 }
 
 const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
@@ -2944,7 +3066,8 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     onApplyLocalFix,
     onUndoLocalPatch,
     onOpenInEditor,
-    editorLabel
+    editorLabel,
+    onOpenAiBudget
   }) => {
     const [editing, setEditing] = useState(false);
     const [draftMsg, setDraftMsg] = useState(finding.editedMessage ?? finding.message);

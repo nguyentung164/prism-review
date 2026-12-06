@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Coins,
   Cpu,
   Dna,
   Eye,
@@ -16,7 +17,7 @@ import {
   XCircle
 } from 'lucide-react';
 import type { ReviewRun, ScanProgressEvent } from '@prism/shared';
-import { PROVIDER_META } from '../utils/format';
+import { formatCompactTokens, formatUsd, PROVIDER_META } from '../utils/format';
 
 interface ScanProgressOverlayProps {
   run: ReviewRun | null;
@@ -110,6 +111,8 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
   const totalFiles = run?.summary.totalFiles ?? 0;
   const noiseCollapsed = run?.summary.noiseFilesCollapsed ?? 0;
   const checkpoints = run?.checkpoints ?? [];
+  const liveAiUsage = progress?.aiUsage ?? run?.aiUsage;
+  const liveAiTokens = (liveAiUsage?.inputTokens ?? 0) + (liveAiUsage?.outputTokens ?? 0);
 
   return (
     <div className="prism-aura relative flex flex-1 items-center justify-center overflow-y-auto p-6">
@@ -207,6 +210,30 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
           />
         </div>
 
+        {/* Live AI Token & Cost Ticker (appears during AI batches) */}
+        {liveAiUsage && (liveAiTokens > 0 || liveAiUsage.cachedUnits > 0 || liveAiUsage.savedInputTokens > 0) && (
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-violet-500/10 px-3.5 py-2 text-[11px]">
+            <div className="flex items-center gap-2 font-mono tabular-nums text-[var(--text-primary)]">
+              <Coins className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+              <span className="font-semibold">{formatCompactTokens(liveAiTokens)} tok</span>
+              <span className="text-[var(--text-muted)]">·</span>
+              <span className="font-semibold text-violet-700 dark:text-violet-300">
+                {formatUsd(liveAiUsage.costUsd)}
+              </span>
+              {liveAiUsage.cachedUnits > 0 && (
+                <span className="rounded-full bg-cyan-500/15 px-1.5 py-0 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
+                  {liveAiUsage.cachedUnits} cache
+                </span>
+              )}
+            </div>
+            {liveAiUsage.savedInputTokens > 0 && (
+              <span className="font-mono text-[10.5px] font-medium tabular-nums text-emerald-700 dark:text-emerald-300">
+                Đã tiết kiệm {formatCompactTokens(liveAiUsage.savedInputTokens)} tok ({formatUsd(liveAiUsage.savedCostUsd)})
+              </span>
+            )}
+          </div>
+        )}
+
         {/* 5-Stage Pipeline Stepper */}
         <div className="mt-5 flex flex-col gap-1.5">
           {PIPELINE_STEPS.map((step, idx) => {
@@ -281,6 +308,11 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                     </div>
                     <div className="font-mono text-[10px] text-[var(--text-muted)]">
                       {cp.provider === 'claude-cli' ? 'Claude' : 'Codex'} · {cp.unitIds.length} units
+                      {cp.cached
+                        ? ' · Cache (0 tok)'
+                        : cp.inputTokens || cp.outputTokens
+                          ? ` · ${formatCompactTokens((cp.inputTokens ?? 0) + (cp.outputTokens ?? 0))} · ${formatUsd(cp.costUsd ?? 0)}`
+                          : ''}
                     </div>
                   </div>
                   <span

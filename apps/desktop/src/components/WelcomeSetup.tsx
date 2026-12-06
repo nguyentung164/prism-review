@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  Coins,
   Copy,
   Cpu,
   Dna,
@@ -21,9 +22,12 @@ import {
   Search,
   Sparkles,
   Trash2,
+  Wallet,
   X
 } from 'lucide-react';
 import type {
+  AiBudgetStatusResponse,
+  AiEstimateResponse,
   EnvironmentStatus,
   InboxPrItem,
   InboxResponse,
@@ -40,7 +44,10 @@ import {
   type RepoInfoResponse
 } from '../api/client';
 import {
+  formatCompactTokens,
   formatRelativeTime,
+  formatUsd,
+  formatVnd,
   healthScoreColor,
   PROVIDER_META
 } from '../utils/format';
@@ -80,6 +87,8 @@ interface WelcomeSetupProps {
   onStartTour?: () => void;
   onOpenGuideHub?: () => void;
   onDismissOnboarding?: () => void;
+  aiBudgetStatus?: AiBudgetStatusResponse | null;
+  onOpenAiBudget?: () => void;
 }
 
 const CLI_SETUP_COMMANDS: Record<
@@ -191,7 +200,9 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   showOnboardingBanner = false,
   onStartTour,
   onOpenGuideHub,
-  onDismissOnboarding
+  onDismissOnboarding,
+  aiBudgetStatus,
+  onOpenAiBudget
 }) => {
   const [pathInput, setPathInput] = useState(repoPath);
   const [selectedPr, setSelectedPr] = useState<PrSummary | null>(null);
@@ -210,10 +221,13 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   const [browseHint, setBrowseHint] = useState<string | null>(null);
   const [setupPopover, setSetupPopover] = useState<'gh' | 'claude' | 'codex' | 'prism-cli' | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [costEstimate, setCostEstimate] = useState<AiEstimateResponse | null>(null);
+  const [loadingEstimate, setLoadingEstimate] = useState(false);
 
   const pathInputRef = useRef<HTMLInputElement | null>(null);
   const setupPopoverRef = useRef<HTMLDivElement | null>(null);
   const inboxReqSeqRef = useRef(0);
+  const estimateSeqRef = useRef(0);
 
   useEffect(() => {
     setPathInput(repoPath);
@@ -407,6 +421,85 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     return workingTree.totalFiles;
   }, [workingTree, workingTreeMode]);
 
+  // Live pre-scan AI token & USD/VND cost estimator (updates whenever provider, target, or budget config changes)
+  useEffect(() => {
+    if (engineOffline) {
+      setCostEstimate(null);
+      return;
+    }
+    const seq = ++estimateSeqRef.current;
+    const timer = window.setTimeout(() => {
+      setLoadingEstimate(true);
+      const req = repoInfo
+        ? sourceTab === 'prs' && selectedPr
+          ? {
+              provider,
+              mode: 'pr' as const,
+              repoPath,
+              changedFiles: selectedPr.changedFiles,
+              additions: selectedPr.additions,
+              deletions: selectedPr.deletions,
+              smartScope: true
+            }
+          : sourceTab === 'working-tree'
+            ? {
+                provider,
+                mode: 'working-tree' as const,
+                repoPath,
+                changedFiles: Math.max(1, workingTreeModeCount),
+                smartScope: true
+              }
+            : {
+                provider,
+                mode: 'branches' as const,
+                repoPath,
+                changedFiles: 18,
+                smartScope: true
+              }
+        : {
+            provider,
+            mode: 'demo' as const,
+            smartScope: true
+          };
+
+      void apiClient
+        .estimateAiCost(req)
+        .then((res) => {
+          if (seq === estimateSeqRef.current) {
+            setCostEstimate(res);
+          }
+        })
+        .catch(() => {
+          if (seq === estimateSeqRef.current) {
+            setCostEstimate(null);
+          }
+        })
+        .finally(() => {
+          if (seq === estimateSeqRef.current) {
+            setLoadingEstimate(false);
+          }
+        });
+    }, 120);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    engineOffline,
+    provider,
+    repoInfo,
+    repoPath,
+    sourceTab,
+    selectedPr,
+    workingTreeModeCount,
+    aiBudgetStatus?.settings.updatedAt
+  ]);
+
+  const budgetAlertLevel = useMemo(() => {
+    if (!aiBudgetStatus) return 'ok';
+    if (aiBudgetStatus.alerts.some((a) => a.level === 'exceeded')) return 'exceeded';
+    if (aiBudgetStatus.alerts.some((a) => a.level === 'warning')) return 'warning';
+    return 'ok';
+  }, [aiBudgetStatus]);
+
   const readyPathToLoad = pathInput.trim() || repoPath.trim();
   const hasPendingRepoPath = repoPath.trim().length > 0 || pathInput.trim().length > 0;
 
@@ -529,12 +622,48 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               <span className="whitespace-nowrap">prism .</span>
             </button>
 
+            {onOpenAiBudget && (
+              <button
+                type="button"
+                onClick={onOpenAiBudget}
+                title={
+                  aiBudgetStatus
+                    ? `Quản lý Hạn mức AI — Tháng này: ${formatUsd(aiBudgetStatus.monthUsage.costUsd)}${
+                        aiBudgetStatus.settings.monthlyLimitUsd > 0
+                          ? ` / ${formatUsd(aiBudgetStatus.settings.monthlyLimitUsd)}`
+                          : ''
+                      } · Hôm nay: ${formatCompactTokens(aiBudgetStatus.todayUsage.totalTokens)} tok`
+                    : 'Mở Quản lý Hạn mức & Chi phí AI'
+                }
+                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 font-mono text-[11px] font-medium transition-colors ${
+                  budgetAlertLevel === 'exceeded'
+                    ? 'bg-rose-500/16 text-rose-700 hover:bg-rose-500/24 dark:text-rose-300'
+                    : budgetAlertLevel === 'warning'
+                      ? 'bg-amber-500/16 text-amber-800 hover:bg-amber-500/24 dark:text-amber-300'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Wallet className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
+                <span className="whitespace-nowrap tabular-nums">
+                  {aiBudgetStatus
+                    ? aiBudgetStatus.settings.monthlyLimitUsd > 0
+                      ? `${formatUsd(aiBudgetStatus.monthUsage.costUsd)}/${formatUsd(aiBudgetStatus.settings.monthlyLimitUsd)}`
+                      : `${formatUsd(aiBudgetStatus.monthUsage.costUsd)} AI`
+                    : 'Hạn mức AI'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               data-tour="launchpad-demo"
               disabled={starting || engineOffline}
               onClick={() => onStartDemo(provider)}
-              title="Mở nhanh PR mẫu Angular 120+ file để trải nghiệm Cockpit"
+              title={
+                !repoInfo && costEstimate && provider !== 'ast-only'
+                  ? `Mở PR mẫu Angular 120+ file · Dự kiến ~${formatCompactTokens(costEstimate.totalTokens)} tok (${formatUsd(costEstimate.costUsd)} ≈ ${formatVnd(costEstimate.costVnd)})`
+                  : 'Mở nhanh PR mẫu Angular 120+ file để trải nghiệm Cockpit'
+              }
               className="ml-1 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-violet-500/14 px-3 text-[11.5px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 disabled:cursor-not-allowed disabled:opacity-45 dark:text-violet-300"
             >
               {starting ? (
@@ -1084,15 +1213,79 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   </div>
                 )}
 
-                {/* Start Review Action Bar */}
-                <div className="mt-auto flex items-center justify-between gap-3 pt-4">
-                  <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                    <span className={`h-2 w-2 shrink-0 rounded-full ${PROVIDER_META[provider].dotClass}`} />
-                    <span className="shrink-0">Động cơ:</span>
-                    <span className="truncate font-medium text-[var(--text-primary)]">
-                      {PROVIDER_META[provider].label}
-                    </span>
-                  </div>
+                {/* Start Review Action Bar + Live Pre-Scan Token & Cost Estimate */}
+                <div className="mt-auto flex flex-col gap-2 pt-4">
+                  {/* Live Token & USD/VND Projection Strip */}
+                  {costEstimate && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenAiBudget?.()}
+                      title={`${costEstimate.note}${
+                        costEstimate.warningMessage ? ` · ${costEstimate.warningMessage}` : ''
+                      } — Bấm để điều chỉnh hạn mức & tối ưu token`}
+                      className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[11px] transition-colors ${
+                        costEstimate.wouldBlock || costEstimate.exceedsMonthlyLimit || costEstimate.exceedsPerRunLimit
+                          ? 'bg-rose-500/12 text-rose-700 hover:bg-rose-500/18 dark:text-rose-300'
+                          : costEstimate.exceedsDailyLimit
+                            ? 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:text-amber-300'
+                            : provider === 'ast-only'
+                              ? 'bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/16 dark:text-emerald-300'
+                              : 'bg-[var(--bg-surface-2)]/70 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)]'
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <Coins className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                        <span className="font-semibold text-[var(--text-primary)]">Dự kiến:</span>
+                        {provider === 'ast-only' ? (
+                          <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                            0 tok · $0.00 (AST + Repo DNA cục bộ)
+                          </span>
+                        ) : (
+                          <>
+                            <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
+                              ~{formatCompactTokens(costEstimate.totalTokens)} tok
+                            </span>
+                            <span className="text-[var(--text-muted)]">·</span>
+                            <span className="font-mono font-semibold tabular-nums text-violet-700 dark:text-violet-300">
+                              {formatUsd(costEstimate.costUsd)}
+                            </span>
+                            <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                              (≈ {formatVnd(costEstimate.costVnd)})
+                            </span>
+                            {costEstimate.savingsPercent > 0 && (
+                              <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                -{costEstimate.savingsPercent}% tối ưu
+                              </span>
+                            )}
+                            {costEstimate.cachedUnits > 0 && (
+                              <span className="rounded-full bg-cyan-500/15 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                {costEstimate.cachedUnits} cache
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </div>
+                      <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                        {costEstimate.warningMessage
+                          ? '⚠ Vượt hạn mức'
+                          : provider === 'ast-only'
+                            ? 'Hạn mức AI →'
+                            : `${costEstimate.estimatedBatches} batch · Hạn mức →`}
+                      </span>
+                    </button>
+                  )}
+
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${PROVIDER_META[provider].dotClass}`} />
+                      <span className="shrink-0">Động cơ:</span>
+                      <span className="truncate font-medium text-[var(--text-primary)]">
+                        {PROVIDER_META[provider].label}
+                      </span>
+                      {loadingEstimate && (
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
+                      )}
+                    </div>
                   {sourceTab === 'working-tree' ? (
                     <button
                       type="button"
@@ -1146,6 +1339,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       Bắt đầu Review
                     </button>
                   )}
+                  </div>
                 </div>
               </div>
             ) : loadingRepo ? (
@@ -1207,6 +1401,27 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 <p className="mt-1 max-w-xs text-xs leading-relaxed text-[var(--text-muted)]">
                   Dán đường dẫn dự án Angular/TypeScript hoặc bấm “Chọn thư mục” để tự động phát hiện PR đang mở.
                 </p>
+                {costEstimate && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenAiBudget?.()}
+                    className="mt-4 inline-flex flex-wrap items-center justify-center gap-1.5 rounded-xl bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)] shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                    title={costEstimate.note}
+                  >
+                    <Coins className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                    <span>Dự kiến PR mẫu ({PROVIDER_META[provider].shortLabel}):</span>
+                    <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
+                      {provider === 'ast-only'
+                        ? '0 tok · $0.00'
+                        : `~${formatCompactTokens(costEstimate.totalTokens)} tok · ${formatUsd(costEstimate.costUsd)} (≈ ${formatVnd(costEstimate.costVnd)})`}
+                    </span>
+                    {provider !== 'ast-only' && costEstimate.savingsPercent > 0 && (
+                      <span className="rounded-full bg-emerald-500/14 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                        -{costEstimate.savingsPercent}%
+                      </span>
+                    )}
+                  </button>
+                )}
               </div>
             )}
           </section>

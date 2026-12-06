@@ -1,6 +1,10 @@
 import {
   API_ROUTES,
   DEFAULT_ENGINE_URL,
+  type AiBudgetSettings,
+  type AiBudgetStatusResponse,
+  type AiEstimateRequest,
+  type AiEstimateResponse,
   type ApplyLocalFixRequest,
   type ApplyLocalFixResponse,
   type ApplySelfHealingRequest,
@@ -617,6 +621,45 @@ export const apiClient = {
         body: JSON.stringify(req ?? {})
       }
     );
+  },
+
+  getAiBudgetStatus(): Promise<AiBudgetStatusResponse> {
+    return request<AiBudgetStatusResponse>(API_ROUTES.AI_BUDGET);
+  },
+
+  updateAiBudgetSettings(settings: Partial<AiBudgetSettings>): Promise<AiBudgetStatusResponse> {
+    return request<AiBudgetStatusResponse>(API_ROUTES.AI_BUDGET, {
+      method: 'PUT',
+      body: JSON.stringify(settings)
+    });
+  },
+
+  resetAiUsage(
+    scope: 'month' | 'all' = 'month'
+  ): Promise<{ deletedRows: number; status: AiBudgetStatusResponse }> {
+    return request<{ deletedRows: number; status: AiBudgetStatusResponse }>(
+      API_ROUTES.AI_BUDGET_RESET,
+      {
+        method: 'POST',
+        body: JSON.stringify({ scope })
+      }
+    );
+  },
+
+  clearAiCache(): Promise<{ clearedEntries: number; status: AiBudgetStatusResponse }> {
+    return request<{ clearedEntries: number; status: AiBudgetStatusResponse }>(
+      API_ROUTES.AI_CACHE_CLEAR,
+      {
+        method: 'POST'
+      }
+    );
+  },
+
+  estimateAiCost(req: AiEstimateRequest): Promise<AiEstimateResponse> {
+    return request<AiEstimateResponse>(API_ROUTES.AI_ESTIMATE, {
+      method: 'POST',
+      body: JSON.stringify(req)
+    });
   },
 
   getMcpConfig(): Promise<McpConfigResponse> {

@@ -19,9 +19,11 @@ import {
   RefreshCw,
   Send,
   SlidersHorizontal,
-  Sun
+  Sun,
+  Wallet
 } from 'lucide-react';
 import type {
+  AiBudgetStatusResponse,
   DetectedEditor,
   EditorId,
   EnvironmentStatus,
@@ -29,7 +31,7 @@ import type {
   ReviewRun
 } from '@prism/shared';
 import { isTauri } from '../api/client';
-import { PROVIDER_META } from '../utils/format';
+import { formatUsd, PROVIDER_META } from '../utils/format';
 import type { VerificationStudioTab } from './VerificationStudioModal';
 
 interface TitleBarProps {
@@ -69,6 +71,8 @@ interface TitleBarProps {
   editors?: DetectedEditor[];
   selectedEditor?: EditorId;
   onSelectEditor?: (editor: EditorId) => void;
+  aiBudgetStatus?: AiBudgetStatusResponse | null;
+  onOpenAiBudget?: () => void;
 }
 
 const PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
@@ -156,7 +160,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onToggleLiveWatch,
     editors,
     selectedEditor,
-    onSelectEditor
+    onSelectEditor,
+    aiBudgetStatus,
+    onOpenAiBudget
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const settingsRef = useRef<HTMLDivElement | null>(null);
@@ -188,6 +194,12 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     const installedEditors = editors ? editors.filter((e) => e.installed) : [];
     const effectiveSelectedEditor = selectedEditor ?? installedEditors[0]?.id;
     const currentProviderMeta = PROVIDER_META[provider];
+    const hasExceededBudget = Boolean(
+      aiBudgetStatus?.alerts.some((a) => a.level === 'exceeded')
+    );
+    const hasWarningBudget = Boolean(
+      aiBudgetStatus?.alerts.some((a) => a.level === 'warning')
+    );
 
     const isProviderReady = (p: ReviewProvider): boolean => {
       if (p === 'ast-only') return true;
@@ -610,6 +622,39 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                         </span>
                       </span>
                     </button>
+
+                    {onOpenAiBudget && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenAiBudget();
+                          setSettingsOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Wallet className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-300" />
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            Hạn mức &amp; Chi phí AI
+                          </span>
+                        </span>
+                        <span
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                            hasExceededBudget
+                              ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
+                              : hasWarningBudget
+                                ? 'bg-amber-500/16 text-amber-800 dark:text-amber-300'
+                                : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {aiBudgetStatus
+                            ? aiBudgetStatus.settings.monthlyLimitUsd > 0
+                              ? `${formatUsd(aiBudgetStatus.monthUsage.costUsd)}/${formatUsd(aiBudgetStatus.settings.monthlyLimitUsd)}`
+                              : formatUsd(aiBudgetStatus.monthUsage.costUsd)
+                            : 'Quota'}
+                        </span>
+                      </button>
+                    )}
 
                     <button
                       type="button"

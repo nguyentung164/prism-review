@@ -702,3 +702,38 @@ export function inferUnitChapter(unit: AngularUnit): ReadingChapterId {
 
   return 'config-tests';
 }
+
+// ============================================================================
+// AI Token & Currency Formatting Helpers
+// ============================================================================
+
+export function formatCompactTokens(tokens: number): string {
+  const n = Math.max(0, Math.round(tokens || 0));
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 1 : 2)}M`;
+  }
+  if (n >= 1_000) {
+    return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K`;
+  }
+  return String(n);
+}
+
+export function formatUsd(usd: number): string {
+  const n = Math.max(0, Number.isFinite(usd) ? usd : 0);
+  if (n === 0) return '$0.00';
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  if (n < 1) return `$${n.toFixed(3)}`;
+  return `$${n.toFixed(2)}`;
+}
+
+export function formatVnd(vnd: number): string {
+  const n = Math.max(0, Math.round(Number.isFinite(vnd) ? vnd : 0));
+  if (n === 0) return '0 đ';
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(2)} triệu đ`;
+  }
+  if (n >= 10_000) {
+    return `${Math.round(n / 1_000).toLocaleString('vi-VN')}K đ`;
+  }
+  return `${n.toLocaleString('vi-VN')} đ`;
+}

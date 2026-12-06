@@ -3,6 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type {
+  AiBudgetSettings,
+  AiBudgetStatusResponse,
+  AiUsageLogEntry,
   BatchCheckpoint,
   BatchFindingUpdateItem,
   BatchFindingUpdateResponse,
@@ -15,6 +18,24 @@ import type {
   ReviewRunSummary,
   RulePrecisionStats
 } from '@prism/shared';
+import {
+  buildBudgetAlerts,
+  createDefaultAiBudgetSettings,
+  normalizeAiBudgetSettings
+} from '../ai/pricing.js';
+
+export interface CachedAiUnitEntry {
+  cacheKey: string;
+  repoPath: string;
+  unitName: string;
+  provider: 'claude-cli' | 'codex-cli';
+  model: string;
+  findings: Finding[];
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  createdAt: string;
+}
 
 export interface FindingPatch {
   decision?: FindingDecision;
@@ -66,6 +87,14 @@ interface PreparedStatements {
   getCheckpoints: StatementSync;
   saveRepoDNA: StatementSync;
   getRepoDNA: StatementSync;
+  getAiUnitCache: StatementSync;
+  saveAiUnitCache: StatementSync;
+  clearAiUnitCache: StatementSync;
+  countAiUnitCache: StatementSync;
+  insertAiUsageLog: StatementSync;
+  getAiUsageRecent: StatementSync;
+  getAiBudgetSettings: StatementSync;
+  saveAiBudgetSettings: StatementSync;
 }
 
 const MAX_CACHED_RUN_META = 16;
@@ -344,6 +373,48 @@ export class PrismDatabase {
         data_json TEXT NOT NULL,
         PRIMARY KEY (run_id, batch_id)
       );
+
+      CREATE TABLE IF NOT EXISTS ai_unit_cache (
+        cache_key TEXT PRIMARY KEY,
+        repo_path TEXT NOT NULL,
+        unit_name TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        findings_json TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cost_usd REAL NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ai_unit_cache_created
+        ON ai_unit_cache(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS ai_usage_log (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        batch_id TEXT NOT NULL,
+        repo_name TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL,
+        saved_input_tokens INTEGER NOT NULL,
+        cost_usd REAL NOT NULL,
+        saved_cost_usd REAL NOT NULL,
+        cached INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ai_usage_log_created
+        ON ai_usage_log(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS ai_budget_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        data_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     // Safe migration for pre-existing DBs created before summary_json column was added
@@ -517,6 +588,52 @@ export class PrismDatabase {
       `),
       getRepoDNA: this.db.prepare(`
         SELECT data_json FROM repo_dna_cache WHERE repo_path = ?
+      `),
+      getAiUnitCache: this.db.prepare(`
+        SELECT cache_key, repo_path, unit_name, provider, model, findings_json, input_tokens, output_tokens, cost_usd, created_at
+        FROM ai_unit_cache
+        WHERE cache_key = ?
+      `),
+      saveAiUnitCache: this.db.prepare(`
+        INSERT INTO ai_unit_cache (
+          cache_key, repo_path, unit_name, provider, model, findings_json, input_tokens, output_tokens, cost_usd, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(cache_key) DO UPDATE SET
+          findings_json = excluded.findings_json,
+          input_tokens = excluded.input_tokens,
+          output_tokens = excluded.output_tokens,
+          cost_usd = excluded.cost_usd,
+          created_at = excluded.created_at
+      `),
+      clearAiUnitCache: this.db.prepare(`DELETE FROM ai_unit_cache`),
+      countAiUnitCache: this.db.prepare(`SELECT COUNT(*) AS cnt FROM ai_unit_cache`),
+      insertAiUsageLog: this.db.prepare(`
+        INSERT INTO ai_usage_log (
+          id, run_id, batch_id, repo_name, provider, model,
+          input_tokens, output_tokens, cache_read_tokens, saved_input_tokens,
+          cost_usd, saved_cost_usd, cached, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+      `),
+      getAiUsageRecent: this.db.prepare(`
+        SELECT id, run_id, batch_id, repo_name, provider, model,
+               input_tokens, output_tokens, cache_read_tokens, saved_input_tokens,
+               cost_usd, saved_cost_usd, cached, created_at
+        FROM ai_usage_log
+        ORDER BY created_at DESC
+        LIMIT ?
+      `),
+      getAiBudgetSettings: this.db.prepare(`
+        SELECT data_json FROM ai_budget_settings WHERE id = 1
+      `),
+      saveAiBudgetSettings: this.db.prepare(`
+        INSERT INTO ai_budget_settings (id, data_json, updated_at)
+        VALUES (1, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          data_json = excluded.data_json,
+          updated_at = excluded.updated_at
       `)
     };
   }
@@ -1432,6 +1549,271 @@ export class PrismDatabase {
       completedAt: run.completedAt ?? new Date().toISOString()
     });
     return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // AI Unit Diff-Hash Cache, Usage Ledger & Budget Settings
+  // --------------------------------------------------------------------------
+
+  public getAiBudgetSettings(): AiBudgetSettings {
+    const row = this.stmts.getAiBudgetSettings.get() as { data_json: string } | undefined;
+    if (!row?.data_json) return createDefaultAiBudgetSettings();
+    try {
+      const parsed = JSON.parse(row.data_json) as Partial<AiBudgetSettings>;
+      return normalizeAiBudgetSettings(parsed);
+    } catch {
+      return createDefaultAiBudgetSettings();
+    }
+  }
+
+  public saveAiBudgetSettings(patch: Partial<AiBudgetSettings>): AiBudgetSettings {
+    const current = this.getAiBudgetSettings();
+    const merged = normalizeAiBudgetSettings({
+      ...current,
+      ...patch,
+      optimizations: {
+        ...current.optimizations,
+        ...(patch.optimizations ?? {})
+      },
+      accounts: {
+        claude: {
+          ...current.accounts.claude,
+          ...(patch.accounts?.claude ?? {})
+        },
+        codex: {
+          ...current.accounts.codex,
+          ...(patch.accounts?.codex ?? {})
+        }
+      },
+      updatedAt: new Date().toISOString()
+    });
+    this.stmts.saveAiBudgetSettings.run(JSON.stringify(merged), merged.updatedAt);
+    return merged;
+  }
+
+  public getAiUnitCache(cacheKey: string): CachedAiUnitEntry | null {
+    const row = this.stmts.getAiUnitCache.get(cacheKey) as
+      | {
+          cache_key: string;
+          repo_path: string;
+          unit_name: string;
+          provider: 'claude-cli' | 'codex-cli';
+          model: string;
+          findings_json: string;
+          input_tokens: number;
+          output_tokens: number;
+          cost_usd: number;
+          created_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    try {
+      const findings = JSON.parse(row.findings_json) as Finding[];
+      return {
+        cacheKey: row.cache_key,
+        repoPath: row.repo_path,
+        unitName: row.unit_name,
+        provider: row.provider,
+        model: row.model,
+        findings: Array.isArray(findings) ? findings : [],
+        inputTokens: Number(row.input_tokens ?? 0),
+        outputTokens: Number(row.output_tokens ?? 0),
+        costUsd: Number(row.cost_usd ?? 0),
+        createdAt: row.created_at
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  public saveAiUnitCache(entry: CachedAiUnitEntry): void {
+    this.stmts.saveAiUnitCache.run(
+      entry.cacheKey,
+      normalizeRepoPath(entry.repoPath),
+      entry.unitName,
+      entry.provider,
+      entry.model,
+      JSON.stringify(entry.findings),
+      Math.max(0, Math.round(entry.inputTokens)),
+      Math.max(0, Math.round(entry.outputTokens)),
+      Number(entry.costUsd.toFixed(6)),
+      entry.createdAt
+    );
+  }
+
+  public clearAiUnitCache(): number {
+    const res = this.stmts.clearAiUnitCache.run() as { changes?: number };
+    return Number(res.changes ?? 0);
+  }
+
+  public recordAiUsage(entry: AiUsageLogEntry): void {
+    this.stmts.insertAiUsageLog.run(
+      entry.id,
+      entry.runId,
+      entry.batchId,
+      entry.repoName,
+      entry.provider,
+      entry.model,
+      Math.max(0, Math.round(entry.inputTokens)),
+      Math.max(0, Math.round(entry.outputTokens)),
+      Math.max(0, Math.round(entry.cacheReadTokens)),
+      Math.max(0, Math.round(entry.savedInputTokens)),
+      Number(entry.costUsd.toFixed(6)),
+      Number(entry.savedCostUsd.toFixed(6)),
+      entry.cached ? 1 : 0,
+      entry.createdAt
+    );
+  }
+
+  public resetAiUsageLogs(scope: 'month' | 'all' = 'month'): number {
+    if (scope === 'all') {
+      const res = this.db.prepare(`DELETE FROM ai_usage_log`).run() as { changes?: number };
+      return Number(res.changes ?? 0);
+    }
+    const now = new Date();
+    const monthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const res = this.db
+      .prepare(`DELETE FROM ai_usage_log WHERE substr(created_at, 1, 7) = ?`)
+      .run(monthPrefix) as { changes?: number };
+    return Number(res.changes ?? 0);
+  }
+
+  public getAiBudgetStatus(): AiBudgetStatusResponse {
+    const settings = this.getAiBudgetSettings();
+    const now = new Date();
+    const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const dayKey = `${monthKey}-${String(now.getDate()).padStart(2, '0')}`;
+
+    const monthRow = this.db
+      .prepare(
+        `
+        SELECT
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd,
+          COALESCE(SUM(saved_input_tokens), 0) AS saved_tokens,
+          COALESCE(SUM(saved_cost_usd), 0) AS saved_cost_usd,
+          COUNT(DISTINCT run_id) AS runs_count,
+          COUNT(*) AS batches_count,
+          COALESCE(SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
+          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN cost_usd ELSE 0 END), 0) AS claude_cost_usd,
+          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS claude_tokens,
+          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN cost_usd ELSE 0 END), 0) AS codex_cost_usd,
+          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS codex_tokens
+        FROM ai_usage_log
+        WHERE substr(created_at, 1, 7) = ?
+        `
+      )
+      .get(monthKey) as Record<string, number>;
+
+    const dayRow = this.db
+      .prepare(
+        `
+        SELECT
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(cost_usd), 0) AS cost_usd,
+          COALESCE(SUM(saved_input_tokens), 0) AS saved_tokens,
+          COALESCE(SUM(saved_cost_usd), 0) AS saved_cost_usd,
+          COUNT(*) AS batches_count,
+          COALESCE(SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
+          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS claude_tokens,
+          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS codex_tokens
+        FROM ai_usage_log
+        WHERE substr(created_at, 1, 10) = ?
+        `
+      )
+      .get(dayKey) as Record<string, number>;
+
+    const allSavedRow = this.db
+      .prepare(
+        `
+        SELECT
+          COALESCE(SUM(saved_input_tokens), 0) AS total_saved_tokens,
+          COALESCE(SUM(saved_cost_usd), 0) AS total_saved_cost_usd
+        FROM ai_usage_log
+        `
+      )
+      .get() as Record<string, number>;
+
+    const cacheCountRow = this.stmts.countAiUnitCache.get() as { cnt: number };
+
+    const monthUsage = {
+      inputTokens: Number(monthRow?.input_tokens ?? 0),
+      outputTokens: Number(monthRow?.output_tokens ?? 0),
+      totalTokens: Number(monthRow?.input_tokens ?? 0) + Number(monthRow?.output_tokens ?? 0),
+      costUsd: Number(Number(monthRow?.cost_usd ?? 0).toFixed(4)),
+      savedTokens: Number(monthRow?.saved_tokens ?? 0),
+      savedCostUsd: Number(Number(monthRow?.saved_cost_usd ?? 0).toFixed(4)),
+      runsCount: Number(monthRow?.runs_count ?? 0),
+      batchesCount: Number(monthRow?.batches_count ?? 0),
+      cacheHits: Number(monthRow?.cache_hits ?? 0),
+      claudeCostUsd: Number(Number(monthRow?.claude_cost_usd ?? 0).toFixed(4)),
+      claudeTokens: Number(monthRow?.claude_tokens ?? 0),
+      codexCostUsd: Number(Number(monthRow?.codex_cost_usd ?? 0).toFixed(4)),
+      codexTokens: Number(monthRow?.codex_tokens ?? 0)
+    };
+
+    const todayUsage = {
+      inputTokens: Number(dayRow?.input_tokens ?? 0),
+      outputTokens: Number(dayRow?.output_tokens ?? 0),
+      totalTokens: Number(dayRow?.input_tokens ?? 0) + Number(dayRow?.output_tokens ?? 0),
+      costUsd: Number(Number(dayRow?.cost_usd ?? 0).toFixed(4)),
+      savedTokens: Number(dayRow?.saved_tokens ?? 0),
+      savedCostUsd: Number(Number(dayRow?.saved_cost_usd ?? 0).toFixed(4)),
+      batchesCount: Number(dayRow?.batches_count ?? 0),
+      cacheHits: Number(dayRow?.cache_hits ?? 0),
+      claudeTokens: Number(dayRow?.claude_tokens ?? 0),
+      codexTokens: Number(dayRow?.codex_tokens ?? 0)
+    };
+
+    const recentRows = this.stmts.getAiUsageRecent.all(15) as Array<{
+      id: string;
+      run_id: string;
+      batch_id: string;
+      repo_name: string;
+      provider: 'claude-cli' | 'codex-cli';
+      model: string;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_tokens: number;
+      saved_input_tokens: number;
+      cost_usd: number;
+      saved_cost_usd: number;
+      cached: number;
+      created_at: string;
+    }>;
+
+    const recentLogs: AiUsageLogEntry[] = recentRows.map((r) => ({
+      id: r.id,
+      runId: r.run_id,
+      batchId: r.batch_id,
+      repoName: r.repo_name,
+      provider: r.provider,
+      model: r.model,
+      inputTokens: Number(r.input_tokens ?? 0),
+      outputTokens: Number(r.output_tokens ?? 0),
+      cacheReadTokens: Number(r.cache_read_tokens ?? 0),
+      savedInputTokens: Number(r.saved_input_tokens ?? 0),
+      costUsd: Number(r.cost_usd ?? 0),
+      savedCostUsd: Number(r.saved_cost_usd ?? 0),
+      cached: r.cached === 1,
+      createdAt: r.created_at
+    }));
+
+    return {
+      settings,
+      period: { monthKey, dayKey },
+      monthUsage,
+      todayUsage,
+      cacheStats: {
+        cachedEntries: Number(cacheCountRow?.cnt ?? 0),
+        totalSavedTokens: Number(allSavedRow?.total_saved_tokens ?? 0),
+        totalSavedCostUsd: Number(Number(allSavedRow?.total_saved_cost_usd ?? 0).toFixed(4))
+      },
+      alerts: buildBudgetAlerts(settings, monthUsage, todayUsage),
+      recentLogs
+    };
   }
 
   public close(): void {

@@ -4,6 +4,7 @@ import {
   Check,
   CheckCheck,
   ChevronRight,
+  Coins,
   Copy,
   Cpu,
   GitFork,
@@ -17,6 +18,9 @@ import {
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
 import {
+  formatCompactTokens,
+  formatUsd,
+  formatVnd,
   healthScoreColor,
   REVIEW_TABS,
   type ReviewFilterTab
@@ -45,6 +49,8 @@ interface ReviewSummaryBarProps {
   externalBlastCount?: number;
   circularCount?: number;
   brokenSelectorCount?: number;
+  usdToVndRate?: number;
+  onOpenAiBudget?: () => void;
 }
 
 const TAB_VISUALS: Record<
@@ -100,7 +106,9 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     onOpenVerificationStudio,
     externalBlastCount = 0,
     circularCount = 0,
-    brokenSelectorCount = 0
+    brokenSelectorCount = 0,
+    usdToVndRate = 25_500,
+    onOpenAiBudget
   }) => {
     const [priorityDismissed, setPriorityDismissed] = useState(false);
 
@@ -143,10 +151,19 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
         : ''
     }`;
 
+    const aiUsage = run.aiUsage;
+    const aiTotalTokens = (aiUsage?.inputTokens ?? 0) + (aiUsage?.outputTokens ?? 0);
+    const hasAiActivity = Boolean(
+      aiUsage && (aiTotalTokens > 0 || aiUsage.cachedUnits > 0 || aiUsage.budgetNotice)
+    );
+
     const showPriorityStrip =
       !zenMode &&
       !priorityDismissed &&
-      (externalBlastCount > 0 || brokenSelectorCount > 0 || circularCount > 0);
+      (externalBlastCount > 0 ||
+        brokenSelectorCount > 0 ||
+        circularCount > 0 ||
+        Boolean(aiUsage?.budgetNotice));
 
     return (
       <div className="flex shrink-0 flex-col">
@@ -237,6 +254,45 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 </span>
               </div>
             </div>
+
+            {/* Compact Clickable AI Token & Cost Pill -> Opens Quản lý Hạn mức AI */}
+            {onOpenAiBudget && (hasAiActivity || run.provider === 'ast-only') && (
+              <button
+                type="button"
+                onClick={onOpenAiBudget}
+                title={
+                  hasAiActivity && aiUsage
+                    ? `Phiên này đã dùng ${formatCompactTokens(aiTotalTokens)} tok (In ${formatCompactTokens(aiUsage.inputTokens)} / Out ${formatCompactTokens(aiUsage.outputTokens)}) · Quy đổi ${formatUsd(aiUsage.costUsd)} (≈ ${formatVnd(aiUsage.costUsd * usdToVndRate)})${
+                        aiUsage.savedInputTokens > 0
+                          ? ` · Đã tiết kiệm ${formatCompactTokens(aiUsage.savedInputTokens)} tok (${formatUsd(aiUsage.savedCostUsd)})`
+                          : ''
+                      }${aiUsage.budgetNotice ? ` · ${aiUsage.budgetNotice}` : ''} — Bấm để mở Quản lý Hạn mức AI`
+                    : 'Chạy AST Only cục bộ — 0 token, $0.00. Bấm để mở Quản lý Hạn mức AI'
+                }
+                className={`hidden items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[10.5px] font-medium tabular-nums transition-colors xl:flex ${
+                  aiUsage?.budgetNotice
+                    ? 'bg-amber-500/16 text-amber-800 hover:bg-amber-500/24 dark:text-amber-300'
+                    : hasAiActivity
+                      ? 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Coins className="h-3 w-3 shrink-0" />
+                {hasAiActivity && aiUsage ? (
+                  aiTotalTokens === 0 && aiUsage.cachedUnits > 0 ? (
+                    <span className="whitespace-nowrap">
+                      Cache {aiUsage.cachedUnits}u · $0.00
+                    </span>
+                  ) : (
+                    <span className="whitespace-nowrap">
+                      {formatCompactTokens(aiTotalTokens)} · {formatUsd(aiUsage.costUsd)}
+                    </span>
+                  )
+                ) : (
+                  <span className="whitespace-nowrap">0 tok · $0</span>
+                )}
+              </button>
+            )}
 
             {/* Incremental Re-Review Delta Pill (2xl+ only to keep 1280px–1440px spacious) */}
             {deltaSummary && (
@@ -416,6 +472,19 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                   <span className="whitespace-nowrap tabular-nums">
                     {circularCount} vòng lặp Circular
                   </span>
+                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
+                </button>
+              )}
+
+              {aiUsage?.budgetNotice && onOpenAiBudget && (
+                <button
+                  type="button"
+                  onClick={onOpenAiBudget}
+                  title="Mở Quản lý Hạn mức AI để xem hoặc điều chỉnh ngưỡng"
+                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-2.5 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-300"
+                >
+                  <Coins className="h-3 w-3 shrink-0" />
+                  <span className="max-w-[360px] truncate">{aiUsage.budgetNotice}</span>
                   <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
                 </button>
               )}

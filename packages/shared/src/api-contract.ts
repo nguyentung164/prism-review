@@ -92,5 +92,13 @@ export const API_ROUTES = {
   /** POST /api/runs/:runId/visual-diff VisualRegressionRequest -> VisualRegressionReport */
   VISUAL_DIFF: '/api/runs',
   /** GET /api/mcp/config -> McpConfigResponse */
-  MCP_CONFIG: '/api/mcp/config'
+  MCP_CONFIG: '/api/mcp/config',
+  /** GET -> AiBudgetStatusResponse | PUT Partial<AiBudgetSettings> -> AiBudgetStatusResponse */
+  AI_BUDGET: '/api/ai/budget',
+  /** POST { scope?: 'month' | 'all' } -> AiBudgetStatusResponse */
+  AI_BUDGET_RESET: '/api/ai/budget/reset',
+  /** POST -> { clearedEntries: number } */
+  AI_CACHE_CLEAR: '/api/ai/cache/clear',
+  /** POST AiEstimateRequest -> AiEstimateResponse */
+  AI_ESTIMATE: '/api/ai/estimate'
 } as const;

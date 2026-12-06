@@ -15,6 +15,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Minus,
   Moon,
   Network,
   PanelLeft,
@@ -27,9 +28,11 @@ import {
   SlidersHorizontal,
   Smartphone,
   Sparkles,
+  Square,
   Sun,
   Wallet,
-  Wrench
+  Wrench,
+  X
 } from 'lucide-react';
 import type {
   AiBudgetStatusResponse,
@@ -209,6 +212,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [aiStudioOpen, setAiStudioOpen] = useState(false);
+    const [windowFocused, setWindowFocused] = useState(true);
+    const [windowMaximized, setWindowMaximized] = useState(false);
     const settingsRef = useRef<HTMLDivElement | null>(null);
     const aiStudioRef = useRef<HTMLDivElement | null>(null);
     const inTauri = isTauri();
@@ -216,6 +221,56 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
       inTauri &&
       typeof navigator !== 'undefined' &&
       /mac/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`);
+
+    useEffect(() => {
+      if (!inTauri) return;
+      const onFocus = () => setWindowFocused(true);
+      const onBlur = () => setWindowFocused(false);
+      window.addEventListener('focus', onFocus);
+      window.addEventListener('blur', onBlur);
+
+      let unlisten: (() => void) | undefined;
+      void import('@tauri-apps/api/window')
+        .then(async ({ getCurrentWindow }) => {
+          const win = getCurrentWindow();
+          const syncMax = async () => {
+            try {
+              const [max, full] = await Promise.all([win.isMaximized(), win.isFullscreen()]);
+              setWindowMaximized(max || full);
+            } catch {
+              // ignore
+            }
+          };
+          await syncMax();
+          unlisten = await win.onResized(() => {
+            void syncMax();
+          });
+        })
+        .catch(() => {});
+
+      return () => {
+        window.removeEventListener('focus', onFocus);
+        window.removeEventListener('blur', onBlur);
+        if (unlisten) unlisten();
+      };
+    }, [inTauri]);
+
+    const handleWindowAction = async (action: 'close' | 'minimize' | 'toggle-maximize') => {
+      if (!inTauri) return;
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        const win = getCurrentWindow();
+        if (action === 'close') {
+          await win.close();
+        } else if (action === 'minimize') {
+          await win.minimize();
+        } else {
+          await win.toggleMaximize();
+        }
+      } catch {
+        // ignore outside desktop runtime
+      }
+    };
 
     useEffect(() => {
       if (!settingsOpen && !aiStudioOpen) return;
@@ -278,20 +333,70 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     return (
       <header
         data-tauri-drag-region
-        className={`prism-glass relative z-50 flex h-10 shrink-0 items-center justify-between gap-2 pr-3.5 select-none ${
-          isMacDesktop ? 'pl-[88px]' : 'pl-3.5'
-        }`}
+        onDoubleClick={(e) => {
+          if (!inTauri) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button, a, input, [role="button"]')) return;
+          void handleWindowAction('toggle-maximize');
+        }}
+        className="prism-glass relative z-50 flex h-10 shrink-0 items-center justify-between gap-2 px-3.5 select-none"
       >
-        {/* Left & Center-Left: Brand, Clean PR Breadcrumb & Active Studio Pills */}
+        {/* Left & Center-Left: Borderless macOS Traffic Lights, Brand, Clean PR Breadcrumb & Active Studio Pills */}
         <div
           data-tauri-drag-region
           className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2"
         >
           {isMacDesktop && (
-            <span
-              aria-hidden="true"
-              className="mr-0.5 h-3.5 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
-            />
+            <>
+              <div
+                className="group/lights mr-1 flex shrink-0 items-center gap-2"
+                aria-label="Điều khiển cửa sổ"
+              >
+                <button
+                  type="button"
+                  onClick={() => void handleWindowAction('close')}
+                  aria-label="Đóng cửa sổ"
+                  title="Đóng"
+                  className={`flex h-3 w-3 items-center justify-center rounded-full transition-colors ${
+                    windowFocused
+                      ? 'bg-[#ff5f57]'
+                      : 'bg-[var(--text-muted)]/35 group-hover/lights:bg-[#ff5f57]'
+                  }`}
+                >
+                  <X className="h-2 w-2 stroke-[3] text-[#4d0000] opacity-0 transition-opacity group-hover/lights:opacity-100" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleWindowAction('minimize')}
+                  aria-label="Thu nhỏ cửa sổ"
+                  title="Thu nhỏ"
+                  className={`flex h-3 w-3 items-center justify-center rounded-full transition-colors ${
+                    windowFocused
+                      ? 'bg-[#febc2e]'
+                      : 'bg-[var(--text-muted)]/35 group-hover/lights:bg-[#febc2e]'
+                  }`}
+                >
+                  <Minus className="h-2 w-2 stroke-[3] text-[#5c3c00] opacity-0 transition-opacity group-hover/lights:opacity-100" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleWindowAction('toggle-maximize')}
+                  aria-label={windowMaximized ? 'Khôi phục cửa sổ' : 'Phóng to cửa sổ'}
+                  title={windowMaximized ? 'Khôi phục' : 'Phóng to'}
+                  className={`flex h-3 w-3 items-center justify-center rounded-full transition-colors ${
+                    windowFocused
+                      ? 'bg-[#28c840]'
+                      : 'bg-[var(--text-muted)]/35 group-hover/lights:bg-[#28c840]'
+                  }`}
+                >
+                  <Maximize2 className="h-[7px] w-[7px] stroke-[3] text-[#004d0d] opacity-0 transition-opacity group-hover/lights:opacity-100" />
+                </button>
+              </div>
+              <span
+                aria-hidden="true"
+                className="mr-0.5 h-3.5 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
+              />
+            </>
           )}
           <button
             type="button"
@@ -1258,6 +1363,43 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 </span>
               )}
             </button>
+          )}
+
+          {/* 4. Borderless Windows & Linux Window Controls */}
+          {inTauri && !isMacDesktop && (
+            <div className="ml-1 flex shrink-0 items-center gap-0.5">
+              <span
+                aria-hidden="true"
+                className="mr-1 h-3.5 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
+              />
+              <button
+                type="button"
+                onClick={() => void handleWindowAction('minimize')}
+                aria-label="Thu nhỏ cửa sổ"
+                title="Thu nhỏ"
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleWindowAction('toggle-maximize')}
+                aria-label={windowMaximized ? 'Khôi phục cửa sổ' : 'Phóng to cửa sổ'}
+                title={windowMaximized ? 'Khôi phục' : 'Phóng to'}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Square className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleWindowAction('close')}
+                aria-label="Đóng cửa sổ"
+                title="Đóng"
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-rose-500/20 hover:text-rose-500"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           )}
         </div>
       </header>

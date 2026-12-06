@@ -988,6 +988,53 @@ fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
     }
 }
 
+/// Remove the OS 1px window border on Windows 11 while preserving native rounded corners & drop shadow.
+/// macOS & Linux already achieve zero platform border via `decorations: false` + `transparent: true`.
+#[cfg(target_os = "windows")]
+fn apply_borderless_window_style(app: &tauri::App) {
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    if let Some(window) = app.get_webview_window("main") {
+        if let Ok(hwnd) = window.hwnd() {
+            let raw_hwnd = hwnd.0 as isize;
+            unsafe {
+                let corner = DWMWCP_ROUND;
+                let _ = DwmSetWindowAttribute(
+                    raw_hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corner as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let no_border = DWMWA_COLOR_NONE;
+                let _ = DwmSetWindowAttribute(
+                    raw_hwnd,
+                    DWMWA_BORDER_COLOR,
+                    &no_border as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_borderless_window_style(_app: &tauri::App) {}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_launch_target = parse_initial_launch_args();
@@ -1020,6 +1067,7 @@ pub fn run() {
             update_tray_badge
         ])
         .setup(|app| {
+            apply_borderless_window_style(app);
             let auth_state = app.state::<EngineAuthState>();
             if !is_engine_reachable() {
                 let session_token = generate_engine_token();

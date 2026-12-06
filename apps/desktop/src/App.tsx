@@ -4566,8 +4566,41 @@ export const App: React.FC = () => {
   const autopilotEnabled = Boolean(autopilotStatus?.config?.enabled);
   const autopilotUnread = autopilotStatus?.unreadCount ?? 0;
 
+  const inDesktopShell = isTauri();
+  const [desktopWindowMaximized, setDesktopWindowMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!inDesktopShell) return;
+    document.documentElement.classList.add('tauri-frameless');
+    let unlisten: (() => void) | undefined;
+    void import('@tauri-apps/api/window')
+      .then(async ({ getCurrentWindow }) => {
+        const win = getCurrentWindow();
+        const sync = async () => {
+          try {
+            const [max, full] = await Promise.all([win.isMaximized(), win.isFullscreen()]);
+            setDesktopWindowMaximized(max || full);
+          } catch {
+            // ignore
+          }
+        };
+        await sync();
+        unlisten = await win.onResized(() => {
+          void sync();
+        });
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [inDesktopShell]);
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div
+      className={`flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] ${
+        inDesktopShell && !desktopWindowMaximized ? 'rounded-[14px]' : ''
+      }`}
+    >
       {/* macOS Native Traffic-Light Safe TitleBar */}
       <TitleBar
         theme={theme}

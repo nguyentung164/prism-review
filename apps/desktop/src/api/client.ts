@@ -5,6 +5,8 @@ import {
   type AiBudgetStatusResponse,
   type AiEstimateRequest,
   type AiEstimateResponse,
+  type AiSlopRadarReport,
+  type ApplyHealerPatchResponse,
   type ApplyLocalFixRequest,
   type ApplyLocalFixResponse,
   type ApplySelfHealingRequest,
@@ -12,12 +14,17 @@ import {
   type ArchifyDiagramBundle,
   type ArchifyExportHtmlResponse,
   type ArchitectureGraph,
+  type AutopilotConfig,
+  type AutopilotEvent,
+  type AutopilotStatusResponse,
   type BatchFindingUpdateItem,
   type BatchFindingUpdateResponse,
   type CompileRuleRequest,
   type CompileRuleResponse,
   type CreateManualFindingRequest,
   type CreateManualFindingResponse,
+  type CrossExamReport,
+  type CrossExamRequest,
   type DeleteManualFindingResponse,
   type DiscoverRepoInstructionsResponse,
   type DryRunRuleRequest,
@@ -30,6 +37,7 @@ import {
   type FindingDecision,
   type FixPromptOptions,
   type FixPromptResult,
+  type FullStackMonorepoReport,
   type GitHubPublishRequest,
   type GitHubPublishResult,
   type ImportRepoRulesRequest,
@@ -39,9 +47,12 @@ import {
   type McpConfigResponse,
   type OpenInEditorRequest,
   type OpenInEditorResponse,
+  type PrHealerRequest,
+  type PrHealerSession,
   type PrRuntimeVerificationRun,
   type PrSummary,
   type PrTestPlan,
+  type PrWalkthroughBundle,
   type RepoDNA,
   type ReviewProvider,
   type ReviewRule,
@@ -53,6 +64,8 @@ import {
   type SelfHealingReport,
   type StartReviewRequest,
   type SuppressionScope,
+  type TeamMemoryLearnRequest,
+  type TeamMemoryProfile,
   type UndoLocalFixResponse,
   type UnitAiReviewRequest,
   type UnitAiReviewResponse,
@@ -697,6 +710,190 @@ export const apiClient = {
     });
   },
 
+  // Feature #1 — Multi-Model Cross-Examination Council (Claude <-> Codex)
+  runCrossExam(
+    runId: string,
+    req: CrossExamRequest
+  ): Promise<{ report: CrossExamReport; run: ReviewRun }> {
+    return request<{ report: CrossExamReport; run: ReviewRun }>(
+      `/api/runs/${encodeURIComponent(runId)}/cross-exam`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req)
+      }
+    );
+  },
+
+  getCrossExam(runId: string): Promise<{ report: CrossExamReport | null }> {
+    return request<{ report: CrossExamReport | null }>(
+      `/api/runs/${encodeURIComponent(runId)}/cross-exam`
+    );
+  },
+
+  // Feature #2 — Autonomous PR Healer (Isolated Git Worktree)
+  startPrHealer(runId: string, req: PrHealerRequest): Promise<PrHealerSession> {
+    return request<PrHealerSession>(
+      `/api/runs/${encodeURIComponent(runId)}/healer/start`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req)
+      }
+    );
+  },
+
+  listPrHealerSessions(runId: string): Promise<{ sessions: PrHealerSession[] }> {
+    return request<{ sessions: PrHealerSession[] }>(
+      `/api/runs/${encodeURIComponent(runId)}/healer/sessions`
+    );
+  },
+
+  applyHealerSession(sessionId: string): Promise<ApplyHealerPatchResponse> {
+    return request<ApplyHealerPatchResponse>(
+      `/api/healer/sessions/${encodeURIComponent(sessionId)}/apply`,
+      {
+        method: 'POST',
+        body: JSON.stringify({})
+      }
+    );
+  },
+
+  undoHealerPatch(
+    backupId: string
+  ): Promise<{ backupId: string; restoredFiles: string[]; revertedAt: string }> {
+    return request<{ backupId: string; restoredFiles: string[]; revertedAt: string }>(
+      `/api/healer/backups/${encodeURIComponent(backupId)}/undo`,
+      {
+        method: 'POST',
+        body: JSON.stringify({})
+      }
+    );
+  },
+
+  discardHealerSession(
+    sessionId: string
+  ): Promise<{ discarded: boolean; session: PrHealerSession | null }> {
+    return request<{ discarded: boolean; session: PrHealerSession | null }>(
+      `/api/healer/sessions/${encodeURIComponent(sessionId)}/discard`,
+      {
+        method: 'POST',
+        body: JSON.stringify({})
+      }
+    );
+  },
+
+  // Feature #4 — macOS Menu Bar Autopilot
+  getAutopilotStatus(): Promise<AutopilotStatusResponse> {
+    return request<AutopilotStatusResponse>('/api/autopilot/status');
+  },
+
+  updateAutopilotConfig(patch: Partial<AutopilotConfig>): Promise<AutopilotStatusResponse> {
+    return request<AutopilotStatusResponse>('/api/autopilot/config', {
+      method: 'PUT',
+      body: JSON.stringify(patch)
+    });
+  },
+
+  addAutopilotRepo(repoPath: string): Promise<AutopilotStatusResponse> {
+    return request<AutopilotStatusResponse>('/api/autopilot/repos', {
+      method: 'POST',
+      body: JSON.stringify({ repoPath })
+    });
+  },
+
+  removeAutopilotRepo(repoPath: string): Promise<AutopilotStatusResponse> {
+    return request<AutopilotStatusResponse>(
+      `/api/autopilot/repos?repoPath=${encodeURIComponent(repoPath)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  pollAutopilotNow(): Promise<{ newEvents: AutopilotEvent[]; status: AutopilotStatusResponse }> {
+    return request<{ newEvents: AutopilotEvent[]; status: AutopilotStatusResponse }>(
+      '/api/autopilot/poll',
+      {
+        method: 'POST',
+        body: JSON.stringify({})
+      }
+    );
+  },
+
+  markAllAutopilotEventsRead(): Promise<AutopilotStatusResponse> {
+    return request<AutopilotStatusResponse>('/api/autopilot/events/read-all', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  },
+
+  markAutopilotEventRead(eventId: string): Promise<AutopilotStatusResponse> {
+    return request<AutopilotStatusResponse>(
+      `/api/autopilot/events/${encodeURIComponent(eventId)}/read`,
+      {
+        method: 'POST',
+        body: JSON.stringify({})
+      }
+    );
+  },
+
+  // Feature #5 — Team Review Memory
+  getTeamMemory(repoPath: string): Promise<{ profile: TeamMemoryProfile | null }> {
+    return request<{ profile: TeamMemoryProfile | null }>(
+      `/api/team-memory?repoPath=${encodeURIComponent(repoPath)}`
+    );
+  },
+
+  learnTeamMemory(req: TeamMemoryLearnRequest): Promise<TeamMemoryProfile> {
+    return request<TeamMemoryProfile>('/api/team-memory/learn', {
+      method: 'POST',
+      body: JSON.stringify(req)
+    });
+  },
+
+  saveTeamMemoryRules(
+    repoPath: string,
+    patternIds: string[],
+    boundaryIds?: string[]
+  ): Promise<{
+    savedRulesCount: number;
+    savedBoundariesCount: number;
+    rulesFilePath: string;
+    profile: TeamMemoryProfile | null;
+  }> {
+    return request<{
+      savedRulesCount: number;
+      savedBoundariesCount: number;
+      rulesFilePath: string;
+      profile: TeamMemoryProfile | null;
+    }>('/api/team-memory/save-rules', {
+      method: 'POST',
+      body: JSON.stringify({
+        repoPath,
+        patternIds,
+        ...(boundaryIds !== undefined ? { boundaryIds } : {})
+      })
+    });
+  },
+
+  // Feature #6 & #7 — Full-Stack Monorepo, 60s PR Walkthrough & AI Slop Radar
+  getFullStackReport(runId: string): Promise<FullStackMonorepoReport> {
+    return request<FullStackMonorepoReport>(
+      `/api/runs/${encodeURIComponent(runId)}/fullstack`
+    );
+  },
+
+  getPrWalkthrough(
+    runId: string
+  ): Promise<{ walkthrough: PrWalkthroughBundle; slopRadar: AiSlopRadarReport }> {
+    return request<{ walkthrough: PrWalkthroughBundle; slopRadar: AiSlopRadarReport }>(
+      `/api/runs/${encodeURIComponent(runId)}/walkthrough`
+    );
+  },
+
+  getAiSlopRadar(runId: string): Promise<AiSlopRadarReport> {
+    return request<AiSlopRadarReport>(
+      `/api/runs/${encodeURIComponent(runId)}/slop-radar`
+    );
+  },
+
   subscribeWorkingTreeWatch(
     repoPath: string,
     onEvent: (event: WorkingTreeWatchEvent) => void,
@@ -1029,5 +1226,23 @@ export async function takeTauriLaunchArgs(): Promise<LaunchTarget | null> {
     return target ?? null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Updates the macOS Menu Bar tray badge count & summary tooltip safely in Tauri, no-op in browser.
+ */
+export async function updateTauriTrayBadge(summary: string, badge: number): Promise<void> {
+  if (!isTauri()) {
+    return;
+  }
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('update_tray_badge', {
+      summary,
+      badge: Math.max(0, Math.floor(badge))
+    });
+  } catch {
+    // Gracefully ignore in browser or older builds
   }
 }

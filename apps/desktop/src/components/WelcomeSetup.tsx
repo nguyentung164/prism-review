@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
+  Brain,
   Check,
   CheckCircle2,
   Coins,
@@ -17,6 +18,7 @@ import {
   Inbox,
   Loader2,
   Play,
+  Radio,
   RefreshCw,
   RotateCcw,
   Search,
@@ -90,6 +92,10 @@ interface WelcomeSetupProps {
   onDismissOnboarding?: () => void;
   aiBudgetStatus?: AiBudgetStatusResponse | null;
   onOpenAiBudget?: () => void;
+  autopilotEnabled?: boolean;
+  autopilotUnread?: number;
+  onOpenAutopilot?: () => void;
+  onOpenTeamMemory?: () => void;
 }
 
 const CLI_SETUP_COMMANDS: Record<
@@ -205,7 +211,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   onOpenGuideHub,
   onDismissOnboarding,
   aiBudgetStatus,
-  onOpenAiBudget
+  onOpenAiBudget,
+  autopilotEnabled = false,
+  autopilotUnread = 0,
+  onOpenAutopilot,
+  onOpenTeamMemory
 }) => {
   const [pathInput, setPathInput] = useState(repoPath);
   const [selectedPr, setSelectedPr] = useState<PrSummary | null>(null);
@@ -682,6 +692,49 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               <span className="font-bold opacity-75">&gt;_</span>
               <span className="whitespace-nowrap">prism .</span>
             </button>
+
+            {onOpenAutopilot && (
+              <button
+                type="button"
+                onClick={onOpenAutopilot}
+                title={
+                  autopilotEnabled
+                    ? 'Menu Bar Autopilot đang bật — tự quét nền 0đ cho PR mới & commit local'
+                    : 'Cấu hình macOS Menu Bar Autopilot (Quét nền 0đ AST)'
+                }
+                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
+                  autopilotEnabled
+                    ? 'bg-emerald-500/14 text-emerald-800 hover:bg-emerald-500/22 dark:text-emerald-200'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Radio
+                  className={`h-3 w-3 shrink-0 ${
+                    autopilotEnabled
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-[var(--text-muted)]'
+                  }`}
+                />
+                <span className="whitespace-nowrap">Autopilot</span>
+                {autopilotUnread > 0 && (
+                  <span className="rounded-full bg-rose-500/20 px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums text-rose-700 dark:text-rose-300">
+                    {autopilotUnread}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {onOpenTeamMemory && repoInfo && (
+              <button
+                type="button"
+                onClick={onOpenTeamMemory}
+                title="Học bộ quy tắc review & biên giới kiến trúc từ lịch sử PR của repo hiện tại"
+                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+              >
+                <Brain className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
+                <span className="whitespace-nowrap">Team Memory</span>
+              </button>
+            )}
 
             {onOpenAiBudget && (
               <button

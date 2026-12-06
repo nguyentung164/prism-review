@@ -25,9 +25,9 @@ const CHAPTER_WEIGHT: Record<ReadingChapterId, number> = {
 
 const CONTRACTS_PATH_RE = /(constants?|models?|types?|interfaces?|enums?|dtos?)\//i;
 const CORE_SERVICES_PATH_RE =
-  /(core\/|shared\/(services|utils|helpers|pipes|directives)\/|services\/|stores?\/|state\/)/i;
+  /(core\/|shared\/(services|utils|helpers|pipes|directives)\/|services\/|stores?\/|state\/|\.controller\.ts$)/i;
 const ROUTING_AUTH_PATH_RE = /(routes?|routing|guard|interceptor|auth)\./i;
-const UI_COMPONENT_FILE_RE = /(\.component\.|\.directive\.|\.pipe\.|\.(html|scss|sass|css|less)$)/i;
+const UI_COMPONENT_FILE_RE = /(\.component\.|\.directive\.|\.pipe\.|\.(html|scss|sass|css|less|tsx|jsx)$)/i;
 const TEST_FILE_RE = /\.(spec|test)\.[a-z0-9]+$/i;
 
 function isTestOnlyUnit(unit: AngularUnit): boolean {
@@ -148,6 +148,45 @@ function toPascalCase(str: string): string {
 function getComponentBasePath(filePath: string): string | null {
   const match = filePath.match(/^(.+)\.component\.(ts|html|scss|css|sass|less|spec\.ts)$/i);
   return match ? match[1] : null;
+}
+
+function getReactComponentAnchorBase(filePath: string): string | null {
+  const norm = filePath.replace(/\\/g, '/');
+  if (TEST_FILE_RE.test(norm)) return null;
+  const match = norm.match(/^(.+)\.(tsx|jsx)$/i);
+  return match ? match[1] : null;
+}
+
+function getNestControllerBasePath(file: ParsedFileDiff): string | null {
+  const norm = file.path.replace(/\\/g, '/');
+  if (TEST_FILE_RE.test(norm)) return null;
+  const match = norm.match(/^(.+)\.controller\.ts$/i);
+  if (!match) return null;
+  if (file.newContent && /from\s+['"]@angular\//.test(file.newContent)) return null;
+  return match[1];
+}
+
+function extractReactComponentName(content?: string): string | undefined {
+  if (!content) return undefined;
+  const fnMatch = content.match(
+    /export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Z][A-Za-z0-9_$]*)/,
+  );
+  if (fnMatch?.[1]) return fnMatch[1];
+  const constMatch = content.match(
+    /export\s+(?:const|let)\s+([A-Z][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:React\.memo\s*\(|memo\s*\(|forwardRef\s*\()?\s*(?:\(|async\s*\(|function)/,
+  );
+  if (constMatch?.[1]) return constMatch[1];
+  const clsMatch = content.match(/export\s+(?:default\s+)?class\s+([A-Z][A-Za-z0-9_$]*)/);
+  return clsMatch?.[1];
+}
+
+function extractNestClassName(content?: string): string | undefined {
+  if (!content) return undefined;
+  const decoratedMatch = content.match(
+    /@(?:Controller|Injectable|Module)\s*\([\s\S]*?\)\s*export\s+(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z0-9_$]+)/,
+  );
+  if (decoratedMatch?.[1]) return decoratedMatch[1];
+  return extractClassNameFromTs(content);
 }
 
 function inferFeatureCluster(filePath: string): string {
@@ -452,8 +491,243 @@ export function groupIntoAngularUnits(files: ParsedFileDiff[]): {
     });
   }
 
-  // Build non-triplet units
+  // Group React/Next.js triplets (Component.tsx + hook + css/scss + test) and NestJS modules
+  // strictly gated on presence of .tsx/.jsx or .controller.ts so Angular repos remain 100% identical.
+  const reactGroups = new Map<string, ParsedFileDiff[]>();
+  const nestGroups = new Map<string, ParsedFileDiff[]>();
+  const consumedForFullStack = new Set<ParsedFileDiff>();
+
+  // Pass 1: React / Next.js triplets
+  const reactAnchors = new Map<
+    string,
+    { basePath: string; dir: string; stemLower: string; pascalLower: string; file: ParsedFileDiff }
+  >();
   for (const file of standaloneFiles) {
+    const base = getReactComponentAnchorBase(file.path);
+    if (!base) continue;
+    const norm = file.path.replace(/\\/g, '/');
+    const dir = path.posix.dirname(norm);
+    const stem = path.posix.basename(base);
+    reactAnchors.set(base, {
+      basePath: base,
+      dir,
+      stemLower: stem.toLowerCase(),
+      pascalLower: toPascalCase(stem).toLowerCase(),
+      file,
+    });
+  }
+
+  if (reactAnchors.size > 0) {
+    const reactCompanions = new Map<string, ParsedFileDiff[]>();
+    for (const [base, anchor] of reactAnchors.entries()) {
+      reactCompanions.set(base, [anchor.file]);
+    }
+
+    for (const file of standaloneFiles) {
+      if (getReactComponentAnchorBase(file.path)) continue;
+      const norm = file.path.replace(/\\/g, '/');
+      const dir = path.posix.dirname(norm);
+      const baseName = path.posix.basename(norm);
+      const baseLower = baseName.toLowerCase();
+
+      for (const [anchorBase, anchor] of reactAnchors.entries()) {
+        if (anchor.dir !== dir) continue;
+        const matchesStyle =
+          baseLower === `${anchor.stemLower}.module.css` ||
+          baseLower === `${anchor.stemLower}.module.scss` ||
+          baseLower === `${anchor.stemLower}.module.sass` ||
+          baseLower === `${anchor.stemLower}.module.less` ||
+          baseLower === `${anchor.stemLower}.css` ||
+          baseLower === `${anchor.stemLower}.scss` ||
+          baseLower === `${anchor.stemLower}.sass` ||
+          baseLower === `${anchor.stemLower}.less`;
+        const matchesTest =
+          baseLower === `${anchor.stemLower}.test.tsx` ||
+          baseLower === `${anchor.stemLower}.test.ts` ||
+          baseLower === `${anchor.stemLower}.test.jsx` ||
+          baseLower === `${anchor.stemLower}.test.js` ||
+          baseLower === `${anchor.stemLower}.spec.tsx` ||
+          baseLower === `${anchor.stemLower}.spec.ts` ||
+          baseLower === `${anchor.stemLower}.spec.jsx` ||
+          baseLower === `${anchor.stemLower}.spec.js`;
+        const hookStem = baseLower.replace(/\.(?:tsx|ts|jsx|js)$/, '');
+        const matchesHook =
+          /\.(?:tsx|ts|jsx|js)$/.test(baseLower) &&
+          (hookStem === `use${anchor.pascalLower}` ||
+            hookStem === `use-${anchor.stemLower}` ||
+            hookStem === `${anchor.stemLower}.hook` ||
+            hookStem === `${anchor.stemLower}.hooks`);
+
+        if (matchesStyle || matchesTest || matchesHook) {
+          reactCompanions.get(anchorBase)!.push(file);
+          consumedForFullStack.add(file);
+          break;
+        }
+      }
+    }
+
+    for (const [anchorBase, groupFiles] of reactCompanions.entries()) {
+      if (groupFiles.length >= 2) {
+        reactGroups.set(anchorBase, groupFiles);
+        for (const f of groupFiles) consumedForFullStack.add(f);
+      }
+    }
+  }
+
+  // Pass 2: NestJS feature modules (<name>.controller.ts + service + dto + module + spec)
+  const nestAnchors = new Map<
+    string,
+    { basePath: string; dir: string; stemLower: string; file: ParsedFileDiff }
+  >();
+  const nestControllerCountByDir = new Map<string, number>();
+
+  for (const file of standaloneFiles) {
+    if (consumedForFullStack.has(file)) continue;
+    const base = getNestControllerBasePath(file);
+    if (!base) continue;
+    const norm = file.path.replace(/\\/g, '/');
+    const dir = path.posix.dirname(norm);
+    const stem = path.posix.basename(base);
+    nestAnchors.set(base, {
+      basePath: base,
+      dir,
+      stemLower: stem.toLowerCase(),
+      file,
+    });
+    nestControllerCountByDir.set(dir, (nestControllerCountByDir.get(dir) ?? 0) + 1);
+  }
+
+  if (nestAnchors.size > 0) {
+    for (const [base, anchor] of nestAnchors.entries()) {
+      nestGroups.set(base, [anchor.file]);
+      consumedForFullStack.add(anchor.file);
+    }
+
+    const NEST_COMPANION_SUFFIX_RE =
+      /\.(?:service|dto|module|entity|repository|guard|interceptor|pipe|gateway|resolver|controller\.spec|service\.spec|spec)\.ts$/i;
+
+    for (const file of standaloneFiles) {
+      if (consumedForFullStack.has(file)) continue;
+      if (file.newContent && /from\s+['"]@angular\//.test(file.newContent)) continue;
+      const norm = file.path.replace(/\\/g, '/');
+      const dir = path.posix.dirname(norm);
+      const baseName = path.posix.basename(norm);
+      const baseLower = baseName.toLowerCase();
+
+      for (const [anchorBase, anchor] of nestAnchors.entries()) {
+        const sameDirStemMatch =
+          dir === anchor.dir &&
+          baseLower.startsWith(`${anchor.stemLower}.`) &&
+          NEST_COMPANION_SUFFIX_RE.test(baseLower);
+        const nestedDtoMatch =
+          (nestControllerCountByDir.get(anchor.dir) ?? 0) === 1 &&
+          (dir === `${anchor.dir}/dto` || dir === `${anchor.dir}/dtos`) &&
+          /\.dto\.ts$/i.test(baseLower);
+
+        if (sameDirStemMatch || nestedDtoMatch) {
+          nestGroups.get(anchorBase)!.push(file);
+          consumedForFullStack.add(file);
+          break;
+        }
+      }
+    }
+  }
+
+  const remainingStandaloneFiles = standaloneFiles.filter((f) => !consumedForFullStack.has(f));
+
+  // Build React/Next.js component-triplet units
+  for (const [basePath, groupFiles] of reactGroups.entries()) {
+    const reactFileOrder = (f: ParsedFileDiff): number => {
+      const lower = f.path.toLowerCase();
+      if (/\.(?:tsx|jsx)$/.test(lower) && !TEST_FILE_RE.test(lower)) return 0;
+      if (/\.hook|\buse[a-z]/i.test(path.posix.basename(lower))) return 1;
+      if (/\.(?:css|scss|sass|less)$/.test(lower)) return 2;
+      if (TEST_FILE_RE.test(lower)) return 3;
+      return 4;
+    };
+    groupFiles.sort((a, b) => reactFileOrder(a) - reactFileOrder(b));
+
+    const tsxFile = groupFiles.find((f) => /\.(?:tsx|jsx)$/i.test(f.path) && !TEST_FILE_RE.test(f.path));
+    const derivedName =
+      extractReactComponentName(tsxFile?.newContent) ??
+      toPascalCase(path.posix.basename(basePath));
+    const featureCluster = inferFeatureCluster(basePath);
+    const { riskScore, riskTier, riskReasons } = computeRisk(
+      'component-triplet',
+      groupFiles,
+      basePath,
+    );
+
+    units.push({
+      id: uniqueId(makeUnitId('comp', basePath)),
+      name: derivedName,
+      basePath,
+      featureCluster,
+      kind: 'component-triplet',
+      riskTier,
+      riskScore,
+      riskReasons,
+      files: groupFiles,
+      totalAdditions: groupFiles.reduce((s, f) => s + f.additions, 0),
+      totalDeletions: groupFiles.reduce((s, f) => s + f.deletions, 0),
+      blastRadius: [],
+      findingCounts: {
+        duplicate: 0,
+        structure: 0,
+        consistency: 0,
+        ast: 0,
+        ai: 0,
+        total: 0,
+      },
+    });
+  }
+
+  // Build NestJS module units (controller + service + dto + module)
+  for (const [basePath, groupFiles] of nestGroups.entries()) {
+    const nestFileOrder = (f: ParsedFileDiff): number => {
+      const lower = f.path.toLowerCase();
+      if (lower.endsWith('.controller.ts')) return 0;
+      if (lower.endsWith('.service.ts')) return 1;
+      if (lower.endsWith('.dto.ts')) return 2;
+      if (lower.endsWith('.module.ts')) return 3;
+      if (TEST_FILE_RE.test(lower)) return 5;
+      return 4;
+    };
+    groupFiles.sort((a, b) => nestFileOrder(a) - nestFileOrder(b));
+
+    const ctrlFile = groupFiles.find((f) => f.path.toLowerCase().endsWith('.controller.ts'));
+    const derivedName =
+      extractNestClassName(ctrlFile?.newContent) ??
+      `${toPascalCase(path.posix.basename(basePath))}Controller`;
+    const featureCluster = inferFeatureCluster(basePath);
+    const { riskScore, riskTier, riskReasons } = computeRisk('service', groupFiles, basePath);
+
+    units.push({
+      id: uniqueId(makeUnitId('service', basePath)),
+      name: derivedName,
+      basePath,
+      featureCluster,
+      kind: 'service',
+      riskTier,
+      riskScore,
+      riskReasons,
+      files: groupFiles,
+      totalAdditions: groupFiles.reduce((s, f) => s + f.additions, 0),
+      totalDeletions: groupFiles.reduce((s, f) => s + f.deletions, 0),
+      blastRadius: [],
+      findingCounts: {
+        duplicate: 0,
+        structure: 0,
+        consistency: 0,
+        ast: 0,
+        ai: 0,
+        total: 0,
+      },
+    });
+  }
+
+  // Build non-triplet units
+  for (const file of remainingStandaloneFiles) {
     const kind = mapFileToUnitKind(file);
     const featureCluster = inferFeatureCluster(file.path);
     const { riskScore, riskTier, riskReasons } = computeRisk(kind, [file], file.path);
@@ -461,7 +735,9 @@ export function groupIntoAngularUnits(files: ParsedFileDiff[]): {
     const tsClass =
       kind === 'service' || kind === 'routing-auth'
         ? extractClassNameFromTs(file.newContent)
-        : undefined;
+        : /\.(?:tsx|jsx)$/i.test(file.path) && !TEST_FILE_RE.test(file.path)
+          ? extractReactComponentName(file.newContent)
+          : undefined;
     const displayName = tsClass ?? path.posix.basename(file.path);
 
     units.push({

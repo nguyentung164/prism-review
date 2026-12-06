@@ -193,6 +193,16 @@ function isNoiseUnit(unit: AngularUnit): boolean {
 }
 
 function getPrimaryFilePath(unit: AngularUnit): string {
+  const controllerFile = unit.files.find(
+    (f) => /\.controller\.ts$/i.test(f.path) && !/\.(?:spec|test)\.[a-z0-9]+$/i.test(f.path),
+  );
+  if (controllerFile) return normalizePath(controllerFile.path);
+
+  const tsxFile = unit.files.find(
+    (f) => /\.(?:tsx|jsx)$/i.test(f.path) && !/\.(?:spec|test)\.[a-z0-9]+$/i.test(f.path),
+  );
+  if (tsxFile) return normalizePath(tsxFile.path);
+
   const preferredRoles: Array<ParsedFileDiff['role']> = [
     'component-ts',
     'service',
@@ -953,7 +963,8 @@ function inferSequenceRole(unit: AngularUnit, primaryFilePath: string): ArchifyS
   if (
     unit.kind === 'component-triplet' ||
     unit.files.some((f) => f.role === 'component-ts' || f.role === 'component-html' || f.role === 'directive') ||
-    /\.component\./i.test(lowerPath)
+    /\.component\./i.test(lowerPath) ||
+    /\.(?:tsx|jsx)$/i.test(lowerPath)
   ) {
     return 'ui';
   }
@@ -968,7 +979,10 @@ function inferSequenceRole(unit: AngularUnit, primaryFilePath: string): ArchifyS
 
   if (
     /(?:base[-_]?api|api[-_]?client|api[-_]?gateway|http[-_]?client)/i.test(lowerName) ||
-    /(?:base-api|api-client|api-gateway)\.service/i.test(lowerPath)
+    /(?:base-api|api-client|api-gateway)\.service/i.test(lowerPath) ||
+    /\.controller\.ts$/i.test(lowerPath) ||
+    /controller$/i.test(lowerName) ||
+    unit.files.some((f) => /\.controller\.ts$/i.test(f.path))
   ) {
     return 'api';
   }
@@ -1635,6 +1649,67 @@ function buildSequenceDiagram(
     }
   }
 
+  // 3b. Feature #6: FE <-> BE Full-Stack API Contract Bridge steps
+  const fullstackBridges = run.fullstackReport?.bridges ?? [];
+  const emittedBridgePairs = new Set<string>();
+  const resolvePidByFilePath = (rawPath: string): string | undefined => {
+    const norm = normalizePath(rawPath).toLowerCase();
+    return (
+      participantIdByPath.get(norm) ??
+      participantIdByPath.get(stripCodeExtension(norm)) ??
+      participantIdByPath.get(stripCodeExtension(path.posix.basename(norm)))
+    );
+  };
+
+  for (const bridge of fullstackBridges) {
+    const feNorm = normalizePath(bridge.frontendCall.filePath);
+    const fromPid = resolvePidByFilePath(feNorm);
+    const toPid = bridge.backendEndpoint
+      ? resolvePidByFilePath(bridge.backendEndpoint.filePath)
+      : bridge.status === 'missing-backend'
+        ? ensureSyntheticApi(bridge.path)
+        : undefined;
+
+    if (!fromPid || !toPid || fromPid === toPid) continue;
+
+    const isDrift =
+      bridge.status === 'dto-drift' ||
+      bridge.status === 'method-mismatch' ||
+      bridge.status === 'missing-backend';
+    const statusSuffix =
+      bridge.status === 'dto-drift'
+        ? ' [DTO Drift!]'
+        : bridge.status === 'method-mismatch'
+          ? ' [Method Mismatch!]'
+          : bridge.status === 'missing-backend'
+            ? ' [No BE Endpoint]'
+            : '';
+    const diagCode =
+      bridge.status === 'method-mismatch'
+        ? 'HTTP_METHOD'
+        : bridge.status === 'dto-drift'
+          ? 'DTO_DRIFT'
+          : bridge.status === 'missing-backend'
+            ? 'NO_ENDPOINT'
+            : undefined;
+
+    emittedBridgePairs.add(`${fromPid}->${toPid}`);
+    pushCandidate({
+      fromId: fromPid,
+      toId: toPid,
+      label: `${bridge.method} ${truncateText(bridge.path, 26)}${statusSuffix}`,
+      detail:
+        bridge.driftDetails.join(' · ') ||
+        `${bridge.frontendCall.callerName} → ${bridge.backendEndpoint?.controllerName ?? 'Backend API'} (${bridge.method} ${bridge.path})`,
+      kind: isDrift ? 'broken' : 'http',
+      filePath: feNorm,
+      line: bridge.frontendCall.line > 0 ? bridge.frontendCall.line : undefined,
+      diagnosticCode: diagCode,
+      priority: isDrift ? 975 : 880,
+      phase: 2,
+    });
+  }
+
   // 4. Fallback edges from ArchitectureGraph so diagrams with low code-hunk density stay rich
   const graphNodeById = new Map<string, ArchitectureGraphNode>(graph.nodes.map((n) => [n.id, n]));
   const codeExtractedPairs = new Set<string>(candidates.map((c) => `${c.fromId}->${c.toId}`));
@@ -1643,6 +1718,24 @@ function buildSequenceDiagram(
     const fromPid = participantIdByGraphNodeId.get(edge.source);
     const toPid = participantIdByGraphNodeId.get(edge.target);
     if (!fromPid || !toPid || fromPid === toPid) continue;
+
+    if (edge.isApiContractBridge) {
+      if (emittedBridgePairs.has(`${fromPid}->${toPid}`)) continue;
+      pushCandidate({
+        fromId: fromPid,
+        toId: toPid,
+        label: edge.label || 'API Contract',
+        detail: edge.contractDrift
+          ? `FE↔BE API Contract Drift: ${edge.label ?? ''}`
+          : `FE↔BE API Contract: ${edge.label ?? ''}`,
+        kind: edge.contractDrift ? 'broken' : 'http',
+        filePath: participantCatalog.get(fromPid)?.filePath,
+        diagnosticCode: edge.contractDrift ? 'DTO_DRIFT' : undefined,
+        priority: edge.contractDrift ? 965 : 870,
+        phase: 2,
+      });
+      continue;
+    }
 
     if (edge.kind === 'blast-radius') {
       if (codeExtractedPairs.has(`${toPid}->${fromPid}`)) continue;
@@ -1791,6 +1884,15 @@ function buildSequenceDiagram(
     (s) => s.kind === 'broken' && participantCatalog.get(s.fromId)?.role === 'external',
   );
   if (topBrokenExternal) trySelectStep(topBrokenExternal, 1);
+
+  const topBrokenBridge = rankedCandidates.find(
+    (s) =>
+      s.kind === 'broken' &&
+      (s.diagnosticCode === 'DTO_DRIFT' ||
+        s.diagnosticCode === 'HTTP_METHOD' ||
+        s.diagnosticCode === 'NO_ENDPOINT'),
+  );
+  if (topBrokenBridge) trySelectStep(topBrokenBridge, 1);
 
   const topRouteStep = rankedCandidates.find(
     (s) => participantCatalog.get(s.fromId)?.role === 'route',
@@ -2045,6 +2147,24 @@ function buildBeforeAfterDiff(
     findingsByUnitId.set(finding.unitId, list);
   }
 
+  // Feature #6: Index FE<->BE API contract bridges/drifts per normalized file path
+  const bridgesByFilePath = new Map<
+    string,
+    NonNullable<ReviewRun['fullstackReport']>['bridges']
+  >();
+  for (const bridge of run.fullstackReport?.bridges ?? []) {
+    const feKey = normalizePath(bridge.frontendCall.filePath);
+    const feList = bridgesByFilePath.get(feKey) ?? [];
+    feList.push(bridge);
+    bridgesByFilePath.set(feKey, feList);
+    if (bridge.backendEndpoint) {
+      const beKey = normalizePath(bridge.backendEndpoint.filePath);
+      const beList = bridgesByFilePath.get(beKey) ?? [];
+      beList.push(bridge);
+      bridgesByFilePath.set(beKey, beList);
+    }
+  }
+
   const candidates: CandidateBeforeAfter[] = [];
 
   // 1. PR units
@@ -2155,8 +2275,23 @@ function buildBeforeAfterDiff(
       }
     }
 
+    const unitBridges = unit.files.flatMap((f) => bridgesByFilePath.get(normalizePath(f.path)) ?? []);
+    const driftedBridges = unitBridges.filter(
+      (b) => b.status === 'dto-drift' || b.status === 'method-mismatch',
+    );
+    if (driftedBridges.length > 0) {
+      const firstDrift = driftedBridges[0];
+      const driftTag =
+        firstDrift.status === 'method-mismatch' ? 'Method Mismatch' : 'DTO Drift';
+      afterSummary = `${afterSummary} · FE↔BE ${driftTag} (${firstDrift.method} ${firstDrift.path})`;
+    } else if (unitBridges.length > 0) {
+      const firstMatched = unitBridges[0];
+      afterSummary = `${afterSummary} · API Contract ${firstMatched.method} ${firstMatched.path}`;
+    }
+
     const priority =
       (hasCircular ? 1000 : 0) +
+      (driftedBridges.length > 0 ? 940 + driftedBridges.length * 35 : 0) +
       (extBroken.length > 0 ? 950 + extBroken.length * 40 : 0) +
       (extCallers.length > 0 ? 700 + extCallers.length * 15 : 0) +
       (hasCrossFeature ? 450 : 0) +

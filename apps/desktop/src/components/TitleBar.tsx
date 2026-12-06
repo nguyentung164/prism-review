@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpenCheck,
+  Brain,
   Check,
   ChevronDown,
   Code2,
@@ -15,12 +16,16 @@ import {
   Network,
   PanelLeft,
   PanelRight,
+  Play,
   Radio,
   RefreshCw,
+  Scale,
   Send,
   SlidersHorizontal,
+  Sparkles,
   Sun,
-  Wallet
+  Wallet,
+  Wrench
 } from 'lucide-react';
 import type {
   AiBudgetStatusResponse,
@@ -74,6 +79,15 @@ interface TitleBarProps {
   onSelectEditor?: (editor: EditorId) => void;
   aiBudgetStatus?: AiBudgetStatusResponse | null;
   onOpenAiBudget?: () => void;
+  onOpenCrossExam?: () => void;
+  crossExamConsensusCount?: number;
+  onOpenPrHealer?: () => void;
+  onOpenWalkthrough?: () => void;
+  slopScore?: number | null;
+  onOpenTeamMemory?: () => void;
+  onOpenAutopilot?: () => void;
+  autopilotEnabled?: boolean;
+  autopilotUnread?: number;
 }
 
 const PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
@@ -164,18 +178,32 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     selectedEditor,
     onSelectEditor,
     aiBudgetStatus,
-    onOpenAiBudget
+    onOpenAiBudget,
+    onOpenCrossExam,
+    crossExamConsensusCount = 0,
+    onOpenPrHealer,
+    onOpenWalkthrough,
+    slopScore = null,
+    onOpenTeamMemory,
+    onOpenAutopilot,
+    autopilotEnabled = false,
+    autopilotUnread = 0
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
+    const [aiStudioOpen, setAiStudioOpen] = useState(false);
     const settingsRef = useRef<HTMLDivElement | null>(null);
+    const aiStudioRef = useRef<HTMLDivElement | null>(null);
     const inTauri = isTauri();
 
     useEffect(() => {
-      if (!settingsOpen) return;
+      if (!settingsOpen && !aiStudioOpen) return;
       const onDocClick = (e: MouseEvent) => {
         const target = e.target as Node;
-        if (settingsRef.current && !settingsRef.current.contains(target)) {
+        if (settingsOpen && settingsRef.current && !settingsRef.current.contains(target)) {
           setSettingsOpen(false);
+        }
+        if (aiStudioOpen && aiStudioRef.current && !aiStudioRef.current.contains(target)) {
+          setAiStudioOpen(false);
         }
       };
       const onKeyDown = (e: KeyboardEvent) => {
@@ -183,6 +211,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           e.preventDefault();
           e.stopPropagation();
           setSettingsOpen(false);
+          setAiStudioOpen(false);
         }
       };
       window.addEventListener('mousedown', onDocClick);
@@ -191,7 +220,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
         window.removeEventListener('mousedown', onDocClick);
         window.removeEventListener('keydown', onKeyDown, true);
       };
-    }, [settingsOpen]);
+    }, [settingsOpen, aiStudioOpen]);
+
+    const hasAiStudioMenu = Boolean(
+      onOpenCrossExam || onOpenPrHealer || onOpenWalkthrough || onOpenTeamMemory || onOpenAutopilot
+    );
 
     const installedEditors = editors ? editors.filter((e) => e.installed) : [];
     const effectiveSelectedEditor = selectedEditor ?? installedEditors[0]?.id;
@@ -335,6 +368,205 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   </button>
                 )}
 
+                {hasAiStudioMenu && (
+                  <div className="relative" ref={aiStudioRef} data-no-drag>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsOpen(false);
+                        setAiStudioOpen((v) => !v);
+                      }}
+                      aria-expanded={aiStudioOpen}
+                      aria-haspopup="menu"
+                      title="AI Studio — Thẩm phán AI, Tự chữa PR, Trình chiếu 60s, Team Memory & Autopilot"
+                      className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium transition-colors ${
+                        aiStudioOpen
+                          ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
+                          : 'bg-violet-500/12 text-violet-800 hover:bg-violet-500/20 dark:bg-violet-500/15 dark:text-violet-200 dark:hover:bg-violet-500/24'
+                      }`}
+                    >
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                      <span className="hidden whitespace-nowrap md:inline">AI Studio</span>
+                      {autopilotUnread > 0 && (
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500"
+                          aria-label={`${autopilotUnread} thông báo Autopilot mới`}
+                        />
+                      )}
+                      <ChevronDown
+                        className={`h-3 w-3 shrink-0 opacity-75 transition-transform duration-150 ${
+                          aiStudioOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {aiStudioOpen && (
+                      <div
+                        data-prism-popover="true"
+                        role="menu"
+                        className="prism-modal animate-fade-slide-up absolute left-0 top-9 z-50 flex w-80 flex-col gap-1 rounded-2xl p-1.5 shadow-xl"
+                      >
+                        <div className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                          Công cụ AI &amp; Tự động hóa
+                        </div>
+
+                        {onOpenCrossExam && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAiStudioOpen(false);
+                              onOpenCrossExam();
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2.5">
+                              <Scale className="h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />
+                              <span className="min-w-0">
+                                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
+                                  Hội đồng Thẩm phán (Claude ↔ Codex)
+                                </span>
+                                <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
+                                  Phản biện chéo chống báo sai
+                                </span>
+                              </span>
+                            </span>
+                            {crossExamConsensusCount > 0 && (
+                              <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+                                {crossExamConsensusCount} · 2/2
+                              </span>
+                            )}
+                          </button>
+                        )}
+
+                        {onOpenPrHealer && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAiStudioOpen(false);
+                              onOpenPrHealer();
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2.5">
+                              <Wrench className="h-4 w-4 shrink-0 text-cyan-700 dark:text-cyan-300" />
+                              <span className="min-w-0">
+                                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
+                                  Tự chữa lành PR (Worktree Healer)
+                                </span>
+                                <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
+                                  Sửa lỗi &amp; kiểm tra tsc trong nhánh cô lập
+                                </span>
+                              </span>
+                            </span>
+                          </button>
+                        )}
+
+                        {onOpenWalkthrough && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAiStudioOpen(false);
+                              onOpenWalkthrough();
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2.5">
+                              <Play className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
+                              <span className="min-w-0">
+                                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
+                                  Trình chiếu PR 60s &amp; AI Slop Radar
+                                </span>
+                                <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
+                                  Tóm tắt 5 chương &amp; đo điểm AI Slop
+                                </span>
+                              </span>
+                            </span>
+                            {typeof slopScore === 'number' && (
+                              <span
+                                className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                                  slopScore >= 55
+                                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                    : slopScore >= 25
+                                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                {slopScore}/100
+                              </span>
+                            )}
+                          </button>
+                        )}
+
+                        {onOpenTeamMemory && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAiStudioOpen(false);
+                              onOpenTeamMemory();
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2.5">
+                              <Brain className="h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />
+                              <span className="min-w-0">
+                                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
+                                  Team Review Memory (Học từ PR cũ)
+                                </span>
+                                <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
+                                  Rút ra quy tắc &amp; biên giới từ lịch sử PR
+                                </span>
+                              </span>
+                            </span>
+                          </button>
+                        )}
+
+                        {onOpenAutopilot && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAiStudioOpen(false);
+                              onOpenAutopilot();
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2.5">
+                              <Radio
+                                className={`h-4 w-4 shrink-0 ${
+                                  autopilotEnabled
+                                    ? 'text-emerald-700 dark:text-emerald-300'
+                                    : 'text-sky-700 dark:text-sky-300'
+                                }`}
+                              />
+                              <span className="min-w-0">
+                                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
+                                  Menu Bar Autopilot (Quét nền 0đ)
+                                </span>
+                                <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
+                                  Tự quét PR mới &amp; commit local trên Menu Bar
+                                </span>
+                              </span>
+                            </span>
+                            {autopilotUnread > 0 ? (
+                              <span className="shrink-0 rounded-full bg-rose-500/18 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-rose-700 dark:text-rose-300">
+                                {autopilotUnread}
+                              </span>
+                            ) : autopilotEnabled ? (
+                              <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                Bật
+                              </span>
+                            ) : null}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {liveWatchAvailable && onToggleLiveWatch && (
                   <button
                     type="button"
@@ -439,6 +671,43 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           {/* Launchpad-only quick access shortcuts (plenty of room when no PR loaded) */}
           {!activeRun && (
             <>
+              {onOpenAutopilot && (
+                <button
+                  type="button"
+                  onClick={onOpenAutopilot}
+                  className={`flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors ${
+                    autopilotEnabled
+                      ? 'bg-emerald-500/12 text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-200'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                  }`}
+                  title="macOS Menu Bar Autopilot — Quét sẵn 0đ AST-only cho PR mới & commit local"
+                >
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      autopilotEnabled ? 'bg-emerald-500' : 'bg-[var(--text-muted)]/60'
+                    }`}
+                  />
+                  <span className="hidden sm:inline">Autopilot</span>
+                  {autopilotUnread > 0 && (
+                    <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums text-rose-700 dark:text-rose-300">
+                      {autopilotUnread}
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {onOpenTeamMemory && (
+                <button
+                  type="button"
+                  onClick={onOpenTeamMemory}
+                  className="flex h-7 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                  title="Team Review Memory — Học quy tắc & biên giới kiến trúc từ lịch sử PR"
+                >
+                  <Brain className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+                  <span className="hidden md:inline">Team Memory</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={onOpenRuleStudio}

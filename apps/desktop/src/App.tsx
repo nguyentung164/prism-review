@@ -10,10 +10,16 @@ import React, {
 import { Minimize2 } from 'lucide-react';
 import type {
   AiBudgetStatusResponse,
+  AiSlopRadarReport,
   AngularUnit,
+  ApplyHealerPatchResponse,
   AppliedLocalPatchSummary,
+  AutopilotConfig,
+  AutopilotStatusResponse,
   BatchFindingUpdateItem,
   CreateManualFindingRequest,
+  CrossExamReport,
+  CrossExamRequest,
   DetectedEditor,
   EditorId,
   EnvironmentStatus,
@@ -21,21 +27,28 @@ import type {
   FindingDecision,
   InboxPrItem,
   LaunchTarget,
+  PrHealerRequest,
+  PrHealerSession,
+  PrWalkthroughBundle,
   ReadingChapterId,
   ReviewProvider,
   ReviewRun,
   ReviewRunSummary,
   ScanProgressEvent,
   SuppressionScope,
+  TeamMemoryLearnRequest,
+  TeamMemoryProfile,
   UnitAiReviewResponse,
   WorkingTreeMode
 } from '@prism/shared';
 import {
   apiClient,
   isFullReviewRun,
+  isTauri,
   openExternalUrl,
   subscribeRunStream,
   takeTauriLaunchArgs,
+  updateTauriTrayBadge,
   type RepoInfoResponse,
   type RunUpdatePayload
 } from './api/client';
@@ -125,6 +138,31 @@ const aiBudgetLazy = createPrefetchableLazy(() =>
     default: m.AiBudgetModal
   }))
 );
+const crossExamLazy = createPrefetchableLazy(() =>
+  import('./components/CrossExamModal').then((m) => ({
+    default: m.CrossExamModal
+  }))
+);
+const prHealerLazy = createPrefetchableLazy(() =>
+  import('./components/PrHealerModal').then((m) => ({
+    default: m.PrHealerModal
+  }))
+);
+const autopilotLazy = createPrefetchableLazy(() =>
+  import('./components/AutopilotModal').then((m) => ({
+    default: m.AutopilotModal
+  }))
+);
+const teamMemoryLazy = createPrefetchableLazy(() =>
+  import('./components/TeamMemoryModal').then((m) => ({
+    default: m.TeamMemoryModal
+  }))
+);
+const prWalkthroughLazy = createPrefetchableLazy(() =>
+  import('./components/PrWalkthroughModal').then((m) => ({
+    default: m.PrWalkthroughModal
+  }))
+);
 
 const RuleStudioModal = ruleStudioLazy.Component;
 const ExportActionModal = exportActionLazy.Component;
@@ -135,6 +173,11 @@ const ShortcutsHelpModal = shortcutsHelpLazy.Component;
 const InteractiveTourOverlay = interactiveTourLazy.Component;
 const VerificationStudioModal = verificationStudioLazy.Component;
 const AiBudgetModal = aiBudgetLazy.Component;
+const CrossExamModal = crossExamLazy.Component;
+const PrHealerModal = prHealerLazy.Component;
+const AutopilotModal = autopilotLazy.Component;
+const TeamMemoryModal = teamMemoryLazy.Component;
+const PrWalkthroughModal = prWalkthroughLazy.Component;
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
 const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
@@ -501,6 +544,38 @@ export const App: React.FC = () => {
   const [guideHubTab, setGuideHubTab] = useState<GuideHubTab>('quickstart');
   const [aiBudgetOpen, setAiBudgetOpen] = useState(false);
   const [aiBudgetStatus, setAiBudgetStatus] = useState<AiBudgetStatusResponse | null>(null);
+
+  // Next-Gen WOW Suite Modals (Features #1, #2, #4, #5, #7)
+  const [crossExamOpen, setCrossExamOpen] = useState(false);
+  const [crossExamReport, setCrossExamReport] = useState<CrossExamReport | null>(null);
+  const [crossExamRunning, setCrossExamRunning] = useState(false);
+  const [crossExamError, setCrossExamError] = useState<string | null>(null);
+
+  const [prHealerOpen, setPrHealerOpen] = useState(false);
+  const [prHealerSession, setPrHealerSession] = useState<PrHealerSession | null>(null);
+  const [prHealerRunning, setPrHealerRunning] = useState(false);
+  const [prHealerApplying, setPrHealerApplying] = useState(false);
+  const [prHealerError, setPrHealerError] = useState<string | null>(null);
+  const [prHealerAppliedBackup, setPrHealerAppliedBackup] =
+    useState<ApplyHealerPatchResponse | null>(null);
+
+  const [autopilotOpen, setAutopilotOpen] = useState(false);
+  const [autopilotStatus, setAutopilotStatus] = useState<AutopilotStatusResponse | null>(null);
+  const [autopilotLoading, setAutopilotLoading] = useState(false);
+  const [autopilotPolling, setAutopilotPolling] = useState(false);
+
+  const [teamMemoryOpen, setTeamMemoryOpen] = useState(false);
+  const [teamMemoryProfile, setTeamMemoryProfile] = useState<TeamMemoryProfile | null>(null);
+  const teamMemoryLoadSeqRef = useRef(0);
+  const [teamMemoryLearning, setTeamMemoryLearning] = useState(false);
+  const [teamMemorySaving, setTeamMemorySaving] = useState(false);
+  const [teamMemoryError, setTeamMemoryError] = useState<string | null>(null);
+
+  const [walkthroughOpen, setWalkthroughOpen] = useState(false);
+  const [walkthroughBundle, setWalkthroughBundle] = useState<PrWalkthroughBundle | null>(null);
+  const [walkthroughSlopRadar, setWalkthroughSlopRadar] = useState<AiSlopRadarReport | null>(null);
+  const [walkthroughLoading, setWalkthroughLoading] = useState(false);
+  const [walkthroughError, setWalkthroughError] = useState<string | null>(null);
   const [tourOpen, setTourOpen] = useState(false);
   const [tourStepIndex, setTourStepIndex] = useState(0);
   const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
@@ -639,6 +714,18 @@ export const App: React.FC = () => {
       setAiBudgetStatus(status);
     } catch {
       // ignore if engine offline
+    }
+  }, []);
+
+  const refreshAutopilotStatus = useCallback(async () => {
+    setAutopilotLoading(true);
+    try {
+      const status = await apiClient.getAutopilotStatus();
+      setAutopilotStatus(status);
+    } catch {
+      // ignore if engine offline
+    } finally {
+      setAutopilotLoading(false);
     }
   }, []);
 
@@ -940,14 +1027,15 @@ export const App: React.FC = () => {
 
       setEngineOffline(false);
       setEngineConnected(true);
-      // Fire runs + health + AI budget status in parallel immediately after sub-1ms ping!
+      // Fire runs + health + AI budget + Autopilot status in parallel immediately after sub-1ms ping!
       void loadHealthBackground();
       void refreshRuns();
       void refreshAiBudgetStatus();
+      void refreshAutopilotStatus();
     } finally {
       bootingRef.current = false;
     }
-  }, [loadHealthBackground, refreshAiBudgetStatus, refreshRuns]);
+  }, [loadHealthBackground, refreshAiBudgetStatus, refreshAutopilotStatus, refreshRuns]);
 
   useEffect(() => {
     void bootEngine();
@@ -994,6 +1082,53 @@ export const App: React.FC = () => {
     }
     prevActiveRepoPathRef.current = nextRepo;
   }, [activeRun?.repoPath]);
+
+  // Sync macOS Menu Bar tray badge whenever Autopilot status changes
+  useEffect(() => {
+    if (!autopilotStatus) return;
+    void updateTauriTrayBadge(autopilotStatus.traySummary, autopilotStatus.badgeCount);
+  }, [autopilotStatus]);
+
+  // Listen for macOS Menu Bar tray event "prism://open-autopilot" safely in Tauri (no-op in browser)
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+
+    void (async () => {
+      try {
+        const { listen } = await import('@tauri-apps/api/event');
+        const stop = await listen('prism://open-autopilot', () => {
+          setAutopilotOpen(true);
+          void refreshAutopilotStatus();
+        });
+        if (disposed) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      } catch {
+        // Safely ignore if Tauri event API is unavailable
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [refreshAutopilotStatus]);
+
+  // Reset run-scoped Next-Gen WOW Suite state when switching to a different review run
+  useEffect(() => {
+    setCrossExamReport(activeRun?.crossExamReport ?? null);
+    setCrossExamError(null);
+    setPrHealerSession(null);
+    setPrHealerError(null);
+    setPrHealerAppliedBackup(null);
+    setWalkthroughBundle(null);
+    setWalkthroughSlopRadar(activeRun?.slopRadar ?? null);
+    setWalkthroughError(null);
+  }, [activeRun?.id]);
 
   // Cleanup SSE, Live Watch streams, and active pane resize listeners on unmount
   useEffect(() => {
@@ -1078,6 +1213,11 @@ export const App: React.FC = () => {
       void shortcutsHelpLazy.preload().catch(() => {});
       void interactiveTourLazy.preload().catch(() => {});
       void aiBudgetLazy.preload().catch(() => {});
+      void crossExamLazy.preload().catch(() => {});
+      void prHealerLazy.preload().catch(() => {});
+      void autopilotLazy.preload().catch(() => {});
+      void teamMemoryLazy.preload().catch(() => {});
+      void prWalkthroughLazy.preload().catch(() => {});
       void apiClient.getArchifyBundle(activeRunId).catch(() => {});
       void apiClient.generateTestPlan(activeRunId).catch(() => {});
       void apiClient.getMcpConfig().catch(() => {});
@@ -1669,6 +1809,9 @@ export const App: React.FC = () => {
     setScanProgress(null);
     setDismissedRunningOverlay(false);
     setVerificationOpen(false);
+    setCrossExamOpen(false);
+    setPrHealerOpen(false);
+    setWalkthroughOpen(false);
     setBrokenSelectorCount(0);
     lastSelfHealingRunIdRef.current = null;
     if (zenModeRef.current) {
@@ -1730,6 +1873,9 @@ export const App: React.FC = () => {
     setScanProgress(null);
     setDismissedRunningOverlay(false);
     setVerificationOpen(false);
+    setCrossExamOpen(false);
+    setPrHealerOpen(false);
+    setWalkthroughOpen(false);
     setBrokenSelectorCount(0);
     lastSelfHealingRunIdRef.current = null;
     setSidebarSearch('');
@@ -3110,6 +3256,454 @@ export const App: React.FC = () => {
     setVerificationOpen(true);
   }, []);
 
+  // Next-Gen WOW Suite Modal Openers & Handlers (Features #1, #2, #4, #5, #7)
+  const effectiveTeamMemoryRepoPath = activeRun?.repoPath || repoPath || recentRepos[0] || '';
+
+  const handleOpenCrossExam = useCallback(() => {
+    const currentRun = activeRunRef.current;
+    if (!currentRun) return;
+    setCrossExamError(null);
+    setCrossExamOpen(true);
+    if (!crossExamReport && !currentRun.crossExamReport) {
+      void apiClient
+        .getCrossExam(currentRun.id)
+        .then((res) => {
+          if (activeRunIdRef.current === currentRun.id && res.report) {
+            setCrossExamReport(res.report);
+          }
+        })
+        .catch(() => {
+          // ignore if no saved report exists yet
+        });
+    }
+  }, [crossExamReport]);
+
+  const handleRunCrossExam = useCallback(
+    async (req: CrossExamRequest) => {
+      const currentRun = activeRunRef.current;
+      if (!currentRun || crossExamRunning) return;
+      setCrossExamRunning(true);
+      setCrossExamError(null);
+      try {
+        const res = await apiClient.runCrossExam(currentRun.id, req);
+        if (activeRunIdRef.current === currentRun.id) {
+          setCrossExamReport(res.report);
+          if (res.run) {
+            apiClient.invalidateRunCaches(res.run.id);
+            setActiveRun(res.run);
+          }
+        }
+        void refreshAiBudgetStatus();
+        notify(
+          'success',
+          'Hoàn tất Phản biện chéo AI (Claude ↔ Codex)',
+          `Xác thực kép ${res.report.summary.consensus} · Tranh luận ${res.report.summary.disputed} · Bác bỏ ${res.report.summary.refuted}`
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Không thể chạy phiên phản biện chéo AI';
+        setCrossExamError(msg);
+        notify('error', 'Phản biện chéo AI thất bại', msg);
+      } finally {
+        setCrossExamRunning(false);
+      }
+    },
+    [crossExamRunning, notify, refreshAiBudgetStatus]
+  );
+
+  const handleCrossExamApplyDecision = useCallback(
+    async (findingId: string, decision: FindingDecision) => {
+      await handleUpdateFinding(findingId, { decision });
+    },
+    [handleUpdateFinding]
+  );
+
+  const handleCrossExamJumpToFinding = useCallback(
+    (finding: Finding) => {
+      setCrossExamOpen(false);
+      handleJumpToFile(finding.filePath, finding.id, finding.line);
+    },
+    [handleJumpToFile]
+  );
+
+  const handleOpenPrHealer = useCallback(() => {
+    const currentRun = activeRunRef.current;
+    if (!currentRun) return;
+    setPrHealerError(null);
+    setPrHealerOpen(true);
+    void apiClient
+      .listPrHealerSessions(currentRun.id)
+      .then((res) => {
+        if (activeRunIdRef.current === currentRun.id && res.sessions.length > 0) {
+          setPrHealerSession((prev) => prev ?? res.sessions[0]);
+        }
+      })
+      .catch(() => {
+        // ignore if no previous sessions
+      });
+  }, []);
+
+  const handleStartPrHealer = useCallback(
+    async (req: PrHealerRequest) => {
+      const currentRun = activeRunRef.current;
+      if (!currentRun || prHealerRunning) return;
+      setPrHealerRunning(true);
+      setPrHealerError(null);
+      setPrHealerAppliedBackup(null);
+      try {
+        const session = await apiClient.startPrHealer(currentRun.id, req);
+        if (activeRunIdRef.current === currentRun.id) {
+          setPrHealerSession(session);
+        }
+        if (session.status === 'verified-ready' || session.status === 'partial') {
+          notify(
+            'success',
+            'PR Healer đã tạo bản vá trong Worktree cô lập',
+            `Đã vá ${session.resolvedFindingIds.length} lỗi trên ${session.filePatches.length} file. Kiểm tra diff trước khi Áp dụng.`
+          );
+        } else if (session.status === 'failed') {
+          notify('error', 'PR Healer chưa tạo được bản vá', session.error || session.summary);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Không thể chạy Autonomous PR Healer';
+        setPrHealerError(msg);
+        notify('error', 'Chạy Autonomous PR Healer thất bại', msg);
+      } finally {
+        setPrHealerRunning(false);
+      }
+    },
+    [prHealerRunning, notify]
+  );
+
+  const handleApplyHealerPatch = useCallback(
+    async (sessionId: string) => {
+      if (prHealerApplying) return;
+      setPrHealerApplying(true);
+      setPrHealerError(null);
+      try {
+        const res = await apiClient.applyHealerSession(sessionId);
+        setPrHealerAppliedBackup(res);
+        setPrHealerSession((prev) =>
+          prev && prev.id === sessionId ? { ...prev, status: 'applied' } : prev
+        );
+        notify(
+          'success',
+          `Đã áp dụng bản vá vào ${res.appliedFiles.length} file`,
+          'Có thể bấm Hoàn tác ngay trong PR Healer nếu cần khôi phục.'
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Không thể áp dụng bản vá PR Healer';
+        setPrHealerError(msg);
+        notify('error', 'Áp dụng bản vá thất bại', msg);
+      } finally {
+        setPrHealerApplying(false);
+      }
+    },
+    [prHealerApplying, notify]
+  );
+
+  const handleUndoHealerPatch = useCallback(
+    async (backupId: string) => {
+      if (prHealerApplying) return;
+      setPrHealerApplying(true);
+      setPrHealerError(null);
+      try {
+        const res = await apiClient.undoHealerPatch(backupId);
+        setPrHealerAppliedBackup(null);
+        const currentRunId = activeRunIdRef.current;
+        let refreshedSession: PrHealerSession | null = null;
+        if (currentRunId) {
+          try {
+            const list = await apiClient.listPrHealerSessions(currentRunId);
+            refreshedSession = list.sessions[0] ?? null;
+          } catch {
+            // fallback to optimistic status below
+          }
+        }
+        setPrHealerSession((prev) =>
+          refreshedSession ??
+          (prev && prev.status === 'applied' ? { ...prev, status: 'verified-ready' } : prev)
+        );
+        notify(
+          'info',
+          `Đã hoàn tác ${res.restoredFiles.length} file từ bản sao lưu`,
+          'Mã nguồn đã được khôi phục nguyên trạng.'
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Không thể hoàn tác bản vá PR Healer';
+        setPrHealerError(msg);
+        notify('error', 'Hoàn tác bản vá thất bại', msg);
+      } finally {
+        setPrHealerApplying(false);
+      }
+    },
+    [prHealerApplying, notify]
+  );
+
+  const handleDiscardHealerSession = useCallback(
+    async (sessionId: string) => {
+      if (prHealerApplying) return;
+      setPrHealerApplying(true);
+      setPrHealerError(null);
+      try {
+        const res = await apiClient.discardHealerSession(sessionId);
+        setPrHealerSession(res.session);
+        setPrHealerAppliedBackup(null);
+        notify('info', 'Đã hủy phiên bản vá PR Healer');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Không thể hủy phiên PR Healer';
+        setPrHealerError(msg);
+        notify('error', 'Hủy phiên PR Healer thất bại', msg);
+      } finally {
+        setPrHealerApplying(false);
+      }
+    },
+    [prHealerApplying, notify]
+  );
+
+  const handleOpenAutopilot = useCallback(() => {
+    setAutopilotOpen(true);
+    void refreshAutopilotStatus();
+  }, [refreshAutopilotStatus]);
+
+  const handleUpdateAutopilotConfig = useCallback(
+    async (patch: Partial<AutopilotConfig>) => {
+      try {
+        const status = await apiClient.updateAutopilotConfig(patch);
+        setAutopilotStatus(status);
+        if (typeof patch.enabled === 'boolean') {
+          notify(
+            'success',
+            patch.enabled
+              ? 'Đã bật macOS Menu Bar Autopilot (Quét nền 0đ)'
+              : 'Đã tạm dừng Menu Bar Autopilot'
+          );
+        }
+      } catch (err) {
+        notify(
+          'error',
+          'Không thể cập nhật cài đặt Autopilot',
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    },
+    [notify]
+  );
+
+  const handleAddAutopilotRepo = useCallback(
+    async (targetPath: string) => {
+      try {
+        const status = await apiClient.addAutopilotRepo(targetPath);
+        setAutopilotStatus(status);
+        notify('success', 'Đã thêm repository vào danh sách theo dõi Autopilot', targetPath);
+      } catch (err) {
+        notify(
+          'error',
+          'Không thể thêm repository vào Autopilot',
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    },
+    [notify]
+  );
+
+  const handleRemoveAutopilotRepo = useCallback(
+    async (targetPath: string) => {
+      try {
+        const status = await apiClient.removeAutopilotRepo(targetPath);
+        setAutopilotStatus(status);
+        notify('info', 'Đã gỡ repository khỏi Autopilot', targetPath);
+      } catch (err) {
+        notify(
+          'error',
+          'Không thể gỡ repository khỏi Autopilot',
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    },
+    [notify]
+  );
+
+  const handlePollAutopilotNow = useCallback(async () => {
+    if (autopilotPolling) return;
+    setAutopilotPolling(true);
+    try {
+      const res = await apiClient.pollAutopilotNow();
+      setAutopilotStatus(res.status);
+      if (res.newEvents.length > 0) {
+        notify(
+          'success',
+          `Autopilot quét xong — phát hiện ${res.newEvents.length} sự kiện mới`,
+          res.newEvents[0]?.title
+        );
+      } else {
+        notify('info', 'Autopilot đã quét xong — chưa có PR hoặc commit mới');
+      }
+    } catch (err) {
+      notify(
+        'error',
+        'Quét nền Autopilot thất bại',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setAutopilotPolling(false);
+    }
+  }, [autopilotPolling, notify]);
+
+  const handleMarkAllAutopilotRead = useCallback(async () => {
+    try {
+      const status = await apiClient.markAllAutopilotEventsRead();
+      setAutopilotStatus(status);
+    } catch (err) {
+      notify(
+        'error',
+        'Không thể đánh dấu đã đọc',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  }, [notify]);
+
+  const handleOpenRunFromAutopilot = useCallback(
+    (runId: string) => {
+      setAutopilotOpen(false);
+      const matchingUnread = autopilotStatus?.events.filter(
+        (ev) => ev.runId === runId && !ev.read
+      );
+      if (matchingUnread && matchingUnread.length > 0) {
+        void Promise.all(matchingUnread.map((ev) => apiClient.markAutopilotEventRead(ev.id)))
+          .then((results) => {
+            const latest = results[results.length - 1];
+            if (latest) setAutopilotStatus(latest);
+          })
+          .catch(() => {
+            // ignore non-critical badge update error
+          });
+      }
+      void attachToRun(runId);
+    },
+    [attachToRun, autopilotStatus?.events]
+  );
+
+  const handleOpenTeamMemory = useCallback(() => {
+    const targetPath = activeRunRef.current?.repoPath || repoPath || recentRepos[0] || '';
+    const seq = ++teamMemoryLoadSeqRef.current;
+    setTeamMemoryError(null);
+    setTeamMemoryOpen(true);
+    if (!targetPath) {
+      setTeamMemoryProfile(null);
+      return;
+    }
+    setTeamMemoryProfile((prev) => (prev?.repoPath === targetPath ? prev : null));
+    void apiClient
+      .getTeamMemory(targetPath)
+      .then((res) => {
+        if (seq !== teamMemoryLoadSeqRef.current) return;
+        setTeamMemoryProfile(res.profile);
+      })
+      .catch(() => {
+        if (seq !== teamMemoryLoadSeqRef.current) return;
+        setTeamMemoryProfile(null);
+      });
+  }, [repoPath, recentRepos]);
+
+  const handleLearnTeamMemory = useCallback(
+    async (req: TeamMemoryLearnRequest) => {
+      if (teamMemoryLearning) return;
+      const seq = ++teamMemoryLoadSeqRef.current;
+      setTeamMemoryLearning(true);
+      setTeamMemoryError(null);
+      try {
+        const profile = await apiClient.learnTeamMemory(req);
+        if (seq === teamMemoryLoadSeqRef.current) {
+          setTeamMemoryProfile(profile);
+        }
+        notify(
+          'success',
+          'Đã học xong Bộ nhớ Review của Team',
+          `Quét ${profile.scannedPrCount} PR · tìm thấy ${profile.patterns.length} mẫu lặp lại & ${profile.boundaries.length} biên giới kiến trúc.`
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Không thể học lịch sử PR của repository này';
+        setTeamMemoryError(msg);
+        notify('error', 'Quét Team Review Memory thất bại', msg);
+      } finally {
+        setTeamMemoryLearning(false);
+      }
+    },
+    [teamMemoryLearning, notify]
+  );
+
+  const handleSaveTeamMemory = useCallback(
+    async (patternIds: string[], boundaryIds: string[]) => {
+      const targetPath = effectiveTeamMemoryRepoPath || teamMemoryProfile?.repoPath || '';
+      if (!targetPath || teamMemorySaving) return;
+      setTeamMemorySaving(true);
+      setTeamMemoryError(null);
+      try {
+        const res = await apiClient.saveTeamMemoryRules(targetPath, patternIds, boundaryIds);
+        if (res.profile) {
+          setTeamMemoryProfile(res.profile);
+        }
+        notify(
+          'success',
+          `Đã lưu ${res.savedRulesCount} rule & ${res.savedBoundariesCount} biên giới kiến trúc`,
+          res.rulesFilePath
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Không thể lưu quy tắc Team Memory';
+        setTeamMemoryError(msg);
+        notify('error', 'Lưu quy tắc Team Memory thất bại', msg);
+      } finally {
+        setTeamMemorySaving(false);
+      }
+    },
+    [effectiveTeamMemoryRepoPath, teamMemoryProfile?.repoPath, teamMemorySaving, notify]
+  );
+
+  const fetchPrWalkthrough = useCallback(
+    async (runId: string) => {
+      setWalkthroughLoading(true);
+      setWalkthroughError(null);
+      try {
+        const res = await apiClient.getPrWalkthrough(runId);
+        if (activeRunIdRef.current === runId) {
+          setWalkthroughBundle(res.walkthrough);
+          setWalkthroughSlopRadar(res.slopRadar);
+          setActiveRun((prev) =>
+            prev && prev.id === runId ? { ...prev, slopRadar: res.slopRadar } : prev
+          );
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Không thể tổng hợp PR Walkthrough 60s & AI Slop Radar';
+        if (activeRunIdRef.current === runId) {
+          setWalkthroughError(msg);
+        }
+        notify('error', 'Tải PR Walkthrough 60s thất bại', msg);
+      } finally {
+        setWalkthroughLoading(false);
+      }
+    },
+    [notify]
+  );
+
+  const handleOpenWalkthrough = useCallback(() => {
+    const currentRun = activeRunRef.current;
+    if (!currentRun) return;
+    setWalkthroughError(null);
+    setWalkthroughOpen(true);
+    if (!walkthroughBundle || walkthroughBundle.runId !== currentRun.id) {
+      void fetchPrWalkthrough(currentRun.id);
+    }
+  }, [walkthroughBundle, fetchPrWalkthrough]);
+
+  const handleRefreshWalkthrough = useCallback(() => {
+    const currentRun = activeRunRef.current;
+    if (!currentRun) return;
+    void fetchPrWalkthrough(currentRun.id);
+  }, [fetchPrWalkthrough]);
+
   const handleOpenGuideHub = useCallback((tab: GuideHubTab = 'quickstart') => {
     setGuideHubTab(tab);
     setShortcutsHelpOpen(true);
@@ -3128,6 +3722,11 @@ export const App: React.FC = () => {
     // Close any open modal so the spotlight tour has a clean stage
     setShortcutsHelpOpen(false);
     setAiBudgetOpen(false);
+    setCrossExamOpen(false);
+    setPrHealerOpen(false);
+    setAutopilotOpen(false);
+    setTeamMemoryOpen(false);
+    setWalkthroughOpen(false);
     setCommandState((prev) => (prev.open ? { ...prev, open: false } : prev));
     setBriefingOpen(false);
     setVerificationOpen(false);
@@ -3587,6 +4186,11 @@ export const App: React.FC = () => {
           if (prev.open) return { ...prev, open: false };
           setShortcutsHelpOpen(false);
           setAiBudgetOpen(false);
+          setCrossExamOpen(false);
+          setPrHealerOpen(false);
+          setAutopilotOpen(false);
+          setTeamMemoryOpen(false);
+          setWalkthroughOpen(false);
           setBriefingOpen(false);
           setVerificationOpen(false);
           setRuleStudioOpen(false);
@@ -3604,6 +4208,11 @@ export const App: React.FC = () => {
           if (prev.open && prev.mode === 'diff') return { ...prev, open: false };
           setShortcutsHelpOpen(false);
           setAiBudgetOpen(false);
+          setCrossExamOpen(false);
+          setPrHealerOpen(false);
+          setAutopilotOpen(false);
+          setTeamMemoryOpen(false);
+          setWalkthroughOpen(false);
           setBriefingOpen(false);
           setVerificationOpen(false);
           setRuleStudioOpen(false);
@@ -3616,8 +4225,14 @@ export const App: React.FC = () => {
 
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
+        let handled = true;
         if (tourBlocking) handleCloseTour(false);
         else if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
+        else if (teamMemoryOpen) setTeamMemoryOpen(false);
+        else if (crossExamOpen) setCrossExamOpen(false);
+        else if (prHealerOpen) setPrHealerOpen(false);
+        else if (autopilotOpen) setAutopilotOpen(false);
+        else if (walkthroughOpen) setWalkthroughOpen(false);
         else if (aiBudgetOpen) setAiBudgetOpen(false);
         else if (shortcutsHelpOpen) setShortcutsHelpOpen(false);
         else if (commandState.open) setCommandState((prev) => ({ ...prev, open: false }));
@@ -3627,6 +4242,8 @@ export const App: React.FC = () => {
           setRuleStudioOpen(false);
           setRuleStudioDraft({});
         } else if (exportModal.open) setExportModal((prev) => ({ ...prev, open: false }));
+        else handled = false;
+        if (handled) e.preventDefault();
         return;
       }
 
@@ -3651,7 +4268,12 @@ export const App: React.FC = () => {
         !codePeek.open &&
         !briefingOpen &&
         !verificationOpen &&
-        !aiBudgetOpen
+        !aiBudgetOpen &&
+        !crossExamOpen &&
+        !prHealerOpen &&
+        !autopilotOpen &&
+        !teamMemoryOpen &&
+        !walkthroughOpen
       ) {
         e.preventDefault();
         if (shortcutsHelpOpen) {
@@ -3671,6 +4293,11 @@ export const App: React.FC = () => {
         briefingOpen ||
         verificationOpen ||
         aiBudgetOpen ||
+        crossExamOpen ||
+        prHealerOpen ||
+        autopilotOpen ||
+        teamMemoryOpen ||
+        walkthroughOpen ||
         shortcutsHelpOpen ||
         !activeRun
       ) {
@@ -3794,9 +4421,11 @@ export const App: React.FC = () => {
   }, [
     activeRun,
     aiBudgetOpen,
+    autopilotOpen,
     briefingOpen,
     codePeek.open,
     commandState.open,
+    crossExamOpen,
     exportModal.open,
     handleChangeTab,
     handleCloseTour,
@@ -3809,13 +4438,22 @@ export const App: React.FC = () => {
     handleToggleUnitReviewed,
     handleToggleZenMode,
     handleUpdateFinding,
+    prHealerOpen,
     ruleStudioOpen,
     selectedUnitId,
     shortcutsHelpOpen,
     showScanOverlay,
+    teamMemoryOpen,
     tourOpen,
-    verificationOpen
+    verificationOpen,
+    walkthroughOpen
   ]);
+
+  const effectiveCrossExamReport = crossExamReport ?? activeRun?.crossExamReport ?? null;
+  const effectiveSlopScore =
+    walkthroughSlopRadar?.overallSlopScore ?? activeRun?.slopRadar?.overallSlopScore ?? null;
+  const autopilotEnabled = Boolean(autopilotStatus?.config?.enabled);
+  const autopilotUnread = autopilotStatus?.unreadCount ?? 0;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -3862,6 +4500,15 @@ export const App: React.FC = () => {
         onSelectEditor={handleSelectEditor}
         aiBudgetStatus={aiBudgetStatus}
         onOpenAiBudget={handleOpenAiBudget}
+        onOpenCrossExam={handleOpenCrossExam}
+        crossExamConsensusCount={effectiveCrossExamReport?.summary.consensus ?? 0}
+        onOpenPrHealer={handleOpenPrHealer}
+        onOpenWalkthrough={handleOpenWalkthrough}
+        slopScore={effectiveSlopScore}
+        onOpenTeamMemory={handleOpenTeamMemory}
+        onOpenAutopilot={handleOpenAutopilot}
+        autopilotEnabled={autopilotEnabled}
+        autopilotUnread={autopilotUnread}
       />
 
       {/* Main Content Stage: Launchpad | Scan Progress | 3-Pane Cockpit */}
@@ -3911,6 +4558,10 @@ export const App: React.FC = () => {
           onDismissOnboarding={handleDismissOnboarding}
           aiBudgetStatus={aiBudgetStatus}
           onOpenAiBudget={handleOpenAiBudget}
+          autopilotEnabled={autopilotEnabled}
+          autopilotUnread={autopilotUnread}
+          onOpenAutopilot={handleOpenAutopilot}
+          onOpenTeamMemory={handleOpenTeamMemory}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -3939,6 +4590,7 @@ export const App: React.FC = () => {
             brokenSelectorCount={brokenSelectorCount}
             usdToVndRate={aiBudgetStatus?.settings.usdToVndRate}
             onOpenAiBudget={handleOpenAiBudget}
+            onOpenWalkthrough={handleOpenWalkthrough}
           />
 
           {/* 3-Pane Resizable Review Cockpit */}
@@ -4140,6 +4792,11 @@ export const App: React.FC = () => {
             onOpenBriefing={handleOpenBriefingOverview}
             onOpenArchitectureGraph={handleOpenArchitectureGraph}
             onOpenVerificationStudio={handleOpenVerificationStudio}
+            onOpenCrossExam={handleOpenCrossExam}
+            onOpenPrHealer={handleOpenPrHealer}
+            onOpenAutopilot={handleOpenAutopilot}
+            onOpenTeamMemory={handleOpenTeamMemory}
+            onOpenWalkthrough={handleOpenWalkthrough}
             onToggleLiveWatch={isWorkingTreeRun ? handleToggleLiveWatch : undefined}
             liveWatchActive={liveWatchActive}
             onOpenCurrentInEditor={handleOpenCurrentInEditor}
@@ -4246,6 +4903,83 @@ export const App: React.FC = () => {
               handleJumpToFile(filePath);
             }}
             onNotify={handleVerificationNotify}
+          />
+        )}
+
+        {crossExamOpen && activeRun && (
+          <CrossExamModal
+            isOpen={crossExamOpen}
+            run={activeRun}
+            report={effectiveCrossExamReport}
+            running={crossExamRunning}
+            error={crossExamError}
+            onClose={() => setCrossExamOpen(false)}
+            onRunCrossExam={handleRunCrossExam}
+            onApplyDecision={handleCrossExamApplyDecision}
+            onJumpToFinding={handleCrossExamJumpToFinding}
+          />
+        )}
+
+        {prHealerOpen && activeRun && (
+          <PrHealerModal
+            isOpen={prHealerOpen}
+            run={activeRun}
+            session={prHealerSession}
+            running={prHealerRunning}
+            applying={prHealerApplying}
+            error={prHealerError}
+            appliedBackup={prHealerAppliedBackup}
+            onClose={() => setPrHealerOpen(false)}
+            onStartHealing={handleStartPrHealer}
+            onApplyPatch={handleApplyHealerPatch}
+            onUndoPatch={handleUndoHealerPatch}
+            onDiscardSession={handleDiscardHealerSession}
+          />
+        )}
+
+        {autopilotOpen && (
+          <AutopilotModal
+            isOpen={autopilotOpen}
+            status={autopilotStatus}
+            loading={autopilotLoading}
+            polling={autopilotPolling}
+            currentRepoPath={activeRun?.repoPath || repoPath || undefined}
+            onClose={() => setAutopilotOpen(false)}
+            onUpdateConfig={handleUpdateAutopilotConfig}
+            onAddRepo={handleAddAutopilotRepo}
+            onRemoveRepo={handleRemoveAutopilotRepo}
+            onPollNow={handlePollAutopilotNow}
+            onMarkAllRead={handleMarkAllAutopilotRead}
+            onOpenRun={handleOpenRunFromAutopilot}
+          />
+        )}
+
+        {teamMemoryOpen && (
+          <TeamMemoryModal
+            isOpen={teamMemoryOpen}
+            repoPath={effectiveTeamMemoryRepoPath}
+            profile={teamMemoryProfile}
+            learning={teamMemoryLearning}
+            saving={teamMemorySaving}
+            error={teamMemoryError}
+            onClose={() => setTeamMemoryOpen(false)}
+            onLearnMemory={handleLearnTeamMemory}
+            onSaveSelected={handleSaveTeamMemory}
+          />
+        )}
+
+        {walkthroughOpen && activeRun && (
+          <PrWalkthroughModal
+            isOpen={walkthroughOpen}
+            run={activeRun}
+            bundle={walkthroughBundle}
+            slopRadar={walkthroughSlopRadar ?? activeRun.slopRadar ?? null}
+            loading={walkthroughLoading}
+            error={walkthroughError}
+            onClose={() => setWalkthroughOpen(false)}
+            onRefresh={handleRefreshWalkthrough}
+            onJumpToUnit={(unitId) => handleNavigateToUnit(unitId)}
+            onJumpToFile={(filePath, line) => handleJumpToFile(filePath, undefined, line)}
           />
         )}
       </Suspense>

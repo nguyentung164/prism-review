@@ -361,6 +361,10 @@ export interface Finding {
   };
   /** Status for carried-over manual human comments across Incremental Re-Review rounds */
   carriedOverStatus?: 'line-changed' | 'unchanged';
+  /** Feature #1: Claude <-> Codex Cross-Examination verdict attached to this finding */
+  crossExam?: CrossExamVerdict;
+  /** Feature #5: Historical PR citation from Team Review Memory (e.g. "PR #284") */
+  teamMemoryCitation?: string;
 }
 
 export type RuleEngineKind =
@@ -584,6 +588,14 @@ export interface ReviewRun {
   };
   /** Token usage, USD cost equivalent & cache savings for AI batches in this run */
   aiUsage?: AiTokenUsage;
+  /** Feature #1: Latest Claude <-> Codex Cross-Examination council report */
+  crossExamReport?: CrossExamReport;
+  /** Feature #6: Full-Stack Monorepo report (Angular + React/Next.js + NestJS FE<->BE bridges) */
+  fullstackReport?: FullStackMonorepoReport;
+  /** Feature #7: AI Slop Radar analysis for this PR */
+  slopRadar?: AiSlopRadarReport;
+  /** Feature #5: Historical Team Review Memory citations matched on this run */
+  teamMemoryHints?: TeamMemoryMatchHint[];
   error?: string;
 }
 
@@ -881,6 +893,8 @@ export interface ArchitectureGraphNode {
   hasDrift: boolean;
   compilerErrorCount: number;
   sampleSymbol?: string;
+  /** Feature #6: Full-stack technology layer badge for monorepo Archify view */
+  stackLayer?: 'angular' | 'react-nextjs' | 'nestjs-api' | 'shared-contract' | 'external';
 }
 
 export type ArchitectureGraphEdgeKind =
@@ -897,6 +911,10 @@ export interface ArchitectureGraphEdge {
   label?: string;
   diagnosticCode?: string;
   bidirectional?: boolean;
+  /** Feature #6: True when this edge represents a Frontend HTTP call -> Backend Controller contract bridge */
+  isApiContractBridge?: boolean;
+  /** Feature #6: True when FE/BE DTO or HTTP method drift was detected across this bridge */
+  contractDrift?: boolean;
 }
 
 export interface ArchitectureGraph {
@@ -1476,4 +1494,381 @@ export interface AiEstimateResponse {
   wouldBlock: boolean;
   warningMessage?: string;
   note: string;
+}
+
+// ----------------------------------------------------------------------------
+// NEXT-GEN WOW SUITE (Features #1, #2, #4, #5, #6, #7)
+// ----------------------------------------------------------------------------
+
+// Feature #1 — Multi-Model Cross-Examination Council (Claude <-> Codex)
+export type CrossExamStatus = 'verified-consensus' | 'disputed' | 'refuted' | 'single-model';
+
+export interface CrossExamVerdict {
+  findingId: string;
+  status: CrossExamStatus;
+  prosecutorProvider: 'claude-cli' | 'codex-cli' | 'ast-100' | 'repo-dna' | 'human';
+  defenseProvider: 'claude-cli' | 'codex-cli';
+  prosecutorSummary: string;
+  defenseArgument: string;
+  judgeVerdict: string;
+  confidenceAfter: number; // 0..1
+  recommendedAction: 'keep' | 'review-human' | 'dismiss';
+  examinedAt: string;
+  tokensUsed?: number;
+  costUsd?: number;
+}
+
+export interface CrossExamRequest {
+  findingIds?: string[];
+  defenseProvider?: 'claude-cli' | 'codex-cli' | 'auto';
+  maxFindings?: number;
+  claudeModel?: string;
+  codexModel?: string;
+}
+
+export interface CrossExamReport {
+  id: string;
+  runId: string;
+  generatedAt: string;
+  durationMs: number;
+  defenseProvider: 'claude-cli' | 'codex-cli';
+  mode: 'live-cli' | 'deterministic-fallback';
+  summary: {
+    totalExamined: number;
+    consensus: number;
+    disputed: number;
+    refuted: number;
+  };
+  verdicts: CrossExamVerdict[];
+  tokensUsed: number;
+  costUsd: number;
+  warning?: string;
+}
+
+// Feature #2 — Autonomous PR Healer (Isolated Git Worktree Fix -> Re-tsc -> Re-Playwright)
+export type HealerStepKind =
+  | 'create-worktree'
+  | 'apply-fixes'
+  | 'compiler-check'
+  | 'playwright-verify'
+  | 'generate-patch'
+  | 'cleanup-worktree';
+
+export interface HealerStepTrace {
+  kind: HealerStepKind;
+  label: string;
+  status: 'pending' | 'running' | 'passed' | 'failed' | 'skipped';
+  durationMs: number;
+  detail: string;
+}
+
+export interface HealerFilePatch {
+  filePath: string;
+  additions: number;
+  deletions: number;
+  unifiedDiff: string;
+  fixedFindingIds: string[];
+}
+
+export interface PrHealerRequest {
+  findingIds?: string[];
+  includeBrokenExternalCallers?: boolean;
+  provider?: 'auto' | 'claude-cli' | 'codex-cli' | 'deterministic-only';
+  runCompilerCheck?: boolean;
+  runPlaywrightVerify?: boolean;
+  devServerUrl?: string;
+  maxIterations?: number;
+}
+
+export interface PrHealerSession {
+  id: string;
+  runId: string;
+  repoPath: string;
+  status: 'running' | 'verified-ready' | 'partial' | 'failed' | 'applied' | 'discarded';
+  startedAt: string;
+  completedAt?: string;
+  durationMs: number;
+  branchBaseRef: string;
+  worktreeCleaned: boolean;
+  targetFindingIds: string[];
+  resolvedFindingIds: string[];
+  remainingFindingIds: string[];
+  steps: HealerStepTrace[];
+  compilerBefore?: { totalErrors: number; brokenExternalCallers: number };
+  compilerAfter?: { totalErrors: number; brokenExternalCallers: number };
+  playwrightAfter?: { ran: boolean; passed: number; failed: number; healed: number };
+  filePatches: HealerFilePatch[];
+  combinedPatch: string;
+  summary: string;
+  error?: string;
+}
+
+export interface ApplyHealerPatchResponse {
+  sessionId: string;
+  appliedFiles: string[];
+  backupId: string;
+  canUndo: boolean;
+  appliedAt: string;
+}
+
+// Feature #4 — macOS Menu Bar Autopilot (Background Watcher + 0đ Pre-Scan)
+export interface AutopilotWatchedRepo {
+  repoPath: string;
+  repoName: string;
+  enabled: boolean;
+  autoScanInboxPrs: boolean;
+  autoScanLocalCommits: boolean;
+  lastCheckedAt?: string;
+  lastHeadSha?: string;
+}
+
+export interface AutopilotConfig {
+  enabled: boolean;
+  pollIntervalSeconds: number;
+  notifyOnNewPr: boolean;
+  notifyOnBrokenBuild: boolean;
+  notifyOnLocalCommit: boolean;
+  preScanAstOnly: boolean;
+  repos: AutopilotWatchedRepo[];
+  updatedAt: string;
+}
+
+export interface AutopilotEvent {
+  id: string;
+  kind:
+    | 'new-pr-prescanned'
+    | 'local-commit-prescanned'
+    | 'broken-build-alert'
+    | 'selector-broken-alert'
+    | 'info';
+  repoPath: string;
+  repoName: string;
+  title: string;
+  subtitle: string;
+  runId?: string;
+  prNumber?: number;
+  healthScore?: number;
+  brokenExternalCallers?: number;
+  brokenSelectors?: number;
+  criticalCount?: number;
+  createdAt: string;
+  read: boolean;
+}
+
+export interface AutopilotStatusResponse {
+  running: boolean;
+  config: AutopilotConfig;
+  lastPollAt?: string;
+  nextPollAt?: string;
+  unreadCount: number;
+  badgeCount: number;
+  events: AutopilotEvent[];
+  traySummary: string;
+}
+
+// Feature #5 — Team Review Memory (Learn from Merged GitHub PRs + Boundary Matrix)
+export interface TeamMemoryPattern {
+  id: string;
+  title: string;
+  category: FindingCategory;
+  severity: FindingSeverity;
+  occurrences: number;
+  examplePrNumbers: number[];
+  exampleComments: Array<{
+    prNumber: number;
+    author: string;
+    path: string;
+    body: string;
+    url?: string;
+  }>;
+  suggestedRule: ReviewRule;
+  approved: boolean;
+}
+
+export interface ArchitecturalBoundaryRule {
+  id: string;
+  fromCluster: string;
+  forbiddenTarget: string;
+  reason: string;
+  severity: 'critical' | 'high' | 'medium';
+  examplePrNumbers: number[];
+  enabled: boolean;
+}
+
+export interface TeamMemoryProfile {
+  id: string;
+  repoPath: string;
+  repoName: string;
+  generatedAt: string;
+  scannedPrCount: number;
+  totalCommentsAnalyzed: number;
+  topReviewers: Array<{ login: string; commentCount: number }>;
+  patterns: TeamMemoryPattern[];
+  boundaries: ArchitecturalBoundaryRule[];
+  savedFilePath?: string;
+  warning?: string;
+}
+
+export interface TeamMemoryLearnRequest {
+  repoPath: string;
+  maxPrs?: number;
+  includeLocalHistoryFallback?: boolean;
+}
+
+export interface TeamMemoryMatchHint {
+  findingId: string;
+  patternId: string;
+  patternTitle: string;
+  historicalPrNumbers: number[];
+  citation: string;
+}
+
+// Feature #6 — Full-Stack Monorepo Mode (Angular + React/Next.js + NestJS + FE<->BE Contract Drift)
+export type DetectedTechStack =
+  | 'angular'
+  | 'react'
+  | 'nextjs'
+  | 'nestjs'
+  | 'express'
+  | 'typescript';
+
+export interface FullStackEndpoint {
+  id: string;
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'ALL';
+  normalizedPath: string;
+  rawPath: string;
+  framework: 'nestjs' | 'express';
+  controllerName: string;
+  handlerName: string;
+  filePath: string;
+  line: number;
+  requestDto?: string;
+  responseDto?: string;
+  requestFields: string[];
+  responseFields: string[];
+  hasAuthGuard: boolean;
+}
+
+export interface FullStackApiCall {
+  id: string;
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'REQUEST';
+  normalizedPath: string;
+  rawPath: string;
+  framework: 'angular' | 'react' | 'nextjs';
+  callerName: string;
+  filePath: string;
+  line: number;
+  expectedType?: string;
+  expectedFields: string[];
+}
+
+export interface FullStackContractBridge {
+  id: string;
+  method: string;
+  path: string;
+  frontendCall: FullStackApiCall;
+  backendEndpoint?: FullStackEndpoint;
+  status: 'matched' | 'missing-backend' | 'dto-drift' | 'method-mismatch';
+  driftDetails: string[];
+  severity: 'info' | 'medium' | 'high' | 'critical';
+}
+
+export interface FullStackMonorepoReport {
+  detectedStacks: DetectedTechStack[];
+  isMonorepo: boolean;
+  stackFileCounts: Partial<Record<DetectedTechStack, number>>;
+  endpoints: FullStackEndpoint[];
+  frontendCalls: FullStackApiCall[];
+  bridges: FullStackContractBridge[];
+  contractDriftCount: number;
+  summary: string;
+}
+
+// Feature #7 — AI Slop Radar & 60s PR Walkthrough
+export type AiSlopSignalKind =
+  | 'high-churn-rewrite'
+  | 'unused-abstraction'
+  | 'silent-catch-swallow'
+  | 'ai-verbose-comment'
+  | 'deleted-test-assertion'
+  | 'duplicate-boilerplate'
+  | 'untyped-escape-hatch';
+
+export interface AiSlopSignal {
+  id: string;
+  kind: AiSlopSignalKind;
+  severity: 'high' | 'medium' | 'low';
+  filePath: string;
+  line?: number;
+  unitId?: string;
+  title: string;
+  detail: string;
+  scoreImpact: number;
+}
+
+export interface AiSlopUnitScore {
+  unitId: string;
+  unitName: string;
+  slopScore: number; // 0..100
+  riskLevel: 'clean' | 'watch' | 'high-slop';
+  signalsCount: number;
+  commitTouchCount: number;
+  topReason: string;
+}
+
+export interface AiSlopRadarReport {
+  generatedAt: string;
+  overallSlopScore: number; // 0..100
+  verdict: 'human-clean' | 'mixed-ai' | 'high-ai-slop';
+  summary: string;
+  signals: AiSlopSignal[];
+  unitScores: AiSlopUnitScore[];
+  stats: {
+    silentCatches: number;
+    verboseAiComments: number;
+    deletedTests: number;
+    singleUseAbstractions: number;
+    highChurnFiles: number;
+  };
+}
+
+export interface PrWalkthroughChapter {
+  id: string;
+  index: number;
+  durationSeconds: number;
+  kind: 'executive-impact' | 'architecture-flow' | 'critical-risks' | 'visual-e2e' | 'qa-checklist';
+  title: string;
+  subtitle: string;
+  narration: string;
+  metrics: Array<{ label: string; value: string; tone: 'neutral' | 'good' | 'warn' | 'danger' }>;
+  highlights: Array<{
+    title: string;
+    detail: string;
+    filePath?: string;
+    line?: number;
+    unitId?: string;
+    badge?: string;
+  }>;
+  focusNodeIds?: string[];
+}
+
+export interface PrWalkthroughBundle {
+  id: string;
+  runId: string;
+  generatedAt: string;
+  prTitle: string;
+  repoName: string;
+  totalDurationSeconds: number;
+  mergeRecommendation: 'ready' | 'review-carefully' | 'block';
+  executiveSummary: string;
+  chapters: PrWalkthroughChapter[];
+  qaChecklist: Array<{
+    id: string;
+    label: string;
+    priority: 'must' | 'should';
+    routePath?: string;
+    filePath?: string;
+  }>;
+  slackMarkdown: string;
+  standaloneHtml: string;
 }

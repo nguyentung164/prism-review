@@ -9,11 +9,13 @@ import type {
   ArchitectureGraphNode,
   BlastRadiusCaller,
   Finding,
+  FullStackContractBridge,
   ParsedFileDiff,
   ReadingChapterId,
   ReviewRun,
   RiskTier,
 } from '@prism/shared';
+import { classifyFileTechStack } from './fullstack-rules.js';
 import { classifyReadingChapter } from './triplet-grouper.js';
 
 const MAX_PR_NODES = 28;
@@ -217,6 +219,17 @@ function isCallerCompilerBroken(caller: BlastRadiusCaller): boolean {
 }
 
 function getPrimaryFilePath(unit: AngularUnit): string {
+  // Prefer NestJS controller or React/Next.js TSX/JSX entrypoint when grouped in a multi-file unit
+  const controllerFile = unit.files.find(
+    (f) => /\.controller\.ts$/i.test(f.path) && !TEST_FILE_RE.test(f.path),
+  );
+  if (controllerFile) return normalizePath(controllerFile.path);
+
+  const tsxFile = unit.files.find(
+    (f) => /\.(?:tsx|jsx)$/i.test(f.path) && !TEST_FILE_RE.test(f.path),
+  );
+  if (tsxFile) return normalizePath(tsxFile.path);
+
   const preferredRoles: Array<ParsedFileDiff['role']> = [
     'component-ts',
     'service',
@@ -897,12 +910,48 @@ function findElementaryCyclesInScc(
   return cycles;
 }
 
+function inferNodeStackLayer(
+  unit: AngularUnit,
+  primaryFilePath: string,
+): ArchitectureGraphNode['stackLayer'] {
+  let hasNest = false;
+  let hasReactNext = false;
+  let hasAngular = false;
+
+  for (const file of unit.files) {
+    const profile = classifyFileTechStack(file);
+    if (profile.isNestJs || profile.isExpress) hasNest = true;
+    else if (profile.isReact || profile.isNextJs) hasReactNext = true;
+    else if (profile.isAngular) hasAngular = true;
+  }
+
+  if (hasNest) return 'nestjs-api';
+  if (hasReactNext) return 'react-nextjs';
+  if (hasAngular) return 'angular';
+  if (
+    unit.kind === 'model-file' ||
+    unit.kind === 'constant-file' ||
+    /(?:^|\/)(?:packages\/shared|libs\/shared|shared\/(?:models|types|contracts|constants)|contracts|dtos?)\//i.test(
+      primaryFilePath,
+    )
+  ) {
+    return 'shared-contract';
+  }
+  if (/(?:^|\/)src\/app\//i.test(primaryFilePath)) {
+    return 'angular';
+  }
+  return 'shared-contract';
+}
+
 export function buildArchitectureGraph(
-  input: Pick<ReviewRun, 'units' | 'findings' | 'consistencyMetrics' | 'repoPath'>,
+  input: Pick<ReviewRun, 'units' | 'findings' | 'consistencyMetrics' | 'repoPath'> & {
+    fullstackReport?: ReviewRun['fullstackReport'];
+  },
 ): ArchitectureGraph {
   const allUnits = input.units ?? [];
   const allFindings = input.findings ?? [];
   const consistencyMetrics = input.consistencyMetrics ?? [];
+  const fullstackBridges: FullStackContractBridge[] = input.fullstackReport?.bridges ?? [];
 
   // 1. Filter noise units unless fewer than 5 non-noise units exist
   const nonNoiseUnits = allUnits.filter((u) => !isNoiseUnit(u));
@@ -996,6 +1045,17 @@ export function buildArchitectureGraph(
     }
   }
 
+  // Identify units participating in FE<->BE API contract bridges so they are prioritized in selection
+  const bridgeUnitIds = new Set<string>();
+  for (const bridge of fullstackBridges) {
+    const feUnit = unitIdByFilePath.get(normalizePath(bridge.frontendCall.filePath));
+    if (feUnit) bridgeUnitIds.add(feUnit);
+    if (bridge.backendEndpoint) {
+      const beUnit = unitIdByFilePath.get(normalizePath(bridge.backendEndpoint.filePath));
+      if (beUnit) bridgeUnitIds.add(beUnit);
+    }
+  }
+
   // 2. Compute per-unit signals & visual importance scores
   const allUnitSignals: UnitSignals[] = reviewableUnits.map((unit) => {
     const lane: ReadingChapterId = unit.readingChapter ?? classifyReadingChapter(unit);
@@ -1066,6 +1126,7 @@ export function buildArchitectureGraph(
     const importanceScore =
       (hasCircular ? 120 : 0) +
       (externalCallers.length > 0 ? 100 : 0) +
+      (bridgeUnitIds.has(unit.id) ? 95 : 0) +
       (hasCrossFeature ? 80 : 0) +
       (compilerErrorCount > 0 ? 90 : 0) +
       criticalCount * 20 +
@@ -1196,6 +1257,7 @@ export function buildArchitectureGraph(
       hasDrift: sig.hasDrift,
       compilerErrorCount: sig.compilerErrorCount,
       ...(sig.sampleSymbol ? { sampleSymbol: sig.sampleSymbol } : {}),
+      stackLayer: inferNodeStackLayer(sig.unit, sig.primaryFilePath),
     };
     prNodes.push(node);
     nodeById.set(id, node);
@@ -1319,6 +1381,7 @@ export function buildArchitectureGraph(
       hasDrift: driftOutlierFiles.has(ext.filePath),
       compilerErrorCount: errCount,
       ...(ext.sampleSymbol ? { sampleSymbol: ext.sampleSymbol } : {}),
+      stackLayer: 'external',
     };
 
     externalNodes.push(node);
@@ -1647,6 +1710,81 @@ export function buildArchitectureGraph(
       target: entry.target,
       kind: 'import',
     }));
+
+  // 6e. Feature #6: FE <-> BE API Contract Bridge edges (counted inside importEdges to preserve edge sum invariant)
+  if (fullstackBridges.length > 0) {
+    const bridgeRank = (status: FullStackContractBridge['status']): number =>
+      status === 'method-mismatch' ? 3 : status === 'dto-drift' ? 2 : status === 'matched' ? 1 : 0;
+
+    const bestBridgeByPair = new Map<string, { source: string; target: string; bridge: FullStackContractBridge }>();
+
+    for (const bridge of fullstackBridges) {
+      if (!bridge.backendEndpoint) continue;
+      const feNorm = normalizePath(bridge.frontendCall.filePath);
+      const beNorm = normalizePath(bridge.backendEndpoint.filePath);
+      const feUnitId = unitIdByFilePath.get(feNorm);
+      const beUnitId = unitIdByFilePath.get(beNorm);
+
+      const feNodeId =
+        (feUnitId ? nodeIdByUnitId.get(feUnitId) : undefined) ??
+        resolveCandidateToNodeId(feNorm, unitIndex);
+      const beNodeId =
+        (beUnitId ? nodeIdByUnitId.get(beUnitId) : undefined) ??
+        resolveCandidateToNodeId(beNorm, unitIndex);
+
+      if (!feNodeId || !beNodeId || feNodeId === beNodeId) continue;
+
+      const pairKey = `${feNodeId}->${beNodeId}`;
+      const existing = bestBridgeByPair.get(pairKey);
+      if (!existing || bridgeRank(bridge.status) > bridgeRank(existing.bridge.status)) {
+        bestBridgeByPair.set(pairKey, { source: feNodeId, target: beNodeId, bridge });
+      }
+    }
+
+    const importEdgeIdxByPair = new Map<string, number>();
+    importEdges.forEach((edge, idx) => {
+      importEdgeIdxByPair.set(`${edge.source}->${edge.target}`, idx);
+    });
+
+    for (const [pairKey, entry] of Array.from(bestBridgeByPair.entries()).sort((a, b) =>
+      a[0].localeCompare(b[0]),
+    )) {
+      const { source, target, bridge } = entry;
+      const contractDrift =
+        bridge.status === 'dto-drift' || bridge.status === 'method-mismatch';
+      const driftTag =
+        bridge.status === 'method-mismatch'
+          ? ' (Method Mismatch!)'
+          : bridge.status === 'dto-drift'
+            ? ' (DTO Drift!)'
+            : '';
+      const label = `${bridge.method} ${bridge.path}${driftTag}`;
+
+      const bridgeEdge: ArchitectureGraphEdge = {
+        id: `edge-bridge-${source}__${target}`,
+        source,
+        target,
+        kind: 'import',
+        label,
+        isApiContractBridge: true,
+        contractDrift,
+      };
+
+      const existingIdx = importEdgeIdxByPair.get(pairKey);
+      if (existingIdx !== undefined) {
+        importEdges[existingIdx] = bridgeEdge;
+      } else {
+        importEdges.push(bridgeEdge);
+      }
+
+      if (contractDrift) {
+        const srcNode = nodeById.get(source);
+        const dstNode = nodeById.get(target);
+        if (srcNode) srcNode.hasDrift = true;
+        if (dstNode) dstNode.hasDrift = true;
+      }
+    }
+  }
 
   // 7. Assemble final nodes, edges, Mermaid export, and stats
   const nodes: ArchitectureGraphNode[] = [...prNodes, ...externalNodes];

@@ -12,8 +12,10 @@ import {
   Map as MapIcon,
   Maximize2,
   Minimize2,
+  Radar,
   RotateCw,
   Sparkles,
+  Unplug,
   X
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
@@ -51,6 +53,7 @@ interface ReviewSummaryBarProps {
   brokenSelectorCount?: number;
   usdToVndRate?: number;
   onOpenAiBudget?: () => void;
+  onOpenWalkthrough?: () => void;
 }
 
 const TAB_VISUALS: Record<
@@ -108,7 +111,8 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     circularCount = 0,
     brokenSelectorCount = 0,
     usdToVndRate = 25_500,
-    onOpenAiBudget
+    onOpenAiBudget,
+    onOpenWalkthrough
   }) => {
     const [priorityDismissed, setPriorityDismissed] = useState(false);
 
@@ -162,12 +166,19 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
       aiUsage && (aiTotalTokens > 0 || aiUsage.cachedUnits > 0 || aiUsage.budgetNotice)
     );
 
+    const slopScore = run.slopRadar?.overallSlopScore ?? 0;
+    const showSlopChip = Boolean(run.slopRadar && slopScore >= 25 && onOpenWalkthrough);
+    const contractDriftCount = run.fullstackReport?.contractDriftCount ?? 0;
+    const showContractDriftChip = Boolean(contractDriftCount > 0 && onOpenArchitectureGraph);
+
     const showPriorityStrip =
       !zenMode &&
       !priorityDismissed &&
       (externalBlastCount > 0 ||
         brokenSelectorCount > 0 ||
         circularCount > 0 ||
+        showSlopChip ||
+        showContractDriftChip ||
         Boolean(aiUsage?.budgetNotice && onOpenAiBudget));
 
     return (
@@ -479,6 +490,40 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                   <RotateCw className="h-3 w-3 shrink-0" />
                   <span className="whitespace-nowrap tabular-nums">
                     {circularCount} vòng lặp Circular
+                  </span>
+                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
+                </button>
+              )}
+
+              {showContractDriftChip && (
+                <button
+                  type="button"
+                  onClick={() => onOpenArchitectureGraph?.()}
+                  title="Mở Sơ đồ Kiến trúc Archify để soi lệch API Contract giữa Frontend và Backend"
+                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-rose-500/13 px-2.5 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:bg-rose-500/16 dark:text-rose-300 dark:hover:bg-rose-500/24"
+                >
+                  <Unplug className="h-3 w-3 shrink-0" />
+                  <span className="whitespace-nowrap tabular-nums">
+                    {contractDriftCount} lệch Contract FE↔BE
+                  </span>
+                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
+                </button>
+              )}
+
+              {showSlopChip && run.slopRadar && (
+                <button
+                  type="button"
+                  onClick={() => onOpenWalkthrough?.()}
+                  title="Mở Trình chiếu PR 60s & AI Slop Radar để kiểm tra chi tiết dấu hiệu AI Slop"
+                  className={`group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
+                    slopScore >= 55
+                      ? 'bg-violet-500/15 text-violet-800 hover:bg-violet-500/24 dark:bg-violet-500/18 dark:text-violet-300 dark:hover:bg-violet-500/28'
+                      : 'bg-amber-500/14 text-amber-800 hover:bg-amber-500/22 dark:bg-amber-500/16 dark:text-amber-300 dark:hover:bg-amber-500/24'
+                  }`}
+                >
+                  <Radar className="h-3 w-3 shrink-0" />
+                  <span className="whitespace-nowrap font-mono tabular-nums">
+                    AI Slop {run.slopRadar.overallSlopScore}/100
                   </span>
                   <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
                 </button>

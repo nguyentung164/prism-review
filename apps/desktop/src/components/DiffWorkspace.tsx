@@ -6,6 +6,7 @@ import {
   ArrowLeftRight,
   ArrowRight,
   BookPlus,
+  Brain,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -35,6 +36,7 @@ import {
   Plus,
   RotateCcw,
   Rows3,
+  Scale,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -3595,6 +3597,40 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                 {finding.carriedOverStatus === 'line-changed'
                   ? 'Dòng đã sửa — cần kiểm tra lại'
                   : 'Chưa sửa từ vòng trước'}
+              </span>
+            )}
+
+            {/* Feature #1: Cross-Examination Council Verdict Pill */}
+            {finding.crossExam && finding.crossExam.status !== 'single-model' && (
+              <span
+                title={finding.crossExam.judgeVerdict}
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                  finding.crossExam.status === 'verified-consensus'
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : finding.crossExam.status === 'disputed'
+                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                <Scale className="h-2.5 w-2.5 shrink-0" />
+                <span>
+                  {finding.crossExam.status === 'verified-consensus'
+                    ? 'Xác thực kép 2/2'
+                    : finding.crossExam.status === 'disputed'
+                      ? 'Tranh luận (Claude ↔ Codex)'
+                      : 'Bị bác bỏ (Refuted)'}
+                </span>
+              </span>
+            )}
+
+            {/* Feature #5: Team Review Memory Citation Pill */}
+            {finding.teamMemoryCitation && (
+              <span
+                title={`Trích dẫn từ Bộ nhớ Review của Team: ${finding.teamMemoryCitation}`}
+                className="inline-flex items-center gap-1 rounded-md bg-violet-500/12 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300"
+              >
+                <Brain className="h-2.5 w-2.5 shrink-0" />
+                <span>Team Memory: {finding.teamMemoryCitation}</span>
               </span>
             )}
           </div>

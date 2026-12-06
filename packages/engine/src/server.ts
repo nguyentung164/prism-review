@@ -1,5 +1,6 @@
 import { execFile as execFileCb } from 'node:child_process';
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import os from 'node:os';
@@ -15,10 +16,12 @@ import {
   type ApplyLocalFixResponse,
   type ApplySelfHealingRequest,
   type ApplySelfHealingResponse,
+  type AutopilotConfig,
   type BatchFindingUpdateRequest,
   type CompileRuleRequest,
   type CreateManualFindingRequest,
   type CreateManualFindingResponse,
+  type CrossExamRequest,
   type DeleteManualFindingResponse,
   type DryRunRuleRequest,
   type EnvironmentStatus,
@@ -33,26 +36,33 @@ import {
   type ImportRepoRulesRequest,
   type LaunchTarget,
   type OpenInEditorRequest,
+  type PrHealerRequest,
   type ReviewProvider,
   type ReviewRule,
   type ReviewRun,
   type RunPrVerificationRequest,
   type StartReviewRequest,
   type SuppressionScope,
+  type TeamMemoryLearnRequest,
   type UnitAiReviewRequest,
   type VisualRegressionRequest
 } from '@prism/shared';
 import { estimateUnitsAiCost } from './ai/batch-reviewer.js';
+import { applyCrossExamToRun, runCrossExamination } from './ai/cross-exam.js';
 import { generateFixPrompt } from './ai/fix-prompt.js';
 import { estimateQuickAiCost } from './ai/pricing.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
+import { analyzeAiSlopRadar } from './analyzer/ai-slop-radar.js';
 import { validateAstGrepPattern } from './analyzer/ast-grep-runner.js';
+import { analyzeFullStackMonorepo } from './analyzer/fullstack-bridge.js';
 import {
   buildArchifyBundle,
   buildArchitectureGraph,
   exportArchifyStandaloneHtml,
   scanRepoDNA
 } from './analyzer/index.js';
+import { buildPrWalkthrough } from './analyzer/pr-walkthrough.js';
+import { AutopilotDaemon, createPipelinePreScanner } from './autopilot/autopilot-daemon.js';
 import {
   detectEnvironment,
   detectInstalledEditors,
@@ -83,8 +93,21 @@ import {
   importRepoRules,
   readCombinedRepoGuidelines
 } from './rules/repo-guidelines.js';
+import {
+  learnTeamReviewMemory,
+  loadTeamMemoryProfile,
+  saveTeamMemoryRulesToRepo
+} from './rules/team-memory.js';
 import { getDb, type PrismDatabase } from './storage/db.js';
 import { runPrRuntimeVerification } from './testing/playwright-runner.js';
+import {
+  applyHealerSessionToRepo,
+  discardHealerSession,
+  getHealerSession,
+  listHealerSessionsForRun,
+  runAutonomousPrHealer,
+  undoHealerPatch
+} from './testing/pr-healer.js';
 import { generatePrTestPlan } from './testing/pr-test-planner.js';
 import { analyzePrSelfHealing, applySelfHealingProposal } from './testing/self-healer.js';
 import { runVisualRegressionDiff } from './testing/visual-diff.js';
@@ -530,16 +553,63 @@ export interface PrismServerHandle {
   url: string;
   db: PrismDatabase;
   pipeline: ReviewPipelineManager;
+  autopilot: AutopilotDaemon;
   close: () => Promise<void>;
+}
+
+export interface CreatePrismServerOptions {
+  port?: number;
+  autopilotConfigPath?: string;
+  enableOsNotifications?: boolean;
+}
+
+function isTempDbPath(dbPath: string): boolean {
+  if (!dbPath || dbPath === ':memory:') return true;
+  const resolvedDb = path.resolve(dbPath);
+  const candidates = [os.tmpdir(), '/tmp', '/private/tmp'];
+  try {
+    candidates.push(fsSync.realpathSync(os.tmpdir()));
+  } catch {
+    // ignore realpath errors on tmpdir
+  }
+  return candidates.some((dir) => {
+    const resolvedDir = path.resolve(dir);
+    const rel = path.relative(resolvedDir, resolvedDb);
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  });
 }
 
 const serverWatchCleanups = new WeakMap<http.Server, Set<() => void>>();
 
-export function createPrismServer(db: PrismDatabase = getDb()): {
+export function createPrismServer(
+  db: PrismDatabase = getDb(),
+  options: CreatePrismServerOptions = {}
+): {
   server: http.Server;
   pipeline: ReviewPipelineManager;
+  autopilot: AutopilotDaemon;
 } {
   const pipeline = new ReviewPipelineManager(db);
+  const isEphemeral = options.port === 0 || isTempDbPath(db.dbPath);
+  const tempAutopilotConfigPath =
+    !options.autopilotConfigPath && isEphemeral
+      ? path.join(
+          os.tmpdir(),
+          `prism-autopilot-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`
+        )
+      : undefined;
+  const autopilotConfigPath = options.autopilotConfigPath ?? tempAutopilotConfigPath;
+  const enableOsNotifications =
+    options.enableOsNotifications ??
+    (process.platform === 'darwin' &&
+      options.port !== undefined &&
+      options.port !== 0 &&
+      !isEphemeral);
+  const autopilot = new AutopilotDaemon({
+    ...(autopilotConfigPath ? { configPath: autopilotConfigPath } : {}),
+    startPreScan: createPipelinePreScanner(pipeline, db),
+    enableOsNotifications
+  });
   const activeWatchCleanups = new Set<() => void>();
   let cachedEnv: { status: EnvironmentStatus; at: number } | null = null;
   let pendingLaunchTarget: { target: LaunchTarget; storedAt: number } | null = null;
@@ -2276,6 +2346,511 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
         return;
       }
 
+      // ── Feature #1: Multi-Model Cross-Examination Council ──────────────
+      // POST /api/runs/:id/cross-exam & GET /api/runs/:id/cross-exam
+      const crossExamMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cross-exam$/);
+      if (crossExamMatch && (method === 'POST' || method === 'GET')) {
+        const runId = safeDecodeParam(crossExamMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        if (method === 'GET') {
+          await replyJson(200, { report: run.crossExamReport ?? null });
+          return;
+        }
+        const body = await readJsonBody<CrossExamRequest>(req);
+        if (
+          body.findingIds !== undefined &&
+          (!Array.isArray(body.findingIds) ||
+            body.findingIds.some((id) => typeof id !== 'string'))
+        ) {
+          await replyError(400, 'findingIds must be an array of strings when provided');
+          return;
+        }
+        if (
+          body.defenseProvider !== undefined &&
+          body.defenseProvider !== 'claude-cli' &&
+          body.defenseProvider !== 'codex-cli' &&
+          body.defenseProvider !== 'auto'
+        ) {
+          await replyError(400, 'defenseProvider must be one of claude-cli, codex-cli, or auto');
+          return;
+        }
+        if (
+          body.maxFindings !== undefined &&
+          (typeof body.maxFindings !== 'number' ||
+            !Number.isFinite(body.maxFindings) ||
+            body.maxFindings < 1)
+        ) {
+          await replyError(400, 'maxFindings must be a positive number when provided');
+          return;
+        }
+        const isValidModelName = (val: unknown): boolean =>
+          typeof val === 'string' &&
+          val.trim().length > 0 &&
+          val.trim().length <= 128 &&
+          !val.trim().startsWith('-') &&
+          /^[A-Za-z0-9._:/-]+$/.test(val.trim());
+        if (body.claudeModel !== undefined && !isValidModelName(body.claudeModel)) {
+          await replyError(400, 'claudeModel must be a valid model identifier');
+          return;
+        }
+        if (body.codexModel !== undefined && !isValidModelName(body.codexModel)) {
+          await replyError(400, 'codexModel must be a valid model identifier');
+          return;
+        }
+        const report = await runCrossExamination({ run, request: body, db });
+        const updatedRun = applyCrossExamToRun(run, report);
+        db.saveRun(updatedRun);
+        await replyJson(200, { report, run: updatedRun });
+        return;
+      }
+
+      // ── Feature #2: Autonomous PR Healer ───────────────────────────────
+      // POST /api/runs/:id/healer/start
+      const healerStartMatch = pathname.match(/^\/api\/runs\/([^/]+)\/healer\/start$/);
+      if (method === 'POST' && healerStartMatch) {
+        const runId = safeDecodeParam(healerStartMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const body = await readJsonBody<PrHealerRequest>(req);
+        if (
+          body.findingIds !== undefined &&
+          (!Array.isArray(body.findingIds) ||
+            body.findingIds.some((id) => typeof id !== 'string'))
+        ) {
+          await replyError(400, 'findingIds must be an array of strings when provided');
+          return;
+        }
+        if (
+          body.provider !== undefined &&
+          body.provider !== 'auto' &&
+          body.provider !== 'claude-cli' &&
+          body.provider !== 'codex-cli' &&
+          body.provider !== 'deterministic-only'
+        ) {
+          await replyError(
+            400,
+            'provider must be one of auto, claude-cli, codex-cli, or deterministic-only'
+          );
+          return;
+        }
+        if (body.devServerUrl !== undefined && typeof body.devServerUrl !== 'string') {
+          await replyError(400, 'devServerUrl must be a string when provided');
+          return;
+        }
+        if (
+          body.runCompilerCheck !== undefined &&
+          typeof body.runCompilerCheck !== 'boolean'
+        ) {
+          await replyError(400, 'runCompilerCheck must be a boolean when provided');
+          return;
+        }
+        if (
+          body.runPlaywrightVerify !== undefined &&
+          typeof body.runPlaywrightVerify !== 'boolean'
+        ) {
+          await replyError(400, 'runPlaywrightVerify must be a boolean when provided');
+          return;
+        }
+        if (
+          body.includeBrokenExternalCallers !== undefined &&
+          typeof body.includeBrokenExternalCallers !== 'boolean'
+        ) {
+          await replyError(400, 'includeBrokenExternalCallers must be a boolean when provided');
+          return;
+        }
+        if (
+          body.maxIterations !== undefined &&
+          (typeof body.maxIterations !== 'number' ||
+            !Number.isFinite(body.maxIterations) ||
+            body.maxIterations < 1 ||
+            body.maxIterations > 10)
+        ) {
+          await replyError(400, 'maxIterations must be a finite number between 1 and 10');
+          return;
+        }
+        const session = await runAutonomousPrHealer({ run, request: body });
+        await replyJson(200, session);
+        return;
+      }
+
+      // GET /api/runs/:id/healer/sessions
+      const healerRunSessionsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/healer\/sessions$/);
+      if (method === 'GET' && healerRunSessionsMatch) {
+        const runId = safeDecodeParam(healerRunSessionsMatch[1]);
+        if (!db.getRunStatus(runId)) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        await replyJson(200, { sessions: listHealerSessionsForRun(runId) });
+        return;
+      }
+
+      // POST /api/healer/sessions/:sessionId/apply (checked BEFORE GET /api/healer/sessions/:sessionId)
+      const healerApplyMatch = pathname.match(/^\/api\/healer\/sessions\/([^/]+)\/apply$/);
+      if (method === 'POST' && healerApplyMatch) {
+        const sessionId = safeDecodeParam(healerApplyMatch[1]);
+        try {
+          const applied = await applyHealerSessionToRepo(sessionId);
+          await replyJson(200, applied);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const lower = msg.toLowerCase();
+          if (lower.includes('không tìm thấy') || lower.includes('not found')) {
+            await replyError(404, msg);
+          } else if (
+            lower.includes('đang chạy') ||
+            lower.includes('đã bị hủy') ||
+            lower.includes('đã được áp dụng') ||
+            lower.includes('conflict')
+          ) {
+            await replyError(409, msg);
+          } else {
+            await replyError(400, msg);
+          }
+        }
+        return;
+      }
+
+      // POST /api/healer/sessions/:sessionId/discard (checked BEFORE GET /api/healer/sessions/:sessionId)
+      const healerDiscardMatch = pathname.match(/^\/api\/healer\/sessions\/([^/]+)\/discard$/);
+      if (method === 'POST' && healerDiscardMatch) {
+        const sessionId = safeDecodeParam(healerDiscardMatch[1]);
+        const session = discardHealerSession(sessionId);
+        await replyJson(200, { discarded: Boolean(session), session });
+        return;
+      }
+
+      // GET /api/healer/sessions/:sessionId
+      const healerSessionMatch = pathname.match(/^\/api\/healer\/sessions\/([^/]+)$/);
+      if (method === 'GET' && healerSessionMatch) {
+        const sessionId = safeDecodeParam(healerSessionMatch[1]);
+        const session = getHealerSession(sessionId);
+        if (!session) {
+          await replyError(404, `Healer session ${sessionId} not found`);
+          return;
+        }
+        await replyJson(200, session);
+        return;
+      }
+
+      // POST /api/healer/backups/:backupId/undo
+      const healerUndoMatch = pathname.match(/^\/api\/healer\/backups\/([^/]+)\/undo$/);
+      if (method === 'POST' && healerUndoMatch) {
+        const backupId = safeDecodeParam(healerUndoMatch[1]);
+        try {
+          const result = await undoHealerPatch(backupId);
+          await replyJson(200, result);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const lower = msg.toLowerCase();
+          if (lower.includes('không tìm thấy') || lower.includes('not found')) {
+            await replyError(404, msg);
+          } else {
+            await replyError(400, msg);
+          }
+        }
+        return;
+      }
+
+      // ── Feature #4: macOS Menu Bar Autopilot ───────────────────────────
+      // GET /api/autopilot/status
+      if (method === 'GET' && pathname === '/api/autopilot/status') {
+        await replyJson(200, autopilot.getStatus());
+        return;
+      }
+
+      // PUT /api/autopilot/config
+      if (method === 'PUT' && pathname === '/api/autopilot/config') {
+        const body = await readJsonBody<Partial<AutopilotConfig>>(req);
+        if (body.repos !== undefined) {
+          if (!Array.isArray(body.repos)) {
+            await replyError(400, 'repos must be an array');
+            return;
+          }
+          const validatedRepos = [];
+          for (const item of body.repos) {
+            if (!item || typeof item !== 'object' || typeof item.repoPath !== 'string') {
+              await replyError(400, 'Each watched repo must include a valid repoPath');
+              return;
+            }
+            const validated = await validateWritableRepoDir(item.repoPath);
+            if (!validated.ok) {
+              await replyError(validated.statusCode, validated.error);
+              return;
+            }
+            validatedRepos.push({ ...item, repoPath: validated.realRepoPath });
+          }
+          body.repos = validatedRepos;
+        }
+        try {
+          autopilot.updateConfig(body);
+          await replyJson(200, autopilot.getStatus());
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+
+      // POST /api/autopilot/repos
+      if (method === 'POST' && pathname === '/api/autopilot/repos') {
+        const body = await readJsonBody<{
+          repoPath?: string;
+          autoScanInboxPrs?: boolean;
+          autoScanLocalCommits?: boolean;
+          enabled?: boolean;
+          repoName?: string;
+        }>(req);
+        if (typeof body.repoPath !== 'string' || !body.repoPath.trim()) {
+          await replyError(400, 'repoPath is required');
+          return;
+        }
+        const validated = await validateWritableRepoDir(body.repoPath);
+        if (!validated.ok) {
+          await replyError(validated.statusCode, validated.error);
+          return;
+        }
+        try {
+          await autopilot.addRepo(validated.realRepoPath, {
+            ...(typeof body.autoScanInboxPrs === 'boolean'
+              ? { autoScanInboxPrs: body.autoScanInboxPrs }
+              : {}),
+            ...(typeof body.autoScanLocalCommits === 'boolean'
+              ? { autoScanLocalCommits: body.autoScanLocalCommits }
+              : {}),
+            ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+            ...(typeof body.repoName === 'string' && body.repoName.trim()
+              ? { repoName: body.repoName.trim() }
+              : {})
+          });
+          await replyJson(200, autopilot.getStatus());
+        } catch (err) {
+          await replyError(400, err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+
+      // DELETE /api/autopilot/repos
+      if (method === 'DELETE' && pathname === '/api/autopilot/repos') {
+        let rawRepoPath = url.searchParams.get('repoPath') ?? undefined;
+        if (!rawRepoPath) {
+          const body = await readJsonBody<{ repoPath?: string }>(req);
+          if (typeof body.repoPath === 'string') {
+            rawRepoPath = body.repoPath;
+          }
+        }
+        if (!rawRepoPath || !rawRepoPath.trim() || rawRepoPath.includes('\0')) {
+          await replyError(400, 'repoPath is required');
+          return;
+        }
+        const expanded = expandHomeDir(rawRepoPath);
+        autopilot.removeRepo(expanded);
+        try {
+          const real = await fs.realpath(path.resolve(expanded));
+          if (real !== path.resolve(expanded)) {
+            autopilot.removeRepo(real);
+          }
+        } catch {
+          // ignore if directory was already deleted on disk
+        }
+        await replyJson(200, autopilot.getStatus());
+        return;
+      }
+
+      // POST /api/autopilot/poll
+      if (method === 'POST' && pathname === '/api/autopilot/poll') {
+        const newEvents = await autopilot.pollNow();
+        await replyJson(200, { newEvents, status: autopilot.getStatus() });
+        return;
+      }
+
+      // POST /api/autopilot/events/read-all (checked BEFORE /api/autopilot/events/:eventId/read)
+      if (method === 'POST' && pathname === '/api/autopilot/events/read-all') {
+        autopilot.markAllRead();
+        await replyJson(200, autopilot.getStatus());
+        return;
+      }
+
+      // POST /api/autopilot/events/:eventId/read
+      const autopilotEventReadMatch = pathname.match(/^\/api\/autopilot\/events\/([^/]+)\/read$/);
+      if (method === 'POST' && autopilotEventReadMatch) {
+        const eventId = safeDecodeParam(autopilotEventReadMatch[1]);
+        autopilot.markEventRead(eventId);
+        await replyJson(200, autopilot.getStatus());
+        return;
+      }
+
+      // ── Feature #5: Team Review Memory ─────────────────────────────────
+      // GET /api/team-memory?repoPath=...
+      if (method === 'GET' && pathname === '/api/team-memory') {
+        const repoPath = url.searchParams.get('repoPath');
+        if (!repoPath) {
+          await replyError(400, 'Query parameter repoPath is required');
+          return;
+        }
+        const validated = await validateWritableRepoDir(repoPath);
+        if (!validated.ok) {
+          await replyError(validated.statusCode, validated.error);
+          return;
+        }
+        const profile = await loadTeamMemoryProfile(validated.realRepoPath);
+        await replyJson(200, { profile });
+        return;
+      }
+
+      // POST /api/team-memory/learn
+      if (method === 'POST' && pathname === '/api/team-memory/learn') {
+        const body = await readJsonBody<Partial<TeamMemoryLearnRequest>>(req);
+        if (!body.repoPath) {
+          await replyError(400, 'repoPath is required');
+          return;
+        }
+        if (
+          body.maxPrs !== undefined &&
+          (typeof body.maxPrs !== 'number' ||
+            !Number.isFinite(body.maxPrs) ||
+            body.maxPrs < 1 ||
+            body.maxPrs > 100)
+        ) {
+          await replyError(400, 'maxPrs must be a finite number between 1 and 100');
+          return;
+        }
+        if (
+          body.includeLocalHistoryFallback !== undefined &&
+          typeof body.includeLocalHistoryFallback !== 'boolean'
+        ) {
+          await replyError(400, 'includeLocalHistoryFallback must be a boolean when provided');
+          return;
+        }
+        const validated = await validateWritableRepoDir(body.repoPath);
+        if (!validated.ok) {
+          await replyError(validated.statusCode, validated.error);
+          return;
+        }
+        const profile = await learnTeamReviewMemory({
+          repoPath: validated.realRepoPath,
+          maxPrs: body.maxPrs,
+          includeLocalHistoryFallback: body.includeLocalHistoryFallback
+        });
+        await replyJson(200, profile);
+        return;
+      }
+
+      // POST /api/team-memory/save-rules
+      if (method === 'POST' && pathname === '/api/team-memory/save-rules') {
+        const body = await readJsonBody<{
+          repoPath?: string;
+          patternIds?: string[];
+          boundaryIds?: string[];
+        }>(req);
+        if (!body.repoPath) {
+          await replyError(400, 'repoPath is required');
+          return;
+        }
+        if (
+          !Array.isArray(body.patternIds) ||
+          body.patternIds.some((id) => typeof id !== 'string')
+        ) {
+          await replyError(400, 'patternIds array is required');
+          return;
+        }
+        if (
+          body.boundaryIds !== undefined &&
+          (!Array.isArray(body.boundaryIds) ||
+            body.boundaryIds.some((id) => typeof id !== 'string'))
+        ) {
+          await replyError(400, 'boundaryIds must be an array of strings when provided');
+          return;
+        }
+        const validated = await validateWritableRepoDir(body.repoPath);
+        if (!validated.ok) {
+          await replyError(validated.statusCode, validated.error);
+          return;
+        }
+        try {
+          const result = await saveTeamMemoryRulesToRepo(
+            validated.realRepoPath,
+            body.patternIds,
+            body.boundaryIds
+          );
+          const profile = await loadTeamMemoryProfile(validated.realRepoPath);
+          await replyJson(200, { ...result, profile });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.toLowerCase().includes('no team review memory profile found')) {
+            await replyError(404, msg);
+          } else {
+            await replyError(400, msg);
+          }
+        }
+        return;
+      }
+
+      // ── Feature #6: Full-Stack Monorepo Report ─────────────────────────
+      // GET /api/runs/:id/fullstack
+      const fullstackMatch = pathname.match(/^\/api\/runs\/([^/]+)\/fullstack$/);
+      if (method === 'GET' && fullstackMatch) {
+        const runId = safeDecodeParam(fullstackMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        if (run.fullstackReport && url.searchParams.get('refresh') !== '1') {
+          await replyJson(200, run.fullstackReport);
+          return;
+        }
+        const hydratedRun = await hydrateRunFileContentsFromDisk(run);
+        const allFiles = hydratedRun.units.flatMap((u) => u.files);
+        const unitIdByFile = new Map<string, string>();
+        for (const unit of hydratedRun.units) {
+          for (const file of unit.files) {
+            unitIdByFile.set(file.path, unit.id);
+          }
+        }
+        const { report } = analyzeFullStackMonorepo(allFiles, run.id, unitIdByFile, run.repoPath);
+        run.fullstackReport = report;
+        db.saveRun(run);
+        await replyJson(200, report);
+        return;
+      }
+
+      // ── Feature #7: 60s PR Walkthrough & AI Slop Radar ─────────────────
+      // GET /api/runs/:id/walkthrough
+      const walkthroughMatch = pathname.match(/^\/api\/runs\/([^/]+)\/walkthrough$/);
+      if (method === 'GET' && walkthroughMatch) {
+        const runId = safeDecodeParam(walkthroughMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const slopRadar = run.slopRadar ?? analyzeAiSlopRadar(run);
+        const walkthrough = buildPrWalkthrough(run, { slopRadar });
+        await replyJson(200, { walkthrough, slopRadar });
+        return;
+      }
+
+      // GET /api/runs/:id/slop-radar
+      const slopRadarMatch = pathname.match(/^\/api\/runs\/([^/]+)\/slop-radar$/);
+      if (method === 'GET' && slopRadarMatch) {
+        const runId = safeDecodeParam(slopRadarMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        const slopRadar = run.slopRadar ?? analyzeAiSlopRadar(run);
+        await replyJson(200, slopRadar);
+        return;
+      }
+
       // ── GET /api/runs/:runId & DELETE /api/runs/:runId ─────────────────
       const runDetailMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
       if (runDetailMatch) {
@@ -2317,12 +2892,16 @@ export function createPrismServer(db: PrismDatabase = getDb()): {
 
   serverWatchCleanups.set(server, activeWatchCleanups);
   server.on('close', () => {
+    autopilot.stop();
+    if (tempAutopilotConfigPath) {
+      void fs.unlink(tempAutopilotConfigPath).catch(() => {});
+    }
     for (const cleanup of [...activeWatchCleanups]) {
       cleanup();
     }
   });
 
-  return { server, pipeline };
+  return { server, pipeline, autopilot };
 }
 
 export async function startServer(
@@ -2335,7 +2914,15 @@ export async function startServer(
       `[PrismReview Engine] Recovered ${recoveredRuns} stale running session(s) from previous shutdown.`
     );
   }
-  const { server, pipeline } = createPrismServer(db);
+  const isEphemeral = port === 0 || isTempDbPath(db.dbPath);
+  const { server, pipeline, autopilot } = createPrismServer(db, {
+    port,
+    enableOsNotifications: process.platform === 'darwin' && port !== 0 && !isEphemeral
+  });
+
+  if (autopilot.getStatus().config.enabled && !autopilot.getStatus().running) {
+    autopilot.start();
+  }
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -2357,8 +2944,10 @@ export async function startServer(
     url,
     db,
     pipeline,
+    autopilot,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        autopilot.stop();
         const cleanups = serverWatchCleanups.get(server);
         if (cleanups) {
           for (const cleanup of [...cleanups]) {

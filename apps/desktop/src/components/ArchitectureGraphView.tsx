@@ -1424,9 +1424,68 @@ interface NodeBadge {
   width: number;
 }
 
-function buildNodeBadges(node: ArchitectureGraphNode, isLight = false): NodeBadge[] {
+function getStackLayerChipMeta(
+  stackLayer: ArchitectureGraphNode['stackLayer'],
+  isLight: boolean
+): { label: string; bg: string; fg: string; pillClass: string; width: number } | null {
+  if (!stackLayer || stackLayer === 'external') return null;
+  const palette = getSvgSemanticPalette(isLight);
+  switch (stackLayer) {
+    case 'angular':
+      return {
+        label: 'Angular',
+        bg: isLight ? 'rgba(225, 29, 72, 0.11)' : 'rgba(244, 63, 94, 0.17)',
+        fg: palette.rose,
+        pillClass: 'bg-rose-500/14 text-rose-700 dark:text-rose-300',
+        width: 50
+      };
+    case 'react-nextjs':
+      return {
+        label: 'React/Next',
+        bg: isLight ? 'rgba(14, 116, 144, 0.12)' : 'rgba(34, 211, 238, 0.18)',
+        fg: palette.cyan,
+        pillClass: 'bg-cyan-500/14 text-cyan-800 dark:text-cyan-300',
+        width: 66
+      };
+    case 'nestjs-api':
+      return {
+        label: 'NestJS API',
+        bg: isLight ? 'rgba(126, 34, 206, 0.12)' : 'rgba(192, 132, 252, 0.18)',
+        fg: palette.purple,
+        pillClass: 'bg-violet-500/14 text-violet-700 dark:text-violet-300',
+        width: 66
+      };
+    case 'shared-contract':
+      return {
+        label: 'Contract',
+        bg: isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.18)',
+        fg: palette.sky,
+        pillClass: 'bg-sky-500/14 text-sky-700 dark:text-sky-300',
+        width: 54
+      };
+    default:
+      return null;
+  }
+}
+
+function buildNodeBadges(
+  node: ArchitectureGraphNode,
+  isLight = false,
+  isMonorepo = false
+): NodeBadge[] {
   const palette = getSvgSemanticPalette(isLight);
   const badges: NodeBadge[] = [];
+  if (isMonorepo && node.stackLayer) {
+    const stackMeta = getStackLayerChipMeta(node.stackLayer, isLight);
+    if (stackMeta) {
+      badges.push({
+        text: stackMeta.label,
+        bg: stackMeta.bg,
+        fg: stackMeta.fg,
+        width: stackMeta.width
+      });
+    }
+  }
   if (node.compilerErrorCount > 0) {
     const text = node.compilerErrorCount > 1 ? `TS ×${node.compilerErrorCount}` : 'TS Error';
     badges.push({
@@ -2318,7 +2377,13 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
       const isBrokenBlast = edge.kind === 'blast-radius' && Boolean(edge.diagnosticCode);
       let pillText: string | null = null;
-      if (edge.kind === 'circular') {
+      if (edge.isApiContractBridge) {
+        pillText = edge.contractDrift
+          ? 'Lệch FE↔BE'
+          : edge.label
+            ? truncateText(edge.label, 14)
+            : 'API Bridge';
+      } else if (edge.kind === 'circular') {
         pillText = 'Circular ↻';
       } else if (edge.kind === 'blast-radius') {
         if (edge.diagnosticCode) {
@@ -2480,15 +2545,21 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     return { node, incoming, outgoing };
   }, [selectedNodeId, effectiveGraph]);
 
+  const isMonorepo = Boolean(run.fullstackReport?.isMonorepo);
+  const hasApiContractBridges = useMemo(
+    () => Boolean(effectiveGraph?.edges.some((e) => e.isApiContractBridge)),
+    [effectiveGraph]
+  );
+
   const nodeBadgesById = useMemo(() => {
     const map = new Map<string, ReturnType<typeof buildNodeBadges>>();
     for (const lane of layout.lanes) {
       for (const { node } of lane.nodes) {
-        map.set(node.id, buildNodeBadges(node, isLight));
+        map.set(node.id, buildNodeBadges(node, isLight, isMonorepo));
       }
     }
     return map;
-  }, [layout.lanes, isLight]);
+  }, [layout.lanes, isLight, isMonorepo]);
 
   const renderedEdgePills = useMemo(() => {
     interface RenderedEdgePill {
@@ -2534,7 +2605,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         ? !isFocused
         : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
 
-      const alwaysShow = edge.kind === 'circular' || isBrokenBlast;
+      const alwaysShow =
+        edge.kind === 'circular' ||
+        isBrokenBlast ||
+        Boolean(edge.isApiContractBridge && edge.contractDrift);
       const showOnCleanCanvas = isFocused || alwaysShow || layout.routedEdges.length <= 12;
       const effectiveText = showOnCleanCanvas
         ? (pillText ?? (isFocused && edge.label ? truncateText(edge.label, 14) : null))
@@ -2565,18 +2639,27 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       }
 
       const pillW = Math.max(46, effectiveText.length * 5.8 + 14);
-      const solidFill = isBrokenBlast || edge.kind === 'circular';
+      const solidFill =
+        isBrokenBlast ||
+        edge.kind === 'circular' ||
+        Boolean(edge.isApiContractBridge && edge.contractDrift);
       const bgFill =
-        edge.kind === 'circular' || isBrokenBlast
+        edge.kind === 'circular' ||
+        isBrokenBlast ||
+        (edge.isApiContractBridge && edge.contractDrift)
           ? '#f43f5e'
-          : edge.kind === 'blast-radius'
-            ? '#f59e0b'
-            : '#8b5cf6';
+          : edge.isApiContractBridge
+            ? '#06b6d4'
+            : edge.kind === 'blast-radius'
+              ? '#f59e0b'
+              : '#8b5cf6';
       const fgFill = solidFill
         ? '#ffffff'
-        : edge.kind === 'blast-radius'
-          ? svgPalette.amber
-          : svgPalette.purple;
+        : edge.isApiContractBridge
+          ? svgPalette.cyan
+          : edge.kind === 'blast-radius'
+            ? svgPalette.amber
+            : svgPalette.purple;
 
       pills.push({
         key: `lbl-${edge.id}`,
@@ -3819,6 +3902,30 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     >
                       <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#c084fc" />
                     </marker>
+
+                    <marker
+                      id="arrow-contract-bridge"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 1 1.4 L 9 5 L 1 8.6 z" fill="#06b6d4" />
+                    </marker>
+
+                    <marker
+                      id="arrow-contract-drift"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7.5"
+                      markerHeight="7.5"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#f43f5e" />
+                    </marker>
                   </defs>
 
                   {/* Canvas dot grid background */}
@@ -3928,7 +4035,16 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       let markerStart: string | undefined;
                       let showHalo = false;
 
-                      if (edge.kind === 'circular') {
+                      if (edge.isApiContractBridge) {
+                        stroke = edge.contractDrift ? '#f43f5e' : '#06b6d4';
+                        strokeWidth = isFocused ? 2.6 : edge.contractDrift ? 2.2 : 1.95;
+                        strokeOpacity = isDimmed ? 0.14 : 0.94;
+                        dashArray = '6 3';
+                        markerEnd = edge.contractDrift
+                          ? 'url(#arrow-contract-drift)'
+                          : 'url(#arrow-contract-bridge)';
+                        showHalo = Boolean(edge.contractDrift) && !isDimmed;
+                      } else if (edge.kind === 'circular') {
                         stroke = '#fb7185';
                         strokeWidth = isFocused ? 2.7 : 2.2;
                         strokeOpacity = isDimmed ? 0.12 : 0.96;
@@ -4361,6 +4477,22 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   </svg>
                   <span className="text-violet-700 dark:text-violet-300">Import chéo</span>
                 </span>
+                {hasApiContractBridges && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <svg width="18" height="8" aria-hidden="true">
+                      <line
+                        x1="1"
+                        y1="4"
+                        x2="17"
+                        y2="4"
+                        stroke="#06b6d4"
+                        strokeWidth="2"
+                        strokeDasharray="6 3"
+                      />
+                    </svg>
+                    <span className="text-cyan-700 dark:text-cyan-300">API Bridge FE↔BE</span>
+                  </span>
+                )}
               </div>
             </div>
 
@@ -4402,6 +4534,22 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     >
                       {LANE_META[selectedNodeDetails.node.lane].shortTitle}
                     </span>
+                    {isMonorepo &&
+                      selectedNodeDetails.node.stackLayer &&
+                      (() => {
+                        const stackMeta = getStackLayerChipMeta(
+                          selectedNodeDetails.node.stackLayer,
+                          isLight
+                        );
+                        if (!stackMeta) return null;
+                        return (
+                          <span
+                            className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${stackMeta.pillClass}`}
+                          >
+                            {stackMeta.label}
+                          </span>
+                        );
+                      })()}
                     {selectedNodeDetails.node.isExternal && (
                       <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/16 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
                         <Radio className="h-2.5 w-2.5" />
@@ -4558,6 +4706,17 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                               className={`h-1.5 w-1.5 rounded-full ${RISK_META[peer.riskTier].dotClass}`}
                             />
                             <span className="max-w-[140px] truncate">{peer.label}</span>
+                            {edge.isApiContractBridge && (
+                              <span
+                                className={`rounded px-1 py-0 text-[9px] font-semibold ${
+                                  edge.contractDrift
+                                    ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
+                                    : 'bg-cyan-500/16 text-cyan-800 dark:text-cyan-300'
+                                }`}
+                              >
+                                {edge.contractDrift ? 'Lệch FE↔BE' : 'API'}
+                              </span>
+                            )}
                             {edge.diagnosticCode && (
                               <span className="text-rose-600 dark:text-rose-400">
                                 {edge.diagnosticCode}
@@ -4601,6 +4760,17 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                               className={`h-1.5 w-1.5 rounded-full ${RISK_META[peer.riskTier].dotClass}`}
                             />
                             <span className="max-w-[140px] truncate">{peer.label}</span>
+                            {edge.isApiContractBridge && (
+                              <span
+                                className={`rounded px-1 py-0 text-[9px] font-semibold ${
+                                  edge.contractDrift
+                                    ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
+                                    : 'bg-cyan-500/16 text-cyan-800 dark:text-cyan-300'
+                                }`}
+                              >
+                                {edge.contractDrift ? 'Lệch FE↔BE' : 'API'}
+                              </span>
+                            )}
                             {edge.kind === 'circular' && (
                               <span className="text-rose-600 dark:text-rose-400">↻</span>
                             )}

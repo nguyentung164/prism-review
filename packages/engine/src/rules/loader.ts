@@ -28,16 +28,45 @@ const RULES_DIR_NAME = '.review-rules';
 const RULES_FILE_NAME = 'rules.json';
 const SUPPRESSIONS_FILE_NAME = 'suppressions.json';
 
+function assertSafeReviewRulesFileSync(repoPath: string, fileName: string): string {
+  const repoReal = fs.realpathSync(path.resolve(repoPath));
+  const rulesDir = path.join(repoReal, RULES_DIR_NAME);
+  if (fs.existsSync(rulesDir)) {
+    const dirStat = fs.lstatSync(rulesDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`Refusing to use symlink or non-directory at "${rulesDir}".`);
+    }
+    const rulesDirReal = fs.realpathSync(rulesDir);
+    const relDir = path.relative(repoReal, rulesDirReal);
+    if (!relDir || relDir === '..' || relDir.startsWith(`..${path.sep}`) || path.isAbsolute(relDir)) {
+      throw new Error(`Refusing to access .review-rules outside repository root.`);
+    }
+  }
+  const targetPath = path.join(rulesDir, fileName);
+  if (fs.existsSync(targetPath)) {
+    const fileStat = fs.lstatSync(targetPath);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      throw new Error(`Refusing to use symlink or non-file at "${targetPath}".`);
+    }
+    const targetReal = fs.realpathSync(targetPath);
+    const relFile = path.relative(repoReal, targetReal);
+    if (!relFile || relFile === '..' || relFile.startsWith(`..${path.sep}`) || path.isAbsolute(relFile)) {
+      throw new Error(`Refusing to access "${fileName}" outside repository root.`);
+    }
+  }
+  return targetPath;
+}
+
 function getRulesDir(repoPath: string): string {
   return path.join(path.resolve(repoPath), RULES_DIR_NAME);
 }
 
 function getRulesFilePath(repoPath: string): string {
-  return path.join(getRulesDir(repoPath), RULES_FILE_NAME);
+  return assertSafeReviewRulesFileSync(repoPath, RULES_FILE_NAME);
 }
 
 function getSuppressionsFilePath(repoPath: string): string {
-  return path.join(getRulesDir(repoPath), SUPPRESSIONS_FILE_NAME);
+  return assertSafeReviewRulesFileSync(repoPath, SUPPRESSIONS_FILE_NAME);
 }
 
 function readJsonFileSafe<T>(filePath: string): T | null {
@@ -130,9 +159,13 @@ export function matchesRuleGlobs(
 }
 
 export function loadCustomRules(repoPath: string): ReviewRule[] {
-  const parsed = readJsonFileSafe<ReviewRule[] | { rules?: ReviewRule[] }>(
-    getRulesFilePath(repoPath)
-  );
+  let filePath: string;
+  try {
+    filePath = getRulesFilePath(repoPath);
+  } catch {
+    return [];
+  }
+  const parsed = readJsonFileSafe<ReviewRule[] | { rules?: ReviewRule[] }>(filePath);
   if (!parsed) return [];
   if (Array.isArray(parsed)) return parsed;
   if (Array.isArray(parsed.rules)) return parsed.rules;
@@ -219,9 +252,15 @@ export function deleteRule(repoPath: string, ruleId: string): ReviewRule[] {
 }
 
 export function loadSuppressions(repoPath: string): FalsePositiveSuppression[] {
+  let filePath: string;
+  try {
+    filePath = getSuppressionsFilePath(repoPath);
+  } catch {
+    return [];
+  }
   const parsed = readJsonFileSafe<
     FalsePositiveSuppression[] | { suppressions?: FalsePositiveSuppression[] }
-  >(getSuppressionsFilePath(repoPath));
+  >(filePath);
   if (!parsed) return [];
   if (Array.isArray(parsed)) return parsed;
   if (Array.isArray(parsed.suppressions)) return parsed.suppressions;

@@ -1,15 +1,27 @@
 use std::collections::HashSet;
 use std::env;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{Manager, RunEvent};
+use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, RunEvent};
 
 const ENGINE_HOST: &str = "127.0.0.1";
 const ENGINE_PORT: u16 = 47891;
 const ENGINE_URL: &str = "http://127.0.0.1:47891";
+const TRAY_ID: &str = "prism-autopilot-tray";
+const TRAY_MENU_OPEN_COCKPIT: &str = "tray_open_cockpit";
+const TRAY_MENU_POLL_NOW: &str = "tray_poll_now";
+const TRAY_MENU_OPEN_AUTOPILOT: &str = "tray_open_autopilot";
+const TRAY_MENU_QUIT: &str = "tray_quit";
+const TRAY_POLL_INTERVAL_SECS: u64 = 30;
+const HTTP_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
 
 struct EngineProcessState {
     child: Mutex<Option<Child>>,
@@ -17,6 +29,11 @@ struct EngineProcessState {
 
 struct LaunchArgsState {
     initial_target: Mutex<Option<serde_json::Value>>,
+}
+
+struct AutopilotPollerState {
+    stop_flag: Arc<AtomicBool>,
+    poll_in_flight: Arc<AtomicBool>,
 }
 
 #[tauri::command]
@@ -27,6 +44,285 @@ fn get_engine_url() -> String {
 #[tauri::command]
 fn take_launch_args(state: tauri::State<'_, LaunchArgsState>) -> Option<serde_json::Value> {
     state.initial_target.lock().ok().and_then(|mut guard| guard.take())
+}
+
+#[tauri::command]
+fn update_tray_badge(app: tauri::AppHandle, summary: String, badge: u32) -> Result<(), String> {
+    apply_tray_badge(&app, &summary, badge)
+}
+
+fn apply_tray_badge(app: &tauri::AppHandle, summary: &str, badge: u32) -> Result<(), String> {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return Ok(());
+    };
+    let tooltip = if summary.trim().is_empty() {
+        "PrismReview · Sẵn sàng"
+    } else {
+        summary.trim()
+    };
+    tray.set_tooltip(Some(tooltip))
+        .map_err(|err| format!("Failed to update tray tooltip: {}", err))?;
+
+    let title = if badge > 0 {
+        format!(" {}", badge)
+    } else {
+        String::new()
+    };
+    tray.set_title(Some(title.as_str()))
+        .map_err(|err| format!("Failed to update tray title: {}", err))?;
+    Ok(())
+}
+
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn toggle_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let is_visible = window.is_visible().unwrap_or(false);
+        let is_minimized = window.is_minimized().unwrap_or(false);
+        let is_focused = window.is_focused().unwrap_or(false);
+        if is_visible && !is_minimized && is_focused {
+            let _ = window.hide();
+        } else {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let line_end = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|rel| pos + rel)?;
+        let size_line = std::str::from_utf8(&raw[pos..line_end]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos = line_end + 2;
+        if chunk_size == 0 {
+            break;
+        }
+        if pos + chunk_size > raw.len() || out.len() + chunk_size > HTTP_RESPONSE_MAX_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_size]);
+        pos += chunk_size;
+        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        }
+    }
+    Some(out)
+}
+
+fn http_engine_request(method: &str, path: &str, timeout_secs: u64) -> Option<String> {
+    let addr: SocketAddr = format!("{}:{}", ENGINE_HOST, ENGINE_PORT).parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    let io_timeout = Some(Duration::from_secs(timeout_secs));
+    let _ = stream.set_read_timeout(io_timeout);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {ENGINE_HOST}:{ENGINE_PORT}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+
+    let mut response = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if response.len() + n > HTTP_RESPONSE_MAX_BYTES {
+                    return None;
+                }
+                response.extend_from_slice(&buf[..n]);
+            }
+            Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+
+    let header_end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header_str = std::str::from_utf8(&response[..header_end]).ok()?;
+    let status_line = header_str.lines().next()?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())?;
+    if !(200..300).contains(&status_code) {
+        return None;
+    }
+
+    let body_slice = &response[header_end + 4..];
+    let is_chunked = header_str.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+
+    if is_chunked {
+        let decoded = decode_chunked_body(body_slice)?;
+        String::from_utf8(decoded).ok()
+    } else {
+        String::from_utf8(body_slice.to_vec()).ok()
+    }
+}
+
+fn sync_tray_from_engine(app_handle: &tauri::AppHandle) {
+    let Some(body) = http_engine_request("GET", "/api/autopilot/status", 5) else {
+        return;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return;
+    };
+
+    let summary = json
+        .get("traySummary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("PrismReview · Sẵn sàng");
+    let badge = json
+        .get("badgeCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+
+    let _ = apply_tray_badge(app_handle, summary, badge);
+}
+
+fn start_autopilot_tray_poller(app_handle: tauri::AppHandle, stop_flag: Arc<AtomicBool>) {
+    let _ = thread::Builder::new()
+        .name("prism-autopilot-tray-poller".to_string())
+        .spawn(move || {
+            // Give the embedded Engine server a brief head start on launch
+            for _ in 0..5 {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                sync_tray_from_engine(&app_handle);
+
+                for _ in 0..TRAY_POLL_INTERVAL_SECS {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
+}
+
+fn setup_autopilot_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open_cockpit = MenuItem::with_id(
+        app,
+        TRAY_MENU_OPEN_COCKPIT,
+        "Mở PrismReview Cockpit",
+        true,
+        None::<&str>,
+    )?;
+    let poll_now = MenuItem::with_id(
+        app,
+        TRAY_MENU_POLL_NOW,
+        "Quét ngay (Autopilot Poll)",
+        true,
+        None::<&str>,
+    )?;
+    let open_autopilot = MenuItem::with_id(
+        app,
+        TRAY_MENU_OPEN_AUTOPILOT,
+        "Mở Cài đặt Autopilot",
+        true,
+        None::<&str>,
+    )?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        TRAY_MENU_QUIT,
+        "Thoát PrismReview",
+        true,
+        None::<&str>,
+    )?;
+
+    let menu = MenuBuilder::new(app)
+        .item(&open_cockpit)
+        .item(&poll_now)
+        .item(&open_autopilot)
+        .item(&separator)
+        .item(&quit_item)
+        .build()?;
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .menu(&menu)
+        .tooltip("PrismReview · Sẵn sàng")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            TRAY_MENU_OPEN_COCKPIT => {
+                focus_main_window(app_handle);
+            }
+            TRAY_MENU_POLL_NOW => {
+                if let Some(poller) = app_handle.try_state::<AutopilotPollerState>() {
+                    let in_flight = Arc::clone(&poller.poll_in_flight);
+                    if in_flight
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        let handle = app_handle.clone();
+                        let _ = thread::Builder::new()
+                            .name("prism-autopilot-manual-poll".to_string())
+                            .spawn(move || {
+                                let _ = http_engine_request("POST", "/api/autopilot/poll", 25);
+                                sync_tray_from_engine(&handle);
+                                in_flight.store(false, Ordering::SeqCst);
+                            });
+                    }
+                }
+            }
+            TRAY_MENU_OPEN_AUTOPILOT => {
+                focus_main_window(app_handle);
+                let _ = app_handle.emit("prism://open-autopilot", ());
+            }
+            TRAY_MENU_QUIT => {
+                if let Some(poller) = app_handle.try_state::<AutopilotPollerState>() {
+                    poller.stop_flag.store(true, Ordering::Relaxed);
+                }
+                shutdown_engine_child(app_handle);
+                app_handle.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } => {
+                toggle_main_window(tray.app_handle());
+            }
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                focus_main_window(tray.app_handle());
+            }
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
 }
 
 fn normalize_working_tree_mode(raw: &str) -> Option<String> {
@@ -436,6 +732,7 @@ fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_launch_target = parse_initial_launch_args();
+    let poller_stop_flag = Arc::new(AtomicBool::new(false));
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -446,7 +743,15 @@ pub fn run() {
         .manage(LaunchArgsState {
             initial_target: Mutex::new(initial_launch_target),
         })
-        .invoke_handler(tauri::generate_handler![get_engine_url, take_launch_args])
+        .manage(AutopilotPollerState {
+            stop_flag: Arc::clone(&poller_stop_flag),
+            poll_in_flight: Arc::new(AtomicBool::new(false)),
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_engine_url,
+            take_launch_args,
+            update_tray_badge
+        ])
         .setup(|app| {
             if !is_engine_reachable() {
                 if let Some(child) = spawn_engine_server(app) {
@@ -456,6 +761,11 @@ pub fn run() {
                     };
                 }
             }
+            if let Err(err) = setup_autopilot_tray(app) {
+                eprintln!("[PrismReview] Failed to initialize Menu Bar tray icon: {}", err);
+            }
+            let stop_flag = Arc::clone(&app.state::<AutopilotPollerState>().stop_flag);
+            start_autopilot_tray_poller(app.handle().clone(), stop_flag);
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -463,6 +773,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            if let Some(poller) = app_handle.try_state::<AutopilotPollerState>() {
+                poller.stop_flag.store(true, Ordering::Relaxed);
+            }
             shutdown_engine_child(app_handle);
         }
     });

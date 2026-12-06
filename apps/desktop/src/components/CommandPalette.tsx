@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpenCheck,
+  Brain,
   CheckCheck,
   Code2,
   Columns2,
@@ -17,15 +18,18 @@ import {
   Network,
   PanelLeft,
   PanelRight,
+  Play,
   Plug,
   Radio,
+  Scale,
   ScanEye,
   Search,
   Send,
   Sparkles,
   Sun,
   Wallet,
-  Wand2
+  Wand2,
+  Wrench
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
 import { fileBasename, RISK_META, type ReviewFilterTab } from '../utils/format';
@@ -74,6 +78,11 @@ interface CommandPaletteProps {
   liveWatchActive?: boolean;
   onOpenCurrentInEditor?: () => void;
   editorLabel?: string;
+  onOpenCrossExam?: () => void;
+  onOpenPrHealer?: () => void;
+  onOpenAutopilot?: () => void;
+  onOpenTeamMemory?: () => void;
+  onOpenWalkthrough?: () => void;
 }
 
 function renderHighlightedSnippet(snippet: string, query: string): React.ReactNode {
@@ -123,7 +132,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onToggleLiveWatch,
   liveWatchActive = false,
   onOpenCurrentInEditor,
-  editorLabel
+  editorLabel,
+  onOpenCrossExam,
+  onOpenPrHealer,
+  onOpenAutopilot,
+  onOpenTeamMemory,
+  onOpenWalkthrough
 }) => {
   const [mode, setMode] = useState<CommandPaletteMode>(initialMode);
   const [query, setQuery] = useState('');
@@ -187,6 +201,30 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
         run: onOpenRuleStudio
       },
+      ...(onOpenAutopilot
+        ? [
+            {
+              id: 'act-autopilot',
+              group: 'Hành động nhanh',
+              label: 'macOS Menu Bar Autopilot (Quét nền 0đ)',
+              hint: 'Autopilot',
+              icon: <Radio className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
+              run: onOpenAutopilot
+            }
+          ]
+        : []),
+      ...(onOpenTeamMemory
+        ? [
+            {
+              id: 'act-team-memory',
+              group: 'Hành động nhanh',
+              label: 'Team Review Memory (Học từ 100 PR cũ)',
+              hint: 'Team DNA',
+              icon: <Brain className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
+              run: onOpenTeamMemory
+            }
+          ]
+        : []),
       ...(onOpenAiBudget
         ? [
             {
@@ -255,6 +293,39 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           run: onOpenBriefing
         }
       ];
+
+      if (onOpenCrossExam) {
+        runActions.push({
+          id: 'act-cross-exam',
+          group: 'Hành động nhanh',
+          label: 'Hội đồng Thẩm phán AI (Claude ↔ Codex)',
+          hint: 'Cross-Exam',
+          icon: <Scale className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
+          run: onOpenCrossExam
+        });
+      }
+
+      if (onOpenPrHealer) {
+        runActions.push({
+          id: 'act-pr-healer',
+          group: 'Hành động nhanh',
+          label: 'Autonomous PR Healer (Tự sửa trong Git Worktree)',
+          hint: 'Worktree',
+          icon: <Wrench className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
+          run: onOpenPrHealer
+        });
+      }
+
+      if (onOpenWalkthrough) {
+        runActions.push({
+          id: 'act-pr-walkthrough',
+          group: 'Hành động nhanh',
+          label: 'Trình chiếu PR 60s & AI Slop Radar',
+          hint: '60s · Slop',
+          icon: <Play className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />,
+          run: onOpenWalkthrough
+        });
+      }
 
       if (onOpenArchitectureGraph) {
         runActions.push({
@@ -463,7 +534,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
       if (!q) {
         // Balanced empty-query view: top quick actions + filter tabs + top priority Units
-        const quickActions = actions.filter((a) => a.group === 'Hành động nhanh').slice(0, 10);
+        const quickActions = actions.filter((a) => a.group === 'Hành động nhanh').slice(0, 14);
         const tabItems = actions.filter((a) => a.group === 'Bộ lọc Review');
         return [...quickActions, ...tabItems, ...unitItems.slice(0, 10)];
       }
@@ -509,7 +580,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onToggleLiveWatch,
     liveWatchActive,
     onOpenCurrentInEditor,
-    editorLabel
+    editorLabel,
+    onOpenCrossExam,
+    onOpenPrHealer,
+    onOpenAutopilot,
+    onOpenTeamMemory,
+    onOpenWalkthrough
   ]);
 
   useEffect(() => {

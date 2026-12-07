@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { motion } from 'motion/react';
 import {
   Activity,
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
   ChevronDown,
-  ChevronUp,
   Copy,
   Layers,
   Loader2,
@@ -30,6 +30,16 @@ import type {
   ReviewRun
 } from '@prism/shared';
 import type { CompanionApiClient } from '../api/companionClient';
+import {
+  AnimatedNumber,
+  AnimatedProgressBar,
+  EASE_OUT_EXPO,
+  MotionAccordion,
+  SPRING_SNAPPY,
+  ShimmerBox,
+  TAP_PRESS,
+  staggerDelay
+} from './motion/PrismMotion';
 import { triggerHaptic } from '../utils/haptics';
 
 export interface AiInsightsPanelProps {
@@ -352,23 +362,25 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
               <span
                 className={`shrink-0 rounded-full px-2 py-0.5 font-mono text-[10.5px] font-bold ${slopTone.pillCls}`}
               >
-                {slopScore}/100
+                <AnimatedNumber value={slopScore} format={(n) => `${Math.round(n)}/100`} />
               </span>
             )}
           </div>
-          {openSlop ? (
-            <ChevronUp className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-          ) : (
-            <ChevronDown className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-          )}
+          <motion.span
+            animate={{ rotate: openSlop ? 180 : 0 }}
+            transition={SPRING_SNAPPY}
+            className="flex shrink-0 items-center justify-center text-[var(--text-muted)]"
+          >
+            <ChevronDown className="h-4 w-4" />
+          </motion.span>
         </button>
 
-        {openSlop && (
+        <MotionAccordion isOpen={openSlop}>
           <div className="space-y-3 p-4">
             {loading && !slopRadar ? (
               <div className="space-y-2">
-                <div className="h-3.5 w-2/3 animate-pulse rounded-lg bg-[var(--bg-surface-2)]" />
-                <div className="h-12 w-full animate-pulse rounded-xl bg-[var(--bg-elevated)]" />
+                <ShimmerBox className="h-3.5 w-2/3 rounded-lg" />
+                <ShimmerBox className="h-12 w-full" />
               </div>
             ) : !slopRadar && topDuplicates.length === 0 ? (
               <p className="text-xs text-[var(--text-muted)]">
@@ -389,13 +401,12 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                       </span>
                     </div>
 
-                    {/* Score Progress Bar */}
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
-                      <div
-                        className={`h-full rounded-full transition-all ${slopTone.barCls}`}
-                        style={{ width: `${Math.min(100, Math.max(4, slopRadar.overallSlopScore))}%` }}
-                      />
-                    </div>
+                    {/* Animated Score Progress Bar */}
+                    <AnimatedProgressBar
+                      percent={Math.min(100, Math.max(4, slopRadar.overallSlopScore))}
+                      barClassName={slopTone.barCls}
+                      heightClassName="h-1.5"
+                    />
 
                     {slopRadar.summary && (
                       <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
@@ -527,7 +538,7 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
               </>
             )}
           </div>
-        )}
+        </MotionAccordion>
       </div>
 
       {/* 2. Thẩm phán AI (Cross-Exam — Claude vs Codex) Card */}
@@ -558,20 +569,22 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                 {crossExam.summary.totalExamined} lỗi
               </span>
             )}
-            {openCrossExam ? (
-              <ChevronUp className="h-4 w-4 text-[var(--text-muted)]" />
-            ) : (
-              <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
-            )}
+            <motion.span
+              animate={{ rotate: openCrossExam ? 180 : 0 }}
+              transition={SPRING_SNAPPY}
+              className="flex items-center justify-center text-[var(--text-muted)]"
+            >
+              <ChevronDown className="h-4 w-4" />
+            </motion.span>
           </div>
         </button>
 
-        {openCrossExam && (
+        <MotionAccordion isOpen={openCrossExam}>
           <div className="space-y-3 p-4">
             {loading && !crossExam ? (
               <div className="space-y-2">
-                <div className="h-10 w-full animate-pulse rounded-xl bg-[var(--bg-elevated)]" />
-                <div className="h-12 w-full animate-pulse rounded-xl bg-[var(--bg-elevated)]" />
+                <ShimmerBox className="h-10 w-full" />
+                <ShimmerBox className="h-12 w-full" />
               </div>
             ) : !crossExam ? (
               <div className="space-y-3 rounded-xl bg-[var(--bg-elevated)] p-3.5">
@@ -579,8 +592,10 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                   Chưa có báo cáo đối chất AI. Chạy Hội đồng đối chất để mô hình thứ hai phản biện
                   các lỗi hiện có — giữ lại lỗi thật và lọc bớt báo động giả.
                 </p>
-                <button
+                <motion.button
                   type="button"
+                  whileTap={TAP_PRESS}
+                  transition={SPRING_SNAPPY}
                   disabled={!client || runningCrossExam}
                   onClick={() => void handleRunCrossExam()}
                   className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 text-xs font-semibold text-white transition-opacity disabled:opacity-50"
@@ -596,36 +611,54 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                       <span>Chạy đối chất AI</span>
                     </>
                   )}
-                </button>
+                </motion.button>
               </div>
             ) : (
               <>
                 {/* Consensus Summary Tiles */}
                 <div className="grid grid-cols-3 gap-2">
-                  <div className="rounded-xl bg-emerald-500/12 p-2.5 text-center">
+                  <motion.div
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.22, delay: staggerDelay(0), ease: EASE_OUT_EXPO }}
+                    className="rounded-xl bg-emerald-500/12 p-2.5 text-center"
+                  >
                     <div className="text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
                       Đồng thuận
                     </div>
-                    <div className="mt-0.5 font-mono text-base font-bold text-emerald-700 dark:text-emerald-300">
-                      {crossExam.summary.consensus}
-                    </div>
-                  </div>
-                  <div className="rounded-xl bg-amber-500/12 p-2.5 text-center">
+                    <AnimatedNumber
+                      value={crossExam.summary.consensus}
+                      className="mt-0.5 block font-mono text-base font-bold text-emerald-700 dark:text-emerald-300"
+                    />
+                  </motion.div>
+                  <motion.div
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.22, delay: staggerDelay(1), ease: EASE_OUT_EXPO }}
+                    className="rounded-xl bg-amber-500/12 p-2.5 text-center"
+                  >
                     <div className="text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
                       Cần xem xét
                     </div>
-                    <div className="mt-0.5 font-mono text-base font-bold text-amber-700 dark:text-amber-300">
-                      {crossExam.summary.disputed}
-                    </div>
-                  </div>
-                  <div className="rounded-xl bg-rose-500/12 p-2.5 text-center">
+                    <AnimatedNumber
+                      value={crossExam.summary.disputed}
+                      className="mt-0.5 block font-mono text-base font-bold text-amber-700 dark:text-amber-300"
+                    />
+                  </motion.div>
+                  <motion.div
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.22, delay: staggerDelay(2), ease: EASE_OUT_EXPO }}
+                    className="rounded-xl bg-rose-500/12 p-2.5 text-center"
+                  >
                     <div className="text-[10.5px] font-medium text-rose-700 dark:text-rose-300">
                       Đã bác bỏ
                     </div>
-                    <div className="mt-0.5 font-mono text-base font-bold text-rose-700 dark:text-rose-300">
-                      {crossExam.summary.refuted}
-                    </div>
-                  </div>
+                    <AnimatedNumber
+                      value={crossExam.summary.refuted}
+                      className="mt-0.5 block font-mono text-base font-bold text-rose-700 dark:text-rose-300"
+                    />
+                  </motion.div>
                 </div>
 
                 {/* Metadata + Re-run Row */}
@@ -724,14 +757,16 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                             <span>
                               {isExpanded ? 'Ẩn tranh luận' : 'Xem lập luận công tố & phản biện'}
                             </span>
-                            {isExpanded ? (
-                              <ChevronUp className="h-3 w-3" />
-                            ) : (
+                            <motion.span
+                              animate={{ rotate: isExpanded ? 180 : 0 }}
+                              transition={SPRING_SNAPPY}
+                              className="inline-flex items-center"
+                            >
                               <ChevronDown className="h-3 w-3" />
-                            )}
+                            </motion.span>
                           </button>
 
-                          {isExpanded && (
+                          <MotionAccordion isOpen={isExpanded}>
                             <div className="space-y-1.5 pt-0.5 text-[11px]">
                               <div className="rounded-lg bg-[var(--bg-surface)] p-2.5">
                                 <div className="font-mono text-[10px] font-bold uppercase text-sky-700 dark:text-sky-300">
@@ -750,7 +785,7 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                                 </p>
                               </div>
                             </div>
-                          )}
+                          </MotionAccordion>
                         </div>
                       );
                     })}
@@ -774,7 +809,7 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
               </>
             )}
           </div>
-        )}
+        </MotionAccordion>
       </div>
 
       {/* 3. Full-Stack Monorepo Alerts (only shown if fullStack has warnings/mismatches) */}
@@ -804,15 +839,17 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
               <span className="rounded-full bg-rose-500/18 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-700 dark:text-rose-300">
                 {driftBridges.length || fullStack.contractDriftCount} lệch
               </span>
-              {openFullStack ? (
-                <ChevronUp className="h-4 w-4 text-[var(--text-muted)]" />
-              ) : (
-                <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
-              )}
+              <motion.span
+                animate={{ rotate: openFullStack ? 180 : 0 }}
+                transition={SPRING_SNAPPY}
+                className="flex items-center justify-center text-[var(--text-muted)]"
+              >
+                <ChevronDown className="h-4 w-4" />
+              </motion.span>
             </div>
           </button>
 
-          {openFullStack && (
+          <MotionAccordion isOpen={openFullStack}>
             <div className="space-y-3 p-4">
               {fullStack.detectedStacks.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -900,7 +937,7 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                 })}
               </div>
             </div>
-          )}
+          </MotionAccordion>
         </div>
       )}
     </div>

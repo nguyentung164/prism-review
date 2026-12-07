@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
   CheckCheck,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Code2,
   Copy,
   FileDiff,
@@ -31,6 +31,18 @@ import type {
   ReviewRunSummary
 } from '@prism/shared';
 import type { CompanionApiClient } from '../api/companionClient';
+import {
+  AnimatedProgressBar,
+  EASE_OUT_EXPO,
+  MotionAccordion,
+  MotionBottomSheet,
+  SPRING_BOUNCY,
+  SPRING_GENTLE,
+  SPRING_SNAPPY,
+  TAP_CARD,
+  TAP_PRESS,
+  staggerDelay
+} from './motion/PrismMotion';
 import { triggerHaptic } from '../utils/haptics';
 
 type TriageFilter = 'all' | 'severe' | 'pending' | 'accepted' | 'duplicate';
@@ -844,7 +856,7 @@ export const TriageTab: React.FC<TriageTabProps> = ({
             </span>
           </div>
 
-          {/* Dual View Mode Switcher */}
+          {/* Dual View Mode Switcher with Gliding Spring Pill */}
           <div
             role="tablist"
             aria-label="Chế độ xem Triage"
@@ -858,14 +870,22 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                 triggerHaptic('selection');
                 setViewMode('list');
               }}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition-colors ${
-                viewMode === 'list'
-                  ? 'bg-violet-600 text-white shadow-sm'
-                  : 'text-[var(--text-secondary)]'
+              className={`relative inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                viewMode === 'list' ? 'text-white' : 'text-[var(--text-secondary)]'
               }`}
             >
-              <List className="h-3.5 w-3.5" />
-              <span>Danh sách</span>
+              {viewMode === 'list' && (
+                <motion.span
+                  layoutId="triage-mode-pill"
+                  transition={SPRING_SNAPPY}
+                  aria-hidden="true"
+                  className="absolute inset-0 rounded-lg bg-violet-600 shadow-sm"
+                />
+              )}
+              <span className="relative z-10 inline-flex items-center gap-1.5">
+                <List className="h-3.5 w-3.5" />
+                <span>Danh sách</span>
+              </span>
             </button>
             <button
               type="button"
@@ -875,25 +895,33 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                 triggerHaptic('selection');
                 setViewMode('swipe');
               }}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition-colors ${
-                viewMode === 'swipe'
-                  ? 'bg-violet-600 text-white shadow-sm'
-                  : 'text-[var(--text-secondary)]'
+              className={`relative inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                viewMode === 'swipe' ? 'text-white' : 'text-[var(--text-secondary)]'
               }`}
             >
-              <Layers className="h-3.5 w-3.5" />
-              <span>Vuốt thẻ</span>
-              {counts.pending > 0 && (
-                <span
-                  className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                    viewMode === 'swipe'
-                      ? 'bg-white/20 text-white'
-                      : 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-                  }`}
-                >
-                  {counts.pending}
-                </span>
+              {viewMode === 'swipe' && (
+                <motion.span
+                  layoutId="triage-mode-pill"
+                  transition={SPRING_SNAPPY}
+                  aria-hidden="true"
+                  className="absolute inset-0 rounded-lg bg-violet-600 shadow-sm"
+                />
               )}
+              <span className="relative z-10 inline-flex items-center gap-1.5">
+                <Layers className="h-3.5 w-3.5" />
+                <span>Vuốt thẻ</span>
+                {counts.pending > 0 && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                      viewMode === 'swipe'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                    }`}
+                  >
+                    {counts.pending}
+                  </span>
+                )}
+              </span>
             </button>
           </div>
         </div>
@@ -961,58 +989,84 @@ export const TriageTab: React.FC<TriageTabProps> = ({
       </div>
 
       {/* Active Module Filter Chip */}
-      {normalizedModuleFilter && (
-        <div className="flex items-center justify-between gap-2 rounded-2xl bg-violet-500/14 px-3.5 py-2 text-xs text-violet-700 dark:text-violet-300">
-          <div className="flex min-w-0 items-center gap-2">
-            <Folder className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate font-semibold">
-              Đang lọc theo module: <span className="font-mono">{normalizedModuleFilter}</span>
-            </span>
-          </div>
-          {onClearModuleFilter && (
-            <button
-              type="button"
-              onClick={() => {
-                triggerHaptic('light');
-                onClearModuleFilter();
-              }}
-              aria-label="Xóa bộ lọc module"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-violet-500/18 text-violet-700 transition-colors active:scale-95 dark:text-violet-200"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Horizontal Filter Chips */}
-      <div className="flex gap-1.5 overflow-x-auto pb-1">
-        {filterOptions.map((opt) => (
-          <button
-            key={opt.id}
-            type="button"
-            onClick={() => {
-              triggerHaptic('selection');
-              setFilter(opt.id);
-              setDeckCursor(0);
-              setIncludeDecidedInDeck(false);
-            }}
-            className={`h-8 shrink-0 rounded-full px-3 text-xs font-semibold transition-colors ${
-              filter === opt.id
-                ? 'bg-violet-600 text-white'
-                : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
-            }`}
+      <AnimatePresence initial={false}>
+        {normalizedModuleFilter && (
+          <motion.div
+            initial={{ opacity: 0, y: -8, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.97 }}
+            transition={SPRING_GENTLE}
+            className="flex items-center justify-between gap-2 rounded-2xl bg-violet-500/14 px-3.5 py-2 text-xs text-violet-700 dark:text-violet-300"
           >
-            {opt.label}
-          </button>
-        ))}
+            <div className="flex min-w-0 items-center gap-2">
+              <Folder className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate font-semibold">
+                Đang lọc theo module: <span className="font-mono">{normalizedModuleFilter}</span>
+              </span>
+            </div>
+            {onClearModuleFilter && (
+              <motion.button
+                type="button"
+                whileTap={TAP_PRESS}
+                onClick={() => {
+                  triggerHaptic('light');
+                  onClearModuleFilter();
+                }}
+                aria-label="Xóa bộ lọc module"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-violet-500/18 text-violet-700 transition-colors dark:text-violet-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </motion.button>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Horizontal Filter Chips with Gliding Active Pill */}
+      <div className="flex gap-1.5 overflow-x-auto pb-1">
+        {filterOptions.map((opt) => {
+          const isActive = filter === opt.id;
+          return (
+            <motion.button
+              key={opt.id}
+              type="button"
+              whileTap={TAP_PRESS}
+              transition={SPRING_SNAPPY}
+              onClick={() => {
+                triggerHaptic('selection');
+                setFilter(opt.id);
+                setDeckCursor(0);
+                setIncludeDecidedInDeck(false);
+              }}
+              className={`relative h-8 shrink-0 rounded-full px-3 text-xs font-semibold transition-colors ${
+                isActive ? 'text-white' : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+              }`}
+            >
+              {isActive && (
+                <motion.span
+                  layoutId="triage-filter-pill"
+                  transition={SPRING_SNAPPY}
+                  aria-hidden="true"
+                  className="absolute inset-0 rounded-full bg-violet-600 shadow-sm"
+                />
+              )}
+              <span className="relative z-10">{opt.label}</span>
+            </motion.button>
+          );
+        })}
       </div>
 
       {/* =================================================================== */}
       {/* SWIPE DECK VIEW MODE                                                */}
       {/* =================================================================== */}
       {viewMode === 'swipe' ? (
-        <div className="mx-auto max-w-md space-y-3 pt-1">
+        <motion.div
+          key="triage-swipe-mode"
+          initial={{ opacity: 0, x: 16 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+          className="mx-auto max-w-md space-y-3 pt-1"
+        >
           {/* Deck Header: Progress Counter + Undo */}
           <div className="flex items-center justify-between gap-2 rounded-2xl bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-[var(--shadow-card)]">
             <div className="min-w-0 flex-1 space-y-1">
@@ -1030,24 +1084,24 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                     : 'Hoàn tất hàng chờ'}
                 </span>
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
-                <div
-                  className="h-full rounded-full bg-violet-500 transition-all duration-300"
-                  style={{
-                    width:
-                      deckProgress.total > 0
-                        ? `${Math.min(100, Math.round((deckProgress.current / deckProgress.total) * 100))}%`
-                        : '0%'
-                  }}
-                />
-              </div>
+              <AnimatedProgressBar
+                percent={
+                  deckProgress.total > 0
+                    ? Math.min(100, Math.round((deckProgress.current / deckProgress.total) * 100))
+                    : 0
+                }
+                barClassName="bg-violet-500"
+                heightClassName="h-1.5"
+              />
             </div>
 
-            <button
+            <motion.button
               type="button"
+              whileTap={TAP_PRESS}
+              transition={SPRING_SNAPPY}
               disabled={swipeHistory.length === 0 || undoBusy || updatingId !== null || flyOut !== null}
               onClick={() => void handleUndoSwipe()}
-              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.97] disabled:opacity-40"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 text-xs font-semibold text-[var(--text-primary)] disabled:opacity-40"
             >
               {undoBusy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1055,14 +1109,24 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                 <Undo2 className="h-3.5 w-3.5" />
               )}
               <span>Hoàn tác</span>
-            </button>
+            </motion.button>
           </div>
 
           {!activeDeckFinding ? (
-            <div className="space-y-3 rounded-3xl bg-[var(--bg-surface)] px-5 py-10 text-center shadow-[var(--shadow-card)]">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              transition={SPRING_BOUNCY}
+              className="space-y-3 rounded-3xl bg-[var(--bg-surface)] px-5 py-10 text-center shadow-[var(--shadow-card)]"
+            >
+              <motion.div
+                initial={{ scale: 0.5, rotate: -18 }}
+                animate={{ scale: 1, rotate: 0 }}
+                transition={SPRING_BOUNCY}
+                className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+              >
                 <Sparkles className="h-6 w-6" />
-              </div>
+              </motion.div>
               <div className="space-y-1">
                 <div className="text-sm font-bold text-[var(--text-primary)]">
                   {visibleFindings.length === 0
@@ -1106,7 +1170,7 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                   </button>
                 )}
               </div>
-            </div>
+            </motion.div>
           ) : (
             <>
               {/* Gesture Cue */}
@@ -1159,10 +1223,13 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                       ? 'cursor-grabbing transition-none'
                       : isFlyingActive
                         ? 'transition-all duration-200 ease-out'
-                        : 'cursor-grab transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
+                        : 'prism-card-promote cursor-grab transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
                   }`}
                   style={{
-                    transform: `translate3d(${activeDx}px, ${activeDy}px, 0) rotate(${activeRotate}deg)`,
+                    transform:
+                      drag?.dragging || isFlyingActive || activeDx !== 0 || activeDy !== 0
+                        ? `translate3d(${activeDx}px, ${activeDy}px, 0) rotate(${activeRotate}deg)`
+                        : undefined,
                     opacity: isFlyingActive ? 0 : 1
                   }}
                 >
@@ -1257,15 +1324,18 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                           {activeDeckFinding.line ? `:${activeDeckFinding.line}` : ''}
                         </span>
                       </span>
-                      {swipeCodeOpenId === activeDeckFinding.id ? (
-                        <ChevronUp className="h-3.5 w-3.5 shrink-0" />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                      )}
+                      <motion.span
+                        animate={{ rotate: swipeCodeOpenId === activeDeckFinding.id ? 180 : 0 }}
+                        transition={SPRING_SNAPPY}
+                        className="flex shrink-0 items-center"
+                      >
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      </motion.span>
                     </button>
 
-                    {swipeCodeOpenId === activeDeckFinding.id &&
-                      renderCodeSliceBox(activeDeckFinding)}
+                    <MotionAccordion isOpen={swipeCodeOpenId === activeDeckFinding.id}>
+                      {renderCodeSliceBox(activeDeckFinding)}
+                    </MotionAccordion>
 
                     {/* Secondary Utility Row (Edit Note + Open in Diff) */}
                     <div data-no-swipe="true" className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -1298,60 +1368,85 @@ export const TriageTab: React.FC<TriageTabProps> = ({
 
               {/* 3 Thumb-Friendly Deck Action Buttons */}
               <div className="grid grid-cols-3 gap-2.5">
-                <button
+                <motion.button
                   type="button"
+                  whileTap={{ scale: 0.94 }}
+                  transition={SPRING_SNAPPY}
                   disabled={updatingId !== null || flyOut !== null}
                   onClick={() => commitSwipeWithAnimation(activeDeckFinding, 'dismissed')}
-                  className="flex h-12 items-center justify-center gap-1.5 rounded-2xl bg-[var(--bg-surface)] text-xs font-bold text-[var(--text-secondary)] shadow-[var(--shadow-card)] transition-transform active:scale-[0.96] disabled:opacity-45"
+                  className="flex h-12 items-center justify-center gap-1.5 rounded-2xl bg-[var(--bg-surface)] text-xs font-bold text-[var(--text-secondary)] shadow-[var(--shadow-card)] disabled:opacity-45"
                 >
                   <X className="h-4 w-4" />
                   <span>Bỏ qua</span>
-                </button>
+                </motion.button>
 
-                <button
+                <motion.button
                   type="button"
+                  whileTap={{ scale: 0.94 }}
+                  transition={SPRING_SNAPPY}
                   disabled={updatingId !== null || flyOut !== null}
                   onClick={() => openFalsePositiveSheet(activeDeckFinding, true)}
-                  className="flex h-12 items-center justify-center gap-1.5 rounded-2xl bg-amber-500/14 text-xs font-bold text-amber-700 shadow-[var(--shadow-card)] transition-transform active:scale-[0.96] disabled:opacity-45 dark:text-amber-300"
+                  className="flex h-12 items-center justify-center gap-1.5 rounded-2xl bg-amber-500/14 text-xs font-bold text-amber-700 shadow-[var(--shadow-card)] disabled:opacity-45 dark:text-amber-300"
                 >
                   <Flag className="h-4 w-4" />
                   <span>Báo giả</span>
-                </button>
+                </motion.button>
 
-                <button
+                <motion.button
                   type="button"
+                  whileTap={{ scale: 0.94 }}
+                  transition={SPRING_SNAPPY}
                   disabled={updatingId !== null || flyOut !== null}
                   onClick={() => commitSwipeWithAnimation(activeDeckFinding, 'accepted')}
-                  className="flex h-12 items-center justify-center gap-1.5 rounded-2xl bg-emerald-600 text-xs font-bold text-white shadow-[var(--shadow-card)] transition-transform active:scale-[0.96] disabled:opacity-45"
+                  className="flex h-12 items-center justify-center gap-1.5 rounded-2xl bg-emerald-600 text-xs font-bold text-white shadow-[var(--shadow-card)] disabled:opacity-45"
                 >
                   <Check className="h-4 w-4" />
                   <span>Chấp nhận</span>
-                </button>
+                </motion.button>
               </div>
             </>
           )}
-        </div>
+        </motion.div>
       ) : listFindings.length === 0 ? (
         /* =================================================================== */
         /* EMPTY LIST STATE                                                    */
         /* =================================================================== */
-        <div className="rounded-2xl bg-[var(--bg-surface)]/80 px-5 py-10 text-center text-xs text-[var(--text-muted)] shadow-[var(--shadow-card)]">
+        <motion.div
+          initial={{ opacity: 0, scale: 0.97 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={SPRING_GENTLE}
+          className="rounded-2xl bg-[var(--bg-surface)]/80 px-5 py-10 text-center text-xs text-[var(--text-muted)] shadow-[var(--shadow-card)]"
+        >
           Không có finding nào trong bộ lọc này.
-        </div>
+        </motion.div>
       ) : isSplitViewport ? (
         /* =================================================================== */
         /* IPAD / TABLET 2-COLUMN SPLIT VIEW (md:)                             */
         /* =================================================================== */
-        <div className="md:grid md:grid-cols-[340px_1fr] md:items-start md:gap-4">
+        <motion.div
+          key="triage-split-mode"
+          initial={{ opacity: 0, x: -12 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+          className="md:grid md:grid-cols-[340px_1fr] md:items-start md:gap-4"
+        >
           {/* Left Compact Selectable List */}
           <div className="max-h-[calc(100vh-230px)] space-y-2 overflow-y-auto pr-1">
-            {listFindings.map((f) => {
+            {listFindings.map((f, idx) => {
               const isSelected = selectedFinding?.id === f.id;
               const decisionBadge = getDecisionBadgeMeta(f.decision);
               return (
-                <button
+                <motion.button
                   key={f.id}
                   type="button"
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  whileTap={TAP_CARD}
+                  transition={{
+                    duration: 0.2,
+                    delay: staggerDelay(idx, 0.025, 0.18),
+                    ease: EASE_OUT_EXPO
+                  }}
                   onClick={() => {
                     triggerHaptic('selection');
                     setSelectedId(f.id);
@@ -1391,14 +1486,20 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                     {f.filePath}
                     {f.line ? `:${f.line}` : ''}
                   </div>
-                </button>
+                </motion.button>
               );
             })}
           </div>
 
           {/* Right Full Detail & Live Code Slice Pane */}
           {selectedFinding && (
-            <div className="sticky top-3 space-y-4 rounded-2xl bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-card)]">
+            <motion.div
+              key={selectedFinding.id}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
+              className="sticky top-3 space-y-4 rounded-2xl bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-card)]"
+            >
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span
@@ -1550,22 +1651,35 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                   <span>Báo giả</span>
                 </button>
               </div>
-            </div>
+            </motion.div>
           )}
-        </div>
+        </motion.div>
       ) : (
         /* =================================================================== */
         /* MOBILE SINGLE-COLUMN EXPANDABLE LIST (< md)                         */
         /* =================================================================== */
-        <div className="space-y-3">
-          {listFindings.map((f) => {
+        <motion.div
+          key="triage-mobile-list"
+          initial={{ opacity: 0, x: -16 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+          className="space-y-3"
+        >
+          {listFindings.map((f, idx) => {
             const isExpanded = expandedId === f.id;
             const isBusy = updatingId === f.id;
             const decisionBadge = getDecisionBadgeMeta(f.decision);
 
             return (
-              <div
+              <motion.div
                 key={f.id}
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{
+                  duration: 0.22,
+                  delay: staggerDelay(idx, 0.028, 0.2),
+                  ease: EASE_OUT_EXPO
+                }}
                 className="overflow-hidden rounded-2xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
               >
                 <div className="space-y-2.5 p-3.5">
@@ -1583,11 +1697,15 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                       </span>
                     </div>
                     {decisionBadge && (
-                      <span
+                      <motion.span
+                        key={`${f.id}-${f.decision}`}
+                        initial={{ scale: 0.78, opacity: 0 }}
+                        animate={{ scale: 1, opacity: 1 }}
+                        transition={SPRING_BOUNCY}
                         className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${decisionBadge.cls}`}
                       >
                         {decisionBadge.label}
-                      </span>
+                      </motion.span>
                     )}
                   </div>
 
@@ -1608,48 +1726,58 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                         {f.line ? `:${f.line}` : ''}
                       </span>
                     </span>
-                    {isExpanded ? (
-                      <ChevronUp className="h-3.5 w-3.5 shrink-0" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                    )}
+                    <motion.span
+                      animate={{ rotate: isExpanded ? 180 : 0 }}
+                      transition={SPRING_SNAPPY}
+                      className="flex shrink-0 items-center"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    </motion.span>
                   </button>
 
-                  {isExpanded && renderCodeSliceBox(f)}
+                  <MotionAccordion isOpen={isExpanded}>
+                    {renderCodeSliceBox(f)}
+                  </MotionAccordion>
 
                   {/* Quick Secondary Row: Edit Note & Open in Diff */}
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
+                    <motion.button
                       type="button"
+                      whileTap={TAP_PRESS}
+                      transition={SPRING_SNAPPY}
                       onClick={() => openEditNoteSheet(f)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-2.5 text-[11px] font-semibold text-[var(--text-primary)] active:scale-[0.98]"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-2.5 text-[11px] font-semibold text-[var(--text-primary)]"
                     >
                       <Pencil className="h-3 w-3 text-violet-500" />
                       <span>Sửa ghi chú</span>
-                    </button>
+                    </motion.button>
 
                     {onOpenInDiff && (
-                      <button
+                      <motion.button
                         type="button"
+                        whileTap={TAP_PRESS}
+                        transition={SPRING_SNAPPY}
                         onClick={() => {
                           triggerHaptic('light');
                           onOpenInDiff(f.filePath, f.line);
                         }}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-violet-500/14 px-2.5 text-[11px] font-semibold text-violet-700 active:scale-[0.98] dark:text-violet-300"
+                        className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-violet-500/14 px-2.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300"
                       >
                         <FileDiff className="h-3 w-3" />
                         <span>Mở trong Diff</span>
-                      </button>
+                      </motion.button>
                     )}
                   </div>
 
                   {/* 44px Thumb-Friendly Triage Buttons */}
                   <div className="grid grid-cols-3 gap-2 pt-0.5">
-                    <button
+                    <motion.button
                       type="button"
+                      whileTap={TAP_PRESS}
+                      transition={SPRING_SNAPPY}
                       disabled={isBusy}
                       onClick={() => void handleDecision(f, 'accepted')}
-                      className={`flex h-11 items-center justify-center gap-1 rounded-xl text-xs font-semibold transition-colors active:scale-[0.98] ${
+                      className={`flex h-11 items-center justify-center gap-1 rounded-xl text-xs font-semibold transition-colors ${
                         f.decision === 'accepted'
                           ? 'bg-emerald-600 text-white'
                           : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
@@ -1657,13 +1785,15 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                     >
                       <Check className="h-3.5 w-3.5" />
                       <span>Chấp nhận</span>
-                    </button>
+                    </motion.button>
 
-                    <button
+                    <motion.button
                       type="button"
+                      whileTap={TAP_PRESS}
+                      transition={SPRING_SNAPPY}
                       disabled={isBusy}
                       onClick={() => void handleDecision(f, 'dismissed')}
-                      className={`flex h-11 items-center justify-center gap-1 rounded-xl text-xs font-semibold transition-colors active:scale-[0.98] ${
+                      className={`flex h-11 items-center justify-center gap-1 rounded-xl text-xs font-semibold transition-colors ${
                         f.decision === 'dismissed'
                           ? 'bg-slate-600 text-white'
                           : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
@@ -1671,13 +1801,15 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                     >
                       <X className="h-3.5 w-3.5" />
                       <span>Bỏ qua</span>
-                    </button>
+                    </motion.button>
 
-                    <button
+                    <motion.button
                       type="button"
+                      whileTap={TAP_PRESS}
+                      transition={SPRING_SNAPPY}
                       disabled={isBusy}
                       onClick={() => openFalsePositiveSheet(f, false)}
-                      className={`flex h-11 items-center justify-center gap-1 rounded-xl text-xs font-semibold transition-colors active:scale-[0.98] ${
+                      className={`flex h-11 items-center justify-center gap-1 rounded-xl text-xs font-semibold transition-colors ${
                         f.decision === 'false-positive'
                           ? 'bg-amber-600 text-white'
                           : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
@@ -1685,35 +1817,34 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                     >
                       <Flag className="h-3.5 w-3.5" />
                       <span>Báo giả</span>
-                    </button>
+                    </motion.button>
                   </div>
                 </div>
-              </div>
+              </motion.div>
             );
           })}
-        </div>
+        </motion.div>
       )}
 
       {/* =================================================================== */}
-      {/* EDIT COMMENT / FALSE-POSITIVE REASON BOTTOM SHEET                   */}
+      {/* EDIT COMMENT / FALSE-POSITIVE REASON BOTTOM SHEET (SPRING)          */}
       {/* =================================================================== */}
-      {sheet && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 backdrop-blur-sm md:items-center md:p-4"
-          onClick={() => {
-            if (!sheetSaving) setSheet(null);
-          }}
-        >
-          <div
-            className="w-full max-w-lg space-y-4 rounded-t-3xl bg-[var(--bg-surface)] p-5 pb-[calc(max(18px,env(safe-area-inset-bottom,0px))+10px)] shadow-2xl md:rounded-3xl md:pb-5"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Mobile drag grabber */}
-            <div className="mx-auto h-1 w-10 rounded-full bg-[var(--bg-surface-2)] md:hidden" />
-
-            <div className="flex items-start justify-between gap-3">
+      <MotionBottomSheet
+        isOpen={Boolean(sheet)}
+        onClose={() => {
+          if (!sheetSaving) setSheet(null);
+        }}
+        disableDismiss={sheetSaving}
+        ariaLabel={
+          sheet?.kind === 'edit-note'
+            ? 'Sửa ghi chú nhận xét'
+            : 'Đánh dấu Báo giả (False Positive)'
+        }
+        grabberClassName="bg-[var(--bg-surface-2)]"
+        panelClassName="max-w-lg rounded-t-3xl bg-[var(--bg-surface)] pb-[calc(max(18px,env(safe-area-inset-bottom,0px))+10px)] shadow-2xl md:rounded-3xl md:pb-5"
+        header={
+          sheet ? (
+            <div className="flex items-start justify-between gap-3 px-5 pt-4">
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center gap-2 text-sm font-bold text-[var(--text-primary)]">
                   {sheet.kind === 'edit-note' ? (
@@ -1733,17 +1864,22 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                   {sheet.finding.line ? `:${sheet.finding.line}` : ''} · {sheet.finding.ruleId}
                 </p>
               </div>
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
                 disabled={sheetSaving}
                 onClick={() => setSheet(null)}
                 aria-label="Đóng"
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--bg-surface-2)] text-[var(--text-secondary)]"
               >
                 <X className="h-4 w-4" />
-              </button>
+              </motion.button>
             </div>
-
+          ) : null
+        }
+      >
+        {sheet && (
+          <div className="space-y-4 px-5 pt-3">
             {sheet.kind === 'edit-note' ? (
               <div className="space-y-2.5">
                 <textarea
@@ -1779,9 +1915,11 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                   {QUICK_FALSE_POSITIVE_REASONS.map((reason) => {
                     const active = fpReason === reason;
                     return (
-                      <button
+                      <motion.button
                         key={reason}
                         type="button"
+                        whileTap={TAP_PRESS}
+                        transition={SPRING_SNAPPY}
                         onClick={() => {
                           triggerHaptic('selection');
                           setFpReason(active ? '' : reason);
@@ -1793,7 +1931,7 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                         }`}
                       >
                         {reason}
-                      </button>
+                      </motion.button>
                     );
                   })}
                 </div>
@@ -1809,29 +1947,33 @@ export const TriageTab: React.FC<TriageTabProps> = ({
             )}
 
             <div className="flex items-center justify-end gap-2 pt-1">
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
                 disabled={sheetSaving}
                 onClick={() => setSheet(null)}
                 className="h-11 rounded-xl bg-[var(--bg-surface-2)] px-4 text-xs font-semibold text-[var(--text-secondary)]"
               >
                 Hủy
-              </button>
-              <button
+              </motion.button>
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
                 disabled={sheetSaving}
                 onClick={() => void handleSaveSheet()}
-                className={`inline-flex h-11 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold text-white active:scale-[0.98] disabled:opacity-50 ${
+                className={`inline-flex h-11 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold text-white disabled:opacity-50 ${
                   sheet.kind === 'edit-note' ? 'bg-violet-600' : 'bg-amber-600'
                 }`}
               >
                 {sheetSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 <span>{sheet.kind === 'edit-note' ? 'Lưu ghi chú' : 'Xác nhận Báo giả'}</span>
-              </button>
+              </motion.button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </MotionBottomSheet>
     </div>
   );
 };

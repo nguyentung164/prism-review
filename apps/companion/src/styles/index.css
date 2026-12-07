@@ -209,3 +209,247 @@ pre,
 .dock-anim-net {
   animation: dock-net-pulse 380ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
+
+/* ============================================================================
+ * PrismMotion — Mobile Micro-Choreography & Tonal Shimmer Keyframes
+ * ============================================================================ */
+
+@keyframes dock-float-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 26px, 0) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.prism-dock-enter {
+  animation: dock-float-enter 440ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes badge-pop-in {
+  0% {
+    transform: scale(0.45);
+    opacity: 0;
+  }
+  65% {
+    transform: scale(1.18);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.prism-badge-pop {
+  animation: badge-pop-in 320ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+@keyframes live-sonar-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  70% {
+    transform: scale(2.45);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.45);
+    opacity: 0;
+  }
+}
+
+.prism-sonar-ring {
+  animation: live-sonar-pulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes prism-shimmer-sweep {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.prism-shimmer {
+  background: linear-gradient(
+    110deg,
+    var(--bg-surface-2) 15%,
+    color-mix(in srgb, var(--text-primary) 9%, var(--bg-surface-2)) 35%,
+    var(--bg-surface-2) 55%
+  );
+  background-size: 220% 100%;
+  animation: prism-shimmer-sweep 1.55s linear infinite;
+}
+
+@keyframes prism-bar-sheen-move {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(200%);
+  }
+}
+
+.prism-bar-sheen {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.34) 50%,
+    transparent 100%
+  );
+  width: 55%;
+  animation: prism-bar-sheen-move 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes qr-laser-scan {
+  0%,
+  100% {
+    transform: translate3d(0, 6px, 0);
+    opacity: 0.75;
+  }
+  50% {
+    transform: translate3d(0, 146px, 0);
+    opacity: 1;
+  }
+}
+
+.prism-qr-laser {
+  animation: qr-laser-scan 2.2s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+@keyframes qr-corners-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: scale(1.03);
+    opacity: 1;
+  }
+}
+
+.prism-qr-corners {
+  animation: qr-corners-breathe 2.4s ease-in-out infinite;
+}
+
+@keyframes brand-emblem-float {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -4px, 0);
+  }
+}
+
+.prism-brand-float {
+  animation: brand-emblem-float 3.8s ease-in-out infinite;
+}
+
+@keyframes arch-edge-dash-flow {
+  0% {
+    stroke-dashoffset: 18;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.prism-edge-flow {
+  animation: arch-edge-dash-flow 1.35s linear infinite;
+}
+
+@keyframes arch-halo-breathe {
+  0%,
+  100% {
+    fill-opacity: 0.16;
+  }
+  50% {
+    fill-opacity: 0.32;
+  }
+}
+
+.prism-halo-pulse {
+  animation: arch-halo-breathe 2s ease-in-out infinite;
+}
+
+@keyframes diff-line-highlight-pulse {
+  0% {
+    box-shadow: inset 3px 0 0 0 var(--accent), inset 0 0 0 999px rgba(139, 92, 246, 0.26);
+  }
+  100% {
+    box-shadow: inset 3px 0 0 0 var(--accent), inset 0 0 0 999px rgba(139, 92, 246, 0);
+  }
+}
+
+.prism-line-flash {
+  animation: diff-line-highlight-pulse 1.25s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes swipe-card-promote {
+  0% {
+    transform: translate3d(0, 10px, 0) scale(0.955);
+    opacity: 0.82;
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+}
+
+.prism-card-promote {
+  animation: swipe-card-promote 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes radar-ring-wave {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(1.36);
+    opacity: 0;
+  }
+}
+
+.prism-radar-wave {
+  animation: radar-ring-wave 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* Smooth theme tonal surface crossfade */
+html,
+body,
+#root {
+  transition: background-color 220ms ease, color 220ms ease;
+}
+
+/* Honor iOS / OS Reduce Motion accessibility preference */
+@media (prefers-reduced-motion: reduce) {
+  .dock-anim-check .dock-check-path,
+  .dock-anim-star,
+  .dock-anim-inbox,
+  .dock-anim-diff,
+  .dock-anim-net,
+  .prism-dock-enter,
+  .prism-badge-pop,
+  .prism-sonar-ring,
+  .prism-shimmer,
+  .prism-bar-sheen,
+  .prism-qr-laser,
+  .prism-qr-corners,
+  .prism-brand-float,
+  .prism-edge-flow,
+  .prism-halo-pulse,
+  .prism-line-flash,
+  .prism-card-promote,
+  .prism-radar-wave {
+    animation: none !important;
+  }
+}

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'motion/react';
 import {
   AlertCircle,
   ChevronDown,
@@ -30,6 +31,15 @@ import type {
   ReviewRunSummary
 } from '@prism/shared';
 import type { CompanionApiClient } from '../api/companionClient';
+import {
+  EASE_OUT_EXPO,
+  MotionAccordion,
+  MotionBottomSheet,
+  SPRING_SNAPPY,
+  TAP_CARD,
+  TAP_PRESS,
+  staggerDelay
+} from './motion/PrismMotion';
 import { triggerHaptic } from '../utils/haptics';
 
 export interface FilesDiffTabProps {
@@ -779,13 +789,15 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
 
             {/* Filter Pill Row */}
             <div className="flex items-center justify-between gap-2">
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
                 onClick={() => {
                   triggerHaptic('selection');
                   setOnlyWithFindings((v) => !v);
                 }}
-                className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition-colors active:scale-[0.98] ${
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition-colors ${
                   onlyWithFindings
                     ? 'bg-violet-600 text-white'
                     : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
@@ -802,7 +814,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                 >
                   {filesWithFindingsCount}
                 </span>
-              </button>
+              </motion.button>
 
               <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
                 {totalFindingsCount} lỗi
@@ -817,7 +829,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                 Không có tệp nào khớp với bộ lọc hiện tại.
               </div>
             ) : (
-              filteredFiles.map((item) => {
+              filteredFiles.map((item, idx) => {
                 const { name, dir } = splitPath(item.file.path);
                 const statusMeta = STATUS_STYLE[item.file.status];
                 const isSelected = activeFile?.normalizedPath === item.normalizedPath;
@@ -829,23 +841,34 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                       : 'bg-violet-500/15 text-violet-700 dark:text-violet-300';
 
                 return (
-                  <button
+                  <motion.button
                     key={item.normalizedPath}
                     type="button"
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    whileTap={TAP_CARD}
+                    transition={{
+                      duration: 0.2,
+                      delay: staggerDelay(idx, 0.022, 0.18),
+                      ease: EASE_OUT_EXPO
+                    }}
                     onClick={() => handleSelectFile(item)}
-                    className={`group flex w-full items-stretch gap-2.5 rounded-2xl p-2.5 text-left transition-colors active:scale-[0.99] ${
+                    className={`group flex w-full items-stretch gap-2.5 rounded-2xl p-2.5 text-left transition-colors ${
                       isSelected
                         ? 'bg-[var(--bg-active)] shadow-[var(--shadow-card)]'
                         : 'bg-[var(--bg-surface)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)]'
                     }`}
                   >
-                    {/* Active tonal bar (zero border) */}
-                    <span
-                      aria-hidden="true"
-                      className={`w-1 shrink-0 rounded-full transition-colors ${
-                        isSelected ? 'bg-violet-500' : 'bg-transparent'
-                      }`}
-                    />
+                    {/* Gliding Active Tonal Bar (zero border) */}
+                    <span aria-hidden="true" className="relative w-1 shrink-0 rounded-full">
+                      {isSelected && (
+                        <motion.span
+                          layoutId="diff-active-file-bar"
+                          transition={SPRING_SNAPPY}
+                          className="absolute inset-0 rounded-full bg-violet-500"
+                        />
+                      )}
+                    </span>
 
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center justify-between gap-2">
@@ -897,7 +920,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                     </div>
 
                     <ChevronRight className="my-auto h-4 w-4 shrink-0 text-[var(--text-muted)] md:hidden" />
-                  </button>
+                  </motion.button>
                 );
               })
             )}
@@ -907,7 +930,11 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
         {/* ================================================================ */}
         {/* RIGHT COLUMN: UNIFIED DIFF VIEWER */}
         {/* ================================================================ */}
-        <section
+        <motion.section
+          key={activeFile ? `diff-view-${activeFile.normalizedPath}-${mobileView}` : 'diff-empty'}
+          initial={{ opacity: 0, x: 14 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
           aria-label="Trình xem diff tệp"
           className={`min-w-0 space-y-3 ${mobileView === 'list' ? 'hidden md:block' : 'block'}`}
         >
@@ -1025,8 +1052,8 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                   )}
                 </div>
 
-                {/* Inline Quick File Switcher Tray */}
-                {switcherOpen && (
+                {/* Inline Quick File Switcher Tray (Smooth Accordion) */}
+                <MotionAccordion isOpen={switcherOpen}>
                   <div className="max-h-60 space-y-1 overflow-y-auto rounded-xl bg-[var(--bg-elevated)] p-2">
                     {switcherFiles.map((item) => {
                       const sp = splitPath(item.file.path);
@@ -1067,7 +1094,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                       );
                     })}
                   </div>
-                )}
+                </MotionAccordion>
               </div>
 
               {/* Mobile Tap-to-Comment Hint Pill */}
@@ -1147,7 +1174,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                                 const rowToneCls = isSelectedForComment
                                   ? 'bg-violet-500/22 dark:bg-violet-500/28 shadow-[inset_3px_0_0_0_var(--accent)]'
                                   : isHighlighted
-                                    ? 'bg-violet-500/16 dark:bg-violet-500/22 shadow-[inset_3px_0_0_0_var(--accent)]'
+                                    ? 'prism-line-flash bg-violet-500/16 dark:bg-violet-500/22 shadow-[inset_3px_0_0_0_var(--accent)]'
                                     : line.type === 'add'
                                       ? 'bg-emerald-500/10 dark:bg-emerald-500/14'
                                       : line.type === 'del'
@@ -1381,35 +1408,25 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
               )}
             </>
           )}
-        </section>
+        </motion.section>
       </div>
 
       {/* ================================================================== */}
-      {/* BORDERLESS MANUAL INLINE REVIEW COMMENT BOTTOM SHEET               */}
+      {/* BORDERLESS MANUAL INLINE REVIEW COMMENT BOTTOM SHEET (SPRING)      */}
       {/* ================================================================== */}
-      {commentTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="manual-comment-sheet-title"
-          className="fixed inset-0 z-[60] flex items-end justify-center bg-black/55 backdrop-blur-xs md:items-center md:p-4"
-          onClick={() => {
-            if (!submittingComment) setCommentTarget(null);
-          }}
-        >
-          <form
-            onSubmit={(e) => void handleSubmitComment(e)}
-            onClick={(e) => e.stopPropagation()}
-            className="safe-bottom w-full max-w-lg space-y-3.5 rounded-t-3xl bg-[var(--bg-surface)] px-4 pb-5 pt-3 shadow-2xl md:rounded-3xl md:p-5"
-          >
-            {/* Mobile Drag Handle Pill */}
-            <div
-              aria-hidden="true"
-              className="mx-auto h-1 w-10 rounded-full bg-[var(--bg-surface-2)] md:hidden"
-            />
-
-            {/* Sheet Header */}
-            <div className="flex items-start justify-between gap-2">
+      <MotionBottomSheet
+        isOpen={Boolean(commentTarget)}
+        onClose={() => {
+          if (!submittingComment) setCommentTarget(null);
+        }}
+        disableDismiss={submittingComment}
+        zIndexClass="z-[60]"
+        ariaLabelledBy="manual-comment-sheet-title"
+        grabberClassName="bg-[var(--bg-surface-2)]"
+        panelClassName="safe-bottom max-w-lg rounded-t-3xl bg-[var(--bg-surface)] shadow-2xl md:rounded-3xl"
+        header={
+          commentTarget ? (
+            <div className="flex items-start justify-between gap-2 px-4 pt-3 md:px-5 md:pt-5">
               <div className="min-w-0">
                 <h3
                   id="manual-comment-sheet-title"
@@ -1429,17 +1446,25 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                 </div>
               </div>
 
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
                 disabled={submittingComment}
                 onClick={() => setCommentTarget(null)}
                 aria-label="Đóng hộp nhận xét"
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
               >
                 <X className="h-4 w-4" />
-              </button>
+              </motion.button>
             </div>
-
+          ) : null
+        }
+      >
+        {commentTarget && (
+          <form
+            onSubmit={(e) => void handleSubmitComment(e)}
+            className="space-y-3.5 px-4 pb-5 pt-3 md:px-5 md:pb-5"
+          >
             {/* Selected Code Line Preview */}
             {commentTarget.codePreview.trim().length > 0 && (
               <div className="truncate rounded-xl bg-[var(--bg-code)] px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
@@ -1457,21 +1482,23 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                   const selected = commentSeverity === opt.id;
                   const style = SEVERITY_STYLE[opt.id];
                   return (
-                    <button
+                    <motion.button
                       key={opt.id}
                       type="button"
+                      whileTap={TAP_PRESS}
+                      transition={SPRING_SNAPPY}
                       onClick={() => {
                         triggerHaptic('selection');
                         setCommentSeverity(opt.id);
                       }}
-                      className={`h-9 rounded-xl px-2 text-xs font-semibold transition-colors active:scale-[0.98] ${
+                      className={`h-9 rounded-xl px-2 text-xs font-semibold transition-colors ${
                         selected
                           ? style.activeCls
                           : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
                       }`}
                     >
                       {opt.label}
-                    </button>
+                    </motion.button>
                   );
                 })}
               </div>
@@ -1517,18 +1544,22 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
 
             {/* Action Buttons */}
             <div className="flex items-center gap-2 pt-1">
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
                 disabled={submittingComment}
                 onClick={() => setCommentTarget(null)}
-                className="inline-flex h-11 flex-1 items-center justify-center rounded-xl bg-[var(--bg-surface-2)] text-xs font-semibold text-[var(--text-secondary)] active:scale-[0.98] disabled:opacity-50"
+                className="inline-flex h-11 flex-1 items-center justify-center rounded-xl bg-[var(--bg-surface-2)] text-xs font-semibold text-[var(--text-secondary)] disabled:opacity-50"
               >
                 Hủy
-              </button>
-              <button
+              </motion.button>
+              <motion.button
                 type="submit"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
                 disabled={submittingComment || !commentMessage.trim() || !client}
-                className="inline-flex h-11 flex-[1.6] items-center justify-center gap-1.5 rounded-xl bg-violet-600 px-4 text-xs font-semibold text-white shadow-lg shadow-violet-600/25 active:scale-[0.98] disabled:opacity-45"
+                className="inline-flex h-11 flex-[1.6] items-center justify-center gap-1.5 rounded-xl bg-violet-600 px-4 text-xs font-semibold text-white shadow-lg shadow-violet-600/25 disabled:opacity-45"
               >
                 {submittingComment ? (
                   <>
@@ -1541,11 +1572,11 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                     <span>Thêm nhận xét</span>
                   </>
                 )}
-              </button>
+              </motion.button>
             </div>
           </form>
-        </div>
-      )}
+        )}
+      </MotionBottomSheet>
     </>
   );
 };

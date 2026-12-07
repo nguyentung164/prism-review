@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import jsQR from 'jsqr';
 import {
   Camera,
@@ -17,6 +18,14 @@ import {
   parsePairingInput,
   type CompanionHostProfile
 } from '../api/companionClient';
+import {
+  EASE_OUT_EXPO,
+  SPRING_BOUNCY,
+  SPRING_GENTLE,
+  SPRING_SNAPPY,
+  TAP_PRESS
+} from './motion/PrismMotion';
+import { triggerHaptic } from '../utils/haptics';
 
 interface PairingViewProps {
   profiles: CompanionHostProfile[];
@@ -50,6 +59,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
   const [deviceName, setDeviceName] = useState(() => defaultDeviceName());
   const [pairing, setPairing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorSeq, setErrorSeq] = useState(0);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannerMsg, setScannerMsg] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -61,7 +71,9 @@ export const PairingView: React.FC<PairingViewProps> = ({
     const targetCode = override?.code ?? code;
 
     if (!targetHost.trim() || !targetCode.trim()) {
+      triggerHaptic('warning');
       setError('Hãy nhập địa chỉ máy chủ Desktop và mã PIN 6 số.');
+      setErrorSeq((s) => s + 1);
       return;
     }
 
@@ -80,7 +92,9 @@ export const PairingView: React.FC<PairingViewProps> = ({
       }
       onPaired(profile);
     } catch (err) {
+      triggerHaptic('error');
       setError(err instanceof Error ? err.message : String(err));
+      setErrorSeq((s) => s + 1);
     } finally {
       setPairing(false);
     }
@@ -198,11 +212,19 @@ export const PairingView: React.FC<PairingViewProps> = ({
     <div className="safe-top-screen flex h-full w-full flex-col overflow-y-auto bg-[var(--bg-canvas)] px-4">
       <div className="mx-auto my-auto w-full max-w-md space-y-5">
         {/* Brand Header */}
-        <div className="text-center">
-          <img
+        <motion.div
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.36, ease: EASE_OUT_EXPO }}
+          className="text-center"
+        >
+          <motion.img
             src="/icon.png"
             alt="PrismReview"
-            className="mx-auto mb-3 h-14 w-14 rounded-2xl shadow-lg shadow-violet-500/25"
+            initial={{ scale: 0.78, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            transition={SPRING_BOUNCY}
+            className="prism-brand-float mx-auto mb-3 h-14 w-14 rounded-2xl shadow-lg shadow-violet-500/25"
           />
           <h1 className="text-xl font-bold tracking-tight text-[var(--text-primary)]">
             PrismReview Companion
@@ -210,104 +232,160 @@ export const PairingView: React.FC<PairingViewProps> = ({
           <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
             Ghép đôi với PrismReview trên máy Mac / Windows / Linux để xem Trình chiếu PR 60s, Sơ đồ Kiến trúc và duyệt lỗi ngay trên iPhone, iPad &amp; Android.
           </p>
-        </div>
+        </motion.div>
 
         {/* Saved Hosts Quick Reconnect */}
-        {profiles.length > 0 && (
-          <div className="space-y-2 rounded-2xl bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-card)]">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              Máy chủ đã ghép đôi
-            </div>
-            {profiles.map((p) => (
-              <div
-                key={p.id}
-                className="flex items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface-2)]/70 p-2.5"
-              >
-                <button
-                  type="button"
-                  onClick={() => onSelectProfile(p)}
-                  className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                >
-                  <Laptop className="h-4 w-4 shrink-0 text-violet-400" />
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                      {p.hostName}
-                    </div>
-                    <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                      {p.hostUrl}
-                    </div>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onRemoveProfile(p.id)}
-                  aria-label="Xóa máy chủ"
-                  className="rounded-lg p-2 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+        <AnimatePresence initial={false}>
+          {profiles.length > 0 && (
+            <motion.div
+              initial={{ opacity: 0, y: 14 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.3, delay: 0.06, ease: EASE_OUT_EXPO }}
+              className="space-y-2 rounded-2xl bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-card)]"
+            >
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                Máy chủ đã ghép đôi
               </div>
-            ))}
-          </div>
-        )}
+              <AnimatePresence initial={false}>
+                {profiles.map((p) => (
+                  <motion.div
+                    key={p.id}
+                    layout
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, x: -24, height: 0 }}
+                    transition={SPRING_GENTLE}
+                    className="flex items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface-2)]/70 p-2.5"
+                  >
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.985 }}
+                      onClick={() => onSelectProfile(p)}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                    >
+                      <Laptop className="h-4 w-4 shrink-0 text-violet-400" />
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          {p.hostName}
+                        </div>
+                        <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {p.hostUrl}
+                        </div>
+                      </div>
+                    </motion.button>
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.88 }}
+                      onClick={() => {
+                        triggerHaptic('light');
+                        onRemoveProfile(p.id);
+                      }}
+                      aria-label="Xóa máy chủ"
+                      className="rounded-lg p-2 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </motion.button>
+                  </motion.div>
+                ))}
+              </AnimatePresence>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Pairing Card */}
-        <div className="space-y-4 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
-          {error && (
-            <div className="rounded-xl bg-rose-500/14 px-3 py-2.5 text-xs text-rose-600 dark:text-rose-300">
-              {error}
-            </div>
-          )}
+        <motion.div
+          initial={{ opacity: 0, y: 18 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.36, delay: 0.1, ease: EASE_OUT_EXPO }}
+          className="space-y-4 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]"
+        >
+          <AnimatePresence mode="wait">
+            {error && (
+              <motion.div
+                key={`err-${errorSeq}`}
+                initial={{ opacity: 0, y: -6, x: 0 }}
+                animate={{ opacity: 1, y: 0, x: [0, -7, 7, -5, 4, 0] }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.34, ease: EASE_OUT_EXPO }}
+                className="rounded-xl bg-rose-500/14 px-3 py-2.5 text-xs text-rose-600 dark:text-rose-300"
+              >
+                {error}
+              </motion.div>
+            )}
+          </AnimatePresence>
 
-          {scannerOpen ? (
-            <div className="space-y-2">
-              <div className="relative overflow-hidden rounded-2xl bg-black">
-                <video ref={videoRef} playsInline muted className="h-60 w-full object-cover" />
-                {/* Subtle centered QR viewfinder frame */}
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 flex items-center justify-center"
-                >
-                  <div className="relative h-40 w-40">
-                    <span className="absolute left-0 top-0 h-5 w-5 rounded-tl-lg bg-transparent shadow-[-3px_-3px_0_0_rgba(139,92,246,0.95)]" />
-                    <span className="absolute right-0 top-0 h-5 w-5 rounded-tr-lg bg-transparent shadow-[3px_-3px_0_0_rgba(139,92,246,0.95)]" />
-                    <span className="absolute bottom-0 left-0 h-5 w-5 rounded-bl-lg bg-transparent shadow-[-3px_3px_0_0_rgba(34,211,238,0.95)]" />
-                    <span className="absolute bottom-0 right-0 h-5 w-5 rounded-br-lg bg-transparent shadow-[3px_3px_0_0_rgba(34,211,238,0.95)]" />
+          <AnimatePresence mode="wait" initial={false}>
+            {scannerOpen ? (
+              <motion.div
+                key="qr-scanner-open"
+                initial={{ opacity: 0, scale: 0.96, y: -6 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.96, y: -6 }}
+                transition={SPRING_GENTLE}
+                className="space-y-2"
+              >
+                <div className="relative overflow-hidden rounded-2xl bg-black">
+                  <video ref={videoRef} playsInline muted className="h-60 w-full object-cover" />
+                  {/* Subtle centered QR viewfinder frame + live laser sweep */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                  >
+                    <div className="prism-qr-corners relative h-40 w-40">
+                      <span className="absolute left-0 top-0 h-5 w-5 rounded-tl-lg bg-transparent shadow-[-3px_-3px_0_0_rgba(139,92,246,0.95)]" />
+                      <span className="absolute right-0 top-0 h-5 w-5 rounded-tr-lg bg-transparent shadow-[3px_-3px_0_0_rgba(139,92,246,0.95)]" />
+                      <span className="absolute bottom-0 left-0 h-5 w-5 rounded-bl-lg bg-transparent shadow-[-3px_3px_0_0_rgba(34,211,238,0.95)]" />
+                      <span className="absolute bottom-0 right-0 h-5 w-5 rounded-br-lg bg-transparent shadow-[3px_3px_0_0_rgba(34,211,238,0.95)]" />
+                      {/* Animated Violet-Cyan Laser Scan Line */}
+                      <div className="prism-qr-laser absolute inset-x-2 top-0 h-0.5 rounded-full bg-gradient-to-r from-violet-400 via-cyan-300 to-violet-400 shadow-[0_0_12px_2px_rgba(34,211,238,0.65)]" />
+                    </div>
                   </div>
+                  <div className="pointer-events-none absolute inset-x-0 bottom-2.5 flex justify-center">
+                    <span className="rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-white/90 backdrop-blur-md">
+                      Đưa mã QR trên Desktop vào khung hình…
+                    </span>
+                  </div>
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.9 }}
+                    onClick={() => {
+                      triggerHaptic('light');
+                      setScannerOpen(false);
+                    }}
+                    aria-label="Đóng camera"
+                    className="absolute right-2.5 top-2.5 rounded-full bg-black/65 p-1.5 text-white backdrop-blur-md"
+                  >
+                    <X className="h-4 w-4" />
+                  </motion.button>
                 </div>
-                <div className="pointer-events-none absolute inset-x-0 bottom-2.5 flex justify-center">
-                  <span className="rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-white/90 backdrop-blur-md">
-                    Đưa mã QR trên Desktop vào khung hình…
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setScannerOpen(false)}
-                  aria-label="Đóng camera"
-                  className="absolute right-2.5 top-2.5 rounded-full bg-black/65 p-1.5 text-white backdrop-blur-md"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              {scannerMsg && (
-                <p className="text-[11px] leading-snug text-amber-600 dark:text-amber-300">
-                  {scannerMsg}
-                </p>
-              )}
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setScannerMsg(null);
-                setScannerOpen(true);
-              }}
-              className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-violet-500/14 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 active:scale-[0.99] dark:text-violet-300"
-            >
-              <Camera className="h-4 w-4" />
-              <span>Quét mã QR từ PrismReview Desktop</span>
-            </button>
-          )}
+                {scannerMsg && (
+                  <p className="text-[11px] leading-snug text-amber-600 dark:text-amber-300">
+                    {scannerMsg}
+                  </p>
+                )}
+              </motion.div>
+            ) : (
+              <motion.button
+                key="qr-scanner-btn"
+                type="button"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
+                onClick={() => {
+                  triggerHaptic('selection');
+                  setScannerMsg(null);
+                  setScannerOpen(true);
+                }}
+                className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-violet-500/14 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
+              >
+                <Camera className="h-4 w-4" />
+                <span>Quét mã QR từ PrismReview Desktop</span>
+              </motion.button>
+            )}
+          </AnimatePresence>
 
           <div className="space-y-3">
             <div>
@@ -359,9 +437,11 @@ export const PairingView: React.FC<PairingViewProps> = ({
               </div>
             </div>
 
-            <button
+            <motion.button
               type="button"
               disabled={pairing}
+              whileTap={TAP_PRESS}
+              transition={SPRING_SNAPPY}
               onClick={() => void submitPair()}
               className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 text-sm font-semibold text-white shadow-lg shadow-violet-600/25 transition-opacity disabled:opacity-60"
             >
@@ -376,7 +456,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
                   <span>Kết nối &amp; Ghép đôi</span>
                 </>
               )}
-            </button>
+            </motion.button>
           </div>
 
           <div className="flex items-start gap-2 rounded-xl bg-[var(--bg-surface-2)]/60 p-2.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
@@ -385,7 +465,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
               Mở <strong>Cài đặt → Ghép đôi Mobile (QR)</strong> trên PrismReview Desktop để bật cầu nối và lấy mã PIN. Mã nguồn dự án không bao giờ rời khỏi máy tính của bạn.
             </span>
           </div>
-        </div>
+        </motion.div>
       </div>
     </div>
   );

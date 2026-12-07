@@ -1,15 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   ChevronDown,
-  ChevronUp,
   FileCode2,
   Filter,
   GitBranch,
   Layers,
-  Loader2,
   Maximize2,
   Network,
   X,
@@ -24,6 +23,16 @@ import type {
   ReviewRun,
   RiskTier
 } from '@prism/shared';
+import {
+  AnimatedNumber,
+  EASE_OUT_EXPO,
+  SPRING_GENTLE,
+  SPRING_SNAPPY,
+  ShimmerBox,
+  TAP_CARD,
+  TAP_PRESS,
+  staggerDelay
+} from './motion/PrismMotion';
 import { triggerHaptic } from '../utils/haptics';
 
 export interface ArchitectureTabProps {
@@ -470,27 +479,83 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
     };
   }, [bundle, allNodes, allEdges, degreeById]);
 
-  const fitToView = useCallback(() => {
-    const el = viewportRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+  const transformAnimRafRef = useRef<number>(0);
 
-    const pad = 16;
-    const availW = Math.max(120, rect.width - pad * 2);
-    const availH = Math.max(120, rect.height - pad * 2);
-    const fitScale = clamp(
-      Math.min(availW / graphLayout.width, availH / graphLayout.height, 1.05),
-      MIN_SCALE,
-      1.15
-    );
-    const scaledW = graphLayout.width * fitScale;
-    const scaledH = graphLayout.height * fitScale;
-    const x = scaledW < rect.width ? (rect.width - scaledW) / 2 : pad;
-    const y = scaledH < rect.height ? (rect.height - scaledH) / 2 : pad;
+  const cancelTransformAnim = useCallback(() => {
+    if (transformAnimRafRef.current) {
+      window.cancelAnimationFrame(transformAnimRafRef.current);
+      transformAnimRafRef.current = 0;
+    }
+  }, []);
 
-    setTransform({ x, y, scale: Number(fitScale.toFixed(3)) });
-  }, [graphLayout.width, graphLayout.height]);
+  const animateTransformTo = useCallback(
+    (target: { x: number; y: number; scale: number }, durationMs = 280) => {
+      cancelTransformAnim();
+      const reduced =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (reduced || durationMs <= 0) {
+        setTransform(target);
+        return;
+      }
+      const startTransform = { ...transformRef.current };
+      const startTime = performance.now();
+
+      const step = (now: number) => {
+        const t = Math.min(1, (now - startTime) / durationMs);
+        const eased = 1 - Math.pow(1 - t, 3);
+        setTransform({
+          x: startTransform.x + (target.x - startTransform.x) * eased,
+          y: startTransform.y + (target.y - startTransform.y) * eased,
+          scale: Number(
+            (startTransform.scale + (target.scale - startTransform.scale) * eased).toFixed(3)
+          )
+        });
+        if (t < 1) {
+          transformAnimRafRef.current = window.requestAnimationFrame(step);
+        } else {
+          transformAnimRafRef.current = 0;
+          setTransform(target);
+        }
+      };
+
+      transformAnimRafRef.current = window.requestAnimationFrame(step);
+    },
+    [cancelTransformAnim]
+  );
+
+  useEffect(() => () => cancelTransformAnim(), [cancelTransformAnim]);
+
+  const fitToView = useCallback(
+    (animated = false) => {
+      const el = viewportRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const pad = 16;
+      const availW = Math.max(120, rect.width - pad * 2);
+      const availH = Math.max(120, rect.height - pad * 2);
+      const fitScale = clamp(
+        Math.min(availW / graphLayout.width, availH / graphLayout.height, 1.05),
+        MIN_SCALE,
+        1.15
+      );
+      const scaledW = graphLayout.width * fitScale;
+      const scaledH = graphLayout.height * fitScale;
+      const x = scaledW < rect.width ? (rect.width - scaledW) / 2 : pad;
+      const y = scaledH < rect.height ? (rect.height - scaledH) / 2 : pad;
+      const target = { x, y, scale: Number(fitScale.toFixed(3)) };
+
+      if (animated) {
+        animateTransformTo(target, 300);
+      } else {
+        cancelTransformAnim();
+        setTransform(target);
+      }
+    },
+    [graphLayout.width, graphLayout.height, animateTransformTo, cancelTransformAnim]
+  );
 
   // Auto-fit when graph dimensions change or switching back to graph mode
   useEffect(() => {
@@ -539,22 +604,26 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
     };
   }, [viewMode, bundle]);
 
-  const zoomAroundCenter = useCallback((factor: number) => {
-    const el = viewportRef.current;
-    const rect = el?.getBoundingClientRect();
-    const cx = rect ? rect.width / 2 : 200;
-    const cy = rect ? rect.height / 2 : 200;
-
-    setTransform((prev) => {
+  const zoomAroundCenter = useCallback(
+    (factor: number) => {
+      const el = viewportRef.current;
+      const rect = el?.getBoundingClientRect();
+      const cx = rect ? rect.width / 2 : 200;
+      const cy = rect ? rect.height / 2 : 200;
+      const prev = transformRef.current;
       const nextScale = clamp(Number((prev.scale * factor).toFixed(3)), MIN_SCALE, MAX_SCALE);
       const ratio = nextScale / prev.scale;
-      return {
-        x: cx - (cx - prev.x) * ratio,
-        y: cy - (cy - prev.y) * ratio,
-        scale: nextScale
-      };
-    });
-  }, []);
+      animateTransformTo(
+        {
+          x: cx - (cx - prev.x) * ratio,
+          y: cy - (cy - prev.y) * ratio,
+          scale: nextScale
+        },
+        220
+      );
+    },
+    [animateTransformTo]
+  );
 
   const focusNodeOnCanvas = useCallback(
     (nodeId: string) => {
@@ -564,16 +633,18 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
 
-      setTransform((prev) => {
-        const nextScale = Math.max(prev.scale, 0.82);
-        return {
+      const prev = transformRef.current;
+      const nextScale = Math.max(prev.scale, 0.82);
+      animateTransformTo(
+        {
           x: rect.width / 2 - placed.cx * nextScale,
           y: rect.height / 2 - placed.cy * nextScale,
           scale: nextScale
-        };
-      });
+        },
+        300
+      );
     },
-    [graphLayout.nodeMap]
+    [graphLayout.nodeMap, animateTransformTo]
   );
 
   const selectNode = useCallback(
@@ -593,6 +664,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
 
   // Unified 1-finger pan + 2-finger pinch-to-zoom handlers
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    cancelTransformAnim();
     const targetEl = e.target as Element | null;
     const nodeEl = targetEl?.closest?.('[data-node-id]');
     const hitNodeId = nodeEl?.getAttribute('data-node-id') ?? null;
@@ -704,6 +776,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (!e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
+    cancelTransformAnim();
     const rect = viewportRef.current?.getBoundingClientRect();
     const mx = rect ? e.clientX - rect.left : 200;
     const my = rect ? e.clientY - rect.top : 200;
@@ -775,9 +848,25 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
 
   if (loading && !bundle) {
     return (
-      <div className="flex flex-col items-center justify-center gap-3 py-16 text-xs text-[var(--text-muted)]">
-        <Loader2 className="h-6 w-6 animate-spin text-violet-500" />
-        <span>Đang dựng Sơ đồ Kiến trúc…</span>
+      <div className="mx-auto max-w-5xl space-y-4 px-4 py-4">
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          {[0, 1, 2, 3].map((i) => (
+            <div
+              key={i}
+              className="space-y-2 rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]"
+            >
+              <ShimmerBox className="h-3.5 w-20" />
+              <ShimmerBox className="h-6 w-12" />
+            </div>
+          ))}
+        </div>
+        <div className="overflow-hidden rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+          <div className="mb-3 flex items-center justify-between">
+            <ShimmerBox className="h-5 w-44" />
+            <ShimmerBox className="h-8 w-40" />
+          </div>
+          <ShimmerBox className="h-[340px] w-full rounded-2xl" />
+        </div>
       </div>
     );
   }
@@ -795,37 +884,61 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
 
   return (
     <div className="mx-auto max-w-5xl space-y-4 px-4 py-4">
-      {/* Architecture Stats Strip */}
+      {/* Architecture Stats Strip with Stagger + Animated Counters */}
       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.24, delay: staggerDelay(0), ease: EASE_OUT_EXPO }}
+          className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]"
+        >
           <div className="text-[11px] text-[var(--text-muted)]">Node trong PR</div>
-          <div className="mt-0.5 font-mono text-lg font-bold text-[var(--text-primary)]">
-            {stats.prNodeCount}
-          </div>
-        </div>
-        <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
+          <AnimatedNumber
+            value={stats.prNodeCount}
+            className="mt-0.5 block font-mono text-lg font-bold text-[var(--text-primary)]"
+          />
+        </motion.div>
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.24, delay: staggerDelay(1), ease: EASE_OUT_EXPO }}
+          className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]"
+        >
           <div className="text-[11px] text-[var(--text-muted)]">Ảnh hưởng ngoài PR</div>
-          <div className="mt-0.5 font-mono text-lg font-bold text-amber-600 dark:text-amber-400">
-            {stats.externalImpactCount}
-          </div>
-        </div>
-        <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
+          <AnimatedNumber
+            value={stats.externalImpactCount}
+            className="mt-0.5 block font-mono text-lg font-bold text-amber-600 dark:text-amber-400"
+          />
+        </motion.div>
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.24, delay: staggerDelay(2), ease: EASE_OUT_EXPO }}
+          className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]"
+        >
           <div className="text-[11px] text-[var(--text-muted)]">Vòng lặp Circular</div>
-          <div className="mt-0.5 font-mono text-lg font-bold text-rose-600 dark:text-rose-400">
-            {stats.circularEdgeCount}
-          </div>
-        </div>
-        <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
+          <AnimatedNumber
+            value={stats.circularEdgeCount}
+            className="mt-0.5 block font-mono text-lg font-bold text-rose-600 dark:text-rose-400"
+          />
+        </motion.div>
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.24, delay: staggerDelay(3), ease: EASE_OUT_EXPO }}
+          className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]"
+        >
           <div className="text-[11px] text-[var(--text-muted)]">Cross-Feature</div>
-          <div className="mt-0.5 font-mono text-lg font-bold text-violet-600 dark:text-violet-400">
-            {stats.crossFeatureEdgeCount}
-          </div>
-        </div>
+          <AnimatedNumber
+            value={stats.crossFeatureEdgeCount}
+            className="mt-0.5 block font-mono text-lg font-bold text-violet-600 dark:text-violet-400"
+          />
+        </motion.div>
       </div>
 
       {/* Main Graph / Layers Card */}
       <div className="overflow-hidden rounded-2xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
-        {/* Card Header + Segmented View Switcher */}
+        {/* Card Header + Gliding Segmented View Switcher */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 bg-[var(--bg-elevated)]/70 px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <Network className="h-4 w-4 shrink-0 text-violet-500" />
@@ -858,14 +971,22 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                     setViewMode('graph');
                   }
                 }}
-                className={`inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
-                  viewMode === 'graph'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
-                    : 'text-[var(--text-muted)]'
+                className={`relative inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                  viewMode === 'graph' ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
                 }`}
               >
-                <Network className="h-3.5 w-3.5" />
-                <span>Sơ đồ SVG</span>
+                {viewMode === 'graph' && (
+                  <motion.span
+                    layoutId="arch-view-pill"
+                    transition={SPRING_SNAPPY}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-[10px] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                  />
+                )}
+                <span className="relative z-10 inline-flex items-center gap-1.5">
+                  <Network className="h-3.5 w-3.5" />
+                  <span>Sơ đồ SVG</span>
+                </span>
               </button>
               <button
                 type="button"
@@ -877,14 +998,22 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                     setViewMode('layers');
                   }
                 }}
-                className={`inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
-                  viewMode === 'layers'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
-                    : 'text-[var(--text-muted)]'
+                className={`relative inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                  viewMode === 'layers' ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
                 }`}
               >
-                <Layers className="h-3.5 w-3.5" />
-                <span>Danh sách tầng</span>
+                {viewMode === 'layers' && (
+                  <motion.span
+                    layoutId="arch-view-pill"
+                    transition={SPRING_SNAPPY}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-[10px] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                  />
+                )}
+                <span className="relative z-10 inline-flex items-center gap-1.5">
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>Danh sách tầng</span>
+                </span>
               </button>
             </div>
           </div>
@@ -892,7 +1021,12 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
 
         {/* Interactive SVG Node–Edge Graph */}
         {viewMode === 'graph' && (
-          <div>
+          <motion.div
+            key="arch-graph-view"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+          >
             {/* Compact Legend & Zoom Controls */}
             <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-surface)] px-3.5 py-2">
               <div className="flex flex-wrap items-center gap-2.5 text-[10.5px] text-[var(--text-muted)]">
@@ -944,7 +1078,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                   type="button"
                   onClick={() => {
                     triggerHaptic('light');
-                    fitToView();
+                    fitToView(true);
                   }}
                   aria-label="Vừa khung"
                   className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2 text-[11px] font-semibold text-[var(--text-secondary)] active:scale-95"
@@ -1147,6 +1281,14 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                           }
                           strokeLinecap="round"
                           markerEnd={markerId}
+                          className={
+                            edge.kind === 'blast-radius' || edge.contractDrift
+                              ? 'prism-edge-flow'
+                              : undefined
+                          }
+                          style={{
+                            transition: 'stroke-opacity 220ms ease, stroke-width 220ms ease'
+                          }}
                         />
                       );
                     })}
@@ -1174,13 +1316,13 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                             }
                           }}
                           opacity={isRelated ? 1 : 0.38}
-                          style={{ cursor: 'pointer' }}
+                          style={{ cursor: 'pointer', transition: 'opacity 220ms ease' }}
                         >
                           <title>
                             {node.label} ({node.filePath || node.sublabel})
                           </title>
 
-                          {/* Selected soft halo */}
+                          {/* Selected soft breathing halo */}
                           {isSelected && (
                             <rect
                               x={x - 3}
@@ -1190,6 +1332,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                               rx={15}
                               fill={laneColor}
                               fillOpacity={0.22}
+                              className="prism-halo-pulse"
                             />
                           )}
 
@@ -1282,21 +1425,37 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                 </div>
               </div>
             )}
-          </div>
+          </motion.div>
         )}
 
         {/* Layered List View */}
         {viewMode === 'layers' && (
-          <div className="p-3.5">
+          <motion.div
+            key="arch-layers-view"
+            initial={{ opacity: 0, x: 14 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+            className="p-3.5"
+          >
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-              {groupedByLayer.map(({ lane, nodes: layerNodes }) => {
+              {groupedByLayer.map(({ lane, nodes: layerNodes }, laneIdx) => {
                 const meta = LANE_META[lane];
                 const isExpanded = Boolean(expandedLayers[lane]);
                 const shownNodes = isExpanded ? layerNodes : layerNodes.slice(0, 14);
                 const hiddenCount = layerNodes.length - shownNodes.length;
 
                 return (
-                  <div key={lane} className="rounded-xl bg-[var(--bg-elevated)] p-3">
+                  <motion.div
+                    key={lane}
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{
+                      duration: 0.24,
+                      delay: staggerDelay(laneIdx, 0.04, 0.2),
+                      ease: EASE_OUT_EXPO
+                    }}
+                    className="rounded-xl bg-[var(--bg-elevated)] p-3"
+                  >
                     <div className="mb-2.5 flex items-center justify-between gap-2">
                       <span
                         className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-0.5 text-[10.5px] font-bold ${meta.pillClass}`}
@@ -1365,17 +1524,25 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                         </button>
                       )}
                     </div>
-                  </div>
+                  </motion.div>
                 );
               })}
             </div>
-          </div>
+          </motion.div>
         )}
       </div>
 
-      {/* Node Inspector Card (shown when any SVG or Layer node is selected) */}
-      {selectedNode && (
-        <div className="space-y-3 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+      {/* Node Inspector Card (Spring Slide-Up Reveal when any SVG or Layer node is selected) */}
+      <AnimatePresence mode="wait">
+        {selectedNode && (
+          <motion.div
+            key={selectedNode.id}
+            initial={{ opacity: 0, y: 14, scale: 0.985 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 10, scale: 0.985 }}
+            transition={SPRING_GENTLE}
+            className="space-y-3 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]"
+          >
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1555,21 +1722,24 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
             </button>
 
             {selectedNode.filePath && (
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
                 onClick={() => {
                   triggerHaptic('light');
                   onOpenFileInDiff?.(selectedNode.filePath);
                 }}
-                className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.98]"
+                className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3.5 text-xs font-semibold text-[var(--text-primary)]"
               >
                 <FileCode2 className="h-3.5 w-3.5" />
                 <span>Mở Diff</span>
-              </button>
+              </motion.button>
             )}
           </div>
-        </div>
-      )}
+        </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Risk Edges Alert Card */}
       {riskEdges.length > 0 && (
@@ -1580,8 +1750,9 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
               <span>Cảnh báo phụ thuộc &amp; Blast Radius ({riskEdges.length})</span>
             </div>
             {riskEdges.length > 4 && (
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
                 onClick={() => {
                   triggerHaptic('light');
                   setShowAllRiskEdges((v) => !v);
@@ -1589,12 +1760,14 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                 className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[11px] font-semibold text-[var(--text-secondary)]"
               >
                 <span>{showAllRiskEdges ? 'Thu gọn' : `Xem tất cả (${riskEdges.length})`}</span>
-                {showAllRiskEdges ? (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                ) : (
+                <motion.span
+                  animate={{ rotate: showAllRiskEdges ? 180 : 0 }}
+                  transition={SPRING_SNAPPY}
+                  className="inline-flex items-center"
+                >
                   <ChevronDown className="h-3.5 w-3.5" />
-                )}
-              </button>
+                </motion.span>
+              </motion.button>
             )}
           </div>
 
@@ -1605,9 +1778,11 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
               const isHighlighted =
                 selectedNodeId === edge.source || selectedNodeId === edge.target;
               return (
-                <button
+                <motion.button
                   key={edge.id}
                   type="button"
+                  whileTap={TAP_CARD}
+                  transition={SPRING_SNAPPY}
                   onClick={() => selectNode(edge.source, viewMode === 'graph')}
                   className={`flex w-full flex-wrap items-center gap-1.5 rounded-xl px-3 py-2 text-left text-xs transition-colors ${
                     isHighlighted
@@ -1636,7 +1811,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                   {edge.label && (
                     <span className="text-[11px] text-[var(--text-muted)]">({edge.label})</span>
                   )}
-                </button>
+                </motion.button>
               );
             })}
           </div>

@@ -340,7 +340,7 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
         }}
       />
 
-      <div className="safe-bottom-dock relative mx-auto max-w-md px-3.5 pt-1.5">
+      <div className="safe-bottom-dock prism-dock-enter relative mx-auto max-w-md px-3.5 pt-1.5">
         <nav
           ref={dockRef}
           aria-label="Điều hướng chính"
@@ -379,8 +379,11 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
                   <span>{item.label}</span>
                 </span>
                 {item.badge !== undefined && item.badge > 0 && (
-                  <span className="absolute right-2.5 top-1 min-w-[16px] rounded-full bg-rose-500 px-1 py-[1px] text-center text-[9px] font-bold leading-tight text-white">
-                    {item.badge}
+                  <span
+                    key={`${item.id}-badge-${item.badge}`}
+                    className="prism-badge-pop absolute right-2.5 top-1 min-w-[16px] rounded-full bg-rose-500 px-1 py-[1px] text-center text-[9px] font-bold leading-tight text-white"
+                  >
+                    {item.badge > 99 ? '99+' : item.badge}
                   </span>
                 )}
               </button>

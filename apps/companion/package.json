@@ -26,6 +26,7 @@
     "@tauri-apps/plugin-opener": "^2.2.6",
     "jsqr": "^1.4.0",
     "lucide-react": "^0.487.0",
+    "motion": "^15.0.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

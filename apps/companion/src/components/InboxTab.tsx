@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -35,6 +36,17 @@ import type {
   ScanProgressEvent
 } from '@prism/shared';
 import type { CompanionApiClient } from '../api/companionClient';
+import {
+  AnimatedProgressBar,
+  EASE_OUT_EXPO,
+  SPRING_BOUNCY,
+  SPRING_GENTLE,
+  SPRING_SNAPPY,
+  ShimmerBox,
+  TAP_CARD,
+  TAP_PRESS,
+  staggerDelay
+} from './motion/PrismMotion';
 import { triggerHaptic } from '../utils/haptics';
 
 export interface InboxTabProps {
@@ -54,6 +66,7 @@ export interface InboxTabProps {
 
 type InboxSubTab = 'runs' | 'github' | 'autopilot';
 type RemoteScanProvider = 'ast-only' | 'claude-cli';
+const INBOX_SUBTAB_ORDER: InboxSubTab[] = ['runs', 'github', 'autopilot'];
 
 interface RemoteScanState {
   runId: string;
@@ -212,7 +225,18 @@ export const InboxTab: React.FC<InboxTabProps> = ({
   onSelectRun,
   onNotify
 }) => {
-  const [subTab, setSubTab] = useState<InboxSubTab>('runs');
+  const [subTab, setSubTabState] = useState<InboxSubTab>('runs');
+  const [subTabDir, setSubTabDir] = useState<1 | -1>(1);
+
+  const setSubTab = useCallback((next: InboxSubTab) => {
+    setSubTabState((prev) => {
+      if (prev === next) return prev;
+      setSubTabDir(
+        INBOX_SUBTAB_ORDER.indexOf(next) >= INBOX_SUBTAB_ORDER.indexOf(prev) ? 1 : -1
+      );
+      return next;
+    });
+  }, []);
 
   // GitHub PR Inbox state (lazy-loaded)
   const [githubPrs, setGithubPrs] = useState<InboxPrItem[]>([]);
@@ -565,111 +589,133 @@ export const InboxTab: React.FC<InboxTabProps> = ({
   return (
     <div className="mx-auto max-w-3xl space-y-4 px-4 py-4">
       {/* Live Remote Scan Progress Card (pinned at top of Inbox across sub-tabs) */}
-      {remoteScan && (
-        <div className="rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex min-w-0 items-start gap-3">
-              <div
-                className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${scanTone.iconWrap}`}
-              >
-                {remoteScan.stage === 'completed' ? (
-                  <CheckCircle2 className="h-4 w-4" />
-                ) : remoteScan.stage === 'error' ? (
-                  <XCircle className="h-4 w-4" />
-                ) : remoteScan.stage === 'paused-rate-limit' ? (
-                  <PauseCircle className="h-4 w-4" />
-                ) : (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                )}
+      <AnimatePresence initial={false}>
+        {remoteScan && (
+          <motion.div
+            key={`remote-scan-${remoteScan.runId}`}
+            initial={{ opacity: 0, y: -12, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -10, scale: 0.97 }}
+            transition={SPRING_GENTLE}
+            className="rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-3">
+                <motion.div
+                  key={remoteScan.stage}
+                  initial={{ scale: 0.85 }}
+                  animate={{ scale: 1 }}
+                  transition={SPRING_BOUNCY}
+                  className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${scanTone.iconWrap}`}
+                >
+                  {remoteScan.stage === 'completed' ? (
+                    <CheckCircle2 className="h-4 w-4" />
+                  ) : remoteScan.stage === 'error' ? (
+                    <XCircle className="h-4 w-4" />
+                  ) : remoteScan.stage === 'paused-rate-limit' ? (
+                    <PauseCircle className="h-4 w-4" />
+                  ) : (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  )}
+                </motion.div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className={`rounded-md px-2 py-0.5 text-[10.5px] font-bold ${scanTone.pill}`}>
+                      {STAGE_LABELS[remoteScan.stage]}
+                    </span>
+                    <span className="rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-secondary)]">
+                      {remoteScan.provider === 'ast-only' ? 'AST 0đ' : 'Claude CLI'}
+                    </span>
+                    <span className="font-mono text-[11px] font-bold text-[var(--text-primary)]">
+                      {remoteScan.percent}%
+                    </span>
+                  </div>
+
+                  <div className="mt-1 truncate text-sm font-semibold text-[var(--text-primary)]">
+                    #{remoteScan.prNumber} {remoteScan.prTitle}
+                  </div>
+                  <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                    {remoteScan.repoFullName}
+                  </div>
+                </div>
               </div>
 
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className={`rounded-md px-2 py-0.5 text-[10.5px] font-bold ${scanTone.pill}`}>
-                    {STAGE_LABELS[remoteScan.stage]}
-                  </span>
-                  <span className="rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-secondary)]">
-                    {remoteScan.provider === 'ast-only' ? 'AST 0đ' : 'Claude CLI'}
-                  </span>
-                  <span className="font-mono text-[11px] font-bold text-[var(--text-primary)]">
-                    {remoteScan.percent}%
-                  </span>
-                </div>
-
-                <div className="mt-1 truncate text-sm font-semibold text-[var(--text-primary)]">
-                  #{remoteScan.prNumber} {remoteScan.prTitle}
-                </div>
-                <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">
-                  {remoteScan.repoFullName}
-                </div>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleDismissRemoteScan}
-              aria-label="Ẩn tiến độ quét"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-surface-2)] text-[var(--text-secondary)] active:scale-95"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          {/* Progress Bar */}
-          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
-            <div
-              className={`h-full rounded-full transition-all duration-300 ${scanTone.bar}`}
-              style={{ width: `${Math.max(4, remoteScan.percent)}%` }}
-            />
-          </div>
-
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-[var(--text-secondary)]">{remoteScan.message}</p>
-              {remoteScan.detail && (
-                <p className="truncate text-[11px] text-[var(--text-muted)]">{remoteScan.detail}</p>
-              )}
-            </div>
-
-            <div className="flex shrink-0 items-center gap-2">
-              {typeof remoteScan.findingsSoFar === 'number' && remoteScan.findingsSoFar > 0 && (
-                <span className="rounded-md bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--text-secondary)]">
-                  {remoteScan.findingsSoFar} lỗi
-                </span>
-              )}
-              {typeof remoteScan.completedBatches === 'number' &&
-                typeof remoteScan.totalBatches === 'number' &&
-                remoteScan.totalBatches > 0 && (
-                  <span className="rounded-md bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-muted)]">
-                    Batch {remoteScan.completedBatches}/{remoteScan.totalBatches}
-                  </span>
-                )}
-            </div>
-          </div>
-
-          {(remoteScan.stage === 'completed' || remoteScan.stage === 'paused-rate-limit') && (
-            <div className="mt-3 flex items-center gap-2">
-              <button
+              <motion.button
                 type="button"
-                onClick={() => {
-                  triggerHaptic('selection');
-                  onSelectRun(remoteScan.runId);
-                }}
-                className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-violet-600 px-3.5 text-xs font-semibold text-white shadow-sm active:scale-[0.98] hover:bg-violet-500"
+                whileTap={TAP_PRESS}
+                onClick={handleDismissRemoteScan}
+                aria-label="Ẩn tiến độ quét"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-surface-2)] text-[var(--text-secondary)]"
               >
-                <span>
-                  {remoteScan.stage === 'completed'
-                    ? 'Mở kết quả Review ngay'
-                    : 'Xem kết quả hiện có'}
-                </span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
+                <X className="h-4 w-4" />
+              </motion.button>
             </div>
-          )}
-        </div>
-      )}
 
-      {/* Segmented Sub-Tabs */}
+            {/* Animated Progress Bar */}
+            <div className="mt-3">
+              <AnimatedProgressBar
+                percent={Math.max(4, remoteScan.percent)}
+                barClassName={scanTone.bar}
+                heightClassName="h-2"
+                sheen={
+                  remoteScan.stage !== 'completed' &&
+                  remoteScan.stage !== 'error' &&
+                  remoteScan.stage !== 'paused-rate-limit'
+                }
+              />
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[var(--text-secondary)]">{remoteScan.message}</p>
+                {remoteScan.detail && (
+                  <p className="truncate text-[11px] text-[var(--text-muted)]">{remoteScan.detail}</p>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {typeof remoteScan.findingsSoFar === 'number' && remoteScan.findingsSoFar > 0 && (
+                  <span className="rounded-md bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--text-secondary)]">
+                    {remoteScan.findingsSoFar} lỗi
+                  </span>
+                )}
+                {typeof remoteScan.completedBatches === 'number' &&
+                  typeof remoteScan.totalBatches === 'number' &&
+                  remoteScan.totalBatches > 0 && (
+                    <span className="rounded-md bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                      Batch {remoteScan.completedBatches}/{remoteScan.totalBatches}
+                    </span>
+                  )}
+              </div>
+            </div>
+
+            {(remoteScan.stage === 'completed' || remoteScan.stage === 'paused-rate-limit') && (
+              <div className="mt-3 flex items-center gap-2">
+                <motion.button
+                  type="button"
+                  whileTap={TAP_PRESS}
+                  transition={SPRING_SNAPPY}
+                  onClick={() => {
+                    triggerHaptic('selection');
+                    onSelectRun(remoteScan.runId);
+                  }}
+                  className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-violet-600 px-3.5 text-xs font-semibold text-white shadow-sm hover:bg-violet-500"
+                >
+                  <span>
+                    {remoteScan.stage === 'completed'
+                      ? 'Mở kết quả Review ngay'
+                      : 'Xem kết quả hiện có'}
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </motion.button>
+              </div>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Segmented Sub-Tabs with Gliding Spring Pill */}
       <div
         role="tablist"
         aria-label="Phân mục Inbox"
@@ -685,13 +731,21 @@ export const InboxTab: React.FC<InboxTabProps> = ({
               setSubTab('runs');
             }
           }}
-          className={`flex h-9 items-center justify-center gap-1 rounded-xl px-2 text-xs font-semibold transition-all ${
+          className={`relative flex h-9 items-center justify-center gap-1 rounded-xl px-2 text-xs font-semibold transition-colors ${
             subTab === 'runs'
-              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+              ? 'text-[var(--text-primary)]'
               : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
           }`}
         >
-          <span className="truncate">Phiên Review ({runs.length})</span>
+          {subTab === 'runs' && (
+            <motion.span
+              layoutId="inbox-subtab-pill"
+              transition={SPRING_SNAPPY}
+              aria-hidden="true"
+              className="absolute inset-0 rounded-xl bg-[var(--bg-surface)] shadow-sm"
+            />
+          )}
+          <span className="relative z-10 truncate">Phiên Review ({runs.length})</span>
         </button>
 
         <button
@@ -704,14 +758,24 @@ export const InboxTab: React.FC<InboxTabProps> = ({
               setSubTab('github');
             }
           }}
-          className={`flex h-9 items-center justify-center gap-1 rounded-xl px-2 text-xs font-semibold transition-all ${
+          className={`relative flex h-9 items-center justify-center gap-1 rounded-xl px-2 text-xs font-semibold transition-colors ${
             subTab === 'github'
-              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+              ? 'text-[var(--text-primary)]'
               : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
           }`}
         >
-          <GitPullRequest className="h-3.5 w-3.5 shrink-0" />
-          <span className="truncate">GitHub PR</span>
+          {subTab === 'github' && (
+            <motion.span
+              layoutId="inbox-subtab-pill"
+              transition={SPRING_SNAPPY}
+              aria-hidden="true"
+              className="absolute inset-0 rounded-xl bg-[var(--bg-surface)] shadow-sm"
+            />
+          )}
+          <span className="relative z-10 flex items-center gap-1 truncate">
+            <GitPullRequest className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">GitHub PR</span>
+          </span>
         </button>
 
         <button
@@ -724,16 +788,26 @@ export const InboxTab: React.FC<InboxTabProps> = ({
               setSubTab('autopilot');
             }
           }}
-          className={`flex h-9 items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition-all ${
+          className={`relative flex h-9 items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition-colors ${
             subTab === 'autopilot'
-              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+              ? 'text-[var(--text-primary)]'
               : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
           }`}
         >
-          <span className="truncate">Autopilot ({unreadCount})</span>
-          {unreadCount > 0 && (
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-500" />
+          {subTab === 'autopilot' && (
+            <motion.span
+              layoutId="inbox-subtab-pill"
+              transition={SPRING_SNAPPY}
+              aria-hidden="true"
+              className="absolute inset-0 rounded-xl bg-[var(--bg-surface)] shadow-sm"
+            />
           )}
+          <span className="relative z-10 flex items-center gap-1.5 truncate">
+            <span className="truncate">Autopilot ({unreadCount})</span>
+            {unreadCount > 0 && (
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-500" />
+            )}
+          </span>
         </button>
       </div>
 
@@ -741,20 +815,33 @@ export const InboxTab: React.FC<InboxTabProps> = ({
       {/* SUB-TAB 1: Phiên Review (Runs + Quick Autopilot PR Radar Banner)      */}
       {/* ===================================================================== */}
       {subTab === 'runs' && (
-        <div className="space-y-4">
+        <motion.div
+          key="inbox-panel-runs"
+          initial={{ opacity: 0, x: subTabDir * 14 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+          className="space-y-4"
+        >
           {/* Autopilot Quick-Poll Banner */}
           <div className="rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
             <div className="flex items-center justify-between gap-3">
-              <button
+              <motion.button
                 type="button"
+                whileTap={{ scale: 0.99 }}
                 onClick={() => {
                   triggerHaptic('selection');
                   setSubTab('autopilot');
                 }}
                 className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
               >
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/14 text-emerald-600 dark:text-emerald-400">
-                  <Radio className="h-4 w-4" />
+                <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/14 text-emerald-600 dark:text-emerald-400">
+                  {autopilot?.running && (
+                    <span
+                      aria-hidden="true"
+                      className="prism-radar-wave pointer-events-none absolute inset-0 rounded-xl bg-emerald-500/20"
+                    />
+                  )}
+                  <Radio className="relative z-10 h-4 w-4" />
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
@@ -762,7 +849,10 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                       Autopilot PR Radar
                     </span>
                     {unreadCount > 0 && (
-                      <span className="shrink-0 rounded-full bg-rose-500 px-2 py-0.5 text-[10px] font-bold text-white">
+                      <span
+                        key={`unread-${unreadCount}`}
+                        className="prism-badge-pop shrink-0 rounded-full bg-rose-500 px-2 py-0.5 text-[10px] font-bold text-white"
+                      >
                         {unreadCount} mới
                       </span>
                     )}
@@ -771,20 +861,22 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                     {autopilot?.traySummary || 'Theo dõi PR & commit mới tự động trên máy chủ Desktop'}
                   </p>
                 </div>
-              </button>
+              </motion.button>
 
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
                 disabled={polling}
                 onClick={() => {
                   triggerHaptic('light');
                   onPollAutopilot();
                 }}
-                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-violet-500/14 px-3 text-xs font-semibold text-violet-700 active:scale-[0.98] disabled:opacity-55 dark:text-violet-300"
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-violet-500/14 px-3 text-xs font-semibold text-violet-700 disabled:opacity-55 dark:text-violet-300"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${polling ? 'animate-spin' : ''}`} />
                 <span>Quét ngay</span>
-              </button>
+              </motion.button>
             </div>
           </div>
 
@@ -793,21 +885,27 @@ export const InboxTab: React.FC<InboxTabProps> = ({
             <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               Phiên Review gần đây ({runs.length})
             </h2>
-            <button
+            <motion.button
               type="button"
+              whileTap={TAP_PRESS}
               onClick={() => {
                 triggerHaptic('light');
                 onRefresh();
               }}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] active:scale-95"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
               <span>Làm mới</span>
-            </button>
+            </motion.button>
           </div>
 
           {runs.length === 0 ? (
-            <div className="rounded-2xl bg-[var(--bg-surface)]/80 px-5 py-10 text-center shadow-[var(--shadow-card)]">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.97 }}
+              animate={{ opacity: 1, scale: 1 }}
+              transition={SPRING_GENTLE}
+              className="rounded-2xl bg-[var(--bg-surface)]/80 px-5 py-10 text-center shadow-[var(--shadow-card)]"
+            >
               <GitPullRequest className="mx-auto mb-2.5 h-8 w-8 text-[var(--text-muted)]" />
               <div className="text-sm font-semibold text-[var(--text-primary)]">
                 Chưa có phiên Review nào trên máy chủ
@@ -815,10 +913,10 @@ export const InboxTab: React.FC<InboxTabProps> = ({
               <p className="mt-1 text-xs text-[var(--text-muted)]">
                 Mở một PR hoặc bấm &ldquo;Mở PR mẫu&rdquo; trên PrismReview Desktop, danh sách sẽ xuất hiện ngay tại đây.
               </p>
-            </div>
+            </motion.div>
           ) : (
             <div className="space-y-2.5">
-              {runs.map((run) => {
+              {runs.map((run, idx) => {
                 const crit = run.summary?.countsBySeverity?.critical ?? 0;
                 const high = run.summary?.countsBySeverity?.high ?? 0;
                 const broken = run.compilerCheck?.brokenExternalCallers ?? 0;
@@ -826,14 +924,22 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                 const isSelected = run.id === activeRunId;
 
                 return (
-                  <button
+                  <motion.button
                     key={run.id}
                     type="button"
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    whileTap={TAP_CARD}
+                    transition={{
+                      duration: 0.24,
+                      delay: staggerDelay(idx),
+                      ease: EASE_OUT_EXPO
+                    }}
                     onClick={() => {
                       triggerHaptic('selection');
                       onSelectRun(run.id);
                     }}
-                    className={`flex w-full items-center justify-between gap-3 rounded-2xl p-3.5 text-left shadow-[var(--shadow-card)] transition-colors active:scale-[0.99] ${
+                    className={`flex w-full items-center justify-between gap-3 rounded-2xl p-3.5 text-left shadow-[var(--shadow-card)] transition-colors ${
                       isSelected
                         ? 'bg-violet-500/16'
                         : 'bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-2)]'
@@ -894,26 +1000,33 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                     </div>
 
                     <ChevronRight className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-                  </button>
+                  </motion.button>
                 );
               })}
             </div>
           )}
-        </div>
+        </motion.div>
       )}
 
       {/* ===================================================================== */}
       {/* SUB-TAB 2: GitHub PR (Open PRs + Remote Mac Scan)                     */}
       {/* ===================================================================== */}
       {subTab === 'github' && (
-        <div className="space-y-3.5">
+        <motion.div
+          key="inbox-panel-github"
+          initial={{ opacity: 0, x: subTabDir * 14 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+          className="space-y-3.5"
+        >
           {/* Controls Header */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               GitHub PR đang mở ({githubPrs.length})
             </h2>
-            <button
+            <motion.button
               type="button"
+              whileTap={TAP_PRESS}
               disabled={githubLoading || !client}
               onClick={() => {
                 triggerHaptic('light');
@@ -923,7 +1036,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({
             >
               <RefreshCw className={`h-3 w-3 ${githubLoading ? 'animate-spin' : ''}`} />
               <span>Làm mới</span>
-            </button>
+            </motion.button>
           </div>
 
           {/* Remote Control Permission & Provider Bar */}
@@ -952,13 +1065,21 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                     triggerHaptic('selection');
                     setScanProvider('ast-only');
                   }}
-                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                  className={`relative rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                     scanProvider === 'ast-only'
-                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      ? 'text-[var(--text-primary)]'
                       : 'text-[var(--text-muted)]'
                   }`}
                 >
-                  AST Only
+                  {scanProvider === 'ast-only' && (
+                    <motion.span
+                      layoutId="inbox-provider-pill"
+                      transition={SPRING_SNAPPY}
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-lg bg-[var(--bg-surface)] shadow-sm"
+                    />
+                  )}
+                  <span className="relative z-10">AST Only</span>
                 </button>
                 <button
                   type="button"
@@ -966,14 +1087,24 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                     triggerHaptic('selection');
                     setScanProvider('claude-cli');
                   }}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                  className={`relative inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                     scanProvider === 'claude-cli'
-                      ? 'bg-violet-500/18 text-violet-700 dark:text-violet-300 shadow-sm'
+                      ? 'text-violet-700 dark:text-violet-300'
                       : 'text-[var(--text-muted)]'
                   }`}
                 >
-                  <Sparkles className="h-3 w-3" />
-                  <span>Claude CLI</span>
+                  {scanProvider === 'claude-cli' && (
+                    <motion.span
+                      layoutId="inbox-provider-pill"
+                      transition={SPRING_SNAPPY}
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-lg bg-violet-500/18 shadow-sm"
+                    />
+                  )}
+                  <span className="relative z-10 inline-flex items-center gap-1">
+                    <Sparkles className="h-3 w-3" />
+                    <span>Claude CLI</span>
+                  </span>
                 </button>
               </div>
             </div>
@@ -995,11 +1126,21 @@ export const InboxTab: React.FC<InboxTabProps> = ({
 
           {/* GitHub PR List States */}
           {githubLoading && !githubLoaded ? (
-            <div className="flex flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-surface)] px-5 py-12 text-center shadow-[var(--shadow-card)]">
-              <Loader2 className="h-6 w-6 animate-spin text-violet-500" />
-              <div className="text-xs font-medium text-[var(--text-secondary)]">
-                Đang đồng bộ danh sách PR từ GitHub CLI trên máy chủ...
-              </div>
+            <div className="space-y-2.5">
+              {[0, 1, 2].map((i) => (
+                <div
+                  key={i}
+                  className="space-y-2.5 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]"
+                >
+                  <div className="flex items-center gap-2">
+                    <ShimmerBox className="h-5 w-12" />
+                    <ShimmerBox className="h-5 w-24" />
+                  </div>
+                  <ShimmerBox className="h-4 w-4/5" />
+                  <ShimmerBox className="h-3.5 w-1/2" />
+                  <ShimmerBox className="h-9 w-36" />
+                </div>
+              ))}
             </div>
           ) : !ghAuthenticated ? (
             <div className="rounded-2xl bg-[var(--bg-surface)] px-5 py-9 text-center shadow-[var(--shadow-card)]">
@@ -1023,14 +1164,15 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                 Không thể tải GitHub PR
               </div>
               <p className="mt-1 text-xs text-[var(--text-muted)]">{githubError}</p>
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
                 onClick={() => void loadGitHubInbox()}
                 className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-xl bg-violet-500/16 px-3.5 text-xs font-semibold text-violet-700 dark:text-violet-300"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>Thử lại</span>
-              </button>
+              </motion.button>
             </div>
           ) : githubPrs.length === 0 ? (
             <div className="rounded-2xl bg-[var(--bg-surface)]/80 px-5 py-10 text-center shadow-[var(--shadow-card)]">
@@ -1044,7 +1186,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {githubPrs.map((pr) => {
+              {githubPrs.map((pr, idx) => {
                 const roleMeta = getPrRoleMeta(pr.role);
                 const ciMeta = getCiStatusMeta(pr.ciStatus);
                 const localPath = resolvePrLocalRepoPath(pr);
@@ -1057,8 +1199,15 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                 const safeExternalUrl = /^https?:\/\//i.test(pr.url) ? pr.url : null;
 
                 return (
-                  <div
+                  <motion.div
                     key={pr.id}
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{
+                      duration: 0.24,
+                      delay: staggerDelay(idx),
+                      ease: EASE_OUT_EXPO
+                    }}
                     className="rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]"
                   >
                     <div className="space-y-2">
@@ -1127,11 +1276,13 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-1">
                       {permissionMode === 'full' ? (
                         localPath ? (
-                          <button
+                          <motion.button
                             type="button"
+                            whileTap={TAP_PRESS}
+                            transition={SPRING_SNAPPY}
                             disabled={isStartingThis || isScanningThis}
                             onClick={() => void handleStartRemoteScan(pr)}
-                            className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 text-xs font-semibold text-white shadow-sm active:scale-[0.98] hover:bg-violet-500 disabled:opacity-55"
+                            className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 text-xs font-semibold text-white shadow-sm hover:bg-violet-500 disabled:opacity-55"
                           >
                             {isStartingThis || isScanningThis ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1145,7 +1296,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                                   ? 'Đang gửi lệnh...'
                                   : 'Quét trên Mac'}
                             </span>
-                          </button>
+                          </motion.button>
                         ) : (
                           <span className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] text-[var(--text-muted)]">
                             <Info className="h-3 w-3 shrink-0" />
@@ -1171,24 +1322,36 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                         </a>
                       )}
                     </div>
-                  </div>
+                  </motion.div>
                 );
               })}
             </div>
           )}
-        </div>
+        </motion.div>
       )}
 
       {/* ===================================================================== */}
       {/* SUB-TAB 3: Autopilot (Control Banner + Chronological Event Feed)      */}
       {/* ===================================================================== */}
       {subTab === 'autopilot' && (
-        <div className="space-y-4">
+        <motion.div
+          key="inbox-panel-autopilot"
+          initial={{ opacity: 0, x: subTabDir * 14 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+          className="space-y-4"
+        >
           {/* Full Autopilot PR Radar Control Banner */}
           <div className="rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
             <div className="flex items-start gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/14 text-emerald-600 dark:text-emerald-400">
-                <Radio className="h-4.5 w-4.5" />
+              <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/14 text-emerald-600 dark:text-emerald-400">
+                {autopilot?.running && (
+                  <span
+                    aria-hidden="true"
+                    className="prism-radar-wave pointer-events-none absolute inset-0 rounded-xl bg-emerald-500/20"
+                  />
+                )}
+                <Radio className="relative z-10 h-4.5 w-4.5" />
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1205,7 +1368,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                     {autopilot?.running ? 'Đang chạy' : 'Tạm dừng'}
                   </span>
                   {unreadCount > 0 && (
-                    <span className="rounded-full bg-violet-500 px-2 py-0.5 text-[10px] font-bold text-white">
+                    <span className="prism-badge-pop rounded-full bg-violet-500 px-2 py-0.5 text-[10px] font-bold text-white">
                       {unreadCount} chưa đọc
                     </span>
                   )}
@@ -1223,24 +1386,28 @@ export const InboxTab: React.FC<InboxTabProps> = ({
             </div>
 
             <div className="mt-3.5 flex items-center gap-2">
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
                 disabled={polling}
                 onClick={() => {
                   triggerHaptic('light');
                   onPollAutopilot();
                 }}
-                className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-violet-500/14 px-3 text-xs font-semibold text-violet-700 active:scale-[0.98] disabled:opacity-55 dark:text-violet-300"
+                className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-violet-500/14 px-3 text-xs font-semibold text-violet-700 disabled:opacity-55 dark:text-violet-300"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${polling ? 'animate-spin' : ''}`} />
                 <span>Quét ngay</span>
-              </button>
+              </motion.button>
 
-              <button
+              <motion.button
                 type="button"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
                 disabled={!client || markingAllRead || unreadCount === 0}
                 onClick={() => void handleMarkAllAutopilotRead()}
-                className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.98] disabled:opacity-45"
+                className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 text-xs font-semibold text-[var(--text-primary)] disabled:opacity-45"
               >
                 {markingAllRead ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1248,7 +1415,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                   <CheckCheck className="h-3.5 w-3.5" />
                 )}
                 <span>Đọc hết</span>
-              </button>
+              </motion.button>
             </div>
           </div>
 
@@ -1276,14 +1443,22 @@ export const InboxTab: React.FC<InboxTabProps> = ({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {sortedAutopilotEvents.map((ev) => {
+              {sortedAutopilotEvents.map((ev, idx) => {
                 const meta = getAutopilotEventMeta(ev.kind);
                 const EventIcon = meta.Icon;
                 const isMarking = markingEventId === ev.id;
 
                 return (
-                  <div
+                  <motion.div
                     key={ev.id}
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    whileTap={ev.read ? undefined : TAP_CARD}
+                    transition={{
+                      duration: 0.24,
+                      delay: staggerDelay(idx),
+                      ease: EASE_OUT_EXPO
+                    }}
                     onClick={() => {
                       if (!ev.read) {
                         void handleMarkEventRead(ev);
@@ -1300,7 +1475,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                     className={`rounded-2xl p-3.5 shadow-[var(--shadow-card)] transition-colors ${
                       ev.read
                         ? 'bg-[var(--bg-surface)]/70'
-                        : 'cursor-pointer bg-[var(--bg-surface)] active:scale-[0.995]'
+                        : 'cursor-pointer bg-[var(--bg-surface)]'
                     }`}
                   >
                     <div className="flex items-start gap-3">
@@ -1317,12 +1492,18 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            {!ev.read && (
-                              <span
-                                aria-label="Chưa đọc"
-                                className="h-2 w-2 shrink-0 rounded-full bg-violet-500"
-                              />
-                            )}
+                            <AnimatePresence>
+                              {!ev.read && (
+                                <motion.span
+                                  initial={{ scale: 0.5, opacity: 0 }}
+                                  animate={{ scale: 1, opacity: 1 }}
+                                  exit={{ scale: 0, opacity: 0 }}
+                                  transition={SPRING_BOUNCY}
+                                  aria-label="Chưa đọc"
+                                  className="h-2 w-2 shrink-0 rounded-full bg-violet-500"
+                                />
+                              )}
+                            </AnimatePresence>
                             <span
                               className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${meta.badgeClass}`}
                             >
@@ -1398,27 +1579,28 @@ export const InboxTab: React.FC<InboxTabProps> = ({
                           </div>
 
                           {ev.runId && (
-                            <button
+                            <motion.button
                               type="button"
+                              whileTap={TAP_PRESS}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 void handleOpenEventRun(ev);
                               }}
-                              className="inline-flex items-center gap-1 rounded-lg bg-violet-500/14 px-2.5 py-1 text-[11px] font-semibold text-violet-700 active:scale-95 dark:text-violet-300"
+                              className="inline-flex items-center gap-1 rounded-lg bg-violet-500/14 px-2.5 py-1 text-[11px] font-semibold text-violet-700 dark:text-violet-300"
                             >
                               <span>Xem Review</span>
                               <ChevronRight className="h-3 w-3" />
-                            </button>
+                            </motion.button>
                           )}
                         </div>
                       </div>
                     </div>
-                  </div>
+                  </motion.div>
                 );
               })}
             </div>
           )}
-        </div>
+        </motion.div>
       )}
     </div>
   );

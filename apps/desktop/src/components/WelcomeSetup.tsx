@@ -611,11 +611,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     repoInfo && repoInfo.prs.length > 0 && !hasRealGitHubPrs ? 'Nhánh PR Local' : 'GitHub PRs';
 
   return (
-    <div className="prism-aura relative flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4 sm:px-6">
-      <div className="flex min-h-0 w-full flex-1 flex-col gap-4 pb-2">
+    <div className="prism-aura relative flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4 sm:px-6 lg:overflow-hidden">
+      <div className="flex min-h-0 w-full flex-1 flex-col gap-4">
         {/* Offline Engine Warning */}
         {engineOffline && (
-          <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-500/12 px-4 py-2.5">
+          <div className="flex shrink-0 items-center justify-between gap-4 rounded-xl bg-amber-500/12 px-4 py-2.5">
             <div className="flex items-center gap-3">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
               <div className="text-xs">
@@ -639,7 +639,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
         )}
 
         {/* Compact macOS Native Workspace Header (~56px, single row on desktop) */}
-        <header className="flex min-h-[52px] flex-wrap items-center justify-between gap-3 py-0.5">
+        <header className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-3 py-0.5">
           {/* Left: Subtle Prism Logo Tile + Workspace Title & Technical Subtitle */}
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
@@ -809,7 +809,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
         {/* Subtle First-Run Onboarding Strip (dismissible, ~42px tall, zero modal takeover) */}
         {showOnboardingBanner && onStartTour && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-surface)] px-4 py-2.5 shadow-[var(--shadow-card)]">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-surface)] px-4 py-2.5 shadow-[var(--shadow-card)]">
             <div className="flex min-w-0 items-center gap-2.5">
               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/20 via-indigo-500/18 to-cyan-500/20 text-violet-700 dark:text-violet-300">
                 <Sparkles className="h-3.5 w-3.5" />
@@ -857,13 +857,13 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
         )}
 
         {/* Primary 2-Column Full-Width Workspace */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 items-start gap-4 lg:grid-cols-12">
+        <div className="grid min-h-0 flex-1 grid-cols-1 items-start gap-4 lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)]">
           {/* Left Column (7/8 cols): Mở Git Repository */}
           <section
             data-tour="launchpad-repo"
-            className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-7 xl:col-span-8"
+            className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-7 lg:max-h-full xl:col-span-8"
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex shrink-0 items-center justify-between gap-2">
               <div className="min-w-0">
                 <h2 className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
                   Mở Git Repository
@@ -890,7 +890,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             </div>
 
             {/* Folder Picker + Path Input */}
-            <form onSubmit={handleLoadSubmit} className="mt-3.5 flex gap-2">
+            <form onSubmit={handleLoadSubmit} className="mt-3.5 flex shrink-0 gap-2">
               <button
                 type="button"
                 onClick={() => void handleBrowseFolder()}
@@ -921,14 +921,14 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             </form>
 
             {browseHint && (
-              <div className="mt-2 rounded-lg bg-sky-500/12 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-300">
+              <div className="mt-2 shrink-0 rounded-lg bg-sky-500/12 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-300">
                 {browseHint}
               </div>
             )}
 
             {/* Recent repos chips */}
             {recentRepos.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <div className="mt-2.5 flex shrink-0 flex-wrap items-center gap-1.5">
                 <span className="text-[11px] text-[var(--text-muted)]">Gần đây:</span>
                 {recentRepos.slice(0, 4).map((rp) => {
                   const name = rp.split('/').filter(Boolean).pop() || rp;
@@ -957,15 +957,15 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             )}
 
             {repoError && (
-              <div className="mt-3 rounded-lg bg-rose-500/12 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              <div className="mt-3 shrink-0 rounded-lg bg-rose-500/12 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
                 {repoError}
               </div>
             )}
 
             {/* Loaded Repo PRs, Branches & Working Tree */}
             {repoInfo ? (
-              <div className="mt-3.5 flex flex-col">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
+              <div className="mt-3.5 flex min-h-0 flex-initial flex-col">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -1027,7 +1027,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
                 {/* Subtle Working Tree quick-jump banner when uncommitted changes exist on another tab */}
                 {workingTreeTotal > 0 && sourceTab !== 'working-tree' && (
-                  <div className="mb-2.5 flex items-center justify-between gap-2 rounded-xl bg-amber-500/10 px-3 py-2 text-[11.5px]">
+                  <div className="mb-2.5 flex shrink-0 items-center justify-between gap-2 rounded-xl bg-amber-500/10 px-3 py-2 text-[11.5px]">
                     <div className="flex min-w-0 items-center gap-2 text-amber-800 dark:text-amber-200">
                       <FileDiff className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
                       <span className="truncate">
@@ -1048,10 +1048,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
                 {sourceTab === 'prs' ? (
                   repoInfo.prs.length > 0 ? (
-                    <div className="mt-1 flex flex-col gap-2">
+                    <div className="mt-1 flex min-h-0 flex-initial flex-col gap-2">
                       {/* PR Search Input */}
                       {repoInfo.prs.length > 1 && (
-                        <div className="relative">
+                        <div className="relative shrink-0">
                           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
                           <input
                             type="text"
@@ -1072,7 +1072,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         </div>
                       )}
 
-                      <div className="flex max-h-[280px] flex-col gap-1.5 overflow-y-auto pr-1 lg:max-h-[calc(100vh-440px)]">
+                      <div className="flex max-h-[340px] min-h-0 flex-initial flex-col gap-1.5 overflow-y-auto pr-1 lg:max-h-none">
                         {filteredPrs.length === 0 ? (
                           <div className="py-6 text-center text-xs text-[var(--text-muted)]">
                             Không có PR nào khớp “{prSearch}”.
@@ -1279,9 +1279,9 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </p>
                   </div>
                 ) : (
-                  <div className="mt-1 flex flex-1 flex-col gap-3">
+                  <div className="mt-1 flex min-h-0 flex-initial flex-col gap-3">
                     {/* Breakdown chips */}
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
                           className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums ${
@@ -1318,7 +1318,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
                     {/* Sample changed files list */}
                     {workingTree.sampleFiles.length > 0 && (
-                      <div className="max-h-52 flex-1 overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/55 p-2.5">
+                      <div className="max-h-52 min-h-0 flex-initial overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/55 p-2.5 lg:max-h-none">
                         <div className="flex flex-col gap-1">
                           {workingTree.sampleFiles.map((fp) => (
                             <div
@@ -1340,7 +1340,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     )}
 
                     {/* Segmented Working Tree Mode Picker */}
-                    <div className="flex flex-col gap-1.5">
+                    <div className="flex shrink-0 flex-col gap-1.5">
                       <div className="inline-flex flex-wrap items-center gap-1 self-start rounded-xl bg-[var(--bg-surface-2)]/80 p-1">
                         {(
                           [
@@ -1382,8 +1382,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   </div>
                 )}
 
-                {/* Start Review Action Bar + Live Pre-Scan Token & Cost Estimate (no excessive mt-auto void — stays above 1440×900 fold!) */}
-                <div className="mt-3 flex flex-col gap-2 pt-2">
+                {/* Start Review Action Bar + Live Pre-Scan Token & Cost Estimate */}
+                <div className="mt-3 flex shrink-0 flex-col gap-2 pt-2">
                   {/* Live Token & USD/VND Projection Strip */}
                   {costEstimate && (
                     <button
@@ -1642,7 +1642,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 </button>
               </div>
             ) : recentRepos.length > 0 ? (
-              <div className="mt-4 flex flex-1 flex-col gap-3 rounded-xl bg-[var(--bg-surface-2)]/35 p-4">
+              <div className="mt-4 flex min-h-0 flex-initial flex-col gap-3 overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/35 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                     <FolderGit2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
@@ -1781,8 +1781,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           </section>
 
           {/* Right Column (5/4 cols): Phiên gần đây & Inbox PR */}
-          <section className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-5 xl:col-span-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <section className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-5 lg:max-h-full xl:col-span-4">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
               <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
                 <button
                   type="button"
@@ -1867,7 +1867,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             {rightTab === 'recent' ? (
               <>
                 {recentRuns.length > 0 && (
-                  <div className="relative mt-2.5">
+                  <div className="relative mt-2.5 shrink-0">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
                     <input
                       type="text"
@@ -1914,7 +1914,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     )}
                   </div>
                 ) : (
-                  <div className="mt-3 flex max-h-[420px] flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-350px)] lg:min-h-[200px]">
+                  <div className="mt-3 flex max-h-[420px] min-h-0 flex-initial flex-col gap-2 overflow-y-auto pr-1 lg:max-h-none">
                     {filteredRuns.map((run) => {
                       const hasValidScore =
                         run.status === 'completed' || run.status === 'paused-rate-limit';
@@ -2075,9 +2075,9 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
               </>
             ) : (
-              <div className="mt-2.5 flex flex-1 flex-col">
+              <div className="mt-2.5 flex min-h-0 flex-initial flex-col">
                 {inboxData && inboxData.items.length > 0 && (
-                  <div className="relative mb-2.5">
+                  <div className="relative mb-2.5 shrink-0">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
                     <input
                       type="text"
@@ -2099,7 +2099,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
 
                 {inboxData && !inboxData.ghAuthenticated && (
-                  <div className="mb-2.5 flex items-center justify-between gap-2 rounded-xl bg-amber-500/12 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+                  <div className="mb-2.5 flex shrink-0 items-center justify-between gap-2 rounded-xl bg-amber-500/12 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
                     <span>
                       GitHub CLI (<code className="font-mono">gh</code>) chưa đăng nhập — đăng nhập để gom toàn bộ PR chờ bạn review.
                     </span>
@@ -2114,7 +2114,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
 
                 {(inboxError || inboxData?.error) && (
-                  <div className="mb-2.5 flex items-center justify-between gap-2 rounded-xl bg-rose-500/12 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
+                  <div className="mb-2.5 flex shrink-0 items-center justify-between gap-2 rounded-xl bg-rose-500/12 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
                     <span className="min-w-0 flex-1">{inboxError || inboxData?.error}</span>
                     <button
                       type="button"
@@ -2148,7 +2148,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </p>
                   </div>
                 ) : (
-                  <div className="flex max-h-[420px] flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-[calc(100vh-350px)] lg:min-h-[200px]">
+                  <div className="flex max-h-[420px] min-h-0 flex-initial flex-col gap-2 overflow-y-auto pr-1 lg:max-h-none">
                     {filteredInboxItems.map((item) => {
                       const ciMeta =
                         item.ciStatus === 'passing'

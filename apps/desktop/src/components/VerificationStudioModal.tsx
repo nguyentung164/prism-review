@@ -1061,14 +1061,12 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       const res = await apiClient.applySelfHealing(originRunId, { proposal });
       const patchId = res.patch.patchId;
       selfHealingCacheRef.current.delete(originRunId);
-      setAppliedPatches((prev) => {
-        const next = { ...prev, [proposal.id]: patchId };
-        if (selfHealingReport && activeRunIdRef.current === originRunId) {
-          const patchedInReport = selfHealingReport.proposals.filter((p) => Boolean(next[p.id])).length;
-          onSelfHealingChanged?.(Math.max(0, selfHealingReport.brokenSelectorsFound - patchedInReport));
-        }
-        return next;
-      });
+      const nextApplied = { ...appliedPatches, [proposal.id]: patchId };
+      setAppliedPatches(nextApplied);
+      if (selfHealingReport && activeRunIdRef.current === originRunId) {
+        const patchedInReport = selfHealingReport.proposals.filter((p) => Boolean(nextApplied[p.id])).length;
+        onSelfHealingChanged?.(Math.max(0, selfHealingReport.brokenSelectorsFound - patchedInReport));
+      }
       setPatchedHistory((prev) => [
         { proposal, patchId },
         ...prev.filter((item) => item.proposal.id !== proposal.id)

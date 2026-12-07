@@ -42,7 +42,7 @@ async function getCurrentDesktopVersion(): Promise<string> {
     return await getVersion();
   } catch {
     const diag = await getDesktopDiagnosticsReport();
-    return diag?.appVersion ?? '0.1.0';
+    return diag?.appVersion ?? '0.1.1';
   }
 }
 
@@ -141,7 +141,7 @@ export async function buildDiagnosticsMarkdown(
     '## PrismReview Diagnostics Report',
     `- Timestamp: ${new Date().toISOString()}`,
     `- Runtime: ${isTauri() ? `Tauri Desktop (${desktop?.platform ?? navigator.platform})` : 'Browser Web'}`,
-    `- App Version: ${desktop?.appVersion ?? '0.1.0'}`,
+    `- App Version: ${desktop?.appVersion ?? '0.1.1'}`,
     `- Platform / Arch: ${desktop ? `${desktop.platform}/${desktop.arch}` : navigator.platform}`,
     `- Engine URL: ${desktop?.engineUrl ?? ENGINE_URL}`,
     `- Engine Reachable: ${desktop ? String(desktop.engineReachable) : 'unknown'}`,

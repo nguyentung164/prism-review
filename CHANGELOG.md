@@ -3,6 +3,21 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-07
+
+Cross-platform stability release for **macOS, Windows & Linux**, shipping Verification Engine v2, Mobile Companion v2 with Apple-grade PrismMotion, and zero-border frameless windows.
+
+### Cross-Platform Windows & Linux Fixes
+- **Fixed Windows Bundled Engine Hang (`\\?\` Verbatim Paths)**: Normalized Windows `resource_dir()` verbatim paths (`\\?\C:\...`) in Tauri host & `isDirectServerExecution()`, added `PRISM_ENGINE_AUTOSTART=1`, enriched `engine.log` with spawn details & `Engine Child State`, and added Windows (`netstat`) + Linux (`ss`) stale orphan listener eviction.
+- **True Zero-Border Frameless Window (macOS, Windows 10/11 & Linux)**: Enforced `decorations: false` + `shadow: false` across Windows & Linux (eliminating the native Windows titlebar and 1px DWM top-line artifact), DWM Dark Mode + rounded corners (`DWMWCP_ROUND` + `DWMWA_COLOR_NONE`), OS-matched corner radius (`8px` Win / `12px` Linux / `14px` macOS), Wayland/WebKitGTK drag support, and Restore icon on maximized Windows/Linux frames.
+- **Windows CLI & Console Hardening**: Fixed Windows `.cmd`/`.bat` detection for `claude` & `codex` CLIs, added `windowsHide: true` across all `git`/`gh` subprocesses (zero console flashes), and expanded auto-discovery PATHs for Scoop, WinGet, `NVM_SYMLINK` (Windows) and `/snap/bin`, `~/.npm-global/bin` (Linux).
+- **Private-Repo Update Check Fallback**: Added authenticated `GET /api/app/latest-release` (`gh api`) fallback when unauthenticated `latest.json` returns 404 on private GitHub repos, replacing raw English errors with accurate version checks and one-click **Mở Releases**.
+
+### Major Feature & UI Upgrades
+- **Verification Engine v2**: Encrypted AES-256-GCM Auth Profiles, Dev-Server Auto-Discover, PRD/Intent Multi-Route Planner, Backend API Verification Runner, Closed-Loop Worktree Auto-Heal, Playwright `.spec.ts` Exporter, 1-Click MCP Server Installer (Cursor, Claude Code, Codex CLI, Windsurf, VS Code), and Local Verification Benchmark (`50% → 100%`).
+- **Mobile Companion v2 + Apple PrismMotion**: 5-tab mobile suite (`Inbox`, `60s PR`, `Diff + Inline Comments`, `Swipe Triage`, `SVG Architecture Graph`), `SettingsSheet` with LAN RTT & AI Budget, realtime 2-way SSE sync with Desktop, and Triage-Only `403` security enforcement.
+- **Desktop UX Polish**: Eliminated double vertical scrollbar on Launchpad (`WelcomeSetup`) via true viewport flex containment, fixed `Escape` / `role="dialog"` handling in `CompanionPairingModal`, hid desktop scrollbar on Mobile `TriageTab` filter chips, and fixed React 19 `setState-in-render` warning in Verification Studio.
+
 ## [0.1.0] - 2026-12-06
 
 First public macOS desktop release of **PrismReview — Native macOS Zero-Miss AI Code Review Workbench**.

@@ -207,7 +207,10 @@ async function main() {
       PRISM_ENGINE_TOKEN: token
     };
 
-    child = spawn(cleanNode, [cleanServer], {
+    // On Windows, Tauri's resource_dir() can produce verbatim `\\?\` paths; verify server.js starts even with one!
+    const serverArg =
+      isWin && !cleanServer.startsWith('\\\\?\\') ? `\\\\?\\${cleanServer}` : cleanServer;
+    child = spawn(cleanNode, [serverArg], {
       cwd: cleanEngineDir,
       env: cleanEnv,
       stdio: ['ignore', 'pipe', 'pipe'],

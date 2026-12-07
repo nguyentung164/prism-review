@@ -26,6 +26,7 @@ async function safeExec(
       timeout: opts.timeoutMs ?? INBOX_FETCH_TIMEOUT_MS,
       maxBuffer: 10 * 1024 * 1024,
       env: process.env,
+      windowsHide: true,
     });
     return { stdout: stdout ?? '', stderr: stderr ?? '', ok: true };
   } catch (err: unknown) {

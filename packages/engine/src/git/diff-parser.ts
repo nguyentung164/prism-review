@@ -847,6 +847,7 @@ function loadNewContent(
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'ignore'],
           maxBuffer: 10 * 1024 * 1024,
+          windowsHide: true,
         });
         if (contentMatchesHunks(gitContent, hunks)) {
           if (budget) budget.consecutiveMisses = 0;

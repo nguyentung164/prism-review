@@ -844,6 +844,22 @@ export const App: React.FC = () => {
             }
           }
         );
+      } else if (result.status === 'available' && result.openReleaseUrl) {
+        const releaseUrl = result.openReleaseUrl;
+        notify(
+          'info',
+          `Có bản cập nhật PrismReview v${result.version ?? 'mới'}`,
+          result.message,
+          {
+            durationMs: 12000,
+            action: {
+              label: 'Mở Releases',
+              onClick: () => {
+                void openExternalUrl(releaseUrl);
+              }
+            }
+          }
+        );
       } else if (result.status === 'up-to-date') {
         notify('success', 'Đã là phiên bản mới nhất', result.message);
       } else if (result.status === 'unconfigured' || result.status === 'web-mode') {
@@ -4651,6 +4667,20 @@ export const App: React.FC = () => {
   const autopilotUnread = autopilotStatus?.unreadCount ?? 0;
 
   const inDesktopShell = isTauri();
+  const desktopPlatform =
+    inDesktopShell && typeof navigator !== 'undefined'
+      ? /mac/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`)
+        ? 'macos'
+        : /win/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`)
+          ? 'windows'
+          : 'linux'
+      : 'web';
+  const framelessRadiusClass =
+    desktopPlatform === 'windows'
+      ? 'rounded-[8px]'
+      : desktopPlatform === 'linux'
+        ? 'rounded-[12px]'
+        : 'rounded-[14px]';
   const [desktopWindowMaximized, setDesktopWindowMaximized] = useState(false);
 
   useEffect(() => {
@@ -4682,7 +4712,7 @@ export const App: React.FC = () => {
   return (
     <div
       className={`flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] ${
-        inDesktopShell && !desktopWindowMaximized ? 'rounded-[14px]' : ''
+        inDesktopShell && !desktopWindowMaximized ? framelessRadiusClass : ''
       }`}
     >
       {/* macOS Native Traffic-Light Safe TitleBar */}

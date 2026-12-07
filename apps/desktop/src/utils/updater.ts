@@ -2,6 +2,7 @@ import type { EnvironmentStatus } from '@prism/shared';
 import {
   ENGINE_URL,
   getDesktopDiagnosticsReport,
+  getLatestReleaseFromEngine,
   isTauri,
   openExternalUrl
 } from '../api/client';
@@ -13,7 +14,36 @@ export interface AppUpdateCheckResult {
   version?: string;
   notes?: string;
   message: string;
+  openReleaseUrl?: string;
   installAndRelaunch?: () => Promise<void>;
+}
+
+function compareSemver(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, '')
+      .split(/[-+]/)[0]
+      .split('.')
+      .map((part) => Number.parseInt(part, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+async function getCurrentDesktopVersion(): Promise<string> {
+  try {
+    const { getVersion } = await import('@tauri-apps/api/app');
+    return await getVersion();
+  } catch {
+    const diag = await getDesktopDiagnosticsReport();
+    return diag?.appVersion ?? '0.1.0';
+  }
 }
 
 export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {
@@ -48,10 +78,40 @@ export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
     const lower = raw.toLowerCase();
-    if (lower.includes('pubkey') || lower.includes('public key') || lower.includes('404')) {
+    const isPrivateOrMissingReleaseJson =
+      lower.includes('valid release json') ||
+      lower.includes('release json') ||
+      lower.includes('pubkey') ||
+      lower.includes('public key') ||
+      lower.includes('404');
+
+    if (isPrivateOrMissingReleaseJson) {
+      // Fallback for Private GitHub repos: query latest release via local authenticated `gh` CLI
+      const [currentVersion, latest] = await Promise.all([
+        getCurrentDesktopVersion(),
+        getLatestReleaseFromEngine()
+      ]);
+      if (latest?.ok && latest.version) {
+        if (compareSemver(latest.version, currentVersion) > 0) {
+          return {
+            status: 'available',
+            version: latest.version,
+            notes: latest.notes,
+            openReleaseUrl: latest.htmlUrl || GITHUB_RELEASES_URL,
+            message: `Đã có bản mới v${latest.version} trên GitHub Releases (repo Private — bấm "Mở Releases" để tải bản cài mới).`
+          };
+        }
+        return {
+          status: 'up-to-date',
+          version: currentVersion,
+          message: `Bạn đang dùng phiên bản mới nhất của PrismReview (v${currentVersion}).`
+        };
+      }
       return {
         status: 'unconfigured',
-        message: 'Chưa có bản phát hành Auto-Update mới trên GitHub Releases.'
+        openReleaseUrl: GITHUB_RELEASES_URL,
+        message:
+          'Kho phát hành đang ở chế độ Private nên không thể tải tự động — bấm "Mở Releases" để kiểm tra bản mới trên GitHub.'
       };
     }
     return {
@@ -86,6 +146,7 @@ export async function buildDiagnosticsMarkdown(
     `- Engine URL: ${desktop?.engineUrl ?? ENGINE_URL}`,
     `- Engine Reachable: ${desktop ? String(desktop.engineReachable) : 'unknown'}`,
     `- Engine Source: ${desktop?.engineSource ?? 'browser-session'}`,
+    ...(desktop?.engineChildState ? [`- Engine Child State: ${desktop.engineChildState}`] : []),
     `- Log File: ${desktop?.logPath ?? 'N/A'}`
   ];
 

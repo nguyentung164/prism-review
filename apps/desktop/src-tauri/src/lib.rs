@@ -109,6 +109,30 @@ fn engine_log_path() -> PathBuf {
     env::temp_dir().join("prismreview-engine.log")
 }
 
+fn normalize_local_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", stripped));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn append_engine_log_line(line: &str) {
+    let log_path = engine_log_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(file, "[PrismReview Host {}] {}", current_iso_timestamp(), line);
+    }
+}
+
 fn open_engine_log_file() -> Option<File> {
     let log_path = engine_log_path();
     if let Some(parent) = log_path.parent() {
@@ -162,12 +186,26 @@ fn get_engine_auth_token(state: tauri::State<'_, EngineAuthState>) -> Option<Str
 fn get_diagnostics_report(
     app: tauri::AppHandle,
     auth_state: tauri::State<'_, EngineAuthState>,
+    proc_state: tauri::State<'_, EngineProcessState>,
 ) -> serde_json::Value {
     let engine_source = auth_state
         .source
         .lock()
         .ok()
         .map(|g| g.clone())
+        .unwrap_or_else(|| "unknown".to_string());
+    let child_state = proc_state
+        .child
+        .lock()
+        .ok()
+        .map(|mut guard| match guard.as_mut() {
+            None => "none".to_string(),
+            Some(child) => match child.try_wait() {
+                Ok(None) => format!("running(pid={})", child.id()),
+                Ok(Some(status)) => format!("exited({})", status),
+                Err(err) => format!("error({})", err),
+            },
+        })
         .unwrap_or_else(|| "unknown".to_string());
     serde_json::json!({
         "appVersion": app.package_info().version.to_string(),
@@ -176,6 +214,7 @@ fn get_diagnostics_report(
         "engineUrl": ENGINE_URL,
         "engineReachable": is_engine_reachable(),
         "engineSource": engine_source,
+        "engineChildState": child_state,
         "logPath": engine_log_path().to_string_lossy().to_string(),
         "logTail": read_engine_log_tail(120),
     })
@@ -760,6 +799,7 @@ fn evict_stale_orphan_engine() {
     #[cfg(unix)]
     {
         if is_engine_reachable() {
+            let mut evicted_any = false;
             if let Ok(out) = Command::new("lsof")
                 .args([
                     "-nP",
@@ -777,6 +817,60 @@ fn evict_stale_orphan_engine() {
                             pid, ENGINE_PORT
                         );
                         terminate_pid(pid);
+                        evicted_any = true;
+                    }
+                }
+            }
+            // Linux minimal distros may omit `lsof`; try `ss -tlnp` as a lightweight fallback
+            #[cfg(target_os = "linux")]
+            if !evicted_any && is_engine_reachable() {
+                if let Ok(out) = Command::new("ss").args(["-tlnp"]).output() {
+                    let port_needle = format!(":{}", ENGINE_PORT);
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for line in text.lines() {
+                        if !line.contains(&port_needle) {
+                            continue;
+                        }
+                        for segment in line.split("pid=").skip(1) {
+                            let digits: String = segment
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            if let Ok(pid) = digits.parse::<u32>() {
+                                terminate_pid(pid);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = evicted_any;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if is_engine_reachable() {
+            let mut cmd = Command::new("netstat");
+            cmd.args(["-ano", "-p", "tcp"]);
+            configure_background_command(&mut cmd);
+            if let Ok(out) = cmd.output() {
+                let port_needle = format!(":{}", ENGINE_PORT);
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.contains(&port_needle)
+                        || !trimmed.to_ascii_uppercase().contains("LISTENING")
+                    {
+                        continue;
+                    }
+                    if let Some(pid_str) = trimmed.split_whitespace().last() {
+                        if let Ok(pid) = pid_str.parse::<u32>() {
+                            append_engine_log_line(&format!(
+                                "Evicting stale Windows listener PID {} on port {}",
+                                pid, ENGINE_PORT
+                            ));
+                            terminate_pid(pid);
+                        }
                     }
                 }
             }
@@ -876,6 +970,7 @@ fn build_enriched_path() -> OsString {
             push_unique(home_path.join(".local/share/fnm/aliases/default/bin"));
             push_unique(home_path.join(".nvm/current/bin"));
             push_unique(home_path.join(".cargo/bin"));
+            push_unique(home_path.join(".npm-global/bin"));
             push_unique(home_path.join("Library/pnpm"));
             push_unique(home_path.join(".local/share/pnpm"));
 
@@ -902,6 +997,10 @@ fn build_enriched_path() -> OsString {
             push_unique(PathBuf::from("/opt/homebrew/bin"));
             push_unique(PathBuf::from("/opt/homebrew/sbin"));
         }
+        #[cfg(target_os = "linux")]
+        {
+            push_unique(PathBuf::from("/snap/bin"));
+        }
         push_unique(PathBuf::from("/usr/local/bin"));
         push_unique(PathBuf::from("/usr/bin"));
         push_unique(PathBuf::from("/bin"));
@@ -915,6 +1014,10 @@ fn build_enriched_path() -> OsString {
             push_unique(home_path.join(".volta").join("bin"));
             push_unique(home_path.join(".cargo").join("bin"));
             push_unique(home_path.join(".local").join("bin"));
+            push_unique(home_path.join("scoop").join("shims"));
+        }
+        if let Some(nvm_symlink) = env::var_os("NVM_SYMLINK") {
+            push_unique(PathBuf::from(nvm_symlink));
         }
         if let Some(app_data) = env::var_os("APPDATA") {
             let p = PathBuf::from(app_data);
@@ -923,7 +1026,9 @@ fn build_enriched_path() -> OsString {
         if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
             let p = PathBuf::from(local_app_data);
             push_unique(p.join("pnpm"));
+            push_unique(p.join("Microsoft").join("WinGet").join("Links"));
             push_unique(p.join("Programs").join("Git").join("cmd"));
+            push_unique(p.join("Programs").join("GitHub CLI"));
             push_unique(p.join("Programs").join("Microsoft VS Code").join("bin"));
         }
         if let Some(pf) = env::var_os("ProgramFiles") {
@@ -1010,22 +1115,24 @@ fn attach_engine_stdio(cmd: &mut Command) {
 }
 
 fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, String)> {
-    let resource_dir = app.path().resource_dir().ok();
+    let resource_dir = app.path().resource_dir().ok().map(normalize_local_path);
     let enriched_path = build_enriched_path();
-    let demo_repo_dir = user_home_dir()
-        .map(|h| h.join(".prismreview").join("demo-angular-repo"))
-        .unwrap_or_else(|| env::temp_dir().join("prismreview-demo-angular-repo"));
+    let demo_repo_dir = normalize_local_path(
+        user_home_dir()
+            .map(|h| h.join(".prismreview").join("demo-angular-repo"))
+            .unwrap_or_else(|| env::temp_dir().join("prismreview-demo-angular-repo")),
+    );
 
     // 1. Prefer self-contained bundled engine inside app resources/engine
     if let Some(ref res_dir) = resource_dir {
-        let engine_dir = res_dir.join("engine");
-        let bundled_server = engine_dir.join("dist").join("server.js");
+        let engine_dir = normalize_local_path(res_dir.join("engine"));
+        let bundled_server = normalize_local_path(engine_dir.join("dist").join("server.js"));
         if bundled_server.is_file() {
-            let bundled_node = if cfg!(windows) {
+            let bundled_node = normalize_local_path(if cfg!(windows) {
                 engine_dir.join("bin").join("node.exe")
             } else {
                 engine_dir.join("bin").join("node")
-            };
+            });
             let (node_bin, source_label) = if bundled_node.is_file() {
                 (bundled_node, "bundled-node-22".to_string())
             } else {
@@ -1042,29 +1149,52 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
                 .env("PRISM_PORT", ENGINE_PORT.to_string())
                 .env("PORT", ENGINE_PORT.to_string())
                 .env("PRISM_ENGINE_TOKEN", auth_token)
+                .env("PRISM_ENGINE_AUTOSTART", "1")
                 .env("PRISM_PARENT_PID", std::process::id().to_string())
                 .env("PRISM_DEMO_REPO_DIR", &demo_repo_dir)
                 .env("NODE_NO_WARNINGS", "1")
                 .stdin(Stdio::null());
             configure_background_command(&mut cmd);
             attach_engine_stdio(&mut cmd);
+            append_engine_log_line(&format!(
+                "Spawning engine ({}) bin={} entry={} cwd={}",
+                source_label,
+                node_bin.display(),
+                bundled_server.display(),
+                engine_dir.display()
+            ));
 
             match cmd.spawn() {
-                Ok(child) => return Some((child, source_label)),
+                Ok(child) => {
+                    append_engine_log_line(&format!(
+                        "Spawned engine PID={} ({})",
+                        child.id(),
+                        source_label
+                    ));
+                    return Some((child, source_label));
+                }
                 Err(err) => {
-                    eprintln!(
-                        "[PrismReview] Failed to spawn bundled engine ({}): {}",
+                    let msg = format!(
+                        "Failed to spawn bundled engine ({}): {}",
                         node_bin.display(),
                         err
                     );
+                    append_engine_log_line(&msg);
+                    eprintln!("[PrismReview] {}", msg);
                 }
             }
+        } else {
+            append_engine_log_line(&format!(
+                "Bundled server not found at {} (resource_dir={})",
+                bundled_server.display(),
+                res_dir.display()
+            ));
         }
     }
 
     // 2. Dev fallback: locate monorepo workspace root
     let workspace_root = find_workspace_root(resource_dir)?;
-    let dist_server = workspace_root.join("packages/engine/dist/server.js");
+    let dist_server = normalize_local_path(workspace_root.join("packages/engine/dist/server.js"));
 
     if dist_server.is_file() {
         let node_bin = resolve_executable("node", &enriched_path);
@@ -1075,15 +1205,24 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
             .env("PRISM_PORT", ENGINE_PORT.to_string())
             .env("PORT", ENGINE_PORT.to_string())
             .env("PRISM_ENGINE_TOKEN", auth_token)
+            .env("PRISM_ENGINE_AUTOSTART", "1")
             .env("PRISM_PARENT_PID", std::process::id().to_string())
             .env("NODE_NO_WARNINGS", "1")
             .stdin(Stdio::null());
         configure_background_command(&mut cmd);
         attach_engine_stdio(&mut cmd);
+        append_engine_log_line(&format!(
+            "Spawning workspace engine bin={} entry={} cwd={}",
+            node_bin.display(),
+            dist_server.display(),
+            workspace_root.display()
+        ));
         match cmd.spawn() {
             Ok(child) => return Some((child, "workspace-node".to_string())),
             Err(err) => {
-                eprintln!("[PrismReview] Failed to spawn node engine server: {}", err);
+                let msg = format!("Failed to spawn node engine server: {}", err);
+                append_engine_log_line(&msg);
+                eprintln!("[PrismReview] {}", msg);
             }
         }
     }
@@ -1097,6 +1236,7 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
         .env("PRISM_PORT", ENGINE_PORT.to_string())
         .env("PORT", ENGINE_PORT.to_string())
         .env("PRISM_ENGINE_TOKEN", auth_token)
+        .env("PRISM_ENGINE_AUTOSTART", "1")
         .env("PRISM_PARENT_PID", std::process::id().to_string())
         .stdin(Stdio::null());
     configure_background_command(&mut cmd);
@@ -1104,7 +1244,9 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
     match cmd.spawn() {
         Ok(child) => Some((child, "workspace-pnpm".to_string())),
         Err(err) => {
-            eprintln!("[PrismReview] Failed to spawn pnpm engine server: {}", err);
+            let msg = format!("Failed to spawn pnpm engine server: {}", err);
+            append_engine_log_line(&msg);
+            eprintln!("[PrismReview] {}", msg);
             None
         }
     }
@@ -1122,8 +1264,8 @@ fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
     clear_engine_pid();
 }
 
-/// Remove the OS 1px window border on Windows 11 while preserving native rounded corners & drop shadow.
-/// macOS & Linux already achieve zero platform border via `decorations: false` + `transparent: true`.
+/// Enforce true frameless zero-border window styling across Windows 10/11 and Linux.
+/// macOS achieves zero platform border via `decorations: false` + `transparent: true` + `shadow: false`.
 #[cfg(target_os = "windows")]
 fn apply_borderless_window_style(app: &tauri::App) {
     use std::ffi::c_void;
@@ -1138,16 +1280,27 @@ fn apply_borderless_window_style(app: &tauri::App) {
         ) -> i32;
     }
 
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWCP_ROUND: u32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_shadow(true);
+        // Keep decorations & OS shadow disabled on transparent WebView2 so neither Windows 10
+        // nor Windows 11 renders a native titlebar or 1px DWM white top-frame line.
+        let _ = window.set_decorations(false);
+        let _ = window.set_shadow(false);
         if let Ok(hwnd) = window.hwnd() {
             let raw_hwnd = hwnd.0 as isize;
             unsafe {
+                let dark_mode: u32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    raw_hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dark_mode as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
                 let corner = DWMWCP_ROUND;
                 let _ = DwmSetWindowAttribute(
                     raw_hwnd,
@@ -1167,7 +1320,15 @@ fn apply_borderless_window_style(app: &tauri::App) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn apply_borderless_window_style(app: &tauri::App) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_decorations(false);
+        let _ = window.set_shadow(false);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn apply_borderless_window_style(_app: &tauri::App) {}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

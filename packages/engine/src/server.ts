@@ -747,6 +747,50 @@ export function createPrismServer(
         return;
       }
 
+      // ── GET /api/app/latest-release (private-repo fallback via authenticated gh CLI) ──
+      if (!isCompanion && method === 'GET' && pathname === '/api/app/latest-release') {
+        try {
+          const { stdout } = await execFileAsync(
+            'gh',
+            ['api', 'repos/nguyentung164/prism-review/releases/latest'],
+            {
+              timeout: 8_000,
+              maxBuffer: 2 * 1024 * 1024,
+              env: process.env,
+              windowsHide: true
+            }
+          );
+          const parsed = JSON.parse(stdout || '{}') as {
+            tag_name?: string;
+            html_url?: string;
+            body?: string;
+            published_at?: string;
+            name?: string;
+          };
+          const tagName = String(parsed.tag_name ?? '').trim();
+          const version = tagName.replace(/^v/i, '');
+          await replyJson(200, {
+            ok: Boolean(version),
+            tagName,
+            version,
+            name: parsed.name ?? tagName,
+            htmlUrl:
+              parsed.html_url || 'https://github.com/nguyentung164/prism-review/releases',
+            notes: typeof parsed.body === 'string' ? parsed.body : undefined,
+            publishedAt: parsed.published_at ?? undefined,
+            source: 'gh-cli'
+          });
+        } catch (err) {
+          await replyJson(200, {
+            ok: false,
+            reason: err instanceof Error ? err.message : String(err),
+            htmlUrl: 'https://github.com/nguyentung164/prism-review/releases',
+            source: 'gh-cli'
+          });
+        }
+        return;
+      }
+
       // ── Remote Companion Bridge Admin Routes (Desktop loopback ONLY) ───
       if (!isCompanion && pathname.startsWith('/api/companion')) {
         if (method === 'GET' && pathname === '/api/companion/stream') {
@@ -3435,23 +3479,53 @@ export async function startServer(
   };
 }
 
-// Start server automatically when executed directly (resolve symlinks so macOS /var -> /private/var matches)
-const isDirectExecution = (() => {
+export function stripWindowsVerbatimPrefix(filePath: string): string {
+  if (filePath.startsWith('\\\\?\\UNC\\')) {
+    return `\\\\${filePath.slice('\\\\?\\UNC\\'.length)}`;
+  }
+  if (filePath.startsWith('\\\\?\\') || filePath.startsWith('\\\\.\\')) {
+    return filePath.slice(4);
+  }
+  return filePath;
+}
+
+export function isDirectServerExecution(
+  argv1: string | undefined,
+  moduleUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (env.PRISM_ENGINE_AUTOSTART === '1') {
+    return true;
+  }
   try {
-    if (!process.argv[1]) return false;
-    const resolveReal = (p: string): string => {
-      const abs = path.resolve(p);
+    if (!argv1) return false;
+    const isWin = platform === 'win32';
+    const normalizeForCompare = (rawPath: string): string => {
+      const cleaned = isWin ? stripWindowsVerbatimPrefix(rawPath) : rawPath;
+      const abs = isWin ? path.win32.resolve(cleaned) : path.resolve(cleaned);
+      let resolved = abs;
       try {
-        return fsSync.realpathSync(abs);
+        resolved = fsSync.realpathSync(abs);
       } catch {
-        return abs;
+        resolved = abs;
       }
+      const finalPath = isWin ? stripWindowsVerbatimPrefix(resolved) : resolved;
+      return isWin ? finalPath.toLowerCase() : finalPath;
     };
-    return resolveReal(process.argv[1]) === resolveReal(fileURLToPath(import.meta.url));
+    const modulePath = moduleUrl.startsWith('file://')
+      ? isWin && process.platform !== 'win32'
+        ? decodeURIComponent(new URL(moduleUrl).pathname).replace(/^\/([A-Za-z]:)/, '$1').replace(/\//g, '\\')
+        : fileURLToPath(moduleUrl)
+      : moduleUrl;
+    return normalizeForCompare(argv1) === normalizeForCompare(modulePath);
   } catch {
     return false;
   }
-})();
+}
+
+// Start server automatically when executed directly (handles macOS /var -> /private/var, Windows \\?\ verbatim paths, and Linux AppImage FUSE mounts)
+const isDirectExecution = isDirectServerExecution(process.argv[1], import.meta.url, process.env);
 
 if (isDirectExecution) {
   startServer()

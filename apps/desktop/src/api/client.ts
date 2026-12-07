@@ -156,8 +156,29 @@ export interface DesktopDiagnosticsReport {
   engineUrl: string;
   engineReachable: boolean;
   engineSource: string;
+  engineChildState?: string;
   logPath: string;
   logTail: string;
+}
+
+export interface LatestReleaseInfo {
+  ok: boolean;
+  tagName?: string;
+  version?: string;
+  name?: string;
+  htmlUrl?: string;
+  notes?: string;
+  publishedAt?: string;
+  reason?: string;
+  source?: string;
+}
+
+export async function getLatestReleaseFromEngine(): Promise<LatestReleaseInfo | null> {
+  try {
+    return await request<LatestReleaseInfo>('/api/app/latest-release');
+  } catch {
+    return null;
+  }
 }
 
 export async function getDesktopDiagnosticsReport(): Promise<DesktopDiagnosticsReport | null> {

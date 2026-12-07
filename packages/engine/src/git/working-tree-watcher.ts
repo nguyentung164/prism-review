@@ -112,6 +112,7 @@ async function safeGitExec(
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: GIT_MAX_BUFFER,
       env: process.env,
+      windowsHide: true,
     });
     return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
   } catch (err: unknown) {

@@ -336,9 +336,21 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
       activeRun?.pr.source === 'working-tree' || activeRun?.pr.headRef === 'WORKING_TREE';
     const canToggleLiveWatch = isWorkingTreeRun || liveWatchActive;
 
+    const handleWindowMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+      if (!inTauri || e.button !== 0 || e.detail >= 2) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a, input, select, textarea, [role="button"], [role="menuitem"], [role="tab"]')) {
+        return;
+      }
+      void import('@tauri-apps/api/window')
+        .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
+        .catch(() => {});
+    };
+
     return (
       <header
         data-tauri-drag-region
+        onMouseDown={handleWindowMouseDown}
         onDoubleClick={(e) => {
           if (!inTauri) return;
           const target = e.target as HTMLElement | null;
@@ -1439,7 +1451,32 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 title={windowMaximized ? 'Khôi phục' : 'Phóng to'}
                 className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <Square className="h-3 w-3" />
+                {windowMaximized ? (
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 12 12"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <rect
+                      x="2"
+                      y="3.75"
+                      width="6.25"
+                      height="6.25"
+                      rx="1"
+                      stroke="currentColor"
+                      strokeWidth="1.2"
+                    />
+                    <path
+                      d="M4 3.75V2.75C4 2.34 4.34 2 4.75 2H9.25C9.66 2 10 2.34 10 2.75V7.25C10 7.66 9.66 8 9.25 8H8.25"
+                      stroke="currentColor"
+                      strokeWidth="1.2"
+                    />
+                  </svg>
+                ) : (
+                  <Square className="h-3 w-3" />
+                )}
               </button>
               <button
                 type="button"

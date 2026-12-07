@@ -50,7 +50,7 @@ interface ExecResult {
 async function safeExec(
   cmd: string,
   args: string[],
-  opts: { cwd?: string; timeoutMs?: number; maxBuffer?: number } = {},
+  opts: { cwd?: string; timeoutMs?: number; maxBuffer?: number; shell?: boolean } = {},
 ): Promise<ExecResult> {
   try {
     const { stdout, stderr } = await execFile(cmd, args, {
@@ -58,6 +58,8 @@ async function safeExec(
       timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       maxBuffer: opts.maxBuffer ?? 10 * 1024 * 1024,
       env: process.env,
+      windowsHide: true,
+      ...(opts.shell ? { shell: true } : {}),
     });
     return { stdout: stdout ?? '', stderr: stderr ?? '', ok: true };
   } catch (err: unknown) {
@@ -91,7 +93,20 @@ async function detectCliTool(
   versionArgs: string[] = ['--version'],
 ): Promise<CliToolStatus> {
   const binPath = await resolveBinaryPath(cmd);
-  const ver = await safeExec(cmd, versionArgs, { timeoutMs: 5000 });
+  const needsWinShell =
+    process.platform === 'win32' &&
+    Boolean(
+      (binPath && /\.(cmd|bat)$/i.test(binPath)) ||
+        cmd === 'claude' ||
+        cmd === 'codex'
+    );
+  let ver = await safeExec(cmd, versionArgs, {
+    timeoutMs: 5000,
+    shell: needsWinShell,
+  });
+  if (!ver.ok && process.platform === 'win32' && !needsWinShell && binPath) {
+    ver = await safeExec(cmd, versionArgs, { timeoutMs: 5000, shell: true });
+  }
   if (!ver.ok && !binPath) {
     return { installed: false };
   }
@@ -935,6 +950,7 @@ function runGhApiWithStdin(
       cwd: repoPath,
       env: process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     });
 
     let stdout = '';

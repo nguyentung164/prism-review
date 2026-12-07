@@ -1023,7 +1023,7 @@ export const TriageTab: React.FC<TriageTabProps> = ({
       </AnimatePresence>
 
       {/* Horizontal Filter Chips with Gliding Active Pill */}
-      <div className="flex gap-1.5 overflow-x-auto pb-1">
+      <div className="no-scrollbar flex gap-1.5 overflow-x-auto pb-1">
         {filterOptions.map((opt) => {
           const isActive = filter === opt.id;
           return (

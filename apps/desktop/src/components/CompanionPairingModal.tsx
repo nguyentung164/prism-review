@@ -131,6 +131,7 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -254,7 +255,12 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="prism-modal animate-fade-slide-up flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl shadow-2xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="companion-pairing-modal-title"
+        className="prism-modal animate-fade-slide-up flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl shadow-2xl"
+      >
         {/* Header */}
         <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
@@ -262,7 +268,10 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
               <Smartphone className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              <h2
+                id="companion-pairing-modal-title"
+                className="text-sm font-semibold text-[var(--text-primary)]"
+              >
                 PrismReview Companion (iOS · iPadOS · Android)
               </h2>
               <p className="text-[11px] text-[var(--text-muted)]">

@@ -430,6 +430,16 @@ body,
   transition: background-color 220ms ease, color 220ms ease;
 }
 
+/* Native mobile horizontal strip without visible scrollbar */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Honor iOS / OS Reduce Motion accessibility preference */
 @media (prefers-reduced-motion: reduce) {
   .dock-anim-check .dock-check-path,

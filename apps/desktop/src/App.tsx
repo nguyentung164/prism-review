@@ -4392,6 +4392,7 @@ export const App: React.FC = () => {
         setCommandState((prev) => {
           if (prev.open) return { ...prev, open: false };
           setShortcutsHelpOpen(false);
+          setCompanionPairingOpen(false);
           setAiBudgetOpen(false);
           setCrossExamOpen(false);
           setPrHealerOpen(false);
@@ -4412,6 +4413,7 @@ export const App: React.FC = () => {
         setCommandState((prev) => {
           if (prev.open && prev.mode === 'diff') return { ...prev, open: false };
           setShortcutsHelpOpen(false);
+          setCompanionPairingOpen(false);
           setAiBudgetOpen(false);
           setCrossExamOpen(false);
           setPrHealerOpen(false);
@@ -4430,6 +4432,7 @@ export const App: React.FC = () => {
         if (e.defaultPrevented) return;
         let handled = true;
         if (tourBlocking) handleCloseTour(false);
+        else if (companionPairingOpen) setCompanionPairingOpen(false);
         else if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
         else if (teamMemoryOpen) setTeamMemoryOpen(false);
         else if (crossExamOpen) setCrossExamOpen(false);
@@ -4462,6 +4465,7 @@ export const App: React.FC = () => {
 
       const hasFloatingModal =
         showScanOverlay ||
+        companionPairingOpen ||
         commandState.open ||
         ruleStudioOpen ||
         exportModal.open ||
@@ -4615,6 +4619,7 @@ export const App: React.FC = () => {
     briefingOpen,
     codePeek.open,
     commandState.open,
+    companionPairingOpen,
     crossExamOpen,
     exportModal.open,
     handleChangeTab,

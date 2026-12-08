@@ -3,6 +3,23 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-08
+
+Reliability, analyzer precision, and **Real-Time Git & CLI Commit Watch** release for **PrismReview Desktop** (alongside Mobile Companion concurrency/resync hardening).
+
+### Real-Time Git & CLI Commit Watch
+- **Instant CLI Commit & Branch Detection**: Added watch coverage for `.git/refs/heads/*` (excluding `*.lock`) and `.git/packed-refs` in `@prism/engine` with atomic `git status --porcelain=v2 --branch -uall -z` + `GIT_OPTIONAL_LOCKS=0`, reducing idle background CPU by ~20× while preventing `.git/index.lock` contention during CLI `git commit`.
+- **Live Launchpad Sync (Zero GitHub Spam)**: Launchpad automatically updates Working Tree status, checked-out branch, and local branch stats via SSE and window-focus refreshes (`localOnly=1` avoiding redundant `gh pr list` calls).
+- **Cockpit Live Watch & One-Click Update Pill**: Extended Live Watch to local branch reviews (`base..head`), accurately distinguishing plain `git checkout` from real commits on `baseRef`, re-evaluating stale HEAD checks across historical runs of the same repo, and lighting up an actionable TitleBar update pill (`Commit mới / Đã commit · Cập nhật`) for AI-analyzed and GitHub PR runs without burning tokens or overwriting AI findings.
+
+### Desktop Audit Remediation & Security Hardening
+- **Shared Merge Readiness Gate & Cross-Module Seam Fixes**: Introduced single-source `evaluateMergeReadiness` in `@prism/shared`, enforced Tauri `port-conflict` WebView/Tray blocks, propagated HTTP `409 Conflict` on safe-undo collisions, and hardened local Engine auth/CORS/symlink boundaries.
+- **Analyzer & AI Engine Precision**: Hardened `CrossExam` with comment-preserving line stripping before mitigation checks, improved `ng-rxjs-subscribe-leak` multi-line `.pipe(...)` / `ngOnDestroy` precision, refined `[innerHTML]` JSON-LD handling and custom regex safety, and added `authHeaders` support plus fixes across API Runner, Verification Studio, PR Healer, Autopilot, and Team Memory.
+- **Cross-Exam AI UX Clarity**: Clarified `confidenceAfter` in `CrossExamModal` and `DiffWorkspace` as **Khả năng là lỗi thật** (`100% → 3% · Rất có thể báo sai`) with an explanatory tooltip so dismissed false positives are never misread as low judge confidence.
+
+### Mobile Companion Hardening
+- Added concurrency sequence guards, one-time QR payload consumption, revoked profile recovery, per-run walkthrough progress persistence, and SSE reconnect resync.
+
 ## [0.1.1] - 2026-12-07
 
 Cross-platform stability release for **macOS, Windows & Linux**, shipping Verification Engine v2, Mobile Companion v2 with Apple-grade PrismMotion, and zero-border frameless windows.

@@ -3,6 +3,14 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-08
+
+Cross-platform Windows/Linux compiler performance and CI reliability release.
+
+### Compiler Check Performance & Cross-Platform Reliability
+- **Virtual FS Overlay Git-Tree Lookup (`compiler-check.ts`)**: Switched `createVirtualTsProgram` to SHA-keyed `git ls-tree -r --name-only` indexing (`-c core.quotepath=false`) and case-insensitive lookup on Windows/macOS (`ts.sys.useCaseSensitiveFileNames`), eliminating hundreds of redundant `git show` subprocess spawns during TypeScript module resolution probes (`BUG-C06` dropped from >51s timeout on Windows to <1s locally).
+- **Cross-Platform CI Test Fixes**: Fixed `mcp-installer-benchmark.test.ts` cross-OS `platform: 'darwin'` node command expectation on Linux/Windows runners, removed hash-order eviction fragility in `prd-regression.test.ts`, and added an explicit 20s timeout margin on the Git/TypeScript `BUG-C06` compiler regression test.
+
 ## [0.1.3] - 2026-12-08
 
 Mobile Companion (`@prism/companion`) bundle, sync, and 120fps scrolling performance release alongside bundled Desktop Companion PWA updates.

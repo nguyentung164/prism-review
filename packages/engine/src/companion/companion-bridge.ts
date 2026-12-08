@@ -40,7 +40,7 @@ interface ActivePairingInternal {
 
 const MAX_PAIRING_ATTEMPTS = 5;
 const DEFAULT_PAIRING_TTL_SECS = 300;
-const ENGINE_VERSION = '0.1.3';
+const ENGINE_VERSION = '0.1.4';
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',

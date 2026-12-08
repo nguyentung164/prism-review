@@ -80,8 +80,14 @@ export interface VerificationStudioModalProps {
   }) => void;
 }
 
-type VerificationRunWithFallback = PrRuntimeVerificationRun & { fallbackReason?: string };
-type VisualReportWithFallback = VisualRegressionReport & { fallbackReason?: string };
+type VerificationRunWithFallback = PrRuntimeVerificationRun & {
+  fallbackReason?: string;
+  unreachable?: boolean;
+};
+type VisualReportWithFallback = VisualRegressionReport & {
+  fallbackReason?: string;
+  unreachable?: boolean;
+};
 
 interface AppliedPatchHistoryEntry {
   proposal: SelfHealingProposal;
@@ -740,7 +746,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   }, [open, runId, theme, visualCacheKey]);
 
   const handleRunVisualRegression = useCallback(
-    async (overrideTheme?: 'dark' | 'light') => {
+    async (overrideTheme?: 'dark' | 'light', opts?: { forceSandbox?: boolean }) => {
       if (!runId) return;
       const originRunId = runId;
       const targetTheme = overrideTheme ?? visualTheme;
@@ -750,8 +756,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       try {
         const detectedRoutes = testPlan?.detectedRoutes.map((r) => r.path).filter(Boolean);
         const report = (await apiClient.runVisualRegression(originRunId, {
-          baseUrl: visualBaseUrl.trim() || undefined,
-          headUrl: visualHeadUrl.trim() || undefined,
+          baseUrl: opts?.forceSandbox ? undefined : visualBaseUrl.trim() || undefined,
+          headUrl: opts?.forceSandbox ? undefined : visualHeadUrl.trim() || undefined,
           routes: detectedRoutes && detectedRoutes.length > 0 ? detectedRoutes : undefined,
           theme: targetTheme
         })) as VisualReportWithFallback;
@@ -832,7 +838,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     [runId, visualTheme, visualCacheKey, handleRunVisualRegression]
   );
 
-  const handleRunE2e = async (testCaseIds?: string[]) => {
+  const handleRunE2e = async (testCaseIds?: string[], opts?: { forceSandbox?: boolean }) => {
     if (!runId || runningE2e) return;
     const originRunId = runId;
     const reqSeq = ++e2eReqSeqRef.current;
@@ -843,9 +849,11 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     setShowFullSpec(false);
     try {
       const normalizedUrl = normalizeDisplayLiveUrl(devServerUrl);
-      const requestBaseUrl = devServerUrl.trim()
-        ? (normalizedUrl.normalized ?? devServerUrl.trim())
-        : undefined;
+      const requestBaseUrl = opts?.forceSandbox
+        ? undefined
+        : devServerUrl.trim()
+          ? (normalizedUrl.normalized ?? devServerUrl.trim())
+          : undefined;
       const result = (await apiClient.runRuntimeVerification(originRunId, {
         baseUrl: requestBaseUrl,
         enableSelfHealing,
@@ -857,22 +865,27 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       })) as VerificationRunWithFallback;
 
       if (activeRunIdRef.current !== originRunId || e2eReqSeqRef.current !== reqSeq) {
-        if (result.status !== 'error' && !result.error && !isSingleRun) {
+        if (result.status !== 'error' && !result.error && !result.unreachable && !isSingleRun) {
           setBoundedCache(verificationCacheRef.current, originRunId, result);
         }
         return;
       }
 
-      // S1-C6-01: Never treat status === 'error' as green Pass 0/N and never cache broken runs
-      if (result.status === 'error' || Boolean(result.error)) {
+      // S1-C6-01 & Q-05: Never treat status === 'error' or unreachable Live URL as green Pass
+      if (result.status === 'error' || Boolean(result.error) || Boolean(result.unreachable)) {
         const errMsg =
-          result.error ?? 'Không thể khởi chạy trình duyệt Chromium để chạy xác minh E2E.';
+          result.error ??
+          (result.unreachable
+            ? `Không kết nối được Live URL (${requestBaseUrl ?? devServerUrl}). Kiểm tra dev server hoặc chạy PR Sandbox.`
+            : 'Không thể khởi chạy trình duyệt Chromium để chạy xác minh E2E.');
         verificationCacheRef.current.delete(originRunId);
         setVerification(result);
         setE2eError(errMsg);
         onNotify?.({
           kind: 'error',
-          title: 'Chạy Chromium E2E thất bại',
+          title: result.unreachable
+            ? 'Không thể kết nối Live URL'
+            : 'Chạy Chromium E2E thất bại',
           description: errMsg
         });
         return;
@@ -908,7 +921,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
           results: mergedResults,
           totals: mergedTotals,
           status:
-            mergedTotals.failed > 0
+            result.status === 'failed' || mergedTotals.failed > 0
               ? 'failed'
               : mergedTotals.healed > 0
                 ? 'healed'
@@ -928,14 +941,22 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
 
       const modeLabel =
         finalVerification.browserInfo.mode === 'chromium-live' ? 'Live Server' : 'PR Sandbox';
+      const isFailedOrUnreachable =
+        result.status === 'failed' ||
+        result.totals.failed > 0 ||
+        Boolean(result.fallbackReason);
       onNotify?.({
-        kind: result.totals.failed > 0 ? 'error' : 'success',
+        kind: isFailedOrUnreachable ? 'error' : 'success',
         title:
-          result.totals.failed > 0
-            ? `Chromium E2E: ${result.totals.failed}/${result.totals.total} kịch bản lỗi`
-            : result.totals.healed > 0
-              ? `Chromium E2E Xanh · Autify tự chữa ${result.totals.healed} kịch bản`
-              : `Chromium E2E Pass ${result.totals.passed}/${result.totals.total}`,
+          result.status === 'failed' && result.totals.failed === 0
+            ? 'Không thể kết nối Live URL để chạy E2E'
+            : result.fallbackReason && result.totals.failed === 0
+              ? 'Live URL không truy cập được (đã fallback Sandbox)'
+              : result.totals.failed > 0
+                ? `Chromium E2E: ${result.totals.failed}/${result.totals.total} kịch bản lỗi`
+                : result.totals.healed > 0
+                  ? `Chromium E2E Xanh · Autify tự chữa ${result.totals.healed} kịch bản`
+                  : `Chromium E2E Pass ${result.totals.passed}/${result.totals.total}`,
         description: result.fallbackReason
           ? `${result.fallbackReason} · ${formatDuration(result.durationMs)}`
           : `${modeLabel} · ${formatDuration(result.durationMs)}`
@@ -1238,7 +1259,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const activeMcpSnippet = useMemo(() => {
     if (!mcpConfig) return { filename: '', content: '' };
     if (mcpClientTab === 'claude') {
-      return { filename: '.mcp.json (Claude Code)', content: mcpConfig.claudeCodeJson };
+      return { filename: '~/.claude.json (Claude Code)', content: mcpConfig.claudeCodeJson };
     }
     if (mcpClientTab === 'cursor') {
       return { filename: '.cursor/mcp.json (Cursor)', content: mcpConfig.cursorJson };
@@ -1314,7 +1335,16 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const liveUrlPreview = normalizeDisplayLiveUrl(devServerUrl);
   const defaultPlaceholderUrl = testPlan?.baseUrl ?? 'http://localhost:4200';
   const verificationHasError = Boolean(
-    verification && (verification.status === 'error' || Boolean(verification.error))
+    verification &&
+      (verification.status === 'error' ||
+        Boolean(verification.error) ||
+        Boolean(verification.unreachable))
+  );
+  const verificationLiveUnreachable = Boolean(
+    verification?.unreachable ||
+      (Boolean(devServerUrl.trim()) &&
+        Boolean(e2eError) &&
+        /live url|econnrefused|timeout|không kết nối|unreachable/i.test(e2eError ?? ''))
   );
   const isLiveE2eScreenshot = verification?.browserInfo.mode === 'chromium-live';
 
@@ -1371,7 +1401,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               onClick={() => setActiveTab('mcp')}
               icon={<Cpu className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />}
               label="MCP Server · Vòng lặp AI"
-              badgeText={`${mcpConfig?.tools.length ?? 7} tools`}
+              badgeText={`${mcpConfig?.tools.length ?? 9} tools`}
               badgeClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
             />
           </div>
@@ -1388,7 +1418,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
             >
               <span className="h-1.5 w-1.5 rounded-full bg-current" />
               {verificationHasError
-                ? 'Chromium Lỗi'
+                ? verification?.unreachable
+                  ? 'Live URL Lỗi'
+                  : 'Chromium Lỗi'
                 : verification.browserInfo.mode === 'chromium-live'
                   ? 'Live Server'
                   : 'PR Sandbox'}
@@ -1495,7 +1527,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               onClick={() => setActiveTab('mcp')}
               icon={<Cpu className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />}
               label="MCP Server · Vòng lặp AI"
-              badgeText={`${mcpConfig?.tools.length ?? 7} tools`}
+              badgeText={`${mcpConfig?.tools.length ?? 9} tools`}
               badgeClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
             />
           </div>
@@ -1616,19 +1648,31 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         onToggleIncludeBackendApi={setIncludeBackendApi}
                         apiBaseUrl={apiBaseUrl}
                         onChangeApiBaseUrl={setApiBaseUrl}
+                        onRunSandboxFallback={() => void handleRunE2e(undefined, { forceSandbox: true })}
                         onPlanGenerated={(plan) => {
                           setTestPlan(plan);
                           setSelectedTestCaseId(plan.testCases[0]?.id ?? null);
                           if (runId) testPlanCacheRef.current.set(runId, plan);
                         }}
                         onVerificationUpdated={(nextVerification) => {
-                          setVerification(nextVerification as VerificationRunWithFallback);
-                          if (runId) {
-                            setBoundedCache(
-                              verificationCacheRef.current,
-                              runId,
-                              nextVerification as VerificationRunWithFallback
-                            );
+                          const typedNext = nextVerification as VerificationRunWithFallback;
+                          setVerification(typedNext);
+                          const isFailureState =
+                            typedNext.status === 'error' ||
+                            Boolean(typedNext.error) ||
+                            Boolean(typedNext.unreachable);
+                          if (isFailureState) {
+                            if (runId) verificationCacheRef.current.delete(runId);
+                            setE2eError(typedNext.error ?? null);
+                          } else {
+                            if (runId) {
+                              setBoundedCache(
+                                verificationCacheRef.current,
+                                runId,
+                                typedNext
+                              );
+                            }
+                            setE2eError(null);
                           }
                         }}
                         onNotify={onNotify}
@@ -1794,10 +1838,13 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                     </div>
                   </div>
 
-                  {/* Error Banners (including Chromium launch status === 'error') */}
+                  {/* Error Banners (including Chromium launch status === 'error' & Q-05 Live URL unreachable) */}
                   {(planError || e2eError || verificationHasError) && (
-                    <div className="flex items-center justify-between gap-3 rounded-xl bg-rose-500/14 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300">
-                      <div className="flex items-center gap-2">
+                    <div
+                      role="alert"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-rose-500/14 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
                         <AlertTriangle className="h-4 w-4 shrink-0" />
                         <span>
                           {e2eError ??
@@ -1805,52 +1852,65 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                             planError}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (e2eError || verificationHasError) {
-                            void handleRunE2e();
-                          } else if (runId) {
-                            const originRunId = runId;
-                            const seq = ++planReqSeqRef.current;
-                            testPlanCacheRef.current.delete(originRunId);
-                            setPlanError(null);
-                            setLoadingPlan(true);
-                            apiClient
-                              .generateTestPlan(originRunId, { force: true })
-                              .then((plan) => {
-                                testPlanCacheRef.current.set(originRunId, plan);
-                                if (
-                                  activeRunIdRef.current !== originRunId ||
-                                  planReqSeqRef.current !== seq
-                                ) {
-                                  return;
-                                }
-                                setTestPlan(plan);
-                                setSelectedTestCaseId(plan.testCases[0]?.id ?? null);
-                              })
-                              .catch((err) => {
-                                if (
-                                  activeRunIdRef.current !== originRunId ||
-                                  planReqSeqRef.current !== seq
-                                ) {
-                                  return;
-                                }
-                                setPlanError(
-                                  err instanceof Error ? err.message : 'Tải Test Plan thất bại'
-                                );
-                              })
-                              .finally(() => {
-                                if (planReqSeqRef.current === seq) {
-                                  setLoadingPlan(false);
-                                }
-                              });
-                          }
-                        }}
-                        className="shrink-0 rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/28"
-                      >
-                        Thử lại
-                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {(verificationLiveUnreachable ||
+                          ((e2eError || verificationHasError) && Boolean(devServerUrl.trim()))) && (
+                          <button
+                            type="button"
+                            disabled={runningE2e}
+                            onClick={() => void handleRunE2e(undefined, { forceSandbox: true })}
+                            className="shrink-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-sky-700 shadow-xs transition-colors hover:bg-[var(--bg-surface-2)] disabled:opacity-50 dark:text-sky-300"
+                          >
+                            Chạy PR Sandbox
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (e2eError || verificationHasError) {
+                              void handleRunE2e();
+                            } else if (runId) {
+                              const originRunId = runId;
+                              const seq = ++planReqSeqRef.current;
+                              testPlanCacheRef.current.delete(originRunId);
+                              setPlanError(null);
+                              setLoadingPlan(true);
+                              apiClient
+                                .generateTestPlan(originRunId, { force: true })
+                                .then((plan) => {
+                                  testPlanCacheRef.current.set(originRunId, plan);
+                                  if (
+                                    activeRunIdRef.current !== originRunId ||
+                                    planReqSeqRef.current !== seq
+                                  ) {
+                                    return;
+                                  }
+                                  setTestPlan(plan);
+                                  setSelectedTestCaseId(plan.testCases[0]?.id ?? null);
+                                })
+                                .catch((err) => {
+                                  if (
+                                    activeRunIdRef.current !== originRunId ||
+                                    planReqSeqRef.current !== seq
+                                  ) {
+                                    return;
+                                  }
+                                  setPlanError(
+                                    err instanceof Error ? err.message : 'Tải Test Plan thất bại'
+                                  );
+                                })
+                                .finally(() => {
+                                  if (planReqSeqRef.current === seq) {
+                                    setLoadingPlan(false);
+                                  }
+                                });
+                            }
+                          }}
+                          className="shrink-0 rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/28"
+                        >
+                          Thử lại
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -3027,18 +3087,35 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                   </div>
 
                   {visualError && (
-                    <div className="flex items-center justify-between gap-2 rounded-xl bg-rose-500/14 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
-                      <div className="flex items-center gap-2">
+                    <div
+                      role="alert"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-500/14 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
                         <AlertTriangle className="h-4 w-4 shrink-0" />
                         <span>{visualError}</span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleRunVisualRegression()}
-                        className="rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/28"
-                      >
-                        Chụp lại
-                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {(visualBaseUrl.trim() || visualHeadUrl.trim()) && (
+                          <button
+                            type="button"
+                            disabled={loadingVisual}
+                            onClick={() =>
+                              void handleRunVisualRegression(undefined, { forceSandbox: true })
+                            }
+                            className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-sky-700 shadow-xs transition-colors hover:bg-[var(--bg-surface-2)] disabled:opacity-50 dark:text-sky-300"
+                          >
+                            Chạy PR Sandbox
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleRunVisualRegression()}
+                          className="rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/28"
+                        >
+                          Chụp lại
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -3231,10 +3308,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               </div>
                             </div>
 
-                            {/* Accessible Range Control + Quick Snap Pills */}
+                            {/* Accessible Range Control + Quick Snap Pills (0% = 100% Sau PR, 100% = 100% Trước PR) */}
                             <div className="flex flex-wrap items-center gap-3 rounded-xl bg-[var(--bg-surface-2)]/65 px-3 py-1.5">
                               <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                                Trước PR
+                                Sau PR
                               </span>
                               <input
                                 ref={sliderRangeRef}
@@ -3248,28 +3325,35 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                                   applySliderDomPosition(next);
                                   setSliderPos(next);
                                 }}
-                                aria-label="Thanh kéo so sánh Trước PR và Sau PR"
+                                aria-label="Thanh kéo so sánh Sau PR (0%) và Trước PR (100%)"
                                 className="h-1.5 flex-1 cursor-pointer accent-violet-600 dark:accent-violet-400"
                               />
                               <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                                Sau PR
+                                Trước PR
                               </span>
                               <div className="flex items-center gap-1 pl-1">
-                                {[0, 50, 100].map((preset) => (
+                                {(
+                                  [
+                                    { value: 0, label: '0% · Sau', title: 'Hiển thị 100% Sau PR' },
+                                    { value: 50, label: '50%', title: 'Chia đôi 50/50 Trước & Sau PR' },
+                                    { value: 100, label: '100% · Trước', title: 'Hiển thị 100% Trước PR' }
+                                  ] as const
+                                ).map((preset) => (
                                   <button
-                                    key={preset}
+                                    key={preset.value}
                                     type="button"
+                                    title={preset.title}
                                     onClick={() => {
-                                      applySliderDomPosition(preset);
-                                      setSliderPos(preset);
+                                      applySliderDomPosition(preset.value);
+                                      setSliderPos(preset.value);
                                     }}
                                     className={`rounded-lg px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
-                                      Math.round(sliderPos) === preset
+                                      Math.round(sliderPos) === preset.value
                                         ? 'bg-violet-500/18 text-violet-700 dark:text-violet-300'
                                         : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                                     }`}
                                   >
-                                    {preset}%
+                                    {preset.label}
                                   </button>
                                 ))}
                               </div>
@@ -3559,7 +3643,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                             <McpClientBtn
                               active={mcpClientTab === 'claude'}
                               onClick={() => setMcpClientTab('claude')}
-                              label="Claude Code (.mcp.json)"
+                              label="Claude Code (~/.claude.json)"
                             />
                             <McpClientBtn
                               active={mcpClientTab === 'cursor'}
@@ -3606,7 +3690,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         </pre>
                       </div>
 
-                      {/* 2-Column Grid of All 7 MCP Tools */}
+                      {/* 2-Column Grid of All 9 MCP Tools */}
                       <div className="flex shrink-0 flex-col gap-2.5">
                         <div className="flex items-center justify-between">
                           <h3 className="text-xs font-semibold text-[var(--text-primary)]">

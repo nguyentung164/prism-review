@@ -229,7 +229,7 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
   };
 
   const handleSaveClick = () => {
-    if (!profile || saving || learning || selectedCount === 0) return;
+    if (!profile || saving || learning) return;
     void onSaveSelected(Array.from(selectedPatternIds), Array.from(selectedBoundaryIds));
   };
 
@@ -426,6 +426,14 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
                   <span className="text-[var(--text-muted)]">globs: </span>
                   {pattern.suggestedRule.globs.join(', ')}
                 </div>
+
+                {pattern.suggestedRule.excludeGlobs &&
+                  pattern.suggestedRule.excludeGlobs.length > 0 && (
+                    <div className="text-amber-700 dark:text-amber-300">
+                      <span className="text-[var(--text-muted)]">excludeGlobs: </span>
+                      {pattern.suggestedRule.excludeGlobs.join(', ')}
+                    </div>
+                  )}
 
                 {pattern.suggestedRule.pattern && (
                   <div className="overflow-x-auto rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-violet-700 dark:text-violet-300">
@@ -925,7 +933,7 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
             <button
               type="button"
               onClick={handleSaveClick}
-              disabled={!profile || saving || learning || selectedCount === 0}
+              disabled={!profile || saving || learning}
               className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
             >
               {saving ? (
@@ -936,7 +944,11 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
               ) : (
                 <>
                   <Save className="h-3.5 w-3.5" />
-                  <span>Lưu các Rule &amp; Biên giới đã chọn vào .review-rules/</span>
+                  <span>
+                    {selectedCount === 0
+                      ? 'Lưu (Gỡ toàn bộ Rule & Biên giới đã chọn)'
+                      : 'Lưu các Rule & Biên giới đã chọn vào .review-rules/'}
+                  </span>
                 </>
               )}
             </button>

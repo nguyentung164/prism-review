@@ -148,7 +148,8 @@ const PURE_BOOLEAN_FLAGS = new Set([
   'unstaged',
   'fix-prompt',
   'force',
-  'skill'
+  'skill',
+  'json'
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -159,7 +160,12 @@ const VALUE_FLAGS = new Set([
   'provider',
   'claude-model',
   'codex-model',
-  'lang'
+  'lang',
+  'verify-url',
+  'api-url',
+  'prd',
+  'prd-file',
+  'fail-on'
 ]);
 
 const QUICK_OPEN_FLAGS = new Set([
@@ -174,7 +180,67 @@ const QUICK_OPEN_FLAGS = new Set([
 
 const WORKING_TREE_MODES = new Set<WorkingTreeMode>(['all', 'staged', 'unstaged']);
 
-const KNOWN_COMMANDS = new Set(['serve', 'mcp', 'dna', 'review', 'demo', 'open', 'install-cli']);
+const KNOWN_COMMANDS = new Set([
+  'serve',
+  'mcp',
+  'dna',
+  'review',
+  'demo',
+  'open',
+  'install-cli',
+  'install-mcp',
+  'benchmark',
+  'ci'
+]);
+
+function matchesSpecGlob(filePath: string, glob: string): boolean {
+  const normFile = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const normGlob = glob.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!normGlob) return true;
+  if (!normGlob.includes('*') && !normGlob.includes('?')) {
+    return (
+      normFile === normGlob ||
+      normFile.endsWith(`/${normGlob}`) ||
+      normFile.includes(normGlob)
+    );
+  }
+
+  let regexStr = '^';
+  let i = 0;
+  while (i < normGlob.length) {
+    const ch = normGlob[i];
+    if (ch === '*') {
+      if (normGlob[i + 1] === '*') {
+        if (normGlob[i + 2] === '/') {
+          regexStr += '(?:.*/)?';
+          i += 3;
+          continue;
+        }
+        regexStr += '.*';
+        i += 2;
+        continue;
+      }
+      regexStr += '[^/]*';
+      i += 1;
+      continue;
+    }
+    if (ch === '?') {
+      regexStr += '[^/]';
+      i += 1;
+      continue;
+    }
+    regexStr += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    i += 1;
+  }
+  regexStr += '$';
+  const re = new RegExp(regexStr, 'i');
+  if (re.test(normFile)) return true;
+  if (!normGlob.includes('/')) {
+    const base = path.posix.basename(normFile);
+    return re.test(base);
+  }
+  return false;
+}
 
 function parseFlags(args: string[]): {
   positionals: string[];
@@ -331,17 +397,39 @@ async function waitForEngine(engineUrl: string, timeoutMs = 5000): Promise<boole
   return false;
 }
 
-async function postLaunchTarget(engineUrl: string, target: LaunchTarget): Promise<boolean> {
+async function postLaunchTarget(
+  engineUrl: string,
+  target: LaunchTarget
+): Promise<{ ok: boolean; status?: number; error?: string }> {
   try {
+    const authToken = process.env.PRISM_ENGINE_TOKEN?.trim();
     const res = await fetch(`${engineUrl}${API_ROUTES.LAUNCH_TARGET}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { 'X-Prism-Token': authToken } : {})
+      },
       body: JSON.stringify(target),
       signal: AbortSignal.timeout(2500)
     });
-    return res.ok;
-  } catch {
-    return false;
+    if (res.ok) {
+      return { ok: true, status: res.status };
+    }
+    let errorMsg: string | undefined;
+    try {
+      const payload = (await res.json()) as { error?: unknown };
+      if (typeof payload?.error === 'string' && payload.error.trim().length > 0) {
+        errorMsg = payload.error.trim();
+      }
+    } catch {
+      // ignore non-JSON body
+    }
+    return { ok: false, status: res.status, error: errorMsg };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err)
+    };
   }
 }
 
@@ -426,10 +514,18 @@ async function handleOpenCommand(
 
   if (engineReachable) {
     const posted = await postLaunchTarget(engineUrl, launchTarget);
-    if (!posted) {
-      console.warn(
-        `[PrismReview] Warning: Engine at ${engineUrl} did not accept ${API_ROUTES.LAUNCH_TARGET}.`
-      );
+    if (!posted.ok) {
+      if (posted.status === 401) {
+        console.error(
+          `[PrismReview] Error: Engine at ${engineUrl} rejected ${API_ROUTES.LAUNCH_TARGET} with HTTP 401 Unauthorized (auth token required). Set PRISM_ENGINE_TOKEN or open the repository directly in PrismReview Desktop.`
+        );
+      } else {
+        console.error(
+          `[PrismReview] Error: Engine at ${engineUrl} rejected ${API_ROUTES.LAUNCH_TARGET}${posted.status ? ` (HTTP ${posted.status})` : ''}${posted.error ? `: ${posted.error}` : ''}.`
+        );
+      }
+      process.exitCode = 1;
+      return;
     }
 
     if (process.platform === 'darwin') {
@@ -706,7 +802,12 @@ async function main(): Promise<void> {
       typeof flags.get('verify-url') === 'string' ? (flags.get('verify-url') as string) : undefined;
     const apiUrl =
       typeof flags.get('api-url') === 'string' ? (flags.get('api-url') as string) : undefined;
-    const prdFile = typeof flags.get('prd') === 'string' ? (flags.get('prd') as string) : undefined;
+    const prdFile =
+      typeof flags.get('prd') === 'string'
+        ? (flags.get('prd') as string)
+        : typeof flags.get('prd-file') === 'string'
+          ? (flags.get('prd-file') as string)
+          : undefined;
     const prdMarkdown =
       prdFile && fs.existsSync(path.resolve(expandHome(prdFile)))
         ? fs.readFileSync(path.resolve(expandHome(prdFile)), 'utf8')
@@ -825,7 +926,7 @@ async function main(): Promise<void> {
         const report = await analyze(run, opts);
         const glob = opts?.specGlob?.trim();
         if (!glob) return report;
-        const filtered = report.proposals.filter((p) => p.specFilePath.includes(glob));
+        const filtered = report.proposals.filter((p) => matchesSpecGlob(p.specFilePath, glob));
         return {
           ...report,
           brokenSelectorsFound: filtered.length,

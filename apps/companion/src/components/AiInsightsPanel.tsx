@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Activity,
@@ -9,6 +9,7 @@ import {
   Copy,
   Layers,
   Loader2,
+  Lock,
   Play,
   RefreshCw,
   Scale,
@@ -19,6 +20,7 @@ import {
 import type {
   AiSlopRadarReport,
   AiSlopSignalKind,
+  CompanionPermissionMode,
   CrossExamReport,
   CrossExamStatus,
   CrossExamVerdict,
@@ -45,6 +47,7 @@ import { triggerHaptic } from '../utils/haptics';
 export interface AiInsightsPanelProps {
   run: ReviewRun;
   client: CompanionApiClient | null;
+  permissionMode?: CompanionPermissionMode;
   onRunUpdated?: (run: ReviewRun) => void;
   onNotify: (kind: 'success' | 'error' | 'info', text: string) => void;
 }
@@ -66,12 +69,16 @@ const DUPLICATE_MATCH_LABEL: Record<DuplicateMatch['matchType'], string> = {
   semantic: 'Trùng ngữ nghĩa'
 };
 
-const PROVIDER_LABEL: Record<CrossExamVerdict['prosecutorProvider'], string> = {
+const PROVIDER_LABEL: Record<
+  CrossExamVerdict['prosecutorProvider'] | CrossExamVerdict['defenseProvider'],
+  string
+> = {
   'claude-cli': 'Claude',
   'codex-cli': 'Codex',
   'ast-100': 'AST',
   'repo-dna': 'Repo DNA',
-  human: 'Reviewer'
+  human: 'Reviewer',
+  deterministic: 'Heuristic'
 };
 
 const STACK_LABEL: Record<DetectedTechStack, string> = {
@@ -106,14 +113,14 @@ function getSlopScoreTone(score: number): {
   barCls: string;
   verdictFallback: string;
 } {
-  if (score >= 60) {
+  if (score >= 55) {
     return {
       pillCls: 'bg-rose-500/16 text-rose-700 dark:text-rose-300',
       barCls: 'bg-rose-500',
       verdictFallback: 'Cảnh báo AI Slop cao'
     };
   }
-  if (score >= 28) {
+  if (score >= 25) {
     return {
       pillCls: 'bg-amber-500/16 text-amber-700 dark:text-amber-300',
       barCls: 'bg-amber-500',
@@ -191,9 +198,11 @@ function getRecommendedActionLabel(action: CrossExamVerdict['recommendedAction']
 export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
   run,
   client,
+  permissionMode = 'full',
   onRunUpdated,
   onNotify
 }) => {
+  const isTriageOnly = permissionMode === 'triage-only';
   const [slopRadar, setSlopRadar] = useState<AiSlopRadarReport | null>(run.slopRadar ?? null);
   const [crossExam, setCrossExam] = useState<CrossExamReport | null>(run.crossExamReport ?? null);
   const [fullStack, setFullStack] = useState<FullStackMonorepoReport | null>(
@@ -206,8 +215,20 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
   const [openCrossExam, setOpenCrossExam] = useState<boolean>(true);
   const [openFullStack, setOpenFullStack] = useState<boolean>(true);
   const [showAllSignals, setShowAllSignals] = useState<boolean>(false);
+  const [showAllDuplicates, setShowAllDuplicates] = useState<boolean>(false);
   const [showAllVerdicts, setShowAllVerdicts] = useState<boolean>(false);
   const [expandedVerdictIds, setExpandedVerdictIds] = useState<Record<string, boolean>>({});
+
+  const mountedRef = useRef(true);
+  const latestRunIdRef = useRef(run.id);
+  latestRunIdRef.current = run.id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Keep synced when parent refreshes `run` (e.g. after cross-exam or SSE update)
   useEffect(() => {
@@ -224,6 +245,7 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
     setCrossExam(run.crossExamReport ?? null);
     setFullStack(run.fullstackReport ?? null);
     setShowAllSignals(false);
+    setShowAllDuplicates(false);
     setShowAllVerdicts(false);
     setExpandedVerdictIds({});
 
@@ -285,13 +307,16 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
   );
 
   const handleRunCrossExam = async () => {
-    if (!client || runningCrossExam) return;
+    if (!client || runningCrossExam || isTriageOnly) return;
+    const targetRunId = run.id;
     triggerHaptic('medium');
     setRunningCrossExam(true);
     try {
-      const res = await client.runCrossExam(run.id);
-      setCrossExam(res.report);
-      setOpenCrossExam(true);
+      const res = await client.runCrossExam(targetRunId);
+      if (mountedRef.current && latestRunIdRef.current === targetRunId) {
+        setCrossExam(res.report);
+        setOpenCrossExam(true);
+      }
       triggerHaptic('success');
       onRunUpdated?.(res.run);
       onNotify(
@@ -305,14 +330,17 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
         err instanceof Error ? err.message : 'Không thể chạy đối chất AI lúc này.'
       );
     } finally {
-      setRunningCrossExam(false);
+      if (mountedRef.current) {
+        setRunningCrossExam(false);
+      }
     }
   };
 
   const slopScore = slopRadar ? Math.round(slopRadar.overallSlopScore) : null;
   const slopTone = slopScore !== null ? getSlopScoreTone(slopScore) : null;
   const visibleSignals = showAllSignals ? sortedSlopSignals : sortedSlopSignals.slice(0, 4);
-  const topDuplicates = (run.duplicates ?? []).slice(0, 4);
+  const allDuplicates = run.duplicates ?? [];
+  const topDuplicates = showAllDuplicates ? allDuplicates : allDuplicates.slice(0, 4);
 
   const slopStatChips = slopRadar
     ? [
@@ -533,6 +561,20 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                         </div>
                       </div>
                     ))}
+                    {allDuplicates.length > 4 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light');
+                          setShowAllDuplicates((v) => !v);
+                        }}
+                        className="w-full rounded-xl bg-[var(--bg-surface-2)]/75 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)]"
+                      >
+                        {showAllDuplicates
+                          ? 'Thu gọn trùng lặp DNA'
+                          : `Xem thêm ${allDuplicates.length - 4} trùng lặp DNA`}
+                      </button>
+                    )}
                   </div>
                 )}
               </>
@@ -596,7 +638,7 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                   type="button"
                   whileTap={TAP_PRESS}
                   transition={SPRING_SNAPPY}
-                  disabled={!client || runningCrossExam}
+                  disabled={!client || runningCrossExam || isTriageOnly}
                   onClick={() => void handleRunCrossExam()}
                   className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 text-xs font-semibold text-white transition-opacity disabled:opacity-50"
                 >
@@ -605,6 +647,11 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                       <Loader2 className="h-4 w-4 animate-spin" />
                       <span>Đang chạy đối chất AI…</span>
                     </>
+                  ) : isTriageOnly ? (
+                    <>
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>Chạy đối chất AI</span>
+                    </>
                   ) : (
                     <>
                       <Play className="h-3.5 w-3.5" />
@@ -612,6 +659,11 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                     </>
                   )}
                 </motion.button>
+                {isTriageOnly && (
+                  <p className="text-[11px] leading-snug text-amber-700 dark:text-amber-300">
+                    Chế độ Triage-Only khóa chạy AI CLI tốn ngân sách — bật Full Control trên Desktop để chạy đối chất AI.
+                  </p>
+                )}
               </div>
             ) : (
               <>
@@ -675,12 +727,19 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                   {client && (
                     <button
                       type="button"
-                      disabled={runningCrossExam}
+                      disabled={runningCrossExam || isTriageOnly}
+                      title={
+                        isTriageOnly
+                          ? 'Cần chế độ Full Control trên Desktop để chạy lại đối chất AI'
+                          : undefined
+                      }
                       onClick={() => void handleRunCrossExam()}
                       className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] disabled:opacity-50"
                     >
                       {runningCrossExam ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : isTriageOnly ? (
+                        <Lock className="h-3 w-3" />
                       ) : (
                         <RefreshCw className="h-3 w-3" />
                       )}

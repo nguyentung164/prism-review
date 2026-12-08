@@ -10,7 +10,16 @@ export type CodeLanguage = 'ts' | 'html' | 'scss' | 'json' | 'plain';
 
 export function detectLanguage(filePath: string): CodeLanguage {
   const lower = filePath.toLowerCase();
-  if (lower.endsWith('.ts') || lower.endsWith('.tsx') || lower.endsWith('.js') || lower.endsWith('.mjs')) {
+  if (
+    lower.endsWith('.ts') ||
+    lower.endsWith('.tsx') ||
+    lower.endsWith('.mts') ||
+    lower.endsWith('.cts') ||
+    lower.endsWith('.js') ||
+    lower.endsWith('.jsx') ||
+    lower.endsWith('.mjs') ||
+    lower.endsWith('.cjs')
+  ) {
     return 'ts';
   }
   if (lower.endsWith('.html') || lower.endsWith('.svg')) {
@@ -139,7 +148,9 @@ function isIdentPart(code: number): boolean {
 }
 
 function isRegexPrecedingPunct(ch: string): boolean {
-  return '([,{;:!=?&|^~+*%<>'.includes(ch) || ch === '-';
+  // Exclude '<' and '>' so JSX/TSX closing tags like `</span></div>` or `<div> / </div>`
+  // are never mis-tokenized as regex literals (.tok-str).
+  return '([,{;:!=?&|^~+*%'.includes(ch) || ch === '-';
 }
 
 function tokenizeTsLine(line: string, allowRegex: boolean): SyntaxToken[] {
@@ -176,7 +187,9 @@ function tokenizeTsLine(line: string, allowRegex: boolean): SyntaxToken[] {
         plainStart = end;
         continue;
       }
-      if (allowRegex && canStartRegex) {
+      const isJsxClosingSlash = i > 0 && line.charCodeAt(i - 1) === 60 /* < */;
+      const isJsxSelfClosingSlash = next === 62 /* > */;
+      if (allowRegex && canStartRegex && !isJsxClosingSlash && !isJsxSelfClosingSlash) {
         let j = i + 1;
         let inClass = false;
         let closed = false;

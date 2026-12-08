@@ -63,6 +63,9 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   const [promptRetryTick, setPromptRetryTick] = useState(0);
   const [promptResult, setPromptResult] = useState<FixPromptResult | null>(null);
   const [editablePrompt, setEditablePrompt] = useState('');
+  const [promptDirty, setPromptDirty] = useState(false);
+  const promptDirtyRef = useRef(false);
+  promptDirtyRef.current = promptDirty;
   const [copied, setCopied] = useState(false);
   const lastResetKeyRef = useRef<string | null>(null);
 
@@ -140,9 +143,13 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     setUsePendingFallback(false);
     setPromptResult(null);
     setEditablePrompt('');
+    setPromptDirty(false);
     setPromptError(null);
 
-    if (acceptedFindings.length > 15) {
+    const hasCritOrHighAccepted = acceptedFindings.some(
+      (f) => f.severity === 'critical' || f.severity === 'high'
+    );
+    if (acceptedFindings.length > 15 && hasCritOrHighAccepted) {
       setSelectedSeverities(new Set<FindingSeverity>(['critical', 'high']));
     } else {
       setSelectedSeverities(
@@ -195,7 +202,9 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
         });
         if (!cancelled) {
           setPromptResult(res);
-          setEditablePrompt(res.markdown);
+          if (!promptDirtyRef.current) {
+            setEditablePrompt(res.markdown);
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -853,6 +862,19 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                           {Math.max(1, Math.round(editablePrompt.length / 3.8)).toLocaleString()} tok
                         </span>
                       )}
+                      {promptDirty && promptResult && editablePrompt !== promptResult.markdown && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPromptDirty(false);
+                            setEditablePrompt(promptResult.markdown);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md bg-violet-500/12 px-2 py-0.5 text-[10px] font-medium text-violet-700 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
+                        >
+                          <RotateCcw className="h-2.5 w-2.5" />
+                          Đồng bộ lại bản sinh tự động
+                        </button>
+                      )}
                     </div>
                     <div className="flex items-center gap-2">
                       {acceptedFindings.length === 0 && usePendingFallback && (
@@ -895,7 +917,10 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                       <textarea
                         rows={16}
                         value={editablePrompt}
-                        onChange={(e) => setEditablePrompt(e.target.value)}
+                        onChange={(e) => {
+                          setEditablePrompt(e.target.value);
+                          setPromptDirty(true);
+                        }}
                         aria-label="Nội dung Fix Prompt Markdown"
                         placeholder="Chưa có nội dung Fix Prompt."
                         className="max-h-[420px] min-h-[260px] w-full resize-y bg-transparent font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)] focus:outline-none"

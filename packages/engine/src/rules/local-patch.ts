@@ -33,12 +33,17 @@ interface StoredLocalPatch {
   repoReal: string;
   repoPathRaw: string;
   absoluteFilePath: string;
+  beforeBuffer: Buffer;
+  hasBom: boolean;
   beforeContent: string;
   afterContent: string;
   afterSha256: string;
   fileMode: number;
   beforeLines: string[];
   afterLines: string[];
+  /** Neighboring lines around the patched hunk to support empty-deletion undo and duplicate-hunk disambiguation */
+  contextBefore: string[];
+  contextAfter: string[];
   /** Optional secondary import edit applied for ng-missing-onpush so targeted hunk undo can revert cleanly */
   secondaryImportEdit?: {
     beforeImportText: string;
@@ -49,6 +54,7 @@ interface StoredLocalPatch {
 const MAX_STORED_PATCHES = 100;
 const AST_GREP_LINE_TOLERANCE = 2;
 const DEGENERATE_META_ONLY_RE = /^[\s;]*(?:\$\$\$|\$)[A-Z0-9_]*[\s;]*$/;
+const UTF8_BOM_BUF = Buffer.from([0xef, 0xbb, 0xbf]);
 
 const localPatchStore = new Map<string, StoredLocalPatch>();
 const fileLockQueues = new Map<string, Promise<void>>();
@@ -95,8 +101,87 @@ function getAstGrepModule(): AstGrepModule | null {
   }
 }
 
-function sha256Hex(content: string): string {
-  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+function sha256BufferHex(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function decodeStrictUtf8Buffer(
+  rawBuf: Buffer,
+  fileLabel: string,
+): { text: string; hasBom: boolean } {
+  if (rawBuf.includes(0)) {
+    const err = new Error(
+      `Refusing to patch binary file "${fileLabel}" (contains NUL bytes).`,
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const hasBom =
+    rawBuf.length >= 3 &&
+    rawBuf[0] === 0xef &&
+    rawBuf[1] === 0xbb &&
+    rawBuf[2] === 0xbf;
+  const payload = hasBom ? rawBuf.subarray(3) : rawBuf;
+
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(payload);
+    return { text, hasBom };
+  } catch {
+    const err = new Error(
+      `Refusing to patch non-UTF-8 file "${fileLabel}" (invalid UTF-8 byte sequence, e.g. Latin-1/binary). Re-encode as UTF-8 first to avoid corrupting bytes.`,
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+function encodeUtf8WithBom(text: string, hasBom: boolean): Buffer {
+  const payload = Buffer.from(text, 'utf8');
+  return hasBom ? Buffer.concat([UTF8_BOM_BUF, payload]) : payload;
+}
+
+interface LineRecord {
+  text: string;
+  eol: '' | '\n' | '\r\n';
+}
+
+function splitLinesWithIndividualEols(content: string): LineRecord[] {
+  if (content.length === 0) return [];
+  const records: LineRecord[] = [];
+  const re = /([^\r\n]*)(\r\n|\n|$)/g;
+  let pos = 0;
+  while (pos < content.length) {
+    re.lastIndex = pos;
+    const m = re.exec(content);
+    if (!m) break;
+    records.push({
+      text: m[1],
+      eol: m[2] as '' | '\n' | '\r\n',
+    });
+    pos = re.lastIndex;
+    if (m[0].length === 0) break;
+  }
+  return records;
+}
+
+function detectDominantEol(records: LineRecord[]): '\n' | '\r\n' {
+  let crlf = 0;
+  let lf = 0;
+  for (const r of records) {
+    if (r.eol === '\r\n') crlf++;
+    else if (r.eol === '\n') lf++;
+  }
+  return crlf > lf ? '\r\n' : '\n';
+}
+
+function joinLineRecords(records: LineRecord[]): string {
+  if (records.length === 0) return '';
+  let out = '';
+  for (const r of records) {
+    out += r.text + r.eol;
+  }
+  return out;
 }
 
 function repoRealPrefix(repoReal: string): string {
@@ -164,7 +249,7 @@ async function resolveContainedTargetFile(
 
   const relativePosixPath = path.relative(repoReal, targetReal).split(path.sep).join('/');
   const pathSegments = relativePosixPath.split('/');
-  if (pathSegments.some((seg) => seg === '.git')) {
+  if (pathSegments.some((seg) => seg.toLowerCase() === '.git')) {
     throw new Error(
       `Security violation: modifying files inside ".git/" ("${relativePosixPath}") is forbidden.`,
     );
@@ -422,6 +507,12 @@ function tryAstGrepRewrite(
     startIndex: number;
   }
 
+  const originalLineRecords = splitLinesWithIndividualEols(originalContent);
+  const originalLines = originalLineRecords.map((r) => r.text);
+  const dominantEol = detectDominantEol(originalLineRecords);
+  const normEvidence = evidence.length > 0 ? normalizeLineForDriftCheck(evidence) : '';
+  const normEvidenceNoSemi = normEvidence.replace(/;$/, '').trim();
+
   const scored: ScoredMatch[] = [];
   for (const node of matchedNodes) {
     const r = node.range();
@@ -437,10 +528,26 @@ function tryAstGrepRewrite(
     if (distance > AST_GREP_LINE_TOLERANCE) continue;
 
     const nodeText = node.text();
-    const evidenceHit =
-      evidence.length > 0 && (nodeText.includes(evidence) || evidence.includes(nodeText.trim()))
-        ? 0
-        : 1;
+    const normNode = normalizeLineForDriftCheck(nodeText);
+    const normNodeNoSemi = normNode.replace(/;$/, '').trim();
+    const normDiskSpan = normalizeLineForDriftCheck(
+      originalLines.slice(startLine - 1, endLine).join('\n'),
+    );
+    const normDiskSpanNoSemi = normDiskSpan.replace(/;$/, '').trim();
+
+    let evidenceHit = 0;
+    if (normEvidence.length > 0) {
+      const exactEvidenceMatch =
+        normDiskSpan === normEvidence ||
+        normDiskSpanNoSemi === normEvidenceNoSemi ||
+        normNode === normEvidence ||
+        normNodeNoSemi === normEvidenceNoSemi;
+      if (!exactEvidenceMatch) {
+        // Never allow AST_GREP_LINE_TOLERANCE to silently rewrite a different/edited AST node!
+        continue;
+      }
+      evidenceHit = 0;
+    }
 
     scored.push({
       node,
@@ -467,14 +574,13 @@ function tryAstGrepRewrite(
       a.startIndex - b.startIndex,
   );
 
-  const eol = originalContent.includes('\r\n') ? '\r\n' : '\n';
-  const originalLines = originalContent.split(/\r?\n/);
-
   for (const candidate of scored) {
     const expanded = expandAstGrepFixPattern(candidate.node, originalContent, fixPattern);
     if (expanded === undefined) continue;
 
-    const replacementForFile = eol === '\r\n' ? expanded.replace(/\r?\n/g, '\r\n') : expanded;
+    const localEol = originalLineRecords[candidate.startLine - 1]?.eol || dominantEol;
+    const replacementForFile =
+      localEol === '\r\n' ? expanded.replace(/\r?\n/g, '\r\n') : expanded.replace(/\r\n/g, '\n');
     let rewritten: string;
     try {
       const edit = candidate.node.replace(replacementForFile);
@@ -529,7 +635,12 @@ const VIETNAMESE_DIACRITIC_RE =
   /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
 
 const PROSE_LEADING_RE =
-  /^(?:nên|hãy|cần|không\s+nên|không\s+được|sử\s+dụng|thêm|xóa|bọc|thay|đổi|kiểm\s+tra|chuyển|đưa|tách|gỡ|cân\s+nhắc|lưu\s+ý|ensure|consider|please|avoid|prefer|replace|remove|refactor|should|must|check\s+that|make\s+sure|remember\s+to)\b/i;
+  /^(?:nên|hãy|cần|không\s+nên|không\s+được|sử\s+dụng|thêm|xóa|bọc|thay|đổi|kiểm\s+tra|chuyển|đưa|tách|gỡ|cân\s+nhắc|lưu\s+ý|ensure|consider|please|avoid|prefer|replace|remove|refactor|should|must|check\s+that|make\s+sure|remember\s+to|use|do\s+not|don't|never|always|add|move|switch|extract|wrap|convert|change|update|fix|instead\s+of|try\s+to|you\s+(?:should|can|must|need)|we\s+(?:should|can|must|need))\s+/i;
+
+const PROSE_LABEL_PREFIX_RE = /^(?:note|warning|tip|hint|todo|fixme|recommendation|suggestion)\s*:\s+/i;
+
+const CODE_STATEMENT_LEAD_RE =
+  /^(?:const|let|var|function|class|interface|type|enum|export|import|return|throw|if|else|for|while|do|switch|case|default|try|catch|finally|async|await|public|private|protected|readonly|static|override|abstract|declare|namespace|module|new|delete|typeof|void|yield|@|<)/;
 
 function stripQuotedLiteralsAndComments(line: string): string {
   return line
@@ -558,13 +669,30 @@ function isLikelyProseNotCode(text: string): boolean {
       return true;
     }
 
-    // Natural-language imperative sentence lacking code syntax punctuation
+    const words = withoutStrings.split(/\s+/).filter(Boolean);
+    const hasCoreCodeSyntax = /(=>|[{};]|(?<![=!<>])=(?![=>])|<\/?[a-z])/i.test(withoutStrings);
+
+    // Explicit prose label like "Note: avoid calling foo() directly"
+    if (PROSE_LABEL_PREFIX_RE.test(withoutStrings) && words.length >= 3 && !hasCoreCodeSyntax) {
+      return true;
+    }
+
+    // Imperative English/Vietnamese guidance sentence (even if it mentions foo() or a: b inline)
     if (
       PROSE_LEADING_RE.test(withoutStrings) &&
-      withoutStrings.split(/\s+/).length >= 4 &&
-      !/[=;{}[\]()<>:]/.test(withoutStrings)
+      !CODE_STATEMENT_LEAD_RE.test(withoutStrings) &&
+      words.length >= 4 &&
+      !hasCoreCodeSyntax
     ) {
       return true;
+    }
+
+    // Long natural-language English sentence without code statement syntax
+    if (words.length >= 6 && !CODE_STATEMENT_LEAD_RE.test(withoutStrings) && !hasCoreCodeSyntax) {
+      const plainEnglishWordCount = words.filter((w) => /^[a-zA-Z]{2,}[.,!?]?$/.test(w)).length;
+      if (plainEnglishWordCount >= 5 && plainEnglishWordCount / words.length >= 0.7) {
+        return true;
+      }
     }
   }
   return false;
@@ -582,9 +710,14 @@ function normalizeLineForDriftCheck(text: string): string {
   return text.trim().replace(/\s+/g, ' ');
 }
 
+function normalizeLineIgnoringTrailingComma(text: string): string {
+  return normalizeLineForDriftCheck(text).replace(/,\s*$/, '').trim();
+}
+
 function verifyDiskLinesMatchFinding(
   diskLines: string[],
   finding: Finding,
+  spec: ResolvedReplacementSpec,
 ): void {
   const expectedRaw = (finding.codeSnippet ?? finding.evidenceQuote ?? '').trim();
   if (!expectedRaw) return;
@@ -592,8 +725,8 @@ function verifyDiskLinesMatchFinding(
   const normExpected = normalizeLineForDriftCheck(expectedRaw);
   if (normExpected.length === 0) return;
 
-  const normDisk = normalizeLineForDriftCheck(diskLines.join('\n'));
-  if (!normDisk) {
+  const normDiskFull = normalizeLineForDriftCheck(diskLines.join('\n'));
+  if (!normDiskFull) {
     const err = new Error(
       `File "${finding.filePath}" line ${finding.line} changed externally (empty line on disk, expected "${normExpected.slice(0, 80)}"). Rescan before applying fix.`,
     ) as Error & { statusCode?: number };
@@ -601,17 +734,102 @@ function verifyDiskLinesMatchFinding(
     throw err;
   }
 
-  const matches =
-    normDisk === normExpected ||
-    normDisk.includes(normExpected) ||
-    normExpected.includes(normDisk);
-
-  if (!matches) {
+  const throwDriftConflict = (detail?: string): never => {
     const err = new Error(
-      `File "${finding.filePath}" changed externally near line ${finding.line} (409 Conflict): disk content no longer matches expected snippet "${normExpected.slice(0, 80)}". Please rescan before auto-fixing.`,
+      `File "${finding.filePath}" changed externally near line ${finding.line} (409 Conflict): ${
+        detail ?? `disk content no longer matches expected snippet "${normExpected.slice(0, 80)}"`
+      }. Please rescan before auto-fixing.`,
     ) as Error & { statusCode?: number };
     err.statusCode = 409;
     throw err;
+  };
+
+  // Exact full-range normalized match always passes cleanly
+  if (normDiskFull === normExpected) {
+    return;
+  }
+
+  const expectedLines = expectedRaw
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(normalizeLineForDriftCheck)
+    .filter((l) => l.length > 0);
+  const normDiskLines = diskLines.map(normalizeLineForDriftCheck);
+
+  if (diskLines.length === 1) {
+    // Single-line target: REQUIRE exact normalized line match (never loose substring!)
+    // Prevents wiping dirty same-line edits like `if (flag) { console.log(...); criticalChargeCard(); }`.
+    const singleDisk = normDiskLines[0];
+    if (expectedLines.length === 1 && singleDisk === expectedLines[0]) {
+      return;
+    }
+    if (expectedLines.length > 1 && singleDisk === expectedLines[0]) {
+      return;
+    }
+    throwDriftConflict();
+  }
+
+  // Multi-line range (e.g. @Component({ ... }) lines 4-8):
+  // 1. Verify anchor line(s) matching expectedLines EXACTLY (never loose substring)
+  const anchorOffset = Math.max(0, Math.min(diskLines.length - 1, finding.line - spec.startLine));
+  if (expectedLines.length >= diskLines.length) {
+    const nonEmptyDisk = normDiskLines.filter((l) => l.length > 0);
+    if (
+      nonEmptyDisk.length === expectedLines.length &&
+      nonEmptyDisk.every((line, idx) => line === expectedLines[idx])
+    ) {
+      return;
+    }
+    throwDriftConflict();
+  }
+
+  // Verify the anchor slice matches expectedLines exactly
+  let matchedAnchorStart = -1;
+  if (
+    anchorOffset + expectedLines.length <= normDiskLines.length &&
+    expectedLines.every((exp, idx) => normDiskLines[anchorOffset + idx] === exp)
+  ) {
+    matchedAnchorStart = anchorOffset;
+  } else {
+    // Also allow exact match on the first line when finding.line equals spec.startLine or offset 0
+    if (expectedLines.every((exp, idx) => normDiskLines[idx] === exp)) {
+      matchedAnchorStart = 0;
+    }
+  }
+
+  if (matchedAnchorStart === -1) {
+    throwDriftConflict();
+  }
+
+  // 2. For interior/remaining lines in a multi-line replacement that aren't covered by a 1-line codeSnippet,
+  // verify they weren't dirtied on disk (must match preserved lines in replacement, ignoring trailing comma).
+  const replacementNormSet = new Set(
+    spec.cleanedCode
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map(normalizeLineIgnoringTrailingComma)
+      .filter((l) => l.length > 0),
+  );
+
+  for (let i = 0; i < normDiskLines.length; i++) {
+    if (i >= matchedAnchorStart && i < matchedAnchorStart + expectedLines.length) {
+      continue;
+    }
+    const lineNorm = normDiskLines[i];
+    if (!lineNorm) continue;
+    const lineNoComma = normalizeLineIgnoringTrailingComma(diskLines[i]);
+    if (replacementNormSet.has(lineNoComma)) {
+      continue;
+    }
+    if (
+      finding.ruleId === 'ng-missing-onpush' &&
+      /^changeDetection\s*:/.test(lineNoComma)
+    ) {
+      continue;
+    }
+    throwDriftConflict(
+      `line ${spec.startLine + i} inside multi-line target range differs from expected replacement context ("${lineNorm.slice(0, 80)}")`,
+    );
   }
 }
 
@@ -766,17 +984,9 @@ function applyLineReplaceRewrite(
   spec: ResolvedReplacementSpec,
   finding: Finding,
 ): PatchRewriteResult {
-  const eol = originalContent.includes('\r\n') ? '\r\n' : '\n';
-  const hasTrailingNewline = originalContent.endsWith('\n');
-
-  const bodyWithoutTrailingNewline = hasTrailingNewline
-    ? originalContent.endsWith('\r\n')
-      ? originalContent.slice(0, -2)
-      : originalContent.slice(0, -1)
-    : originalContent;
-
-  const lines =
-    originalContent.length === 0 ? [] : bodyWithoutTrailingNewline.split(/\r?\n/);
+  const lineRecords = splitLinesWithIndividualEols(originalContent);
+  const lines = lineRecords.map((r) => r.text);
+  const dominantEol = detectDominantEol(lineRecords);
 
   if (
     !Number.isInteger(spec.startLine) ||
@@ -794,7 +1004,7 @@ function applyLineReplaceRewrite(
   const endIdx = spec.endLine - 1;
 
   const beforeLines = lines.slice(startIdx, endIdx + 1);
-  verifyDiskLinesMatchFinding(beforeLines, finding);
+  verifyDiskLinesMatchFinding(beforeLines, finding, spec);
 
   let replacementLines: string[];
 
@@ -820,14 +1030,20 @@ function applyLineReplaceRewrite(
     }
   }
 
-  const nextLines = [
-    ...lines.slice(0, startIdx),
-    ...replacementLines,
-    ...lines.slice(endIdx + 1),
+  const localEol: '\n' | '\r\n' = lineRecords[startIdx].eol || dominantEol;
+  const endLineEol = lineRecords[endIdx].eol;
+  const replacementRecords: LineRecord[] = replacementLines.map((text, idx) => ({
+    text,
+    eol: idx === replacementLines.length - 1 ? endLineEol : localEol,
+  }));
+
+  const nextRecords = [
+    ...lineRecords.slice(0, startIdx),
+    ...replacementRecords,
+    ...lineRecords.slice(endIdx + 1),
   ];
 
-  const nextContent =
-    nextLines.length === 0 ? '' : `${nextLines.join(eol)}${hasTrailingNewline ? eol : ''}`;
+  const nextContent = joinLineRecords(nextRecords);
 
   return {
     strategy: 'line-replace',
@@ -839,12 +1055,11 @@ function applyLineReplaceRewrite(
   };
 }
 
-async function writeFileAtomically(
+async function writeBufferAtomically(
   filePath: string,
-  content: string,
+  buf: Buffer,
   mode?: number,
 ): Promise<number> {
-  const buf = Buffer.from(content, 'utf8');
   const dir = path.dirname(filePath);
   const tmpPath = path.join(
     dir,
@@ -897,74 +1112,230 @@ function linesSliceEquals(lines: string[], startIdx: number, expected: string[])
   return true;
 }
 
+function findInsertionIndicesByContext(
+  lines: string[],
+  ctxBefore: string[],
+  ctxAfter: string[],
+): number[] {
+  if (ctxBefore.length === 0 && ctxAfter.length === 0) return [];
+  const matches: number[] = [];
+  for (let pos = ctxBefore.length; pos <= lines.length - ctxAfter.length; pos++) {
+    const beforeOk =
+      ctxBefore.length === 0
+        ? pos === 0
+        : linesSliceEquals(lines, pos - ctxBefore.length, ctxBefore);
+    if (!beforeOk) continue;
+    const afterOk =
+      ctxAfter.length === 0
+        ? pos === lines.length
+        : linesSliceEquals(lines, pos, ctxAfter);
+    if (!afterOk) continue;
+    matches.push(pos);
+  }
+  return matches;
+}
+
 function tryTargetedHunkRevert(
   currentContent: string,
   record: StoredLocalPatch,
 ): string | null {
+  const lineRecords = splitLinesWithIndividualEols(currentContent);
+  const lines = lineRecords.map((r) => r.text);
+  const dominantEol = detectDominantEol(lineRecords);
+  const expectedStartIdx = record.summary.line - 1;
+  let revertedRecords: LineRecord[] | null = null;
+
   if (record.afterLines.length === 0) {
-    return null;
-  }
-
-  let workingContent = currentContent;
-
-  // 1. Revert secondary import edit first if applicable (e.g. ng-missing-onpush)
-  if (record.secondaryImportEdit) {
-    const { beforeImportText, afterImportText } = record.secondaryImportEdit;
-    const firstIdx = workingContent.indexOf(afterImportText);
-    if (firstIdx === -1 || workingContent.indexOf(afterImportText, firstIdx + 1) !== -1) {
+    // Empty-deletion patch (e.g. ts-console-log): locate deletion site via stored surrounding context lines
+    if (record.beforeLines.length === 0) {
       return null;
     }
-    workingContent =
-      workingContent.slice(0, firstIdx) +
-      beforeImportText +
-      workingContent.slice(firstIdx + afterImportText.length);
-  }
+    const ctxBefore = record.contextBefore ?? [];
+    const ctxAfter = record.contextAfter ?? [];
+    const contextAttempts: Array<{ before: string[]; after: string[] }> = [
+      { before: ctxBefore, after: ctxAfter },
+    ];
+    if (ctxBefore.length > 1 || ctxAfter.length > 1) {
+      contextAttempts.push({
+        before: ctxBefore.slice(-1),
+        after: ctxAfter.slice(0, 1),
+      });
+    }
 
-  const { lines, eol, hasTrailingNewline } = splitContentLinesPreservingMeta(workingContent);
-  const expectedStartIdx = record.summary.line - 1;
-  let targetIdx = -1;
-
-  if (linesSliceEquals(lines, expectedStartIdx, record.afterLines)) {
-    targetIdx = expectedStartIdx;
-  } else {
-    const matches: number[] = [];
-    for (let i = 0; i <= lines.length - record.afterLines.length; i++) {
-      if (linesSliceEquals(lines, i, record.afterLines)) {
-        matches.push(i);
-        if (matches.length > 1) break;
+    let insertIdx = -1;
+    for (const attempt of contextAttempts) {
+      const candidates = findInsertionIndicesByContext(lines, attempt.before, attempt.after);
+      if (candidates.length === 1) {
+        insertIdx = candidates[0];
+        break;
+      }
+      if (candidates.length > 1 && candidates.includes(expectedStartIdx)) {
+        insertIdx = expectedStartIdx;
+        break;
       }
     }
-    if (matches.length === 1) {
-      targetIdx = matches[0];
+
+    if (insertIdx === -1) {
+      return null;
+    }
+
+    const neighborEol: '\n' | '\r\n' =
+      lineRecords[Math.max(0, insertIdx - 1)]?.eol ||
+      lineRecords[insertIdx]?.eol ||
+      dominantEol;
+    const restoredRecords: LineRecord[] = record.beforeLines.map((text) => ({
+      text,
+      eol: neighborEol,
+    }));
+
+    revertedRecords = [
+      ...lineRecords.slice(0, insertIdx),
+      ...restoredRecords,
+      ...lineRecords.slice(insertIdx),
+    ];
+  } else {
+    let targetIdx = -1;
+    const allMatches: number[] = [];
+    for (let i = 0; i <= lines.length - record.afterLines.length; i++) {
+      if (linesSliceEquals(lines, i, record.afterLines)) {
+        allMatches.push(i);
+      }
+    }
+
+    const ctxBefore = record.contextBefore ?? [];
+    const ctxAfter = record.contextAfter ?? [];
+
+    const checkSides = (idx: number) => {
+      const afterPos = idx + record.afterLines.length;
+      const beforeFullOk =
+        ctxBefore.length === 0
+          ? idx === 0
+          : linesSliceEquals(lines, idx - ctxBefore.length, ctxBefore);
+      const beforeImmediateOk =
+        ctxBefore.length === 0
+          ? idx === 0
+          : linesSliceEquals(lines, idx - 1, ctxBefore.slice(-1));
+      const afterFullOk =
+        ctxAfter.length === 0
+          ? afterPos === lines.length
+          : linesSliceEquals(lines, afterPos, ctxAfter);
+      const afterImmediateOk =
+        ctxAfter.length === 0
+          ? afterPos === lines.length
+          : linesSliceEquals(lines, afterPos, ctxAfter.slice(0, 1));
+      const beforeOuterOk =
+        ctxBefore.length >= 2 && idx - 2 >= 0 && lines[idx - 2] === ctxBefore[0];
+      const afterOuterOk =
+        ctxAfter.length >= 2 &&
+        afterPos + 1 < lines.length &&
+        lines[afterPos + 1] === ctxAfter[1];
+      return {
+        beforeOk: beforeFullOk || beforeImmediateOk,
+        afterOk: afterFullOk || afterImmediateOk,
+        beforeImmediateOk,
+        afterImmediateOk,
+        beforeOuterOk,
+        afterOuterOk,
+      };
+    };
+
+    // Tier 1: Both sides of stored context match (handles shifted hunks safely, rejects unrelated functions like fnB!)
+    const bothSidesMatched = allMatches.filter((idx) => {
+      const s = checkSides(idx);
+      return s.beforeOk && s.afterOk;
+    });
+
+    if (bothSidesMatched.length === 1) {
+      targetIdx = bothSidesMatched[0];
+    } else if (bothSidesMatched.length > 1 && bothSidesMatched.includes(expectedStartIdx)) {
+      targetIdx = expectedStartIdx;
+    } else if (bothSidesMatched.length === 0) {
+      // Tier 2: Allow adjacent non-overlapping patch (e.g. line 9 patched after line 8) ONLY at exact line
+      // or <=2 line shift where one immediate neighbor AND the far-side outer context line still match.
+      // NEVER rewrite an unrelated matching line in another function when the original site was edited!
+      const adjacentMatched = allMatches.filter((idx) => {
+        const s = checkSides(idx);
+        const oneImmediateOk =
+          (ctxBefore.length > 0 && s.beforeImmediateOk) ||
+          (ctxAfter.length > 0 && s.afterImmediateOk);
+        if (!oneImmediateOk) return false;
+        if (idx === expectedStartIdx) return true;
+        if (Math.abs(idx - expectedStartIdx) <= 2) {
+          return (
+            (ctxBefore.length > 0 && s.beforeImmediateOk && s.afterOuterOk) ||
+            (ctxAfter.length > 0 && s.afterImmediateOk && s.beforeOuterOk)
+          );
+        }
+        return false;
+      });
+      if (adjacentMatched.length === 1) {
+        targetIdx = adjacentMatched[0];
+      } else if (adjacentMatched.length > 1 && adjacentMatched.includes(expectedStartIdx)) {
+        targetIdx = expectedStartIdx;
+      }
+    }
+
+    if (targetIdx === -1) {
+      return null;
+    }
+
+    const localEol: '\n' | '\r\n' = lineRecords[targetIdx]?.eol || dominantEol;
+    const endIdx = targetIdx + record.afterLines.length - 1;
+    const endLineEol = lineRecords[endIdx]?.eol ?? localEol;
+    const restoredRecords: LineRecord[] = record.beforeLines.map((text, idx) => ({
+      text,
+      eol: idx === record.beforeLines.length - 1 ? endLineEol : localEol,
+    }));
+
+    revertedRecords = [
+      ...lineRecords.slice(0, targetIdx),
+      ...restoredRecords,
+      ...lineRecords.slice(targetIdx + record.afterLines.length),
+    ];
+  }
+
+  let finalContent = joinLineRecords(revertedRecords);
+
+  // Revert secondary import edit (e.g. ng-missing-onpush) ONLY if the remaining file
+  // no longer references ChangeDetectionStrategy (keeps TS compiling when a 2nd component still uses it!)
+  if (record.secondaryImportEdit) {
+    const { beforeImportText, afterImportText } = record.secondaryImportEdit;
+    const firstIdx = finalContent.indexOf(afterImportText);
+    if (firstIdx !== -1 && finalContent.indexOf(afterImportText, firstIdx + 1) === -1) {
+      const withoutImport =
+        finalContent.slice(0, firstIdx) +
+        beforeImportText +
+        finalContent.slice(firstIdx + afterImportText.length);
+      if (!/\bChangeDetectionStrategy\b/.test(withoutImport)) {
+        finalContent = withoutImport;
+      }
     }
   }
 
-  if (targetIdx === -1) {
-    return null;
-  }
-
-  const revertedLines = [
-    ...lines.slice(0, targetIdx),
-    ...record.beforeLines,
-    ...lines.slice(targetIdx + record.afterLines.length),
-  ];
-
-  return revertedLines.length === 0
-    ? ''
-    : `${revertedLines.join(eol)}${hasTrailingNewline ? eol : ''}`;
+  return finalContent;
 }
 
 export async function applyFindingFixToLocalFile(
   params: ApplyFindingFixParams,
 ): Promise<AppliedLocalPatchSummary> {
   const { repoPath, finding, rule, suggestedCodeOverride } = params;
+
+  if (finding.side === 'LEFT') {
+    const err = new Error(
+      `Cannot apply local patch for deleted-side (LEFT) finding "${finding.id}" on "${finding.filePath}" line ${finding.line}. Deleted lines do not exist on the current file on disk.`,
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+
   const { repoReal, targetReal, relativePosixPath, fileMode } = await resolveContainedTargetFile(
     repoPath,
     finding.filePath,
   );
 
   return withFileLock(targetReal, async () => {
-    const beforeContent = await fs.readFile(targetReal, 'utf8');
+    const beforeBuffer = await fs.readFile(targetReal);
+    const { text: beforeContent, hasBom } = decodeStrictUtf8Buffer(beforeBuffer, relativePosixPath);
 
     const isAstGrepRule =
       suggestedCodeOverride === undefined &&
@@ -1001,19 +1372,25 @@ export async function applyFindingFixToLocalFile(
       finalNextContent.includes('ChangeDetectionStrategy.OnPush') &&
       !/\bChangeDetectionStrategy\b/.test(beforeContent)
     ) {
-      const eol = beforeContent.includes('\r\n') ? '\r\n' : '\n';
-      const importFixed = ensureAngularOnPushImport(finalNextContent, eol);
+      const dominantEol = detectDominantEol(splitLinesWithIndividualEols(beforeContent));
+      const importFixed = ensureAngularOnPushImport(finalNextContent, dominantEol);
       finalNextContent = importFixed.nextContent;
       secondaryImportEdit = importFixed.secondaryImportEdit;
     }
 
-    const bytesWritten = await writeFileAtomically(targetReal, finalNextContent, fileMode);
-    const afterSha256 = sha256Hex(finalNextContent);
+    const finalBuffer = encodeUtf8WithBom(finalNextContent, hasBom);
+    const bytesWritten = await writeBufferAtomically(targetReal, finalBuffer, fileMode);
+    const afterSha256 = sha256BufferHex(finalBuffer);
 
     const beforeLines =
       rewrite.beforeSnippet === '' ? [] : rewrite.beforeSnippet.split(/\r?\n/);
     const afterLines =
       rewrite.afterSnippet === '' ? [] : rewrite.afterSnippet.split(/\r?\n/);
+    const origSplit = splitContentLinesPreservingMeta(beforeContent);
+    const hunkStartIdx = Math.max(0, rewrite.line - 1);
+    const hunkEndIdx = Math.min(origSplit.lines.length - 1, Math.max(hunkStartIdx, rewrite.endLine - 1));
+    const contextBefore = origSplit.lines.slice(Math.max(0, hunkStartIdx - 2), hunkStartIdx);
+    const contextAfter = origSplit.lines.slice(hunkEndIdx + 1, Math.min(origSplit.lines.length, hunkEndIdx + 3));
 
     const summary: AppliedLocalPatchSummary = {
       patchId: crypto.randomUUID(),
@@ -1034,12 +1411,16 @@ export async function applyFindingFixToLocalFile(
       repoReal,
       repoPathRaw: path.resolve(repoPath),
       absoluteFilePath: targetReal,
+      beforeBuffer,
+      hasBom,
       beforeContent,
       afterContent: finalNextContent,
       afterSha256,
       fileMode,
       beforeLines,
       afterLines,
+      contextBefore,
+      contextAfter,
       ...(secondaryImportEdit ? { secondaryImportEdit } : {}),
     });
 
@@ -1070,7 +1451,7 @@ export async function undoLocalPatch(
       );
     }
 
-    let currentContent: string | null = null;
+    let currentBuffer: Buffer | null = null;
     try {
       const resolvedCurrent = await fs.realpath(record.absoluteFilePath);
       if (!isContainedInRepo(resolvedCurrent, record.repoReal)) {
@@ -1078,14 +1459,16 @@ export async function undoLocalPatch(
           `Security violation: "${record.summary.filePath}" now resolves outside repository root.`,
         );
       }
-      currentContent = await fs.readFile(resolvedCurrent, 'utf8');
+      currentBuffer = await fs.readFile(resolvedCurrent);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'ENOENT') {
         if (!opts?.force) {
-          throw new Error(
+          const conflictErr = new Error(
             `File "${record.summary.filePath}" đã bị xóa hoặc di chuyển bên ngoài sau khi áp dụng patch (File changed externally). Dùng force=true để khôi phục.`,
-          );
+          ) as Error & { statusCode?: number };
+          conflictErr.statusCode = 409;
+          throw conflictErr;
         }
         const parentReal = await fs.realpath(path.dirname(record.absoluteFilePath));
         if (parentReal !== record.repoReal && !isContainedInRepo(parentReal, record.repoReal)) {
@@ -1098,24 +1481,30 @@ export async function undoLocalPatch(
       }
     }
 
-    let contentToWrite = record.beforeContent;
+    let bufferToWrite = record.beforeBuffer;
 
-    if (currentContent !== null && !opts?.force) {
-      const currentSha256 = sha256Hex(currentContent);
+    if (currentBuffer !== null && !opts?.force) {
+      const currentSha256 = sha256BufferHex(currentBuffer);
       if (currentSha256 !== record.afterSha256) {
+        const { text: currentContent, hasBom: currentHasBom } = decodeStrictUtf8Buffer(
+          currentBuffer,
+          record.summary.filePath,
+        );
         // Safe targeted hunk revert when another non-overlapping patch modified a different line (S1-C6-06)
         const targetedRevert = tryTargetedHunkRevert(currentContent, record);
         if (targetedRevert !== null) {
-          contentToWrite = targetedRevert;
+          bufferToWrite = encodeUtf8WithBom(targetedRevert, currentHasBom || record.hasBom);
         } else {
-          throw new Error(
+          const conflictErr = new Error(
             `File "${record.summary.filePath}" đã bị chỉnh sửa bên ngoài sau khi áp dụng patch (File changed externally since patch was applied). Không thể hoàn tác an toàn trừ khi bật force.`,
-          );
+          ) as Error & { statusCode?: number };
+          conflictErr.statusCode = 409;
+          throw conflictErr;
         }
       }
     }
 
-    await writeFileAtomically(record.absoluteFilePath, contentToWrite, record.fileMode);
+    await writeBufferAtomically(record.absoluteFilePath, bufferToWrite, record.fileMode);
     localPatchStore.delete(patchId);
 
     return {

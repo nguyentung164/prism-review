@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   COMPILE_RULE_SCHEMA,
+  DEFAULT_REVIEW_RULES,
   type CompileRuleRequest,
   type CompileRuleResponse,
   type FindingCategory,
@@ -24,7 +25,24 @@ import {
   resolveModelRates
 } from './pricing.js';
 
+const BUILTIN_RULE_IDS = new Set(DEFAULT_REVIEW_RULES.map((r) => r.id.toLowerCase()));
+
+function enforceCustomRuleId(rawId: string | undefined, naturalLanguage: string): string {
+  const sanitized = (rawId ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!sanitized) {
+    return slugifyRuleId(naturalLanguage);
+  }
+  if (BUILTIN_RULE_IDS.has(sanitized) || !sanitized.startsWith('custom-')) {
+    return `custom-${sanitized.replace(/^custom-+/, '') || 'rule'}`;
+  }
+  return sanitized;
+}
+
 class RuleCompilerBudgetBlockedError extends Error {
+  public readonly statusCode = 402;
   constructor(message: string) {
     super(message);
     this.name = 'RuleCompilerBudgetBlockedError';
@@ -271,8 +289,10 @@ function extractReplacementCall(text: string, defaultMethod: string): string | u
     if (FORBIDDEN_REPLACEMENT_OBJECTS.has(obj.toLowerCase())) continue;
     // Skip file extensions like foo.ts / bar.service
     if (/^(ts|tsx|js|html|scss|css|json|service|component|spec)$/i.test(method)) continue;
-    const rawMatch = m[0].replace(/`/g, '');
-    return rawMatch.startsWith('this.') ? rawMatch : `this.${obj}.${method}`;
+    const camelObj = /^[A-Z][a-z]/.test(obj)
+      ? obj.charAt(0).toLowerCase() + obj.slice(1)
+      : obj;
+    return `this.${camelObj}.${method}`;
   }
 
   // 2. Named Angular service class like `StorageService`, `SecureStorageService`, `LoggerService`
@@ -669,11 +689,9 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
   let badExample: string | undefined;
   let explanation: string;
 
-  const astGrepTemplate =
-    category !== 'structure'
-      ? AST_GREP_HEURISTIC_TEMPLATES.find((t) => t.test(text, lower))
-      : undefined;
+  const astGrepTemplate = AST_GREP_HEURISTIC_TEMPLATES.find((t) => t.test(text, lower));
   const knownHit = knownTokenMatchers.find((m) => m.test.test(text));
+  const pathHints = extractStructurePaths(text);
 
   if (astGrepTemplate) {
     const built = astGrepTemplate.build(text);
@@ -684,16 +702,29 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
     fixPattern = built.fixPattern;
     badExample = built.bad;
     goodExample = built.good;
+    // Scope globs/excludeGlobs when prompt targets specific folders (e.g., "trong features/, dùng TokenService trong shared/services/")
+    if (pathHints.disallowedPaths.length > 0) {
+      const scopedGlobs = pathHints.disallowedPaths.map((p) =>
+        p.endsWith('/**') ? `${p}/*.ts` : p
+      );
+      globs.splice(0, globs.length, ...scopedGlobs, '!**/*.spec.ts');
+    }
     explanation = `Compiled into a 100% deterministic ast-grep structural AST rule targeting ${built.label}${fixPattern ? ' with automatic fixPattern' : ''} (zero AI tokens needed).`;
-  } else if (knownHit && category !== 'structure') {
+  } else if (knownHit) {
     engine = 'ast-regex';
     category = category === 'security' ? 'security' : 'ast';
     pattern = knownHit.regex;
     badExample = knownHit.bad;
     goodExample = knownHit.good;
+    if (pathHints.disallowedPaths.length > 0) {
+      const scopedGlobs = pathHints.disallowedPaths.map((p) =>
+        p.endsWith('/**') ? `${p}/*.ts` : p
+      );
+      globs.splice(0, globs.length, ...scopedGlobs, '!**/*.spec.ts');
+    }
     explanation = `Compiled into a 100% deterministic ast-regex rule targeting ${knownHit.label} (zero AI tokens needed).`;
   } else if (category === 'structure') {
-    const structInfo = extractStructurePaths(text);
+    const structInfo = pathHints;
     if (structInfo.allowedPaths.length > 0 || structInfo.disallowedPaths.length > 0) {
       engine = 'structure';
       if (structInfo.globsHint && structInfo.globsHint.length > 0) {
@@ -878,12 +909,9 @@ export async function compileNaturalLanguageRule(
     if (db && budgetSettings) {
       const rates = resolveModelRates(req.provider, res.usage.model, budgetSettings);
       const callCacheWrite = res.usage.cacheWriteTokens ?? 0;
-      const claudeCustomizedRates =
-        req.provider === 'claude-cli' &&
-        (budgetSettings.accounts.claude.inputPricePer1M !== 3.0 ||
-          budgetSettings.accounts.claude.outputPricePer1M !== 15.0);
+      const usedCustomRate = rates.usedCustomAccountRate === true;
       const costUsd =
-        !claudeCustomizedRates &&
+        !usedCustomRate &&
         typeof res.usage.costUsd === 'number' &&
         Number.isFinite(res.usage.costUsd)
           ? Number(res.usage.costUsd.toFixed(6))
@@ -991,10 +1019,7 @@ export async function compileNaturalLanguageRule(
       }
     }
 
-    const sanitizedId = payload.rule.id
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-+|-+$/g, '');
+    const safeCustomId = enforceCustomRuleId(payload.rule.id, req.naturalLanguage);
 
     const excludeGlobs =
       Array.isArray(payload.rule.excludeGlobs) && payload.rule.excludeGlobs.length > 0
@@ -1004,7 +1029,7 @@ export async function compileNaturalLanguageRule(
     const badExample = payload.rule.badExample?.trim() || undefined;
 
     const rule: ReviewRule = {
-      id: sanitizedId || slugifyRuleId(req.naturalLanguage),
+      id: safeCustomId,
       name: payload.rule.name.trim(),
       description: payload.rule.description?.trim() || req.naturalLanguage.trim(),
       enabled: true,

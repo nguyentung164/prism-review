@@ -23,6 +23,50 @@ interface CodexJsonlParsed {
   outputTokens: number;
   hasUsage: boolean;
   lastAgentMessage: string;
+  model?: string;
+  hasTurnFailed: boolean;
+  errorMessage?: string;
+  hasJsonlEvents: boolean;
+}
+
+function extractModelFromCodexEvent(ev: Record<string, unknown>): string | undefined {
+  const candidates: unknown[] = [
+    ev.model,
+    (ev.turn as Record<string, unknown> | undefined)?.model,
+    (ev.thread as Record<string, unknown> | undefined)?.model,
+    (ev.item as Record<string, unknown> | undefined)?.model,
+    (ev.response as Record<string, unknown> | undefined)?.model,
+    (ev.metadata as Record<string, unknown> | undefined)?.model,
+    (ev.config as Record<string, unknown> | undefined)?.model,
+    (ev.usage as Record<string, unknown> | undefined)?.model
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractErrorMessageFromCodexEvent(ev: Record<string, unknown>): string | undefined {
+  const errObj = ev.error;
+  if (typeof errObj === 'string' && errObj.trim().length > 0) {
+    return errObj.trim();
+  }
+  if (errObj && typeof errObj === 'object') {
+    const rec = errObj as Record<string, unknown>;
+    const msg = rec.message ?? rec.detail ?? rec.reason ?? rec.code;
+    if (typeof msg === 'string' && msg.trim().length > 0) {
+      return msg.trim();
+    }
+  }
+  if (typeof ev.message === 'string' && ev.message.trim().length > 0) {
+    return ev.message.trim();
+  }
+  if (typeof ev.reason === 'string' && ev.reason.trim().length > 0) {
+    return ev.reason.trim();
+  }
+  return undefined;
 }
 
 export function parseCodexJsonlEvents(stdout: string): CodexJsonlParsed {
@@ -32,7 +76,9 @@ export function parseCodexJsonlEvents(stdout: string): CodexJsonlParsed {
     cacheWriteTokens: 0,
     outputTokens: 0,
     hasUsage: false,
-    lastAgentMessage: ''
+    lastAgentMessage: '',
+    hasTurnFailed: false,
+    hasJsonlEvents: false
   };
   if (!stdout) return result;
 
@@ -40,7 +86,7 @@ export function parseCodexJsonlEvents(stdout: string): CodexJsonlParsed {
     const line = rawLine.trim();
     if (!line.startsWith('{')) continue;
     try {
-      const ev = JSON.parse(line) as {
+      const ev = JSON.parse(line) as Record<string, unknown> & {
         type?: string;
         item?: { type?: string; text?: string };
         usage?: {
@@ -50,6 +96,29 @@ export function parseCodexJsonlEvents(stdout: string): CodexJsonlParsed {
           output_tokens?: number;
         };
       };
+      if (typeof ev.type === 'string' && ev.type.length > 0) {
+        result.hasJsonlEvents = true;
+      }
+
+      const detectedModel = extractModelFromCodexEvent(ev);
+      if (detectedModel) {
+        result.model = detectedModel;
+      }
+
+      if (
+        ev.type === 'turn.failed' ||
+        ev.type === 'error' ||
+        ev.type === 'response.failed' ||
+        (typeof ev.type === 'string' && ev.type.endsWith('.failed')) ||
+        (ev.error !== undefined && ev.error !== null)
+      ) {
+        result.hasTurnFailed = true;
+        result.errorMessage =
+          extractErrorMessageFromCodexEvent(ev) ??
+          result.errorMessage ??
+          `Codex CLI event reported failure (${ev.type ?? 'error'})`;
+      }
+
       if (
         ev.type === 'item.completed' &&
         ev.item?.type === 'agent_message' &&
@@ -270,6 +339,23 @@ export async function runCodexStructured<T>(
 
     const parsedJsonl = parseCodexJsonlEvents(stdout);
 
+    // Detect turn.failed / error JSONL events even on exit code 0 — NEVER treat as clean empty findings!
+    if (parsedJsonl.hasTurnFailed || parsedJsonl.errorMessage) {
+      const errDetail = parsedJsonl.errorMessage || 'Codex CLI reported turn.failed';
+      if (isRateLimitText(errDetail) || isRateLimitText(combined)) {
+        throw new RateLimitError(
+          'codex-cli',
+          `Codex CLI rate limit / quota reached: ${errDetail.slice(0, 300)}`,
+          { rawOutput: combined }
+        );
+      }
+      throw new CliExecutionError(
+        'codex-cli',
+        `Codex CLI turn failed: ${errDetail.slice(0, 300)}`,
+        { exitCode, stderr, stdout }
+      );
+    }
+
     let rawText = '';
     if (fs.existsSync(outputPath)) {
       rawText = fs.readFileSync(outputPath, 'utf8').trim();
@@ -278,6 +364,21 @@ export async function runCodexStructured<T>(
       rawText = parsedJsonl.lastAgentMessage;
     }
     if (!rawText) {
+      if (parsedJsonl.hasJsonlEvents) {
+        // stdout only contained JSONL event frames (e.g. thread.started) without any agent_message or -o output
+        if (isRateLimitText(combined)) {
+          throw new RateLimitError(
+            'codex-cli',
+            `Codex CLI rate limit detected (no structured output): ${combined.trim().slice(0, 300)}`,
+            { rawOutput: combined }
+          );
+        }
+        throw new CliExecutionError(
+          'codex-cli',
+          'Codex CLI exited with JSONL events but produced no agent_message or structured output file',
+          { exitCode, stderr, stdout }
+        );
+      }
       rawText = stdout.trim();
     }
 
@@ -310,13 +411,14 @@ export async function runCodexStructured<T>(
     const estInput = estimateTokensFromText(fullPrompt);
     const estOutput = estimateTokensFromText(rawText);
     const reportedTotal = parseCodexTokensFromLog(stderr) ?? parseCodexTokensFromLog(stdout);
+    const resolvedModel = opts.model || parsedJsonl.model || 'codex-default';
     const usage: AiCallUsageMetrics = parsedJsonl.hasUsage
       ? {
           inputTokens: parsedJsonl.inputTokens,
           outputTokens: parsedJsonl.outputTokens,
           cacheReadTokens: parsedJsonl.cacheReadTokens,
           ...(parsedJsonl.cacheWriteTokens > 0 ? { cacheWriteTokens: parsedJsonl.cacheWriteTokens } : {}),
-          model: opts.model || 'codex-default',
+          model: resolvedModel,
           estimatedOnly: false
         }
       : reportedTotal
@@ -324,14 +426,14 @@ export async function runCodexStructured<T>(
             inputTokens: Math.max(0, reportedTotal - estOutput),
             outputTokens: Math.max(1, Math.min(estOutput, reportedTotal)),
             cacheReadTokens: 0,
-            model: opts.model || 'codex-default',
+            model: resolvedModel,
             estimatedOnly: true
           }
         : {
             inputTokens: estInput,
             outputTokens: estOutput,
             cacheReadTokens: 0,
-            model: opts.model || 'codex-default',
+            model: resolvedModel,
             estimatedOnly: true
           };
 

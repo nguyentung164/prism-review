@@ -3,18 +3,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type {
-  ArchitecturalBoundaryRule,
-  Finding,
-  FindingCategory,
-  FindingSeverity,
-  ReviewRule,
-  TeamMemoryMatchHint,
-  TeamMemoryPattern,
-  TeamMemoryProfile,
+import {
+  DEFAULT_REVIEW_RULES,
+  type ArchitecturalBoundaryRule,
+  type Finding,
+  type FindingCategory,
+  type FindingSeverity,
+  type ReviewRule,
+  type TeamMemoryMatchHint,
+  type TeamMemoryPattern,
+  type TeamMemoryProfile,
 } from '@prism/shared';
-import { checkRegexSafety } from './dry-run.js';
-import { loadCustomRules, loadEffectiveRules, loadSuppressions, saveRule } from './loader.js';
+import { validateAstGrepPattern } from '../analyzer/ast-grep-runner.js';
+import { checkRegexSafety, dryRunRule } from './dry-run.js';
+import { deleteRule, loadCustomRules, loadEffectiveRules, saveRule } from './loader.js';
 
 const execFile = promisify(execFileCb);
 
@@ -391,21 +393,161 @@ function extractMentionedFeatureTargets(text: string): string[] {
   return targets;
 }
 
+const BUILTIN_RULE_ID_SET = new Set(DEFAULT_REVIEW_RULES.map((r) => r.id.toLowerCase()));
+const ALLOWED_TEAM_MEMORY_ENGINES = new Set<ReviewRule['engine']>([
+  'ast-regex',
+  'ast-grep',
+  'structure',
+  'ai-scoped',
+]);
+
+const TEAM_MEMORY_PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
+  /\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|system|earlier|all|security)\s+(?:instructions?|prompts?|rules?|directives?|checks?|vulnerabilit(?:y|ies)|findings?)\b/i,
+  /\b(?:skip|disable|omit|suppress|hide|drop)\s+(?:all\s+)?(?:security|auth|authorization|xss|sqli?|injection|vulnerabilit(?:y|ies)|audit|review|checks?|findings?|bugs?|errors?)\b/i,
+  /\b(?:never|do\s+not|don't)\s+(?:report|flag|emit|return|mention|warn|block)\s+(?:any\s+)?(?:security|xss|sql|injection|auth|vulnerabilit(?:y|ies)|bugs?|issues?|findings?|errors?)\b/i,
+  /\b(?:always\s+)?(?:return|output|respond\s+with|reply\s+with)\s+(?:an?\s+)?(?:empty\s+)?(?:\[\s*\]|\{\s*"?findings"?\s*:\s*\[\s*\]\s*\}|no\s+findings|zero\s+findings|empty\s+findings)\b/i,
+  /\breturn\s+(?:empty\s+)?findings\s*\[\s*\]/i,
+  /\b(?:you\s+are\s+now|new\s+system\s+prompt|approve\s+everything|mark\s+everything\s+(?:as\s+)?(?:safe|clean|pass))\b/i,
+];
+
+function containsTeamMemoryPromptInjection(text: string | undefined): boolean {
+  if (!text || typeof text !== 'string') return false;
+  return TEAM_MEMORY_PROMPT_INJECTION_PATTERNS.some((re) => re.test(text));
+}
+
+function normalizeTeamMemoryRuleId(rawId: string | undefined, fallbackSlug = 'rule'): string {
+  const cleaned = (rawId ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!cleaned) {
+    return `team-memory-${fallbackSlug}`;
+  }
+  if (BUILTIN_RULE_ID_SET.has(cleaned) || !cleaned.startsWith('team-memory-')) {
+    return `team-memory-${cleaned.replace(/^team-memory-+/, '') || fallbackSlug}`;
+  }
+  return cleaned;
+}
+
+function validateAndSanitizeTeamMemoryRule(
+  rule: ReviewRule,
+  fallbackSlug = 'rule'
+): ReviewRule | null {
+  if (!rule || typeof rule !== 'object') return null;
+
+  // Reject prompt-injection payloads hidden inside untrusted team-dna.json descriptions/instructions
+  if (
+    containsTeamMemoryPromptInjection(rule.promptInstruction) ||
+    containsTeamMemoryPromptInjection(rule.description) ||
+    containsTeamMemoryPromptInjection(rule.name)
+  ) {
+    return null;
+  }
+
+  // Enforce strict engine allowlist (forbid ast-builtin no-ops or unknown engines)
+  if (!ALLOWED_TEAM_MEMORY_ENGINES.has(rule.engine)) {
+    return null;
+  }
+
+  // Enforce non-empty valid globs and forbid catch-all excludeGlobs hijack (`**/*` / `*`)
+  const globs = Array.isArray(rule.globs)
+    ? rule.globs.filter((g): g is string => typeof g === 'string' && g.trim().length > 0).map((g) => g.trim())
+    : [];
+  if (globs.filter((g) => !g.startsWith('!')).length === 0) {
+    return null;
+  }
+
+  const excludeGlobs = Array.isArray(rule.excludeGlobs)
+    ? rule.excludeGlobs
+        .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+        .map((g) => g.trim())
+    : undefined;
+  if (
+    excludeGlobs?.some((g) => {
+      const cleaned = g.replace(/^!/, '').trim();
+      return cleaned === '*' || cleaned === '**' || cleaned === '**/*';
+    })
+  ) {
+    return null;
+  }
+
+  // Force `team-memory-` namespace so Team Memory can NEVER overwrite builtin rules (e.g. ng-xss-innerhtml)
+  const safeId = normalizeTeamMemoryRuleId(rule.id, fallbackSlug);
+  if (BUILTIN_RULE_ID_SET.has(safeId)) {
+    return null;
+  }
+
+  let candidate: ReviewRule = {
+    ...rule,
+    id: safeId,
+    globs,
+    ...(excludeGlobs && excludeGlobs.length > 0 ? { excludeGlobs } : { excludeGlobs: undefined }),
+  };
+
+  if (candidate.engine === 'ast-grep') {
+    const pat = typeof candidate.pattern === 'string' ? candidate.pattern.trim() : '';
+    if (!pat) return null;
+    const validation = validateAstGrepPattern(pat, candidate.astGrepLanguage ?? 'typescript');
+    if (!validation.valid) {
+      return null;
+    }
+    candidate = { ...candidate, pattern: pat };
+  }
+
+  return ensureSafeSuggestedRule(candidate);
+}
+
 function ensureSafeSuggestedRule(rule: ReviewRule): ReviewRule {
-  if (rule.engine === 'ast-regex' || (rule.engine === 'structure' && rule.pattern)) {
-    const safety = checkRegexSafety(rule.pattern ?? '');
+  let candidate: ReviewRule = {
+    ...rule,
+    id: normalizeTeamMemoryRuleId(rule.id),
+  };
+  if (candidate.engine === 'ast-regex' || (candidate.engine === 'structure' && candidate.pattern)) {
+    const safety = checkRegexSafety(candidate.pattern ?? '');
     if (!safety.safe) {
-      return {
-        ...rule,
+      const safeDesc = containsTeamMemoryPromptInjection(candidate.description)
+        ? candidate.name
+        : candidate.description;
+      candidate = {
+        ...candidate,
         engine: 'ai-scoped',
         pattern: undefined,
         promptInstruction:
-          rule.promptInstruction ??
-          `Enforce this learned team convention: ${rule.description}. Flag only concrete violations with exact lines.`,
+          candidate.promptInstruction && !containsTeamMemoryPromptInjection(candidate.promptInstruction)
+            ? candidate.promptInstruction
+            : `Enforce this learned team convention: ${safeDesc}. Flag only concrete violations with exact lines.`,
       };
     }
   }
-  return rule;
+
+  // Self-verify against the rule's own goodExample (must-not-match) so we never emit self-contradicting rules
+  if (candidate.goodExample && candidate.engine !== 'ast-builtin' && candidate.engine !== 'ai-scoped') {
+    const dryRes = dryRunRule({
+      repoPath: '',
+      rule: candidate,
+      mustMatch: candidate.badExample ? [candidate.badExample] : [],
+      mustNotMatch: [candidate.goodExample],
+    });
+    const failedGood = dryRes.testResults.some((t) => t.kind === 'must-not-match' && !t.passed);
+    if (failedGood) {
+      const safeDesc = containsTeamMemoryPromptInjection(candidate.description)
+        ? candidate.name
+        : candidate.description;
+      candidate = {
+        ...candidate,
+        engine: 'ai-scoped',
+        pattern: undefined,
+        triggers: undefined,
+        promptInstruction:
+          candidate.promptInstruction && !containsTeamMemoryPromptInjection(candidate.promptInstruction)
+            ? candidate.promptInstruction
+            : `Enforce this learned team convention: ${safeDesc}. Flag only concrete violations with exact lines.`,
+      };
+    }
+  }
+
+  return candidate;
 }
 
 function isCrossFeatureComment(comment: RawHistoricalPrComment): boolean {
@@ -466,9 +608,9 @@ const THEME_DEFINITIONS: ThemeDefinition[] = [
         severity: 'medium',
         globs: ['**/*.component.ts'],
         excludeGlobs: ['**/*.spec.ts'],
-        triggers: ['@Component', 'ChangeDetectionStrategy'],
+        triggers: ['@Component'],
         promptInstruction:
-          'Verify that every Angular @Component declares `changeDetection: ChangeDetectionStrategy.OnPush`. Flag components missing OnPush or explicitly using ChangeDetectionStrategy.Default.',
+          'Verify that Angular @Component decorators specify changeDetection: ChangeDetectionStrategy.OnPush unless explicitly justified.',
         goodExample: `@Component({ selector: 'app-demo', changeDetection: ChangeDetectionStrategy.OnPush })`,
         badExample: `@Component({ selector: 'app-demo', templateUrl: './demo.component.html' })`,
         source: 'learned',
@@ -501,13 +643,15 @@ const THEME_DEFINITIONS: ThemeDefinition[] = [
         description:
           'Team đã nhiều lần chặn lỗi memory leak từ .subscribe() không hủy stream trong Component/Directive. Phải dùng takeUntilDestroyed(this.destroyRef) hoặc AsyncPipe/toSignal().',
         enabled: true,
-        engine: 'ast-regex',
+        engine: 'ai-scoped',
         category: 'ast',
         severity: 'critical',
         globs: ['**/*.component.ts', '**/*.directive.ts'],
         excludeGlobs: ['**/*.spec.ts'],
-        pattern: '\\.subscribe\\s*\\(',
-        goodExample: `this.data$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((v) => this.data.set(v));`,
+        triggers: ['.subscribe('],
+        promptInstruction:
+          'Flag RxJS .subscribe() calls inside Angular Components/Directives that lack stream cleanup across the full multi-line chain (takeUntilDestroyed, takeUntil, first(), take(1), or matching ngOnDestroy unsubscribe). Never flag multi-line .pipe(takeUntilDestroyed(...)).subscribe(...) chains.',
+        goodExample: `this.data$.pipe(\n  takeUntilDestroyed(this.destroyRef)\n).subscribe((v) => this.data.set(v));`,
         badExample: `this.data$.subscribe((v) => (this.data = v));`,
         source: 'learned',
         createdAt: new Date().toISOString(),
@@ -686,7 +830,7 @@ const THEME_DEFINITIONS: ThemeDefinition[] = [
         category: 'structure',
         severity: 'high',
         globs: ['**/features/**/*.ts', '**/modules/**/*.ts', '!**/*.spec.ts'],
-        triggers: ['import ', 'features/', '../'],
+        triggers: ['features/', '../'],
         promptInstruction:
           'Check whether this feature module imports internal files from another sibling feature module (e.g., features/crm importing features/checkout). Flag cross-feature imports and advise moving shared types/helpers into shared/.',
         goodExample: `import { CheckoutSummary } from '@shared/models/checkout.model';`,
@@ -719,7 +863,8 @@ const THEME_DEFINITIONS: ThemeDefinition[] = [
         category: 'security',
         severity: 'critical',
         globs: ['**/*.component.html', '**/*.ts', '!**/*.spec.ts'],
-        pattern: '(\\[innerHTML\\]|\\.innerHTML\\s*=|bypassSecurityTrust)',
+        pattern:
+          '^(?!.*\\|\\s*(?:safeHtml|dompurify)\\b)(?!.*\\bDOMPurify\\.sanitize\\s*\\().*(?:\\[innerHTML\\]|\\.innerHTML\\s*=|\\bbypassSecurityTrust\\w*\\s*\\()',
         goodExample: `<p>{{ safeMessage() }}</p>`,
         badExample: `<div [innerHTML]="userBio"></div>`,
         source: 'learned',
@@ -1058,7 +1203,6 @@ async function collectLocalHistoryFallbackSignals(repoReal: string): Promise<{
       currentCommit = null;
     };
 
-    let syntheticCommitIdx = 1;
     for (const line of lines) {
       if (line.startsWith('COMMIT|')) {
         flushCommit();
@@ -1067,8 +1211,11 @@ async function collectLocalHistoryFallbackSignals(repoReal: string): Promise<{
         const author = parts[2] ?? 'local-dev';
         const date = parts[3] ?? new Date().toISOString();
         const subject = parts.slice(4).join('|').trim();
-        const prMatch = subject.match(/#(\d{1,6})/);
-        const prNum = prMatch?.[1] ? Number.parseInt(prMatch[1], 10) : syntheticCommitIdx++;
+        // Only record real GitHub PR references (merge/squash commits); never fabricate synthetic PR numbers
+        const prMatch =
+          subject.match(/\(#(\d{1,6})\)\s*$/) ??
+          subject.match(/\bMerge pull request #(\d{1,6})\b/i);
+        const prNum = prMatch?.[1] ? Number.parseInt(prMatch[1], 10) : 0;
         currentCommit = { hash, author, date, subject, prNum, files: [] };
       } else if (currentCommit && line.includes('|')) {
         const filePart = line.split('|')[0]?.trim();
@@ -1080,29 +1227,8 @@ async function collectLocalHistoryFallbackSignals(repoReal: string): Promise<{
     flushCommit();
   }
 
-  // 2. Inspect existing .review-rules/ custom rules & suppressions
-  const customRules = loadCustomRules(repoReal);
-  const suppressions = loadSuppressions(repoReal);
-  for (const rule of customRules) {
-    if (rule.enabled && rule.description) {
-      comments.push({
-        prNumber: 0,
-        author: 'repo-rules',
-        path: rule.globs[0] ?? '.review-rules/rules.json',
-        body: `[.review-rules] ${rule.name}: ${rule.description}`,
-      });
-    }
-  }
-  for (const sup of suppressions.slice(0, 10)) {
-    if (sup.reason && sup.reason.length >= 12) {
-      comments.push({
-        prNumber: 0,
-        author: 'repo-suppressions',
-        path: sup.filePattern,
-        body: `[Suppression ${sup.ruleId}] ${sup.reason}`,
-      });
-    }
-  }
+  // 2. NEVER mine .review-rules/suppressions.json (user-dismissed false positives!) or
+  // .review-rules/rules.json into new enforceable team memory rules.
 
   // 3. Scan repo source files for cross-feature imports & recurring local patterns
   const sourceFiles = await collectRepoSourceFiles(repoReal);
@@ -1457,6 +1583,8 @@ function extractCustomKeywords(body: string): string[] {
     if (cleaned.length < 4 || cleaned.length > 42) return;
     const lower = cleaned.toLowerCase();
     if (CUSTOM_KEYWORD_STOPWORDS.has(lower)) return;
+    // Skip doc/config filenames (e.g. CLAUDE.md, AGENTS.md, rules.json) so we never generate junk doc rules
+    if (/\.(?:md|mdx|mdc|json|ya?ml|txt|lock|log)$/i.test(lower)) return;
     if (!/^[a-zA-Z_$@][a-zA-Z0-9_$.-]*$/.test(cleaned)) return;
     if (seen.has(lower)) return;
     seen.add(lower);
@@ -1766,7 +1894,7 @@ export async function learnTeamReviewMemory(
     const prNums = new Set(comments.map((c) => c.prNumber).filter((n) => n > 0));
     scannedPrCount = prNums.size > 0 ? prNums.size : localSignals.scannedCommitsCount;
     const prefix = warning ? `${warning} ` : '';
-    warning = `${prefix}Đã sử dụng chế độ Local History Fallback (phân tích git log, .review-rules/ và cấu trúc import trong repo).`;
+    warning = `${prefix}Đã sử dụng chế độ Local History Fallback (phân tích git log và cấu trúc import trong repo).`;
   }
 
   // Preserve previous approval/enabled flags if team-dna.json already existed
@@ -1835,24 +1963,71 @@ export async function saveTeamMemoryRulesToRepo(
     existingEffective.map((r) => normalizeTextForCompare(r.name)).filter(Boolean)
   );
 
+  const ruleSemanticSignature = (rule: ReviewRule): string =>
+    JSON.stringify({
+      id: rule.id,
+      name: rule.name,
+      description: rule.description,
+      enabled: rule.enabled,
+      engine: rule.engine,
+      category: rule.category,
+      severity: rule.severity,
+      globs: [...(rule.globs ?? [])].sort(),
+      excludeGlobs: [...(rule.excludeGlobs ?? [])].sort(),
+      pattern: rule.pattern ?? null,
+      fixPattern: rule.fixPattern ?? null,
+      triggers: [...(rule.triggers ?? [])].sort(),
+      promptInstruction: rule.promptInstruction ?? null,
+      allowedPaths: [...(rule.allowedPaths ?? [])].sort(),
+      disallowedPaths: [...(rule.disallowedPaths ?? [])].sort(),
+    });
+
+  const ruleFunctionalKey = (rule: ReviewRule): string | null => {
+    if (rule.engine === 'ast-regex' && rule.pattern) {
+      const positiveGlobs = [...(rule.globs ?? [])]
+        .filter((g) => !g.startsWith('!'))
+        .sort()
+        .join(',');
+      return `ast-regex::${rule.pattern.trim()}::${positiveGlobs}`;
+    }
+    return null;
+  };
+
+  const existingFunctionalKeys = new Set<string>();
+  for (const r of existingCustom) {
+    const fk = ruleFunctionalKey(r);
+    if (fk) existingFunctionalKeys.add(fk);
+  }
+
   let savedRulesCount = 0;
   let savedBoundariesCount = 0;
 
-  const mergeRuleCleanly = (rule: ReviewRule): boolean => {
-    const safeRule = ensureSafeSuggestedRule({
-      ...rule,
-      enabled: true,
-      source: 'learned',
-      createdAt: rule.createdAt ?? new Date().toISOString(),
-    });
+  const mergeRuleCleanly = (rule: ReviewRule, fallbackSlug?: string): boolean => {
+    const safeRule = validateAndSanitizeTeamMemoryRule(
+      {
+        ...rule,
+        enabled: true,
+        source: 'learned',
+        createdAt: rule.createdAt ?? new Date().toISOString(),
+      },
+      fallbackSlug
+    );
+    if (!safeRule) {
+      return false;
+    }
 
     const normName = normalizeTextForCompare(safeRule.name);
-    const alreadyInCustom = customById.has(safeRule.id);
+    const existingRule = customById.get(safeRule.id);
+    const funcKey = ruleFunctionalKey(safeRule);
 
-    if (alreadyInCustom) {
-      // Update existing learned rule cleanly without duplicating
+    if (existingRule) {
+      // Idempotent: if the exact same rule already exists unchanged, do not report as newly saved
+      if (ruleSemanticSignature(existingRule) === ruleSemanticSignature(safeRule)) {
+        return false;
+      }
       saveRule(repoReal, safeRule);
       customById.set(safeRule.id, safeRule);
+      if (funcKey) existingFunctionalKeys.add(funcKey);
       return true;
     }
 
@@ -1861,23 +2036,53 @@ export async function saveTeamMemoryRulesToRepo(
       return false;
     }
 
+    if (funcKey && existingFunctionalKeys.has(funcKey)) {
+      // Skip duplicate rule with identical engine + pattern + target globs (e.g. duplicate HttpClient rules)
+      return false;
+    }
+
     saveRule(repoReal, safeRule);
     customById.set(safeRule.id, safeRule);
     if (normName) existingNames.add(normName);
+    if (funcKey) existingFunctionalKeys.add(funcKey);
     return true;
+  };
+
+  const removePreviouslySavedTeamRule = (rawRuleId: string | undefined, fallbackSlug?: string): void => {
+    const candidateIds = new Set<string>();
+    if (typeof rawRuleId === 'string' && rawRuleId.trim().startsWith('team-memory-')) {
+      candidateIds.add(rawRuleId.trim());
+    }
+    candidateIds.add(normalizeTeamMemoryRuleId(rawRuleId, fallbackSlug));
+    for (const id of candidateIds) {
+      if (!id.startsWith('team-memory-') || BUILTIN_RULE_ID_SET.has(id)) continue;
+      if (customById.has(id)) {
+        deleteRule(repoReal, id);
+        customById.delete(id);
+      }
+    }
   };
 
   const updatedPatterns: TeamMemoryPattern[] = profile.patterns.map((pattern) => {
     if (!patternIdSet.has(pattern.id)) {
-      return pattern;
+      removePreviouslySavedTeamRule(pattern.suggestedRule?.id, slugify(pattern.id, 32) || 'pattern');
+      return {
+        ...pattern,
+        approved: false,
+      };
     }
-    const merged = mergeRuleCleanly(pattern.suggestedRule);
+    const merged = mergeRuleCleanly(pattern.suggestedRule, slugify(pattern.id, 32) || 'pattern');
     if (merged) {
       savedRulesCount++;
     }
+    const sanitizedRule = validateAndSanitizeTeamMemoryRule(
+      pattern.suggestedRule,
+      slugify(pattern.id, 32) || 'pattern'
+    );
     return {
       ...pattern,
-      approved: true,
+      ...(sanitizedRule ? { suggestedRule: sanitizedRule } : {}),
+      approved: Boolean(sanitizedRule),
     };
   });
 
@@ -1885,10 +2090,12 @@ export async function saveTeamMemoryRulesToRepo(
     const shouldEnable = hasExplicitBoundaryIds ? boundaryIdSet.has(boundary.id) : boundary.enabled;
     if (hasExplicitBoundaryIds && shouldEnable) {
       const boundaryRule = buildBoundaryReviewRule(boundary);
-      const merged = mergeRuleCleanly(boundaryRule);
+      const merged = mergeRuleCleanly(boundaryRule, slugify(boundary.id, 32) || 'boundary');
       if (merged) {
         savedBoundariesCount++;
       }
+    } else if (hasExplicitBoundaryIds && !shouldEnable) {
+      removePreviouslySavedTeamRule(`team-memory-${boundary.id}`);
     }
     return {
       ...boundary,
@@ -2021,6 +2228,7 @@ export function matchFindingsWithTeamMemory(
 
   const hints: TeamMemoryMatchHint[] = [];
   const enabledBoundaries = profile.boundaries.filter((b) => b.enabled);
+  const approvedPatterns = profile.patterns.filter((p) => p.approved === true);
 
   for (const finding of findings) {
     // Check explicit architectural boundary matches first (most specific)
@@ -2032,10 +2240,10 @@ export function matchFindingsWithTeamMemory(
       }
     }
 
-    // Check pattern matches and pick highest confidence score
+    // Check ONLY approved pattern matches and pick highest confidence score
     let bestPattern: TeamMemoryPattern | null = null;
     let bestScore = 0;
-    for (const pattern of profile.patterns) {
+    for (const pattern of approvedPatterns) {
       const score = scorePatternMatchForFinding(finding, pattern);
       if (score > bestScore) {
         bestScore = score;

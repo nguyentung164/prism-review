@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Check,
   CheckCheck,
@@ -160,6 +160,44 @@ function useIsTabletOrDesktop(): boolean {
   return matches;
 }
 
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  let textarea: HTMLTextAreaElement | null = null;
+  try {
+    textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    textarea.style.fontSize = '16px';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    if (textarea && textarea.parentNode) {
+      textarea.parentNode.removeChild(textarea);
+    }
+  }
+}
+
 export const TriageTab: React.FC<TriageTabProps> = ({
   run,
   client,
@@ -171,9 +209,11 @@ export const TriageTab: React.FC<TriageTabProps> = ({
   onNotify
 }) => {
   const isSplitViewport = useIsTabletOrDesktop();
+  const prefersReduced = useReducedMotion();
 
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [filter, setFilter] = useState<TriageFilter>('severe');
+  const [visibleLimit, setVisibleLimit] = useState<number>(80);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [swipeCodeOpenId, setSwipeCodeOpenId] = useState<string | null>(null);
@@ -182,6 +222,11 @@ export const TriageTab: React.FC<TriageTabProps> = ({
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [exporting, setExporting] = useState<'prompt' | 'share' | 'github' | null>(null);
+  const [copyFallbackPrompt, setCopyFallbackPrompt] = useState<{
+    markdown: string;
+    findingCount: number;
+  } | null>(null);
+  const fallbackCopyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Swipe Deck state
   const [swipeHistory, setSwipeHistory] = useState<SwipeHistoryEntry[]>([]);
@@ -189,6 +234,7 @@ export const TriageTab: React.FC<TriageTabProps> = ({
   const [includeDecidedInDeck, setIncludeDecidedInDeck] = useState(false);
   const [deckCursor, setDeckCursor] = useState(0);
   const [undoneFindingId, setUndoneFindingId] = useState<string | null>(null);
+  const [pendingFilterBaseline, setPendingFilterBaseline] = useState<number>(0);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [flyOut, setFlyOut] = useState<FlyOutState | null>(null);
 
@@ -225,7 +271,15 @@ export const TriageTab: React.FC<TriageTabProps> = ({
     setDrag(null);
     setFlyOut(null);
     setSheet(null);
+    setCopyFallbackPrompt(null);
+    setVisibleLimit(80);
+    setPendingFilterBaseline(0);
   }, [runId]);
+
+  // Reset pagination when filter or module filter changes
+  useEffect(() => {
+    setVisibleLimit(80);
+  }, [filter, normalizedModuleFilter]);
 
   // When a module filter is applied externally (e.g. from Architecture/Walkthrough), show all severities in that module
   useEffect(() => {
@@ -315,7 +369,11 @@ export const TriageTab: React.FC<TriageTabProps> = ({
     });
   }, [baseFindings, filter]);
 
-  const listFindings = useMemo(() => visibleFindings.slice(0, 80), [visibleFindings]);
+  const listFindings = useMemo(
+    () => visibleFindings.slice(0, visibleLimit),
+    [visibleFindings, visibleLimit]
+  );
+  const remainingListCount = Math.max(0, visibleFindings.length - listFindings.length);
 
   // Deck items: pending items within current filter (unless accepted filter or user opted to review all)
   const deckReviewAll = filter === 'accepted' || includeDecidedInDeck;
@@ -336,6 +394,28 @@ export const TriageTab: React.FC<TriageTabProps> = ({
     return pool;
   }, [visibleFindings, deckReviewAll, undoneFindingId]);
 
+  // Keep a stable denominator when triaging under the 'pending' filter so progress advances 1/N -> 2/N -> N/N
+  const pendingBaselineKey = `${runId ?? ''}::${filter}::${normalizedModuleFilter ?? ''}::${viewMode}`;
+  const lastBaselineKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (filter !== 'pending') {
+      lastBaselineKeyRef.current = pendingBaselineKey;
+      setPendingFilterBaseline(0);
+      return;
+    }
+    if (lastBaselineKeyRef.current !== pendingBaselineKey) {
+      lastBaselineKeyRef.current = pendingBaselineKey;
+      setPendingFilterBaseline(deckItems.length);
+    } else if (deckItems.length > pendingFilterBaseline) {
+      setPendingFilterBaseline(deckItems.length);
+    }
+  }, [pendingBaselineKey, filter, deckItems.length, pendingFilterBaseline]);
+
+  const swipeToggleBadgeCount = useMemo(() => {
+    if (filter === 'accepted') return visibleFindings.length;
+    return visibleFindings.filter((f) => f.decision === 'pending').length;
+  }, [filter, visibleFindings]);
+
   const activeDeckIndex = deckReviewAll ? deckCursor : 0;
   const activeDeckFinding = deckItems[activeDeckIndex] ?? null;
   const peekDeckFinding = deckItems[activeDeckIndex + 1] ?? null;
@@ -346,6 +426,14 @@ export const TriageTab: React.FC<TriageTabProps> = ({
   );
 
   const deckProgress = useMemo(() => {
+    if (filter === 'pending' && !deckReviewAll) {
+      const total = Math.max(pendingFilterBaseline, deckItems.length);
+      if (!activeDeckFinding) {
+        return { current: total, total };
+      }
+      const done = Math.max(0, total - deckItems.length);
+      return { current: Math.min(done + 1, total), total };
+    }
     if (!activeDeckFinding) {
       return { current: visibleFindings.length, total: visibleFindings.length };
     }
@@ -356,6 +444,8 @@ export const TriageTab: React.FC<TriageTabProps> = ({
     const current = Math.min(decidedInVisibleCount + 1, total);
     return { current, total };
   }, [
+    filter,
+    pendingFilterBaseline,
     activeDeckFinding,
     deckItems.length,
     deckReviewAll,
@@ -486,13 +576,24 @@ export const TriageTab: React.FC<TriageTabProps> = ({
   ) => {
     if (flyOut || updatingId) return;
 
+    triggerHaptic(intent === 'accepted' ? 'success' : 'medium');
+    setDrag(null);
+    crossedIntentRef.current = null;
+
+    if (prefersReduced) {
+      void handleDecision(finding, intent, {
+        falsePositiveReason: extra?.falsePositiveReason,
+        recordSwipeHistory: true,
+        skipHaptic: true,
+        successToast: extra?.successToast
+      });
+      return;
+    }
+
     const targetDx = intent === 'accepted' ? 420 : intent === 'dismissed' ? -420 : 0;
     const targetDy = intent === 'false-positive' ? -360 : 28;
     const targetRotate = intent === 'accepted' ? 16 : intent === 'dismissed' ? -16 : 0;
 
-    triggerHaptic(intent === 'accepted' ? 'success' : 'medium');
-    setDrag(null);
-    crossedIntentRef.current = null;
     setFlyOut({
       findingId: finding.id,
       dx: targetDx,
@@ -569,9 +670,15 @@ export const TriageTab: React.FC<TriageTabProps> = ({
     setExporting('prompt');
     try {
       const res = await client.generateFixPrompt(run.id);
-      await navigator.clipboard.writeText(res.markdown);
-      triggerHaptic('success');
-      onNotify('success', `Đã copy Fix Prompt (${res.findingCount} lỗi đã chọn).`);
+      const copied = await copyTextWithFallback(res.markdown);
+      if (copied) {
+        triggerHaptic('success');
+        onNotify('success', `Đã copy Fix Prompt (${res.findingCount} lỗi đã chọn).`);
+      } else {
+        triggerHaptic('warning');
+        setCopyFallbackPrompt({ markdown: res.markdown, findingCount: res.findingCount });
+        onNotify('info', 'Trình duyệt chặn tự động copy — hãy chọn và sao chép trong hộp thoại.');
+      }
     } catch (err) {
       triggerHaptic('error');
       onNotify('error', err instanceof Error ? err.message : 'Không thể tạo Fix Prompt');
@@ -598,16 +705,28 @@ export const TriageTab: React.FC<TriageTabProps> = ({
           if (shareErr instanceof DOMException && shareErr.name === 'AbortError') {
             return;
           }
-          // Fallback to clipboard if share sheet is unsupported in current context
-          await navigator.clipboard.writeText(res.markdown);
-          triggerHaptic('success');
-          onNotify('success', `Đã copy Fix Prompt (${res.findingCount} lỗi đã chọn).`);
+          // Fallback to clipboard / manual copy sheet if share sheet is unsupported in current context
+          const copied = await copyTextWithFallback(res.markdown);
+          if (copied) {
+            triggerHaptic('success');
+            onNotify('success', `Đã copy Fix Prompt (${res.findingCount} lỗi đã chọn).`);
+          } else {
+            triggerHaptic('warning');
+            setCopyFallbackPrompt({ markdown: res.markdown, findingCount: res.findingCount });
+            onNotify('info', 'Hãy sao chép thủ công Fix Prompt trong hộp thoại.');
+          }
           return;
         }
       }
-      await navigator.clipboard.writeText(res.markdown);
-      triggerHaptic('success');
-      onNotify('success', `Đã copy Fix Prompt (${res.findingCount} lỗi đã chọn).`);
+      const copied = await copyTextWithFallback(res.markdown);
+      if (copied) {
+        triggerHaptic('success');
+        onNotify('success', `Đã copy Fix Prompt (${res.findingCount} lỗi đã chọn).`);
+      } else {
+        triggerHaptic('warning');
+        setCopyFallbackPrompt({ markdown: res.markdown, findingCount: res.findingCount });
+        onNotify('info', 'Trình duyệt chặn tự động copy — hãy sao chép trong hộp thoại.');
+      }
     } catch (err) {
       triggerHaptic('error');
       onNotify('error', err instanceof Error ? err.message : 'Không thể chia sẻ Fix Prompt');
@@ -621,6 +740,11 @@ export const TriageTab: React.FC<TriageTabProps> = ({
     setExporting('github');
     try {
       const res = await client.publishGitHubDraft(run.id);
+      if (!res.success) {
+        triggerHaptic('error');
+        onNotify('error', res.error || 'Không thể xuất Draft Review lên GitHub.');
+        return;
+      }
       triggerHaptic('success');
       onNotify(
         'success',
@@ -910,7 +1034,7 @@ export const TriageTab: React.FC<TriageTabProps> = ({
               <span className="relative z-10 inline-flex items-center gap-1.5">
                 <Layers className="h-3.5 w-3.5" />
                 <span>Vuốt thẻ</span>
-                {counts.pending > 0 && (
+                {swipeToggleBadgeCount > 0 && (
                   <span
                     className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
                       viewMode === 'swipe'
@@ -918,7 +1042,7 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                         : 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
                     }`}
                   >
-                    {counts.pending}
+                    {swipeToggleBadgeCount}
                   </span>
                 )}
               </span>
@@ -1129,12 +1253,12 @@ export const TriageTab: React.FC<TriageTabProps> = ({
               </motion.div>
               <div className="space-y-1">
                 <div className="text-sm font-bold text-[var(--text-primary)]">
-                  {visibleFindings.length === 0
+                  {deckProgress.total === 0
                     ? 'Không có lỗi nào trong bộ lọc này'
                     : 'Đã vuốt xong toàn bộ lỗi chưa duyệt!'}
                 </div>
                 <p className="text-xs text-[var(--text-muted)]">
-                  {visibleFindings.length === 0
+                  {deckProgress.total === 0
                     ? 'Thử chuyển sang bộ lọc khác hoặc xóa bộ lọc module.'
                     : `Hiện có ${totalAcceptedCount} lỗi đã chọn sẵn sàng xuất Fix Prompt hoặc GitHub Draft.`}
                 </p>
@@ -1219,11 +1343,13 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                   onPointerUp={handleCardPointerUp}
                   onPointerCancel={handleCardPointerCancel}
                   className={`relative touch-none select-none overflow-hidden rounded-3xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)] ${
-                    drag?.dragging
-                      ? 'cursor-grabbing transition-none'
-                      : isFlyingActive
-                        ? 'transition-all duration-200 ease-out'
-                        : 'prism-card-promote cursor-grab transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
+                    prefersReduced
+                      ? 'cursor-grab'
+                      : drag?.dragging
+                        ? 'cursor-grabbing transition-none'
+                        : isFlyingActive
+                          ? 'transition-all duration-200 ease-out'
+                          : 'prism-card-promote cursor-grab transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
                   }`}
                   style={{
                     transform:
@@ -1489,6 +1615,20 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                 </motion.button>
               );
             })}
+            {remainingListCount > 0 && (
+              <motion.button
+                type="button"
+                whileTap={TAP_PRESS}
+                transition={SPRING_SNAPPY}
+                onClick={() => {
+                  triggerHaptic('light');
+                  setVisibleLimit((lim) => lim + 80);
+                }}
+                className="w-full rounded-2xl bg-[var(--bg-surface)] py-3 text-xs font-semibold text-violet-600 shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--bg-surface-2)] dark:text-violet-300"
+              >
+                Xem thêm (+{remainingListCount} lỗi còn lại)
+              </motion.button>
+            )}
           </div>
 
           {/* Right Full Detail & Live Code Slice Pane */}
@@ -1823,6 +1963,20 @@ export const TriageTab: React.FC<TriageTabProps> = ({
               </motion.div>
             );
           })}
+          {remainingListCount > 0 && (
+            <motion.button
+              type="button"
+              whileTap={TAP_PRESS}
+              transition={SPRING_SNAPPY}
+              onClick={() => {
+                triggerHaptic('light');
+                setVisibleLimit((lim) => lim + 80);
+              }}
+              className="w-full rounded-2xl bg-[var(--bg-surface)] py-3.5 text-xs font-semibold text-violet-600 shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--bg-surface-2)] dark:text-violet-300"
+            >
+              Xem thêm (+{remainingListCount} lỗi còn lại)
+            </motion.button>
+          )}
         </motion.div>
       )}
 
@@ -1887,7 +2041,7 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                   value={noteDraft}
                   onChange={(e) => setNoteDraft(e.target.value)}
                   placeholder="Nhập nội dung nhận xét sẽ xuất lên GitHub hoặc Fix Prompt…"
-                  className="w-full resize-none rounded-2xl bg-[var(--bg-elevated)] p-3 text-xs leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                  className="w-full resize-none rounded-2xl bg-[var(--bg-elevated)] p-3 text-[16px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                 />
                 {sheet.finding.editedMessage && (
                   <button
@@ -1941,7 +2095,7 @@ export const TriageTab: React.FC<TriageTabProps> = ({
                   value={fpReason}
                   onChange={(e) => setFpReason(e.target.value)}
                   placeholder="Hoặc nhập lý do cụ thể (không bắt buộc)…"
-                  className="h-11 w-full rounded-2xl bg-[var(--bg-elevated)] px-3.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                  className="h-11 w-full rounded-2xl bg-[var(--bg-elevated)] px-3.5 text-[16px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                 />
               </div>
             )}
@@ -1969,6 +2123,92 @@ export const TriageTab: React.FC<TriageTabProps> = ({
               >
                 {sheetSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 <span>{sheet.kind === 'edit-note' ? 'Lưu ghi chú' : 'Xác nhận Báo giả'}</span>
+              </motion.button>
+            </div>
+          </div>
+        )}
+      </MotionBottomSheet>
+
+      {/* Manual Copy Fallback Sheet when Clipboard API & execCommand are blocked (HTTP LAN) */}
+      <MotionBottomSheet
+        isOpen={Boolean(copyFallbackPrompt)}
+        onClose={() => setCopyFallbackPrompt(null)}
+        ariaLabel="Sao chép Fix Prompt thủ công"
+        grabberClassName="bg-[var(--bg-surface-2)]"
+        panelClassName="max-w-lg rounded-t-3xl bg-[var(--bg-surface)] pb-[calc(max(18px,env(safe-area-inset-bottom,0px))+10px)] shadow-2xl md:rounded-3xl md:pb-5"
+        header={
+          copyFallbackPrompt ? (
+            <div className="flex items-start justify-between gap-3 px-5 pt-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 text-sm font-bold text-[var(--text-primary)]">
+                  <Copy className="h-4 w-4 text-violet-500" />
+                  <span>Sao chép Fix Prompt ({copyFallbackPrompt.findingCount} lỗi)</span>
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Kết nối HTTP LAN hạn chế tự động copy. Bấm Chọn tất cả rồi Copy.
+                </p>
+              </div>
+              <motion.button
+                type="button"
+                whileTap={TAP_PRESS}
+                onClick={() => setCopyFallbackPrompt(null)}
+                aria-label="Đóng"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--bg-surface-2)] text-[var(--text-secondary)]"
+              >
+                <X className="h-4 w-4" />
+              </motion.button>
+            </div>
+          ) : null
+        }
+      >
+        {copyFallbackPrompt && (
+          <div className="space-y-3 px-5 pt-3">
+            <textarea
+              ref={fallbackCopyTextareaRef}
+              readOnly
+              rows={8}
+              value={copyFallbackPrompt.markdown}
+              onFocus={(e) => e.currentTarget.select()}
+              className="w-full resize-none rounded-2xl bg-[var(--bg-elevated)] p-3 font-mono text-[16px] leading-relaxed text-[var(--text-primary)] focus:outline-none"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <motion.button
+                type="button"
+                whileTap={TAP_PRESS}
+                onClick={() => setCopyFallbackPrompt(null)}
+                className="h-11 rounded-xl bg-[var(--bg-surface-2)] px-4 text-xs font-semibold text-[var(--text-secondary)]"
+              >
+                Đóng
+              </motion.button>
+              <motion.button
+                type="button"
+                whileTap={TAP_PRESS}
+                onClick={() => {
+                  const el = fallbackCopyTextareaRef.current;
+                  if (el) {
+                    el.focus();
+                    el.select();
+                    el.setSelectionRange(0, el.value.length);
+                    try {
+                      if (document.execCommand('copy')) {
+                        triggerHaptic('success');
+                        onNotify(
+                          'success',
+                          `Đã copy Fix Prompt (${copyFallbackPrompt.findingCount} lỗi đã chọn).`
+                        );
+                        setCopyFallbackPrompt(null);
+                        return;
+                      }
+                    } catch {
+                      // user can tap OS Copy on the selected text
+                    }
+                  }
+                  onNotify('info', 'Đã chọn toàn bộ nội dung — hãy chạm Sao chép (Copy).');
+                }}
+                className="inline-flex h-11 items-center gap-1.5 rounded-xl bg-violet-600 px-4 text-xs font-semibold text-white"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>Chọn tất cả &amp; Copy</span>
               </motion.button>
             </div>
           </div>

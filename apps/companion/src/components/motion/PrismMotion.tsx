@@ -383,20 +383,24 @@ export const LiveSonarDot: React.FC<LiveSonarDotProps> = ({
   sizeClass = 'h-2 w-2',
   activeColorClass = 'bg-emerald-500',
   inactiveColorClass = 'bg-amber-400'
-}) => (
-  <span className={`relative inline-flex shrink-0 items-center justify-center ${sizeClass}`}>
-    {active && (
+}) => {
+  const prefersReduced = useReducedMotion();
+
+  return (
+    <span className={`relative inline-flex shrink-0 items-center justify-center ${sizeClass}`}>
+      {active && !prefersReduced && (
+        <span
+          aria-hidden="true"
+          className={`prism-sonar-ring absolute inline-flex h-full w-full rounded-full ${activeColorClass}`}
+        />
+      )}
       <span
-        aria-hidden="true"
-        className={`prism-sonar-ring absolute inline-flex h-full w-full rounded-full ${activeColorClass}`}
+        className={`relative inline-flex rounded-full ${sizeClass} ${
+          active
+            ? `${activeColorClass} shadow-[0_0_6px_rgba(16,185,129,0.75)]`
+            : `${inactiveColorClass}${prefersReduced ? '' : ' animate-pulse'}`
+        }`}
       />
-    )}
-    <span
-      className={`relative inline-flex rounded-full ${sizeClass} ${
-        active
-          ? `${activeColorClass} shadow-[0_0_6px_rgba(16,185,129,0.75)]`
-          : `${inactiveColorClass} animate-pulse`
-      }`}
-    />
-  </span>
-);
+    </span>
+  );
+};

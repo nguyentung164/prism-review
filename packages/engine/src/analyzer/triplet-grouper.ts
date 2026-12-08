@@ -1,4 +1,5 @@
 import path from 'node:path';
+import ts from 'typescript';
 import type {
   AngularUnit,
   FeatureCluster,
@@ -86,14 +87,19 @@ export function classifyReadingChapter(unit: AngularUnit): ReadingChapterId {
   }
   if (
     normalizedPaths.some((p) => UI_COMPONENT_FILE_RE.test(p)) ||
-    unit.files.some(
-      (f) =>
+    unit.files.some((f) => {
+      if (
         f.role === 'component-ts' ||
         f.role === 'component-html' ||
         f.role === 'component-scss' ||
         f.role === 'directive' ||
-        f.role === 'pipe',
-    )
+        f.role === 'pipe'
+      ) {
+        return true;
+      }
+      const dec = inspectAngularTsDecorators(f).primaryDecorator;
+      return dec === 'Component' || dec === 'Directive' || dec === 'Pipe';
+    })
   ) {
     return 'ui-components';
   }
@@ -146,8 +152,164 @@ function toPascalCase(str: string): string {
 }
 
 function getComponentBasePath(filePath: string): string | null {
-  const match = filePath.match(/^(.+)\.component\.(ts|html|scss|css|sass|less|spec\.ts)$/i);
+  const match = filePath.match(/^(.+)\.component\.(ts|html|scss|css|sass|less|(?:spec|test)\.ts)$/i);
   return match ? match[1] : null;
+}
+
+const NON_COMPONENT_ANGULAR_SUFFIX_RE =
+  /\.(?:service|guard|interceptor|directive|pipe|routes|routing|module|spec|test|controller|dto|entity|model|models|interface|const|constants|enum|types|type|config|util|utils|helper|helpers|store|state|facade|d)\.ts$/i;
+
+const NON_COMPONENT_STEM_NAMES = new Set([
+  'index',
+  'main',
+  '404',
+  '500',
+  'error',
+  'styles',
+  'style',
+  'theme',
+  'themes',
+  'variables',
+  'vars',
+  'tokens',
+  'mixins',
+  'reset',
+  'normalize',
+  'global',
+  'globals',
+  'base',
+  'typography',
+  'colors',
+  'palette',
+  'layout',
+  'favicon',
+]);
+
+const NON_COMPONENT_DIR_RE = /(?:^|\/)(?:public|assets|docs|e2e|styles|themes|tokens|storybook|stories)\//i;
+const ANGULAR_APP_DIR_RE = /(?:^|\/)(?:src\/app|features|components|pages|shared|views)\//i;
+const ANGULAR_TEMPLATE_SYNTAX_RE = /(?:\{\{[\s\S]*?\}\}|@(?:if|for|switch|defer|let)\s*\(|\*ng(?:If|For|Switch)\b|\[\(?[a-zA-Z0-9_.-]+\)?\]="|\([a-zA-Z0-9_.-]+\)=")/;
+const FUNCTIONAL_ROUTING_AUTH_RE = /\b(?:CanActivateFn|CanActivateChildFn|CanDeactivateFn|CanMatchFn|CanLoadFn|ResolveFn|HttpInterceptorFn)\b/;
+
+interface AngularTsDecoratorInfo {
+  primaryDecorator: 'Component' | 'Injectable' | 'Directive' | 'Pipe' | 'NgModule' | null;
+  companionRelPaths: string[];
+  isFunctionalRoutingAuth: boolean;
+}
+
+function inspectAngularTsDecorators(file: ParsedFileDiff): AngularTsDecoratorInfo {
+  const empty: AngularTsDecoratorInfo = {
+    primaryDecorator: null,
+    companionRelPaths: [],
+    isFunctionalRoutingAuth: false,
+  };
+  const norm = file.path.replace(/\\/g, '/');
+  if (!norm.endsWith('.ts') || TEST_FILE_RE.test(norm) || !file.newContent) return empty;
+
+  const content = file.newContent;
+  const hasPossibleDecorator = /@(?:Component|Injectable|Directive|Pipe|NgModule)\s*\(/.test(content);
+  const hasPossibleFunctionalAuth = FUNCTIONAL_ROUTING_AUTH_RE.test(content);
+  if (!hasPossibleDecorator && !hasPossibleFunctionalAuth) return empty;
+
+  try {
+    const sf = ts.createSourceFile(norm, content, ts.ScriptTarget.Latest, true);
+    const dir = path.posix.dirname(norm);
+    let primaryDecorator: AngularTsDecoratorInfo['primaryDecorator'] = null;
+    const companionRelPaths: string[] = [];
+    let isFunctionalRoutingAuth = false;
+
+    const addRelUrl = (rawUrl: string): void => {
+      const cleaned = rawUrl.trim();
+      if (!cleaned) return;
+      const joined =
+        dir === '.'
+          ? path.posix.normalize(cleaned)
+          : path.posix.normalize(path.posix.join(dir, cleaned));
+      companionRelPaths.push(joined);
+    };
+
+    for (const stmt of sf.statements) {
+      if (ts.isClassDeclaration(stmt) && ts.canHaveDecorators(stmt)) {
+        for (const dec of ts.getDecorators(stmt) ?? []) {
+          if (!ts.isCallExpression(dec.expression)) continue;
+          const expr = dec.expression.expression;
+          const decName = ts.isIdentifier(expr)
+            ? expr.text
+            : ts.isPropertyAccessExpression(expr)
+              ? expr.name.text
+              : null;
+          if (
+            decName === 'Component' ||
+            decName === 'Injectable' ||
+            decName === 'Directive' ||
+            decName === 'Pipe' ||
+            decName === 'NgModule'
+          ) {
+            // Prioritize Component > Injectable > Directive > Pipe > NgModule
+            if (!primaryDecorator || decName === 'Component') {
+              primaryDecorator = decName;
+            }
+            if (decName === 'Component') {
+              const arg = dec.expression.arguments[0];
+              if (arg && ts.isObjectLiteralExpression(arg)) {
+                for (const prop of arg.properties) {
+                  if (!ts.isPropertyAssignment(prop)) continue;
+                  const key = prop.name.getText(sf).replace(/^['"]|['"]$/g, '');
+                  if (key === 'templateUrl' || key === 'styleUrl') {
+                    if (
+                      ts.isStringLiteral(prop.initializer) ||
+                      ts.isNoSubstitutionTemplateLiteral(prop.initializer)
+                    ) {
+                      addRelUrl(prop.initializer.text);
+                    }
+                  } else if (key === 'styleUrls' && ts.isArrayLiteralExpression(prop.initializer)) {
+                    for (const el of prop.initializer.elements) {
+                      if (ts.isStringLiteral(el) || ts.isNoSubstitutionTemplateLiteral(el)) {
+                        addRelUrl(el.text);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (decl.type && FUNCTIONAL_ROUTING_AUTH_RE.test(decl.type.getText(sf))) {
+            isFunctionalRoutingAuth = true;
+          }
+        }
+      }
+    }
+
+    return { primaryDecorator, companionRelPaths, isFunctionalRoutingAuth };
+  } catch {
+    return empty;
+  }
+}
+
+function isModernAngularComponentTs(file: ParsedFileDiff): boolean {
+  const norm = file.path.replace(/\\/g, '/');
+  if (!norm.endsWith('.ts')) return false;
+  if (getComponentBasePath(norm)) return false;
+  if (NON_COMPONENT_ANGULAR_SUFFIX_RE.test(norm)) return false;
+  if (!file.newContent) return false;
+  return inspectAngularTsDecorators(file).primaryDecorator === 'Component';
+}
+
+function isComponentTsFile(file: ParsedFileDiff): boolean {
+  if (file.role === 'component-ts') return true;
+  const lower = file.path.toLowerCase();
+  return lower.endsWith('.ts') && !TEST_FILE_RE.test(lower);
+}
+
+function isComponentHtmlFile(file: ParsedFileDiff): boolean {
+  return file.role === 'component-html' || file.path.toLowerCase().endsWith('.html');
+}
+
+function isComponentStyleFile(file: ParsedFileDiff): boolean {
+  if (file.role === 'component-scss') return true;
+  return /\.(?:scss|css|sass|less)$/i.test(file.path);
 }
 
 function getReactComponentAnchorBase(filePath: string): string | null {
@@ -258,8 +420,13 @@ function mapFileToUnitKind(file: ParsedFileDiff): AngularUnit['kind'] {
       return 'i18n';
     case 'config':
       return 'config';
-    default:
+    default: {
+      // Angular 19/20 suffix-less services (`@Injectable()` cart-api.ts) and functional guards/interceptors
+      const info = inspectAngularTsDecorators(file);
+      if (info.primaryDecorator === 'Injectable') return 'service';
+      if (info.isFunctionalRoutingAuth) return 'routing-auth';
       return 'standalone';
+    }
   }
 }
 
@@ -306,8 +473,8 @@ function computeRisk(
   }
 
   if (kind === 'component-triplet') {
-    const hasTs = files.some((f) => f.role === 'component-ts');
-    const hasHtml = files.some((f) => f.role === 'component-html');
+    const hasTs = files.some((f) => isComponentTsFile(f));
+    const hasHtml = files.some((f) => isComponentHtmlFile(f));
     if (hasTs && hasHtml) {
       score += 22;
       reasons.push('Thay đổi đồng thời logic (.ts) và giao diện (.html) của Component');
@@ -431,6 +598,126 @@ export function groupIntoAngularUnits(files: ParsedFileDiff[]): {
     }
   }
 
+  // Track React `.tsx`/`.jsx` anchors upfront so Pass 0b never steals React companion stylesheets/tests
+  const reactAnchorBaseSet = new Set<string>();
+  for (const file of standaloneFiles) {
+    const reactBase = getReactComponentAnchorBase(file.path);
+    if (reactBase) reactAnchorBaseSet.add(reactBase);
+  }
+
+  // Pass 0a: Angular 19.2+/20 suffix-less components anchored by a real AST `@Component(...)` `.ts` file
+  // (`foo.ts` + `foo.html` + `foo.scss` + `foo.spec.ts` / `foo.test.ts` + explicit `templateUrl`/`styleUrl(s)`)
+  const modernAngularAnchors = new Map<string, { file: ParsedFileDiff; explicitCompanions: Set<string> }>();
+  for (const file of standaloneFiles) {
+    if (isModernAngularComponentTs(file)) {
+      const norm = file.path.replace(/\\/g, '/');
+      const base = norm.slice(0, -3); // strip `.ts`
+      if (!componentGroups.has(base)) {
+        const info = inspectAngularTsDecorators(file);
+        modernAngularAnchors.set(base, {
+          file,
+          explicitCompanions: new Set(info.companionRelPaths),
+        });
+      }
+    }
+  }
+
+  const consumedModernAngular = new Set<ParsedFileDiff>();
+  if (modernAngularAnchors.size > 0) {
+    const explicitCompanionToBase = new Map<string, string>();
+    for (const [base, entry] of modernAngularAnchors.entries()) {
+      componentGroups.set(base, [entry.file]);
+      consumedModernAngular.add(entry.file);
+      for (const compRel of entry.explicitCompanions) {
+        explicitCompanionToBase.set(compRel, base);
+      }
+    }
+
+    for (const file of standaloneFiles) {
+      if (consumedModernAngular.has(file)) continue;
+      const norm = file.path.replace(/\\/g, '/').replace(/^\.\//, '');
+      const explicitBase = explicitCompanionToBase.get(norm);
+      if (explicitBase && componentGroups.has(explicitBase)) {
+        componentGroups.get(explicitBase)!.push(file);
+        consumedModernAngular.add(file);
+        continue;
+      }
+      const companionMatch = norm.match(/^(.+)\.(html|scss|css|sass|less|spec\.ts|test\.ts)$/i);
+      if (!companionMatch) continue;
+      const candBase = companionMatch[1];
+      if (modernAngularAnchors.has(candBase)) {
+        componentGroups.get(candBase)!.push(file);
+        consumedModernAngular.add(file);
+      }
+    }
+  }
+
+  // Pass 0b: Angular 19/20 suffix-less template/style-only component edits (when `foo.ts` was NOT modified in the PR,
+  // e.g. `order-card.html` + `order-card.scss`, `order-card.html` alone, or `order-card/order-card.scss`!)
+  const suffixlessAssetCandidates = new Map<string, ParsedFileDiff[]>();
+  for (const file of standaloneFiles) {
+    if (consumedModernAngular.has(file)) continue;
+    const norm = file.path.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (NON_COMPONENT_DIR_RE.test(norm)) continue;
+    const m = norm.match(/^(.+)\.(html|scss|css|sass|less|spec\.ts|test\.ts)$/i);
+    if (!m) continue;
+    const candBase = m[1];
+    // Never group files that belong to a `.component.*` or React `.tsx`/`.jsx` or non-component suffix (e.g. `order.service.spec.ts`)
+    if (
+      componentGroups.has(candBase) ||
+      reactAnchorBaseSet.has(candBase) ||
+      /\.component$/i.test(candBase) ||
+      NON_COMPONENT_ANGULAR_SUFFIX_RE.test(`${candBase}.ts`)
+    ) {
+      continue;
+    }
+    const stemLower = path.posix.basename(candBase).toLowerCase();
+    if (NON_COMPONENT_STEM_NAMES.has(stemLower)) continue;
+    // Skip CSS Modules (`*.module.scss` / `*.module.css`) which are React/Next.js stylesheets
+    if (stemLower.endsWith('.module')) continue;
+
+    const list = suffixlessAssetCandidates.get(candBase) ?? [];
+    list.push(file);
+    suffixlessAssetCandidates.set(candBase, list);
+  }
+
+  for (const [candBase, groupFiles] of suffixlessAssetCandidates.entries()) {
+    const htmlFile = groupFiles.find((f) => isComponentHtmlFile(f));
+    const styleFile = groupFiles.find((f) => isComponentStyleFile(f));
+    const hasTestFile = groupFiles.some((f) => f.role === 'spec' || TEST_FILE_RE.test(f.path));
+
+    const stemLower = path.posix.basename(candBase).toLowerCase();
+    const parentDirLower = path.posix.basename(path.posix.dirname(candBase)).toLowerCase();
+    const inAngularAppDir = ANGULAR_APP_DIR_RE.test(candBase);
+
+    const isSuffixlessComponentTemplateEdit =
+      Boolean(htmlFile) &&
+      (groupFiles.length >= 2 ||
+        inAngularAppDir ||
+        Boolean(htmlFile?.newContent && ANGULAR_TEMPLATE_SYNTAX_RE.test(htmlFile.newContent)));
+
+    const isSuffixlessComponentStyleEdit =
+      Boolean(styleFile) &&
+      (hasTestFile ||
+        (inAngularAppDir && stemLower === parentDirLower) ||
+        Boolean(styleFile?.newContent && /:host\b/.test(styleFile.newContent)));
+
+    if (isSuffixlessComponentTemplateEdit || isSuffixlessComponentStyleEdit) {
+      componentGroups.set(candBase, groupFiles);
+      for (const f of groupFiles) consumedModernAngular.add(f);
+    }
+  }
+
+  if (consumedModernAngular.size > 0) {
+    let writeIdx = 0;
+    for (let i = 0; i < standaloneFiles.length; i++) {
+      if (!consumedModernAngular.has(standaloneFiles[i])) {
+        standaloneFiles[writeIdx++] = standaloneFiles[i];
+      }
+    }
+    standaloneFiles.length = writeIdx;
+  }
+
   const units: AngularUnit[] = [];
   const usedIds = new Set<string>();
 
@@ -446,16 +733,17 @@ export function groupIntoAngularUnits(files: ParsedFileDiff[]): {
 
   // Build component-triplet units
   for (const [basePath, groupFiles] of componentGroups.entries()) {
-    // Sort triplet files cleanly: .component.ts, .component.html, .component.scss, .component.spec.ts
-    const roleOrder: Record<string, number> = {
-      'component-ts': 0,
-      'component-html': 1,
-      'component-scss': 2,
-      spec: 3,
+    // Sort triplet files cleanly: .ts, .html, .scss/.css, .spec.ts (supports both .component.* and Angular 19.2+/20 suffix-less)
+    const tripletOrder = (f: ParsedFileDiff): number => {
+      if (isComponentTsFile(f)) return 0;
+      if (isComponentHtmlFile(f)) return 1;
+      if (isComponentStyleFile(f)) return 2;
+      if (f.role === 'spec' || TEST_FILE_RE.test(f.path)) return 3;
+      return 9;
     };
-    groupFiles.sort((a, b) => (roleOrder[a.role] ?? 9) - (roleOrder[b.role] ?? 9));
+    groupFiles.sort((a, b) => tripletOrder(a) - tripletOrder(b));
 
-    const tsFile = groupFiles.find((f) => f.role === 'component-ts');
+    const tsFile = groupFiles.find((f) => isComponentTsFile(f));
     const derivedName =
       extractClassNameFromTs(tsFile?.newContent) ??
       `${toPascalCase(path.posix.basename(basePath))}Component`;

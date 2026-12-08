@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import {
   DEFAULT_REVIEW_RULES,
@@ -862,7 +863,30 @@ async function runScenario4FullStackContractDrift(): Promise<VerificationBenchma
 
 export async function runLocalVerificationBenchmark(
   repoPath: string,
-): Promise<VerificationBenchmarkReport> {
+): Promise<
+  VerificationBenchmarkReport & {
+    synthetic: true;
+    benchmarkKind: 'synthetic-engine-self-test';
+    note: string;
+  }
+> {
+  if (typeof repoPath !== 'string' || repoPath.trim().length === 0 || !fs.existsSync(repoPath)) {
+    const err = new Error(
+      `Invalid repoPath "${String(repoPath ?? '')}": repository directory does not exist.`,
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const stat = fs.statSync(repoPath);
+  if (!stat.isDirectory()) {
+    const err = new Error(
+      `Invalid repoPath "${repoPath}": path must be an existing repository directory.`,
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+
   const cases: VerificationBenchmarkCase[] = [
     await runScenario1SelectorSelfHealing(),
     await runScenario2AngularOnPushHygiene(),
@@ -885,7 +909,13 @@ export async function runLocalVerificationBenchmark(
   return {
     generatedAt: new Date().toISOString(),
     repoPath,
-    cases,
+    synthetic: true,
+    benchmarkKind: 'synthetic-engine-self-test',
+    note: 'Synthetic Engine Self-Test: runs 4 fixed in-memory verification fixtures to validate engine capabilities (not a live measurement of your repository code).',
+    cases: cases.map((c) => ({
+      ...c,
+      name: c.name.startsWith('[Synthetic]') ? c.name : `[Synthetic] ${c.name}`,
+    })),
     avgBaselinePassRate,
     avgFinalPassRate,
     deltaPct,

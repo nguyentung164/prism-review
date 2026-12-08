@@ -146,26 +146,58 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - 1)}…`;
 }
 
+const MERMAID_SEQ_RESERVED_RE =
+  /^(?:end|loop|alt|else|opt|par|and|critical|option|break|rect|note|box|activate|deactivate|autonumber|participant|actor)$/i;
+
 function sanitizeMermaidLabel(raw: string, maxLen = 46): string {
   const cleaned = raw
-    .replace(/["`]/g, "'")
     .replace(/[\r\n\t]+/g, ' ')
-    .replace(/[<>]/g, '')
+    .replace(/&(?:#?\w+);/g, ' ')
+    .replace(/%%/g, ' ')
+    .replace(/["`\\]/g, "'")
+    .replace(/[\[\](){}<>]/g, ' ')
+    .replace(/[;|#]/g, ' ')
+    .replace(/&/g, ' and ')
+    .replace(/\s+\//g, '/')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return 'Node';
   return truncateText(cleaned, maxLen);
 }
 
+function sanitizeMermaidSequenceParticipant(raw: string, maxLen = 38): string {
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/&(?:#?\w+);/g, ' ')
+    .replace(/%%/g, ' ')
+    .replace(/["`\\]/g, '')
+    .replace(/[\[\](){}<>]/g, ' ')
+    .replace(/[;|#:]/g, ' ')
+    .replace(/&/g, ' and ')
+    .replace(/-+>/g, ' ')
+    .replace(/\s+\//g, '/')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Participant';
+  const safe = MERMAID_SEQ_RESERVED_RE.test(cleaned) ? `${cleaned}_node` : cleaned;
+  return truncateText(safe, maxLen);
+}
+
 function sanitizeMermaidSequenceText(raw: string, maxLen = 60): string {
   const cleaned = raw
     .replace(/[\r\n\t]+/g, ' ')
-    .replace(/[;#]/g, ' ')
+    .replace(/&(?:#?\w+);/g, ' ')
+    .replace(/%%/g, ' ')
+    .replace(/["`\\]/g, "'")
+    .replace(/[\[\](){}<>]/g, ' ')
+    .replace(/[;|#]/g, ' ')
     .replace(/:/g, ' ·')
-    .replace(/"/g, "'")
+    .replace(/&/g, ' and ')
+    .replace(/-+>/g, ' ')
+    .replace(/\s+\//g, '/')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned) return 'call()';
+  if (!cleaned) return 'call';
   return truncateText(cleaned, maxLen);
 }
 
@@ -1040,12 +1072,14 @@ function buildSequenceMermaid(
     }
     usedAliases.add(alias);
     aliasById.set(participant.id, alias);
-    lines.push(`  participant ${alias} as "${sanitizeMermaidLabel(participant.label, 38)}"`);
+    lines.push(`  participant ${alias} as ${sanitizeMermaidSequenceParticipant(participant.label, 38)}`);
   }
 
   if (steps.length === 0) {
     const firstAlias = aliasById.get(participants[0].id)!;
-    lines.push(`  Note over ${firstAlias}: Structural change only (no direct runtime call in diff)`);
+    lines.push(
+      `  Note over ${firstAlias}: ${sanitizeMermaidSequenceText('Structural change only · no direct runtime call in diff', 64)}`,
+    );
     return lines.join('\n');
   }
 
@@ -1063,7 +1097,7 @@ function buildSequenceMermaid(
 
     const labelBase =
       step.diagnosticCode && !step.label.includes(step.diagnosticCode)
-        ? `${step.label} [${step.diagnosticCode}]`
+        ? `${step.label} · ${step.diagnosticCode}`
         : step.label;
     const safeMsg = sanitizeMermaidSequenceText(labelBase, 64);
     lines.push(`  ${fromAlias}${arrow}${toAlias}: ${safeMsg}`);
@@ -2066,55 +2100,57 @@ function buildBeforeAfterMermaid(items: ArchifyBeforeAfterItem[]): string {
     if (item.status === 'added') {
       hasAddedNode = true;
       const aId = `after_${slug}`;
-      afterNodes.push(`    ${aId}["+ ${shortLabel}"]`);
-      edgeLines.push(`  before_new_origin -->|"Thêm mới"| ${aId}`);
+      afterNodes.push(`    ${aId}["${sanitizeMermaidLabel(`+ ${shortLabel}`, 34)}"]`);
+      edgeLines.push(`  before_new_origin -->|"${sanitizeMermaidLabel('Thêm mới', 22)}"| ${aId}`);
     } else if (item.status === 'removed') {
       hasRemovedNode = true;
       const bId = `before_${slug}`;
       beforeNodes.push(`    ${bId}["${shortLabel}"]`);
-      edgeLines.push(`  ${bId} -.->|"Đã xoá"| after_removed_sink`);
+      edgeLines.push(`  ${bId} -.->|"${sanitizeMermaidLabel('Đã xoá', 22)}"| after_removed_sink`);
     } else if (item.status === 'broken-external') {
       const bId = `before_${slug}`;
       const aId = `after_${slug}`;
       const diagMatch = item.afterSummary.match(COMPILER_CODE_RE);
       const isCompileBroken = item.findingCount > 0 || Boolean(diagMatch);
       const edgeLabel = diagMatch ? diagMatch[0] : 'Blast Radius';
-      beforeNodes.push(`    ${bId}["${shortLabel} · OK"]`);
-      afterNodes.push(`    ${aId}["${shortLabel} · ${isCompileBroken ? 'Vỡ' : 'Ảnh hưởng'}"]`);
+      beforeNodes.push(`    ${bId}["${sanitizeMermaidLabel(`${shortLabel} · OK`, 36)}"]`);
+      afterNodes.push(
+        `    ${aId}["${sanitizeMermaidLabel(`${shortLabel} · ${isCompileBroken ? 'Vỡ' : 'Ảnh hưởng'}`, 42)}"]`,
+      );
       edgeLines.push(`  ${bId} -.->|"${sanitizeMermaidLabel(edgeLabel, 22)}"| ${aId}`);
     } else if (item.status === 'circular') {
       const isNew = item.beforeSummary.toLowerCase().includes('chưa tồn tại');
       const aId = `after_${slug}`;
-      afterNodes.push(`    ${aId}["${shortLabel} · Circular"]`);
+      afterNodes.push(`    ${aId}["${sanitizeMermaidLabel(`${shortLabel} · Circular`, 42)}"]`);
       if (isNew) {
         hasAddedNode = true;
-        edgeLines.push(`  before_new_origin ==>|"Circular"| ${aId}`);
+        edgeLines.push(`  before_new_origin ==>|"${sanitizeMermaidLabel('Circular', 22)}"| ${aId}`);
       } else {
         const bId = `before_${slug}`;
         beforeNodes.push(`    ${bId}["${shortLabel}"]`);
-        edgeLines.push(`  ${bId} ==>|"Circular"| ${aId}`);
+        edgeLines.push(`  ${bId} ==>|"${sanitizeMermaidLabel('Circular', 22)}"| ${aId}`);
       }
     } else {
       const bId = `before_${slug}`;
       const aId = `after_${slug}`;
       const deltaTag = `+${item.deltaLines.added}/-${item.deltaLines.removed}`;
       beforeNodes.push(`    ${bId}["${shortLabel}"]`);
-      afterNodes.push(`    ${aId}["${shortLabel} (${deltaTag})"]`);
-      edgeLines.push(`  ${bId} -->|"Sửa đổi"| ${aId}`);
+      afterNodes.push(`    ${aId}["${sanitizeMermaidLabel(`${shortLabel} · ${deltaTag}`, 44)}"]`);
+      edgeLines.push(`  ${bId} -->|"${sanitizeMermaidLabel('Sửa đổi', 22)}"| ${aId}`);
     }
   }
 
   if (hasAddedNode) {
-    beforeNodes.unshift('    before_new_origin["Chưa tồn tại trước PR"]');
+    beforeNodes.unshift(`    before_new_origin["${sanitizeMermaidLabel('Chưa tồn tại trước PR', 36)}"]`);
   }
   if (hasRemovedNode) {
-    afterNodes.push('    after_removed_sink["Đã xoá trong PR"]');
+    afterNodes.push(`    after_removed_sink["${sanitizeMermaidLabel('Đã xoá trong PR', 36)}"]`);
   }
 
-  lines.push('  subgraph before_pr["Trước PR (Baseline)"]');
+  lines.push(`  subgraph before_pr["${sanitizeMermaidLabel('Trước PR · Baseline', 46)}"]`);
   lines.push(...beforeNodes);
   lines.push('  end');
-  lines.push('  subgraph after_pr["Sau PR (Head & Blast Radius)"]');
+  lines.push(`  subgraph after_pr["${sanitizeMermaidLabel('Sau PR · Head and Blast Radius', 46)}"]`);
   lines.push(...afterNodes);
   lines.push('  end');
   lines.push(...edgeLines);

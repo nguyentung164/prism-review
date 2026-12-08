@@ -19,6 +19,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   ShieldCheck,
   Sparkles,
@@ -55,6 +56,7 @@ export interface VerificationPowerPanelProps {
   onToggleIncludeBackendApi: (val: boolean) => void;
   apiBaseUrl: string;
   onChangeApiBaseUrl: (url: string) => void;
+  onRunSandboxFallback?: () => void;
   onPlanGenerated?: (plan: PrTestPlan) => void;
   onVerificationUpdated?: (verification: PrRuntimeVerificationRun) => void;
   onNotify?: (toast: {
@@ -136,6 +138,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
   onToggleIncludeBackendApi,
   apiBaseUrl,
   onChangeApiBaseUrl,
+  onRunSandboxFallback,
   onPlanGenerated,
   onVerificationUpdated,
   onNotify
@@ -160,6 +163,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
   // 3. PRD / Intent Spec & Regression Memory
   const [regressionEntries, setRegressionEntries] = useState<RegressionMemoryEntry[]>([]);
   const [loadingMemory, setLoadingMemory] = useState(false);
+  const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
   const [showAllMemory, setShowAllMemory] = useState(false);
   const [useAiPlanner, setUseAiPlanner] = useState(true);
   const [generatingPrdPlan, setGeneratingPrdPlan] = useState(false);
@@ -178,6 +182,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
   const [runningHealLoop, setRunningHealLoop] = useState(false);
   const [healResult, setHealResult] = useState<VerificationHealLoopResult | null>(null);
   const [applyingPatches, setApplyingPatches] = useState(false);
+  const [undoingPatches, setUndoingPatches] = useState(false);
   const [appliedHealInfo, setAppliedHealInfo] = useState<{
     appliedFiles: string[];
     backupId: string;
@@ -551,6 +556,9 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
         provider: 'auto'
       });
       setHealResult(result);
+      if (result.status === 'failed' && result.error) {
+        setInlineError(result.error);
+      }
       if (result.finalVerification) {
         onVerificationUpdated?.(result.finalVerification);
       }
@@ -609,13 +617,65 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
     }
   };
 
+  const handleUndoHealPatches = async (backupId: string) => {
+    if (!backupId || undoingPatches) return;
+    setUndoingPatches(true);
+    setInlineError(null);
+    try {
+      const res = await apiClient.undoVerificationHealBackup(backupId);
+      setAppliedHealInfo(null);
+      onNotify?.({
+        kind: 'info',
+        title: `Đã hoàn tác ${res.restoredFiles.length} file`,
+        description: `Khôi phục nguyên bản từ bản sao lưu ${res.backupId}`
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setInlineError(msg);
+      onNotify?.({
+        kind: 'error',
+        title: 'Hoàn tác Patch thất bại',
+        description: msg
+      });
+    } finally {
+      setUndoingPatches(false);
+    }
+  };
+
+  const handleDeleteRegressionEntry = async (entry: RegressionMemoryEntry) => {
+    if (deletingMemoryId) return;
+    setDeletingMemoryId(entry.id);
+    setInlineError(null);
+    try {
+      await apiClient.deleteRegressionMemoryEntry(entry.id);
+      setRegressionEntries((prev) => prev.filter((item) => item.id !== entry.id));
+      onNotify?.({
+        kind: 'info',
+        title: `Đã xóa Regression Memory "${entry.title}"`,
+        description: `Route ${entry.routePath} đã được gỡ khỏi bộ nhớ regression.`
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setInlineError(msg);
+      onNotify?.({
+        kind: 'error',
+        title: 'Xóa Regression Memory thất bại',
+        description: msg
+      });
+    } finally {
+      setDeletingMemoryId(null);
+    }
+  };
+
   const handleExportSpec = async () => {
     if (exportingSpec) return;
     setExportingSpec(true);
     setInlineError(null);
     try {
       const res = await apiClient.exportPlaywrightSpec(run.id, {
-        includeApiTests: true
+        includeApiTests: true,
+        baseUrl: liveBaseUrl.trim() || undefined,
+        prdMarkdown: prdMarkdown.trim() || undefined
       });
       setExportResult(res);
       onNotify?.({
@@ -942,6 +1002,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
                 type="button"
                 disabled={runningBenchmark}
                 onClick={() => void handleRunBenchmark()}
+                title="Chạy bộ kiểm chuẩn tổng hợp (synthetic fixtures nội bộ) để đo khả năng tự chữa của Auto-Heal"
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)]/90 px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-55"
               >
                 {runningBenchmark ? (
@@ -949,26 +1010,44 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
                 ) : (
                   <Gauge className="h-3.5 w-3.5" />
                 )}
-                <span>Chạy Benchmark</span>
+                <span>Benchmark (Synthetic)</span>
               </button>
             </div>
           </div>
 
-          {/* Inline Error Banner */}
+          {/* Inline Error Banner (explicit Q-05 unreachable error + optional PR Sandbox action) */}
           {inlineError && (
-            <div className="flex items-center justify-between gap-2 rounded-xl bg-rose-500/12 px-3 py-2 text-[11.5px] text-rose-700 dark:text-rose-300">
-              <div className="flex min-w-0 items-center gap-2">
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-500/14 px-3 py-2 text-[11.5px] text-rose-700 dark:text-rose-300"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{inlineError}</span>
+                <span className="break-words">{inlineError}</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setInlineError(null)}
-                aria-label="Đóng thông báo lỗi"
-                className="shrink-0 rounded-md p-0.5 hover:bg-rose-500/18"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {onRunSandboxFallback &&
+                  /url|econnrefused|timeout|không kết nối|unreachable/i.test(inlineError) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInlineError(null);
+                        onRunSandboxFallback();
+                      }}
+                      className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[10.5px] font-semibold text-sky-700 shadow-xs transition-colors hover:bg-[var(--bg-surface-2)] dark:text-sky-300"
+                    >
+                      Chạy PR Sandbox
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setInlineError(null)}
+                  aria-label="Đóng thông báo lỗi"
+                  className="shrink-0 rounded-md p-0.5 hover:bg-rose-500/18"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           )}
 
@@ -1305,23 +1384,40 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
                     )}
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {visibleMemoryEntries.map((entry) => (
-                      <span
-                        key={entry.id}
-                        title={`${entry.caughtBugSummary} (Route: ${entry.routePath} · Phát hiện ${entry.timesCaught} lần)`}
-                        className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-[var(--bg-elevated)] px-2 py-1 text-[10.5px] text-[var(--text-secondary)]"
-                      >
-                        <code className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-primary)]">
-                          {entry.routePath}
-                        </code>
-                        <span className="max-w-[220px] truncate font-medium text-[var(--text-primary)]">
-                          {entry.title}
+                    {visibleMemoryEntries.map((entry) => {
+                      const isDeleting = deletingMemoryId === entry.id;
+                      return (
+                        <span
+                          key={entry.id}
+                          title={`${entry.caughtBugSummary} (Route: ${entry.routePath} · Phát hiện ${entry.timesCaught} lần)`}
+                          className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-[var(--bg-elevated)] py-1 pl-2 pr-1 text-[10.5px] text-[var(--text-secondary)]"
+                        >
+                          <code className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-primary)]">
+                            {entry.routePath}
+                          </code>
+                          <span className="max-w-[220px] truncate font-medium text-[var(--text-primary)]">
+                            {entry.title}
+                          </span>
+                          <span className="shrink-0 rounded-full bg-amber-500/16 px-1.5 font-mono text-[9.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+                            ×{entry.timesCaught}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={Boolean(deletingMemoryId)}
+                            onClick={() => void handleDeleteRegressionEntry(entry)}
+                            title={`Xóa Regression Memory "${entry.title}"`}
+                            aria-label={`Xóa Regression Memory ${entry.title}`}
+                            className="ml-0.5 inline-flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-rose-500/18 hover:text-rose-600 disabled:opacity-50 dark:hover:text-rose-300"
+                          >
+                            {isDeleting ? (
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-2.5 w-2.5" />
+                            )}
+                          </button>
                         </span>
-                        <span className="shrink-0 rounded-full bg-amber-500/16 px-1.5 font-mono text-[9.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
-                          ×{entry.timesCaught}
-                        </span>
-                      </span>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1489,13 +1585,29 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
 
                 <div className="flex items-center gap-1.5">
                   {appliedHealInfo ? (
-                    <span
-                      title={`Backup ID: ${appliedHealInfo.backupId}`}
-                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/16 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>Đã áp dụng {appliedHealInfo.appliedFiles.length} file</span>
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        title={`Backup ID: ${appliedHealInfo.backupId}`}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/16 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Đã áp dụng {appliedHealInfo.appliedFiles.length} file</span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={undoingPatches}
+                        onClick={() => void handleUndoHealPatches(appliedHealInfo.backupId)}
+                        title={`Hoàn tác an toàn từ bản sao lưu ${appliedHealInfo.backupId}`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 py-1 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/20 disabled:opacity-55 dark:text-amber-300"
+                      >
+                        {undoingPatches ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        )}
+                        <span>{undoingPatches ? 'Đang hoàn tác...' : 'Hoàn tác (Undo)'}</span>
+                      </button>
+                    </div>
                   ) : (
                     healResult.filePatches.length > 0 && (
                       <button
@@ -1613,14 +1725,14 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
             </div>
           )}
 
-          {/* Live Result Banner 4: Verification Benchmark Metric Strip */}
+          {/* Live Result Banner 4: Synthetic Verification Benchmark Metric Strip */}
           {benchmarkReport && benchmarkRates && (
             <div className="flex flex-col gap-2 rounded-xl bg-[var(--bg-surface)] px-3 py-2.5 shadow-[var(--shadow-card)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="inline-flex items-center gap-1 rounded-full bg-violet-500/15 px-2.5 py-0.5 text-[10.5px] font-semibold text-violet-700 dark:text-violet-300">
                     <Activity className="h-3 w-3" />
-                    <span>Benchmark</span>
+                    <span>Synthetic Benchmark</span>
                   </span>
 
                   <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-elevated)] px-2.5 py-0.5 font-mono text-[11px] font-bold tabular-nums text-[var(--text-primary)]">
@@ -1647,7 +1759,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
 
                   <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                     {benchmarkReport.cases.filter((c) => c.passed).length}/
-                    {benchmarkReport.cases.length} cases đạt
+                    {benchmarkReport.cases.length} cases mẫu đạt
                   </span>
                 </div>
 
@@ -1671,6 +1783,10 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
                   </button>
                 </div>
               </div>
+
+              <p className="text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+                Kiểm chuẩn tổng hợp trên bộ fixture mẫu nội bộ (synthetic cases) nhằm đo năng lực hội tụ của Auto-Heal — không phản ánh kết quả runtime thực tế của PR hiện tại.
+              </p>
 
               {showBenchmarkCases && benchmarkReport.cases.length > 0 && (
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">

@@ -49,6 +49,7 @@ export interface PrWalkthroughModalProps {
   onRefresh: () => void;
   onJumpToUnit: (unitId: string) => void;
   onJumpToFile: (filePath: string, line?: number) => void;
+  onPeekExternalFile?: (filePath: string, line: number, title?: string, subtitle?: string) => void;
 }
 
 type ModalTab = 'walkthrough' | 'slop-radar';
@@ -199,6 +200,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
   onRefresh,
   onJumpToUnit,
   onJumpToFile,
+  onPeekExternalFile,
 }) => {
   const [activeTab, setActiveTab] = useState<ModalTab>('walkthrough');
   const [chapterIndex, setChapterIndex] = useState(0);
@@ -242,15 +244,15 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
     }
   }, [isOpen, activeTab]);
 
-  // Layered Escape handler (capture phase + preventDefault so underlying layers don't react)
-  // plus ArrowLeft / ArrowRight navigation while Walkthrough tab is active.
+  // ArrowLeft / ArrowRight navigation while Walkthrough tab is active.
+  // Escape dismissal is handled by App.tsx's top-down modal priority stack so child overlays
+  // like CodePeekModal (z-50) always close before PrWalkthroughModal (z-[48]).
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !embedded) {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
+      // Do not steal arrow keys if a higher-priority dialog (e.g., CodePeekModal) is mounted above us
+      const dialogs = document.querySelectorAll('[role="dialog"]');
+      if (!embedded && dialogs.length > 1) {
         return;
       }
 
@@ -280,9 +282,9 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isOpen, embedded, onClose, activeTab, chapters.length, chapterIndex, chapterStarts]);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, embedded, activeTab, chapters.length, chapterIndex, chapterStarts]);
 
   // 60-second Story Auto-Advance Timer
   useEffect(() => {
@@ -389,12 +391,32 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
     }
   }, [bundle?.standaloneHtml, run.pr.title]);
 
+  const prFileSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const u of run.units) {
+      for (const f of u.files) {
+        if (f.path) set.add(normalizeFilePath(f.path));
+      }
+    }
+    return set;
+  }, [run.units]);
+
   const handleJumpFileAndClose = useCallback(
-    (filePath: string, line?: number) => {
-      onJumpToFile(normalizeFilePath(filePath), line);
+    (filePath: string, line?: number, title?: string) => {
+      const normalized = normalizeFilePath(filePath);
+      if (!prFileSet.has(normalized) && onPeekExternalFile) {
+        onPeekExternalFile(
+          normalized,
+          Math.max(1, line ?? 1),
+          title || fileBasename(normalized),
+          'File ngoài PR (Blast Radius / Caller)'
+        );
+        return;
+      }
+      onJumpToFile(normalized, line);
       onClose();
     },
-    [onJumpToFile, onClose],
+    [prFileSet, onPeekExternalFile, onJumpToFile, onClose],
   );
 
   const handleJumpUnitAndClose = useCallback(
@@ -865,7 +887,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                                 {h.filePath && (
                                   <button
                                     type="button"
-                                    onClick={() => handleJumpFileAndClose(h.filePath!, h.line)}
+                                    onClick={() => handleJumpFileAndClose(h.filePath!, h.line, h.title)}
                                     className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-2)]"
                                   >
                                     <FileCode className="h-3 w-3 text-cyan-700 dark:text-cyan-300" />
@@ -1043,45 +1065,67 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                   </div>
                 </section>
 
-                {/* 5 Stat Cards */}
-                <section className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
-                  {[
-                    {
-                      kind: 'silent-catch-swallow' as AiSlopSignalKind,
-                      label: 'Nuốt lỗi catch{}',
-                      value: effectiveSlop.stats.silentCatches,
-                      tone: effectiveSlop.stats.silentCatches > 0 ? 'danger' : 'good',
-                      icon: ShieldAlert,
-                    },
-                    {
-                      kind: 'deleted-test-assertion' as AiSlopSignalKind,
-                      label: 'Xóa/Skip test',
-                      value: effectiveSlop.stats.deletedTests,
-                      tone: effectiveSlop.stats.deletedTests > 0 ? 'danger' : 'good',
-                      icon: AlertTriangle,
-                    },
-                    {
-                      kind: 'ai-verbose-comment' as AiSlopSignalKind,
-                      label: 'Comment thừa kiểu AI',
-                      value: effectiveSlop.stats.verboseAiComments,
-                      tone: effectiveSlop.stats.verboseAiComments > 0 ? 'warn' : 'good',
-                      icon: MessageSquare,
-                    },
-                    {
-                      kind: 'unused-abstraction' as AiSlopSignalKind,
-                      label: 'Abstraction thừa',
-                      value: effectiveSlop.stats.singleUseAbstractions,
-                      tone: effectiveSlop.stats.singleUseAbstractions > 0 ? 'warn' : 'good',
-                      icon: Layers,
-                    },
-                    {
-                      kind: 'high-churn-rewrite' as AiSlopSignalKind,
-                      label: 'File churn cao',
-                      value: effectiveSlop.stats.highChurnFiles,
-                      tone: effectiveSlop.stats.highChurnFiles > 0 ? 'warn' : 'good',
-                      icon: Activity,
-                    },
-                  ].map((card) => {
+                {/* 7 Stat Cards (includes untyped-escape-hatch & duplicate-boilerplate so high-slop PRs never show all-0 cards) */}
+                <section className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
+                  {(() => {
+                    const untypedCount = effectiveSlop.signals.filter(
+                      (s) => s.kind === 'untyped-escape-hatch'
+                    ).length;
+                    const dupBoilerplateCount = effectiveSlop.signals.filter(
+                      (s) => s.kind === 'duplicate-boilerplate'
+                    ).length;
+                    return [
+                      {
+                        kind: 'silent-catch-swallow' as AiSlopSignalKind,
+                        label: 'Nuốt lỗi catch{}',
+                        value: effectiveSlop.stats.silentCatches,
+                        tone: effectiveSlop.stats.silentCatches > 0 ? 'danger' : 'good',
+                        icon: ShieldAlert,
+                      },
+                      {
+                        kind: 'deleted-test-assertion' as AiSlopSignalKind,
+                        label: 'Xóa/Skip test',
+                        value: effectiveSlop.stats.deletedTests,
+                        tone: effectiveSlop.stats.deletedTests > 0 ? 'danger' : 'good',
+                        icon: AlertTriangle,
+                      },
+                      {
+                        kind: 'untyped-escape-hatch' as AiSlopSignalKind,
+                        label: 'as any / ignore',
+                        value: untypedCount,
+                        tone: untypedCount > 0 ? 'warn' : 'good',
+                        icon: Code2,
+                      },
+                      {
+                        kind: 'duplicate-boilerplate' as AiSlopSignalKind,
+                        label: 'Trùng lặp boilerplate',
+                        value: dupBoilerplateCount,
+                        tone: dupBoilerplateCount > 0 ? 'warn' : 'good',
+                        icon: Copy,
+                      },
+                      {
+                        kind: 'ai-verbose-comment' as AiSlopSignalKind,
+                        label: 'Comment thừa kiểu AI',
+                        value: effectiveSlop.stats.verboseAiComments,
+                        tone: effectiveSlop.stats.verboseAiComments > 0 ? 'warn' : 'good',
+                        icon: MessageSquare,
+                      },
+                      {
+                        kind: 'unused-abstraction' as AiSlopSignalKind,
+                        label: 'Abstraction thừa',
+                        value: effectiveSlop.stats.singleUseAbstractions,
+                        tone: effectiveSlop.stats.singleUseAbstractions > 0 ? 'warn' : 'good',
+                        icon: Layers,
+                      },
+                      {
+                        kind: 'high-churn-rewrite' as AiSlopSignalKind,
+                        label: 'File churn cao',
+                        value: effectiveSlop.stats.highChurnFiles,
+                        tone: effectiveSlop.stats.highChurnFiles > 0 ? 'warn' : 'good',
+                        icon: Activity,
+                      },
+                    ];
+                  })().map((card) => {
                     const Icon = card.icon;
                     const active = selectedSlopKind === card.kind;
                     return (

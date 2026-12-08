@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fsSync, { constants as fsConstants } from 'node:fs';
+import https from 'node:https';
 import type {
   AngularUnit,
   Finding,
@@ -11,8 +12,16 @@ import type {
   VisualRegressionRequest,
 } from '@prism/shared';
 import pixelmatch from 'pixelmatch';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type CDPSession,
+  type Page,
+  type Route,
+} from 'playwright-core';
 import { PNG } from 'pngjs';
+import { isAllowedApiHostname } from './api-runner.js';
 import { ensureWritableTmpDir } from './playwright-runner.js';
 import { generatePrTestPlan } from './pr-test-planner.js';
 
@@ -21,6 +30,7 @@ import { generatePrTestPlan } from './pr-test-planner.js';
 // ============================================================================
 
 const DEFAULT_VIEWPORT = { width: 1120, height: 680 } as const;
+const MAX_FULL_PAGE_HEIGHT = 4000;
 const MAX_LIVE_ROUTES = 4;
 const MAX_SANDBOX_UNITS = 3;
 const MAX_DIFF_REGIONS = 4;
@@ -104,15 +114,28 @@ function normalizeViewport(reqViewport?: { width: number; height: number }): {
   return { width, height };
 }
 
-function normalizeHttpUrl(raw?: string): string | null {
+function validateVisualHttpUrl(raw?: string): {
+  ok: true;
+  url: string;
+} | {
+  ok: false;
+  error: string;
+  ssrfBlocked: boolean;
+} {
   const trimmed = raw?.trim();
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return { ok: false, error: 'URL is empty.', ssrfBlocked: false };
+  }
 
   let candidate = trimmed;
   const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate);
   if (!hasExplicitScheme) {
     if (/^(?:javascript|data|file|mailto|blob|ftp|ws|wss):/i.test(candidate)) {
-      return null;
+      return {
+        ok: false,
+        error: `Blocked visual diff URL "${trimmed}": only http: and https: protocols are allowed.`,
+        ssrfBlocked: true,
+      };
     }
     if (
       /^(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*|\[[0-9a-fA-F:]+\])(?::\d{1,5})?(?:\/[^\s]*)?$/.test(
@@ -121,46 +144,332 @@ function normalizeHttpUrl(raw?: string): string | null {
     ) {
       candidate = `http://${candidate}`;
     } else {
-      return null;
+      return {
+        ok: false,
+        error: `Invalid visual diff URL "${trimmed}".`,
+        ssrfBlocked: false,
+      };
     }
   }
 
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
+      return {
+        ok: false,
+        error: `Blocked visual diff URL "${trimmed}": only http: and https: protocols are allowed (received "${parsed.protocol}").`,
+        ssrfBlocked: true,
+      };
     }
-    if (!parsed.hostname) return null;
-    return parsed.toString().replace(/\/+$/, '');
+    if (parsed.username || parsed.password) {
+      return {
+        ok: false,
+        error: `Blocked visual diff URL "${trimmed}": embedded URL credentials are not allowed.`,
+        ssrfBlocked: true,
+      };
+    }
+    if (!parsed.hostname || !isAllowedApiHostname(parsed.hostname)) {
+      return {
+        ok: false,
+        error: `Blocked visual diff URL "${trimmed}": SSRF protection only permits loopback (localhost, 127.0.0.1, [::1]), RFC1918 private LAN, or Tailscale hosts.`,
+        ssrfBlocked: true,
+      };
+    }
+    return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
   } catch {
-    return null;
+    return {
+      ok: false,
+      error: `Invalid visual diff URL "${trimmed}": failed to parse URL.`,
+      ssrfBlocked: false,
+    };
   }
 }
 
-async function isUrlReachable(rawUrl: string): Promise<boolean> {
+function isLoopbackHostForSelfSignedHttps(hostname: string): boolean {
+  const bare = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return bare === 'localhost' || bare === '127.0.0.1' || bare === '::1';
+}
+
+function isAllowedVisualRequestUrl(rawUrl: string, sandboxOnly: boolean): boolean {
   try {
-    const res = await fetch(rawUrl, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: AbortSignal.timeout(3500),
-    });
-    await res.body?.cancel().catch(() => {});
-    return res.status >= 200 && res.status < 400;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'about:' || parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
+      return true;
+    }
+    if (sandboxOnly) {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    return isAllowedApiHostname(parsed.hostname);
   } catch {
     return false;
   }
 }
 
-function normalizeRoutePath(route: string): string {
-  const trimmed = route.trim();
+async function attachVisualCdpSsrfGuard(
+  context: BrowserContext,
+  page: Page,
+  sandboxOnly: boolean,
+): Promise<{ attached: boolean; detach: () => Promise<void> }> {
+  let cdp: CDPSession | null = null;
+  try {
+    cdp = await context.newCDPSession(page);
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+    });
+    cdp.on('Fetch.requestPaused', (ev: { requestId: string; request: { url: string } }) => {
+      const allowed = isAllowedVisualRequestUrl(ev.request?.url ?? '', sandboxOnly);
+      if (allowed) {
+        void cdp?.send('Fetch.continueRequest', { requestId: ev.requestId }).catch(() => {});
+      } else {
+        void cdp
+          ?.send('Fetch.failRequest', {
+            requestId: ev.requestId,
+            errorReason: 'BlockedByClient',
+          })
+          .catch(() => {});
+      }
+    });
+    return {
+      attached: true,
+      detach: async () => {
+        await cdp?.detach().catch(() => {});
+      },
+    };
+  } catch {
+    await cdp?.detach().catch(() => {});
+    return {
+      attached: false,
+      detach: async () => {},
+    };
+  }
+}
+
+async function handleVisualRouteWithRedirectGuard(
+  route: Route,
+  sandboxOnly: boolean,
+  cdpActive: boolean,
+): Promise<void> {
+  const reqUrl = route.request().url();
+  if (!isAllowedVisualRequestUrl(reqUrl, sandboxOnly)) {
+    await route.abort('blockedbyclient');
+    return;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(reqUrl);
+  } catch {
+    await route.abort('blockedbyclient');
+    return;
+  }
+  if (parsed.protocol === 'about:' || parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
+    await route.continue();
+    return;
+  }
+  if (cdpActive) {
+    await route.continue();
+    return;
+  }
+  // Defense-in-depth fallback if CDP Fetch.enable is unavailable: inspect 3xx Location headers manually
+  try {
+    let currentUrl = reqUrl;
+    let resp = await route.fetch({ maxRedirects: 0 });
+    let hops = 0;
+    while (resp.status() >= 300 && resp.status() < 400 && hops < 10) {
+      const loc = resp.headers()['location'];
+      if (!loc) break;
+      const nextUrl = new URL(loc, currentUrl).toString();
+      if (!isAllowedVisualRequestUrl(nextUrl, sandboxOnly)) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      hops += 1;
+      currentUrl = nextUrl;
+      const nextMethod =
+        resp.status() === 301 || resp.status() === 302 || resp.status() === 303
+          ? 'GET'
+          : route.request().method();
+      resp = await route.fetch({
+        url: nextUrl,
+        method: nextMethod,
+        maxRedirects: 0,
+        ...(nextMethod === 'GET' ? { postData: undefined } : {}),
+      });
+    }
+    if (resp.status() >= 300 && resp.status() < 400 && resp.headers()['location']) {
+      await route.abort('blockedbyclient');
+      return;
+    }
+    await route.fulfill({ response: resp });
+  } catch {
+    await route.abort('failed');
+  }
+}
+
+async function probeLoopbackSelfSignedHttps(
+  urlObj: URL,
+  timeoutMs: number,
+): Promise<{ ok: boolean; status?: number; location?: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: { ok: boolean; status?: number; location?: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const req = https.request(
+      {
+        protocol: urlObj.protocol,
+        hostname: urlObj.hostname.replace(/^\[|\]$/g, ''),
+        port: urlObj.port || 443,
+        path: `${urlObj.pathname || '/'}${urlObj.search || ''}`,
+        method: 'GET',
+        rejectUnauthorized: false,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const loc = typeof res.headers.location === 'string' ? res.headers.location : undefined;
+        res.resume();
+        finish({ ok: true, status: res.statusCode, location: loc });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      finish({ ok: false });
+    });
+    req.on('error', () => {
+      finish({ ok: false });
+    });
+    req.end();
+  });
+}
+
+async function isUrlReachable(rawUrl: string): Promise<boolean> {
+  const parsedBase = new URL(rawUrl);
+  let status: number | undefined;
+  let locationHeader: string | null = null;
+  try {
+    const res = await fetch(rawUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(3500),
+    });
+    status = res.status;
+    locationHeader = res.headers.get('location');
+    await res.body?.cancel().catch(() => {});
+  } catch {
+    if (parsedBase.protocol === 'https:' && isLoopbackHostForSelfSignedHttps(parsedBase.hostname)) {
+      const fallbackRes = await probeLoopbackSelfSignedHttps(parsedBase, 3500);
+      if (!fallbackRes.ok) return false;
+      status = fallbackRes.status;
+      locationHeader = fallbackRes.location ?? null;
+    } else {
+      return false;
+    }
+  }
+
+  if (typeof status === 'number' && status >= 300 && status < 400 && locationHeader) {
+    try {
+      const next = new URL(locationHeader, rawUrl);
+      if (
+        (next.protocol !== 'http:' && next.protocol !== 'https:') ||
+        next.username ||
+        next.password ||
+        !isAllowedApiHostname(next.hostname)
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return typeof status === 'number' && status >= 200 && status < 400;
+}
+
+function createVisualStatusError(
+  message: string,
+  statusCode: number,
+  code?: string,
+): Error & { statusCode: number; code?: string } {
+  const err = new Error(message) as Error & { statusCode: number; code?: string };
+  err.statusCode = statusCode;
+  if (code) err.code = code;
+  return err;
+}
+
+function validateSafeRelativeRoute(rawRoute: string): string {
+  const trimmed = rawRoute.trim();
   if (!trimmed) return '/';
-  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+
+  if (trimmed.includes('\0') || trimmed.includes('\\')) {
+    throw createVisualStatusError(
+      `Blocked visual diff route "${rawRoute}": control characters and backslashes are not allowed.`,
+      400,
+    );
+  }
+
+  // Reject protocol-relative paths (`//host/...`) and any explicit scheme (`file:`, `http:`, `https:`, `javascript:`, `data:`, etc.)
+  // both directly AND when prefixed with leading slashes (e.g. `/file:///etc/passwd` or `/http://...`).
+  const strippedLeadingSlashes = trimmed.replace(/^\/+/, '');
+  if (
+    trimmed.startsWith('//') ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(strippedLeadingSlashes)
+  ) {
+    throw createVisualStatusError(
+      `Blocked visual diff route "${rawRoute}": only relative paths on the target origin are allowed (schemes like file://, http://, https:// and protocol-relative // are forbidden).`,
+      400,
+    );
+  }
+
+  const normalized = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  if (normalized.startsWith('//')) {
+    throw createVisualStatusError(
+      `Blocked visual diff route "${rawRoute}": protocol-relative paths are not allowed.`,
+      400,
+    );
+  }
+  return normalized;
+}
+
+function normalizeRoutePath(route: string): string {
+  return validateSafeRelativeRoute(route);
 }
 
 function joinBaseAndRoute(baseUrl: string, routePath: string): string {
-  const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-  const cleanRoute = routePath.replace(/^\/+/, '');
-  return new URL(cleanRoute, normalizedBase).toString();
+  const safeRoute = validateSafeRelativeRoute(routePath);
+  const base = new URL(baseUrl);
+  const basePath = base.pathname.replace(/\/+$/, '');
+  const combinedPath = basePath && basePath !== '/' ? `${basePath}${safeRoute}` : safeRoute;
+
+  let resolved: URL;
+  try {
+    resolved = new URL(combinedPath, base.origin);
+  } catch {
+    throw createVisualStatusError(`Invalid visual diff route "${routePath}".`, 400);
+  }
+
+  if (
+    (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') ||
+    resolved.protocol !== base.protocol ||
+    resolved.origin !== base.origin ||
+    resolved.username ||
+    resolved.password ||
+    !isAllowedApiHostname(resolved.hostname)
+  ) {
+    throw createVisualStatusError(
+      `Blocked visual diff route "${routePath}": resolved URL escaped allowed target origin "${base.origin}".`,
+      400,
+    );
+  }
+
+  return resolved.toString();
 }
 
 function inferRouteFromUnit(unit: AngularUnit): string {
@@ -325,6 +634,8 @@ function extractChangedRegions(
   diffPng: PNG,
   width: number,
   height: number,
+  rawBeforeDims?: { width: number; height: number },
+  rawAfterDims?: { width: number; height: number },
 ): VisualDiffRegion[] {
   const cols = Math.ceil(width / TILE_SIZE);
   const rows = Math.ceil(height / TILE_SIZE);
@@ -350,7 +661,13 @@ function extractChangedRegions(
           (dr === DIFF_COLOR_ALT[0] && dg === DIFF_COLOR_ALT[1] && db === DIFF_COLOR_ALT[2]));
 
       if (!isMarkedDiff) continue;
+      const isDimMismatchPixel =
+        rawBeforeDims &&
+        rawAfterDims &&
+        (x < rawBeforeDims.width && y < rawBeforeDims.height) !==
+          (x < rawAfterDims.width && y < rawAfterDims.height);
       if (
+        !isDimMismatchPixel &&
         bData[idx] === aData[idx] &&
         bData[idx + 1] === aData[idx + 1] &&
         bData[idx + 2] === aData[idx + 2] &&
@@ -490,6 +807,13 @@ function computePixelDiffEntry(params: {
   beforeBuf: Buffer;
   afterBuf: Buffer;
   sourceFilePath?: string;
+  liveDiagnostics?: {
+    beforeHttpStatus?: number | null;
+    afterHttpStatus?: number | null;
+    beforeIsBlank?: boolean;
+    afterIsBlank?: boolean;
+    warningMessage?: string;
+  };
 }): VisualDiffEntry {
   const rawBefore = PNG.sync.read(params.beforeBuf);
   const rawAfter = PNG.sync.read(params.afterBuf);
@@ -501,22 +825,89 @@ function computePixelDiffEntry(params: {
   const afterPng = normalizePngDimensions(rawAfter, width, height, params.theme);
   const diffPng = new PNG({ width, height });
 
-  const diffPixels = pixelmatch(beforePng.data, afterPng.data, diffPng.data, width, height, {
+  let diffPixels = pixelmatch(beforePng.data, afterPng.data, diffPng.data, width, height, {
     threshold: 0.14,
     diffColor: DIFF_COLOR,
     diffColorAlt: DIFF_COLOR_ALT,
     alpha: 0.18,
   });
 
+  // Explicitly mark out-of-bounds pixels when before & after dimensions differ (e.g. full-page height regression)
+  // so solid dark/white backgrounds matching padding color cannot mask layout size regressions as 0% diff.
+  if (rawBefore.width !== rawAfter.width || rawBefore.height !== rawAfter.height) {
+    for (let y = 0; y < height; y++) {
+      const rowOffset = y * width;
+      for (let x = 0; x < width; x++) {
+        const inBefore = x < rawBefore.width && y < rawBefore.height;
+        const inAfter = x < rawAfter.width && y < rawAfter.height;
+        if (inBefore === inAfter) continue;
+        const idx = (rowOffset + x) * 4;
+        const alreadyMarked =
+          diffPng.data[idx + 3] === 255 &&
+          ((diffPng.data[idx] === DIFF_COLOR[0] &&
+            diffPng.data[idx + 1] === DIFF_COLOR[1] &&
+            diffPng.data[idx + 2] === DIFF_COLOR[2]) ||
+            (diffPng.data[idx] === DIFF_COLOR_ALT[0] &&
+              diffPng.data[idx + 1] === DIFF_COLOR_ALT[1] &&
+              diffPng.data[idx + 2] === DIFF_COLOR_ALT[2]));
+        if (!alreadyMarked) {
+          diffPng.data[idx] = DIFF_COLOR[0];
+          diffPng.data[idx + 1] = DIFF_COLOR[1];
+          diffPng.data[idx + 2] = DIFF_COLOR[2];
+          diffPng.data[idx + 3] = 255;
+          diffPixels += 1;
+        }
+      }
+    }
+  }
+
   const totalPixels = width * height;
   const diffPercent =
     totalPixels > 0 ? Number(((diffPixels / totalPixels) * 100).toFixed(2)) : 0;
 
+  const diag = params.liveDiagnostics;
+  const hasHttpFailure =
+    (typeof diag?.afterHttpStatus === 'number' && diag.afterHttpStatus >= 400) ||
+    (typeof diag?.beforeHttpStatus === 'number' && diag.beforeHttpStatus >= 400);
+  const hasBlankPage = Boolean(diag?.afterIsBlank || diag?.beforeIsBlank);
+
   const status: VisualDiffEntry['status'] =
-    diffPixels === 0 ? 'identical' : diffPercent < 3.5 ? 'minor-shift' : 'regression-alert';
+    hasHttpFailure || hasBlankPage
+      ? 'regression-alert'
+      : diffPixels === 0
+        ? 'identical'
+        : diffPercent < 3.5
+          ? 'minor-shift'
+          : 'regression-alert';
 
   const changedRegions =
-    diffPixels > 0 ? extractChangedRegions(beforePng, afterPng, diffPng, width, height) : [];
+    diffPixels > 0
+      ? extractChangedRegions(
+          beforePng,
+          afterPng,
+          diffPng,
+          width,
+          height,
+          { width: rawBefore.width, height: rawBefore.height },
+          { width: rawAfter.width, height: rawAfter.height },
+        )
+      : [];
+
+  if ((hasHttpFailure || hasBlankPage) && changedRegions.length === 0) {
+    changedRegions.push({
+      x: 0,
+      y: 0,
+      width,
+      height,
+      label:
+        diag?.warningMessage ||
+        (hasHttpFailure
+          ? `HTTP error (base=${diag?.beforeHttpStatus ?? 'n/a'}, head=${diag?.afterHttpStatus ?? 'n/a'})`
+          : 'Blank/empty page rendered'),
+    });
+  }
+
+  const labelSuffix = diag?.warningMessage ? ` — ${diag.warningMessage}` : '';
 
   const finalBeforeBuf =
     rawBefore.width === width && rawBefore.height === height
@@ -530,7 +921,7 @@ function computePixelDiffEntry(params: {
 
   return {
     id: params.id,
-    label: params.label,
+    label: `${params.label}${labelSuffix}`,
     routePath: params.routePath,
     viewport: { width, height },
     theme: params.theme,
@@ -1536,20 +1927,119 @@ function selectTargetUiUnits(run: ReviewRun, requestedRoutes?: string[]): Angula
   return [...nonNoise].sort((a, b) => scoreUnit(b) - scoreUnit(a)).slice(0, MAX_SANDBOX_UNITS);
 }
 
-async function capturePageUrl(page: Page, targetUrl: string): Promise<Buffer> {
-  try {
-    await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 12000 });
-  } catch {
-    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 12000 });
-  }
-  await page.waitForTimeout(250);
-  return Buffer.from(await page.screenshot({ type: 'png', fullPage: false }));
+interface LivePageCaptureResult {
+  buffer: Buffer;
+  httpStatus: number | null;
+  isBlank: boolean;
 }
 
-async function captureHtmlContent(page: Page, html: string): Promise<Buffer> {
+async function captureFullPageBounded(
+  page: Page,
+  viewport: { width: number; height: number },
+): Promise<Buffer> {
+  const dims = await page
+    .evaluate(() => ({
+      scrollHeight: Math.max(
+        document.documentElement?.scrollHeight ?? 0,
+        document.body?.scrollHeight ?? 0,
+        window.innerHeight,
+      ),
+      innerWidth: window.innerWidth,
+    }))
+    .catch(() => ({ scrollHeight: viewport.height, innerWidth: viewport.width }));
+
+  if (dims.scrollHeight > MAX_FULL_PAGE_HEIGHT) {
+    return Buffer.from(
+      await page.screenshot({
+        type: 'png',
+        fullPage: true,
+        clip: {
+          x: 0,
+          y: 0,
+          width: Math.max(1, dims.innerWidth || viewport.width),
+          height: MAX_FULL_PAGE_HEIGHT,
+        },
+      }),
+    );
+  }
+
+  return Buffer.from(await page.screenshot({ type: 'png', fullPage: true }));
+}
+
+async function capturePageUrl(
+  page: Page,
+  targetUrl: string,
+  viewport: { width: number; height: number },
+): Promise<LivePageCaptureResult> {
+  let response: Awaited<ReturnType<Page['goto']>> = null;
+  try {
+    response = await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 12000 });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('ERR_BLOCKED_BY_CLIENT')) {
+      throw createVisualStatusError(
+        `Blocked visual diff navigation for "${targetUrl}": SSRF guard rejected a disallowed redirect or target host.`,
+        400,
+      );
+    }
+    try {
+      response = await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 12000 });
+    } catch (retryErr) {
+      const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+      if (retryMsg.includes('ERR_BLOCKED_BY_CLIENT')) {
+        throw createVisualStatusError(
+          `Blocked visual diff navigation for "${targetUrl}": SSRF guard rejected a disallowed redirect or target host.`,
+          400,
+        );
+      }
+      throw retryErr;
+    }
+  }
+  await page.waitForTimeout(250);
+  const httpStatus = response ? response.status() : null;
+  const contentProbe = await page
+    .evaluate(() => {
+      const textLen = (document.body?.innerText ?? '').trim().length;
+      const visualNodeCount = document.querySelectorAll(
+        'img, svg, canvas, video, input, button, table, iframe',
+      ).length;
+      let hasStyledSurface = false;
+      if (textLen === 0 && visualNodeCount === 0 && document.body) {
+        const candidates = Array.from(document.body.querySelectorAll('*')).slice(0, 60);
+        for (const el of candidates) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width < 4 || rect.height < 4) continue;
+          const style = window.getComputedStyle(el);
+          const bg = style.backgroundColor;
+          const hasBg = Boolean(bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)');
+          const hasBorder =
+            parseFloat(style.borderTopWidth || '0') > 0 ||
+            parseFloat(style.borderLeftWidth || '0') > 0;
+          if (hasBg || hasBorder) {
+            hasStyledSurface = true;
+            break;
+          }
+        }
+      }
+      return { textLen, visualNodeCount, hasStyledSurface };
+    })
+    .catch(() => ({ textLen: 0, visualNodeCount: 0, hasStyledSurface: false }));
+  const isBlank =
+    contentProbe.textLen === 0 &&
+    contentProbe.visualNodeCount === 0 &&
+    !contentProbe.hasStyledSurface;
+  const buffer = await captureFullPageBounded(page, viewport);
+  return { buffer, httpStatus, isBlank };
+}
+
+async function captureHtmlContent(
+  page: Page,
+  html: string,
+  viewport: { width: number; height: number },
+): Promise<Buffer> {
   await page.setContent(html, { waitUntil: 'load', timeout: 10000 });
   await page.waitForTimeout(80);
-  return Buffer.from(await page.screenshot({ type: 'png', fullPage: false }));
+  return captureFullPageBounded(page, viewport);
 }
 
 function summarizeReport(entries: VisualDiffEntry[]): VisualRegressionReport['summary'] {
@@ -1580,14 +2070,16 @@ function summarizeReport(entries: VisualDiffEntry[]): VisualRegressionReport['su
 // Main Exported Entrypoint
 // ============================================================================
 
-async function captureInFreshContext(
+async function captureInFreshContext<T = Buffer>(
   browser: Browser,
   viewport: { width: number; height: number },
   theme: 'dark' | 'light',
-  captureFn: (page: Page) => Promise<Buffer>,
-): Promise<Buffer> {
+  sandboxOnly: boolean,
+  captureFn: (page: Page) => Promise<T>,
+): Promise<T> {
   let context: BrowserContext | undefined;
   let page: Page | undefined;
+  let detachCdpGuard: (() => Promise<void>) | null = null;
   try {
     context = await browser.newContext({
       viewport,
@@ -1596,9 +2088,25 @@ async function captureInFreshContext(
       reducedMotion: 'reduce',
       ignoreHTTPSErrors: true,
     });
+    const cdpState = { active: false };
+    context.on('page', (popupPage) => {
+      void attachVisualCdpSsrfGuard(context!, popupPage, sandboxOnly);
+    });
+    // Enforce SSRF & offline isolation inside Chromium:
+    // - CDP Fetch.enable intercepts every 301/302/307/308 server-side redirect hop BEFORE Chromium connects
+    // - context.route enforces host/protocol allowlist (and manual redirect validation fallback if CDP unavailable)
+    await context.route('**/*', (route) =>
+      handleVisualRouteWithRedirectGuard(route, sandboxOnly, cdpState.active),
+    );
     page = await context.newPage();
+    const cdpGuard = await attachVisualCdpSsrfGuard(context, page, sandboxOnly);
+    cdpState.active = cdpGuard.attached;
+    detachCdpGuard = cdpGuard.detach;
     return await captureFn(page);
   } finally {
+    if (detachCdpGuard) {
+      await detachCdpGuard().catch(() => {});
+    }
     if (page) {
       await page.close().catch(() => {});
     }
@@ -1610,16 +2118,37 @@ async function captureInFreshContext(
 
 export async function runVisualRegressionDiff(
   run: ReviewRun,
-  req?: VisualRegressionRequest,
-): Promise<VisualRegressionReport & { fallbackReason?: string }> {
+  req?: VisualRegressionRequest & { allowSandboxFallback?: boolean },
+): Promise<
+  VisualRegressionReport & {
+    fallbackReason?: string;
+    unreachable?: boolean;
+    error?: string;
+  }
+> {
   const viewport = normalizeViewport(req?.viewport);
   const theme: 'dark' | 'light' = req?.theme === 'light' ? 'light' : 'dark';
-  const executablePath = detectChromiumExecutable();
+  const allowSandboxFallback = req?.allowSandboxFallback === true;
+
+  // Validate any explicitly provided routes upfront (blocks file://, http://, https://, // before launching browser)
+  const validatedRequestedRoutes =
+    req?.routes && req.routes.length > 0 ? req.routes.map(validateSafeRelativeRoute) : undefined;
 
   const rawBaseUrl = req?.baseUrl?.trim();
   const rawHeadUrl = req?.headUrl?.trim();
-  const normalizedBaseUrl = normalizeHttpUrl(rawBaseUrl);
-  const normalizedHeadUrl = normalizeHttpUrl(rawHeadUrl);
+  const baseValidation = rawBaseUrl ? validateVisualHttpUrl(rawBaseUrl) : null;
+  const headValidation = rawHeadUrl ? validateVisualHttpUrl(rawHeadUrl) : null;
+
+  // Enforce SSRF & scheme guard strictly — reject blocked hosts/schemes with HTTP 400 immediately
+  if (baseValidation && !baseValidation.ok && baseValidation.ssrfBlocked) {
+    throw createVisualStatusError(baseValidation.error, 400);
+  }
+  if (headValidation && !headValidation.ok && headValidation.ssrfBlocked) {
+    throw createVisualStatusError(headValidation.error, 400);
+  }
+
+  const normalizedBaseUrl = baseValidation && baseValidation.ok ? baseValidation.url : null;
+  const normalizedHeadUrl = headValidation && headValidation.ok ? headValidation.url : null;
   const userProvidedAnyUrl = Boolean(rawBaseUrl || rawHeadUrl);
 
   let useLiveMode = false;
@@ -1636,19 +2165,34 @@ export async function runVisualRegressionDiff(
       const unreachable: string[] = [];
       if (!baseOk) unreachable.push(normalizedBaseUrl);
       if (!headOk) unreachable.push(normalizedHeadUrl);
-      fallbackReason = `Không kết nối được ${unreachable.join(' và ')} — đang hiển thị PR Sandbox`;
+      const unreachableMsg = `Không kết nối được Live URL ${unreachable.join(' và ')} (ECONNREFUSED / timeout). Kiểm tra lại dev server hoặc để trống Base/Head URL để chạy PR Sandbox.`;
+      if (!allowSandboxFallback) {
+        throw createVisualStatusError(unreachableMsg, 502, 'LIVE_URL_UNREACHABLE');
+      }
+      fallbackReason = `Không kết nối được Live URL ${unreachable.join(' và ')} — đang hiển thị PR Sandbox`;
     }
   } else if (userProvidedAnyUrl) {
     if (!rawBaseUrl || !rawHeadUrl) {
+      const msg =
+        'Không kết nối được Live URL: cần nhập đủ cả Base URL và Head URL để so sánh Live Server, hoặc để trống cả hai để chạy PR Sandbox.';
+      if (!allowSandboxFallback) {
+        throw createVisualStatusError(msg, 400, 'LIVE_URL_INCOMPLETE');
+      }
       fallbackReason =
         'Cần nhập đủ cả Base URL và Head URL để so sánh Live Server — đang hiển thị PR Sandbox';
     } else {
       const invalid: string[] = [];
       if (!normalizedBaseUrl) invalid.push(rawBaseUrl);
       if (!normalizedHeadUrl) invalid.push(rawHeadUrl);
+      const msg = `Không kết nối được Live URL: URL không hợp lệ (${invalid.join(', ')}).`;
+      if (!allowSandboxFallback) {
+        throw createVisualStatusError(msg, 400, 'LIVE_URL_INVALID');
+      }
       fallbackReason = `URL không hợp lệ (${invalid.join(', ')}) — đang hiển thị PR Sandbox`;
     }
   }
+
+  const executablePath = detectChromiumExecutable();
 
   const entries: VisualDiffEntry[] = [];
   let browser: Browser | undefined;
@@ -1670,12 +2214,18 @@ export async function runVisualRegressionDiff(
 
     if (useLiveMode && normalizedBaseUrl && normalizedHeadUrl) {
       let candidateRoutes: string[];
-      if (req?.routes && req.routes.length > 0) {
-        candidateRoutes = req.routes.map(normalizeRoutePath);
+      if (validatedRequestedRoutes && validatedRequestedRoutes.length > 0) {
+        candidateRoutes = validatedRequestedRoutes;
       } else {
-        const detectedFromPlan = generatePrTestPlan(run).detectedRoutes.map((r) =>
-          normalizeRoutePath(r.path),
-        );
+        const detectedFromPlan = generatePrTestPlan(run)
+          .detectedRoutes.map((r) => {
+            try {
+              return normalizeRoutePath(r.path);
+            } catch {
+              return null;
+            }
+          })
+          .filter((r): r is string => Boolean(r));
         candidateRoutes =
           detectedFromPlan.length > 0
             ? detectedFromPlan
@@ -1691,12 +2241,25 @@ export async function runVisualRegressionDiff(
         const beforeUrl = joinBaseAndRoute(normalizedBaseUrl, routePath);
         const afterUrl = joinBaseAndRoute(normalizedHeadUrl, routePath);
 
-        const beforeBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
-          capturePageUrl(page, beforeUrl),
+        const beforeCapture = await captureInFreshContext(browser, viewport, theme, false, (page) =>
+          capturePageUrl(page, beforeUrl, viewport),
         );
-        const afterBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
-          capturePageUrl(page, afterUrl),
+        const afterCapture = await captureInFreshContext(browser, viewport, theme, false, (page) =>
+          capturePageUrl(page, afterUrl, viewport),
         );
+
+        const warningParts: string[] = [];
+        if (typeof afterCapture.httpStatus === 'number' && afterCapture.httpStatus >= 400) {
+          warningParts.push(`HEAD returned HTTP ${afterCapture.httpStatus}`);
+        }
+        if (typeof beforeCapture.httpStatus === 'number' && beforeCapture.httpStatus >= 400) {
+          warningParts.push(`BASE returned HTTP ${beforeCapture.httpStatus}`);
+        }
+        if (afterCapture.isBlank) {
+          warningParts.push('HEAD rendered a blank/empty page');
+        } else if (beforeCapture.isBlank) {
+          warningParts.push('BASE rendered a blank/empty page');
+        }
 
         entries.push(
           computePixelDiffEntry({
@@ -1704,8 +2267,15 @@ export async function runVisualRegressionDiff(
             label: routePath === '/' ? 'Home Route (/)' : `Route ${routePath}`,
             routePath,
             theme,
-            beforeBuf,
-            afterBuf,
+            beforeBuf: beforeCapture.buffer,
+            afterBuf: afterCapture.buffer,
+            liveDiagnostics: {
+              beforeHttpStatus: beforeCapture.httpStatus,
+              afterHttpStatus: afterCapture.httpStatus,
+              beforeIsBlank: beforeCapture.isBlank,
+              afterIsBlank: afterCapture.isBlank,
+              ...(warningParts.length > 0 ? { warningMessage: warningParts.join('; ') } : {}),
+            },
           }),
         );
       }
@@ -1764,11 +2334,11 @@ export async function runVisualRegressionDiff(
         viewport,
         unitFindings: [],
       });
-      const beforeBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
-        captureHtmlContent(page, beforeHtml),
+      const beforeBuf = await captureInFreshContext(browser, viewport, theme, true, (page) =>
+        captureHtmlContent(page, beforeHtml, viewport),
       );
-      const afterBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
-        captureHtmlContent(page, afterHtml),
+      const afterBuf = await captureInFreshContext(browser, viewport, theme, true, (page) =>
+        captureHtmlContent(page, afterHtml, viewport),
       );
       entries.push(
         computePixelDiffEntry({
@@ -1817,11 +2387,11 @@ export async function runVisualRegressionDiff(
           unitFindings,
         });
 
-        const beforeBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
-          captureHtmlContent(page, beforeHtml),
+        const beforeBuf = await captureInFreshContext(browser, viewport, theme, true, (page) =>
+          captureHtmlContent(page, beforeHtml, viewport),
         );
-        const afterBuf = await captureInFreshContext(browser, viewport, theme, (page) =>
-          captureHtmlContent(page, afterHtml),
+        const afterBuf = await captureInFreshContext(browser, viewport, theme, true, (page) =>
+          captureHtmlContent(page, afterHtml, viewport),
         );
 
         entries.push(

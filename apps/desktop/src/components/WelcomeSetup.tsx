@@ -141,7 +141,11 @@ function sumRecordValues(obj?: Record<string, number>): number {
 }
 
 function normalizeRepoPathKey(p?: string): string {
-  return (p ?? '').trim().replace(/\/+$/, '');
+  return (p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+function repoBasename(p: string): string {
+  return p.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || p;
 }
 
 function getRunModeBadge(run: ReviewRun): { label: string; cls: string; title: string } {
@@ -293,6 +297,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   useEffect(() => {
     if (!repoInfo) {
       loadedRepoKeyRef.current = null;
+      setBaseBranch('');
+      setHeadBranch('');
       return;
     }
     const nextRepoKey = `${normalizeRepoPathKey(repoPath)}::${repoInfo.repoName}`;
@@ -301,6 +307,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
       setSelectedPr((prev) =>
         prev && repoInfo.prs.some((p) => p.id === prev.id) ? prev : (repoInfo.prs[0] ?? null)
       );
+      if (repoInfo.branches.length === 0) {
+        setBaseBranch('');
+        setHeadBranch('');
+      }
       return;
     }
     loadedRepoKeyRef.current = nextRepoKey;
@@ -317,6 +327,9 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           ? repoInfo.currentBranch
           : repoInfo.branches.find((b) => b !== preferredBase) ?? repoInfo.currentBranch ?? preferredBase
       );
+    } else {
+      setBaseBranch('');
+      setHeadBranch('');
     }
     if (repoInfo.prs.length > 0) {
       setSourceTab('prs');
@@ -861,7 +874,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           {/* Left Column (7/8 cols): Mở Git Repository */}
           <section
             data-tour="launchpad-repo"
-            className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-7 lg:max-h-full xl:col-span-8"
+            className="prism-card flex min-h-0 flex-col overflow-y-auto rounded-2xl p-4 lg:col-span-7 lg:max-h-full xl:col-span-8"
           >
             <div className="flex shrink-0 items-center justify-between gap-2">
               <div className="min-w-0">
@@ -931,7 +944,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               <div className="mt-2.5 flex shrink-0 flex-wrap items-center gap-1.5">
                 <span className="text-[11px] text-[var(--text-muted)]">Gần đây:</span>
                 {recentRepos.slice(0, 4).map((rp) => {
-                  const name = rp.split('/').filter(Boolean).pop() || rp;
+                  const name = repoBasename(rp);
                   const active = normalizeRepoPathKey(rp) === normalizedRepoPath;
                   return (
                     <button
@@ -1211,7 +1224,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </div>
                   )
                 ) : sourceTab === 'branches' ? (
-                  <div className="mt-2 flex flex-1 flex-col gap-3">
+                  <div className="mt-2 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div>
                         <label className="block text-[11px] font-medium text-[var(--text-muted)]">
@@ -1390,6 +1403,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       type="button"
                       onClick={() => onOpenAiBudget?.()}
                       title={`${costEstimate.note}${
+                        sourceTab === 'branches'
+                          ? ' · Ước tính sơ bộ (chưa nạp thống kê diff thực tế giữa 2 nhánh)'
+                          : ''
+                      }${
                         costEstimate.warningMessage ? ` · ${costEstimate.warningMessage}` : ''
                       } — Bấm để điều chỉnh hạn mức & tối ưu token`}
                       className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[11px] transition-colors ${
@@ -1405,6 +1422,14 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <Coins className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
                         <span className="font-semibold text-[var(--text-primary)]">Dự kiến:</span>
+                        {sourceTab === 'branches' && (
+                          <span
+                            className="rounded-full bg-amber-500/14 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-800 dark:text-amber-300"
+                            title="Chưa tải diff thực tế giữa 2 nhánh — con số mang tính tham khảo trước khi quét"
+                          >
+                            ~ước tính sơ bộ
+                          </span>
+                        )}
                         {provider === 'ast-only' ? (
                           <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
                             0 tok · $0.00 (AST + Repo DNA cục bộ)
@@ -1594,7 +1619,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 </div>
               </div>
             ) : loadingRepo ? (
-              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
+              <div className="mt-4 flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
                 <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
                   <Loader2 className="h-5 w-5 animate-spin text-violet-600 dark:text-violet-400" />
                 </div>
@@ -1611,7 +1636,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
               </div>
             ) : hasPendingRepoPath ? (
-              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
+              <div className="mt-4 flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
                 <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-violet-500/12 text-violet-700 dark:text-violet-300">
                   <GitBranch className="h-5 w-5" />
                 </div>
@@ -1659,7 +1684,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   {recentRepos.slice(0, 6).map((rp) => {
                     const key = normalizeRepoPathKey(rp);
-                    const name = rp.split('/').filter(Boolean).pop() || rp;
+                    const name = repoBasename(rp);
                     const latestRun = recentRuns.find(
                       (r) => normalizeRepoPathKey(r.repoPath) === key
                     );
@@ -1745,7 +1770,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
               </div>
             ) : (
-              <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
+              <div className="mt-4 flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
                 <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--bg-surface)] text-[var(--text-muted)] shadow-[var(--shadow-card)]">
                   <FolderOpen className="h-5 w-5" />
                 </div>

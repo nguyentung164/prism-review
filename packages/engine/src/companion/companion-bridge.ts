@@ -152,6 +152,45 @@ export function resolveCompanionDistDir(): string | null {
   return null;
 }
 
+const STATIC_COMPANION_ORIGINS = new Set([
+  'tauri://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'capacitor://localhost',
+  'ionic://localhost'
+]);
+
+export function isAllowedCompanionOrigin(origin: string): boolean {
+  const trimmed = origin.trim();
+  if (!trimmed) return false;
+  if (STATIC_COMPANION_ORIGINS.has(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.pathname !== '/' || parsed.search || parsed.hash) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+      return true;
+    }
+    if (isPrivateLanIpv4(host) || isTailscaleIpv4(host)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isCompanionSseRoute(method: string, normalizedPathname: string): boolean {
+  if (method !== 'GET') return false;
+  return (
+    normalizedPathname === '/api/companion/live' ||
+    normalizedPathname === '/api/watch/working-tree' ||
+    /^\/api\/runs\/[^/]+\/stream$/.test(normalizedPathname)
+  );
+}
+
 /**
  * Security boundary enforced on ALL requests arriving over the Remote Companion Bridge.
  * Desktop-only companion administration routes are NEVER exposed remotely.
@@ -164,26 +203,27 @@ export function isRouteAllowedForCompanion(
   permissionMode: CompanionPermissionMode
 ): boolean {
   const upper = method.toUpperCase();
+  const normalizedPath = pathname.replace(/\/+$/, '') || '/';
 
   // Companion admin endpoints are strictly Desktop-loopback only
   if (
-    pathname === '/api/companion/status' ||
-    pathname === '/api/companion/stream' ||
-    pathname === '/api/companion/enable' ||
-    pathname === '/api/companion/disable' ||
-    pathname === '/api/companion/pairing-code' ||
-    pathname === '/api/companion/devices' ||
-    pathname.startsWith('/api/companion/devices/')
+    normalizedPath === '/api/companion/status' ||
+    normalizedPath === '/api/companion/stream' ||
+    normalizedPath === '/api/companion/enable' ||
+    normalizedPath === '/api/companion/disable' ||
+    normalizedPath === '/api/companion/pairing-code' ||
+    normalizedPath === '/api/companion/devices' ||
+    normalizedPath.startsWith('/api/companion/devices/')
   ) {
     return false;
   }
 
   // Pairing & token check endpoints are always accessible on the bridge
   if (
-    (upper === 'POST' && pathname === '/api/companion/pair') ||
-    (upper === 'GET' && pathname === '/api/companion/verify') ||
-    (upper === 'GET' && pathname === '/api/companion/live') ||
-    (upper === 'GET' && pathname === '/api/ping')
+    (upper === 'POST' && normalizedPath === '/api/companion/pair') ||
+    (upper === 'GET' && normalizedPath === '/api/companion/verify') ||
+    (upper === 'GET' && normalizedPath === '/api/companion/live') ||
+    (upper === 'GET' && normalizedPath === '/api/ping')
   ) {
     return true;
   }
@@ -195,18 +235,21 @@ export function isRouteAllowedForCompanion(
   // Default `triage-only` allowlist
   if (upper === 'GET') {
     if (
-      pathname === '/api/health' ||
-      pathname === '/api/runs' ||
-      pathname === '/api/inbox' ||
-      pathname === '/api/repo/file-slice' ||
-      pathname === '/api/repo/dna' ||
-      pathname === '/api/autopilot/status' ||
-      pathname === '/api/autopilot/events' ||
-      pathname === '/api/ai/budget'
+      normalizedPath === '/api/health' ||
+      normalizedPath === '/api/runs' ||
+      normalizedPath === '/api/inbox' ||
+      normalizedPath === '/api/repo/file-slice' ||
+      normalizedPath === '/api/repo/dna' ||
+      normalizedPath === '/api/autopilot/status' ||
+      normalizedPath === '/api/ai/budget'
     ) {
       return true;
     }
-    if (/^\/api\/runs\/[^/]+(\/(stream|architecture-graph|archify|walkthrough|slop-radar|fullstack|cross-exam))?$/.test(pathname)) {
+    if (
+      /^\/api\/runs\/[^/]+(\/(stream|architecture-graph|archify|walkthrough|slop-radar|fullstack|cross-exam))?$/.test(
+        normalizedPath
+      )
+    ) {
       return true;
     }
     return false;
@@ -214,16 +257,16 @@ export function isRouteAllowedForCompanion(
 
   if (upper === 'PATCH') {
     // Finding triage decisions (Accept / Dismiss / False Positive / Edit note)
-    return /^\/api\/runs\/[^/]+\/findings(\/batch|\/[^/]+)$/.test(pathname);
+    return /^\/api\/runs\/[^/]+\/findings(\/batch|\/[^/]+)$/.test(normalizedPath);
   }
 
   if (upper === 'POST') {
-    // Allow read-only generators, manual findings, GitHub draft review publish, fix prompt, and autopilot poll
+    // Allow read-only generators, manual findings, GitHub draft review publish, fix prompt, and marking autopilot events read.
+    // Explicitly block POST /cross-exam (runs local AI CLI) and POST /autopilot/poll (runs gh + background pre-scans) in triage-only.
     if (
-      pathname === '/api/autopilot/poll' ||
-      pathname === '/api/autopilot/events/read-all' ||
-      /^\/api\/autopilot\/events\/[^/]+\/read$/.test(pathname) ||
-      /^\/api\/runs\/[^/]+\/(publish-github|fix-prompt|findings|walkthrough|cross-exam)$/.test(pathname)
+      normalizedPath === '/api/autopilot/events/read-all' ||
+      /^\/api\/autopilot\/events\/[^/]+\/read$/.test(normalizedPath) ||
+      /^\/api\/runs\/[^/]+\/(publish-github|fix-prompt|findings)$/.test(normalizedPath)
     ) {
       return true;
     }
@@ -243,6 +286,18 @@ export interface CompanionBridgeOptions {
   ) => Promise<void>;
 }
 
+export type CompanionDeviceActivityAction =
+  | 'finding_updated'
+  | 'findings_batch_updated'
+  | 'finding_created'
+  | 'finding_deleted'
+  | 'github_published'
+  | 'run_started'
+  | 'run_completed'
+  | 'run_deleted'
+  | 'run_cancelled'
+  | 'cross_exam_completed';
+
 export class CompanionBridgeManager {
   private readonly statePath: string;
   private readonly apiHandler: CompanionBridgeOptions['apiHandler'];
@@ -252,6 +307,7 @@ export class CompanionBridgeManager {
   private actualPort: number;
   private readonly listeners = new Set<(event: CompanionRealtimeEvent) => void>();
   private readonly mobileListeners = new Set<(event: CompanionMobileSyncEvent) => void>();
+  private readonly liveClients = new Map<ServerResponse, { deviceId: string; cleanup?: () => void }>();
   private lastSeenPersistAtMs = 0;
 
   constructor(options: CompanionBridgeOptions) {
@@ -297,7 +353,7 @@ export class CompanionBridgeManager {
 
   private persistState(): void {
     try {
-      fsSync.mkdirSync(path.dirname(this.statePath), { recursive: true });
+      fsSync.mkdirSync(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
       fsSync.writeFileSync(this.statePath, JSON.stringify(this.state, null, 2), {
         encoding: 'utf8',
         mode: 0o600
@@ -354,9 +410,45 @@ export class CompanionBridgeManager {
     }
   }
 
+  private emitStatusChanged(): void {
+    this.emit({ type: 'status_changed', status: this.getStatus() });
+  }
+
+  private disconnectDeviceStreams(deviceId?: string): void {
+    for (const [res, meta] of [...this.liveClients.entries()]) {
+      if (deviceId !== undefined && meta.deviceId !== deviceId) continue;
+      this.liveClients.delete(res);
+      try {
+        meta.cleanup?.();
+      } catch {
+        // Ignore cleanup errors
+      }
+      try {
+        if (!res.writableEnded) {
+          res.end();
+        }
+      } catch {
+        // Ignore stream end errors
+      }
+      try {
+        if (!res.destroyed) {
+          res.destroy();
+        }
+      } catch {
+        // Ignore socket destroy errors
+      }
+    }
+  }
+
+  public getEffectivePermissionMode(device: CompanionPairedDevice): CompanionPermissionMode {
+    return this.state.permissionMode === 'triage-only' || device.permissionMode === 'triage-only'
+      ? 'triage-only'
+      : 'full';
+  }
+
   public notifyDeviceActivity(
     device: CompanionPairedDevice,
-    action: 'finding_updated' | 'findings_batch_updated' | 'finding_created' | 'github_published',
+    action: CompanionDeviceActivityAction,
     meta?: { runId?: string; findingId?: string; decision?: FindingDecision; count?: number }
   ): void {
     const now = new Date().toISOString();
@@ -368,7 +460,7 @@ export class CompanionBridgeManager {
     this.emit({
       type: 'device_activity',
       device: { ...device, lastSeenAt: now },
-      action,
+      action: action as Extract<CompanionRealtimeEvent, { type: 'device_activity' }>['action'],
       runId: meta?.runId,
       findingId: meta?.findingId,
       decision: meta?.decision,
@@ -426,7 +518,19 @@ export class CompanionBridgeManager {
     }
 
     const companionServer = http.createServer((req, res) => {
-      void this.handleBridgeRequest(req, res);
+      void this.handleBridgeRequest(req, res).catch((err) => {
+        if (!res.headersSent && !res.writableEnded) {
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(
+            JSON.stringify({
+              error: err instanceof Error ? err.message : 'Internal Companion Bridge Error'
+            })
+          );
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -468,11 +572,20 @@ export class CompanionBridgeManager {
   }
 
   private async stopServerOnly(): Promise<void> {
+    this.disconnectDeviceStreams();
     const srv = this.server;
     this.server = null;
     if (!srv) return;
     await new Promise<void>((resolve) => {
-      srv.close(() => resolve());
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      srv.close(done);
+      srv.closeIdleConnections?.();
+      srv.closeAllConnections?.();
     });
   }
 
@@ -556,6 +669,7 @@ export class CompanionBridgeManager {
       this.activePairing.failedAttempts += 1;
       if (this.activePairing.failedAttempts >= MAX_PAIRING_ATTEMPTS) {
         this.activePairing = null;
+        this.emitStatusChanged();
         return {
           ok: false,
           status: 429,
@@ -608,7 +722,11 @@ export class CompanionBridgeManager {
 
     this.state.devices.unshift(stored);
     if (this.state.devices.length > 20) {
+      const evicted = this.state.devices.slice(20);
       this.state.devices = this.state.devices.slice(0, 20);
+      for (const oldDev of evicted) {
+        this.disconnectDeviceStreams(oldDev.id);
+      }
     }
     this.persistState();
 
@@ -661,6 +779,7 @@ export class CompanionBridgeManager {
   public revokeDevice(deviceId: string): boolean {
     const before = this.state.devices.length;
     this.state.devices = this.state.devices.filter((d) => d.id !== deviceId);
+    this.disconnectDeviceStreams(deviceId);
     if (this.state.devices.length !== before) {
       this.persistState();
       this.emit({
@@ -678,6 +797,7 @@ export class CompanionBridgeManager {
     const count = this.state.devices.length;
     this.state.devices = [];
     this.activePairing = null;
+    this.disconnectDeviceStreams();
     this.persistState();
     this.emit({
       type: 'device_revoked',
@@ -691,12 +811,14 @@ export class CompanionBridgeManager {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
     if (origin) {
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-      res.setHeader(
-        'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Prism-Companion-Token'
-      );
+      if (isAllowedCompanionOrigin(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Prism-Companion-Token'
+        );
+      }
     }
   }
 
@@ -732,7 +854,8 @@ export class CompanionBridgeManager {
     let targetPath = path.join(distDir, normalized);
 
     // Prevent path traversal outside distDir
-    if (!targetPath.startsWith(distDir)) {
+    const relToDist = path.relative(distDir, targetPath);
+    if (relToDist === '..' || relToDist.startsWith(`..${path.sep}`) || path.isAbsolute(relToDist)) {
       res.statusCode = 403;
       res.end('Forbidden');
       return;
@@ -762,8 +885,23 @@ export class CompanionBridgeManager {
 
   private async handleBridgeRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
-    const url = new URL(req.url ?? '/', `http://127.0.0.1:${this.actualPort}`);
-    const pathname = url.pathname;
+    const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
+    if (rawOrigin !== undefined && !isAllowedCompanionOrigin(rawOrigin)) {
+      res.statusCode = 403;
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(JSON.stringify({ error: 'Forbidden: Origin not allowed on Companion Bridge' }));
+      return;
+    }
+
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', `http://127.0.0.1:${this.actualPort}`);
+    } catch {
+      this.sendCompanionJson(req, res, 400, { error: 'Invalid request URL' });
+      return;
+    }
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     if (method === 'OPTIONS') {
       this.setCompanionCorsHeaders(req, res);
@@ -827,10 +965,14 @@ export class CompanionBridgeManager {
     const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
       ? authHeader.slice(7).trim()
       : undefined;
+    // Only accept ?companionToken= on SSE GET routes (EventSource cannot set custom headers)
+    const queryToken = isCompanionSseRoute(method, pathname)
+      ? url.searchParams.get('companionToken') ?? undefined
+      : undefined;
     const rawToken =
       (Array.isArray(headerRaw) ? headerRaw[0] : headerRaw) ??
       bearerToken ??
-      url.searchParams.get('companionToken') ??
+      queryToken ??
       undefined;
 
     const device = this.verifyDeviceToken(rawToken, req.socket.remoteAddress);
@@ -841,11 +983,17 @@ export class CompanionBridgeManager {
       return;
     }
 
+    const effectiveMode = this.getEffectivePermissionMode(device);
+    const effectiveDevice: CompanionPairedDevice = {
+      ...device,
+      permissionMode: effectiveMode
+    };
+
     if (method === 'GET' && pathname === '/api/companion/verify') {
       this.sendCompanionJson(req, res, 200, {
         ok: true,
         hostName: os.hostname(),
-        device,
+        device: effectiveDevice,
         engineVersion: ENGINE_VERSION
       });
       return;
@@ -866,29 +1014,47 @@ export class CompanionBridgeManager {
       };
       send({ type: 'connected', ts: Date.now(), hostName: os.hostname() });
       const unsub = this.subscribeMobileSync(send);
+      let cleaned = false;
       const ping = setInterval(() => {
         if (res.writableEnded || res.destroyed) {
-          clearInterval(ping);
+          cleanupLive();
           return;
         }
         res.write(': ping\n\n');
       }, 25_000);
-      req.on('close', () => {
+      ping.unref?.();
+      const cleanupLive = () => {
+        if (cleaned) return;
+        cleaned = true;
         clearInterval(ping);
         unsub();
+        this.liveClients.delete(res);
+      };
+      this.liveClients.set(res, { deviceId: effectiveDevice.id, cleanup: cleanupLive });
+      req.on('close', cleanupLive);
+      res.on('close', cleanupLive);
+      return;
+    }
+
+    if (!isRouteAllowedForCompanion(method, pathname, effectiveMode)) {
+      this.sendCompanionJson(req, res, 403, {
+        error: `Hành động này (${method} ${pathname}) bị chặn ở chế độ Companion "${effectiveMode}".`
       });
       return;
     }
 
-    if (!isRouteAllowedForCompanion(method, pathname, device.permissionMode)) {
-      this.sendCompanionJson(req, res, 403, {
-        error: `Hành động này (${method} ${pathname}) bị chặn ở chế độ Companion "${device.permissionMode}".`
-      });
-      return;
+    // Track delegated SSE streams so revokeDevice / disable terminates them immediately too
+    if (isCompanionSseRoute(method, pathname)) {
+      const untrack = () => {
+        this.liveClients.delete(res);
+      };
+      this.liveClients.set(res, { deviceId: effectiveDevice.id, cleanup: untrack });
+      req.on('close', untrack);
+      res.on('close', untrack);
     }
 
     // Delegate into the core Engine API handler with Companion CORS headers
     this.setCompanionCorsHeaders(req, res);
-    await this.apiHandler(req, res, device);
+    await this.apiHandler(req, res, effectiveDevice);
   }
 }

@@ -11,6 +11,7 @@ import {
   Cpu,
   FileCode2,
   Gavel,
+  Info,
   Loader2,
   Play,
   Scale,
@@ -51,7 +52,7 @@ export interface CrossExamModalProps {
   onJumpToFinding: (finding: Finding) => void;
 }
 
-type VerdictFilter = 'all' | 'verified-consensus' | 'disputed' | 'refuted';
+type VerdictFilter = 'all' | 'verified-consensus' | 'disputed' | 'refuted' | 'single-model';
 type DefenseProviderOption = 'auto' | 'codex-cli' | 'claude-cli';
 
 const DEFENSE_OPTIONS: Array<{
@@ -161,10 +162,19 @@ function prosecutorBadgeInfo(provider: CrossExamVerdict['prosecutorProvider']): 
   };
 }
 
-function defenseBadgeInfo(provider: CrossExamVerdict['defenseProvider']): {
+function defenseBadgeInfo(
+  provider: CrossExamVerdict['defenseProvider'] | 'deterministic',
+  isDeterministic?: boolean
+): {
   label: string;
   badgeClass: string;
 } {
+  if (isDeterministic || provider === 'deterministic') {
+    return {
+      label: 'Kiểm chứng tĩnh (0 token)',
+      badgeClass: 'bg-slate-500/15 text-slate-700 dark:text-slate-300'
+    };
+  }
   if (provider === 'codex-cli') {
     return {
       label: 'Codex',
@@ -202,22 +212,29 @@ function decisionPill(decision: FindingDecision): { label: string; className: st
   }
 }
 
-function confidenceMeterTone(confidence: number): { barClass: string; textClass: string } {
+function confidenceMeterTone(confidence: number): {
+  barClass: string;
+  textClass: string;
+  interpretation: string;
+} {
   if (confidence >= 0.75) {
     return {
       barClass: 'bg-emerald-500',
-      textClass: 'text-emerald-700 dark:text-emerald-300'
+      textClass: 'text-emerald-700 dark:text-emerald-300',
+      interpretation: 'Khả năng cao là lỗi thật'
     };
   }
   if (confidence >= 0.4) {
     return {
       barClass: 'bg-amber-500',
-      textClass: 'text-amber-800 dark:text-amber-300'
+      textClass: 'text-amber-800 dark:text-amber-300',
+      interpretation: 'Chưa rõ, cần kiểm tra thêm'
     };
   }
   return {
     barClass: 'bg-rose-500',
-    textClass: 'text-rose-700 dark:text-rose-300'
+    textClass: 'text-rose-700 dark:text-rose-300',
+    interpretation: 'Rất có thể báo sai'
   };
 }
 
@@ -270,21 +287,39 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
   );
 
   const verdicts = report?.verdicts ?? [];
+  const isDeterministicReport = Boolean(
+    report &&
+      (report.mode === 'deterministic-fallback' ||
+        report.defenseProvider === 'deterministic' ||
+        (verdicts.length > 0 &&
+          verdicts.every((v) => (v.defenseProvider as string) === 'deterministic')))
+  );
+  const isSingleModelReport = Boolean(
+    report &&
+      !isDeterministicReport &&
+      verdicts.length > 0 &&
+      verdicts.every(
+        (v) => v.status === 'single-model' || v.prosecutorProvider === v.defenseProvider
+      )
+  );
 
   const counts = useMemo(() => {
+    const singleModelCount = verdicts.filter((v) => v.status === 'single-model').length;
     if (report?.summary) {
       return {
         all: report.summary.totalExamined,
         consensus: report.summary.consensus,
         disputed: report.summary.disputed,
-        refuted: report.summary.refuted
+        refuted: report.summary.refuted,
+        singleModel: singleModelCount
       };
     }
     return {
       all: verdicts.length,
       consensus: verdicts.filter((v) => v.status === 'verified-consensus').length,
       disputed: verdicts.filter((v) => v.status === 'disputed').length,
-      refuted: verdicts.filter((v) => v.status === 'refuted').length
+      refuted: verdicts.filter((v) => v.status === 'refuted').length,
+      singleModel: singleModelCount
     };
   }, [report?.summary, verdicts]);
 
@@ -415,25 +450,36 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="truncate text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-                  Hội Đồng Thẩm Phán AI (Claude ↔ Codex)
+                  {isDeterministicReport
+                    ? 'Hội Đồng Thẩm Phán · Kiểm chứng tĩnh'
+                    : isSingleModelReport
+                      ? 'Hội Đồng Thẩm Phán · Đơn mô hình'
+                      : 'Hội Đồng Thẩm Phán AI (Claude ↔ Codex)'}
                 </h2>
                 {report && (
                   <span
                     className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold ${
-                      report.mode === 'live-cli'
-                        ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                      isDeterministicReport
+                        ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                        : isSingleModelReport
+                          ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                          : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
                     }`}
                   >
-                    {report.mode === 'live-cli' ? (
+                    {isDeterministicReport ? (
                       <>
-                        <Sparkles className="h-3 w-3" />
-                        Live CLI
+                        <Cpu className="h-3 w-3" />
+                        Kiểm chứng tĩnh (Fallback)
+                      </>
+                    ) : isSingleModelReport ? (
+                      <>
+                        <Bot className="h-3 w-3" />
+                        Đơn mô hình (1/1)
                       </>
                     ) : (
                       <>
-                        <Cpu className="h-3 w-3" />
-                        Kiểm chứng tĩnh
+                        <Sparkles className="h-3 w-3" />
+                        Live CLI (2 mô hình)
                       </>
                     )}
                   </span>
@@ -531,7 +577,11 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
               <div className="prism-card flex items-center justify-between rounded-xl px-3.5 py-2.5">
                 <div>
                   <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                    Xác thực kép (2/2)
+                    {isDeterministicReport
+                      ? 'Kiểm chứng tĩnh (0 token)'
+                      : isSingleModelReport
+                        ? 'Đơn mô hình (1/1)'
+                        : 'Xác thực kép (2/2)'}
                   </div>
                   <div className="mt-0.5 font-mono text-lg font-bold text-emerald-700 tabular-nums dark:text-emerald-300">
                     {counts.consensus}
@@ -618,9 +668,20 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
               {(
                 [
                   { id: 'all', label: 'Tất cả', count: counts.all },
-                  { id: 'verified-consensus', label: 'Xác thực kép', count: counts.consensus },
+                  {
+                    id: 'verified-consensus',
+                    label: isDeterministicReport
+                      ? 'Kiểm chứng tĩnh'
+                      : isSingleModelReport
+                        ? 'Đơn mô hình'
+                        : 'Xác thực kép',
+                    count: counts.consensus
+                  },
                   { id: 'disputed', label: 'Tranh luận', count: counts.disputed },
-                  { id: 'refuted', label: 'Bác bỏ', count: counts.refuted }
+                  { id: 'refuted', label: 'Bác bỏ', count: counts.refuted },
+                  ...(counts.singleModel > 0
+                    ? [{ id: 'single-model' as const, label: 'Đơn mô hình (chưa đối lập)', count: counts.singleModel }]
+                    : [])
                 ] as Array<{ id: VerdictFilter; label: string; count: number }>
               ).map((pill) => {
                 const active = activeFilter === pill.id;
@@ -702,7 +763,11 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                   <CheckCircle2 className="h-3.5 w-3.5" />
                 )}
                 <span>
-                  Chốt tất cả Xác thực kép (2/2)
+                  {isDeterministicReport
+                    ? 'Chốt tất cả Kiểm chứng tĩnh (0 token)'
+                    : isSingleModelReport
+                      ? 'Chốt tất cả Xác nhận đơn mô hình'
+                      : 'Chốt tất cả Xác thực kép (2/2)'}
                   {actionableConsensus.length > 0 ? ` · ${actionableConsensus.length}` : ''}
                 </span>
               </button>
@@ -806,11 +871,30 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
             <div className="flex flex-col gap-3.5">
               {filteredVerdicts.map((verdict) => {
                 const finding = findingsById.get(verdict.findingId);
+                const isDeterministicVerdict =
+                  isDeterministicReport ||
+                  (verdict.defenseProvider as string) === 'deterministic';
+                const isSameModelVerdict =
+                  !isDeterministicVerdict &&
+                  (verdict.status === 'single-model' ||
+                    verdict.prosecutorProvider === verdict.defenseProvider);
                 const statusMeta = STATUS_META[verdict.status] ?? STATUS_META.disputed;
+                const displayStatusLabel =
+                  isDeterministicVerdict && verdict.status === 'verified-consensus'
+                    ? 'Kiểm chứng tĩnh (0 token)'
+                    : isDeterministicVerdict && verdict.status === 'disputed'
+                      ? 'Cần kiểm tra (Kiểm chứng tĩnh)'
+                      : isSameModelVerdict && verdict.status === 'verified-consensus'
+                        ? 'Xác nhận đơn mô hình (1/1)'
+                        : statusMeta.label;
                 const prosBadge = prosecutorBadgeInfo(verdict.prosecutorProvider);
-                const defBadge = defenseBadgeInfo(verdict.defenseProvider);
+                const defBadge = defenseBadgeInfo(verdict.defenseProvider, isDeterministicVerdict);
                 const sevMeta = finding ? SEVERITY_META[finding.severity] : null;
                 const decMeta = finding ? decisionPill(finding.decision) : null;
+                const beforeConfidencePct =
+                  typeof finding?.confidence === 'number' && Number.isFinite(finding.confidence)
+                    ? Math.round(Math.max(0, Math.min(1, finding.confidence)) * 100)
+                    : null;
                 const confidencePct = Math.round(
                   Math.max(0, Math.min(1, verdict.confidenceAfter)) * 100
                 );
@@ -838,7 +922,7 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                           ) : (
                             <ShieldAlert className="h-3.5 w-3.5" />
                           )}
-                          {statusMeta.label}
+                          {displayStatusLabel}
                         </span>
 
                         {sevMeta && (
@@ -936,8 +1020,8 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                           <span
                             className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${defBadge.badgeClass}`}
                           >
-                            {report.mode === 'deterministic-fallback'
-                              ? `${defBadge.label} · Tĩnh`
+                            {isDeterministicVerdict
+                              ? 'Kiểm chứng tĩnh (0 token)'
                               : defBadge.label}
                           </span>
                         </div>
@@ -971,10 +1055,14 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                           {renderInlineRichText(verdict.judgeVerdict)}
                         </p>
 
-                        {/* Confidence Meter */}
-                        <div className="mt-2 flex items-center gap-2.5">
-                          <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
-                            Độ tin cậy sau phản biện
+                        {/* Finding Truth Confidence Meter (measures likelihood original finding is a real bug) */}
+                        <div
+                          className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1"
+                          title="Xác suất lỗi ban đầu của Công tố viên là lỗi thật sau khi phản biện (không phải độ chắc chắn của phán quyết). Điểm càng thấp nghĩa là khả năng báo sai (false positive) càng cao."
+                        >
+                          <span className="inline-flex cursor-help items-center gap-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+                            <span>Khả năng là lỗi thật</span>
+                            <Info className="h-3 w-3 opacity-75" aria-hidden="true" />
                           </span>
                           <div
                             className="h-1.5 w-28 overflow-hidden rounded-full bg-[var(--bg-surface-2)]"
@@ -982,17 +1070,31 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                             aria-valuenow={confidencePct}
                             aria-valuemin={0}
                             aria-valuemax={100}
-                            aria-label="Độ tin cậy sau phản biện"
+                            aria-label={`Khả năng là lỗi thật sau phản biện: ${confidencePct}%`}
                           >
                             <div
                               className={`h-full rounded-full transition-all duration-300 ${meterTone.barClass}`}
                               style={{ width: `${confidencePct}%` }}
                             />
                           </div>
-                          <span
-                            className={`font-mono text-[11px] font-bold tabular-nums ${meterTone.textClass}`}
-                          >
-                            {confidencePct}%
+                          <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums">
+                            {beforeConfidencePct !== null &&
+                              beforeConfidencePct !== confidencePct && (
+                                <>
+                                  <span className="text-[var(--text-muted)]">
+                                    {beforeConfidencePct}%
+                                  </span>
+                                  <span className="text-[var(--text-muted)]" aria-hidden="true">
+                                    →
+                                  </span>
+                                </>
+                              )}
+                            <span className={`font-bold ${meterTone.textClass}`}>
+                              {confidencePct}%
+                            </span>
+                          </span>
+                          <span className={`text-[10.5px] font-medium ${meterTone.textClass}`}>
+                            · {meterTone.interpretation}
                           </span>
                         </div>
                       </div>

@@ -24,21 +24,27 @@ import {
 import type {
   AutopilotConfig,
   AutopilotEvent,
-  AutopilotStatusResponse,
   AutopilotWatchedRepo
 } from '@prism/shared';
-import { isTauri, pickDirectoryNative } from '../api/client';
+import {
+  apiClient,
+  ENGINE_URL,
+  isTauri,
+  pickDirectoryNative,
+  type AutopilotStatusWithError
+} from '../api/client';
 import { formatRelativeTime, healthScoreColor } from '../utils/format';
 
 export interface AutopilotModalProps {
   isOpen: boolean;
-  status: AutopilotStatusResponse | null;
+  status: AutopilotStatusWithError | null;
   loading: boolean;
   polling: boolean;
   currentRepoPath?: string;
   onClose: () => void;
+  onStatusChange?: (status: AutopilotStatusWithError) => void;
   onUpdateConfig: (patch: Partial<AutopilotConfig>) => Promise<void> | void;
-  onAddRepo: (repoPath: string) => Promise<void> | void;
+  onAddRepo: (repoPath: string) => Promise<boolean | void> | boolean | void;
   onRemoveRepo: (repoPath: string) => Promise<void> | void;
   onPollNow: () => Promise<void> | void;
   onMarkAllRead: () => Promise<void> | void;
@@ -141,6 +147,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   polling,
   currentRepoPath,
   onClose,
+  onStatusChange,
   onUpdateConfig,
   onAddRepo,
   onRemoveRepo,
@@ -148,14 +155,51 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   onMarkAllRead,
   onOpenRun
 }) => {
+  const [liveStatus, setLiveStatus] = useState<AutopilotStatusWithError | null>(status);
   const [manualRepoInput, setManualRepoInput] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [browseHint, setBrowseHint] = useState<string | null>(null);
   const manualInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    setLiveStatus(status);
+  }, [status]);
+
+  useEffect(() => {
     if (!isOpen) setBrowseHint(null);
   }, [isOpen]);
+
+  // Periodically refresh Autopilot status every 10s while modal is open so lastError & feed stay live
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const refresh = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      try {
+        const fresh = await apiClient.getAutopilotStatus();
+        if (!cancelled) {
+          setLiveStatus(fresh);
+          onStatusChange?.(fresh);
+        }
+      } catch {
+        // Ignore transient background poll errors while open
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, 10_000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isOpen, onStatusChange]);
 
   // Layered Escape handling: close modal cleanly in capture phase so parent handlers never double-fire
   useEffect(() => {
@@ -170,10 +214,12 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [isOpen, onClose]);
 
-  const config = status?.config;
+  const effectiveStatus = liveStatus ?? status;
+  const config = effectiveStatus?.config;
   const repos = config?.repos ?? [];
-  const events = status?.events ?? [];
-  const unreadCount = status?.unreadCount ?? 0;
+  const events = effectiveStatus?.events ?? [];
+  const unreadCount = effectiveStatus?.unreadCount ?? 0;
+  const lastError = effectiveStatus?.lastError?.trim() || '';
 
   const isCurrentRepoWatched = useMemo(() => {
     if (!currentRepoPath?.trim()) return false;
@@ -183,7 +229,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
   if (!isOpen) return null;
 
-  const runAction = async (key: string, fn: () => Promise<void> | void) => {
+  const runAction = async (key: string, fn: () => Promise<unknown> | unknown) => {
     setBusyAction(key);
     try {
       await fn();
@@ -209,8 +255,14 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     if (!trimmed) return;
     setBrowseHint(null);
     await runAction('add-manual-repo', async () => {
-      await onAddRepo(trimmed);
-      setManualRepoInput('');
+      try {
+        const ok = await onAddRepo(trimmed);
+        if (ok !== false) {
+          setManualRepoInput('');
+        }
+      } catch {
+        // Keep manualRepoInput intact so user can edit and retry after validation failure
+      }
     });
   };
 
@@ -219,8 +271,14 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
     const picked = await pickDirectoryNative();
     if (picked) {
       await runAction('pick-folder', async () => {
-        await onAddRepo(picked);
-        setManualRepoInput('');
+        try {
+          const ok = await onAddRepo(picked);
+          if (ok !== false) {
+            setManualRepoInput('');
+          }
+        } catch {
+          // Keep existing input on failure
+        }
       });
       return;
     }
@@ -233,8 +291,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   };
 
   const enabled = Boolean(config?.enabled);
-  const running = Boolean(status?.running);
-  const traySummary = status?.traySummary || 'PrismReview · Sẵn sàng';
+  const running = Boolean(effectiveStatus?.running);
+  const traySummary = effectiveStatus?.traySummary || 'PrismReview · Sẵn sàng';
 
   return (
     <div
@@ -319,6 +377,32 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           </div>
         </div>
 
+        {/* Last Poll Error Alert Banner */}
+        {lastError && (
+          <div
+            role="alert"
+            className="mx-5 mt-3 flex items-start justify-between gap-3 rounded-xl bg-amber-500/14 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <div className="flex min-w-0 items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
+              <div className="min-w-0">
+                <div className="font-semibold">Lỗi lần quét Autopilot gần nhất</div>
+                <p className="mt-0.5 break-words text-[11px] leading-relaxed opacity-90">
+                  {lastError}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={polling || loading || busyAction === 'poll-now'}
+              onClick={() => void runAction('poll-now', onPollNow)}
+              className="shrink-0 rounded-lg bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold transition-colors hover:bg-amber-500/30 disabled:opacity-50"
+            >
+              Thử quét lại
+            </button>
+          </div>
+        )}
+
         {/* Body */}
         <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 lg:grid-cols-12">
           {/* Left Column: Controls & Watched Repos */}
@@ -365,8 +449,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     Chu kỳ kiểm tra
                   </span>
                   <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-                    {status?.lastPollAt
-                      ? `Lần cuối: ${formatRelativeTime(status.lastPollAt)}`
+                    {effectiveStatus?.lastPollAt
+                      ? `Lần cuối: ${formatRelativeTime(effectiveStatus.lastPollAt)}`
                       : 'Chưa quét lần nào'}
                   </span>
                 </div>
@@ -394,10 +478,12 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     );
                   })}
                 </div>
-                {status?.nextPollAt && running && (
+                {effectiveStatus?.nextPollAt && running && (
                   <div className="mt-2 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
                     <span>Lần quét tiếp theo</span>
-                    <span className="font-mono tabular-nums">{formatShortTime(status.nextPollAt)}</span>
+                    <span className="font-mono tabular-nums">
+                      {formatShortTime(effectiveStatus.nextPollAt)}
+                    </span>
                   </div>
                 )}
               </div>
@@ -648,7 +734,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-3">
-              {loading && !status ? (
+              {loading && !effectiveStatus ? (
                 <div className="flex h-full min-h-[260px] items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
                   <Loader2 className="h-4 w-4 animate-spin text-violet-500" />
                   Đang tải trạng thái Autopilot...
@@ -774,7 +860,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         {/* Footer */}
         <div className="flex items-center justify-between bg-[var(--bg-elevated)]/85 px-5 py-2 text-[10px] text-[var(--text-muted)]">
           <span>
-            Biểu tượng Menu Bar tự động cập nhật badge &amp; tooltip từ Engine (127.0.0.1:47891)
+            Biểu tượng Menu Bar tự động cập nhật badge &amp; tooltip từ Engine (
+            {ENGINE_URL.replace(/^https?:\/\//, '')})
           </span>
           <span className="font-mono">ESC để đóng</span>
         </div>

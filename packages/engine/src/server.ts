@@ -17,7 +17,10 @@ import {
   type ApplySelfHealingRequest,
   type ApplySelfHealingResponse,
   type AutopilotConfig,
+  type AutopilotStatusResponse,
+  type BackendApiVerificationReport,
   type BatchFindingUpdateRequest,
+  type CompanionMobileSyncEvent,
   type CompanionPairedDevice,
   type CompanionPermissionMode,
   type CompileRuleRequest,
@@ -39,6 +42,7 @@ import {
   type LaunchTarget,
   type OpenInEditorRequest,
   type PrHealerRequest,
+  type PrRuntimeVerificationRun,
   type ReviewProvider,
   type ReviewRule,
   type ReviewRun,
@@ -52,9 +56,9 @@ import {
 import { estimateUnitsAiCost } from './ai/batch-reviewer.js';
 import { applyCrossExamToRun, runCrossExamination } from './ai/cross-exam.js';
 import { generateFixPrompt } from './ai/fix-prompt.js';
-import { estimateQuickAiCost } from './ai/pricing.js';
+import { createEmptyAiUsage, estimateQuickAiCost, mergeAiUsage } from './ai/pricing.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
-import { analyzeAiSlopRadar } from './analyzer/ai-slop-radar.js';
+import { analyzeAiSlopRadar, collectPrCommitTouchCounts } from './analyzer/ai-slop-radar.js';
 import { validateAstGrepPattern } from './analyzer/ast-grep-runner.js';
 import { analyzeFullStackMonorepo } from './analyzer/fullstack-bridge.js';
 import {
@@ -70,13 +74,14 @@ import {
   detectInstalledEditors,
   fetchGitHubPrComments,
   fetchMultiPrInbox,
+  getHeadCommitSha,
   getRepoInfo,
   openInEditor,
   publishGitHubReview,
   startWorkingTreeWatch,
   type WorkingTreeWatcherHandle
 } from './git/index.js';
-import { CompanionBridgeManager } from './companion/companion-bridge.js';
+import { CompanionBridgeManager, isAllowedCompanionOrigin } from './companion/companion-bridge.js';
 import { detectMcpClientStatuses, installMcpForClient } from './mcp/mcp-installer.js';
 import { getMcpConfigSnippet } from './mcp/mcp-server.js';
 import { runBackendApiVerification } from './testing/api-runner.js';
@@ -89,11 +94,12 @@ import {
 } from './testing/auth-profiles.js';
 import { runLocalVerificationBenchmark } from './testing/benchmark-runner.js';
 import { generateIntentDrivenTestPlan } from './testing/prd-intent-planner.js';
-import { listRegressionMemory } from './testing/regression-memory.js';
+import { deleteRegressionMemoryEntry, listRegressionMemory } from './testing/regression-memory.js';
 import { exportPlaywrightSpecToRepo } from './testing/spec-exporter.js';
 import {
   applyVerificationHealLoopPatches,
-  runVerificationHealLoop
+  runVerificationHealLoop,
+  undoVerificationHealBackup
 } from './testing/verify-heal-loop.js';
 import { ReviewPipelineManager } from './pipeline.js';
 import { checkRegexSafety, dryRunRule } from './rules/dry-run.js';
@@ -107,7 +113,11 @@ import {
   saveSuppressionsBatch,
   type SuppressionInput
 } from './rules/loader.js';
-import { applyFindingFixToLocalFile, undoLocalPatch } from './rules/local-patch.js';
+import {
+  applyFindingFixToLocalFile,
+  listLocalPatchesForRun,
+  undoLocalPatch
+} from './rules/local-patch.js';
 import {
   discoverRepoInstructions,
   importRepoRules,
@@ -234,15 +244,52 @@ function setCorsHeaders(res: ServerResponse, req?: IncomingMessage): void {
   }
 }
 
+function extractHostHeaderHostname(rawHost: string | undefined): string | null {
+  if (typeof rawHost !== 'string') return null;
+  const trimmed = rawHost.trim();
+  if (!trimmed) return null;
+  if (/[\s/@\\]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isEngineSseQueryTokenRoute(method: string, normalizedPathname: string): boolean {
+  if (method !== 'GET') return false;
+  return (
+    normalizedPathname === '/api/companion/stream' ||
+    normalizedPathname === '/api/watch/working-tree' ||
+    normalizedPathname.startsWith('/api/watch/') ||
+    /^\/api\/runs\/[^/]+\/stream$/.test(normalizedPathname)
+  );
+}
+
 function verifyEngineAuthToken(
   req: IncomingMessage,
   url: URL,
+  method: string,
+  normalizedPathname: string,
   expectedToken: string | undefined
 ): boolean {
   if (!expectedToken) return true;
   const headerRaw = req.headers['x-prism-token'];
   const headerToken = Array.isArray(headerRaw) ? headerRaw[0] : headerRaw;
-  const queryToken = url.searchParams.get('token') ?? undefined;
+  // Never accept ?token= on mutating routes (POST/PUT/PATCH/DELETE); only allow on SSE GET streams
+  const queryToken = isEngineSseQueryTokenRoute(method, normalizedPathname)
+    ? url.searchParams.get('token') ?? undefined
+    : undefined;
   const provided = (headerToken ?? queryToken ?? '').trim();
   if (!provided) return false;
   const a = Buffer.from(provided, 'utf8');
@@ -250,6 +297,32 @@ function verifyEngineAuthToken(
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
+
+function extractErrorStatusCode(err: unknown, fallback: number): number {
+  const code = (err as { statusCode?: unknown })?.statusCode;
+  if (typeof code === 'number' && Number.isInteger(code) && code >= 400 && code < 600) {
+    return code;
+  }
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof (err as { error?: unknown })?.error === 'string'
+        ? String((err as { error?: unknown }).error)
+        : '';
+  if (msg && /^409\b|\b409\s+conflict\b/i.test(msg.trim())) {
+    return 409;
+  }
+  return fallback;
+}
+
+function isSafeGitRefForFileSlice(ref: string): boolean {
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.length > 256) return false;
+  if (trimmed.startsWith('-') || trimmed.includes('..') || trimmed.includes('\0')) return false;
+  return /^[A-Za-z0-9._/@^~-]+$/.test(trimmed);
+}
+
+const VALID_WORKING_TREE_MODES = new Set(['all', 'staged', 'unstaged']);
 
 function safeDecodeParam(raw: string): string {
   try {
@@ -271,6 +344,30 @@ function expandHomeDir(rawPath: string): string {
     return path.join(os.homedir(), trimmed.slice(2));
   }
   return trimmed;
+}
+
+async function canonicalizeRepoPathForLookup(rawPath: string): Promise<string> {
+  const resolved = path.resolve(expandHomeDir(rawPath));
+  try {
+    return await fs.realpath(resolved);
+  } catch {
+    if (!path.isAbsolute(resolved)) {
+      return resolved;
+    }
+    const tail: string[] = [];
+    let cursor = resolved;
+    while (cursor !== path.dirname(cursor)) {
+      tail.unshift(path.basename(cursor));
+      cursor = path.dirname(cursor);
+      try {
+        const ancestorReal = await fs.realpath(cursor);
+        return path.join(ancestorReal, ...tail);
+      } catch {
+        // continue walking up to nearest existing ancestor
+      }
+    }
+    return resolved;
+  }
 }
 
 function isPathOutsideRoot(rootDir: string, targetPath: string): boolean {
@@ -341,14 +438,14 @@ async function validateGitRepoPath(
       return {
         ok: false,
         statusCode: 400,
-        error: `Thư mục không phải là Git repository hợp lệ: ${rawRepoPath}`
+        error: `Thư mục không phải là Git repository hợp lệ (not a valid Git repository): ${rawRepoPath}`
       };
     }
   } catch {
     return {
       ok: false,
       statusCode: 400,
-      error: `Thư mục không phải là Git repository hợp lệ: ${rawRepoPath}`
+      error: `Thư mục không phải là Git repository hợp lệ (not a valid Git repository): ${rawRepoPath}`
     };
   }
 
@@ -385,18 +482,34 @@ async function validateWritableRepoDir(
   }
 }
 
-async function hydrateRunFileContentsFromDisk(run: ReviewRun): Promise<ReviewRun> {
-  if (!run.repoPath || !run.units || run.units.length === 0) return run;
+interface HydratedRunResult {
+  run: ReviewRun;
+  repoAvailable: boolean;
+  hydratedCount: number;
+  hydratableCount: number;
+}
+
+async function hydrateRunFileContentsWithStatus(run: ReviewRun): Promise<HydratedRunResult> {
+  if (!run.repoPath || !run.units || run.units.length === 0) {
+    return { run, repoAvailable: false, hydratedCount: 0, hydratableCount: 0 };
+  }
 
   let repoReal: string;
   try {
-    repoReal = await fs.realpath(run.repoPath);
+    repoReal = await fs.realpath(expandHomeDir(run.repoPath));
   } catch {
-    return run;
+    return { run, repoAvailable: false, hydratedCount: 0, hydratableCount: 0 };
   }
 
   const MAX_HYDRATE_FILE_BYTES = 2 * 1024 * 1024;
-  let hydratedAny = false;
+  const gitRef =
+    run.pr?.source !== 'working-tree'
+      ? (run.headCommitSha || run.pr?.headRef || '').trim() || undefined
+      : undefined;
+  const safeGitRef = gitRef && isSafeGitRefForFileSlice(gitRef) ? gitRef : undefined;
+
+  let hydratedCount = 0;
+  let hydratableCount = 0;
 
   const nextUnits = await Promise.all(
     run.units.map(async (unit) => {
@@ -411,6 +524,35 @@ async function hydrateRunFileContentsFromDisk(run: ReviewRun): Promise<ReviewRun
           ) {
             return file;
           }
+          hydratableCount++;
+          const relPosix = file.path.replace(/\\/g, '/').replace(/^\.\//, '');
+          if (hasGitPathSegment(relPosix)) return file;
+
+          // Prefer exact PR revision via `git show <ref>:./<relPath>` for non-working-tree runs
+          if (safeGitRef) {
+            try {
+              const { stdout } = await execFileAsync(
+                'git',
+                ['show', `${safeGitRef}:./${relPosix}`],
+                {
+                  cwd: repoReal,
+                  encoding: 'buffer',
+                  timeout: 4_000,
+                  maxBuffer: MAX_HYDRATE_FILE_BYTES + 1024,
+                  windowsHide: true
+                }
+              );
+              const gitBuf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+              if (gitBuf.byteLength <= MAX_HYDRATE_FILE_BYTES && !isBinaryBuffer(gitBuf)) {
+                unitChanged = true;
+                hydratedCount++;
+                return { ...file, newContent: gitBuf.toString('utf8') };
+              }
+            } catch {
+              // Fall back to local disk read
+            }
+          }
+
           try {
             const candidate = path.resolve(repoReal, file.path);
             if (isPathOutsideRoot(repoReal, candidate)) return file;
@@ -421,7 +563,7 @@ async function hydrateRunFileContentsFromDisk(run: ReviewRun): Promise<ReviewRun
             const buf = await fs.readFile(realTarget);
             if (isBinaryBuffer(buf)) return file;
             unitChanged = true;
-            hydratedAny = true;
+            hydratedCount++;
             return { ...file, newContent: buf.toString('utf8') };
           } catch {
             return file;
@@ -432,7 +574,223 @@ async function hydrateRunFileContentsFromDisk(run: ReviewRun): Promise<ReviewRun
     })
   );
 
-  return hydratedAny ? { ...run, units: nextUnits } : run;
+  return {
+    run: hydratedCount > 0 ? { ...run, units: nextUnits } : run,
+    repoAvailable: true,
+    hydratedCount,
+    hydratableCount
+  };
+}
+
+async function hydrateRunFileContentsFromDisk(run: ReviewRun): Promise<ReviewRun> {
+  const hydrated = await hydrateRunFileContentsWithStatus(run);
+  return hydrated.run;
+}
+
+const JWT_TOKEN_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+const TOKEN_STORAGE_KEY_RE = /(?:^|[_.:-])(access_?token|auth_?token|id_?token|jwt|bearer|token)$/i;
+
+function isLoopbackHostName(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
+function extractJwtFromStorageValue(rawValue: string, keyName: string): string | undefined {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return undefined;
+  const unprefixed = trimmed.replace(/^Bearer\s+/i, '').trim();
+  if (JWT_TOKEN_RE.test(unprefixed)) {
+    return unprefixed;
+  }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      for (const candidateKey of ['access_token', 'accessToken', 'token', 'id_token', 'idToken', 'jwt']) {
+        const val = parsed[candidateKey];
+        if (typeof val === 'string' && val.trim().length > 0) {
+          const cleanVal = val.trim().replace(/^Bearer\s+/i, '').trim();
+          if (JWT_TOKEN_RE.test(cleanVal) || cleanVal.length >= 16) {
+            return cleanVal;
+          }
+        }
+      }
+    } catch {
+      // ignore non-JSON
+    }
+  }
+  if (TOKEN_STORAGE_KEY_RE.test(keyName) && unprefixed.length >= 16 && !/\s/.test(unprefixed)) {
+    return unprefixed;
+  }
+  return undefined;
+}
+
+function extractBearerTokenFromStorageState(
+  origins: ReadonlyArray<{ origin?: string; localStorage?: ReadonlyArray<{ name: string; value: string }> }> | undefined,
+  apiBaseUrl: string
+): string | undefined {
+  if (!Array.isArray(origins) || origins.length === 0) return undefined;
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(apiBaseUrl);
+  } catch {
+    return undefined;
+  }
+  const targetOrigin = targetUrl.origin.toLowerCase();
+  const targetHost = targetUrl.hostname.toLowerCase();
+  const targetIsLoopback = isLoopbackHostName(targetHost);
+
+  const rankedOrigins = origins
+    .map((entry) => {
+      if (!entry || !Array.isArray(entry.localStorage) || entry.localStorage.length === 0) {
+        return null;
+      }
+      let rank = 99;
+      if (typeof entry.origin === 'string' && entry.origin.trim()) {
+        try {
+          const originUrl = new URL(entry.origin);
+          if (originUrl.origin.toLowerCase() === targetOrigin) {
+            rank = 0;
+          } else if (originUrl.hostname.toLowerCase() === targetHost) {
+            rank = 1;
+          } else if (targetIsLoopback && isLoopbackHostName(originUrl.hostname)) {
+            rank = 2;
+          }
+        } catch {
+          // ignore malformed origin
+        }
+      }
+      return rank < 99 ? { entry, rank } : null;
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null)
+    .sort((a, b) => a.rank - b.rank);
+
+  for (const { entry } of rankedOrigins) {
+    // First pass: look for explicit JWTs
+    for (const kv of entry.localStorage ?? []) {
+      if (!kv || typeof kv.name !== 'string' || typeof kv.value !== 'string') continue;
+      const clean = kv.value.trim().replace(/^Bearer\s+/i, '').trim();
+      if (JWT_TOKEN_RE.test(clean)) {
+        return clean;
+      }
+    }
+    // Second pass: JSON-wrapped or token-named localStorage entries
+    for (const kv of entry.localStorage ?? []) {
+      if (!kv || typeof kv.name !== 'string' || typeof kv.value !== 'string') continue;
+      const extracted = extractJwtFromStorageValue(kv.value, kv.name);
+      if (extracted) return extracted;
+    }
+  }
+  return undefined;
+}
+
+interface ResolvedVerificationAuth {
+  authProfileId?: string;
+  bearerToken?: string;
+  cookieHeader?: string;
+  authHeaders?: Record<string, string>;
+  storageStateCookies?: NonNullable<
+    Awaited<ReturnType<typeof loadAuthStorageState>>
+  >['storageState']['cookies'];
+}
+
+async function resolveVerificationAuth(params: {
+  authProfileId?: unknown;
+  bearerToken?: unknown;
+  cookieHeader?: unknown;
+  authHeaders?: unknown;
+  targetUrl?: string;
+}): Promise<ResolvedVerificationAuth> {
+  if (
+    params.authHeaders !== undefined &&
+    (typeof params.authHeaders !== 'object' ||
+      params.authHeaders === null ||
+      Array.isArray(params.authHeaders))
+  ) {
+    const err = new Error(
+      'authHeaders must be an object map of header names to string values'
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let effectiveBearerToken =
+    typeof params.bearerToken === 'string' && params.bearerToken.trim().length > 0
+      ? params.bearerToken.trim().replace(/^Bearer\s+/i, '').trim()
+      : undefined;
+  let effectiveCookieHeader =
+    typeof params.cookieHeader === 'string' && params.cookieHeader.trim().length > 0
+      ? params.cookieHeader.trim()
+      : undefined;
+
+  let sanitizedAuthHeaders: Record<string, string> | undefined;
+  if (params.authHeaders) {
+    const cleanHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(params.authHeaders as Record<string, unknown>)) {
+      if (typeof v !== 'string') continue;
+      const trimmedKey = k.trim();
+      const trimmedVal = v.trim();
+      if (!trimmedKey || !trimmedVal) continue;
+      cleanHeaders[trimmedKey] = trimmedVal;
+      const lowerKey = trimmedKey.toLowerCase();
+      if (lowerKey === 'authorization' && !effectiveBearerToken) {
+        const stripped = trimmedVal.replace(/^Bearer\s+/i, '').trim();
+        if (stripped) effectiveBearerToken = stripped;
+      } else if (lowerKey === 'cookie' && !effectiveCookieHeader) {
+        effectiveCookieHeader = trimmedVal;
+      }
+    }
+    if (Object.keys(cleanHeaders).length > 0) {
+      sanitizedAuthHeaders = cleanHeaders;
+    }
+  }
+
+  let normalizedProfileId: string | undefined;
+  let storageStateCookies: ResolvedVerificationAuth['storageStateCookies'];
+  if (params.authProfileId !== undefined && params.authProfileId !== '') {
+    if (typeof params.authProfileId !== 'string' || !params.authProfileId.trim()) {
+      const err = new Error('authProfileId must be a non-empty string') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 400;
+      throw err;
+    }
+    normalizedProfileId = params.authProfileId.trim();
+    let loaded: Awaited<ReturnType<typeof loadAuthStorageState>>;
+    try {
+      loaded = await loadAuthStorageState(normalizedProfileId);
+    } catch (authErr) {
+      const e = new Error(
+        `Invalid authProfileId "${params.authProfileId}": ${
+          authErr instanceof Error ? authErr.message : String(authErr)
+        }`
+      ) as Error & { statusCode?: number };
+      e.statusCode = 400;
+      throw e;
+    }
+    if (!loaded) {
+      const e = new Error(
+        `Auth profile "${params.authProfileId}" not found`
+      ) as Error & { statusCode?: number };
+      e.statusCode = 404;
+      throw e;
+    }
+    storageStateCookies = loaded.storageState.cookies;
+    const tokenLookupUrl = params.targetUrl?.trim() || loaded.profile.baseUrl || '';
+    if (!effectiveBearerToken && tokenLookupUrl) {
+      effectiveBearerToken = extractBearerTokenFromStorageState(
+        loaded.storageState.origins,
+        tokenLookupUrl
+      );
+    }
+  }
+
+  return {
+    ...(normalizedProfileId ? { authProfileId: normalizedProfileId } : {}),
+    ...(effectiveBearerToken ? { bearerToken: effectiveBearerToken } : {}),
+    ...(effectiveCookieHeader ? { cookieHeader: effectiveCookieHeader } : {}),
+    ...(sanitizedAuthHeaders ? { authHeaders: sanitizedAuthHeaders } : {}),
+    ...(storageStateCookies ? { storageStateCookies } : {})
+  };
 }
 
 const GZIP_MIN_BYTES = 8 * 1024;
@@ -667,12 +1025,92 @@ export function createPrismServer(
     enableOsNotifications
   });
   const activeWatchCleanups = new Set<() => void>();
+  const staleArchGraphRuns = new Set<string>();
+  const staleSlopRadarRuns = new Set<string>();
+  const latestVerificationByRun = new Map<
+    string,
+    {
+      verification?: PrRuntimeVerificationRun;
+      apiReport?: BackendApiVerificationReport;
+      prdMarkdown?: string;
+      baseUrl?: string;
+    }
+  >();
+  const invalidateRunDerivedCaches = (runId: string): void => {
+    staleArchGraphRuns.add(runId);
+    staleSlopRadarRuns.add(runId);
+  };
   const expectedAuthToken =
     (options.authToken ?? process.env.PRISM_ENGINE_TOKEN ?? '').trim() || undefined;
   let cachedEnv: { status: EnvironmentStatus; at: number } | null = null;
   let pendingLaunchTarget: { target: LaunchTarget; storedAt: number } | null = null;
 
   let companionBridge!: CompanionBridgeManager;
+
+  const isKnownReviewedRepo = async (realRepo: string): Promise<boolean> => {
+    const candidates = new Set<string>();
+    for (const run of db.listRuns(undefined, 500)) {
+      if (run.repoPath) candidates.add(run.repoPath);
+    }
+    for (const watched of autopilot.getStatus().config.repos) {
+      if (watched.repoPath) candidates.add(watched.repoPath);
+    }
+    for (const raw of candidates) {
+      const resolved = path.resolve(expandHomeDir(raw));
+      if (resolved === realRepo) return true;
+      try {
+        if ((await fs.realpath(resolved)) === realRepo) return true;
+      } catch {
+        // ignore missing historical repo
+      }
+    }
+    return false;
+  };
+
+  const trackRunLifecycleNotifications = (
+    runId: string,
+    companionDevice: CompanionPairedDevice | null
+  ): void => {
+    companionBridge.broadcastToMobile({
+      type: 'runs_changed',
+      runId,
+      ts: Date.now()
+    });
+    if (companionDevice) {
+      companionBridge.notifyDeviceActivity(companionDevice, 'run_started', { runId });
+    }
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      unsubDone();
+      companionBridge.broadcastToMobile({
+        type: 'runs_changed',
+        runId,
+        ts: Date.now()
+      });
+      if (companionDevice) {
+        companionBridge.notifyDeviceActivity(companionDevice, 'run_completed', { runId });
+      }
+    };
+    const unsubDone = pipeline.subscribe(
+      runId,
+      (ev) => {
+        if (ev.stage === 'completed' || ev.stage === 'error' || ev.stage === 'paused-rate-limit') {
+          finish();
+        }
+      },
+      (updatedRun) => {
+        if (updatedRun.status !== 'running') {
+          finish();
+        }
+      }
+    );
+    const currentStatus = db.getRunStatus(runId);
+    if (currentStatus && currentStatus !== 'running') {
+      finish();
+    }
+  };
 
   const handleRequest = async (
     req: IncomingMessage,
@@ -707,6 +1145,17 @@ export function createPrismServer(
       }
 
       const method = (req.method ?? 'GET').toUpperCase();
+
+      // BUG-H10: Strictly validate req.headers.host BEFORE OPTIONS and BEFORE parsing req.url
+      // so neither OPTIONS preflight nor HTTP/1.1 absolute-URI / protocol-relative URI can bypass DNS rebinding guard.
+      if (!isCompanion && req.headers.host !== undefined) {
+        const hostHeaderHostname = extractHostHeaderHostname(req.headers.host);
+        if (!hostHeaderHostname || !ALLOWED_LOOPBACK_HOSTNAMES.has(hostHeaderHostname)) {
+          await replyError(403, 'Forbidden: Host header must be loopback');
+          return;
+        }
+      }
+
       if (method === 'OPTIONS') {
         res.statusCode = 204;
         res.end();
@@ -742,7 +1191,11 @@ export function createPrismServer(
       }
 
       // Per-session authentication guard when launched by desktop app with PRISM_ENGINE_TOKEN
-      if (!isCompanion && expectedAuthToken && !verifyEngineAuthToken(req, url, expectedAuthToken)) {
+      if (
+        !isCompanion &&
+        expectedAuthToken &&
+        !verifyEngineAuthToken(req, url, method, pathname, expectedAuthToken)
+      ) {
         await replyError(401, 'Unauthorized: missing or invalid PrismReview engine token');
         return;
       }
@@ -905,13 +1358,18 @@ export function createPrismServer(
           await replyError(validated.statusCode, validated.error);
           return;
         }
-        const info = await getRepoInfo(validated.realRepoPath);
-        const hasDna = db.getRepoDNA(validated.realRepoPath) !== null;
+        const localOnlyParam = url.searchParams.get('localOnly');
+        const localOnly = localOnlyParam === '1' || localOnlyParam === 'true';
+        const info = await getRepoInfo(validated.realRepoPath, { localOnly });
+        const rawResolved = path.resolve(expandHomeDir(repoPath));
+        const hasDna =
+          db.getRepoDNA(validated.realRepoPath) !== null ||
+          (rawResolved !== validated.realRepoPath && db.getRepoDNA(rawResolved) !== null);
         await replyJson(200, { ...info, repoPath: validated.realRepoPath, hasDna });
         return;
       }
 
-      // ── GET /api/repo/file-slice?repoPath=...&filePath=...&line=...&radius=15 ──
+      // ── GET /api/repo/file-slice?repoPath=...&filePath=...&line=...&radius=15&headRef=... ──
       if (method === 'GET' && pathname === '/api/repo/file-slice') {
         const repoPath = url.searchParams.get('repoPath');
         const filePath = url.searchParams.get('filePath');
@@ -952,48 +1410,27 @@ export function createPrismServer(
           return;
         }
 
-        let realTarget: string;
-        try {
-          realTarget = await fs.realpath(resolvedTarget);
-        } catch (err: unknown) {
-          const code = (err as NodeJS.ErrnoException)?.code;
-          if (code === 'ENOENT' || code === 'ENOTDIR') {
-            await replyError(404, `File not found: ${filePath}`);
+        // Enforce valid Git repository boundary for ALL callers (Desktop + Companion)
+        // so non-git directories like `/etc` can NEVER be read via file-slice.
+        const gitCheck = await validateGitRepoPath(realRepo);
+        if (!gitCheck.ok) {
+          await replyError(
+            gitCheck.statusCode === 404 ? 404 : 403,
+            'Access denied: repoPath must be a valid Git repository'
+          );
+          return;
+        }
+
+        // BUG-C09: Companion tokens may ONLY read files inside previously reviewed Git repositories
+        if (isCompanion) {
+          const knownRepo = await isKnownReviewedRepo(realRepo);
+          if (!knownRepo) {
+            await replyError(
+              403,
+              'Access denied: Companion can only read files inside reviewed Git repositories'
+            );
             return;
           }
-          throw err;
-        }
-
-        if (isPathOutsideRoot(realRepo, realTarget)) {
-          await replyError(403, 'Access denied: symlink escapes repoPath');
-          return;
-        }
-
-        let stat;
-        try {
-          stat = await fs.stat(realTarget);
-        } catch (err: unknown) {
-          const code = (err as NodeJS.ErrnoException)?.code;
-          if (code === 'ENOENT' || code === 'ENOTDIR') {
-            await replyError(404, `File not found: ${filePath}`);
-            return;
-          }
-          throw err;
-        }
-
-        if (!stat.isFile()) {
-          await replyError(400, `Path is not a file: ${filePath}`);
-          return;
-        }
-        if (stat.size > MAX_FILE_SLICE_BYTES) {
-          await replyError(413, 'File is too large to slice');
-          return;
-        }
-
-        const buf = await fs.readFile(realTarget);
-        if (isBinaryBuffer(buf)) {
-          await replyError(400, `Cannot preview binary file: ${filePath}`);
-          return;
         }
 
         const rawLine = Number.parseInt(url.searchParams.get('line') ?? '1', 10);
@@ -1001,8 +1438,124 @@ export function createPrismServer(
         const requestedLine = Number.isFinite(rawLine) && rawLine >= 1 ? rawLine : 1;
         const radius = Number.isFinite(rawRadius) ? Math.max(0, Math.min(200, rawRadius)) : 15;
 
+        let requestedRef =
+          (url.searchParams.get('headRef') ?? url.searchParams.get('ref') ?? '').trim() ||
+          undefined;
+        const sliceRunId = url.searchParams.get('runId')?.trim();
+        if (!requestedRef && sliceRunId) {
+          const sliceRun = db.getRun(sliceRunId);
+          if (sliceRun && sliceRun.pr.source !== 'working-tree') {
+            const sliceRunRealRepo = await fs
+              .realpath(expandHomeDir(sliceRun.repoPath))
+              .catch(() => path.resolve(expandHomeDir(sliceRun.repoPath)));
+            if (sliceRunRealRepo === realRepo) {
+              requestedRef = sliceRun.headCommitSha || sliceRun.pr.headRef || undefined;
+            }
+          }
+        }
+        if (requestedRef && !isSafeGitRefForFileSlice(requestedRef)) {
+          await replyError(400, 'Invalid headRef parameter');
+          return;
+        }
+
+        const relPosixInput = path.relative(resolvedRepo, resolvedTarget).split(path.sep).join('/');
+        let buf: Buffer | null = null;
+        let safeRelPosix = relPosixInput;
+        let displayAbsPath = isCompanion ? '' : path.resolve(realRepo, relPosixInput);
+
+        // When headRef is specified, read exact revision via `git show <headRef>:./<filePath>`
+        // (leading `./` resolves relative to cwd `realRepo`, preventing monorepo subdirectory fallback to disk)
+        if (requestedRef) {
+          try {
+            const { stdout } = await execFileAsync(
+              'git',
+              ['show', `${requestedRef}:./${relPosixInput}`],
+              {
+                cwd: realRepo,
+                encoding: 'buffer',
+                timeout: 5_000,
+                maxBuffer: MAX_FILE_SLICE_BYTES + 1024,
+                windowsHide: true
+              }
+            );
+            const gitBuf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+            if (gitBuf.byteLength > MAX_FILE_SLICE_BYTES) {
+              await replyError(413, 'File is too large to slice');
+              return;
+            }
+            if (isBinaryBuffer(gitBuf)) {
+              await replyError(400, `Cannot preview binary file: ${filePath}`);
+              return;
+            }
+            buf = gitBuf;
+          } catch {
+            // Fall through to working tree disk read if ref/file isn't in git object store
+          }
+        }
+
+        if (buf === null) {
+          let realTarget: string;
+          try {
+            realTarget = await fs.realpath(resolvedTarget);
+          } catch (err: unknown) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === 'ENOENT' || code === 'ENOTDIR') {
+              await replyError(404, `File not found: ${filePath}`);
+              return;
+            }
+            throw err;
+          }
+
+          if (isPathOutsideRoot(realRepo, realTarget)) {
+            await replyError(403, 'Access denied: symlink escapes repoPath');
+            return;
+          }
+
+          // BUG-C09: Re-check .git segment AFTER fs.realpath() to block internal symlinks like src/link -> ../.git/config
+          const relAfterReal = path.relative(realRepo, realTarget);
+          if (hasGitPathSegment(relAfterReal)) {
+            await replyError(403, 'Access denied: cannot read files inside .git directory');
+            return;
+          }
+
+          let stat;
+          try {
+            stat = await fs.stat(realTarget);
+          } catch (err: unknown) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === 'ENOENT' || code === 'ENOTDIR') {
+              await replyError(404, `File not found: ${filePath}`);
+              return;
+            }
+            throw err;
+          }
+
+          if (!stat.isFile()) {
+            await replyError(400, `Path is not a file: ${filePath}`);
+            return;
+          }
+          if (stat.size > MAX_FILE_SLICE_BYTES) {
+            await replyError(413, 'File is too large to slice');
+            return;
+          }
+
+          const diskBuf = await fs.readFile(realTarget);
+          if (isBinaryBuffer(diskBuf)) {
+            await replyError(400, `Cannot preview binary file: ${filePath}`);
+            return;
+          }
+
+          buf = diskBuf;
+          safeRelPosix = relAfterReal.split(path.sep).join('/');
+          displayAbsPath = isCompanion ? '' : realTarget;
+        }
+
         const content = buf.toString('utf8');
         const allLines = content.split(/\r?\n/);
+        // Eliminate phantom +1 trailing empty line when file ends with a newline terminator
+        if (allLines.length > 1 && allLines[allLines.length - 1] === '') {
+          allLines.pop();
+        }
         const totalLines = allLines.length;
         const highlightLine = Math.max(1, Math.min(Math.max(1, totalLines), requestedLine));
         const startLine = Math.max(1, highlightLine - radius);
@@ -1017,10 +1570,9 @@ export function createPrismServer(
           });
         }
 
-        const safeRelPosix = path.relative(realRepo, realTarget).split(path.sep).join('/');
         const slice: FileSliceResponse = {
           filePath: safeRelPosix,
-          absolutePath: realTarget,
+          absolutePath: displayAbsPath,
           startLine,
           endLine,
           totalLines,
@@ -1038,27 +1590,56 @@ export function createPrismServer(
           await replyError(400, 'Query parameter repoPath is required');
           return;
         }
-        const dna = db.getRepoDNA(repoPath);
+        const expanded = path.resolve(expandHomeDir(repoPath));
+        const normalizedPath = await canonicalizeRepoPathForLookup(repoPath);
+        const dna =
+          db.getRepoDNA(normalizedPath) ??
+          (expanded !== normalizedPath ? db.getRepoDNA(expanded) : null);
         await replyJson(200, dna);
         return;
       }
 
-      // ── POST /api/repo/dna { repoPath, force? } ────────────────────────
+      // ── POST /api/repo/dna { repoPath, force?, baseRef? } ──────────────
       if (method === 'POST' && pathname === '/api/repo/dna') {
-        const body = await readJsonBody<{ repoPath?: string; force?: boolean }>(req);
+        const body = await readJsonBody<{ repoPath?: string; force?: boolean; baseRef?: string }>(
+          req
+        );
         if (!body.repoPath) {
           await replyError(400, 'repoPath is required');
           return;
         }
+        const validated = await validateGitRepoPath(body.repoPath);
+        if (!validated.ok) {
+          await replyError(validated.statusCode, validated.error);
+          return;
+        }
+        const normalizedBaseRef =
+          typeof body.baseRef === 'string' && body.baseRef.trim().length > 0
+            ? body.baseRef.trim()
+            : undefined;
+        if (normalizedBaseRef && normalizedBaseRef.startsWith('-')) {
+          await replyError(400, 'Invalid baseRef: refs cannot start with "-"');
+          return;
+        }
         if (!body.force) {
-          const cached = db.getRepoDNA(body.repoPath);
+          const expectedCommitSha = await getHeadCommitSha(
+            validated.realRepoPath,
+            normalizedBaseRef ?? 'HEAD'
+          ).catch(() => undefined);
+          const cached = db.getRepoDNA(validated.realRepoPath, {
+            baseRef: normalizedBaseRef ?? '',
+            commitSha: expectedCommitSha
+          });
           if (cached) {
             await replyJson(200, cached);
             return;
           }
         }
-        const dna = await scanRepoDNA(body.repoPath);
-        db.saveRepoDNA(dna);
+        const dna = await scanRepoDNA(
+          validated.realRepoPath,
+          normalizedBaseRef ? { baseRef: normalizedBaseRef } : undefined
+        );
+        db.saveRepoDNA(dna, { baseRef: normalizedBaseRef });
         await replyJson(200, dna);
         return;
       }
@@ -1125,6 +1706,14 @@ export function createPrismServer(
         const body = await readJsonBody<Partial<LaunchTarget>>(req);
         if (!body.repoPath || typeof body.repoPath !== 'string' || !body.repoPath.trim()) {
           await replyError(400, 'repoPath is required');
+          return;
+        }
+        if (
+          body.workingTreeMode !== undefined &&
+          (typeof body.workingTreeMode !== 'string' ||
+            !VALID_WORKING_TREE_MODES.has(body.workingTreeMode))
+        ) {
+          await replyError(400, 'Invalid workingTreeMode: must be "all", "staged", or "unstaged"');
           return;
         }
         const target: LaunchTarget = {
@@ -1273,16 +1862,25 @@ export function createPrismServer(
           await replyError(400, 'naturalLanguage is required');
           return;
         }
-        const compiled = await compileNaturalLanguageRule(
-          {
-            repoPath: body.repoPath || process.cwd(),
-            naturalLanguage: body.naturalLanguage,
-            sampleCode: body.sampleCode,
-            provider: body.provider ?? 'heuristic'
-          },
-          db
-        );
-        await replyJson(200, compiled);
+        try {
+          const compiled = await compileNaturalLanguageRule(
+            {
+              repoPath: body.repoPath || process.cwd(),
+              naturalLanguage: body.naturalLanguage,
+              sampleCode: body.sampleCode,
+              provider: body.provider ?? 'heuristic'
+            },
+            db
+          );
+          await replyJson(200, compiled);
+        } catch (err) {
+          const fallbackStatus =
+            err instanceof Error && err.name === 'RuleCompilerBudgetBlockedError' ? 402 : 500;
+          await replyError(
+            extractErrorStatusCode(err, fallbackStatus),
+            err instanceof Error ? err.message : String(err)
+          );
+        }
         return;
       }
 
@@ -1314,8 +1912,13 @@ export function createPrismServer(
             createdAt?: string;
           };
         }>(req);
-        if (!body.repoPath || !body.suppression) {
-          await replyError(400, 'repoPath and suppression are required');
+        if (
+          !body.repoPath ||
+          !body.suppression ||
+          typeof body.suppression !== 'object' ||
+          Array.isArray(body.suppression)
+        ) {
+          await replyError(400, 'repoPath and suppression object are required');
           return;
         }
         const validatedRepo = await validateWritableRepoDir(body.repoPath);
@@ -1323,15 +1926,97 @@ export function createPrismServer(
           await replyError(validatedRepo.statusCode, validatedRepo.error);
           return;
         }
-        if (
-          body.suppression.scope !== undefined &&
-          !VALID_SUPPRESSION_SCOPES.has(body.suppression.scope)
-        ) {
+        const sup = body.suppression;
+        if (sup.scope !== undefined && !VALID_SUPPRESSION_SCOPES.has(sup.scope)) {
           await replyError(400, 'Invalid suppression scope');
           return;
         }
-        const suppressions = saveSuppression(validatedRepo.realRepoPath, body.suppression);
-        await replyJson(200, { suppressions });
+        if (typeof sup.ruleId !== 'string' || sup.ruleId.trim().length === 0) {
+          await replyError(400, 'suppression.ruleId must be a non-empty string');
+          return;
+        }
+        const trimmedRuleId = sup.ruleId.trim();
+        if (
+          trimmedRuleId === '*' ||
+          trimmedRuleId === '**' ||
+          trimmedRuleId === '*/*' ||
+          trimmedRuleId === '**/*'
+        ) {
+          await replyError(
+            400,
+            'Wildcard ruleId ("*", "**", "*/*") is not allowed in suppressions'
+          );
+          return;
+        }
+        if (typeof sup.filePattern !== 'string' || sup.filePattern.trim().length === 0) {
+          await replyError(400, 'suppression.filePattern must be a non-empty string');
+          return;
+        }
+        const normFilePattern = sup.filePattern.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+        if (normFilePattern.startsWith('!')) {
+          await replyError(400, 'Negation filePattern is not allowed in suppressions');
+          return;
+        }
+        if (
+          normFilePattern === '*/*' ||
+          (sup.scope !== 'repo' &&
+            (normFilePattern === '*' || normFilePattern === '**' || normFilePattern === '**/*'))
+        ) {
+          await replyError(
+            400,
+            'Wildcard filePattern ("*", "**", "*/*") is only permitted with explicit scope="repo" and a specific ruleId'
+          );
+          return;
+        }
+        if (sup.reason !== undefined && typeof sup.reason !== 'string') {
+          await replyError(400, 'suppression.reason must be a string');
+          return;
+        }
+        if (sup.symbolOrSnippet !== undefined && typeof sup.symbolOrSnippet !== 'string') {
+          await replyError(400, 'suppression.symbolOrSnippet must be a string');
+          return;
+        }
+        if (sup.scope === 'line' && !(sup.symbolOrSnippet && sup.symbolOrSnippet.trim().length > 0)) {
+          await replyError(400, 'Line-scoped suppression requires a non-empty symbolOrSnippet');
+          return;
+        }
+
+        // Guard against symlinked or dangling `.review-rules` / `suppressions.json` BEFORE write
+        const rulesDirCandidate = path.join(validatedRepo.realRepoPath, '.review-rules');
+        for (const checkTarget of [
+          rulesDirCandidate,
+          path.join(rulesDirCandidate, 'suppressions.json')
+        ]) {
+          try {
+            const lstat = await fs.lstat(checkTarget);
+            if (lstat.isSymbolicLink()) {
+              await replyError(
+                400,
+                `Refusing to write suppressions through symlink: ${path.basename(checkTarget)}`
+              );
+              return;
+            }
+          } catch (lstatErr) {
+            const code = (lstatErr as NodeJS.ErrnoException | undefined)?.code;
+            if (code !== 'ENOENT') {
+              await replyError(
+                400,
+                lstatErr instanceof Error ? lstatErr.message : 'Invalid .review-rules path'
+              );
+              return;
+            }
+          }
+        }
+
+        try {
+          const suppressions = saveSuppression(validatedRepo.realRepoPath, sup);
+          await replyJson(200, { suppressions });
+        } catch (err) {
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
+        }
         return;
       }
 
@@ -1370,7 +2055,40 @@ export function createPrismServer(
 
       // ── PUT /api/ai/budget ─────────────────────────────────────────────
       if (method === 'PUT' && pathname === '/api/ai/budget') {
-        const body = await readJsonBody<Partial<AiBudgetSettings>>(req);
+        const body = await readJsonBody<
+          Partial<AiBudgetSettings> & { perPrCostLimitUsd?: unknown }
+        >(req);
+        const nonNegativeFields: Array<[string, unknown]> = [
+          ['monthlyLimitUsd', body.monthlyLimitUsd],
+          ['dailyTokenLimit', body.dailyTokenLimit],
+          ['maxPerRunUsd', body.maxPerRunUsd],
+          ['perPrCostLimitUsd', body.perPrCostLimitUsd],
+          ['accounts.claude.monthlyLimitUsd', body.accounts?.claude?.monthlyLimitUsd],
+          ['accounts.claude.dailyTokenLimit', body.accounts?.claude?.dailyTokenLimit],
+          ['accounts.claude.inputPricePer1M', body.accounts?.claude?.inputPricePer1M],
+          ['accounts.claude.outputPricePer1M', body.accounts?.claude?.outputPricePer1M],
+          ['accounts.codex.monthlyLimitUsd', body.accounts?.codex?.monthlyLimitUsd],
+          ['accounts.codex.dailyTokenLimit', body.accounts?.codex?.dailyTokenLimit],
+          ['accounts.codex.inputPricePer1M', body.accounts?.codex?.inputPricePer1M],
+          ['accounts.codex.outputPricePer1M', body.accounts?.codex?.outputPricePer1M]
+        ];
+        for (const [fieldName, value] of nonNegativeFields) {
+          if (value !== undefined) {
+            if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+              await replyError(400, `Invalid ${fieldName}: must be a non-negative finite number`);
+              return;
+            }
+          }
+        }
+        if (
+          body.usdToVndRate !== undefined &&
+          (typeof body.usdToVndRate !== 'number' ||
+            !Number.isFinite(body.usdToVndRate) ||
+            body.usdToVndRate <= 0)
+        ) {
+          await replyError(400, 'Invalid usdToVndRate: must be a positive finite number');
+          return;
+        }
         db.saveAiBudgetSettings(body);
         const status = db.getAiBudgetStatus();
         await replyJson(200, status);
@@ -1402,7 +2120,13 @@ export function createPrismServer(
 
       // ── POST /api/ai/estimate ──────────────────────────────────────────
       if (method === 'POST' && pathname === '/api/ai/estimate') {
-        const body = await readJsonBody<Partial<AiEstimateRequest>>(req);
+        const body = await readJsonBody<
+          Partial<AiEstimateRequest> & {
+            customFocus?: string;
+            disableCache?: boolean;
+            initialRunCostUsd?: number;
+          }
+        >(req);
         const provider: ReviewProvider =
           body.provider === 'claude-cli' ||
           body.provider === 'codex-cli' ||
@@ -1410,6 +2134,17 @@ export function createPrismServer(
           body.provider === 'ast-only'
             ? body.provider
             : 'ast-only';
+        const customFocus =
+          typeof body.customFocus === 'string' && body.customFocus.trim().length > 0
+            ? body.customFocus.trim()
+            : undefined;
+        const disableCache = Boolean(body.disableCache);
+        const explicitInitialCost =
+          typeof body.initialRunCostUsd === 'number' &&
+          Number.isFinite(body.initialRunCostUsd) &&
+          body.initialRunCostUsd >= 0
+            ? body.initialRunCostUsd
+            : undefined;
 
         // Case 1: Exact estimation for a single unit ("Soi AI" popover)
         if (body.mode === 'unit' && body.runId && body.unitId) {
@@ -1424,6 +2159,7 @@ export function createPrismServer(
             return;
           }
           const rules = loadEffectiveRules(run.repoPath);
+          const suppressions = loadSuppressions(run.repoPath);
           const dna = db.getRepoDNA(run.repoPath);
           const repoGuidelines = await readCombinedRepoGuidelines(run.repoPath, 3500).catch(
             () => ''
@@ -1433,11 +2169,17 @@ export function createPrismServer(
             provider,
             db,
             rules,
+            suppressions,
             dna,
+            repoPath: run.repoPath,
+            existingFindings: run.findings,
             repoGuidelines: repoGuidelines || undefined,
             claudeModel: body.claudeModel ?? run.claudeModel,
             codexModel: body.codexModel ?? run.codexModel,
-            smartScope: false
+            smartScope: false,
+            customFocus,
+            disableCache,
+            initialRunCostUsd: explicitInitialCost ?? (run.aiUsage?.costUsd ?? 0)
           });
           await replyJson(200, estimate);
           return;
@@ -1448,6 +2190,7 @@ export function createPrismServer(
           const run = db.getRun(body.runId);
           if (run && run.units.length > 0) {
             const rules = loadEffectiveRules(run.repoPath);
+            const suppressions = loadSuppressions(run.repoPath);
             const dna = db.getRepoDNA(run.repoPath);
             const repoGuidelines = await readCombinedRepoGuidelines(run.repoPath, 3500).catch(
               () => ''
@@ -1457,11 +2200,17 @@ export function createPrismServer(
               provider,
               db,
               rules,
+              suppressions,
               dna,
+              repoPath: run.repoPath,
+              existingFindings: run.findings,
               repoGuidelines: repoGuidelines || undefined,
               claudeModel: body.claudeModel ?? run.claudeModel,
               codexModel: body.codexModel ?? run.codexModel,
-              smartScope: body.smartScope ?? true
+              smartScope: body.smartScope ?? true,
+              customFocus,
+              disableCache,
+              initialRunCostUsd: explicitInitialCost ?? (run.aiUsage?.costUsd ?? 0)
             });
             await replyJson(200, estimate);
             return;
@@ -1485,6 +2234,7 @@ export function createPrismServer(
             const demoRun = db.getRun(demoMeta.id);
             if (demoRun && demoRun.units.length > 0) {
               const rules = loadEffectiveRules(demoRun.repoPath);
+              const suppressions = loadSuppressions(demoRun.repoPath);
               const dna = db.getRepoDNA(demoRun.repoPath);
               const repoGuidelines = await readCombinedRepoGuidelines(demoRun.repoPath, 3500).catch(
                 () => ''
@@ -1494,11 +2244,17 @@ export function createPrismServer(
                 provider,
                 db,
                 rules,
+                suppressions,
                 dna,
+                repoPath: demoRun.repoPath,
+                existingFindings: demoRun.findings,
                 repoGuidelines: repoGuidelines || undefined,
                 claudeModel: body.claudeModel,
                 codexModel: body.codexModel,
-                smartScope: body.smartScope ?? true
+                smartScope: body.smartScope ?? true,
+                customFocus,
+                disableCache,
+                initialRunCostUsd: explicitInitialCost ?? 0
               });
               await replyJson(200, estimate);
               return;
@@ -1556,9 +2312,25 @@ export function createPrismServer(
           return;
         }
         if (method === 'GET' && pathname === '/api/verification/auth-profiles') {
-          const repoPath = url.searchParams.get('repoPath') || undefined;
-          const profiles = await listAuthProfiles(repoPath);
-          await replyJson(200, { profiles });
+          const rawRepoPath = url.searchParams.get('repoPath')?.trim() || undefined;
+          if (!rawRepoPath) {
+            const profiles = await listAuthProfiles();
+            await replyJson(200, { profiles });
+            return;
+          }
+          const canonicalRepo = await canonicalizeRepoPathForLookup(rawRepoPath);
+          const resolvedRepo = path.resolve(expandHomeDir(rawRepoPath));
+          const canonicalProfiles = await listAuthProfiles(canonicalRepo);
+          if (canonicalRepo === resolvedRepo) {
+            await replyJson(200, { profiles: canonicalProfiles });
+            return;
+          }
+          const rawProfiles = await listAuthProfiles(resolvedRepo);
+          const merged = new Map<string, (typeof canonicalProfiles)[number]>();
+          for (const p of [...canonicalProfiles, ...rawProfiles]) {
+            if (!merged.has(p.id)) merged.set(p.id, p);
+          }
+          await replyJson(200, { profiles: Array.from(merged.values()) });
           return;
         }
         if (method === 'POST' && pathname === '/api/verification/auth-profiles/capture') {
@@ -1574,8 +2346,9 @@ export function createPrismServer(
             return;
           }
           try {
+            const canonicalRepo = await canonicalizeRepoPathForLookup(body.repoPath);
             const profile = await captureAuthProfileInteractive({
-              repoPath: body.repoPath,
+              repoPath: canonicalRepo,
               name: body.name,
               role: body.role,
               loginUrl: body.loginUrl,
@@ -1583,7 +2356,10 @@ export function createPrismServer(
             });
             await replyJson(200, { profile });
           } catch (err) {
-            await replyError(400, err instanceof Error ? err.message : String(err));
+            await replyError(
+              extractErrorStatusCode(err, 400),
+              err instanceof Error ? err.message : String(err)
+            );
           }
           return;
         }
@@ -1595,9 +2371,23 @@ export function createPrismServer(
           return;
         }
         if (method === 'GET' && pathname === '/api/verification/regression-memory') {
-          const repoPath = url.searchParams.get('repoPath') || undefined;
-          const entries = listRegressionMemory(repoPath);
+          const rawRepoPath = url.searchParams.get('repoPath')?.trim() || undefined;
+          const canonicalRepo = rawRepoPath
+            ? await canonicalizeRepoPathForLookup(rawRepoPath)
+            : undefined;
+          const entries = listRegressionMemory(canonicalRepo);
           await replyJson(200, { entries });
+          return;
+        }
+        const delRegMatch = pathname.match(/^\/api\/verification\/regression-memory\/([^/]+)$/);
+        if (method === 'DELETE' && delRegMatch) {
+          const entryId = safeDecodeParam(delRegMatch[1]);
+          const deleted = deleteRegressionMemoryEntry(entryId);
+          if (!deleted) {
+            await replyError(404, `Regression memory entry ${entryId} not found`);
+            return;
+          }
+          await replyJson(200, { deleted: true, id: entryId });
           return;
         }
         if (method === 'POST' && pathname === '/api/verification/benchmark') {
@@ -1609,11 +2399,36 @@ export function createPrismServer(
         const applyLoopMatch = pathname.match(/^\/api\/verification\/heal-loop\/([^/]+)\/apply$/);
         if (method === 'POST' && applyLoopMatch) {
           const loopId = safeDecodeParam(applyLoopMatch[1]);
+          const body = await readJsonBody<{ forceApply?: boolean }>(req);
           try {
-            const applied = await applyVerificationHealLoopPatches(loopId);
+            const applied = await applyVerificationHealLoopPatches(loopId, {
+              forceApply: Boolean(body?.forceApply)
+            });
             await replyJson(200, applied);
           } catch (err) {
-            await replyError(400, err instanceof Error ? err.message : String(err));
+            await replyError(
+              extractErrorStatusCode(err, 400),
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+          return;
+        }
+        const undoLoopBackupMatch = pathname.match(
+          /^\/api\/verification\/heal-loop\/backups\/([^/]+)\/undo$/
+        );
+        if (method === 'POST' && undoLoopBackupMatch) {
+          const backupId = safeDecodeParam(undoLoopBackupMatch[1]);
+          const body = await readJsonBody<{ forceUndo?: boolean }>(req);
+          try {
+            const reverted = await undoVerificationHealBackup(backupId, {
+              forceUndo: Boolean(body?.forceUndo)
+            });
+            await replyJson(200, reverted);
+          } catch (err) {
+            await replyError(
+              extractErrorStatusCode(err, 400),
+              err instanceof Error ? err.message : String(err)
+            );
           }
           return;
         }
@@ -1638,19 +2453,38 @@ export function createPrismServer(
           await replyError(400, 'filePath is required');
           return;
         }
-
-        const result = await openInEditor({
-          repoPath: body.repoPath,
-          filePath: body.filePath,
-          line: body.line,
-          column: body.column,
-          editor: body.editor
-        });
-        if (!result.opened && !result.absolutePath) {
-          await replyError(400, result.error || 'Invalid repoPath or filePath');
+        if (hasGitPathSegment(body.filePath)) {
+          await replyError(400, 'Access denied: cannot open files inside .git directory');
           return;
         }
-        await replyJson(200, result);
+        const validatedRepo = await validateGitRepoPath(body.repoPath);
+        if (!validatedRepo.ok) {
+          await replyError(400, validatedRepo.error);
+          return;
+        }
+
+        try {
+          const result = await openInEditor({
+            repoPath: validatedRepo.realRepoPath,
+            filePath: body.filePath,
+            line: body.line,
+            column: body.column,
+            editor: body.editor
+          });
+          if (!result.opened && (!result.absolutePath || typeof result.statusCode === 'number')) {
+            await replyError(
+              extractErrorStatusCode(result, 400),
+              result.error || 'Invalid repoPath or filePath'
+            );
+            return;
+          }
+          await replyJson(200, result);
+        } catch (err) {
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
+        }
         return;
       }
 
@@ -1669,9 +2503,9 @@ export function createPrismServer(
         const resolvedRepoPath = validated.realRepoPath;
 
         const allowedOrigin = isCompanion
-          ? typeof req.headers.origin === 'string' && req.headers.origin.trim()
+          ? typeof req.headers.origin === 'string' && isAllowedCompanionOrigin(req.headers.origin)
             ? req.headers.origin.trim()
-            : '*'
+            : undefined
           : getAllowedRequestOrigin(req);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1728,6 +2562,28 @@ export function createPrismServer(
         return;
       }
 
+      // ── GET /api/local-patches?runId=... (or ?repoPath=...) ────────────
+      if (method === 'GET' && pathname === '/api/local-patches') {
+        const runId = url.searchParams.get('runId');
+        const rawRepoPath = url.searchParams.get('repoPath');
+        let targetRepoPath: string | null = null;
+        if (runId) {
+          targetRepoPath = db.getRunRepoPath(runId);
+          if (!targetRepoPath) {
+            await replyError(404, `Run ${runId} not found`);
+            return;
+          }
+        } else if (rawRepoPath && rawRepoPath.trim()) {
+          targetRepoPath = expandHomeDir(rawRepoPath);
+        } else {
+          await replyError(400, 'Query parameter runId or repoPath is required');
+          return;
+        }
+        const patches = listLocalPatchesForRun(targetRepoPath);
+        await replyJson(200, { patches });
+        return;
+      }
+
       // ── POST /api/local-patches/:patchId/undo ──────────────────────────
       const undoPatchMatch = pathname.match(/^\/api\/local-patches\/([^/]+)\/undo$/);
       if (method === 'POST' && undoPatchMatch) {
@@ -1737,18 +2593,23 @@ export function createPrismServer(
           const result = await undoLocalPatch(patchId, { force: Boolean(body?.force) });
           await replyJson(200, result);
         } catch (err) {
+          const explicitStatus = extractErrorStatusCode(err, 0);
           const msg = err instanceof Error ? err.message : String(err);
-          const lower = msg.toLowerCase();
-          if (lower.includes('not found') || lower.includes('không tồn tại')) {
-            await replyError(404, msg);
-          } else if (
-            lower.includes('changed externally') ||
-            lower.includes('chỉnh sửa bên ngoài') ||
-            lower.includes('bị xóa hoặc di chuyển')
-          ) {
-            await replyError(409, msg);
+          if (explicitStatus > 0) {
+            await replyError(explicitStatus, msg);
           } else {
-            await replyError(400, msg);
+            const lower = msg.toLowerCase();
+            if (lower.includes('not found') || lower.includes('không tồn tại')) {
+              await replyError(404, msg);
+            } else if (
+              lower.includes('changed externally') ||
+              lower.includes('chỉnh sửa bên ngoài') ||
+              lower.includes('bị xóa hoặc di chuyển')
+            ) {
+              await replyError(409, msg);
+            } else {
+              await replyError(400, msg);
+            }
           }
         }
         return;
@@ -1770,39 +2631,46 @@ export function createPrismServer(
           return;
         }
         if (
+          body.workingTreeMode !== undefined &&
+          (typeof body.workingTreeMode !== 'string' ||
+            !VALID_WORKING_TREE_MODES.has(body.workingTreeMode))
+        ) {
+          await replyError(400, 'Invalid workingTreeMode: must be "all", "staged", or "unstaged"');
+          return;
+        }
+        if (
           (typeof body.baseRef === 'string' && body.baseRef.trim().startsWith('-')) ||
           (typeof body.headRef === 'string' && body.headRef.trim().startsWith('-'))
         ) {
           await replyError(400, 'Invalid git ref: refs cannot start with "-"');
           return;
         }
-        const effectiveRepoPath =
-          body.repoPath ||
-          (body.resumeRunId ? db.getRunRepoPath(body.resumeRunId) ?? undefined : undefined);
+        const existingRunForResume = body.resumeRunId ? db.getRun(body.resumeRunId) : null;
+        if (body.resumeRunId && !existingRunForResume) {
+          await replyError(404, `Run ${body.resumeRunId} not found`);
+          return;
+        }
+        const effectiveRepoPath = body.repoPath || existingRunForResume?.repoPath;
         if (!effectiveRepoPath) {
           await replyError(404, `Run ${body.resumeRunId} not found`);
           return;
         }
+        const validatedRepo = await validateGitRepoPath(effectiveRepoPath);
+        if (!validatedRepo.ok) {
+          await replyError(400, validatedRepo.error);
+          return;
+        }
+        // Preserve existing.provider when resuming without an explicit provider override
+        const effectiveProvider: ReviewProvider =
+          body.provider ?? existingRunForResume?.provider ?? 'ast-only';
         const result = await pipeline.startReview({
           ...body,
-          repoPath: effectiveRepoPath,
-          provider: body.provider ?? 'ast-only'
+          repoPath: validatedRepo.realRepoPath,
+          provider: effectiveProvider
         });
-        companionBridge.broadcastToMobile({
-          type: 'runs_changed',
-          runId: result.runId,
-          ts: Date.now()
-        });
-        const unsubDone = pipeline.subscribe(result.runId, (ev) => {
-          if (ev.stage === 'completed' || ev.stage === 'error' || ev.stage === 'paused-rate-limit') {
-            companionBridge.broadcastToMobile({
-              type: 'runs_changed',
-              runId: result.runId,
-              ts: Date.now()
-            });
-            unsubDone();
-          }
-        });
+        staleArchGraphRuns.delete(result.runId);
+        staleSlopRadarRuns.delete(result.runId);
+        trackRunLifecycleNotifications(result.runId, companionDevice);
         await replyJson(200, result);
         return;
       }
@@ -1836,6 +2704,7 @@ export function createPrismServer(
           codexModel: body.codexModel,
           smartScope: true
         });
+        trackRunLifecycleNotifications(runId, companionDevice);
         await replyJson(200, { runId, repoPath: demo.repoPath });
         return;
       }
@@ -1851,9 +2720,9 @@ export function createPrismServer(
         }
 
         const allowedOrigin = isCompanion
-          ? typeof req.headers.origin === 'string' && req.headers.origin.trim()
+          ? typeof req.headers.origin === 'string' && isAllowedCompanionOrigin(req.headers.origin)
             ? req.headers.origin.trim()
-            : '*'
+            : undefined
           : getAllowedRequestOrigin(req);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1946,6 +2815,16 @@ export function createPrismServer(
       if (method === 'POST' && cancelMatch) {
         const runId = safeDecodeParam(cancelMatch[1]);
         const ok = pipeline.cancelRun(runId) || db.cancelStaleRunningRun(runId);
+        if (ok) {
+          companionBridge.broadcastToMobile({
+            type: 'runs_changed',
+            runId,
+            ts: Date.now()
+          });
+          if (companionDevice) {
+            companionBridge.notifyDeviceActivity(companionDevice, 'run_cancelled', { runId });
+          }
+        }
         await replyJson(200, { ok });
         return;
       }
@@ -1967,6 +2846,12 @@ export function createPrismServer(
             claudeModel: body.claudeModel,
             codexModel: body.codexModel,
             customFocus: body.customFocus
+          });
+          invalidateRunDerivedCaches(runId);
+          companionBridge.broadcastToMobile({
+            type: 'finding_updated',
+            runId,
+            ts: Date.now()
           });
           await replyJson(200, result);
         } catch (err) {
@@ -2052,6 +2937,7 @@ export function createPrismServer(
           await replyError(404, `Run ${runId} not found`);
           return;
         }
+        invalidateRunDerivedCaches(runId);
 
         const resp: CreateManualFindingResponse = { finding, summary };
         if (companionDevice) {
@@ -2124,10 +3010,17 @@ export function createPrismServer(
           await replyError(404, `Run ${runId} not found`);
           return;
         }
+        if (result.updated.length > 0) {
+          invalidateRunDerivedCaches(runId);
+        }
 
         // Batch auto-save / exact-ID undo FalsePositiveSuppression in .review-rules/suppressions.json
+        // In Companion triage-only mode, NEVER write or mutate local files on host disk (SQLite only).
+        const isCompanionTriageOnly =
+          companionDevice !== null &&
+          companionBridge.getEffectivePermissionMode(companionDevice) === 'triage-only';
         const repoPath = db.getRunRepoPath(runId);
-        if (repoPath) {
+        if (repoPath && !isCompanionTriageOnly) {
           const updatedById = new Map(result.updated.map((f) => [f.id, f]));
           const supInputs: Array<{ findingId: string; supId: string; input: SuppressionInput }> = [];
           for (const item of body.updates) {
@@ -2136,6 +3029,11 @@ export function createPrismServer(
             if (!updatedFinding) continue;
 
             if (item.decision === 'false-positive') {
+              const prevSupId = prevSuppressionIds.get(item.findingId);
+              if (prevSupId) {
+                deleteSuppression(repoPath, prevSupId);
+                db.setFindingSuppressionId(runId, item.findingId, null);
+              }
               const supId = `sup-${crypto.randomBytes(6).toString('hex')}`;
               supInputs.push({
                 findingId: item.findingId,
@@ -2177,7 +3075,7 @@ export function createPrismServer(
         if (companionDevice) {
           companionBridge.notifyDeviceActivity(companionDevice, 'findings_batch_updated', {
             runId,
-            count: body.updates.length
+            count: result.updated.length
           });
         }
         companionBridge.broadcastToMobile({
@@ -2224,7 +3122,10 @@ export function createPrismServer(
             suggestedCodeOverride: body?.suggestedCode
           });
         } catch (err) {
-          await replyError(400, err instanceof Error ? err.message : String(err));
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
           return;
         }
 
@@ -2237,8 +3138,24 @@ export function createPrismServer(
           if (updatedPair) {
             responseFinding = updatedPair.finding;
             responseSummary = updatedPair.summary;
+            invalidateRunDerivedCaches(runId);
           }
         }
+
+        if (companionDevice) {
+          companionBridge.notifyDeviceActivity(companionDevice, 'finding_updated', {
+            runId,
+            findingId,
+            decision: responseFinding.decision
+          });
+        }
+        companionBridge.broadcastToMobile({
+          type: 'finding_updated',
+          runId,
+          findingId,
+          decision: responseFinding.decision,
+          ts: Date.now()
+        });
 
         const resp: ApplyLocalFixResponse = {
           patch,
@@ -2259,6 +3176,20 @@ export function createPrismServer(
           await replyError(404, `Manual finding ${findingId} in run ${runId} not found`);
           return;
         }
+        invalidateRunDerivedCaches(runId);
+        if (companionDevice) {
+          companionBridge.notifyDeviceActivity(companionDevice, 'finding_deleted', {
+            runId,
+            findingId
+          });
+        }
+        companionBridge.broadcastToMobile({
+          type: 'finding_updated',
+          runId,
+          findingId,
+          reason: 'finding_deleted',
+          ts: Date.now()
+        } as CompanionMobileSyncEvent);
         const resp: DeleteManualFindingResponse = { deletedId: findingId, summary };
         await replyJson(200, resp);
         return;
@@ -2304,12 +3235,19 @@ export function createPrismServer(
         }
         const prevSuppressionId = db.getFindingSuppressionId(runId, findingId);
         const repoPath = db.getRunRepoPath(runId);
+        const isCompanionTriageOnly =
+          companionDevice !== null &&
+          companionBridge.getEffectivePermissionMode(companionDevice) === 'triage-only';
 
         let createdSuppressionId: string | null = null;
         let preloadedFindingForSup: Finding | undefined;
 
-        // Write FalsePositiveSuppression to disk BEFORE committing DB decision so a disk error never desyncs SQLite
-        if (body.decision === 'false-positive' && repoPath) {
+        // Write FalsePositiveSuppression to disk BEFORE committing DB decision so a disk error never desyncs SQLite.
+        // In Companion triage-only mode, NEVER write .review-rules/suppressions.json to disk (SQLite decision only).
+        if (body.decision === 'false-positive' && repoPath && !isCompanionTriageOnly) {
+          if (prevSuppressionId) {
+            deleteSuppression(repoPath, prevSuppressionId);
+          }
           const runSnapshot = db.getRun(runId);
           preloadedFindingForSup = runSnapshot?.findings.find((f) => f.id === findingId);
           if (preloadedFindingForSup) {
@@ -2333,9 +3271,9 @@ export function createPrismServer(
         const updatedPair = db.updateFindingDecisionWithSummary(runId, findingId, {
           decision: body.decision,
           editedMessage: body.editedMessage,
-          ...(body.decision === 'false-positive'
+          ...(body.decision === 'false-positive' && !isCompanionTriageOnly
             ? { suppressionId: createdSuppressionId }
-            : body.decision !== undefined && prevDecision === 'false-positive'
+            : body.decision !== undefined && prevDecision === 'false-positive' && !isCompanionTriageOnly
               ? { suppressionId: null }
               : {})
         });
@@ -2348,9 +3286,12 @@ export function createPrismServer(
           return;
         }
 
+        invalidateRunDerivedCaches(runId);
+
         // On Undo away from false-positive, delete ONLY the exact suppression created for this finding
         if (
           repoPath &&
+          !isCompanionTriageOnly &&
           body.decision !== undefined &&
           body.decision !== 'false-positive' &&
           prevDecision === 'false-positive'
@@ -2430,11 +3371,17 @@ export function createPrismServer(
         const existingComments = liveComments ?? run.githubComments ?? [];
         const allPrFiles = run.units.flatMap((u) => u.files);
 
+        const effectivePublishMode =
+          companionDevice &&
+          companionBridge.getEffectivePermissionMode(companionDevice) === 'triage-only'
+            ? 'pending-draft'
+            : (body.mode ?? 'pending-draft');
+
         const publishResult = await publishGitHubReview(
           run.repoPath,
           run.pr.number,
           {
-            mode: body.mode ?? 'pending-draft',
+            mode: effectivePublishMode,
             summaryBody
           },
           targetFindings,
@@ -2451,8 +3398,13 @@ export function createPrismServer(
             () => undefined
           );
           if (refreshedComments) {
-            run.githubComments = refreshedComments;
-            db.saveRun(run);
+            const latestRun = db.getRun(runId);
+            if (latestRun) {
+              latestRun.githubComments = refreshedComments;
+              latestRun.githubCommentsSynced = true;
+              latestRun.githubCommentsError = undefined;
+              db.saveRun(latestRun);
+            }
           }
         }
 
@@ -2493,15 +3445,27 @@ export function createPrismServer(
           await replyError(404, `Run ${runId} not found`);
           return;
         }
-        if (run.architectureGraph && url.searchParams.get('refresh') !== '1') {
+        const forceRefresh =
+          url.searchParams.get('refresh') === '1' || staleArchGraphRuns.has(runId);
+        if (run.architectureGraph && !forceRefresh) {
           await replyJson(200, run.architectureGraph);
           return;
         }
-        // Hydrate file contents from disk before rebuilding so stripped runs never overwrite a valid graph
-        const hydratedRun = await hydrateRunFileContentsFromDisk(run);
-        const graph = buildArchitectureGraph(hydratedRun);
-        run.architectureGraph = graph;
-        db.saveRun(run);
+        // Hydrate file contents before rebuilding; NEVER wipe a valid persisted graph if repo is missing
+        const hydrated = await hydrateRunFileContentsWithStatus(run);
+        const canRebuildGraph =
+          hydrated.repoAvailable && (hydrated.hydratableCount === 0 || hydrated.hydratedCount > 0);
+        if (!canRebuildGraph && run.architectureGraph) {
+          staleArchGraphRuns.delete(runId);
+          await replyJson(200, run.architectureGraph);
+          return;
+        }
+        const graph = buildArchitectureGraph(hydrated.run);
+        if (canRebuildGraph || !run.architectureGraph) {
+          run.architectureGraph = graph;
+          db.saveRun(run);
+        }
+        staleArchGraphRuns.delete(runId);
         await replyJson(200, graph);
         return;
       }
@@ -2516,8 +3480,19 @@ export function createPrismServer(
           await replyError(404, `Run ${runId} not found`);
           return;
         }
-        const hydratedRun = await hydrateRunFileContentsFromDisk(run);
-        const bundle = buildArchifyBundle(hydratedRun);
+        const hydrated = await hydrateRunFileContentsWithStatus(run);
+        const canRebuildGraph =
+          hydrated.repoAvailable && (hydrated.hydratableCount === 0 || hydrated.hydratedCount > 0);
+        if (url.searchParams.get('refresh') === '1' || staleArchGraphRuns.has(runId)) {
+          if (canRebuildGraph || !run.architectureGraph) {
+            const freshGraph = buildArchitectureGraph(hydrated.run);
+            hydrated.run.architectureGraph = freshGraph;
+            run.architectureGraph = freshGraph;
+            db.saveRun(run);
+          }
+          staleArchGraphRuns.delete(runId);
+        }
+        const bundle = buildArchifyBundle(hydrated.run);
         const exported = exportArchifyStandaloneHtml(bundle);
         await replyJson(200, exported);
         return;
@@ -2532,8 +3507,19 @@ export function createPrismServer(
           await replyError(404, `Run ${runId} not found`);
           return;
         }
-        const hydratedRun = await hydrateRunFileContentsFromDisk(run);
-        const bundle = buildArchifyBundle(hydratedRun);
+        const hydrated = await hydrateRunFileContentsWithStatus(run);
+        const canRebuildGraph =
+          hydrated.repoAvailable && (hydrated.hydratableCount === 0 || hydrated.hydratedCount > 0);
+        if (url.searchParams.get('refresh') === '1' || staleArchGraphRuns.has(runId)) {
+          if (canRebuildGraph || !run.architectureGraph) {
+            const freshGraph = buildArchitectureGraph(hydrated.run);
+            hydrated.run.architectureGraph = freshGraph;
+            run.architectureGraph = freshGraph;
+            db.saveRun(run);
+          }
+          staleArchGraphRuns.delete(runId);
+        }
+        const bundle = buildArchifyBundle(hydrated.run);
         await replyJson(200, bundle);
         return;
       }
@@ -2562,16 +3548,64 @@ export function createPrismServer(
           await replyError(404, `Run ${runId} not found`);
           return;
         }
-        const body = await readJsonBody<RunPrVerificationRequest>(req);
-        const plan = body?.prdMarkdown?.trim()
-          ? await generateIntentDrivenTestPlan(run, {
-              baseUrl: body.baseUrl,
-              prdMarkdown: body.prdMarkdown,
-              includeRegressionMemory: true
-            })
-          : generatePrTestPlan(run, { baseUrl: body?.baseUrl });
-        const result = await runPrRuntimeVerification(run, plan, body);
-        await replyJson(200, result);
+        const body = await readJsonBody<
+          RunPrVerificationRequest & { authHeaders?: Record<string, string>; cookieHeader?: string }
+        >(req);
+        try {
+          const resolvedAuth = await resolveVerificationAuth({
+            authProfileId: body?.authProfileId,
+            bearerToken: body?.bearerToken,
+            cookieHeader: body?.cookieHeader,
+            authHeaders: body?.authHeaders,
+            targetUrl: body?.apiBaseUrl?.trim() || body?.baseUrl?.trim()
+          });
+          let plan = body?.prdMarkdown?.trim()
+            ? await generateIntentDrivenTestPlan(run, {
+                baseUrl: body.baseUrl,
+                prdMarkdown: body.prdMarkdown,
+                includeRegressionMemory: true,
+                db
+              })
+            : generatePrTestPlan(run, { baseUrl: body?.baseUrl });
+          // If caller passed testCaseIds targeting inferred PRD or regression-memory cases without prdMarkdown,
+          // automatically switch to intent-driven plan so verify-runtime does not return 0/0 passed.
+          if (
+            !body?.prdMarkdown?.trim() &&
+            Array.isArray(body?.testCaseIds) &&
+            body.testCaseIds.length > 0
+          ) {
+            const planIds = new Set(plan.testCases.map((tc) => tc.id));
+            if (body.testCaseIds.some((id) => !planIds.has(id))) {
+              const cachedPrd = latestVerificationByRun.get(runId)?.prdMarkdown;
+              plan = await generateIntentDrivenTestPlan(run, {
+                baseUrl: body?.baseUrl,
+                prdMarkdown: cachedPrd,
+                includeRegressionMemory: true,
+                db
+              });
+            }
+          }
+          const verifyReq: RunPrVerificationRequest = {
+            ...(body ?? {}),
+            ...(resolvedAuth.authProfileId ? { authProfileId: resolvedAuth.authProfileId } : {}),
+            ...(resolvedAuth.bearerToken ? { bearerToken: resolvedAuth.bearerToken } : {})
+          };
+          const result = await runPrRuntimeVerification(run, plan, verifyReq);
+          const prevVerify = latestVerificationByRun.get(runId);
+          latestVerificationByRun.set(runId, {
+            ...prevVerify,
+            verification: result,
+            ...(result.apiReport ? { apiReport: result.apiReport } : {}),
+            ...(body?.prdMarkdown?.trim() ? { prdMarkdown: body.prdMarkdown } : {}),
+            ...(body?.baseUrl?.trim() ? { baseUrl: body.baseUrl } : {})
+          });
+          await replyJson(200, result);
+        } catch (err) {
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
+        }
         return;
       }
 
@@ -2591,7 +3625,13 @@ export function createPrismServer(
           provider?: 'claude-cli' | 'codex-cli';
           includeRegressionMemory?: boolean;
         }>(req);
-        const plan = await generateIntentDrivenTestPlan(run, body ?? {});
+        const plan = await generateIntentDrivenTestPlan(run, { ...(body ?? {}), db });
+        const prevVerify = latestVerificationByRun.get(runId);
+        latestVerificationByRun.set(runId, {
+          ...prevVerify,
+          ...(body?.prdMarkdown?.trim() ? { prdMarkdown: body.prdMarkdown } : {}),
+          ...(body?.baseUrl?.trim() ? { baseUrl: body.baseUrl } : {})
+        });
         await replyJson(200, plan);
         return;
       }
@@ -2609,26 +3649,48 @@ export function createPrismServer(
           apiBaseUrl?: string;
           authProfileId?: string;
           bearerToken?: string;
+          cookieHeader?: string;
+          authHeaders?: Record<string, string>;
         }>(req);
         if (!body?.apiBaseUrl?.trim()) {
           await replyError(400, 'apiBaseUrl is required');
           return;
         }
         try {
-          const loaded = body.authProfileId
-            ? await loadAuthStorageState(body.authProfileId).catch(() => null)
-            : null;
-          const cookieHeader = loaded?.storageState.cookies.length
-            ? loaded.storageState.cookies.map((c) => `${c.name}=${c.value}`).join('; ')
-            : undefined;
+          new URL(body.apiBaseUrl.trim());
+        } catch {
+          await replyError(400, `Invalid apiBaseUrl: ${body.apiBaseUrl}`);
+          return;
+        }
+        try {
+          const resolvedAuth = await resolveVerificationAuth({
+            authProfileId: body.authProfileId,
+            bearerToken: body.bearerToken,
+            cookieHeader: body.cookieHeader,
+            authHeaders: body.authHeaders,
+            targetUrl: body.apiBaseUrl.trim()
+          });
+
+          // Pass storageState cookies into api-runner for per-endpoint RFC 6265 filtering
+          // (Path=/api -> /api/orders, rejects expires=0 & IP-suffix .0.0.1, enforces Secure)
           const report = await runBackendApiVerification(run, {
-            apiBaseUrl: body.apiBaseUrl,
-            cookieHeader,
-            bearerToken: body.bearerToken
+            apiBaseUrl: body.apiBaseUrl.trim(),
+            storageStateCookies: resolvedAuth.storageStateCookies,
+            cookieHeader: resolvedAuth.cookieHeader,
+            bearerToken: resolvedAuth.bearerToken,
+            authHeaders: resolvedAuth.authHeaders
+          });
+          const prevVerify = latestVerificationByRun.get(runId);
+          latestVerificationByRun.set(runId, {
+            ...prevVerify,
+            apiReport: report
           });
           await replyJson(200, report);
         } catch (err) {
-          await replyError(400, err instanceof Error ? err.message : String(err));
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
         }
         return;
       }
@@ -2649,18 +3711,56 @@ export function createPrismServer(
           includeBackendApi?: boolean;
           apiBaseUrl?: string;
           bearerToken?: string;
+          cookieHeader?: string;
+          authHeaders?: Record<string, string>;
           provider?: 'claude-cli' | 'codex-cli' | 'auto';
           maxIterations?: number;
         }>(req);
-        const result = await runVerificationHealLoop(run, body ?? {}, {
-          generatePlan: (r, baseUrl, prdMarkdown) =>
-            generateIntentDrivenTestPlan(r, {
-              baseUrl,
-              prdMarkdown,
-              includeRegressionMemory: true
-            })
-        });
-        await replyJson(200, result);
+        try {
+          const resolvedAuth = await resolveVerificationAuth({
+            authProfileId: body?.authProfileId,
+            bearerToken: body?.bearerToken,
+            cookieHeader: body?.cookieHeader,
+            authHeaders: body?.authHeaders,
+            targetUrl: body?.apiBaseUrl?.trim() || body?.baseUrl?.trim()
+          });
+          const result = await runVerificationHealLoop(
+            run,
+            {
+              ...(body ?? {}),
+              ...(resolvedAuth.authProfileId ? { authProfileId: resolvedAuth.authProfileId } : {}),
+              ...(resolvedAuth.bearerToken ? { bearerToken: resolvedAuth.bearerToken } : {})
+            },
+            {
+              db,
+              generatePlan: (r, baseUrl, prdMarkdown) =>
+                generateIntentDrivenTestPlan(r, {
+                  baseUrl,
+                  prdMarkdown,
+                  includeRegressionMemory: true,
+                  db
+                })
+            }
+          );
+          if (result.finalVerification || body?.prdMarkdown?.trim() || body?.baseUrl?.trim()) {
+            const prevVerify = latestVerificationByRun.get(runId);
+            latestVerificationByRun.set(runId, {
+              ...prevVerify,
+              ...(result.finalVerification ? { verification: result.finalVerification } : {}),
+              ...(result.finalVerification?.apiReport
+                ? { apiReport: result.finalVerification.apiReport }
+                : {}),
+              ...(body?.prdMarkdown?.trim() ? { prdMarkdown: body.prdMarkdown } : {}),
+              ...(body?.baseUrl?.trim() ? { baseUrl: body.baseUrl } : {})
+            });
+          }
+          await replyJson(200, result);
+        } catch (err) {
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
+        }
         return;
       }
 
@@ -2678,13 +3778,46 @@ export function createPrismServer(
           overwrite?: boolean;
           includeApiTests?: boolean;
           onlyPassedOrHealed?: boolean;
+          baseUrl?: string;
+          prdMarkdown?: string;
+          verification?: PrRuntimeVerificationRun | null;
+          apiReport?: BackendApiVerificationReport | null;
         }>(req);
         try {
-          const plan = await generateIntentDrivenTestPlan(run, { includeRegressionMemory: true });
-          const exported = await exportPlaywrightSpecToRepo(run, plan, body ?? {});
+          const cachedVerify = latestVerificationByRun.get(runId);
+          const effectivePrdMarkdown = body?.prdMarkdown ?? cachedVerify?.prdMarkdown;
+          const effectiveVerification =
+            body?.verification !== undefined
+              ? body.verification
+              : (cachedVerify?.verification ?? null);
+          const effectiveApiReport =
+            body?.apiReport !== undefined
+              ? body.apiReport
+              : (cachedVerify?.apiReport ?? effectiveVerification?.apiReport ?? null);
+          const effectiveBaseUrl =
+            body?.baseUrl ??
+            effectiveVerification?.baseUrl ??
+            cachedVerify?.baseUrl;
+          const plan = await generateIntentDrivenTestPlan(run, {
+            baseUrl: effectiveBaseUrl,
+            prdMarkdown: effectivePrdMarkdown,
+            includeRegressionMemory: true,
+            db
+          });
+          const exported = await exportPlaywrightSpecToRepo(run, plan, {
+            outputPath: body?.outputPath,
+            overwrite: body?.overwrite,
+            includeApiTests: body?.includeApiTests,
+            onlyPassedOrHealed: body?.onlyPassedOrHealed,
+            verification: effectiveVerification,
+            apiReport: effectiveApiReport
+          });
           await replyJson(200, exported);
         } catch (err) {
-          await replyError(400, err instanceof Error ? err.message : String(err));
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
         }
         return;
       }
@@ -2804,7 +3937,10 @@ export function createPrismServer(
           };
           await replyJson(200, resp);
         } catch (err) {
-          await replyError(400, err instanceof Error ? err.message : String(err));
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
         }
         return;
       }
@@ -2852,7 +3988,12 @@ export function createPrismServer(
           await replyJson(200, { report: run.crossExamReport ?? null });
           return;
         }
-        const body = await readJsonBody<CrossExamRequest>(req);
+        const body = await readJsonBody<
+          Omit<CrossExamRequest, 'defenseProvider'> & {
+            defenseProvider?: CrossExamRequest['defenseProvider'] | 'deterministic';
+            provider?: ReviewProvider | 'deterministic';
+          }
+        >(req);
         if (
           body.findingIds !== undefined &&
           (!Array.isArray(body.findingIds) ||
@@ -2865,9 +4006,13 @@ export function createPrismServer(
           body.defenseProvider !== undefined &&
           body.defenseProvider !== 'claude-cli' &&
           body.defenseProvider !== 'codex-cli' &&
-          body.defenseProvider !== 'auto'
+          body.defenseProvider !== 'auto' &&
+          body.defenseProvider !== 'deterministic'
         ) {
-          await replyError(400, 'defenseProvider must be one of claude-cli, codex-cli, or auto');
+          await replyError(
+            400,
+            'defenseProvider must be one of claude-cli, codex-cli, auto, or deterministic'
+          );
           return;
         }
         if (
@@ -2893,10 +4038,98 @@ export function createPrismServer(
           await replyError(400, 'codexModel must be a valid model identifier');
           return;
         }
-        const report = await runCrossExamination({ run, request: body, db });
-        const updatedRun = applyCrossExamToRun(run, report);
+        const forceDeterministic =
+          body.defenseProvider === 'deterministic' ||
+          body.provider === 'ast-only' ||
+          body.provider === 'deterministic' ||
+          (run.provider === 'ast-only' &&
+            body.defenseProvider !== 'claude-cli' &&
+            body.defenseProvider !== 'codex-cli');
+        const normalizedRequest: CrossExamRequest = {
+          ...(body.findingIds !== undefined ? { findingIds: body.findingIds } : {}),
+          ...(body.maxFindings !== undefined ? { maxFindings: body.maxFindings } : {}),
+          ...(body.claudeModel !== undefined ? { claudeModel: body.claudeModel } : {}),
+          ...(body.codexModel !== undefined ? { codexModel: body.codexModel } : {}),
+          defenseProvider:
+            body.defenseProvider === 'deterministic' ? 'auto' : body.defenseProvider
+        };
+        const report = await runCrossExamination({
+          run,
+          request: normalizedRequest,
+          db,
+          ...(forceDeterministic
+            ? { environmentOverride: { claudeInstalled: false, codexInstalled: false } }
+            : {})
+        });
+
+        // Reload fresh run from SQLite so concurrent triage decisions & manual findings are NEVER clobbered!
+        // Also never resurrect a run that was concurrently deleted while Cross-Exam executed.
+        const latestRun = db.getRun(runId);
+        if (!latestRun) {
+          await replyError(404, `Run ${runId} no longer exists`);
+          return;
+        }
+        let updatedRun = applyCrossExamToRun(latestRun, report);
+
+        // Merge Cross-Exam AI spend & tokens into run.aiUsage so Run Budget matches SQLite ledger
+        if (
+          (report.costUsd > 0 || report.tokensUsed > 0) &&
+          report.defenseProvider !== 'deterministic'
+        ) {
+          const crossExamUsage = createEmptyAiUsage();
+          crossExamUsage.inputTokens = Math.max(0, Math.round(report.tokensUsed));
+          crossExamUsage.costUsd = Number(Math.max(0, report.costUsd).toFixed(6));
+          crossExamUsage.liveBatches = report.mode === 'live-cli' ? 1 : 0;
+
+          let attributedClaudeTokens = 0;
+          let attributedClaudeCost = 0;
+          let attributedCodexTokens = 0;
+          let attributedCodexCost = 0;
+          for (const v of report.verdicts) {
+            if (v.defenseProvider === 'claude-cli') {
+              attributedClaudeTokens += Math.max(0, v.tokensUsed ?? 0);
+              attributedClaudeCost += Math.max(0, v.costUsd ?? 0);
+            } else if (v.defenseProvider === 'codex-cli') {
+              attributedCodexTokens += Math.max(0, v.tokensUsed ?? 0);
+              attributedCodexCost += Math.max(0, v.costUsd ?? 0);
+            }
+          }
+          if (attributedClaudeCost > 0 || attributedCodexCost > 0 || attributedClaudeTokens > 0 || attributedCodexTokens > 0) {
+            if (attributedClaudeCost > 0 || attributedClaudeTokens > 0) {
+              crossExamUsage.byProvider.claude.inputTokens = Math.round(attributedClaudeTokens);
+              crossExamUsage.byProvider.claude.costUsd = Number(attributedClaudeCost.toFixed(6));
+              crossExamUsage.byProvider.claude.batches = 1;
+            }
+            if (attributedCodexCost > 0 || attributedCodexTokens > 0) {
+              crossExamUsage.byProvider.codex.inputTokens = Math.round(attributedCodexTokens);
+              crossExamUsage.byProvider.codex.costUsd = Number(attributedCodexCost.toFixed(6));
+              crossExamUsage.byProvider.codex.batches = 1;
+            }
+          } else {
+            const pKey = report.defenseProvider === 'codex-cli' ? 'codex' : 'claude';
+            crossExamUsage.byProvider[pKey].inputTokens = crossExamUsage.inputTokens;
+            crossExamUsage.byProvider[pKey].costUsd = crossExamUsage.costUsd;
+            crossExamUsage.byProvider[pKey].batches = 1;
+          }
+
+          updatedRun = {
+            ...updatedRun,
+            aiUsage: mergeAiUsage(latestRun.aiUsage, crossExamUsage)
+          };
+        }
+
         db.saveRun(updatedRun);
-        await replyJson(200, { report, run: updatedRun });
+        invalidateRunDerivedCaches(runId);
+        const persistedRun = db.getRun(runId) ?? updatedRun;
+        if (companionDevice) {
+          companionBridge.notifyDeviceActivity(companionDevice, 'cross_exam_completed', { runId });
+        }
+        companionBridge.broadcastToMobile({
+          type: 'finding_updated',
+          runId,
+          ts: Date.now()
+        });
+        await replyJson(200, { report, run: persistedRun });
         return;
       }
 
@@ -2967,7 +4200,7 @@ export function createPrismServer(
           await replyError(400, 'maxIterations must be a finite number between 1 and 10');
           return;
         }
-        const session = await runAutonomousPrHealer({ run, request: body });
+        const session = await runAutonomousPrHealer({ run, request: body, db });
         await replyJson(200, session);
         return;
       }
@@ -2992,19 +4225,24 @@ export function createPrismServer(
           const applied = await applyHealerSessionToRepo(sessionId);
           await replyJson(200, applied);
         } catch (err) {
+          const explicitStatus = extractErrorStatusCode(err, 0);
           const msg = err instanceof Error ? err.message : String(err);
-          const lower = msg.toLowerCase();
-          if (lower.includes('không tìm thấy') || lower.includes('not found')) {
-            await replyError(404, msg);
-          } else if (
-            lower.includes('đang chạy') ||
-            lower.includes('đã bị hủy') ||
-            lower.includes('đã được áp dụng') ||
-            lower.includes('conflict')
-          ) {
-            await replyError(409, msg);
+          if (explicitStatus > 0) {
+            await replyError(explicitStatus, msg);
           } else {
-            await replyError(400, msg);
+            const lower = msg.toLowerCase();
+            if (lower.includes('không tìm thấy') || lower.includes('not found')) {
+              await replyError(404, msg);
+            } else if (
+              lower.includes('đang chạy') ||
+              lower.includes('đã bị hủy') ||
+              lower.includes('đã được áp dụng') ||
+              lower.includes('conflict')
+            ) {
+              await replyError(409, msg);
+            } else {
+              await replyError(400, msg);
+            }
           }
         }
         return;
@@ -3036,14 +4274,20 @@ export function createPrismServer(
       const healerUndoMatch = pathname.match(/^\/api\/healer\/backups\/([^/]+)\/undo$/);
       if (method === 'POST' && healerUndoMatch) {
         const backupId = safeDecodeParam(healerUndoMatch[1]);
+        const body = await readJsonBody<{ force?: boolean }>(req);
         try {
-          const result = await undoHealerPatch(backupId);
+          const result = await undoHealerPatch(backupId, { force: Boolean(body?.force) });
           await replyJson(200, result);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const lower = msg.toLowerCase();
-          if (lower.includes('không tìm thấy') || lower.includes('not found')) {
+          const explicitStatus = extractErrorStatusCode(err, 0);
+          if (explicitStatus > 0) {
+            await replyError(explicitStatus, msg);
+          } else if (lower.includes('không tìm thấy') || lower.includes('not found')) {
             await replyError(404, msg);
+          } else if (lower.includes('conflict')) {
+            await replyError(409, msg);
           } else {
             await replyError(400, msg);
           }
@@ -3066,15 +4310,36 @@ export function createPrismServer(
             await replyError(400, 'repos must be an array');
             return;
           }
+          const existingRepoPaths = new Set<string>();
+          for (const existingRepo of autopilot.getStatus().config.repos) {
+            const resolvedExisting = path.resolve(expandHomeDir(existingRepo.repoPath));
+            existingRepoPaths.add(resolvedExisting);
+            existingRepoPaths.add(await canonicalizeRepoPathForLookup(existingRepo.repoPath));
+          }
           const validatedRepos = [];
           for (const item of body.repos) {
-            if (!item || typeof item !== 'object' || typeof item.repoPath !== 'string') {
+            if (
+              !item ||
+              typeof item !== 'object' ||
+              typeof item.repoPath !== 'string' ||
+              !item.repoPath.trim()
+            ) {
               await replyError(400, 'Each watched repo must include a valid repoPath');
               return;
             }
-            const validated = await validateWritableRepoDir(item.repoPath);
+            const validated = await validateGitRepoPath(item.repoPath);
             if (!validated.ok) {
-              await replyError(validated.statusCode, validated.error);
+              // Do not lock out autopilot config updates when a previously watched repo vanished on disk
+              const normalizedCandidate = path.resolve(expandHomeDir(item.repoPath));
+              const canonicalCandidate = await canonicalizeRepoPathForLookup(item.repoPath);
+              if (
+                validated.statusCode === 404 &&
+                (existingRepoPaths.has(normalizedCandidate) ||
+                  existingRepoPaths.has(canonicalCandidate))
+              ) {
+                continue;
+              }
+              await replyError(400, validated.error);
               return;
             }
             validatedRepos.push({ ...item, repoPath: validated.realRepoPath });
@@ -3085,7 +4350,10 @@ export function createPrismServer(
           autopilot.updateConfig(body);
           await replyJson(200, autopilot.getStatus());
         } catch (err) {
-          await replyError(400, err instanceof Error ? err.message : String(err));
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
         }
         return;
       }
@@ -3103,9 +4371,9 @@ export function createPrismServer(
           await replyError(400, 'repoPath is required');
           return;
         }
-        const validated = await validateWritableRepoDir(body.repoPath);
+        const validated = await validateGitRepoPath(body.repoPath);
         if (!validated.ok) {
-          await replyError(validated.statusCode, validated.error);
+          await replyError(400, validated.error);
           return;
         }
         try {
@@ -3123,7 +4391,10 @@ export function createPrismServer(
           });
           await replyJson(200, autopilot.getStatus());
         } catch (err) {
-          await replyError(400, err instanceof Error ? err.message : String(err));
+          await replyError(
+            extractErrorStatusCode(err, 400),
+            err instanceof Error ? err.message : String(err)
+          );
         }
         return;
       }
@@ -3164,8 +4435,16 @@ export function createPrismServer(
 
       // POST /api/autopilot/events/read-all (checked BEFORE /api/autopilot/events/:eventId/read)
       if (method === 'POST' && pathname === '/api/autopilot/events/read-all') {
-        autopilot.markAllRead();
-        await replyJson(200, autopilot.getStatus());
+        const marked = autopilot.markAllRead();
+        const status = autopilot.getStatus();
+        if (marked === 0) {
+          companionBridge.broadcastToMobile({
+            type: 'autopilot_updated',
+            unreadCount: status.unreadCount,
+            ts: Date.now()
+          });
+        }
+        await replyJson(200, status);
         return;
       }
 
@@ -3173,8 +4452,17 @@ export function createPrismServer(
       const autopilotEventReadMatch = pathname.match(/^\/api\/autopilot\/events\/([^/]+)\/read$/);
       if (method === 'POST' && autopilotEventReadMatch) {
         const eventId = safeDecodeParam(autopilotEventReadMatch[1]);
+        const prevUnread = autopilot.getStatus().unreadCount;
         autopilot.markEventRead(eventId);
-        await replyJson(200, autopilot.getStatus());
+        const status = autopilot.getStatus();
+        if (status.unreadCount === prevUnread) {
+          companionBridge.broadcastToMobile({
+            type: 'autopilot_updated',
+            unreadCount: status.unreadCount,
+            ts: Date.now()
+          });
+        }
+        await replyJson(200, status);
         return;
       }
 
@@ -3323,8 +4611,49 @@ export function createPrismServer(
           await replyError(404, `Run ${runId} not found`);
           return;
         }
-        const slopRadar = run.slopRadar ?? analyzeAiSlopRadar(run);
-        const walkthrough = buildPrWalkthrough(run, { slopRadar });
+        const forceRefresh = url.searchParams.get('refresh') === '1';
+        const needSlop = !run.slopRadar || forceRefresh || staleSlopRadarRuns.has(runId);
+        const needArch = forceRefresh || staleArchGraphRuns.has(runId);
+        const hydrated =
+          needSlop || needArch ? await hydrateRunFileContentsWithStatus(run) : null;
+        const canRecomputeFromSource = hydrated
+          ? hydrated.repoAvailable &&
+            (hydrated.hydratableCount === 0 || hydrated.hydratedCount > 0)
+          : false;
+
+        let slopRadar = run.slopRadar;
+        if (needSlop && hydrated) {
+          if (canRecomputeFromSource) {
+            const slopBaseRef = run.pr?.baseRef;
+            const slopHeadRef = run.headCommitSha || run.pr?.headRef;
+            const commitTouchCounts =
+              run.pr?.source !== 'working-tree' && slopBaseRef && slopHeadRef
+                ? await collectPrCommitTouchCounts(run.repoPath, slopBaseRef, slopHeadRef).catch(
+                    (): Record<string, number> => ({})
+                  )
+                : {};
+            slopRadar = analyzeAiSlopRadar(hydrated.run, { commitTouchCounts });
+            run.slopRadar = slopRadar;
+            hydrated.run.slopRadar = slopRadar;
+            db.saveRun(run);
+            staleSlopRadarRuns.delete(runId);
+          } else if (!slopRadar) {
+            // Compute best-effort in-memory fallback without overwriting any valid persisted slopRadar
+            slopRadar = analyzeAiSlopRadar(hydrated.run);
+          } else {
+            staleSlopRadarRuns.delete(runId);
+          }
+        }
+        if (needArch && hydrated) {
+          if (canRecomputeFromSource) {
+            const freshGraph = buildArchitectureGraph(hydrated.run);
+            run.architectureGraph = freshGraph;
+            hydrated.run.architectureGraph = freshGraph;
+            db.saveRun(run);
+          }
+          staleArchGraphRuns.delete(runId);
+        }
+        const walkthrough = buildPrWalkthrough(hydrated?.run ?? run, { slopRadar });
         await replyJson(200, { walkthrough, slopRadar });
         return;
       }
@@ -3338,7 +4667,34 @@ export function createPrismServer(
           await replyError(404, `Run ${runId} not found`);
           return;
         }
-        const slopRadar = run.slopRadar ?? analyzeAiSlopRadar(run);
+        const forceRefresh =
+          url.searchParams.get('refresh') === '1' || staleSlopRadarRuns.has(runId);
+        let slopRadar = run.slopRadar;
+        if (!slopRadar || forceRefresh) {
+          const hydrated = await hydrateRunFileContentsWithStatus(run);
+          const canRecomputeFromSource =
+            hydrated.repoAvailable &&
+            (hydrated.hydratableCount === 0 || hydrated.hydratedCount > 0);
+          if (canRecomputeFromSource) {
+            const slopBaseRef = run.pr?.baseRef;
+            const slopHeadRef = run.headCommitSha || run.pr?.headRef;
+            const commitTouchCounts =
+              run.pr?.source !== 'working-tree' && slopBaseRef && slopHeadRef
+                ? await collectPrCommitTouchCounts(run.repoPath, slopBaseRef, slopHeadRef).catch(
+                    (): Record<string, number> => ({})
+                  )
+                : {};
+            slopRadar = analyzeAiSlopRadar(hydrated.run, { commitTouchCounts });
+            run.slopRadar = slopRadar;
+            db.saveRun(run);
+            staleSlopRadarRuns.delete(runId);
+          } else if (!slopRadar) {
+            slopRadar = analyzeAiSlopRadar(hydrated.run);
+          } else {
+            // Preserve existing persisted slopRadar when repoPath is missing/unreadable
+            staleSlopRadarRuns.delete(runId);
+          }
+        }
         await replyJson(200, slopRadar);
         return;
       }
@@ -3360,6 +4716,20 @@ export function createPrismServer(
           // Mark deleted BEFORE deleting from DB so an in-flight cancelling pipeline can never resurrect the run
           pipeline.markRunDeleted(runId);
           const deleted = db.deleteRun(runId);
+          staleArchGraphRuns.delete(runId);
+          staleSlopRadarRuns.delete(runId);
+          latestVerificationByRun.delete(runId);
+          if (deleted) {
+            if (companionDevice) {
+              companionBridge.notifyDeviceActivity(companionDevice, 'run_deleted', { runId });
+            }
+            companionBridge.broadcastToMobile({
+              type: 'runs_changed',
+              runId,
+              reason: 'run_deleted',
+              ts: Date.now()
+            } as CompanionMobileSyncEvent);
+          }
           await replyJson(200, { deleted });
           return;
         }
@@ -3388,12 +4758,22 @@ export function createPrismServer(
     apiHandler: handleRequest
   });
 
+  const onAutopilotStatusChanged = (apStatus: AutopilotStatusResponse) => {
+    companionBridge.broadcastToMobile({
+      type: 'autopilot_updated',
+      unreadCount: apStatus.unreadCount,
+      ts: Date.now()
+    });
+  };
+  autopilot.on('status-changed', onAutopilotStatusChanged);
+
   const server = http.createServer((req, res) => {
     void handleRequest(req, res, null);
   });
 
   serverWatchCleanups.set(server, activeWatchCleanups);
   server.on('close', () => {
+    autopilot.off('status-changed', onAutopilotStatusChanged);
     autopilot.stop();
     void companionBridge.close();
     if (tempAutopilotConfigPath) {

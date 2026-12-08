@@ -19,8 +19,10 @@ import type {
   FindingDecision,
   FixPromptResult,
   FullStackMonorepoReport,
+  GitHubPublishRequest,
   GitHubPublishResult,
   InboxPrItem,
+  InboxResponse,
   PrWalkthroughBundle,
   ReviewRun,
   ScanProgressEvent,
@@ -37,7 +39,13 @@ export interface CompanionHostProfile {
   platform: CompanionDevicePlatform;
   permissionMode: CompanionPermissionMode;
   pairedAt: string;
+  revoked?: boolean;
 }
+
+export type ExtendedMobileSyncEvent =
+  | CompanionMobileSyncEvent
+  | { type: 'run_deleted'; runId: string; ts: number }
+  | { type: 'finding_deleted'; runId: string; findingId?: string; ts: number };
 
 const PROFILES_KEY = 'prism-companion-hosts-v1';
 const ACTIVE_HOST_KEY = 'prism-companion-active-host-v1';
@@ -69,10 +77,16 @@ export function defaultDeviceName(): string {
 }
 
 export function normalizeHostUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
+  const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `http://${trimmed}`;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol}//${parsed.host}${cleanPath}`;
+  } catch {
+    return withScheme.replace(/[?#].*$/, '').replace(/\/+$/, '');
+  }
 }
 
 export interface ParsedPairingPayload {
@@ -249,13 +263,13 @@ export class CompanionApiClient {
     return this.request<ReviewRun>(`/api/runs/${encodeURIComponent(runId)}`);
   }
 
-  getGitHubInbox(repoPaths: string[]): Promise<InboxPrItem[]> {
+  getGitHubInbox(repoPaths: string[]): Promise<InboxResponse | InboxPrItem[]> {
     const q = new URLSearchParams();
     for (const p of repoPaths) {
       if (p.trim()) q.append('repoPath', p.trim());
     }
     const suffix = q.toString() ? `?${q.toString()}` : '';
-    return this.request<InboxPrItem[]>(`/api/inbox${suffix}`);
+    return this.request<InboxResponse | InboxPrItem[]>(`/api/inbox${suffix}`);
   }
 
   getAutopilotStatus(): Promise<AutopilotStatusResponse> {
@@ -417,7 +431,7 @@ export class CompanionApiClient {
         // ignore malformed frames
       }
     };
-    for (const evName of ['progress', 'completed', 'error', 'done']) {
+    for (const evName of ['progress', 'run-updated', 'completed', 'error', 'done']) {
       es.addEventListener(evName, handle);
     }
     es.onmessage = handle;
@@ -433,19 +447,38 @@ export class CompanionApiClient {
     };
   }
 
-  subscribeMobileSync(onEvent: (ev: CompanionMobileSyncEvent) => void): () => void {
+  subscribeMobileSync(
+    onEvent: (ev: ExtendedMobileSyncEvent) => void,
+    callbacks?: {
+      onDisconnect?: () => void;
+      onUnauthorized?: () => void;
+    }
+  ): () => void {
     let closed = false;
     let es: EventSource | null = null;
     let retryTimer: number | null = null;
     let delay = 2000;
+    let checkingAuth = false;
+
+    const scheduleReconnect = () => {
+      if (closed || retryTimer !== null) return;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        delay = Math.min(delay * 1.5, 12_000);
+        connect();
+      }, delay);
+    };
 
     const handle = (rawEvent: Event) => {
       if (closed) return;
       const data = (rawEvent as MessageEvent<string>).data;
       if (!data) return;
       try {
-        const parsed = JSON.parse(data) as CompanionMobileSyncEvent;
+        const parsed = JSON.parse(data) as ExtendedMobileSyncEvent;
         if (parsed && typeof parsed === 'object' && 'type' in parsed) {
+          if (parsed.type === 'connected') {
+            delay = 2000;
+          }
           onEvent(parsed);
         }
       } catch {
@@ -462,7 +495,14 @@ export class CompanionApiClient {
         es.onopen = () => {
           delay = 2000;
         };
-        for (const name of ['connected', 'runs_changed', 'finding_updated', 'autopilot_updated']) {
+        for (const name of [
+          'connected',
+          'runs_changed',
+          'run_deleted',
+          'finding_updated',
+          'finding_deleted',
+          'autopilot_updated'
+        ]) {
           es.addEventListener(name, handle);
         }
         es.onmessage = handle;
@@ -470,16 +510,37 @@ export class CompanionApiClient {
           if (closed) return;
           es?.close();
           es = null;
-          if (retryTimer === null) {
-            retryTimer = window.setTimeout(() => {
-              retryTimer = null;
-              delay = Math.min(delay * 1.5, 12_000);
-              connect();
-            }, delay);
+          callbacks?.onDisconnect?.();
+
+          if (checkingAuth) {
+            scheduleReconnect();
+            return;
           }
+          checkingAuth = true;
+          void this.verify()
+            .then(() => {
+              checkingAuth = false;
+              scheduleReconnect();
+            })
+            .catch((err: unknown) => {
+              checkingAuth = false;
+              if (closed) return;
+              const status = (err as { status?: number })?.status;
+              if (status === 401) {
+                closed = true;
+                if (retryTimer !== null) {
+                  window.clearTimeout(retryTimer);
+                  retryTimer = null;
+                }
+                callbacks?.onUnauthorized?.();
+                return;
+              }
+              scheduleReconnect();
+            });
         };
       } catch {
-        // ignore
+        callbacks?.onDisconnect?.();
+        scheduleReconnect();
       }
     };
 
@@ -505,12 +566,21 @@ export class CompanionApiClient {
     );
   }
 
-  publishGitHubDraft(runId: string): Promise<GitHubPublishResult> {
+  publishGitHubDraft(
+    runId: string,
+    options?: { findingIds?: string[]; summaryBody?: string }
+  ): Promise<GitHubPublishResult> {
+    const payload: GitHubPublishRequest = {
+      runId,
+      mode: 'pending-draft',
+      ...(options?.findingIds ? { findingIds: options.findingIds } : {}),
+      ...(options?.summaryBody ? { summaryBody: options.summaryBody } : {})
+    };
     return this.request<GitHubPublishResult>(
       `/api/runs/${encodeURIComponent(runId)}/publish-github`,
       {
         method: 'POST',
-        body: JSON.stringify({ event: 'COMMENT', onlyAccepted: true, dryRun: false })
+        body: JSON.stringify(payload)
       }
     );
   }

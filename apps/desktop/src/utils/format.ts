@@ -1,19 +1,23 @@
-import type {
-  AngularFileRole,
-  AngularUnit,
-  Finding,
-  FindingCategory,
-  FindingSeverity,
-  FindingSource,
-  MergeReadinessCheck,
-  MergeReadinessGate,
-  NoiseReason,
-  ReadingChapterId,
-  ReviewProvider,
-  ReviewRun,
-  RiskTier,
-  SuppressionScope
+import {
+  evaluateMergeReadiness,
+  type AngularFileRole,
+  type AngularUnit,
+  type Finding,
+  type FindingCategory,
+  type FindingSeverity,
+  type FindingSource,
+  type MergeCheckVisualStatus,
+  type NoiseReason,
+  type ReadingChapterId,
+  type ReviewProvider,
+  type ReviewRun,
+  type RichMergeReadinessCheck,
+  type RichMergeReadinessGate,
+  type RiskTier,
+  type SuppressionScope
 } from '@prism/shared';
+
+export type { MergeCheckVisualStatus, RichMergeReadinessCheck, RichMergeReadinessGate };
 
 export type ReviewFilterTab = 'all' | 'duplicate' | 'structure-drift' | 'ast' | 'ai-security';
 
@@ -186,6 +190,30 @@ export const SEVERITY_META: Record<
   }
 };
 
+export function compareUnitsByRisk(
+  a: AngularUnit,
+  b: AngularUnit,
+  visibleFindingCounts?: Map<string, number>
+): number {
+  const aCount = visibleFindingCounts
+    ? (visibleFindingCounts.get(a.id) ?? 0)
+    : a.findingCounts.total;
+  const bCount = visibleFindingCounts
+    ? (visibleFindingCounts.get(b.id) ?? 0)
+    : b.findingCounts.total;
+  const aHas = aCount > 0 ? 1 : 0;
+  const bHas = bCount > 0 ? 1 : 0;
+  if (bHas !== aHas) return bHas - aHas;
+  const tierDiff = RISK_META[a.riskTier].order - RISK_META[b.riskTier].order;
+  if (tierDiff !== 0) return tierDiff;
+  if (bCount !== aCount) return bCount - aCount;
+  if (b.riskScore !== a.riskScore) return b.riskScore - a.riskScore;
+  if (b.findingCounts.total !== a.findingCounts.total) {
+    return b.findingCounts.total - a.findingCounts.total;
+  }
+  return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+}
+
 export function sortFindingsDeterministic(a: Finding, b: Finding): number {
   return (
     a.line - b.line ||
@@ -348,7 +376,8 @@ export const NOISE_REASON_LABEL: Record<NoiseReason, string> = {
 };
 
 export function fileBasename(filePath: string): string {
-  const parts = filePath.split('/');
+  const cleaned = filePath.replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || filePath;
 }
 
@@ -472,198 +501,13 @@ export const SUPPRESSION_SCOPE_META: Record<
   }
 };
 
-export type MergeCheckVisualStatus = 'pass' | 'fail' | 'warn' | 'neutral';
-
-export interface RichMergeReadinessCheck extends MergeReadinessCheck {
-  status?: MergeCheckVisualStatus;
-}
-
-export interface RichMergeReadinessGate extends MergeReadinessGate {
-  checks: RichMergeReadinessCheck[];
-}
-
 /**
- * Deterministic 4-check Merge Readiness Gate evaluated from live run findings,
- * compiler ground-truth checks, and synced GitHub PR threads.
+ * Single Source of Truth Merge Readiness Gate (Q-03): delegates directly to
+ * `evaluateMergeReadiness` from `@prism/shared` so Desktop Strip, Briefing,
+ * and Engine Walkthrough always agree.
  */
 export function computeMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
-  const activeFindings = run.findings.filter((f) => !f.shadow);
-
-  // 1. Critical unresolved findings (BOTH pending and accepted block merge until fixed)
-  let criticalPending = 0;
-  let criticalAccepted = 0;
-  for (const f of activeFindings) {
-    if (f.severity !== 'critical') continue;
-    if (f.decision === 'dismissed' || f.decision === 'false-positive') continue;
-    if (f.decision === 'accepted') criticalAccepted++;
-    else criticalPending++;
-  }
-  const criticalUnresolved = criticalPending + criticalAccepted;
-  const criticalDetail =
-    criticalUnresolved === 0
-      ? '0 lỗi Critical'
-      : criticalPending > 0 && criticalAccepted > 0
-        ? `${criticalUnresolved} lỗi Critical chưa xử lý (${criticalPending} chờ, ${criticalAccepted} đã chốt)`
-        : criticalAccepted > 0
-          ? `${criticalAccepted} lỗi Critical đã chốt cần sửa`
-          : `${criticalPending} lỗi Critical đang chờ`;
-
-  // 2. Compiler ground-truth broken external callers (deduplicated by file:line)
-  const compilerCheck = run.compilerCheck;
-  const compilerRan = Boolean(compilerCheck?.ran);
-  const brokenLocationSet = new Set<string>();
-  for (const u of run.units) {
-    for (const c of u.blastRadius) {
-      if (!c.inPr && c.compilerBroken) {
-        brokenLocationSet.add(`${c.filePath}:${c.line}`);
-      }
-    }
-  }
-  const brokenCallers = compilerRan
-    ? Math.max(compilerCheck?.brokenExternalCallers ?? 0, brokenLocationSet.size)
-    : brokenLocationSet.size;
-  const compilerToolLabel =
-    compilerCheck?.tool && compilerCheck.tool !== 'none' ? compilerCheck.tool : 'tsc';
-  const compilerTotalErrors = compilerCheck?.totalErrors ?? 0;
-
-  let compilerPassed: boolean;
-  let compilerBlocking: boolean;
-  let compilerStatus: MergeCheckVisualStatus;
-  let compilerDetail: string;
-
-  if (compilerRan) {
-    if (brokenCallers > 0) {
-      compilerPassed = false;
-      compilerBlocking = true;
-      compilerStatus = 'fail';
-      compilerDetail = `${compilerToolLabel}: ${brokenCallers} caller vỡ build`;
-    } else if (compilerTotalErrors > 0) {
-      compilerPassed = true;
-      compilerBlocking = false;
-      compilerStatus = 'warn';
-      compilerDetail = `${compilerToolLabel}: 0 caller vỡ (${compilerTotalErrors} lỗi TS)`;
-    } else {
-      compilerPassed = true;
-      compilerBlocking = true;
-      compilerStatus = 'pass';
-      compilerDetail = `${compilerToolLabel}: 0 caller vỡ`;
-    }
-  } else if (brokenCallers > 0) {
-    compilerPassed = false;
-    compilerBlocking = true;
-    compilerStatus = 'fail';
-    compilerDetail = `${brokenCallers} caller vỡ build`;
-  } else if (compilerCheck?.error) {
-    compilerPassed = true;
-    compilerBlocking = false;
-    compilerStatus = 'warn';
-    compilerDetail = `Lỗi chạy ${compilerToolLabel}`;
-  } else {
-    compilerPassed = true;
-    compilerBlocking = false;
-    compilerStatus = 'neutral';
-    compilerDetail = `Chưa chạy ${compilerToolLabel}`;
-  }
-
-  // 3. Unresolved GitHub PR threads (distinguish local branch vs unsynced vs synced GitHub PR)
-  const isGitHubPr = run.pr.source === 'github-pr' && run.pr.number !== undefined;
-  const ghSynced = Array.isArray(run.githubComments);
-  const ghComments = ghSynced ? run.githubComments! : [];
-  const unresolvedGhThreads = ghComments.filter((c) => !c.isResolved).length;
-
-  let ghPassed: boolean;
-  let ghBlocking: boolean;
-  let ghStatus: MergeCheckVisualStatus;
-  let ghDetail: string;
-
-  if (!isGitHubPr) {
-    ghPassed = true;
-    ghBlocking = false;
-    ghStatus = 'neutral';
-    ghDetail = 'Không áp dụng (nhánh local)';
-  } else if (!ghSynced) {
-    ghPassed = true;
-    ghBlocking = false;
-    ghStatus = 'warn';
-    ghDetail = 'Chưa đồng bộ';
-  } else {
-    ghPassed = unresolvedGhThreads === 0;
-    ghBlocking = ghComments.length > 0;
-    ghStatus = unresolvedGhThreads === 0 ? 'pass' : 'fail';
-    ghDetail =
-      ghComments.length === 0
-        ? '0 thread mở'
-        : unresolvedGhThreads === 0
-          ? `Đã giải quyết (${ghComments.length})`
-          : `${unresolvedGhThreads} thread đang mở`;
-  }
-
-  // 4. Duplicate shared assets (High / Critical pending or accepted)
-  let dupPending = 0;
-  let dupAccepted = 0;
-  for (const f of activeFindings) {
-    if (f.category !== 'duplicate') continue;
-    if (f.severity !== 'critical' && f.severity !== 'high') continue;
-    if (f.decision === 'dismissed' || f.decision === 'false-positive') continue;
-    if (f.decision === 'accepted') dupAccepted++;
-    else dupPending++;
-  }
-  const dupUnresolved = dupPending + dupAccepted;
-  const dupDetail =
-    dupUnresolved === 0
-      ? '0 trùng lặp High/Crit'
-      : dupPending > 0 && dupAccepted > 0
-        ? `${dupUnresolved} trùng lặp High/Crit (${dupPending} chờ, ${dupAccepted} đã chốt)`
-        : dupAccepted > 0
-          ? `${dupAccepted} trùng lặp đã chốt cần sửa`
-          : `${dupPending} trùng lặp High/Crit`;
-
-  const checks: RichMergeReadinessCheck[] = [
-    {
-      id: 'critical-pending',
-      label: 'Lỗi Critical chưa xử lý',
-      passed: criticalUnresolved === 0,
-      blocking: true,
-      count: criticalUnresolved,
-      detail: criticalDetail,
-      status: criticalUnresolved === 0 ? 'pass' : 'fail'
-    },
-    {
-      id: 'compiler-broken',
-      label: 'Ảnh hưởng vỡ Compile',
-      passed: compilerPassed,
-      blocking: compilerBlocking,
-      count: brokenCallers,
-      detail: compilerDetail,
-      status: compilerStatus
-    },
-    {
-      id: 'github-threads',
-      label: 'Thread GitHub mở',
-      passed: ghPassed,
-      blocking: ghBlocking,
-      count: unresolvedGhThreads,
-      detail: ghDetail,
-      status: ghStatus
-    },
-    {
-      id: 'duplicate-assets',
-      label: 'Trùng lặp tài sản',
-      passed: dupUnresolved === 0,
-      blocking: false,
-      count: dupUnresolved,
-      detail: dupDetail,
-      status: dupUnresolved === 0 ? 'pass' : 'warn'
-    }
-  ];
-
-  const blockingFailed = checks.filter((c) => c.blocking && !c.passed).length;
-
-  return {
-    ready: blockingFailed === 0,
-    blockingFailed,
-    checks
-  };
+  return evaluateMergeReadiness(run);
 }
 
 // ============================================================================

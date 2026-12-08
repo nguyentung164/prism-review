@@ -28,7 +28,8 @@ import {
   parsePairingInput,
   saveActiveHostId,
   saveHostProfiles,
-  type CompanionHostProfile
+  type CompanionHostProfile,
+  type ParsedPairingPayload
 } from './api/companionClient';
 import { ArchitectureTab } from './components/ArchitectureTab';
 import { FilesDiffTab } from './components/FilesDiffTab';
@@ -37,7 +38,7 @@ import { InboxTab } from './components/InboxTab';
 import { PairingView } from './components/PairingView';
 import { SettingsSheet } from './components/SettingsSheet';
 import { TriageTab } from './components/TriageTab';
-import { WalkthroughTab } from './components/WalkthroughTab';
+import { WalkthroughTab, type WalkthroughRunProgress } from './components/WalkthroughTab';
 import {
   EASE_OUT_EXPO,
   LiveSonarDot,
@@ -64,17 +65,17 @@ export const App: React.FC = () => {
   const [activeProfileId, setActiveProfileId] = useState<string | null>(() => {
     const saved = loadActiveHostId();
     const list = loadHostProfiles();
-    if (saved && list.some((p) => p.id === saved)) return saved;
-    return list[0]?.id ?? null;
+    if (saved && list.some((p) => p.id === saved && !p.revoked)) return saved;
+    return list.find((p) => !p.revoked)?.id ?? null;
   });
 
-  // Check if launched via QR URL (?pair=...&code=...)
-  const initialQrPayload = useMemo(() => {
+  // Check if launched via QR URL (?pair=...&code=...) — consumed once only!
+  const [pendingQrPayload, setPendingQrPayload] = useState<ParsedPairingPayload | null>(() => {
     if (typeof window === 'undefined') return null;
     return parsePairingInput(window.location.href);
-  }, []);
+  });
 
-  const [forcePairingView, setForcePairingView] = useState<boolean>(() => Boolean(initialQrPayload));
+  const [forcePairingView, setForcePairingView] = useState<boolean>(() => Boolean(pendingQrPayload));
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [activeTab, setActiveTabState] = useState<CompanionTab>('inbox');
   const [tabDirection, setTabDirection] = useState<1 | -1>(1);
@@ -98,6 +99,9 @@ export const App: React.FC = () => {
   const [activeRun, setActiveRun] = useState<ReviewRun | null>(null);
   const [autopilot, setAutopilot] = useState<AutopilotStatusResponse | null>(null);
   const [walkthrough, setWalkthrough] = useState<PrWalkthroughBundle | null>(null);
+  const [walkthroughProgressByRun, setWalkthroughProgressByRun] = useState<
+    Record<string, WalkthroughRunProgress>
+  >({});
   const [archify, setArchify] = useState<ArchifyDiagramBundle | null>(null);
   const [liveConnected, setLiveConnected] = useState(false);
 
@@ -121,8 +125,15 @@ export const App: React.FC = () => {
   const pullThresholdHapticRef = useRef(false);
   const [pullDistance, setPullDistance] = useState(0);
 
+  // Concurrency & anti-stale-data sequence guards
+  const workspaceSeqRef = useRef(0);
+  const runDetailSeqRef = useRef(0);
+  const mutationSeqRef = useRef(0);
+  const inFlightMutationsRef = useRef(0);
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = activeRunId;
+  const activeProfileIdRef = useRef<string | null>(null);
+  activeProfileIdRef.current = activeProfileId;
 
   const activeProfile = useMemo(
     () => profiles.find((p) => p.id === activeProfileId) ?? null,
@@ -171,36 +182,130 @@ export const App: React.FC = () => {
     }
   }, [theme]);
 
+  const resetHostWorkspaceState = useCallback(() => {
+    workspaceSeqRef.current += 1;
+    runDetailSeqRef.current += 1;
+    setRuns([]);
+    setActiveRunId(null);
+    setActiveRun(null);
+    setAutopilot(null);
+    setWalkthrough(null);
+    setWalkthroughProgressByRun({});
+    setArchify(null);
+    setDiffTarget(null);
+    setTriageModuleFilter(null);
+    setLiveConnected(false);
+  }, []);
+
+  const handleUnauthorizedProfile = useCallback(
+    (profileId: string | null) => {
+      if (profileId) {
+        setProfiles((prev) => {
+          const next = prev.map((p) => (p.id === profileId ? { ...p, revoked: true } : p));
+          saveHostProfiles(next);
+          return next;
+        });
+      }
+      resetHostWorkspaceState();
+      setPendingQrPayload(null);
+      notify('error', 'Phiên thiết bị đã bị thu hồi — hãy quét lại mã QR trên Desktop.');
+      setForcePairingView(true);
+    },
+    [notify, resetHostWorkspaceState]
+  );
+
+  const handleMissingActiveRun = useCallback(
+    (missingRunId: string, remainingRuns?: ReviewRun[]) => {
+      setRuns((prev) => {
+        const nextList = remainingRuns
+          ? remainingRuns.filter((r) => r.id !== missingRunId)
+          : prev.filter((r) => r.id !== missingRunId);
+        const fallbackId = nextList[0]?.id ?? null;
+        if (activeRunIdRef.current === missingRunId) {
+          setActiveRun(null);
+          setWalkthrough(null);
+          setArchify(null);
+          setDiffTarget(null);
+          setTriageModuleFilter(null);
+          setActiveRunId(fallbackId);
+        }
+        return nextList;
+      });
+      notify('info', 'Phiên Review hiện tại đã bị xóa trên máy chủ Desktop.');
+    },
+    [notify]
+  );
+
+  const syncRunDetailIntoList = useCallback((detail: ReviewRun) => {
+    setRuns((prev) =>
+      prev.map((r) =>
+        r.id === detail.id
+          ? {
+              ...r,
+              status: detail.status,
+              summary: detail.summary,
+              ...(detail.compilerCheck ? { compilerCheck: detail.compilerCheck } : {})
+            }
+          : r
+      )
+    );
+  }, []);
+
   const loadWorkspace = useCallback(async () => {
     if (!client) return;
+    const seq = ++workspaceSeqRef.current;
+    const targetProfileId = client.getProfile().id;
     setLoadingRuns(true);
     try {
       const [runsList, apStatus] = await Promise.all([
         client.listRuns(),
         client.getAutopilotStatus().catch(() => null)
       ]);
+      if (seq !== workspaceSeqRef.current) return;
       setRuns(runsList);
       setAutopilot(apStatus);
-      if (runsList.length > 0 && !activeRunIdRef.current) {
+
+      const currentId = activeRunIdRef.current;
+      if (runsList.length > 0 && !currentId) {
         setActiveRunId(runsList[0].id);
-      } else if (activeRunIdRef.current) {
-        void client
-          .getRun(activeRunIdRef.current)
-          .then((detail) => setActiveRun(detail))
-          .catch(() => {});
+      } else if (currentId) {
+        const stillInList = runsList.some((r) => r.id === currentId);
+        if (!stillInList) {
+          handleMissingActiveRun(currentId, runsList);
+        } else {
+          const detailSeq = ++runDetailSeqRef.current;
+          void client
+            .getRun(currentId)
+            .then((detail) => {
+              if (seq !== workspaceSeqRef.current || detailSeq !== runDetailSeqRef.current) return;
+              if (activeRunIdRef.current === currentId) {
+                setActiveRun(detail);
+                syncRunDetailIntoList(detail);
+              }
+            })
+            .catch((err: unknown) => {
+              if (seq !== workspaceSeqRef.current) return;
+              const status = (err as { status?: number })?.status;
+              if (status === 404) {
+                handleMissingActiveRun(currentId, runsList);
+              }
+            });
+        }
       }
     } catch (err) {
+      if (seq !== workspaceSeqRef.current) return;
       const status = (err as { status?: number })?.status;
       if (status === 401) {
-        notify('error', 'Phiên thiết bị đã bị thu hồi — hãy quét lại mã QR trên Desktop.');
-        setForcePairingView(true);
+        handleUnauthorizedProfile(targetProfileId);
       } else {
         notify('error', err instanceof Error ? err.message : 'Không kết nối được tới máy chủ.');
       }
     } finally {
-      setLoadingRuns(false);
+      if (seq === workspaceSeqRef.current) {
+        setLoadingRuns(false);
+      }
     }
-  }, [client, notify]);
+  }, [client, notify, handleUnauthorizedProfile, handleMissingActiveRun, syncRunDetailIntoList]);
 
   useEffect(() => {
     if (client && !forcePairingView) {
@@ -208,70 +313,148 @@ export const App: React.FC = () => {
     }
   }, [client, forcePairingView, loadWorkspace]);
 
-  // 2-Way Realtime Sync SSE (Desktop -> Mobile)
+  // 2-Way Realtime Sync SSE (Desktop -> Mobile) with disconnect, 401 & reconnect resync
   useEffect(() => {
     if (!client || forcePairingView) {
       setLiveConnected(false);
       return;
     }
     let active = true;
-    const unsub = client.subscribeMobileSync((ev) => {
-      if (!active) return;
-      if (ev.type === 'connected') {
-        setLiveConnected(true);
-      } else if (ev.type === 'runs_changed') {
-        void client
-          .listRuns()
-          .then((list) => {
-            if (!active) return;
-            setRuns(list);
-            if (!activeRunIdRef.current && list.length > 0) {
-              setActiveRunId(list[0].id);
+    let wasDisconnected = false;
+    let syncDebounceTimer: number | null = null;
+    const subscribedHostId = client.getProfile().id;
+
+    const refetchActiveRunSafe = (targetRunId: string) => {
+      const startMutSeq = mutationSeqRef.current;
+      const reqSeq = ++runDetailSeqRef.current;
+      const wsSeq = workspaceSeqRef.current;
+      void client
+        .getRun(targetRunId)
+        .then((detail) => {
+          if (!active || wsSeq !== workspaceSeqRef.current) return;
+          if (reqSeq !== runDetailSeqRef.current) return;
+          // Ignore stale self-echo if a newer local triage mutation happened while fetching
+          if (mutationSeqRef.current !== startMutSeq || inFlightMutationsRef.current > 0) return;
+          if (activeRunIdRef.current === targetRunId) {
+            setActiveRun(detail);
+            syncRunDetailIntoList(detail);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!active || wsSeq !== workspaceSeqRef.current) return;
+          const status = (err as { status?: number })?.status;
+          if (status === 404 && activeRunIdRef.current === targetRunId) {
+            handleMissingActiveRun(targetRunId);
+          }
+        });
+    };
+
+    const unsub = client.subscribeMobileSync(
+      (ev) => {
+        if (!active) return;
+        if (ev.type === 'connected') {
+          setLiveConnected(true);
+          if (wasDisconnected) {
+            wasDisconnected = false;
+            void loadWorkspace();
+          }
+        } else if (ev.type === 'run_deleted') {
+          if (ev.runId === activeRunIdRef.current) {
+            handleMissingActiveRun(ev.runId);
+          } else {
+            setRuns((prev) => prev.filter((r) => r.id !== ev.runId));
+          }
+        } else if (ev.type === 'runs_changed') {
+          const wsSeq = workspaceSeqRef.current;
+          void client
+            .listRuns()
+            .then((list) => {
+              if (!active || wsSeq !== workspaceSeqRef.current) return;
+              const currentId = activeRunIdRef.current;
+              if (currentId && !list.some((r) => r.id === currentId)) {
+                handleMissingActiveRun(currentId, list);
+                return;
+              }
+              setRuns(list);
+              if (!currentId && list.length > 0) {
+                setActiveRunId(list[0].id);
+              }
+            })
+            .catch(() => {});
+          if (ev.runId && ev.runId === activeRunIdRef.current) {
+            refetchActiveRunSafe(ev.runId);
+          }
+        } else if (ev.type === 'finding_updated' || ev.type === 'finding_deleted') {
+          if (ev.runId === activeRunIdRef.current) {
+            if (syncDebounceTimer !== null) {
+              window.clearTimeout(syncDebounceTimer);
             }
-          })
-          .catch(() => {});
-        if (ev.runId && ev.runId === activeRunIdRef.current) {
+            const delayMs = inFlightMutationsRef.current > 0 ? 220 : 60;
+            syncDebounceTimer = window.setTimeout(() => {
+              syncDebounceTimer = null;
+              if (!active || activeRunIdRef.current !== ev.runId) return;
+              refetchActiveRunSafe(ev.runId);
+            }, delayMs);
+          }
+        } else if (ev.type === 'autopilot_updated') {
+          const wsSeq = workspaceSeqRef.current;
           void client
-            .getRun(ev.runId)
-            .then((detail) => {
-              if (active && activeRunIdRef.current === ev.runId) {
-                setActiveRun(detail);
-              }
+            .getAutopilotStatus()
+            .then((ap) => {
+              if (active && wsSeq === workspaceSeqRef.current) setAutopilot(ap);
             })
             .catch(() => {});
         }
-      } else if (ev.type === 'finding_updated') {
-        if (ev.runId === activeRunIdRef.current) {
-          void client
-            .getRun(ev.runId)
-            .then((detail) => {
-              if (active && activeRunIdRef.current === ev.runId) {
-                setActiveRun(detail);
-              }
-            })
-            .catch(() => {});
+      },
+      {
+        onDisconnect: () => {
+          if (!active) return;
+          wasDisconnected = true;
+          setLiveConnected(false);
+        },
+        onUnauthorized: () => {
+          if (!active) return;
+          if (activeProfileIdRef.current === subscribedHostId) {
+            handleUnauthorizedProfile(subscribedHostId);
+          }
         }
-      } else if (ev.type === 'autopilot_updated') {
-        void client
-          .getAutopilotStatus()
-          .then((ap) => {
-            if (active) setAutopilot(ap);
-          })
-          .catch(() => {});
       }
-    });
+    );
 
     return () => {
       active = false;
+      if (syncDebounceTimer !== null) {
+        window.clearTimeout(syncDebounceTimer);
+        syncDebounceTimer = null;
+      }
       setLiveConnected(false);
       unsub();
     };
-  }, [client, forcePairingView]);
+  }, [
+    client,
+    forcePairingView,
+    loadWorkspace,
+    handleUnauthorizedProfile,
+    handleMissingActiveRun,
+    syncRunDetailIntoList
+  ]);
 
   // Load full run details whenever activeRunId changes
   useEffect(() => {
-    if (!client || !activeRunId || forcePairingView) return;
+    if (!activeRunId) {
+      setActiveRun(null);
+      setWalkthrough(null);
+      setArchify(null);
+      setDiffTarget(null);
+      setTriageModuleFilter(null);
+      return;
+    }
+    if (!client || forcePairingView) return;
     let cancelled = false;
+    const reqSeq = ++runDetailSeqRef.current;
+    const wsSeq = workspaceSeqRef.current;
+    // Clear previous run immediately so UI never flashes stale findings/title
+    setActiveRun((cur) => (cur?.id === activeRunId ? cur : null));
     setWalkthrough(null);
     setArchify(null);
     setDiffTarget(null);
@@ -279,13 +462,24 @@ export const App: React.FC = () => {
     void client
       .getRun(activeRunId)
       .then((detail) => {
-        if (!cancelled) setActiveRun(detail);
+        if (!cancelled && reqSeq === runDetailSeqRef.current && wsSeq === workspaceSeqRef.current) {
+          setActiveRun(detail);
+          syncRunDetailIntoList(detail);
+        }
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (cancelled || reqSeq !== runDetailSeqRef.current || wsSeq !== workspaceSeqRef.current) {
+          return;
+        }
+        const status = (err as { status?: number })?.status;
+        if (status === 404) {
+          handleMissingActiveRun(activeRunId);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [client, activeRunId, forcePairingView]);
+  }, [client, activeRunId, forcePairingView, syncRunDetailIntoList, handleMissingActiveRun]);
 
   // Lazy-load Walkthrough 60s when tab opened
   useEffect(() => {
@@ -331,27 +525,28 @@ export const App: React.FC = () => {
 
   const handlePaired = (profile: CompanionHostProfile) => {
     triggerHaptic('success');
+    const cleanProfile: CompanionHostProfile = { ...profile, revoked: false };
     setProfiles((prev) => {
-      const next = [profile, ...prev.filter((p) => p.hostUrl !== profile.hostUrl)];
+      const next = [cleanProfile, ...prev.filter((p) => p.hostUrl !== cleanProfile.hostUrl)];
       saveHostProfiles(next);
       return next;
     });
-    setActiveProfileId(profile.id);
-    saveActiveHostId(profile.id);
+    setPendingQrPayload(null);
+    resetHostWorkspaceState();
+    setActiveProfileId(cleanProfile.id);
+    saveActiveHostId(cleanProfile.id);
     setForcePairingView(false);
-    setActiveRunId(null);
-    setActiveRun(null);
-    notify('success', `Đã kết nối với ${profile.hostName}!`);
+    notify('success', `Đã kết nối với ${cleanProfile.hostName}!`);
   };
 
   const handleSelectProfile = (profile: CompanionHostProfile) => {
     triggerHaptic('selection');
+    setPendingQrPayload(null);
+    resetHostWorkspaceState();
     setActiveProfileId(profile.id);
     saveActiveHostId(profile.id);
     setForcePairingView(false);
     setSettingsOpen(false);
-    setActiveRunId(null);
-    setActiveRun(null);
   };
 
   const handleRemoveProfile = (id: string) => {
@@ -361,6 +556,7 @@ export const App: React.FC = () => {
       return next;
     });
     if (activeProfileId === id) {
+      resetHostWorkspaceState();
       setActiveProfileId(null);
       saveActiveHostId(null);
     }
@@ -393,25 +589,73 @@ export const App: React.FC = () => {
     patch: { decision?: FindingDecision; editedMessage?: string; falsePositiveReason?: string }
   ) => {
     if (!client || !activeRun) return;
-    const updated = await client.updateFinding(activeRun.id, findingId, patch);
-    setActiveRun((prev) =>
-      prev
-        ? {
-            ...prev,
-            findings: prev.findings.map((f) => (f.id === findingId ? { ...f, ...updated } : f))
-          }
-        : prev
-    );
+    const targetRunId = activeRun.id;
+    inFlightMutationsRef.current += 1;
+    mutationSeqRef.current += 1;
+    try {
+      const updated = await client.updateFinding(targetRunId, findingId, patch);
+      mutationSeqRef.current += 1;
+      setActiveRun((prev) =>
+        prev && prev.id === targetRunId
+          ? {
+              ...prev,
+              findings: prev.findings.map((f) => (f.id === findingId ? { ...f, ...updated } : f))
+            }
+          : prev
+      );
+    } finally {
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+    }
   };
 
   const handleBatchUpdated = useCallback((findings: Finding[], summary: ReviewRunSummary) => {
+    mutationSeqRef.current += 1;
+    const currentId = activeRunIdRef.current;
     setActiveRun((prev) => (prev ? { ...prev, findings, summary } : prev));
+    if (currentId) {
+      setRuns((prev) => prev.map((r) => (r.id === currentId ? { ...r, summary } : r)));
+    }
   }, []);
 
   const handleFindingCreated = useCallback((finding: Finding, summary: ReviewRunSummary) => {
+    mutationSeqRef.current += 1;
+    const currentId = activeRunIdRef.current;
     setActiveRun((prev) =>
       prev ? { ...prev, findings: [finding, ...prev.findings], summary } : prev
     );
+    if (currentId) {
+      setRuns((prev) => prev.map((r) => (r.id === currentId ? { ...r, summary } : r)));
+    }
+  }, []);
+
+  const handleCrossExamRunUpdated = useCallback((updatedRun: ReviewRun) => {
+    setActiveRun((prev) => {
+      if (!prev || prev.id !== updatedRun.id) return prev;
+      // Merge Cross-Exam report/metadata safely without overwriting newer local triage decisions or manual findings
+      const prevById = new Map(prev.findings.map((f) => [f.id, f]));
+      const mergedFindings = updatedRun.findings.map((uf) => {
+        const existing = prevById.get(uf.id);
+        if (!existing) return uf;
+        const keepDecision = existing.decision !== 'pending' && existing.decision !== uf.decision;
+        const keepEdited =
+          Boolean(existing.editedMessage) && existing.editedMessage !== uf.editedMessage;
+        if (keepDecision || keepEdited) {
+          return {
+            ...uf,
+            decision: keepDecision ? existing.decision : uf.decision,
+            editedMessage: keepEdited ? existing.editedMessage : uf.editedMessage
+          };
+        }
+        return uf;
+      });
+      const updatedIds = new Set(updatedRun.findings.map((f) => f.id));
+      const extraLocalFindings = prev.findings.filter((f) => !updatedIds.has(f.id));
+      return {
+        ...updatedRun,
+        findings: [...extraLocalFindings, ...mergedFindings],
+        summary: prev.summary
+      };
+    });
   }, []);
 
   const handleOpenFileInDiff = useCallback(
@@ -477,9 +721,16 @@ export const App: React.FC = () => {
 
   const showPairing = !activeProfile || forcePairingView;
 
-  const changedFileCount = activeRun
-    ? activeRun.units.reduce((sum, u) => sum + u.files.length, 0)
-    : undefined;
+  const changedFileCount = useMemo(() => {
+    if (!activeRun) return undefined;
+    const seen = new Set<string>();
+    for (const u of activeRun.units) {
+      for (const f of u.files) {
+        seen.add(f.path.replace(/\\/g, '/').replace(/^\.\//, ''));
+      }
+    }
+    return seen.size;
+  }, [activeRun]);
 
   const navItems: Array<{ id: CompanionTab; label: string; icon: React.ReactNode; badge?: number }> =
     [
@@ -526,9 +777,10 @@ export const App: React.FC = () => {
           >
             <PairingView
               profiles={profiles}
-              initialHostUrl={initialQrPayload?.hostUrl}
-              initialNonce={initialQrPayload?.nonce}
-              initialCode={initialQrPayload?.code}
+              initialHostUrl={pendingQrPayload?.hostUrl}
+              initialNonce={pendingQrPayload?.nonce}
+              initialCode={pendingQrPayload?.code}
+              onConsumeInitialQr={() => setPendingQrPayload(null)}
               onPaired={handlePaired}
               onSelectProfile={handleSelectProfile}
               onRemoveProfile={handleRemoveProfile}
@@ -781,9 +1033,28 @@ export const App: React.FC = () => {
                       bundle={walkthrough}
                       loading={loadingWalkthrough}
                       client={client}
+                      permissionMode={activeProfile.permissionMode}
+                      progress={
+                        activeRun
+                          ? walkthroughProgressByRun[activeRun.id] ?? {
+                              subView: 'story',
+                              chapterIndex: 0,
+                              checkedQa: {}
+                            }
+                          : undefined
+                      }
+                      onProgressChange={
+                        activeRun
+                          ? (next) =>
+                              setWalkthroughProgressByRun((prev) => ({
+                                ...prev,
+                                [activeRun.id]: next
+                              }))
+                          : undefined
+                      }
                       onJumpToTriage={() => setActiveTab('triage')}
                       onOpenFileInDiff={handleOpenFileInDiff}
-                      onRunUpdated={(updatedRun) => setActiveRun(updatedRun)}
+                      onRunUpdated={handleCrossExamRunUpdated}
                       onNotify={notify}
                     />
                   )}
@@ -794,6 +1065,7 @@ export const App: React.FC = () => {
                       client={client}
                       initialFilePath={diffTarget?.filePath ?? null}
                       initialLine={diffTarget?.line ?? null}
+                      onConsumeDiffTarget={() => setDiffTarget(null)}
                       onFindingCreated={handleFindingCreated}
                       onNotify={notify}
                     />
@@ -819,6 +1091,7 @@ export const App: React.FC = () => {
                       loading={loadingArchify}
                       onFilterTriageByNode={handleFilterTriageByNode}
                       onOpenFileInDiff={(filePath) => handleOpenFileInDiff(filePath)}
+                      onNotify={notify}
                     />
                   )}
                 </motion.div>
@@ -844,12 +1117,13 @@ export const App: React.FC = () => {
               liveConnected={liveConnected}
               onSelectProfile={handleSelectProfile}
               onOpenPairing={() => {
+                setPendingQrPayload(null);
                 setSettingsOpen(false);
                 setForcePairingView(true);
               }}
             />
 
-            {/* Floating Spring Toast */}
+            {/* Floating Spring Toast (above all bottom sheets) */}
             <AnimatePresence>
               {toast && (
                 <motion.div
@@ -858,7 +1132,7 @@ export const App: React.FC = () => {
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: 14, scale: 0.94 }}
                   transition={SPRING_BOUNCY}
-                  className="pointer-events-none fixed inset-x-4 bottom-24 z-50 flex justify-center md:bottom-6"
+                  className="pointer-events-none fixed inset-x-4 bottom-24 z-[70] flex justify-center md:bottom-6"
                 >
                   <div
                     className={`rounded-xl px-4 py-2.5 text-xs font-semibold shadow-xl ${

@@ -186,12 +186,130 @@ function mapGhPrToSummary(raw: GhPrRaw): PrSummary {
   };
 }
 
+function isLocalRemotePath(trimmed: string): boolean {
+  return (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../') ||
+    trimmed.startsWith('~/') ||
+    trimmed.startsWith('~\\') ||
+    trimmed.startsWith('\\\\') ||
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    /^file:\/\//i.test(trimmed)
+  );
+}
+
+function getConfiguredGitHubHosts(): Set<string> {
+  const hosts = new Set<string>(['github.com', 'www.github.com', 'ssh.github.com']);
+  for (const envHost of [process.env.GH_HOST, process.env.GITHUB_HOST]) {
+    const clean = envHost
+      ?.trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/\/.*$/, '')
+      .replace(/:\d+$/, '');
+    if (clean) hosts.add(clean);
+  }
+  return hosts;
+}
+
+function isAllowedGitHubHost(hostname: string, allowSshAlias: boolean): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  const allowed = getConfiguredGitHubHosts();
+  if (allowed.has(host)) return true;
+  if (host.endsWith('.ghe.com') && host.length > '.ghe.com'.length) return true;
+  if (allowSshAlias && !host.includes('.') && /^github[-_][a-z0-9_-]+$/i.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+function extractStrictOwnerRepo(rawRepoPath: string): string | undefined {
+  const cleaned = rawRepoPath
+    .trim()
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '');
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length !== 2) return undefined;
+  const [owner, repo] = parts;
+  if (
+    owner === '.' ||
+    owner === '..' ||
+    repo === '.' ||
+    repo === '..' ||
+    !/^[A-Za-z0-9._-]+$/.test(owner) ||
+    !/^[A-Za-z0-9._-]+$/.test(repo)
+  ) {
+    return undefined;
+  }
+  return `${owner}/${repo}`;
+}
+
+export function parseGitHubSlugFromRemote(remoteUrl: string): string | undefined {
+  const trimmed = remoteUrl.trim().replace(/\/+$/, '');
+  if (!trimmed || isLocalRemotePath(trimmed)) return undefined;
+
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        parsed.protocol !== 'https:' &&
+        parsed.protocol !== 'http:' &&
+        parsed.protocol !== 'ssh:' &&
+        parsed.protocol !== 'git:'
+      ) {
+        return undefined;
+      }
+      if (!isAllowedGitHubHost(parsed.hostname, parsed.protocol === 'ssh:')) {
+        return undefined;
+      }
+      return extractStrictOwnerRepo(parsed.pathname);
+    } catch {
+      return undefined;
+    }
+  }
+
+  // SCP-style SSH remote: [user@]host:owner/repo(.git)?
+  const scpMatch = trimmed.match(/^(?:[^@/\s]+@)?([A-Za-z0-9._-]+):(.+)$/);
+  if (!scpMatch) return undefined;
+  const [, host, repoPathPart] = scpMatch;
+  if (!isAllowedGitHubHost(host, true)) return undefined;
+  return extractStrictOwnerRepo(repoPathPart);
+}
+
 function parseRepoNameFromRemote(remoteUrl: string): string | undefined {
   const trimmed = remoteUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) return undefined;
-  // Matches git@github.com:owner/repo.git, https://github.com/owner/repo/, etc.
-  const sshMatch = trimmed.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?$/);
+  if (!trimmed || isLocalRemotePath(trimmed)) return undefined;
+  const ghSlug = parseGitHubSlugFromRemote(trimmed);
+  if (ghSlug) return ghSlug;
+  // Non-GitHub remote URL display name (never treated as a GitHub slug)
+  const sshMatch = trimmed.match(/[:/]([^/:@]+\/[^/:]+?)(?:\.git)?$/);
   if (sshMatch?.[1]) return sshMatch[1];
+  return undefined;
+}
+
+async function findGitHubRemoteSlug(
+  repoPath: string,
+  originRemoteUrl?: string,
+): Promise<string | undefined> {
+  if (originRemoteUrl !== undefined) {
+    const fromOrigin = parseGitHubSlugFromRemote(originRemoteUrl);
+    if (fromOrigin) return fromOrigin;
+  }
+  const remotesRes = await safeExec('git', ['remote', '-v'], {
+    cwd: repoPath,
+    timeoutMs: 4_000,
+  });
+  if (!remotesRes.ok || !remotesRes.stdout.trim()) return undefined;
+  for (const line of remotesRes.stdout.split(/\r?\n/)) {
+    const match = line.match(/^\S+\s+(\S+)(?:\s+\((fetch|push)\))?$/);
+    if (!match?.[1]) continue;
+    const slug = parseGitHubSlugFromRemote(match[1]);
+    if (slug) return slug;
+  }
   return undefined;
 }
 
@@ -323,7 +441,7 @@ export async function getWorkingTreeStatus(repoPath: string): Promise<WorkingTre
       if (x === '!' && y === '!') continue;
 
       const filePath = normalizePorcelainPath(line.slice(3));
-      if (!filePath) continue;
+      if (!filePath || isExcludedUntrackedPath(filePath)) continue;
 
       if (x === '?' && y === '?') {
         untrackedFiles++;
@@ -355,7 +473,10 @@ export async function getWorkingTreeStatus(repoPath: string): Promise<WorkingTre
   }
 }
 
-export async function getRepoInfo(repoPath: string): Promise<{
+export async function getRepoInfo(
+  repoPath: string,
+  opts?: { localOnly?: boolean },
+): Promise<{
   repoName: string;
   currentBranch: string;
   prs: PrSummary[];
@@ -393,32 +514,38 @@ export async function getRepoInfo(repoPath: string): Promise<{
   const prs: PrSummary[] = [];
   const ghHeadBranches = new Set<string>();
 
-  // Fetch GitHub PRs gracefully if gh is available and remote is configured
-  const ghRes = await safeExec(
-    'gh',
-    [
-      'pr',
-      'list',
-      '--json',
-      'number,title,author,baseRefName,headRefName,url,state,additions,deletions,changedFiles,updatedAt,labels',
-      '--limit',
-      '30',
-    ],
-    { cwd: repoPath, timeoutMs: 12_000 },
-  );
+  // Fetch GitHub PRs ONLY when not localOnly and the repo has a valid GitHub remote
+  // (never spam `gh pr list` on local watch updates or non-GitHub remotes)
+  const githubRemoteSlug = opts?.localOnly
+    ? null
+    : await findGitHubRemoteSlug(repoPath, remoteUrl ?? '');
+  if (githubRemoteSlug) {
+    const ghRes = await safeExec(
+      'gh',
+      [
+        'pr',
+        'list',
+        '--json',
+        'number,title,author,baseRefName,headRefName,url,state,additions,deletions,changedFiles,updatedAt,labels',
+        '--limit',
+        '30',
+      ],
+      { cwd: repoPath, timeoutMs: 12_000 },
+    );
 
-  if (ghRes.ok && ghRes.stdout.trim()) {
-    try {
-      const parsed = JSON.parse(ghRes.stdout) as GhPrRaw[];
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          const summary = mapGhPrToSummary(item);
-          prs.push(summary);
-          ghHeadBranches.add(summary.headRef);
+    if (ghRes.ok && ghRes.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(ghRes.stdout) as GhPrRaw[];
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            const summary = mapGhPrToSummary(item);
+            prs.push(summary);
+            ghHeadBranches.add(summary.headRef);
+          }
         }
+      } catch {
+        // Ignore malformed JSON gracefully
       }
-    } catch {
-      // Ignore malformed JSON gracefully
     }
   }
 
@@ -440,9 +567,19 @@ export async function getRepoInfo(repoPath: string): Promise<{
           const idx = cursor++;
           const branch = localFeatureBranches[idx];
           const [statRes, meta] = await Promise.all([
-            safeExec('git', ['diff', '--shortstat', `${defaultBranch}...${branch}`], {
-              cwd: repoPath,
-            }),
+            safeExec(
+              'git',
+              [
+                '-c',
+                'diff.mnemonicPrefix=false',
+                'diff',
+                '--no-color',
+                '--no-ext-diff',
+                '--shortstat',
+                `${defaultBranch}...${branch}`,
+              ],
+              { cwd: repoPath },
+            ),
             getCommitMeta(repoPath, branch),
           ]);
           const stats = statRes.ok
@@ -550,8 +687,10 @@ export async function fetchPrDiff(
       }
     }
 
+    const cleanRawDiff = stripExcludedDiffSections(diffRes.stdout);
+
     if (!pr) {
-      const stats = countDiffStatsFromRaw(diffRes.stdout);
+      const stats = countDiffStatsFromRaw(cleanRawDiff);
       pr = {
         id: `pr-${opts.prNumber}`,
         source: 'github-pr',
@@ -568,7 +707,7 @@ export async function fetchPrDiff(
       };
     }
 
-    return { pr, rawDiff: diffRes.stdout, ...(headCommitSha ? { headCommitSha } : {}) };
+    return { pr, rawDiff: cleanRawDiff, ...(headCommitSha ? { headCommitSha } : {}) };
   }
 
   // Validate caller-provided refs against git flag injection (e.g. `--output=...`, `--no-index`)
@@ -599,16 +738,45 @@ export async function fetchPrDiff(
   let useCommitRange = false;
 
   if (!baseRef) {
-    if (
+    let isDefaultBranchCommit =
       headRef === defaultBranch ||
-      (headRef === 'HEAD' && (currentBranch === 'main' || currentBranch === 'master'))
-    ) {
-      // On main/master: diff HEAD~1..HEAD if HEAD~1 exists
-      const prevCheck = await safeExec('git', ['rev-parse', '--verify', 'HEAD~1'], {
+      (headRef === 'HEAD' && (currentBranch === 'main' || currentBranch === 'master'));
+
+    // Autopilot commit scan on `main`: when headRef is a commit SHA matching defaultBranch (or already on defaultBranch)
+    // with no baseRef, diff `${headRef}~1..${headRef}` instead of `main...${headRef}` (which is always empty!).
+    if (!isDefaultBranchCommit && /^[0-9a-f]{7,40}$/i.test(headRef)) {
+      const [headShaRes, defaultShaRes] = await Promise.all([
+        safeExec('git', ['rev-parse', '--verify', `${headRef}^{commit}`], { cwd: repoPath }),
+        safeExec('git', ['rev-parse', '--verify', `${defaultBranch}^{commit}`], { cwd: repoPath }),
+      ]);
+      if (headShaRes.ok && defaultShaRes.ok) {
+        const resolvedHead = headShaRes.stdout.trim();
+        const resolvedDefault = defaultShaRes.stdout.trim();
+        if (resolvedHead && resolvedDefault) {
+          if (resolvedHead === resolvedDefault) {
+            isDefaultBranchCommit = true;
+          } else {
+            const isAnc = await safeExec(
+              'git',
+              ['merge-base', '--is-ancestor', resolvedHead, resolvedDefault],
+              { cwd: repoPath },
+            );
+            if (isAnc.ok) {
+              isDefaultBranchCommit = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (isDefaultBranchCommit) {
+      // On main/master (or a commit SHA on defaultBranch): diff `${headRef}~1..${headRef}` if parent exists
+      const parentRef = `${headRef}~1`;
+      const prevCheck = await safeExec('git', ['rev-parse', '--verify', `${parentRef}^{commit}`], {
         cwd: repoPath,
       });
       if (prevCheck.ok) {
-        baseRef = 'HEAD~1';
+        baseRef = parentRef;
         useCommitRange = true;
       } else {
         // Initial commit: diff against git's empty tree
@@ -620,21 +788,31 @@ export async function fetchPrDiff(
     }
   }
 
-  // Try three-dot merge-base diff first for branches, fall back to two-dot diff (always with `--`)
+  // Try three-dot merge-base diff first for branches, fall back to two-dot diff (always with `--no-color`,
+  // `--no-ext-diff`, `-c diff.mnemonicPrefix=false`, `-c core.quotepath=false`, and `--`)
+  const commonDiffPrefix = [
+    '-c',
+    'core.quotepath=false',
+    '-c',
+    'diff.mnemonicPrefix=false',
+    'diff',
+    '--no-color',
+    '--no-ext-diff',
+  ];
   let diffRes = useCommitRange
-    ? await safeExec('git', ['diff', `${baseRef}..${headRef}`, '--'], {
+    ? await safeExec('git', [...commonDiffPrefix, `${baseRef}..${headRef}`, '--'], {
         cwd: repoPath,
         timeoutMs: 30_000,
         maxBuffer: DIFF_MAX_BUFFER,
       })
-    : await safeExec('git', ['diff', `${baseRef}...${headRef}`, '--'], {
+    : await safeExec('git', [...commonDiffPrefix, `${baseRef}...${headRef}`, '--'], {
         cwd: repoPath,
         timeoutMs: 30_000,
         maxBuffer: DIFF_MAX_BUFFER,
       });
 
   if (!diffRes.ok) {
-    diffRes = await safeExec('git', ['diff', baseRef, headRef, '--'], {
+    diffRes = await safeExec('git', [...commonDiffPrefix, baseRef, headRef, '--'], {
       cwd: repoPath,
       timeoutMs: 30_000,
       maxBuffer: DIFF_MAX_BUFFER,
@@ -647,7 +825,7 @@ export async function fetchPrDiff(
     );
   }
 
-  const rawDiff = diffRes.stdout;
+  const rawDiff = stripExcludedDiffSections(diffRes.stdout);
   const stats = countDiffStatsFromRaw(rawDiff);
   const meta = await getCommitMeta(repoPath, headRef);
   const isLocalBranch = !useCommitRange && headRef !== 'HEAD' && branches.includes(headRef);
@@ -671,15 +849,83 @@ export async function fetchPrDiff(
 }
 
 function isExcludedUntrackedPath(relPath: string): boolean {
-  const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
   return (
+    normalized === '.review-rules' ||
+    normalized.startsWith('.review-rules/') ||
+    normalized.includes('/.review-rules/') ||
+    normalized.endsWith('/.review-rules') ||
+    normalized === 'node_modules' ||
     normalized.startsWith('node_modules/') ||
     normalized.includes('/node_modules/') ||
+    normalized.endsWith('/node_modules') ||
+    normalized === 'dist' ||
     normalized.startsWith('dist/') ||
     normalized.includes('/dist/') ||
+    normalized.endsWith('/dist') ||
+    normalized === '.angular' ||
     normalized.startsWith('.angular/') ||
-    normalized.includes('/.angular/')
+    normalized.includes('/.angular/') ||
+    normalized.endsWith('/.angular')
   );
+}
+
+function parseDiffGitHeaderPaths(line: string): { aPath: string; bPath: string } {
+  const clean = line.replace(/\r$/, '');
+  const quotedBoth = clean.match(/^diff --git "a\/((?:[^"\\]|\\.)+)" "b\/((?:[^"\\]|\\.)+)"$/);
+  if (quotedBoth) {
+    return {
+      aPath: stripGitQuotes(`"${quotedBoth[1]}"`),
+      bPath: stripGitQuotes(`"${quotedBoth[2]}"`),
+    };
+  }
+  const quotedA = clean.match(/^diff --git "a\/((?:[^"\\]|\\.)+)" b\/(.+)$/);
+  if (quotedA) {
+    return {
+      aPath: stripGitQuotes(`"${quotedA[1]}"`),
+      bPath: stripGitQuotes(quotedA[2]),
+    };
+  }
+  const quotedB = clean.match(/^diff --git a\/(.+?) "b\/((?:[^"\\]|\\.)+)"$/);
+  if (quotedB) {
+    return {
+      aPath: stripGitQuotes(quotedB[1]),
+      bPath: stripGitQuotes(`"${quotedB[2]}"`),
+    };
+  }
+  const standard = clean.match(/^diff --git a\/(.+?) b\/(.+)$/);
+  if (standard) {
+    return {
+      aPath: stripGitQuotes(standard[1]),
+      bPath: stripGitQuotes(standard[2]),
+    };
+  }
+  return { aPath: '', bPath: '' };
+}
+
+export function stripExcludedDiffSections(rawDiff: string): string {
+  if (
+    !rawDiff ||
+    (!rawDiff.includes('.review-rules') &&
+      !rawDiff.includes('node_modules') &&
+      !rawDiff.includes('dist') &&
+      !rawDiff.includes('.angular'))
+  ) {
+    return rawDiff;
+  }
+  const lines = rawDiff.split('\n');
+  const out: string[] = [];
+  let skipSection = false;
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      const { aPath, bPath } = parseDiffGitHeaderPaths(line);
+      skipSection = isExcludedUntrackedPath(aPath) || isExcludedUntrackedPath(bPath);
+    }
+    if (!skipSection) {
+      out.push(line);
+    }
+  }
+  return out.join('\n');
 }
 
 function isBinaryBuffer(buf: Buffer): boolean {
@@ -810,55 +1056,65 @@ export async function fetchWorkingTreeDiff(
     maxBuffer: DIFF_MAX_BUFFER,
   };
 
+  const wtDiffBase = [
+    '-c',
+    'core.quotepath=false',
+    '-c',
+    'diff.mnemonicPrefix=false',
+    'diff',
+  ];
+
   if (mode === 'staged') {
     const stagedRes = await safeExec(
       'git',
-      ['-c', 'core.quotepath=false', 'diff', '--cached', '--unified=3', '--no-color'],
+      [...wtDiffBase, '--cached', '--unified=3', '--no-color', '--no-ext-diff'],
       diffExecOpts,
     );
-    diffText = stagedRes.ok ? stagedRes.stdout : '';
+    diffText = stripExcludedDiffSections(stagedRes.ok ? stagedRes.stdout : '');
   } else if (mode === 'unstaged') {
     const [unstagedRes, untrackedDiff] = await Promise.all([
       safeExec(
         'git',
-        ['-c', 'core.quotepath=false', 'diff', '--unified=3', '--no-color'],
+        [...wtDiffBase, '--unified=3', '--no-color', '--no-ext-diff'],
         diffExecOpts,
       ),
       synthesizeUntrackedDiffs(repoPath),
     ]);
-    diffText = joinDiffChunks([unstagedRes.ok ? unstagedRes.stdout : '', untrackedDiff]);
+    diffText = stripExcludedDiffSections(
+      joinDiffChunks([unstagedRes.ok ? unstagedRes.stdout : '', untrackedDiff]),
+    );
   } else {
     const [headDiffRes, untrackedDiff] = await Promise.all([
       safeExec(
         'git',
-        ['-c', 'core.quotepath=false', 'diff', 'HEAD', '--unified=3', '--no-color'],
+        [...wtDiffBase, 'HEAD', '--unified=3', '--no-color', '--no-ext-diff'],
         diffExecOpts,
       ),
       synthesizeUntrackedDiffs(repoPath),
     ]);
 
     if (headDiffRes.ok) {
-      diffText = joinDiffChunks([headDiffRes.stdout, untrackedDiff]);
+      diffText = stripExcludedDiffSections(joinDiffChunks([headDiffRes.stdout, untrackedDiff]));
     } else {
       // Unborn HEAD (no commits yet): diff directly against git's empty tree so AM files
       // (staged + further edited) are emitted ONCE instead of duplicated across cached+unstaged.
       const emptyTreeRes = await safeExec(
         'git',
-        ['-c', 'core.quotepath=false', 'diff', EMPTY_TREE_SHA, '--unified=3', '--no-color', '--'],
+        [...wtDiffBase, EMPTY_TREE_SHA, '--unified=3', '--no-color', '--no-ext-diff', '--'],
         diffExecOpts,
       );
       if (emptyTreeRes.ok) {
-        diffText = joinDiffChunks([emptyTreeRes.stdout, untrackedDiff]);
+        diffText = stripExcludedDiffSections(joinDiffChunks([emptyTreeRes.stdout, untrackedDiff]));
       } else {
         const [cachedRes, unstagedRes] = await Promise.all([
           safeExec(
             'git',
-            ['-c', 'core.quotepath=false', 'diff', '--cached', '--unified=3', '--no-color', '--'],
+            [...wtDiffBase, '--cached', '--unified=3', '--no-color', '--no-ext-diff', '--'],
             diffExecOpts,
           ),
           safeExec(
             'git',
-            ['-c', 'core.quotepath=false', 'diff', '--unified=3', '--no-color', '--'],
+            [...wtDiffBase, '--unified=3', '--no-color', '--no-ext-diff', '--'],
             diffExecOpts,
           ),
         ]);
@@ -888,7 +1144,7 @@ export async function fetchWorkingTreeDiff(
           }
         }
         flushSection();
-        diffText = joinDiffChunks(dedupedSections);
+        diffText = stripExcludedDiffSections(joinDiffChunks(dedupedSections));
       }
     }
   }
@@ -920,6 +1176,16 @@ export async function fetchWorkingTreeDiff(
 }
 
 async function resolveOwnerRepo(repoPath: string): Promise<string> {
+  const remoteRes = await safeExec('git', ['config', '--get', 'remote.origin.url'], {
+    cwd: repoPath,
+  });
+  const originUrl = remoteRes.ok ? remoteRes.stdout.trim() : '';
+  const githubSlug = await findGitHubRemoteSlug(repoPath, originUrl);
+  if (!githubSlug) {
+    throw new Error(
+      'Could not determine GitHub owner/repo: repository does not have a valid GitHub remote.',
+    );
+  }
   const ghView = await safeExec(
     'gh',
     ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'],
@@ -928,12 +1194,7 @@ async function resolveOwnerRepo(repoPath: string): Promise<string> {
   if (ghView.ok && ghView.stdout.trim().includes('/')) {
     return ghView.stdout.trim();
   }
-  const remoteRes = await safeExec('git', ['config', '--get', 'remote.origin.url'], {
-    cwd: repoPath,
-  });
-  const parsed = remoteRes.ok ? parseRepoNameFromRemote(remoteRes.stdout) : undefined;
-  if (parsed) return parsed;
-  throw new Error('Could not determine GitHub owner/repo from git remote or gh CLI.');
+  return githubSlug;
 }
 
 function runGhApiWithStdin(
@@ -1056,7 +1317,18 @@ export async function getChangedFilesBetween(
   }
   const res = await safeExec(
     'git',
-    ['-c', 'core.quotepath=false', 'diff', '--name-only', `${safeFrom}..${safeTo}`, '--'],
+    [
+      '-c',
+      'core.quotepath=false',
+      '-c',
+      'diff.mnemonicPrefix=false',
+      'diff',
+      '--no-color',
+      '--no-ext-diff',
+      '--name-only',
+      `${safeFrom}..${safeTo}`,
+      '--',
+    ],
     {
       cwd: repoPath,
       timeoutMs: 10_000,
@@ -1094,11 +1366,16 @@ interface GhGraphqlThreadsResponse {
     repository?: {
       pullRequest?: {
         reviewThreads?: {
+          pageInfo?: {
+            hasNextPage?: boolean | null;
+            endCursor?: string | null;
+          } | null;
           nodes?: Array<GhGraphqlReviewThreadNode | null> | null;
         } | null;
       } | null;
     } | null;
   } | null;
+  errors?: Array<{ message?: string }> | null;
 }
 
 interface GhRestPrComment {
@@ -1115,10 +1392,14 @@ interface GhRestPrComment {
 }
 
 const PR_REVIEW_THREADS_GRAPHQL = `
-query($owner: String!, $name: String!, $pr: Int!) {
+query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {
-      reviewThreads(first: 100) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
         nodes {
           id
           isResolved
@@ -1142,28 +1423,41 @@ query($owner: String!, $name: String!, $pr: Int!) {
 }
 `.trim();
 
-export async function fetchGitHubPrComments(
+export async function fetchGitHubPrCommentsWithStatus(
   repoPath: string,
   prNumber: number,
-): Promise<GitHubReviewComment[]> {
-  if (!Number.isFinite(prNumber) || prNumber <= 0) return [];
+): Promise<{ comments: GitHubReviewComment[]; synced: boolean; error?: string }> {
+  if (!Number.isFinite(prNumber) || prNumber <= 0) {
+    return { comments: [], synced: false, error: 'Invalid PR number' };
+  }
 
   let ownerRepo: string;
   try {
     ownerRepo = await resolveOwnerRepo(repoPath);
-  } catch {
-    return [];
+  } catch (err: unknown) {
+    return {
+      comments: [],
+      synced: false,
+      error: err instanceof Error ? err.message : 'Could not resolve GitHub owner/repo',
+    };
   }
 
   const slashIdx = ownerRepo.indexOf('/');
-  if (slashIdx <= 0) return [];
+  if (slashIdx <= 0) {
+    return { comments: [], synced: false, error: `Invalid owner/repo: ${ownerRepo}` };
+  }
   const owner = ownerRepo.slice(0, slashIdx);
   const name = ownerRepo.slice(slashIdx + 1);
 
-  // Primary: GraphQL reviewThreads (preserves isResolved, isOutdated, threadId & nested replies)
-  const gqlRes = await safeExec(
-    'gh',
-    [
+  // Primary: GraphQL reviewThreads with cursor pagination (preserves isResolved, isOutdated, threadId & nested replies)
+  const MAX_GQL_PAGES = 5;
+  let gqlError: string | undefined;
+  let cursor: string | null = null;
+  const gqlMapped: GitHubReviewComment[] = [];
+  let gqlSucceeded = false;
+
+  for (let page = 0; page < MAX_GQL_PAGES; page++) {
+    const args = [
       'api',
       'graphql',
       '-f',
@@ -1174,55 +1468,81 @@ export async function fetchGitHubPrComments(
       `name=${name}`,
       '-F',
       `pr=${prNumber}`,
-    ],
-    { cwd: repoPath, timeoutMs: 12_000 },
-  );
+    ];
+    if (cursor) {
+      args.push('-f', `cursor=${cursor}`);
+    }
 
-  if (gqlRes.ok && gqlRes.stdout.trim()) {
+    const gqlRes = await safeExec('gh', args, { cwd: repoPath, timeoutMs: 12_000 });
+    if (!gqlRes.ok || !gqlRes.stdout.trim()) {
+      gqlError = gqlRes.stderr.trim() || gqlRes.stdout.trim() || 'gh api graphql failed';
+      gqlSucceeded = false;
+      break;
+    }
+
     try {
       const parsed = JSON.parse(gqlRes.stdout) as GhGraphqlThreadsResponse;
-      const threadNodes = parsed?.data?.repository?.pullRequest?.reviewThreads?.nodes;
-      if (Array.isArray(threadNodes)) {
-        const mapped: GitHubReviewComment[] = [];
-        for (const thread of threadNodes) {
-          if (!thread) continue;
-          const comments = (thread.comments?.nodes ?? []).filter(
-            (c): c is GhGraphqlReviewCommentNode => Boolean(c),
-          );
-          if (comments.length === 0) continue;
-
-          const root = comments[0];
-          const filePath = (thread.path ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
-          if (!filePath) continue;
-
-          const lineRaw = thread.line ?? thread.originalLine ?? 1;
-          const line = Number.isFinite(lineRaw) && Number(lineRaw) >= 1 ? Number(lineRaw) : 1;
-
-          const replies = comments.slice(1).map((c) => ({
-            author: c.author?.login ?? 'unknown',
-            body: c.body ?? '',
-            createdAt: c.createdAt ?? new Date().toISOString(),
-          }));
-
-          mapped.push({
-            id: String(root.databaseId ?? thread.id ?? `${filePath}:${line}`),
-            ...(thread.id ? { threadId: thread.id } : {}),
-            filePath,
-            line,
-            author: root.author?.login ?? 'unknown',
-            body: root.body ?? '',
-            createdAt: root.createdAt ?? new Date().toISOString(),
-            isResolved: Boolean(thread.isResolved),
-            isOutdated: Boolean(thread.isOutdated),
-            ...(root.url ? { url: root.url } : {}),
-            ...(replies.length > 0 ? { replies } : {}),
-          });
-        }
-        return mapped;
+      const reviewThreads = parsed?.data?.repository?.pullRequest?.reviewThreads;
+      const threadNodes = reviewThreads?.nodes;
+      if (!Array.isArray(threadNodes)) {
+        gqlError =
+          parsed?.errors?.map((e) => e.message).filter(Boolean).join('; ') ||
+          'GraphQL reviewThreads missing in response';
+        gqlSucceeded = false;
+        break;
       }
-    } catch {
-      // Fall through to REST fallback
+
+      for (const thread of threadNodes) {
+        if (!thread) continue;
+        const comments = (thread.comments?.nodes ?? []).filter(
+          (c): c is GhGraphqlReviewCommentNode => Boolean(c),
+        );
+        if (comments.length === 0) continue;
+
+        const root = comments[0];
+        const filePath = (thread.path ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+        if (!filePath) continue;
+
+        const lineRaw = thread.line ?? thread.originalLine ?? 1;
+        const line = Number.isFinite(lineRaw) && Number(lineRaw) >= 1 ? Number(lineRaw) : 1;
+
+        const replies = comments.slice(1).map((c) => ({
+          author: c.author?.login ?? 'unknown',
+          body: c.body ?? '',
+          createdAt: c.createdAt ?? new Date().toISOString(),
+        }));
+
+        gqlMapped.push({
+          id: String(root.databaseId ?? thread.id ?? `${filePath}:${line}`),
+          ...(thread.id ? { threadId: thread.id } : {}),
+          filePath,
+          line,
+          author: root.author?.login ?? 'unknown',
+          body: root.body ?? '',
+          createdAt: root.createdAt ?? new Date().toISOString(),
+          isResolved: Boolean(thread.isResolved),
+          isOutdated: Boolean(thread.isOutdated),
+          ...(root.url ? { url: root.url } : {}),
+          ...(replies.length > 0 ? { replies } : {}),
+        });
+      }
+
+      gqlSucceeded = true;
+      const pageInfo = reviewThreads?.pageInfo;
+      if (pageInfo?.hasNextPage && pageInfo?.endCursor) {
+        cursor = pageInfo.endCursor;
+      } else {
+        break;
+      }
+    } catch (err: unknown) {
+      gqlError = err instanceof Error ? err.message : 'Failed to parse GraphQL PR comments';
+      gqlSucceeded = false;
+      break;
     }
+  }
+
+  if (gqlSucceeded) {
+    return { comments: gqlMapped, synced: true };
   }
 
   // Fallback: REST pulls/{prNumber}/comments
@@ -1233,12 +1553,23 @@ export async function fetchGitHubPrComments(
   );
 
   if (!restRes.ok || !restRes.stdout.trim()) {
-    return [];
+    const restErr = restRes.stderr.trim() || restRes.stdout.trim() || 'gh api REST comments failed';
+    return {
+      comments: [],
+      synced: false,
+      error: gqlError ? `${gqlError}; REST fallback: ${restErr}` : restErr,
+    };
   }
 
   try {
     const rawComments = JSON.parse(restRes.stdout) as GhRestPrComment[];
-    if (!Array.isArray(rawComments)) return [];
+    if (!Array.isArray(rawComments)) {
+      return {
+        comments: [],
+        synced: false,
+        error: 'Unexpected non-array response from GitHub REST comments API',
+      };
+    }
 
     const roots = new Map<string, GitHubReviewComment>();
     const pendingReplies: GhRestPrComment[] = [];
@@ -1277,10 +1608,22 @@ export async function fetchGitHubPrComments(
       });
     }
 
-    return Array.from(roots.values());
-  } catch {
-    return [];
+    return { comments: Array.from(roots.values()), synced: true };
+  } catch (err: unknown) {
+    return {
+      comments: [],
+      synced: false,
+      error: err instanceof Error ? err.message : 'Failed to parse GitHub REST comments response',
+    };
   }
+}
+
+export async function fetchGitHubPrComments(
+  repoPath: string,
+  prNumber: number,
+): Promise<GitHubReviewComment[]> {
+  const res = await fetchGitHubPrCommentsWithStatus(repoPath, prNumber);
+  return res.comments;
 }
 
 function normalizeHeadlineWords(text: string): string[] {
@@ -1377,9 +1720,10 @@ interface GitHubReviewCommentPayload {
 }
 
 function formatGitHubSuggestionFence(replacement: string): string {
+  const normalized = replacement.replace(/\r\n/g, '\n').replace(/\n$/, '');
   // Use a backtick fence longer than any backtick run inside replacement
   let maxBackticks = 2;
-  const matches = replacement.match(/`+/g);
+  const matches = normalized.match(/`+/g);
   if (matches) {
     for (const m of matches) {
       if (m.length > maxBackticks) maxBackticks = m.length;
@@ -1387,20 +1731,57 @@ function formatGitHubSuggestionFence(replacement: string): string {
   }
   const fence = '`'.repeat(maxBackticks + 1);
   // Empty replacement deletes the line on GitHub when rendered as ```suggestion\n``` (no extra blank line)
-  if (replacement === '') {
+  if (normalized === '') {
     return `\n\n${fence}suggestion\n${fence}`;
   }
-  return `\n\n${fence}suggestion\n${replacement}\n${fence}`;
+  return `\n\n${fence}suggestion\n${normalized}\n${fence}`;
 }
 
-export function formatFindingForGitHubComment(finding: Finding): GitHubReviewCommentPayload {
+export function formatFindingForGitHubComment(
+  finding: Finding,
+  options?: { inline?: boolean },
+): GitHubReviewCommentPayload {
+  const isInline = options?.inline !== false;
   const text = finding.editedMessage?.trim() || finding.message;
   const suggestionBlock = finding.suggestion ? `\n\n**Suggestion:**\n${finding.suggestion}` : '';
-  const ghSuggestionBlock = finding.githubSuggestion
-    ? formatGitHubSuggestionFence(finding.githubSuggestion.replacement)
+  // GitHub PR Review API rejects ```suggestion blocks on deleted lines (side === 'LEFT') with HTTP 422
+  // and does NOT render ```suggestion blocks in top-level review summary bodies (`inline: false`).
+  const canAttachSuggestion = Boolean(finding.githubSuggestion) && finding.side === 'RIGHT';
+  const ghSuggestionBlock = canAttachSuggestion
+    ? isInline
+      ? formatGitHubSuggestionFence(finding.githubSuggestion!.replacement)
+      : `\n\n${convertSuggestionFencesToCodeBlocks(
+          formatGitHubSuggestionFence(finding.githubSuggestion!.replacement).trimStart(),
+          finding.filePath,
+        )}`
     : '';
 
-  const line = finding.githubSuggestion?.endLine ?? finding.line;
+  let startLine: number | undefined;
+  let line: number;
+
+  if (canAttachSuggestion && finding.githubSuggestion) {
+    line = finding.githubSuggestion.endLine ?? finding.line;
+    if (
+      finding.githubSuggestion.startLine &&
+      Number.isInteger(finding.githubSuggestion.startLine) &&
+      finding.githubSuggestion.startLine >= 1 &&
+      finding.githubSuggestion.startLine < line
+    ) {
+      startLine = finding.githubSuggestion.startLine;
+    }
+  } else if (
+    finding.endLine &&
+    Number.isInteger(finding.endLine) &&
+    finding.endLine > finding.line &&
+    finding.line >= 1
+  ) {
+    // Preserve multi-line range (start_line..line) even when there is no githubSuggestion
+    startLine = finding.line;
+    line = finding.endLine;
+  } else {
+    line = finding.line;
+  }
+
   const normalizedPath = normalizePosixRelPath(finding.filePath);
 
   let body: string;
@@ -1417,20 +1798,17 @@ export function formatFindingForGitHubComment(finding: Finding): GitHubReviewCom
     body = `**[${finding.severity.toUpperCase()}] ${finding.title}** (\`${finding.ruleId}\`)\n\n${text}${suggestionBlock}${ghSuggestionBlock}`;
   }
 
+  const finalBody = isInline ? body : convertSuggestionFencesToCodeBlocks(body, normalizedPath);
+
   const payload: GitHubReviewCommentPayload = {
     path: normalizedPath,
     line,
     side: finding.side,
-    body,
+    body: finalBody,
   };
 
-  if (
-    finding.githubSuggestion?.startLine &&
-    Number.isInteger(finding.githubSuggestion.startLine) &&
-    finding.githubSuggestion.startLine >= 1 &&
-    finding.githubSuggestion.startLine < line
-  ) {
-    payload.start_line = finding.githubSuggestion.startLine;
+  if (startLine !== undefined && startLine < line) {
+    payload.start_line = startLine;
     payload.start_side = finding.side;
   }
 
@@ -1517,6 +1895,49 @@ function validateCommentAgainstHunks(
   return { valid: true, normalized };
 }
 
+function inferCodeFenceLangFromPath(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.tsx')) return 'tsx';
+  if (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) return 'ts';
+  if (lower.endsWith('.jsx')) return 'jsx';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'js';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
+  if (lower.endsWith('.scss')) return 'scss';
+  if (lower.endsWith('.css')) return 'css';
+  if (lower.endsWith('.json') || lower.endsWith('.jsonc')) return 'json';
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.yml') || lower.endsWith('.yaml')) return 'yaml';
+  if (lower.endsWith('.go')) return 'go';
+  if (lower.endsWith('.rs')) return 'rust';
+  if (lower.endsWith('.java')) return 'java';
+  if (lower.endsWith('.kt') || lower.endsWith('.kts')) return 'kotlin';
+  if (lower.endsWith('.rb')) return 'ruby';
+  if (lower.endsWith('.php')) return 'php';
+  if (lower.endsWith('.sh') || lower.endsWith('.bash') || lower.endsWith('.zsh')) return 'bash';
+  if (lower.endsWith('.sql')) return 'sql';
+  if (lower.endsWith('.vue')) return 'vue';
+  if (lower.endsWith('.svelte')) return 'svelte';
+  if (lower.endsWith('.xml') || lower.endsWith('.svg')) return 'xml';
+  if (lower.endsWith('.cs')) return 'csharp';
+  if (lower.endsWith('.swift')) return 'swift';
+  return '';
+}
+
+export function convertSuggestionFencesToCodeBlocks(body: string, filePath = ''): string {
+  const lang = inferCodeFenceLangFromPath(filePath);
+  // Empty suggestion block (line deletion) -> explicit readable note instead of raw ```suggestion
+  let out = body.replace(
+    /^([ \t]*)(`{3,}|~{3,})suggestion(?:[^\r\n]*)\r?\n\1\2[ \t]*$/gim,
+    '$1**Suggested fix:** *(remove this line)*',
+  );
+  // Non-empty suggestion blocks -> explicit heading + regular language-tagged fenced code block
+  out = out.replace(
+    /^([ \t]*)(`{3,}|~{3,})suggestion(?:[^\r\n]*)$/gim,
+    `$1**Suggested fix:**\n$1$2${lang}`,
+  );
+  return out;
+}
+
 export async function publishGitHubReview(
   repoPath: string,
   prNumber: number,
@@ -1573,7 +1994,11 @@ export async function publishGitHubReview(
       const loc = check.normalized.start_line
         ? `${check.normalized.path}:${check.normalized.start_line}-${check.normalized.line}`
         : `${check.normalized.path}:${check.normalized.line}`;
-      const condensedBody = check.normalized.body.replace(/\n{3,}/g, '\n\n').trim();
+      const sanitizedBody = convertSuggestionFencesToCodeBlocks(
+        check.normalized.body,
+        check.normalized.path,
+      );
+      const condensedBody = sanitizedBody.replace(/\n{3,}/g, '\n\n').trim();
       outOfDiffNotes.push(`- **\`${loc}\`** (${check.normalized.side})\n\n  ${condensedBody.replace(/\n/g, '\n  ')}`);
     }
   }
@@ -1590,20 +2015,23 @@ export async function publishGitHubReview(
       success: false,
       postedComments: 0,
       skippedComments: skippedDuplicates,
+      skippedDuplicates,
+      skippedOutOfDiff: 0,
       error: `Tất cả ${skippedDuplicates} nhận xét đã chọn đều đã tồn tại trên GitHub PR (bỏ qua trùng lặp). Không gửi review trống.`,
     };
   }
 
+  const sanitizedSummaryBody = convertSuggestionFencesToCodeBlocks(req.summaryBody, '');
   const finalSummaryBody =
     outOfDiffNotes.length > 0
       ? [
-          req.summaryBody.trim(),
+          sanitizedSummaryBody.trim(),
           '',
           `### Additional Findings Outside Inline Diff Hunks (${outOfDiffNotes.length})`,
           '',
           ...outOfDiffNotes,
         ].join('\n')
-      : req.summaryBody;
+      : sanitizedSummaryBody;
 
   try {
     const ownerRepo = await resolveOwnerRepo(repoPath);
@@ -1635,6 +2063,8 @@ export async function publishGitHubReview(
         success: false,
         postedComments: 0,
         skippedComments: skippedDuplicates + outOfDiffNotes.length + commentsToPost.length,
+        skippedDuplicates,
+        skippedOutOfDiff: outOfDiffNotes.length,
         error: friendlyErr,
       };
     }
@@ -1652,12 +2082,16 @@ export async function publishGitHubReview(
       reviewUrl,
       postedComments: commentsToPost.length,
       skippedComments: skippedDuplicates + outOfDiffNotes.length,
+      skippedDuplicates,
+      skippedOutOfDiff: outOfDiffNotes.length,
     };
   } catch (err: unknown) {
     return {
       success: false,
       postedComments: 0,
       skippedComments: skippedDuplicates + outOfDiffNotes.length + commentsToPost.length,
+      skippedDuplicates,
+      skippedOutOfDiff: outOfDiffNotes.length,
       error: err instanceof Error ? err.message : String(err),
     };
   }

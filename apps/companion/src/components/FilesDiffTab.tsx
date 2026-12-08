@@ -47,6 +47,7 @@ export interface FilesDiffTabProps {
   client: CompanionApiClient | null;
   initialFilePath?: string | null;
   initialLine?: number | null;
+  onConsumeDiffTarget?: () => void;
   onFindingCreated: (finding: Finding, summary: ReviewRunSummary) => void;
   onNotify: (kind: 'success' | 'error' | 'info', text: string) => void;
 }
@@ -264,6 +265,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
   client,
   initialFilePath,
   initialLine,
+  onConsumeDiffTarget,
   onFindingCreated,
   onNotify
 }) => {
@@ -415,8 +417,13 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
         setHighlightedLine(initialLine ?? null);
         setMobileView('diff');
         setSwitcherOpen(false);
+        onConsumeDiffTarget?.();
         return;
       }
+      // File not present in PR diff — consume target so it doesn't hijack future tab visits
+      lastInitialNavRef.current = navSig;
+      setMobileView('list');
+      onConsumeDiffTarget?.();
     }
 
     // Ensure a valid default selection exists (primarily for iPad Split View)
@@ -427,7 +434,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
       const firstWithError = allFiles.find((item) => item.findingCount > 0);
       return firstWithError?.normalizedPath ?? allFiles[0]?.normalizedPath ?? null;
     });
-  }, [run, allFiles, initialFilePath, initialLine]);
+  }, [run, allFiles, initialFilePath, initialLine, onConsumeDiffTarget]);
 
   const activeFile = useMemo(() => {
     if (!selectedPath) return allFiles[0] ?? null;
@@ -773,7 +780,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Tìm theo đường dẫn tệp…"
-                className="h-9 w-full bg-transparent text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                className="h-9 w-full bg-transparent text-[16px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
               />
               {searchQuery && (
                 <button
@@ -1152,8 +1159,11 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                                   effectiveLine !== null && effectiveLine > 0;
                                 const isHighlighted =
                                   highlightedLine !== null &&
-                                  (line.newLineNumber === highlightedLine ||
-                                    line.oldLineNumber === highlightedLine);
+                                  (line.type === 'del'
+                                    ? line.newLineNumber === null &&
+                                      line.oldLineNumber === highlightedLine &&
+                                      findings.some((f) => f.side === 'LEFT' && f.line === highlightedLine)
+                                    : line.newLineNumber === highlightedLine);
 
                                 const shouldAttachRef =
                                   isHighlighted && !assignedHighlightRef;
@@ -1518,7 +1528,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                 value={commentTitle}
                 onChange={(e) => setCommentTitle(e.target.value)}
                 placeholder="VD: Thiếu kiểm tra null trước khi truy cập"
-                className="h-10 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 text-xs text-[var(--text-primary)] outline-none transition-shadow placeholder:text-[var(--text-muted)] focus:ring-2 focus:ring-violet-500/35"
+                className="h-10 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 text-[16px] text-[var(--text-primary)] outline-none transition-shadow placeholder:text-[var(--text-muted)] focus:ring-2 focus:ring-violet-500/35"
               />
             </div>
 
@@ -1538,7 +1548,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                 value={commentMessage}
                 onChange={(e) => setCommentMessage(e.target.value)}
                 placeholder="Mô tả rõ vấn đề, tác động hoặc gợi ý sửa cho dòng code này…"
-                className="w-full resize-none rounded-xl bg-[var(--bg-surface-2)] p-3 text-xs leading-relaxed text-[var(--text-primary)] outline-none transition-shadow placeholder:text-[var(--text-muted)] focus:ring-2 focus:ring-violet-500/35"
+                className="w-full resize-none rounded-xl bg-[var(--bg-surface-2)] p-3 text-[16px] leading-relaxed text-[var(--text-primary)] outline-none transition-shadow placeholder:text-[var(--text-muted)] focus:ring-2 focus:ring-violet-500/35"
               />
             </div>
 

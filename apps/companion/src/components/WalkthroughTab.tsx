@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertOctagon,
@@ -10,7 +10,7 @@ import {
   ShieldAlert,
   Sparkles
 } from 'lucide-react';
-import type { PrWalkthroughBundle, ReviewRun } from '@prism/shared';
+import type { CompanionPermissionMode, PrWalkthroughBundle, ReviewRun } from '@prism/shared';
 import type { CompanionApiClient } from '../api/companionClient';
 import {
   EASE_OUT_EXPO,
@@ -23,11 +23,20 @@ import {
 import { triggerHaptic } from '../utils/haptics';
 import { AiInsightsPanel } from './AiInsightsPanel';
 
+export interface WalkthroughRunProgress {
+  subView: 'story' | 'insights';
+  chapterIndex: number;
+  checkedQa: Record<string, boolean>;
+}
+
 interface WalkthroughTabProps {
   run: ReviewRun | null;
   bundle: PrWalkthroughBundle | null;
   loading: boolean;
   client?: CompanionApiClient | null;
+  permissionMode?: CompanionPermissionMode;
+  progress?: WalkthroughRunProgress;
+  onProgressChange?: (next: WalkthroughRunProgress) => void;
   onJumpToTriage: () => void;
   onOpenFileInDiff?: (filePath: string, line?: number) => void;
   onRunUpdated?: (run: ReviewRun) => void;
@@ -39,23 +48,53 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
   bundle,
   loading,
   client = null,
+  permissionMode = 'full',
+  progress,
+  onProgressChange,
   onJumpToTriage,
   onOpenFileInDiff,
   onRunUpdated,
   onNotify
 }) => {
-  const [subView, setSubView] = useState<'story' | 'insights'>('story');
-  const [chapterIndex, setChapterIndex] = useState(0);
+  const [localSubView, setLocalSubView] = useState<'story' | 'insights'>('story');
+  const [localChapterIndex, setLocalChapterIndex] = useState(0);
   const [chapterDir, setChapterDir] = useState<1 | -1>(1);
-  const [checkedQa, setCheckedQa] = useState<Record<string, boolean>>({});
+  const [localCheckedQa, setLocalCheckedQa] = useState<Record<string, boolean>>({});
   const swipeOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Reset local fallback state whenever run.id changes
+  const runId = run?.id ?? null;
+  useEffect(() => {
+    setLocalSubView('story');
+    setLocalChapterIndex(0);
+    setLocalCheckedQa({});
+  }, [runId]);
+
+  const subView = progress ? progress.subView : localSubView;
+  const chapterIndex = progress ? progress.chapterIndex : localChapterIndex;
+  const checkedQa = progress ? progress.checkedQa : localCheckedQa;
+
+  const updateProgress = (patch: Partial<WalkthroughRunProgress>) => {
+    const next: WalkthroughRunProgress = {
+      subView: patch.subView ?? subView,
+      chapterIndex: patch.chapterIndex ?? chapterIndex,
+      checkedQa: patch.checkedQa ?? checkedQa
+    };
+    if (onProgressChange) {
+      onProgressChange(next);
+    } else {
+      setLocalSubView(next.subView);
+      setLocalChapterIndex(next.chapterIndex);
+      setLocalCheckedQa(next.checkedQa);
+    }
+  };
 
   const goToChapter = (nextIdx: number, total: number) => {
     const clamped = Math.max(0, Math.min(total - 1, nextIdx));
     if (clamped === chapterIndex) return;
     triggerHaptic('selection');
     setChapterDir(clamped > chapterIndex ? 1 : -1);
-    setChapterIndex(clamped);
+    updateProgress({ chapterIndex: clamped });
   };
 
   if (!run) {
@@ -66,52 +105,18 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
     );
   }
 
-  if (loading && !bundle) {
-    return (
-      <div className="mx-auto max-w-3xl space-y-4 px-4 py-4">
-        <ShimmerBox className="h-11 w-full rounded-2xl" />
-        <ShimmerBox className="h-20 w-full rounded-2xl" />
-        <div className="space-y-3 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
-          <div className="flex justify-between">
-            <ShimmerBox className="h-4 w-24" />
-            <ShimmerBox className="h-5 w-14 rounded-full" />
-          </div>
-          <div className="flex gap-1.5">
-            <ShimmerBox className="h-1.5 flex-1 rounded-full" />
-            <ShimmerBox className="h-1.5 flex-1 rounded-full" />
-            <ShimmerBox className="h-1.5 flex-1 rounded-full" />
-          </div>
-          <ShimmerBox className="h-6 w-2/3" />
-          <ShimmerBox className="h-14 w-full" />
-          <div className="grid grid-cols-2 gap-2">
-            <ShimmerBox className="h-14 w-full" />
-            <ShimmerBox className="h-14 w-full" />
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (!bundle) {
-    return (
-      <div className="px-4 py-12 text-center text-sm text-[var(--text-muted)]">
-        Chưa có dữ liệu Trình chiếu 60s cho phiên này.
-      </div>
-    );
-  }
-
-  const chapters = bundle.chapters;
+  const chapters = bundle?.chapters ?? [];
   const safeIndex = Math.min(chapterIndex, Math.max(0, chapters.length - 1));
   const chapter = chapters[safeIndex];
 
   const recBadge =
-    bundle.mergeRecommendation === 'ready'
+    bundle?.mergeRecommendation === 'ready'
       ? {
           label: 'Sẵn sàng Merge',
           cls: 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300',
           icon: <CheckCircle2 className="h-4 w-4 shrink-0" />
         }
-      : bundle.mergeRecommendation === 'block'
+      : bundle?.mergeRecommendation === 'block'
         ? {
             label: 'Chặn Merge — Cần xử lý lỗi nghiêm trọng',
             cls: 'bg-rose-500/14 text-rose-700 dark:text-rose-300',
@@ -125,13 +130,13 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
 
   return (
     <div className="mx-auto max-w-3xl space-y-4 px-4 py-4">
-      {/* Sub-view Switcher with Gliding Spring Pill */}
+      {/* Sub-view Switcher with Gliding Spring Pill (always accessible even if Walkthrough fails) */}
       <div className="grid grid-cols-2 gap-1 rounded-2xl bg-[var(--bg-elevated)] p-1">
         <button
           type="button"
           onClick={() => {
             triggerHaptic('selection');
-            setSubView('story');
+            updateProgress({ subView: 'story' });
           }}
           className={`relative h-9 rounded-xl text-xs font-semibold transition-colors ${
             subView === 'story' ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
@@ -151,7 +156,7 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
           type="button"
           onClick={() => {
             triggerHaptic('selection');
-            setSubView('insights');
+            updateProgress({ subView: 'insights' });
           }}
           className={`relative h-9 rounded-xl text-xs font-semibold transition-colors ${
             subView === 'insights' ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
@@ -179,10 +184,36 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
           <AiInsightsPanel
             run={run}
             client={client}
+            permissionMode={permissionMode}
             onRunUpdated={onRunUpdated}
             onNotify={onNotify ?? (() => {})}
           />
         </motion.div>
+      ) : loading && !bundle ? (
+        <div className="space-y-4">
+          <ShimmerBox className="h-20 w-full rounded-2xl" />
+          <div className="space-y-3 rounded-2xl bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+            <div className="flex justify-between">
+              <ShimmerBox className="h-4 w-24" />
+              <ShimmerBox className="h-5 w-14 rounded-full" />
+            </div>
+            <div className="flex gap-1.5">
+              <ShimmerBox className="h-1.5 flex-1 rounded-full" />
+              <ShimmerBox className="h-1.5 flex-1 rounded-full" />
+              <ShimmerBox className="h-1.5 flex-1 rounded-full" />
+            </div>
+            <ShimmerBox className="h-6 w-2/3" />
+            <ShimmerBox className="h-14 w-full" />
+            <div className="grid grid-cols-2 gap-2">
+              <ShimmerBox className="h-14 w-full" />
+              <ShimmerBox className="h-14 w-full" />
+            </div>
+          </div>
+        </div>
+      ) : !bundle ? (
+        <div className="rounded-2xl bg-[var(--bg-surface)] px-4 py-10 text-center text-sm text-[var(--text-muted)] shadow-[var(--shadow-card)]">
+          Chưa có dữ liệu Trình chiếu 60s cho phiên này.
+        </div>
       ) : (
         <motion.div
           key="walkthrough-story"
@@ -432,7 +463,9 @@ export const WalkthroughTab: React.FC<WalkthroughTabProps> = ({
                     transition={SPRING_SNAPPY}
                     onClick={() => {
                       triggerHaptic('selection');
-                      setCheckedQa((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
+                      updateProgress({
+                        checkedQa: { ...checkedQa, [item.id]: !checkedQa[item.id] }
+                      });
                     }}
                     className="flex w-full items-start gap-2.5 rounded-xl bg-[var(--bg-elevated)] p-2.5 text-left"
                   >

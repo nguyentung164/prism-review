@@ -52,16 +52,20 @@ describe('Local Engine Security — Per-Session Token & Strict Origin Hardening'
     expect(wrongSameLength.status).toBe(401);
   });
 
-  it('accepts valid X-Prism-Token header and ?token= query parameter', async () => {
+  it('accepts valid X-Prism-Token header, rejects ?token= on REST, and accepts ?token= on SSE streams', async () => {
     const viaHeader = await fetch(`${server.url}/api/runs`, {
       headers: { 'X-Prism-Token': TOKEN }
     });
     expect(viaHeader.status).toBe(200);
     expect(Array.isArray(await viaHeader.json())).toBe(true);
 
-    const viaQuery = await fetch(`${server.url}/api/runs?token=${encodeURIComponent(TOKEN)}`);
-    expect(viaQuery.status).toBe(200);
-    expect(Array.isArray(await viaQuery.json())).toBe(true);
+    // Query ?token= must be rejected on standard REST routes to prevent URL/log token leakage
+    const viaQueryRest = await fetch(`${server.url}/api/runs?token=${encodeURIComponent(TOKEN)}`);
+    expect(viaQueryRest.status).toBe(401);
+
+    // Query ?token= remains accepted on EventSource SSE stream routes (passes auth -> 404 for unknown run, not 401)
+    const viaQuerySse = await fetch(`${server.url}/api/runs/missing-run/stream?token=${encodeURIComponent(TOKEN)}`);
+    expect(viaQuerySse.status).not.toBe(401);
   });
 
   it('rejects untrusted cross-origin requests with 403 even when token is valid', async () => {

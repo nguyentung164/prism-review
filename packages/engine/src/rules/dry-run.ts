@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -37,23 +38,42 @@ const OVERLY_BROAD_PATTERNS = new Set([
 ]);
 
 const MAX_DRY_RUN_AST_GREP_MATCHES_PER_FILE = 8;
+const TS_JS_FILE_RE = /\.[cm]?[jt]sx?$/i;
+
+interface BranchAtom {
+  raw: string;
+  charSet: Set<number>;
+  isRepeating: boolean;
+  isOptional: boolean;
+}
 
 interface GroupFrame {
   hasQuantifier: boolean;
+  hasOptional: boolean;
   hasAlternation: boolean;
+  isLookaround: boolean;
   branches: string[];
   currentBranch: string;
+  branchAtomLists: BranchAtom[][];
+  currentAtoms: BranchAtom[];
 }
 
-function readQuantifierAt(pattern: string, idx: number): { isRepeating: boolean; nextIdx: number } | null {
+function readQuantifierAt(
+  pattern: string,
+  idx: number
+): { isRepeating: boolean; isOptional: boolean; nextIdx: number } | null {
   const ch = pattern[idx];
-  if (ch === '*' || ch === '+') {
+  if (ch === '*') {
     const lazy = pattern[idx + 1] === '?' ? 1 : 0;
-    return { isRepeating: true, nextIdx: idx + 1 + lazy };
+    return { isRepeating: true, isOptional: true, nextIdx: idx + 1 + lazy };
+  }
+  if (ch === '+') {
+    const lazy = pattern[idx + 1] === '?' ? 1 : 0;
+    return { isRepeating: true, isOptional: false, nextIdx: idx + 1 + lazy };
   }
   if (ch === '?') {
     const lazy = pattern[idx + 1] === '?' ? 1 : 0;
-    return { isRepeating: false, nextIdx: idx + 1 + lazy };
+    return { isRepeating: false, isOptional: true, nextIdx: idx + 1 + lazy };
   }
   if (ch === '{') {
     const m = pattern.slice(idx).match(/^\{(\d+)(?:,(\d*))?\}(\??)/);
@@ -61,50 +81,340 @@ function readQuantifierAt(pattern: string, idx: number): { isRepeating: boolean;
       const min = Number(m[1]);
       const maxStr = m[2];
       const isRepeating = maxStr === '' || (maxStr !== undefined ? Number(maxStr) > 1 : min > 1);
-      return { isRepeating, nextIdx: idx + m[0].length };
+      const isOptional = min === 0;
+      return { isRepeating, isOptional, nextIdx: idx + m[0].length };
     }
   }
   return null;
+}
+
+function addShorthandClassToSet(escChar: string, target: Set<number>): void {
+  const addRange = (from: number, to: number) => {
+    for (let c = from; c <= to; c++) target.add(c);
+  };
+  switch (escChar) {
+    case 'd':
+      addRange(48, 57); // 0-9
+      break;
+    case 'D':
+      for (let c = 0; c < 128; c++) {
+        if (c < 48 || c > 57) target.add(c);
+      }
+      break;
+    case 'w':
+      addRange(48, 57);
+      addRange(65, 90);
+      addRange(97, 122);
+      target.add(95); // _
+      break;
+    case 'W':
+      for (let c = 0; c < 128; c++) {
+        const isWord =
+          (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+        if (!isWord) target.add(c);
+      }
+      break;
+    case 's':
+      for (const c of [9, 10, 11, 12, 13, 32]) target.add(c);
+      break;
+    case 'S':
+      for (let c = 0; c < 128; c++) {
+        if (![9, 10, 11, 12, 13, 32].includes(c)) target.add(c);
+      }
+      break;
+    case 'n':
+      target.add(10);
+      break;
+    case 'r':
+      target.add(13);
+      break;
+    case 't':
+      target.add(9);
+      break;
+    case 'f':
+      target.add(12);
+      break;
+    case 'v':
+      target.add(11);
+      break;
+    default:
+      target.add(escChar.charCodeAt(0));
+      break;
+  }
+}
+
+function parseAtomCharSet(atom: string): Set<number> {
+  const result = new Set<number>();
+  if (!atom) return result;
+
+  if (atom === '.') {
+    for (let c = 0; c < 128; c++) {
+      if (c !== 10 && c !== 13) result.add(c);
+    }
+    return result;
+  }
+
+  if (atom.startsWith('\\') && atom.length >= 2) {
+    addShorthandClassToSet(atom[1], result);
+    return result;
+  }
+
+  if (atom.startsWith('[') && atom.endsWith(']') && atom.length >= 2) {
+    const inner = atom.slice(1, -1);
+    let idx = 0;
+    const negated = inner[0] === '^';
+    if (negated) idx = 1;
+
+    const positive = new Set<number>();
+    const readCharCode = (pos: number): { code: number | null; nextPos: number; isClass?: boolean } => {
+      if (pos >= inner.length) return { code: null, nextPos: pos };
+      if (inner[pos] === '\\' && pos + 1 < inner.length) {
+        const esc = inner[pos + 1];
+        if ('dDwWsS'.includes(esc)) {
+          addShorthandClassToSet(esc, positive);
+          return { code: null, nextPos: pos + 2, isClass: true };
+        }
+        const temp = new Set<number>();
+        addShorthandClassToSet(esc, temp);
+        const first = temp.values().next().value;
+        return { code: typeof first === 'number' ? first : esc.charCodeAt(0), nextPos: pos + 2 };
+      }
+      return { code: inner.charCodeAt(pos), nextPos: pos + 1 };
+    };
+
+    while (idx < inner.length) {
+      const startTok = readCharCode(idx);
+      idx = startTok.nextPos;
+      if (startTok.isClass) continue;
+      if (startTok.code === null) break;
+
+      if (inner[idx] === '-' && idx + 1 < inner.length) {
+        const endTok = readCharCode(idx + 1);
+        if (!endTok.isClass && endTok.code !== null && endTok.code >= startTok.code) {
+          const lo = Math.max(0, startTok.code);
+          const hi = Math.min(127, endTok.code);
+          for (let c = lo; c <= hi; c++) positive.add(c);
+          idx = endTok.nextPos;
+          continue;
+        }
+      }
+      positive.add(startTok.code);
+    }
+
+    if (negated) {
+      for (let c = 0; c < 128; c++) {
+        if (!positive.has(c)) result.add(c);
+      }
+    } else {
+      for (const c of positive) result.add(c);
+    }
+    return result;
+  }
+
+  result.add(atom.charCodeAt(0));
+  return result;
+}
+
+function tokenizeBranch(branch: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < branch.length) {
+    const ch = branch[i];
+    if (ch === '\\' && i + 1 < branch.length) {
+      const esc = branch.slice(i, i + 2);
+      // Ignore zero-width boundary anchors (\b, \B)
+      if (esc !== '\\b' && esc !== '\\B') {
+        tokens.push(esc);
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (branch[j] === '^') j++;
+      if (branch[j] === ']') j++;
+      while (j < branch.length) {
+        if (branch[j] === '\\' && j + 1 < branch.length) {
+          j += 2;
+          continue;
+        }
+        if (branch[j] === ']') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      tokens.push(branch.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (ch === '^' || ch === '$') {
+      i++;
+      continue;
+    }
+    tokens.push(ch);
+    i++;
+  }
+  return tokens;
+}
+
+function charSetsIntersect(a: Set<number>, b: Set<number>): boolean {
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const code of small) {
+    if (large.has(code)) return true;
+  }
+  return false;
 }
 
 function branchesOverlap(branches: string[]): boolean {
   const cleaned = branches.map((b) => b.trim()).filter((b) => b.length > 0);
   if (cleaned.length < 2) return false;
 
-  const wildcardTokens = new Set(['.', '\\w', '\\d', '\\s', '\\S', '\\W', '\\D']);
-  let wildcardBranches = 0;
+  const tokenized = cleaned.map((b) => tokenizeBranch(b));
+  const charSets = tokenized.map((toks) => toks.map((t) => parseAtomCharSet(t)));
 
   for (let i = 0; i < cleaned.length; i++) {
-    const a = cleaned[i];
-    if (wildcardTokens.has(a) || a.includes('.*') || a.includes('.+')) {
-      wildcardBranches++;
-    }
     for (let j = i + 1; j < cleaned.length; j++) {
-      const b = cleaned[j];
-      if (a === b) return true;
-      // Prefix overlap e.g. (a|aa)+ or (ab|a)+
-      if (a.startsWith(b) || b.startsWith(a)) return true;
-      // Broad character class overlap e.g. (\w|\d)+
-      if (
-        (a === '\\w' && b === '\\d') ||
-        (a === '\\d' && b === '\\w') ||
-        (a === '.' || b === '.')
-      ) {
+      if (cleaned[i] === cleaned[j]) return true;
+      const toksA = charSets[i];
+      const toksB = charSets[j];
+      const minLen = Math.min(toksA.length, toksB.length);
+      if (minLen === 0) continue;
+
+      let allPositionsOverlap = true;
+      for (let k = 0; k < minLen; k++) {
+        if (!charSetsIntersect(toksA[k], toksB[k])) {
+          allPositionsOverlap = false;
+          break;
+        }
+      }
+      if (allPositionsOverlap) {
         return true;
       }
     }
   }
-  return wildcardBranches >= 2;
+  return false;
+}
+
+function expandOptionalAtomVariants(atoms: BranchAtom[], maxVariants = 16): Array<Set<number>[]> {
+  let variants: Array<Set<number>[]> = [[]];
+  for (const atom of atoms) {
+    if (atom.charSet.size === 0) continue;
+    if (atom.isOptional) {
+      const next: Array<Set<number>[]> = [];
+      for (const v of variants) {
+        next.push(v);
+        if (next.length < maxVariants) {
+          next.push([...v, atom.charSet]);
+        }
+        if (next.length >= maxVariants) break;
+      }
+      variants = next;
+    } else {
+      variants = variants.map((v) => [...v, atom.charSet]);
+    }
+  }
+  return variants;
+}
+
+function branchHasOptionalOverlap(atoms: BranchAtom[]): boolean {
+  const meaningful = atoms.filter((a) => a.charSet.size > 0);
+  if (meaningful.length === 0) return false;
+  // If every atom in the repeated branch is optional (can match empty), repetition is ambiguous
+  if (meaningful.every((a) => a.isOptional)) {
+    return true;
+  }
+  // Check whether any optional atom overlaps with another atom in the same repeated branch
+  // (catches (a?a)+, (a?a?a)+, (.?.)+, (a{0,1}a)+, etc.)
+  for (let i = 0; i < meaningful.length; i++) {
+    if (!meaningful[i].isOptional) continue;
+    for (let j = 0; j < meaningful.length; j++) {
+      if (i === j) continue;
+      if (charSetsIntersect(meaningful[i].charSet, meaningful[j].charSet)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function atomBranchesOverlap(branchAtomLists: BranchAtom[][]): boolean {
+  const nonEmpty = branchAtomLists.filter((list) => list.length > 0);
+  if (nonEmpty.length < 2) return false;
+
+  const variantLists = nonEmpty.map((atoms) => expandOptionalAtomVariants(atoms));
+  for (let i = 0; i < variantLists.length; i++) {
+    for (let j = i + 1; j < variantLists.length; j++) {
+      for (const vA of variantLists[i]) {
+        for (const vB of variantLists[j]) {
+          const minLen = Math.min(vA.length, vB.length);
+          if (minLen === 0) return true;
+          let allOverlap = true;
+          for (let k = 0; k < minLen; k++) {
+            if (!charSetsIntersect(vA[k], vB[k])) {
+              allOverlap = false;
+              break;
+            }
+          }
+          if (allOverlap) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function hasAdjacentOverlappingRepeatingAtoms(atoms: BranchAtom[]): boolean {
+  for (let i = 0; i < atoms.length - 1; i++) {
+    const cur = atoms[i];
+    if (!cur.isRepeating || cur.charSet.size === 0) continue;
+    // Check immediate next atom OR next atom after optional whitespace separator
+    const next = atoms[i + 1];
+    if (next.isRepeating && next.charSet.size > 0 && charSetsIntersect(cur.charSet, next.charSet)) {
+      return true;
+    }
+    if (
+      i + 2 < atoms.length &&
+      (next.raw === '\\s' || next.raw === ' ') &&
+      next.isOptional &&
+      atoms[i + 2].isRepeating &&
+      charSetsIntersect(cur.charSet, atoms[i + 2].charSet)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function detectCatastrophicBacktracking(pattern: string): string | null {
   const stack: GroupFrame[] = [
-    { hasQuantifier: false, hasAlternation: false, branches: [], currentBranch: '' },
+    {
+      hasQuantifier: false,
+      hasOptional: false,
+      hasAlternation: false,
+      isLookaround: false,
+      branches: [],
+      currentBranch: '',
+      branchAtomLists: [],
+      currentAtoms: [],
+    },
   ];
 
   let inCharClass = false;
+  let charClassBuf = '';
   let i = 0;
   let justClosedGroup: GroupFrame | null = null;
+
+  const pushAtom = (raw: string): void => {
+    const top = stack[stack.length - 1];
+    const isAnchor = raw === '^' || raw === '$' || raw === '\\b' || raw === '\\B';
+    top.currentAtoms.push({
+      raw,
+      charSet: isAnchor ? new Set<number>() : parseAtomCharSet(raw),
+      isRepeating: false,
+      isOptional: false,
+    });
+  };
 
   while (i < pattern.length) {
     const ch = pattern[i];
@@ -112,8 +422,23 @@ function detectCatastrophicBacktracking(pattern: string): string | null {
     // Escaped sequence
     if (ch === '\\') {
       const esc = pattern.slice(i, i + 2);
-      if (!inCharClass) {
+      if (inCharClass) {
+        charClassBuf += esc;
+      } else {
+        // Handle named backreference \k<name> as a single token
+        if (esc === '\\k' && pattern[i + 2] === '<') {
+          const closeAngle = pattern.indexOf('>', i + 3);
+          if (closeAngle !== -1) {
+            const fullBackref = pattern.slice(i, closeAngle + 1);
+            stack[stack.length - 1].currentBranch += fullBackref;
+            pushAtom('.');
+            justClosedGroup = null;
+            i = closeAngle + 1;
+            continue;
+          }
+        }
         stack[stack.length - 1].currentBranch += esc;
+        pushAtom(esc);
       }
       justClosedGroup = null;
       i += 2;
@@ -121,8 +446,12 @@ function detectCatastrophicBacktracking(pattern: string): string | null {
     }
 
     if (inCharClass) {
+      charClassBuf += ch;
       if (ch === ']') {
         inCharClass = false;
+        stack[stack.length - 1].currentBranch += charClassBuf;
+        pushAtom(charClassBuf);
+        charClassBuf = '';
       }
       i++;
       continue;
@@ -130,33 +459,52 @@ function detectCatastrophicBacktracking(pattern: string): string | null {
 
     if (ch === '[') {
       inCharClass = true;
+      charClassBuf = '[';
       justClosedGroup = null;
-      stack[stack.length - 1].currentBranch += '[';
       i++;
+      // Handle leading ^ and literal ] at start of character class e.g. [^]a] or []a]
+      if (pattern[i] === '^') {
+        charClassBuf += '^';
+        i++;
+      }
+      if (pattern[i] === ']') {
+        charClassBuf += ']';
+        i++;
+      }
       continue;
     }
 
     if (ch === '(') {
       let advance = 1;
+      let isLookaround = false;
       // Skip non-capturing / lookahead / named capture group prefixes: (?:, (?=, (?!, (?<=, (?<!, (?<name>
       if (pattern[i + 1] === '?') {
         const prefix = pattern.slice(i, i + 4);
         if (prefix.startsWith('(?<=') || prefix.startsWith('(?<!')) {
           advance = 4;
+          isLookaround = true;
         } else if (pattern[i + 2] === '<') {
           const closeAngle = pattern.indexOf('>', i + 3);
           if (closeAngle !== -1) {
             advance = closeAngle - i + 1;
           }
-        } else if (
-          prefix.startsWith('(?:') ||
-          prefix.startsWith('(?=') ||
-          prefix.startsWith('(?!')
-        ) {
+        } else if (prefix.startsWith('(?=') || prefix.startsWith('(?!')) {
+          advance = 3;
+          isLookaround = true;
+        } else if (prefix.startsWith('(?:')) {
           advance = 3;
         }
       }
-      stack.push({ hasQuantifier: false, hasAlternation: false, branches: [], currentBranch: '' });
+      stack.push({
+        hasQuantifier: false,
+        hasOptional: false,
+        hasAlternation: false,
+        isLookaround,
+        branches: [],
+        currentBranch: '',
+        branchAtomLists: [],
+        currentAtoms: [],
+      });
       justClosedGroup = null;
       i += advance;
       continue;
@@ -167,6 +515,8 @@ function detectCatastrophicBacktracking(pattern: string): string | null {
       top.hasAlternation = true;
       top.branches.push(top.currentBranch);
       top.currentBranch = '';
+      top.branchAtomLists.push(top.currentAtoms);
+      top.currentAtoms = [];
       justClosedGroup = null;
       i++;
       continue;
@@ -176,9 +526,47 @@ function detectCatastrophicBacktracking(pattern: string): string | null {
       if (stack.length > 1) {
         const closed = stack.pop()!;
         closed.branches.push(closed.currentBranch);
-        // Propagate inner quantifier presence upward
+        closed.branchAtomLists.push(closed.currentAtoms);
+        for (const atomList of closed.branchAtomLists) {
+          if (hasAdjacentOverlappingRepeatingAtoms(atomList)) {
+            return 'Adjacent overlapping unbounded quantifiers detected (polynomial ReDoS risk).';
+          }
+        }
+        const parent = stack[stack.length - 1];
+        // Propagate inner quantifier & optional presence upward (including lookarounds to match isCustomRegexSafe!)
         if (closed.hasQuantifier) {
-          stack[stack.length - 1].hasQuantifier = true;
+          parent.hasQuantifier = true;
+        }
+        if (closed.hasOptional && !closed.isLookaround) {
+          parent.hasOptional = true;
+        }
+        // Propagate nested group content into parent branch so e.g. (([a-z])|a)+ or ((a|b)|a)+ is detected
+        if (!closed.isLookaround) {
+          if (closed.branches.length === 1) {
+            parent.currentBranch += closed.branches[0];
+            parent.currentAtoms.push(...closed.branchAtomLists[0]);
+          } else if (closed.hasAlternation) {
+            parent.hasAlternation = true;
+            const prefix = parent.currentBranch;
+            for (let bi = 0; bi < closed.branches.length - 1; bi++) {
+              parent.branches.push(prefix + closed.branches[bi]);
+            }
+            parent.currentBranch = prefix + closed.branches[closed.branches.length - 1];
+
+            // Also push a union atom summary into parent.currentAtoms for adjacent quantifier analysis
+            const unionSet = new Set<number>();
+            for (const list of closed.branchAtomLists) {
+              for (const a of list) {
+                for (const code of a.charSet) unionSet.add(code);
+              }
+            }
+            parent.currentAtoms.push({
+              raw: `(${closed.branches.join('|')})`,
+              charSet: unionSet,
+              isRepeating: false,
+              isOptional: false,
+            });
+          }
         }
         justClosedGroup = closed;
       }
@@ -188,16 +576,37 @@ function detectCatastrophicBacktracking(pattern: string): string | null {
 
     const quant = readQuantifierAt(pattern, i);
     if (quant) {
+      const top = stack[stack.length - 1];
+      const lastAtom = top.currentAtoms[top.currentAtoms.length - 1];
+      if (lastAtom) {
+        if (quant.isRepeating) lastAtom.isRepeating = true;
+        if (quant.isOptional) lastAtom.isOptional = true;
+      }
+
+      if (quant.isOptional) {
+        top.hasOptional = true;
+      }
+
       if (quant.isRepeating) {
         if (justClosedGroup) {
           if (justClosedGroup.hasQuantifier) {
             return 'Nested quantifiers detected (catastrophic backtracking / ReDoS risk), e.g. (\\w+)+ or (.*)+.';
           }
-          if (justClosedGroup.hasAlternation && branchesOverlap(justClosedGroup.branches)) {
-            return 'Overlapping alternation inside a repeated group detected (ReDoS risk), e.g. (a|aa)+.';
+          if (
+            justClosedGroup.hasAlternation &&
+            (branchesOverlap(justClosedGroup.branches) ||
+              atomBranchesOverlap(justClosedGroup.branchAtomLists))
+          ) {
+            return 'Overlapping alternation inside a repeated group detected (ReDoS risk), e.g. (a|aa)+ or (x?a|a)+.';
+          }
+          if (
+            justClosedGroup.hasOptional &&
+            justClosedGroup.branchAtomLists.some((atoms) => branchHasOptionalOverlap(atoms))
+          ) {
+            return 'Optional overlapping quantifier inside a repeated group detected (exponential ReDoS risk), e.g. (a?a)+ or (a{0,1}a)+.';
           }
         }
-        stack[stack.length - 1].hasQuantifier = true;
+        top.hasQuantifier = true;
       }
       justClosedGroup = null;
       i = quant.nextIdx;
@@ -205,13 +614,27 @@ function detectCatastrophicBacktracking(pattern: string): string | null {
     }
 
     stack[stack.length - 1].currentBranch += ch;
+    pushAtom(ch);
     justClosedGroup = null;
     i++;
   }
 
-  // Detect quantified backreferences e.g. (\w+)\1+ and adjacent overlapping unbounded wildcards e.g. .*.*foo or \w+\w+x
-  if (/\\[1-9](?:[+*]|\{\s*\d+\s*,\s*\d*\s*\})/.test(pattern)) {
+  // Finalize root frame and check adjacent overlapping repeating atoms (e.g. [a-z]+[a-z]+[a-z]+!$)
+  const rootFrame = stack[0];
+  rootFrame.branchAtomLists.push(rootFrame.currentAtoms);
+  for (const atomList of rootFrame.branchAtomLists) {
+    if (hasAdjacentOverlappingRepeatingAtoms(atomList)) {
+      return 'Adjacent overlapping unbounded quantifiers detected (polynomial ReDoS risk), e.g. [a-z]+[a-z]+ or .*.*.';
+    }
+  }
+
+  // Detect quantified numeric AND named backreferences e.g. (\w+)\1+ or (?<a>a+)\k<a>+
+  if (/\\(?:[1-9]|k<[^>]+>)(?:[+*]|\{\s*\d+\s*,\s*\d*\s*\})/.test(pattern)) {
     return 'Quantified backreference detected (catastrophic backtracking / ReDoS risk).';
+  }
+  // Exact parity with isCustomRegexSafe: reject adjacent or whitespace-separated unbounded wildcards
+  if (/(?:\.\*|\.\+|\\w\+|\\S\+)\s*(?:\.\*|\.\+|\\w\+|\\S\+)/.test(pattern)) {
+    return 'Adjacent overlapping unbounded wildcards detected (polynomial ReDoS risk), e.g. .*.* or \\S+ .*.';
   }
   if (/(?:^|[^\\])(?:\.[+*]\??\.[+*]|\\w[+*]\??\\w[+*]|\\d[+*]\??\\d[+*]|\\s[+*]\??\\s[+*]|\\S[+*]\??\\S[+*])/.test(pattern)) {
     return 'Adjacent overlapping unbounded quantifiers detected (polynomial ReDoS risk), e.g. .*.* or \\w+\\w+.';
@@ -319,11 +742,76 @@ function rangeOverlapsLineSet(startLine: number, endLine: number, lineSet: Set<n
   return false;
 }
 
+function parseIgnoreDirectiveForDryRun(
+  lineText: string,
+  directive: 'prism-ignore-file' | 'prism-ignore-next-line' | 'prism-ignore-line',
+  ruleId?: string,
+): boolean {
+  const re = new RegExp(`(?:\\/\\/|\\/\\*|<!--|#)\\s*${directive}(?=$|[\\s:,(\\[])([^\\r\\n]*)`, 'i');
+  const m = lineText.match(re);
+  if (!m) return false;
+
+  const tail = (m[1] ?? '')
+    .replace(/-->.*$/, '')
+    .replace(/\*\/.*$/, '')
+    .replace(/\}?\s*$/, '')
+    .replace(/\s+--\s.*$/, '')
+    .replace(/^\s*:/, '')
+    .trim();
+
+  if (!tail) return true;
+  const tokens = tail
+    .split(/[\s,]+/)
+    .map((t) => t.trim().replace(/^[(\[]+|[)\]]+$/g, ''))
+    .filter((t) => t.length > 0);
+
+  if (tokens.length === 0) return false;
+  if (tokens.includes('*') || tokens.some((t) => t.toLowerCase() === 'all')) return true;
+  if (!ruleId) return false;
+  return tokens.includes(ruleId);
+}
+
+function isLineIgnoredInRawLines(
+  getLine: (line1Based: number) => string | undefined,
+  line1Based: number,
+  ruleId?: string,
+): boolean {
+  // 1. Top 5 lines for prism-ignore-file
+  for (let ln = 1; ln <= 5; ln++) {
+    const text = getLine(ln);
+    if (text && /prism-ignore-file/i.test(text)) {
+      if (parseIgnoreDirectiveForDryRun(text, 'prism-ignore-file', ruleId)) {
+        return true;
+      }
+    }
+  }
+  // 2. Target line for prism-ignore-line ONLY
+  const target = getLine(line1Based);
+  if (target && /prism-ignore-line\b/i.test(target)) {
+    if (parseIgnoreDirectiveForDryRun(target, 'prism-ignore-line', ruleId)) {
+      return true;
+    }
+  }
+  // 3. Preceding line for prism-ignore-next-line
+  if (line1Based > 1) {
+    const prev = getLine(line1Based - 1);
+    if (prev && /prism-ignore-next-line\b/i.test(prev)) {
+      if (parseIgnoreDirectiveForDryRun(prev, 'prism-ignore-next-line', ruleId)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function testRuleAgainstSample(
   sample: string,
   rule: ReviewRule,
   regex: RegExp | null,
 ): { matched: boolean; matchedSnippet?: string } {
+  const sampleRawLines = sample.split('\n');
+  const getSampleLine = (ln: number): string | undefined => sampleRawLines[ln - 1];
+
   if (rule.engine === 'ast-grep') {
     if (!rule.pattern?.trim()) {
       return { matched: false };
@@ -333,7 +821,7 @@ function testRuleAgainstSample(
       rule.pattern,
       inferRuleAstGrepLanguage(rule),
       rule.fixPattern,
-    );
+    ).filter((m) => !isLineIgnoredInRawLines(getSampleLine, m.startLine, rule.id));
     if (matches.length > 0) {
       return { matched: true, matchedSnippet: matches[0].text.trim() };
     }
@@ -361,9 +849,10 @@ function testRuleAgainstSample(
 
     if (regex) {
       const stripped = stripSampleForRule(sample, rule);
-      const rawLines = sample.split('\n');
+      const rawLines = sampleRawLines;
       const strippedLines = stripped.split('\n');
       for (let i = 0; i < strippedLines.length; i++) {
+        if (isLineIgnoredInRawLines(getSampleLine, i + 1, rule.id)) continue;
         if (regex.test(strippedLines[i] ?? '')) {
           return { matched: true, matchedSnippet: (rawLines[i] ?? '').trim() || candidatePath };
         }
@@ -376,9 +865,10 @@ function testRuleAgainstSample(
 
   if (regex) {
     const stripped = stripSampleForRule(sample, rule);
-    const rawLines = sample.split('\n');
+    const rawLines = sampleRawLines;
     const strippedLines = stripped.split('\n');
     for (let i = 0; i < strippedLines.length; i++) {
+      if (isLineIgnoredInRawLines(getSampleLine, i + 1, rule.id)) continue;
       if (regex.test(strippedLines[i] ?? '')) {
         return { matched: true, matchedSnippet: (rawLines[i] ?? '').trim() };
       }
@@ -387,8 +877,9 @@ function testRuleAgainstSample(
   }
 
   if (rule.engine === 'ai-scoped' && rule.triggers && rule.triggers.length > 0) {
-    const rawLines = sample.split('\n');
-    for (const rawLine of rawLines) {
+    for (let i = 0; i < sampleRawLines.length; i++) {
+      if (isLineIgnoredInRawLines(getSampleLine, i + 1, rule.id)) continue;
+      const rawLine = sampleRawLines[i];
       const lowerLine = rawLine.toLowerCase();
       if (rule.triggers.some((t) => t.trim().length > 0 && lowerLine.includes(t.toLowerCase()))) {
         return { matched: true, matchedSnippet: rawLine.trim() };
@@ -400,25 +891,111 @@ function testRuleAgainstSample(
   return { matched: false };
 }
 
-function getFileContentForDryRun(file: ParsedFileDiff, repoPath: string): string | null {
+function isSafeGitRefForDryRun(ref: string | undefined): string | null {
+  if (!ref || typeof ref !== 'string') return null;
+  const trimmed = ref.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('-') ||
+    trimmed === 'WORKING_TREE' ||
+    trimmed.includes('\0') ||
+    trimmed.includes('..') ||
+    /[\s~^:?*[\]\\]/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function readGitShowFileForDryRun(
+  repoReal: string,
+  gitRef: string,
+  normPath: string,
+): { found: boolean; refValid: boolean; content: string | null } {
+  try {
+    const content = execFileSync('git', ['show', `${gitRef}:${normPath}`], {
+      cwd: repoReal,
+      encoding: 'utf8',
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 5_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return { found: true, refValid: true, content };
+  } catch {
+    try {
+      execFileSync('git', ['rev-parse', '--verify', `${gitRef}^{commit}`], {
+        cwd: repoReal,
+        encoding: 'utf8',
+        timeout: 3_000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      return { found: false, refValid: true, content: null };
+    } catch {
+      return { found: false, refValid: false, content: null };
+    }
+  }
+}
+
+function getFileContentForDryRun(
+  file: ParsedFileDiff,
+  repoPath: string,
+  run?: ReviewRun | null,
+): string | null {
   if (typeof file.newContent === 'string') {
     return file.newContent;
   }
-  if (repoPath) {
-    try {
-      const repoReal = fs.realpathSync(repoPath);
-      const abs = path.resolve(repoReal, file.path);
-      const targetReal = fs.realpathSync(abs);
-      const rel = path.relative(repoReal, targetReal);
-      if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-        return null;
+  if (!repoPath) return null;
+
+  let repoReal: string;
+  try {
+    repoReal = fs.realpathSync(repoPath);
+  } catch {
+    return null;
+  }
+
+  const normPath = file.path.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!normPath || normPath.includes('\0')) return null;
+
+  // On persisted non-working-tree runs (where SQLite stripped file.newContent), read the exact
+  // PR headRef commit via `git show <ref>:<path>` instead of dirty/wrong-branch working-tree disk!
+  const isWorkingTreeRun = run?.pr?.source === 'working-tree';
+  if (run && !isWorkingTreeRun) {
+    const candidateRefs = Array.from(
+      new Set(
+        [
+          isSafeGitRefForDryRun(run.headCommitSha),
+          isSafeGitRefForDryRun(run.pr?.headRef),
+        ].filter((r): r is string => Boolean(r)),
+      ),
+    );
+    let anyValidRef = false;
+    for (const ref of candidateRefs) {
+      const gitRes = readGitShowFileForDryRun(repoReal, ref, normPath);
+      if (gitRes.found && gitRes.content !== null) {
+        return gitRes.content;
       }
-      if (fs.statSync(targetReal).isFile()) {
-        return fs.readFileSync(targetReal, 'utf8');
+      if (gitRes.refValid) {
+        anyValidRef = true;
       }
-    } catch {
-      // fall back to hunk lines
     }
+    // If the commit ref exists in git but the file wasn't in it, never fall back to wrong-branch disk
+    if (anyValidRef) {
+      return null;
+    }
+  }
+
+  try {
+    const abs = path.resolve(repoReal, normPath);
+    const targetReal = fs.realpathSync(abs);
+    const rel = path.relative(repoReal, targetReal);
+    if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      return null;
+    }
+    if (fs.statSync(targetReal).isFile()) {
+      return fs.readFileSync(targetReal, 'utf8');
+    }
+  } catch {
+    // fall back to hunk lines
   }
   return null;
 }
@@ -537,6 +1114,16 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
         if (!matchesRuleGlobs(normPath, rule.globs ?? [], rule.excludeGlobs)) continue;
 
         const addedEntries = getAddedEntriesFromFile(file);
+        const hunkLineMap = new Map<number, string>();
+        for (const hunk of file.hunks) {
+          for (const dl of hunk.lines) {
+            if (dl.type !== 'del' && dl.newLineNumber !== null) {
+              hunkLineMap.set(dl.newLineNumber, dl.content);
+            }
+          }
+        }
+        const buildLineLookup = (rawLines: string[] | null) => (ln: number): string | undefined =>
+          rawLines ? rawLines[ln - 1] : hunkLineMap.get(ln);
 
         if (rule.engine === 'structure') {
           const hitsDisallowed =
@@ -548,16 +1135,18 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
           if (!hitsDisallowed && !outsideAllowed) continue;
 
           if (compiledRegex) {
-            const fullContent = getFileContentForDryRun(file, req.repoPath);
+            const fullContent = getFileContentForDryRun(file, req.repoPath, run);
             let matchedEntry: { line: number; snippet: string } | null = null;
             if (fullContent !== null) {
               const rawLines = fullContent.split('\n');
+              const getLine = buildLineLookup(rawLines);
               const strippedLines = (
-                normPath.endsWith('.ts') || normPath.endsWith('.js')
+                TS_JS_FILE_RE.test(normPath)
                   ? stripTsCommentsAndStrings(fullContent)
                   : fullContent
               ).split('\n');
               for (const entry of addedEntries) {
+                if (isLineIgnoredInRawLines(getLine, entry.line, rule.id)) continue;
                 if (compiledRegex.test(strippedLines[entry.line - 1] ?? '')) {
                   matchedEntry = {
                     line: entry.line,
@@ -567,11 +1156,12 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
                 }
               }
             } else {
+              const getLine = buildLineLookup(null);
               for (const entry of addedEntries) {
-                const scan =
-                  normPath.endsWith('.ts') || normPath.endsWith('.js')
-                    ? stripTsCommentsAndStrings(entry.content)
-                    : entry.content;
+                if (isLineIgnoredInRawLines(getLine, entry.line, rule.id)) continue;
+                const scan = TS_JS_FILE_RE.test(normPath)
+                  ? stripTsCommentsAndStrings(entry.content)
+                  : entry.content;
                 if (compiledRegex.test(scan)) {
                   matchedEntry = { line: entry.line, snippet: entry.content.trim() };
                   break;
@@ -585,10 +1175,15 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
               snippet: matchedEntry.snippet,
             });
           } else {
+            const fullContent = getFileContentForDryRun(file, req.repoPath, run);
+            const rawLines = fullContent !== null ? fullContent.split('\n') : null;
+            const getLine = buildLineLookup(rawLines);
             const first = addedEntries[0];
+            const checkLine = first?.line ?? 1;
+            if (isLineIgnoredInRawLines(getLine, checkLine, rule.id)) continue;
             allPrMatches.push({
               filePath: normPath,
-              line: first?.line ?? 1,
+              line: checkLine,
               snippet: first?.content.trim() || normPath,
             });
           }
@@ -596,18 +1191,19 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
         }
 
         if (rule.engine === 'ast-regex' && compiledRegex) {
-          const fullContent = getFileContentForDryRun(file, req.repoPath);
+          const fullContent = getFileContentForDryRun(file, req.repoPath, run);
           if (fullContent !== null) {
             const rawLines = fullContent.split('\n');
-            const stripped =
-              normPath.endsWith('.ts') || normPath.endsWith('.js')
-                ? stripTsCommentsAndStrings(fullContent)
-                : fullContent
-                    .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '))
-                    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '))
-                    .replace(/\/\/[^\r\n]*/g, (m) => ' '.repeat(m.length));
+            const getLine = buildLineLookup(rawLines);
+            const stripped = TS_JS_FILE_RE.test(normPath)
+              ? stripTsCommentsAndStrings(fullContent)
+              : fullContent
+                  .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '))
+                  .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '))
+                  .replace(/\/\/[^\r\n]*/g, (m) => ' '.repeat(m.length));
             const strippedLines = stripped.split('\n');
             for (const entry of addedEntries) {
+              if (isLineIgnoredInRawLines(getLine, entry.line, rule.id)) continue;
               if (compiledRegex.test(strippedLines[entry.line - 1] ?? '')) {
                 allPrMatches.push({
                   filePath: normPath,
@@ -617,11 +1213,12 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
               }
             }
           } else {
+            const getLine = buildLineLookup(null);
             for (const entry of addedEntries) {
-              const scan =
-                normPath.endsWith('.ts') || normPath.endsWith('.js')
-                  ? stripTsCommentsAndStrings(entry.content)
-                  : entry.content;
+              if (isLineIgnoredInRawLines(getLine, entry.line, rule.id)) continue;
+              const scan = TS_JS_FILE_RE.test(normPath)
+                ? stripTsCommentsAndStrings(entry.content)
+                : entry.content;
               if (compiledRegex.test(scan)) {
                 allPrMatches.push({
                   filePath: normPath,
@@ -636,11 +1233,12 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
 
         if (rule.engine === 'ast-grep' && rule.pattern) {
           const fileLang = inferAstGrepLanguageKey(rule.astGrepLanguage, normPath);
-          const fullContent = getFileContentForDryRun(file, req.repoPath);
+          const fullContent = getFileContentForDryRun(file, req.repoPath, run);
           const addedLineSet = new Set(addedEntries.map((e) => e.line));
 
           if (fullContent !== null) {
             const rawLines = fullContent.split('\n');
+            const getLine = buildLineLookup(rawLines);
             const matches = matchAstGrepInContent(
               fullContent,
               rule.pattern,
@@ -650,6 +1248,7 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
             let fileHits = 0;
             for (const m of matches) {
               if (fileHits >= MAX_DRY_RUN_AST_GREP_MATCHES_PER_FILE) break;
+              if (isLineIgnoredInRawLines(getLine, m.startLine, rule.id)) continue;
               const overlaps =
                 file.status === 'added' ||
                 rangeOverlapsLineSet(m.startLine, m.endLine, addedLineSet);
@@ -668,6 +1267,7 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
               fileHits++;
             }
           } else if (addedEntries.length > 0) {
+            const getLine = buildLineLookup(null);
             let fileHits = 0;
             for (const hunk of file.hunks) {
               if (fileHits >= MAX_DRY_RUN_AST_GREP_MATCHES_PER_FILE) break;
@@ -702,6 +1302,7 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
                 }
                 if (!touchesAdd) continue;
                 const mappedLine = hunkLines[startIdx]?.line ?? 1;
+                if (isLineIgnoredInRawLines(getLine, mappedLine, rule.id)) continue;
                 const snippet =
                   m.text
                     .trim()
@@ -721,9 +1322,11 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
         }
 
         if (rule.engine === 'ai-scoped') {
+          const getLine = buildLineLookup(null);
           const triggers = (rule.triggers ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean);
           if (triggers.length > 0) {
             for (const entry of addedEntries) {
+              if (isLineIgnoredInRawLines(getLine, entry.line, rule.id)) continue;
               const lower = entry.content.toLowerCase();
               if (triggers.some((t) => lower.includes(t))) {
                 allPrMatches.push({
@@ -734,11 +1337,16 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
               }
             }
           } else if (addedEntries.length > 0) {
-            allPrMatches.push({
-              filePath: normPath,
-              line: addedEntries[0].line,
-              snippet: addedEntries[0].content.trim() || normPath,
-            });
+            const firstNonIgnored = addedEntries.find(
+              (entry) => !isLineIgnoredInRawLines(getLine, entry.line, rule.id),
+            );
+            if (firstNonIgnored) {
+              allPrMatches.push({
+                filePath: normPath,
+                line: firstNonIgnored.line,
+                snippet: firstNonIgnored.content.trim() || normPath,
+              });
+            }
           }
         }
       }

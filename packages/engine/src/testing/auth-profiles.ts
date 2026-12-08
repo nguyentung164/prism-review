@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -115,9 +116,18 @@ function normalizeBaseUrl(rawUrl: string): string {
   if (!trimmed) return '';
   try {
     const parsed = new URL(trimmed);
-    return parsed.toString().replace(/\/+$/, '');
+    // Redact embedded credentials, query string secrets, and fragments BEFORE persisting to disk
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    const cleanedPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanedPath}`;
   } catch {
-    return trimmed.replace(/\/+$/, '');
+    return trimmed
+      .replace(/[?#].*$/, '')
+      .replace(/^(https?:\/\/)[^/@\s]+@/i, '$1')
+      .replace(/\/+$/, '');
   }
 }
 
@@ -516,13 +526,15 @@ function isPrivateOrLoopbackIpv4(ip: string): boolean {
     if (!Number.isInteger(n) || n < 0 || n > 255) return false;
     nums.push(n);
   }
-  const [a, b] = nums;
+  const [a, b, c, d] = nums;
   // Loopback: 127.0.0.0/8
   if (a === 127) return true;
   // Private LAN (RFC 1918): 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
   if (a === 10) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
+  // Explicitly block Alibaba Cloud IMDS IP inside CGNAT range
+  if (a === 100 && b === 100 && c === 100 && d === 200) return false;
   // Tailscale / CGNAT private range: 100.64.0.0/10
   if (a === 100 && b >= 64 && b <= 127) return true;
   return false;
@@ -580,6 +592,15 @@ function isLoopbackOrPrivateLanHost(hostname: string): boolean {
   return false;
 }
 
+/**
+ * Strictly loopback-only host check for self-signed local HTTPS dev servers.
+ * NEVER matches RFC1918 LAN, mDNS `.local`, CGNAT, or public hosts.
+ */
+function isLoopbackOnlyHostname(hostname: string): boolean {
+  const bare = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return bare === 'localhost' || bare === '127.0.0.1' || bare === '::1' || bare === '0:0:0:0:0:0:0:1';
+}
+
 function validateLoginUrl(rawUrl: string): URL {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
@@ -596,6 +617,12 @@ function validateLoginUrl(rawUrl: string): URL {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(
       `Unsupported loginUrl protocol "${parsed.protocol}": only http: and https: are allowed`,
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      'Refusing loginUrl with embedded URL credentials; sign in interactively in the browser window instead',
     );
   }
 
@@ -673,8 +700,11 @@ export async function captureAuthProfileInteractive(
       args: ['--no-sandbox', '--disable-dev-shm-usage'],
     });
 
+    const allowLoopbackSelfSigned =
+      parsedLoginUrl.protocol === 'https:' && isLoopbackOnlyHostname(parsedLoginUrl.hostname);
     const context: BrowserContext = await browser.newContext({
       viewport: { width: 1280, height: 800 },
+      ...(allowLoopbackSelfSigned ? { ignoreHTTPSErrors: true } : {}),
     });
     const page: Page = await context.newPage();
 
@@ -937,6 +967,143 @@ async function readBoundedResponseText(response: Response, maxBytes: number): Pr
   return Buffer.concat(chunks, totalBytes).toString('utf8');
 }
 
+function isPlainHttpToHttpsPortError(status: number, body: string): boolean {
+  if (status !== 400) return false;
+  return /plain\s+http.*https|sent\s+to\s+https\s+port|http\s+request.*https\s+port|use\s+https/i.test(
+    body,
+  );
+}
+
+function isConnectionRefusedError(err: unknown): boolean {
+  const record = err as { code?: unknown; cause?: { code?: unknown } } | null | undefined;
+  const code =
+    typeof record?.cause?.code === 'string'
+      ? record.cause.code
+      : typeof record?.code === 'string'
+        ? record.code
+        : '';
+  return code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH';
+}
+
+/**
+ * Probes a self-signed HTTPS dev server strictly on loopback `127.0.0.1:<port>`.
+ * Uses Node `https.request` with `rejectUnauthorized: false` scoped solely to loopback `127.0.0.1`
+ * and never follows redirects (`https.request` does not auto-follow 3xx).
+ */
+async function probeLoopbackSelfSignedHttpsDevServer(
+  port: number,
+  timeoutMs: number,
+): Promise<DetectedDevServer | null> {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const effectiveTimeout = Math.max(150, timeoutMs);
+  const url = `https://127.0.0.1:${port}`;
+  const startedAt = performance.now();
+
+  return new Promise<DetectedDevServer | null>((resolve) => {
+    let settled = false;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (val: DetectedDevServer | null): void => {
+      if (settled) return;
+      settled = true;
+      if (hardTimer) clearTimeout(hardTimer);
+      resolve(val);
+    };
+
+    const req = https.request(
+      {
+        protocol: 'https:',
+        hostname: '127.0.0.1',
+        port,
+        path: '/',
+        method: 'GET',
+        rejectUnauthorized: false,
+        agent: false,
+        timeout: effectiveTimeout,
+        headers: {
+          Accept: 'text/html,application/json;q=0.9,*/*;q=0.8',
+          Connection: 'close',
+        },
+      },
+      (res) => {
+        const statusCode = res.statusCode ?? 0;
+        if (statusCode < 100 || statusCode >= 600) {
+          res.resume();
+          finish(null);
+          return;
+        }
+        const rawContentType = res.headers['content-type'];
+        const contentType = Array.isArray(rawContentType)
+          ? rawContentType.join(', ')
+          : (rawContentType ?? '');
+        const rawPoweredBy = res.headers['x-powered-by'];
+        const poweredBy = Array.isArray(rawPoweredBy)
+          ? rawPoweredBy.join(', ')
+          : (rawPoweredBy ?? '');
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let finalized = false;
+
+        const completeFromChunks = (): void => {
+          if (finalized) return;
+          finalized = true;
+          const body = chunks.length > 0 ? Buffer.concat(chunks, totalBytes).toString('utf8') : '';
+          const responsiveMs = Math.max(0, Math.round(performance.now() - startedAt));
+          const framework = detectFrameworkFromResponse(body, contentType, poweredBy);
+          const title = extractHtmlTitle(body);
+          finish({
+            url,
+            port,
+            framework,
+            statusCode,
+            ...(title ? { title } : {}),
+            responsiveMs,
+          });
+        };
+
+        res.on('data', (chunk: Buffer | string) => {
+          if (finalized) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          const remaining = MAX_PROBE_BODY_BYTES - totalBytes;
+          if (remaining <= 0) {
+            res.destroy();
+            completeFromChunks();
+            return;
+          }
+          if (buf.byteLength >= remaining) {
+            chunks.push(buf.subarray(0, remaining));
+            totalBytes += remaining;
+            res.destroy();
+            completeFromChunks();
+            return;
+          }
+          chunks.push(buf);
+          totalBytes += buf.byteLength;
+        });
+
+        res.on('end', completeFromChunks);
+        res.on('close', completeFromChunks);
+        res.on('error', () => finish(null));
+      },
+    );
+
+    hardTimer = setTimeout(() => {
+      req.destroy();
+      finish(null);
+    }, effectiveTimeout);
+
+    req.on('timeout', () => {
+      req.destroy();
+      finish(null);
+    });
+    req.on('error', () => {
+      finish(null);
+    });
+    req.end();
+  });
+}
+
 async function probeDevServerPort(port: number): Promise<DetectedDevServer | null> {
   const url = `http://127.0.0.1:${port}`;
   const startedAt = performance.now();
@@ -944,7 +1111,7 @@ async function probeDevServerPort(port: number): Promise<DetectedDevServer | nul
   try {
     const response = await fetch(url, {
       method: 'GET',
-      redirect: 'follow',
+      redirect: 'manual',
       signal: AbortSignal.timeout(DEV_SERVER_PROBE_TIMEOUT_MS),
       headers: {
         Accept: 'text/html,application/json;q=0.9,*/*;q=0.8',
@@ -955,6 +1122,12 @@ async function probeDevServerPort(port: number): Promise<DetectedDevServer | nul
     const poweredBy = response.headers.get('x-powered-by') ?? '';
     const body = await readBoundedResponseText(response, MAX_PROBE_BODY_BYTES);
     const responsiveMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+    if (isPlainHttpToHttpsPortError(response.status, body)) {
+      const remainingMs = Math.max(250, DEV_SERVER_PROBE_TIMEOUT_MS - responsiveMs);
+      const httpsDetected = await probeLoopbackSelfSignedHttpsDevServer(port, remainingMs);
+      if (httpsDetected) return httpsDetected;
+    }
 
     const framework = detectFrameworkFromResponse(body, contentType, poweredBy);
     const title = extractHtmlTitle(body);
@@ -967,8 +1140,16 @@ async function probeDevServerPort(port: number): Promise<DetectedDevServer | nul
       ...(title ? { title } : {}),
       responsiveMs,
     };
-  } catch {
-    return null;
+  } catch (err) {
+    // Nothing is listening on this port — return immediately without an HTTPS retry
+    if (isConnectionRefusedError(err)) {
+      return null;
+    }
+    // Plain HTTP probe against a local self-signed HTTPS dev server (e.g. `ng serve --ssl`,
+    // `vite --https`) typically closes/resets the socket — retry via loopback-only HTTPS probe.
+    const elapsedMs = Math.max(0, Math.round(performance.now() - startedAt));
+    const remainingMs = Math.max(250, DEV_SERVER_PROBE_TIMEOUT_MS - elapsedMs);
+    return probeLoopbackSelfSignedHttpsDevServer(port, remainingMs);
   }
 }
 

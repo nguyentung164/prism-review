@@ -326,7 +326,7 @@ describe('Backend API Functional & Security Runner (api-runner)', () => {
     expect(postOrdersBadPayload).toBeDefined();
     expect(postOrdersBadPayload?.status).toBe('failed');
     expect(postOrdersBadPayload?.actualStatus).toBe(500);
-    expect(postOrdersBadPayload?.expectedStatus).toEqual([400, 422, 401, 403]);
+    expect(postOrdersBadPayload?.expectedStatus).toEqual([400, 422]);
     expect(postOrdersBadPayload?.error).toMatch(/500|crash/i);
     expect(postOrdersBadPayload?.probableFilePath).toBe('apps/api/src/orders.router.ts');
 

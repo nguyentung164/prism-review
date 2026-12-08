@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -362,7 +362,7 @@ function writeStore(filePath: string, entries: RegressionMemoryEntry[]): void {
     entries,
   };
   const serialized = JSON.stringify(payload, null, 2);
-  const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
 
   try {
     fs.writeFileSync(tmpFile, serialized, 'utf8');
@@ -1044,11 +1044,37 @@ function buildRegressionPlaywrightCode(params: {
 // Normalization & Utility Helpers
 // ============================================================================
 
+function canonicalizeRepoPathBestEffort(rawPath: string): string {
+  try {
+    return fs.realpathSync(rawPath);
+  } catch {
+    if (!path.isAbsolute(rawPath)) {
+      return rawPath;
+    }
+    // Walk up to nearest existing ancestor so macOS symlink prefixes (/tmp -> /private/tmp,
+    // /var -> /private/var) still resolve consistently even if the leaf directory doesn't exist yet.
+    const tail: string[] = [];
+    let cursor = rawPath;
+    while (cursor !== path.dirname(cursor)) {
+      tail.unshift(path.basename(cursor));
+      cursor = path.dirname(cursor);
+      try {
+        const ancestorReal = fs.realpathSync(cursor);
+        return path.join(ancestorReal, ...tail);
+      } catch {
+        // continue walking up
+      }
+    }
+    return rawPath;
+  }
+}
+
 function normalizeRepoPath(repoPath: string): string {
-  const trimmed = repoPath.trim().replace(/\\/g, '/');
+  const trimmed = repoPath.trim();
   if (!trimmed) return '';
-  if (trimmed === '/') return '/';
-  return trimmed.replace(/\/+$/, '');
+  const canonical = canonicalizeRepoPathBestEffort(trimmed).replace(/\\/g, '/');
+  if (canonical === '/') return '/';
+  return canonical.replace(/\/+$/, '');
 }
 
 function normalizeRoutePath(routePath: string): string {

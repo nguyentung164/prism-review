@@ -8,7 +8,12 @@ import type {
   ReviewRule,
 } from '@prism/shared';
 import { matchesRuleGlobs, stripInlineIgnoredFindings } from '../rules/loader.js';
-import { getOrParseSourceFile } from './repo-dna.js';
+import {
+  findTemplateControlFlowLines,
+  getOrParseSourceFile,
+  isOnPushExpression,
+  resolveTopLevelVarInitNode,
+} from './repo-dna.js';
 
 interface StyleOccurrence {
   filePath: string;
@@ -18,11 +23,117 @@ interface StyleOccurrence {
   isMixedInFile?: boolean;
   /** True when this HTTP occurrence is inside an @Component class (covered by ng-component-direct-http) */
   inComponentClass?: boolean;
+  /** True when this control-flow occurrence comes from an inline `@Component({ template })` in a `.ts` file */
+  isInlineTemplate?: boolean;
+}
+
+interface MixedPairOccurrence {
+  filePath: string;
+  aLine: number;
+  bLine: number;
+  aSnippet?: string;
+  bSnippet?: string;
+  isInlineTemplate?: boolean;
 }
 
 const ANGULAR_CLASS_DECORATORS = new Set(['Component', 'Injectable', 'Directive', 'Pipe']);
 const HTTP_WRAPPER_NAME_RE =
-  /(^base.*api|^api.*(?:service|client)|^rest.*client|http.*(?:service|wrapper|client))/i;
+  /(^base(?:api|http|rest)|^(?:api|rest|http)(?:base|core|common|wrapper|helper|client|api)?(?:service|client|wrapper)$|^(?:core|shared|common)(?:api|http)(?:service|client|wrapper)$)/i;
+const ANGULAR_FUNCTIONAL_DI_TYPE_RE =
+  /\b(HttpInterceptorFn|CanActivateFn|CanActivateChildFn|CanDeactivateFn|CanMatchFn|CanLoadFn|ResolveFn)\b/;
+const HTTP_INTERCEPTOR_FN_TYPE_RE = /\b(HttpInterceptorFn|HttpHandlerFn)\b/;
+const HTTP_REQUEST_TYPE_RE = /\bHttpRequest\b/;
+const HTTP_HANDLER_OR_EVENT_RE = /\b(HttpHandlerFn|HttpHandler|HttpEvent)\b/;
+
+function isHttpInterceptorCallable(
+  params: ts.NodeArray<ts.ParameterDeclaration>,
+  returnType: ts.TypeNode | undefined,
+  sf: ts.SourceFile,
+): boolean {
+  if (returnType && HTTP_INTERCEPTOR_FN_TYPE_RE.test(returnType.getText(sf))) return true;
+  if (params.some((p) => p.type && HTTP_INTERCEPTOR_FN_TYPE_RE.test(p.type.getText(sf)))) {
+    return true;
+  }
+  const hasHttpRequestParam = params.some(
+    (p) => p.type && HTTP_REQUEST_TYPE_RE.test(p.type.getText(sf)),
+  );
+  if (hasHttpRequestParam) {
+    const hasHandlerOrNext =
+      params.some(
+        (p) =>
+          (p.type && HTTP_HANDLER_OR_EVENT_RE.test(p.type.getText(sf))) ||
+          (ts.isIdentifier(p.name) && p.name.text === 'next'),
+      ) || Boolean(returnType && HTTP_HANDLER_OR_EVENT_RE.test(returnType.getText(sf)));
+    if (hasHandlerOrNext) return true;
+  }
+  return false;
+}
+
+function unwrapTsExpr(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  while (
+    ts.isAsExpression(cur) ||
+    ts.isSatisfiesExpression(cur) ||
+    ts.isParenthesizedExpression(cur) ||
+    ts.isNonNullExpression(cur) ||
+    ts.isTypeAssertionExpression(cur)
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isInsideFunctionalAngularDi(node: ts.Node, sf: ts.SourceFile): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  let foundClass = false;
+  while (cur) {
+    if (ts.isClassDeclaration(cur)) {
+      foundClass = true;
+      break;
+    }
+    if (
+      (ts.isVariableDeclaration(cur) ||
+        ts.isPropertyDeclaration(cur) ||
+        ts.isParameter(cur)) &&
+      cur.type
+    ) {
+      if (ANGULAR_FUNCTIONAL_DI_TYPE_RE.test(cur.type.getText(sf))) return true;
+    }
+    if (
+      (ts.isAsExpression(cur) ||
+        ts.isSatisfiesExpression(cur) ||
+        ts.isTypeAssertionExpression(cur)) &&
+      ANGULAR_FUNCTIONAL_DI_TYPE_RE.test(cur.type.getText(sf))
+    ) {
+      return true;
+    }
+    if (
+      ts.isFunctionDeclaration(cur) ||
+      ts.isArrowFunction(cur) ||
+      ts.isFunctionExpression(cur) ||
+      ts.isMethodDeclaration(cur)
+    ) {
+      if (cur.type && ANGULAR_FUNCTIONAL_DI_TYPE_RE.test(cur.type.getText(sf))) return true;
+      if (isHttpInterceptorCallable(cur.parameters, cur.type, sf)) {
+        return true;
+      }
+    }
+    cur = cur.parent;
+  }
+  // Constructor DI is syntactically impossible outside a class (e.g. functional guards/resolvers/interceptors/providers)
+  return !foundClass;
+}
+
+function fileHasDeletedChangeDetection(file: ParsedFileDiff): boolean {
+  for (const h of file.hunks) {
+    for (const l of h.lines) {
+      if (l.type === 'del' && /\bchangeDetection\b/.test(l.content)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function getAngularDecoratorNames(cls: ts.ClassDeclaration, sf: ts.SourceFile): Set<string> {
   const names = new Set<string>();
@@ -41,10 +152,6 @@ function getAngularDecoratorNames(cls: ts.ClassDeclaration, sf: ts.SourceFile): 
     }
   }
   return names;
-}
-
-function stripHtmlCommentsPreserveLines(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
 }
 
 function getLine(sf: ts.SourceFile, node: ts.Node): number {
@@ -81,6 +188,46 @@ function findFirstTouchedLineInRange(
     if (addedLines.has(ln)) return ln;
   }
   return null;
+}
+
+function findFirstTouchedCodeLineInRange(
+  file: ParsedFileDiff,
+  addedLines: Set<number>,
+  contentLines: string[],
+  startLine: number,
+  endLine = startLine,
+): number | null {
+  if (file.status === 'added') return startLine;
+  for (let ln = startLine; ln <= endLine; ln++) {
+    if (!addedLines.has(ln)) continue;
+    const trimmed = (contentLines[ln - 1] ?? '').trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) {
+      continue;
+    }
+    return ln;
+  }
+  return null;
+}
+
+function classExtendsHttpWrapper(
+  cls: ts.ClassDeclaration,
+  sf: ts.SourceFile,
+  baseApiName?: string,
+): boolean {
+  if (!cls.heritageClauses) return false;
+  for (const clause of cls.heritageClauses) {
+    if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+    for (const exprWithArgs of clause.types) {
+      const parentTypeName = exprWithArgs.expression.getText(sf);
+      if (
+        (baseApiName && parentTypeName === baseApiName) ||
+        HTTP_WRAPPER_NAME_RE.test(parentTypeName)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function getSnippet(contentLines: string[], line: number): string | undefined {
@@ -153,33 +300,59 @@ function createDriftMetricAndFindings(opts: {
   suggestionTemplate: (outlierLabel: string, canonicalLabel: string) => string;
   runId: string;
   unitByFile: Map<string, string>;
+  filesByPath: Map<string, ParsedFileDiff>;
   rule?: ReviewRule;
   /** Optional predicate: returns true if a dedicated AST rule already emits a finding on this exact occurrence */
   isCoveredByAstRule?: (occ: StyleOccurrence) => boolean;
 }): { metric: ConsistencyMetric | null; findings: Finding[] } {
-  const total = opts.aOccurrences.length + opts.bOccurrences.length;
+  const matchesOccurrenceGlob = (o: StyleOccurrence): boolean => {
+    if (!opts.rule) return true;
+    const globs = opts.rule.globs ?? [];
+    // Inline `@Component({ template })` in `.component.ts` / `.ts` must match `drift-template-control-flow`
+    // consistently between `consistencyMetrics` and emitted `findings` even when default rule globs list `**/*.html`!
+    const effectiveGlobs =
+      o.isInlineTemplate &&
+      opts.ruleId === 'drift-template-control-flow' &&
+      globs.some((g) => g.toLowerCase().endsWith('.html'))
+        ? Array.from(
+            new Set([
+              ...globs,
+              ...globs
+                .filter((g) => g.toLowerCase().endsWith('.html'))
+                .flatMap((g) => [
+                  g.replace(/\.html$/i, '.component.ts'),
+                  g.replace(/\.html$/i, '.ts'),
+                ]),
+            ]),
+          )
+        : globs;
+    return matchesRuleGlobs(o.filePath, effectiveGlobs, opts.rule.excludeGlobs);
+  };
+
+  // Scope BOTH variants and outliers consistently by rule globs so chart percentages and driftScore never contradict!
+  const scopedA = opts.rule ? opts.aOccurrences.filter(matchesOccurrenceGlob) : opts.aOccurrences;
+  const scopedB = opts.rule ? opts.bOccurrences.filter(matchesOccurrenceGlob) : opts.bOccurrences;
+  const total = scopedA.length + scopedB.length;
   if (total === 0) return { metric: null, findings: [] };
 
   const variants = buildVariants(
     opts.aLabel,
-    opts.aOccurrences,
+    scopedA,
     opts.bLabel,
-    opts.bOccurrences,
+    scopedB,
     opts.canonicalLabel,
   );
 
-  const outliers =
-    opts.canonicalLabel === opts.aLabel ? opts.bOccurrences : opts.aOccurrences;
-  const outlierLabel =
-    opts.canonicalLabel === opts.aLabel ? opts.bLabel : opts.aLabel;
+  const outliers = opts.canonicalLabel === opts.aLabel ? scopedB : scopedA;
+  const outlierLabel = opts.canonicalLabel === opts.aLabel ? opts.bLabel : opts.aLabel;
 
   // Include intra-file mixed occurrences as outliers even when repo baseline is `'mixed'` (S1-C4-18)
-  const mixedInCanonical = (
-    opts.canonicalLabel === opts.aLabel ? opts.aOccurrences : opts.bOccurrences
-  ).filter((o) => o.isMixedInFile);
+  const mixedInCanonical = (opts.canonicalLabel === opts.aLabel ? scopedA : scopedB).filter(
+    (o) => o.isMixedInFile,
+  );
   const mixedInOutliers = outliers.filter((o) => o.isMixedInFile);
 
-  const hasIntraPrSplit = opts.aOccurrences.length > 0 && opts.bOccurrences.length > 0;
+  const hasIntraPrSplit = scopedA.length > 0 && scopedB.length > 0;
   const effectiveOutliers =
     opts.hasClearRepoBaseline || hasIntraPrSplit
       ? [...outliers, ...mixedInCanonical]
@@ -201,32 +374,7 @@ function createDriftMetricAndFindings(opts: {
     };
   }
 
-  const driftScore =
-    total > 0 ? Math.min(100, Math.round((effectiveOutliers.length / total) * 100)) : 0;
-
-  const metric: ConsistencyMetric = {
-    id: opts.id,
-    name: opts.name,
-    description: opts.description,
-    canonicalLabel: opts.canonicalLabel,
-    repoBaseline: opts.repoBaseline,
-    variants,
-    outlierFiles: effectiveOutliers.map((o) => o.filePath),
-    driftScore,
-  };
-
-  const scopedOutliers = opts.rule
-    ? effectiveOutliers.filter((o) =>
-        matchesRuleGlobs(o.filePath, opts.rule!.globs ?? [], opts.rule!.excludeGlobs),
-      )
-    : effectiveOutliers;
-
-  // Avoid emitting a duplicate drift finding when a dedicated AST rule already covers the exact same line (S2-C3-NEW-05)
-  const emittedOutliers = opts.isCoveredByAstRule
-    ? scopedOutliers.filter((o) => !opts.isCoveredByAstRule!(o))
-    : scopedOutliers;
-
-  const findings: Finding[] = emittedOutliers.map((o) => ({
+  const buildFindingForOccurrence = (o: StyleOccurrence): Finding => ({
     id: `drift-${opts.id}-${opts.runId}-${o.filePath}-${o.line}`,
     runId: opts.runId,
     unitId: opts.unitByFile.get(o.filePath) ?? o.filePath,
@@ -250,7 +398,38 @@ function createDriftMetricAndFindings(opts: {
     verified: true,
     confidence: 1.0,
     ...(opts.rule?.mode === 'shadow' ? { shadow: true } : {}),
-  }));
+  });
+
+  // Reconcile inline ignores (`prism-ignore-next-line` / `prism-ignore-file`) BEFORE computing
+  // `metric.outlierFiles` and `metric.driftScore` so ignored lines never inflate drift metrics!
+  const probeFindings = effectiveOutliers.map(buildFindingForOccurrence);
+  const nonIgnoredProbes = stripInlineIgnoredFindings(probeFindings, opts.filesByPath);
+  const nonIgnoredKeys = new Set(nonIgnoredProbes.map((f) => `${f.filePath}\0${f.line}`));
+  const activeOutliers = effectiveOutliers.filter((o) =>
+    nonIgnoredKeys.has(`${o.filePath}\0${o.line}`),
+  );
+
+  const isShadow = opts.rule?.mode === 'shadow';
+  const driftScore =
+    !isShadow && total > 0 ? Math.min(100, Math.round((activeOutliers.length / total) * 100)) : 0;
+
+  const metric: ConsistencyMetric = {
+    id: opts.id,
+    name: opts.name,
+    description: opts.description,
+    canonicalLabel: opts.canonicalLabel,
+    repoBaseline: opts.repoBaseline,
+    variants,
+    outlierFiles: isShadow ? [] : activeOutliers.map((o) => o.filePath),
+    driftScore,
+  };
+
+  // Avoid emitting a duplicate drift finding when an ENFORCED dedicated AST rule already covers the exact same line (S2-C3-NEW-05)
+  const emittedOutliers = opts.isCoveredByAstRule
+    ? activeOutliers.filter((o) => !opts.isCoveredByAstRule!(o))
+    : activeOutliers;
+
+  const findings: Finding[] = emittedOutliers.map(buildFindingForOccurrence);
 
   return { metric, findings };
 }
@@ -271,15 +450,18 @@ export function analyzeConsistencyDrift(
     filesByPath.set(f.path.replace(/\\/g, '/').replace(/^\.\//, ''), f);
   }
 
-  // Buckets
+  // Buckets (pure A, pure B, and intra-file mixed pairs — mixed pairs are assigned to non-canonical bucket!)
   const diInject: StyleOccurrence[] = [];
   const diCtor: StyleOccurrence[] = [];
+  const diMixed: MixedPairOccurrence[] = [];
 
   const stateSignals: StyleOccurrence[] = [];
   const stateRxjs: StyleOccurrence[] = [];
+  const stateMixed: MixedPairOccurrence[] = [];
 
   const cfModern: StyleOccurrence[] = [];
   const cfLegacy: StyleOccurrence[] = [];
+  const cfMixed: MixedPairOccurrence[] = [];
 
   const cdOnPush: StyleOccurrence[] = [];
   const cdDefault: StyleOccurrence[] = [];
@@ -289,58 +471,62 @@ export function analyzeConsistencyDrift(
 
   const baseApiName = gp.baseApiServiceName;
 
-  const scanTemplateControlFlow = (
+  const findTouchedControlFlowInTemplate = (
     file: ParsedFileDiff,
     addedLines: Set<number>,
     rawTemplate: string,
-    rawContentLines: string[],
     baseLineOffset = 0,
-  ): void => {
-    const stripped = stripHtmlCommentsPreserveLines(rawTemplate);
-    const lines = stripped.split('\n');
+  ): { modernLine: number | null; legacyLine: number | null } => {
+    const { modernLines, legacyLines } = findTemplateControlFlowLines(rawTemplate);
     let modernLine: number | null = null;
     let legacyLine: number | null = null;
 
-    for (let idx = 0; idx < lines.length; idx++) {
-      const lineNum = idx + 1 + baseLineOffset;
-      if (findFirstTouchedLineInRange(file, addedLines, lineNum) === null) continue;
-      const l = lines[idx];
-      if (modernLine === null && /@(if|for|switch)\s*\(/.test(l)) {
+    for (const relLine of modernLines) {
+      const lineNum = relLine + baseLineOffset;
+      if (findFirstTouchedLineInRange(file, addedLines, lineNum) !== null) {
         modernLine = lineNum;
-      }
-      if (legacyLine === null && /\*ng(If|For|Switch)\b/.test(l)) {
-        legacyLine = lineNum;
+        break;
       }
     }
-
-    if (legacyLine !== null && modernLine !== null) {
-      // Symmetrical mixed handling according to repo baseline (S1-C4-21)
-      if (gp.controlFlowStyle === 'structural-star') {
-        cfModern.push({
-          filePath: file.path,
-          line: modernLine,
-          snippet: getSnippet(rawContentLines, modernLine),
-          isMixedInFile: true,
-        });
-      } else {
-        cfLegacy.push({
-          filePath: file.path,
-          line: legacyLine,
-          snippet: getSnippet(rawContentLines, legacyLine),
-          isMixedInFile: true,
-        });
+    for (const relLine of legacyLines) {
+      const lineNum = relLine + baseLineOffset;
+      if (findFirstTouchedLineInRange(file, addedLines, lineNum) !== null) {
+        legacyLine = lineNum;
+        break;
       }
+    }
+    return { modernLine, legacyLine };
+  };
+
+  const recordControlFlowForFile = (
+    filePath: string,
+    rawContentLines: string[],
+    modernLine: number | null,
+    legacyLine: number | null,
+    isInlineTemplate = false,
+  ): void => {
+    if (legacyLine !== null && modernLine !== null) {
+      cfMixed.push({
+        filePath,
+        aLine: modernLine,
+        bLine: legacyLine,
+        aSnippet: getSnippet(rawContentLines, modernLine),
+        bSnippet: getSnippet(rawContentLines, legacyLine),
+        ...(isInlineTemplate ? { isInlineTemplate: true } : {}),
+      });
     } else if (legacyLine !== null) {
       cfLegacy.push({
-        filePath: file.path,
+        filePath,
         line: legacyLine,
         snippet: getSnippet(rawContentLines, legacyLine),
+        ...(isInlineTemplate ? { isInlineTemplate: true } : {}),
       });
     } else if (modernLine !== null) {
       cfModern.push({
-        filePath: file.path,
+        filePath,
         line: modernLine,
         snippet: getSnippet(rawContentLines, modernLine),
+        ...(isInlineTemplate ? { isInlineTemplate: true } : {}),
       });
     }
   };
@@ -351,10 +537,16 @@ export function analyzeConsistencyDrift(
 
     const addedLines = getAddedLineSet(file);
 
-    // HTML templates -> control flow drift (comment-stripped, only touched lines on modified files)
+    // HTML templates -> control flow drift via `@angular/compiler` (ignores comments, text, attributes!)
     if (file.path.endsWith('.html')) {
       const rawLines = file.newContent.split('\n');
-      scanTemplateControlFlow(file, addedLines, file.newContent, rawLines, 0);
+      const { modernLine, legacyLine } = findTouchedControlFlowInTemplate(
+        file,
+        addedLines,
+        file.newContent,
+        0,
+      );
+      recordControlFlowForFile(file.path, rawLines, modernLine, legacyLine, false);
       continue;
     }
 
@@ -370,6 +562,7 @@ export function analyzeConsistencyDrift(
     const content = file.newContent;
     const contentLines = content.split('\n');
     const sf = getOrParseSourceFile(file.path, content, sourceFileCache);
+    const hasDeletedCd = file.status === 'modified' && fileHasDeletedChangeDetection(file);
 
     let injectLine: number | null = null;
     let ctorDiLine: number | null = null;
@@ -380,13 +573,42 @@ export function analyzeConsistencyDrift(
     let baseApiLine: number | null = null;
     let directHttpLine: number | null = null;
     let directHttpInComponent = false;
-    let isBaseApiOrInterceptor = false;
+    let isBaseApiOrInterceptor = /\.interceptor\.ts$/i.test(file.path);
+    let inlineModernLine: number | null = null;
+    let inlineLegacyLine: number | null = null;
+    let fileHasAngularContext = sf.statements.some(
+      (s) =>
+        ts.isImportDeclaration(s) &&
+        ts.isStringLiteral(s.moduleSpecifier) &&
+        s.moduleSpecifier.text.startsWith('@angular/'),
+    );
 
     const visit = (node: ts.Node): void => {
+      // Recognize Angular 15–20 functional HttpInterceptorFn declarations (type annotations, satisfies/as, param signatures)
+      if (
+        ((ts.isVariableDeclaration(node) ||
+          ts.isPropertyDeclaration(node) ||
+          ts.isParameter(node)) &&
+          node.type &&
+          HTTP_INTERCEPTOR_FN_TYPE_RE.test(node.type.getText(sf))) ||
+        ((ts.isAsExpression(node) ||
+          ts.isSatisfiesExpression(node) ||
+          ts.isTypeAssertionExpression(node)) &&
+          HTTP_INTERCEPTOR_FN_TYPE_RE.test(node.type.getText(sf))) ||
+        ((ts.isFunctionDeclaration(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isMethodDeclaration(node)) &&
+          isHttpInterceptorCallable(node.parameters, node.type, sf))
+      ) {
+        isBaseApiOrInterceptor = true;
+      }
+
       if (ts.isClassDeclaration(node)) {
         const clsName = node.name?.text ?? '';
         const angularDecorators = getAngularDecoratorNames(node, sf);
         const isAngularClass = angularDecorators.size > 0;
+        if (isAngularClass) fileHasAngularContext = true;
         const isComponent = angularDecorators.has('Component');
         const isAbstract =
           ts.canHaveModifiers(node) &&
@@ -399,14 +621,28 @@ export function analyzeConsistencyDrift(
           isBaseApiOrInterceptor = true;
         }
 
-        // Inspect heritageClauses: `extends BaseApiService` and `implements HttpInterceptor` (S1-C4-20)
+        // Duck-typed Angular HttpInterceptor class (e.g. extending a base interceptor without explicit `implements HttpInterceptor`)
+        for (const member of node.members) {
+          if (
+            ts.isMethodDeclaration(member) &&
+            ts.isIdentifier(member.name) &&
+            member.name.text === 'intercept' &&
+            isHttpInterceptorCallable(member.parameters, member.type, sf)
+          ) {
+            isBaseApiOrInterceptor = true;
+          }
+        }
+
+        // Inspect heritageClauses: `extends BaseApiService`, `extends *Interceptor`, and `implements HttpInterceptor` (S1-C4-20, K4-P2-18)
         let extendsHttpWrapper = false;
         if (node.heritageClauses) {
           for (const clause of node.heritageClauses) {
             for (const exprWithArgs of clause.types) {
               const parentTypeName = exprWithArgs.expression.getText(sf);
               if (clause.token === ts.SyntaxKind.ExtendsKeyword) {
-                if (
+                if (/Interceptor$/i.test(parentTypeName)) {
+                  isBaseApiOrInterceptor = true;
+                } else if (
                   (baseApiName && parentTypeName === baseApiName) ||
                   HTTP_WRAPPER_NAME_RE.test(parentTypeName)
                 ) {
@@ -431,50 +667,103 @@ export function analyzeConsistencyDrift(
           }
         }
 
-        // Check @Component changeDetection & inline template (only touched decorator on modified files)
+        // Check @Component changeDetection & inline template (only touched decorator/CD on modified files)
         if (ts.canHaveDecorators(node)) {
           const decs = ts.getDecorators(node) ?? [];
           for (const dec of decs) {
             if (!ts.isCallExpression(dec.expression)) continue;
-            if (dec.expression.expression.getText(sf) !== 'Component') continue;
+            const decExpr = dec.expression.expression;
+            const decName = ts.isIdentifier(decExpr)
+              ? decExpr.text
+              : ts.isPropertyAccessExpression(decExpr)
+                ? decExpr.name.text
+                : decExpr.getText(sf);
+            if (decName !== 'Component') continue;
             const range = getNodeLineRange(sf, dec);
-            const touchedDecLine = findFirstTouchedLineInRange(
-              file,
-              addedLines,
-              range.start,
-              range.end,
-            );
             const arg = dec.expression.arguments[0];
             if (arg && ts.isObjectLiteralExpression(arg)) {
-              // Inline template control-flow drift check (S1-C4-21)
+              // Inline template control-flow drift check (aggregated once per file!)
               const tplProp = arg.properties.find(
                 (p) =>
-                  ts.isPropertyAssignment(p) &&
-                  p.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'template',
+                  (ts.isPropertyAssignment(p) &&
+                    p.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'template') ||
+                  (ts.isShorthandPropertyAssignment(p) && p.name.text === 'template'),
               );
-              if (tplProp && ts.isPropertyAssignment(tplProp)) {
-                const init = tplProp.initializer;
-                if (ts.isNoSubstitutionTemplateLiteral(init) || ts.isStringLiteral(init)) {
-                  const tplStart = sf.getLineAndCharacterOfPosition(init.getStart(sf)).line + 1;
-                  scanTemplateControlFlow(file, addedLines, init.text, contentLines, tplStart - 1);
+              if (tplProp) {
+                let tplExpr: ts.Expression | undefined = ts.isPropertyAssignment(tplProp)
+                  ? unwrapTsExpr(tplProp.initializer)
+                  : resolveTopLevelVarInitNode(sf, 'template');
+                if (tplExpr && ts.isIdentifier(tplExpr)) {
+                  tplExpr = resolveTopLevelVarInitNode(sf, tplExpr.text);
+                }
+                if (tplExpr) {
+                  tplExpr = unwrapTsExpr(tplExpr);
+                }
+                if (
+                  tplExpr &&
+                  (ts.isNoSubstitutionTemplateLiteral(tplExpr) || ts.isStringLiteral(tplExpr))
+                ) {
+                  const tplStart = sf.getLineAndCharacterOfPosition(tplExpr.getStart(sf)).line + 1;
+                  const cf = findTouchedControlFlowInTemplate(
+                    file,
+                    addedLines,
+                    tplExpr.text,
+                    tplStart - 1,
+                  );
+                  if (inlineModernLine === null && cf.modernLine !== null) {
+                    inlineModernLine = cf.modernLine;
+                  }
+                  if (inlineLegacyLine === null && cf.legacyLine !== null) {
+                    inlineLegacyLine = cf.legacyLine;
+                  }
                 }
               }
 
-              if (touchedDecLine !== null) {
-                const cdProp = arg.properties.find(
-                  (p) =>
-                    (ts.isPropertyAssignment(p) &&
-                      p.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'changeDetection') ||
-                    (ts.isShorthandPropertyAssignment(p) && p.name.text === 'changeDetection'),
+              const cdProp = arg.properties.find(
+                (p) =>
+                  (ts.isPropertyAssignment(p) &&
+                    p.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'changeDetection') ||
+                  (ts.isShorthandPropertyAssignment(p) && p.name.text === 'changeDetection'),
+              );
+
+              // On modified files, only report CD if `@Component` itself was newly added,
+              // `changeDetection` property was edited, or `changeDetection` was deleted (don't blame untouched Default CD when editing only `imports`!)
+              let cdReportLine: number | null = null;
+              if (file.status === 'added') {
+                cdReportLine = cdProp ? getLine(sf, cdProp) : range.start;
+              } else if (cdProp) {
+                const cdRange = getNodeLineRange(sf, cdProp);
+                cdReportLine = findFirstTouchedCodeLineInRange(
+                  file,
+                  addedLines,
+                  contentLines,
+                  cdRange.start,
+                  cdRange.end,
                 );
-                if (
-                  cdProp &&
-                  (ts.isShorthandPropertyAssignment(cdProp) ||
-                    (ts.isPropertyAssignment(cdProp) && cdProp.initializer.getText(sf).includes('OnPush')))
-                ) {
-                  onPushLine ??= touchedDecLine;
+              } else if (addedLines.has(range.start) || hasDeletedCd) {
+                cdReportLine = findFirstTouchedCodeLineInRange(
+                  file,
+                  addedLines,
+                  contentLines,
+                  range.start,
+                  range.end,
+                );
+              }
+
+              if (cdReportLine !== null) {
+                let isOnPush = false;
+                if (cdProp) {
+                  if (ts.isPropertyAssignment(cdProp)) {
+                    isOnPush = isOnPushExpression(cdProp.initializer, sf);
+                  } else if (ts.isShorthandPropertyAssignment(cdProp)) {
+                    const resolvedInit = resolveTopLevelVarInitNode(sf, 'changeDetection');
+                    isOnPush = resolvedInit ? isOnPushExpression(resolvedInit, sf) : false;
+                  }
+                }
+                if (isOnPush) {
+                  onPushLine ??= cdReportLine;
                 } else {
-                  defaultCdLine ??= touchedDecLine;
+                  defaultCdLine ??= cdReportLine;
                 }
               }
             }
@@ -546,15 +835,25 @@ export function analyzeConsistencyDrift(
         const touchedLine = findFirstTouchedLineInRange(file, addedLines, range.start, range.end);
         if (touchedLine !== null) {
           const callee = node.expression.getText(sf);
-          if (callee === 'inject') {
-            injectLine ??= touchedLine;
+          if (callee === 'inject' && fileHasAngularContext) {
+            // Skip `inject()` inside functional guards/interceptors/resolvers (`CanActivateFn`, `HttpInterceptorFn`, etc.)
+            // where constructor DI is syntactically impossible!
+            const inFunctionalDi = isInsideFunctionalAngularDi(node, sf);
+            if (!inFunctionalDi) {
+              injectLine ??= touchedLine;
+            }
             const firstArg = node.arguments[0]?.getText(sf) ?? '';
             if (firstArg === 'HttpClient') {
-              if (directHttpLine === null) {
+              // Check whether enclosing class extends BaseApiService / HTTP wrapper (symmetrical with constructor DI)
+              let anc: ts.Node | undefined = node.parent;
+              while (anc && !ts.isClassDeclaration(anc)) anc = anc.parent;
+              const ancExtendsHttpWrapper = Boolean(
+                anc && classExtendsHttpWrapper(anc, sf, baseApiName),
+              );
+              if (ancExtendsHttpWrapper) {
+                baseApiLine ??= touchedLine;
+              } else if (!inFunctionalDi && directHttpLine === null) {
                 directHttpLine = touchedLine;
-                // Check whether enclosing class is a @Component
-                let anc: ts.Node | undefined = node.parent;
-                while (anc && !ts.isClassDeclaration(anc)) anc = anc.parent;
                 directHttpInComponent = Boolean(
                   anc && getAngularDecoratorNames(anc, sf).has('Component'),
                 );
@@ -566,18 +865,19 @@ export function analyzeConsistencyDrift(
               baseApiLine ??= touchedLine;
             }
           } else if (
-            callee === 'signal' ||
-            callee === 'computed' ||
-            callee === 'input' ||
-            callee === 'input.required' ||
-            callee === 'output' ||
-            callee === 'model' ||
-            callee === 'model.required' ||
-            callee === 'linkedSignal' ||
-            callee === 'toSignal' ||
-            callee === 'resource' ||
-            callee === 'rxResource' ||
-            callee === 'httpResource'
+            fileHasAngularContext &&
+            (callee === 'signal' ||
+              callee === 'computed' ||
+              callee === 'input' ||
+              callee === 'input.required' ||
+              callee === 'output' ||
+              callee === 'model' ||
+              callee === 'model.required' ||
+              callee === 'linkedSignal' ||
+              callee === 'toSignal' ||
+              callee === 'resource' ||
+              callee === 'rxResource' ||
+              callee === 'httpResource')
           ) {
             signalLine ??= touchedLine;
           }
@@ -602,27 +902,24 @@ export function analyzeConsistencyDrift(
 
     visit(sf);
 
+    // Record inline template control-flow ONCE per TS file (prevents duplicate entries for multi-component files!)
+    if (inlineModernLine !== null || inlineLegacyLine !== null) {
+      recordControlFlowForFile(file.path, contentLines, inlineModernLine, inlineLegacyLine, true);
+    }
+
     // Record DI style
     if (ctorDiLine !== null && injectLine === null) {
       diCtor.push({ filePath: file.path, line: ctorDiLine, snippet: getSnippet(contentLines, ctorDiLine) });
     } else if (injectLine !== null && ctorDiLine === null) {
       diInject.push({ filePath: file.path, line: injectLine, snippet: getSnippet(contentLines, injectLine) });
     } else if (injectLine !== null && ctorDiLine !== null) {
-      if (gp.diStyle === 'constructor') {
-        diInject.push({
-          filePath: file.path,
-          line: injectLine,
-          snippet: getSnippet(contentLines, injectLine),
-          isMixedInFile: true,
-        });
-      } else {
-        diCtor.push({
-          filePath: file.path,
-          line: ctorDiLine,
-          snippet: getSnippet(contentLines, ctorDiLine),
-          isMixedInFile: true,
-        });
-      }
+      diMixed.push({
+        filePath: file.path,
+        aLine: injectLine,
+        bLine: ctorDiLine,
+        aSnippet: getSnippet(contentLines, injectLine),
+        bSnippet: getSnippet(contentLines, ctorDiLine),
+      });
     }
 
     // Record State style
@@ -631,21 +928,13 @@ export function analyzeConsistencyDrift(
     } else if (signalLine !== null && subjectLine === null) {
       stateSignals.push({ filePath: file.path, line: signalLine, snippet: getSnippet(contentLines, signalLine) });
     } else if (signalLine !== null && subjectLine !== null) {
-      if (gp.stateStyle === 'rxjs') {
-        stateSignals.push({
-          filePath: file.path,
-          line: signalLine,
-          snippet: getSnippet(contentLines, signalLine),
-          isMixedInFile: true,
-        });
-      } else {
-        stateRxjs.push({
-          filePath: file.path,
-          line: subjectLine,
-          snippet: getSnippet(contentLines, subjectLine),
-          isMixedInFile: true,
-        });
-      }
+      stateMixed.push({
+        filePath: file.path,
+        aLine: signalLine,
+        bLine: subjectLine,
+        aSnippet: getSnippet(contentLines, signalLine),
+        bSnippet: getSnippet(contentLines, subjectLine),
+      });
     }
 
     // Record Change Detection
@@ -655,7 +944,7 @@ export function analyzeConsistencyDrift(
       cdOnPush.push({ filePath: file.path, line: onPushLine, snippet: getSnippet(contentLines, onPushLine) });
     }
 
-    // Record HTTP Layer (exclude BaseApiService / HttpInterceptor definitions themselves)
+    // Record HTTP Layer (exclude BaseApiService / HttpInterceptor / HttpInterceptorFn definitions themselves)
     if (!isBaseApiOrInterceptor) {
       if (directHttpLine !== null) {
         httpDirect.push({
@@ -680,6 +969,34 @@ export function analyzeConsistencyDrift(
   const astOnPushRule = ruleById.get('ng-missing-onpush');
   const astDirectHttpRule = ruleById.get('ng-component-direct-http');
 
+  // Helper to place intra-file mixed occurrences into the NON-canonical bucket so variants & driftScore never contradict!
+  const assignMixedToNonCanonical = (
+    mixedList: MixedPairOccurrence[],
+    canonicalIsA: boolean,
+    aBucket: StyleOccurrence[],
+    bBucket: StyleOccurrence[],
+  ): void => {
+    for (const m of mixedList) {
+      if (canonicalIsA) {
+        bBucket.push({
+          filePath: m.filePath,
+          line: m.bLine,
+          snippet: m.bSnippet,
+          isMixedInFile: true,
+          ...(m.isInlineTemplate ? { isInlineTemplate: true } : {}),
+        });
+      } else {
+        aBucket.push({
+          filePath: m.filePath,
+          line: m.aLine,
+          snippet: m.aSnippet,
+          isMixedInFile: true,
+          ...(m.isInlineTemplate ? { isInlineTemplate: true } : {}),
+        });
+      }
+    }
+  };
+
   // 1. DI style
   const diCanonical =
     gp.diStyle === 'inject'
@@ -689,6 +1006,8 @@ export function analyzeConsistencyDrift(
         : diInject.length >= diCtor.length
           ? 'inject()'
           : 'constructor DI';
+  assignMixedToNonCanonical(diMixed, diCanonical === 'inject()', diInject, diCtor);
+  const diBaselineTotal = stats.injectCount + stats.constructorCount;
   const diResult = createDriftMetricAndFindings({
     id: 'di-style',
     ruleId: 'drift-di-style',
@@ -703,7 +1022,9 @@ export function analyzeConsistencyDrift(
     hasClearRepoBaseline: gp.diStyle !== 'mixed',
     repoBaseline:
       gp.diStyle === 'mixed'
-        ? `Hỗn hợp (${stats.injectCount} inject vs ${stats.constructorCount} constructor)`
+        ? diBaselineTotal < 5
+          ? `Chưa đủ mẫu baseline (${stats.injectCount} inject / ${stats.constructorCount} constructor)`
+          : `Hỗn hợp (${stats.injectCount} inject vs ${stats.constructorCount} constructor)`
         : `${gp.diStyle === 'inject' ? 'inject()' : 'constructor DI'} (${stats.injectCount} inject / ${stats.constructorCount} constructor)`,
     suggestionTemplate: (_outlier, canonical) =>
       canonical === 'inject()'
@@ -711,6 +1032,7 @@ export function analyzeConsistencyDrift(
         : 'Chuyển các lời gọi `inject(...)` sang `constructor(private readonly svc: MyService)` để đồng nhất với repo.',
     runId,
     unitByFile,
+    filesByPath,
     rule: ruleById.get('drift-di-style'),
   });
   if (diResult.metric) metrics.push(diResult.metric);
@@ -725,6 +1047,8 @@ export function analyzeConsistencyDrift(
         : stateSignals.length >= stateRxjs.length
           ? 'Signals'
           : 'BehaviorSubject / Subject';
+  assignMixedToNonCanonical(stateMixed, stateCanonical === 'Signals', stateSignals, stateRxjs);
+  const stateBaselineTotal = stats.signalsCount + stats.behaviorSubjectCount;
   const stateResult = createDriftMetricAndFindings({
     id: 'state-style',
     ruleId: 'drift-state-style',
@@ -739,7 +1063,9 @@ export function analyzeConsistencyDrift(
     hasClearRepoBaseline: gp.stateStyle !== 'mixed',
     repoBaseline:
       gp.stateStyle === 'mixed'
-        ? `Hỗn hợp (${stats.signalsCount} Signals vs ${stats.behaviorSubjectCount} Subject)`
+        ? stateBaselineTotal < 5
+          ? `Chưa đủ mẫu baseline (${stats.signalsCount} Signals / ${stats.behaviorSubjectCount} Subject)`
+          : `Hỗn hợp (${stats.signalsCount} Signals vs ${stats.behaviorSubjectCount} Subject)`
         : `${gp.stateStyle === 'signals' ? 'Signals' : 'RxJS Subject'} (${stats.signalsCount} Signals / ${stats.behaviorSubjectCount} Subject)`,
     suggestionTemplate: (_outlier, canonical) =>
       canonical === 'Signals'
@@ -747,6 +1073,7 @@ export function analyzeConsistencyDrift(
         : 'Cân nhắc đồng nhất cách quản lý state theo chuẩn RxJS của dự án.',
     runId,
     unitByFile,
+    filesByPath,
     rule: ruleById.get('drift-state-style'),
   });
   if (stateResult.metric) metrics.push(stateResult.metric);
@@ -761,6 +1088,8 @@ export function analyzeConsistencyDrift(
         : cfModern.length >= cfLegacy.length
           ? '@if / @for'
           : '*ngIf / *ngFor';
+  assignMixedToNonCanonical(cfMixed, cfCanonical === '@if / @for', cfModern, cfLegacy);
+  const cfBaselineTotal = stats.modernControlFlowCount + stats.legacyControlFlowCount;
   const cfResult = createDriftMetricAndFindings({
     id: 'control-flow',
     ruleId: 'drift-template-control-flow',
@@ -775,20 +1104,23 @@ export function analyzeConsistencyDrift(
     hasClearRepoBaseline: gp.controlFlowStyle !== 'mixed',
     repoBaseline:
       gp.controlFlowStyle === 'mixed'
-        ? `Hỗn hợp (${stats.modernControlFlowCount} @if/@for vs ${stats.legacyControlFlowCount} *ngIf/*ngFor)`
+        ? cfBaselineTotal < 5
+          ? `Chưa đủ mẫu baseline (${stats.modernControlFlowCount} @if/@for / ${stats.legacyControlFlowCount} *ngIf/*ngFor)`
+          : `Hỗn hợp (${stats.modernControlFlowCount} @if/@for vs ${stats.legacyControlFlowCount} *ngIf/*ngFor)`
         : `${gp.controlFlowStyle === 'modern-at' ? '@if / @for' : '*ngIf / *ngFor'} (${stats.modernControlFlowCount} modern / ${stats.legacyControlFlowCount} legacy)`,
     suggestionTemplate: (_outlier, canonical) =>
       canonical === '@if / @for'
         ? 'Chuyển `*ngIf` / `*ngFor` sang cú pháp Angular mới `@if (...) { ... }` và `@for (item of items; track item.id) { ... }`.'
-        : 'Đồng nhất cú pháp template với các file khác trong dự án.',
+        : 'Đồng nhất cú pháp template với chuẩn `*ngIf` / `*ngFor` đang dùng trong dự án.',
     runId,
     unitByFile,
+    filesByPath,
     rule: ruleById.get('drift-template-control-flow'),
   });
   if (cfResult.metric) metrics.push(cfResult.metric);
   findings.push(...cfResult.findings);
 
-  // 4. Change Detection strategy (keep metric, skip duplicate finding when ng-missing-onpush already covers same line)
+  // 4. Change Detection strategy (keep metric, skip duplicate finding ONLY when enforced ng-missing-onpush covers same line)
   const cdCanonical =
     gp.changeDetectionDefault === 'OnPush'
       ? 'OnPush'
@@ -810,16 +1142,21 @@ export function analyzeConsistencyDrift(
     canonicalLabel: cdCanonical,
     hasClearRepoBaseline: gp.changeDetectionDefault !== 'mixed',
     repoBaseline:
-      stats.totalComponents > 0
+      stats.totalComponents >= 5
         ? `${stats.onPushCount}/${stats.totalComponents} component dùng OnPush`
-        : 'Chưa đủ dữ liệu component',
-    suggestionTemplate: () =>
-      'Thêm `changeDetection: ChangeDetectionStrategy.OnPush` vào decorator `@Component({...})` để đồng nhất và tối ưu hiệu năng.',
+        : stats.totalComponents > 0
+          ? `Chưa đủ mẫu baseline (${stats.onPushCount}/${stats.totalComponents} component dùng OnPush)`
+          : 'Chưa đủ dữ liệu component',
+    suggestionTemplate: (_outlier, canonical) =>
+      canonical === 'OnPush'
+        ? 'Thêm `changeDetection: ChangeDetectionStrategy.OnPush` vào decorator `@Component({...})` để đồng nhất và tối ưu hiệu năng.'
+        : 'Đồng nhất chiến lược Change Detection theo chuẩn `ChangeDetectionStrategy.Default` của dự án (hoặc thống nhất toàn repo trước khi bật riêng lẻ).',
     runId,
     unitByFile,
+    filesByPath,
     rule: ruleById.get('drift-change-detection'),
     isCoveredByAstRule:
-      cdCanonical === 'OnPush' && astOnPushRule?.enabled
+      cdCanonical === 'OnPush' && astOnPushRule?.enabled && astOnPushRule.mode !== 'shadow'
         ? (occ) =>
             matchesRuleGlobs(
               occ.filePath.replace(/\\/g, '/').replace(/^\.\//, ''),
@@ -831,7 +1168,7 @@ export function analyzeConsistencyDrift(
   if (cdResult.metric) metrics.push(cdResult.metric);
   findings.push(...cdResult.findings);
 
-  // 5. HTTP layer (BaseApiService vs direct HttpClient; keep metric, skip duplicate finding on @Component covered by ng-component-direct-http)
+  // 5. HTTP layer (BaseApiService vs direct HttpClient; keep metric, skip duplicate finding ONLY when enforced ng-component-direct-http covers it)
   if (baseApiName || (httpWrapper.length > 0 && httpDirect.length > 0)) {
     const wrapperLabel = baseApiName ?? 'BaseApiService';
     const httpResult = createDriftMetricAndFindings({
@@ -853,9 +1190,10 @@ export function analyzeConsistencyDrift(
         `Inject và sử dụng \`${wrapperLabel}\` thay vì gọi \`HttpClient\` trực tiếp để đảm bảo logging, error handling và auth headers thống nhất.`,
       runId,
       unitByFile,
+      filesByPath,
       rule: ruleById.get('drift-http-layer'),
       isCoveredByAstRule:
-        astDirectHttpRule?.enabled
+        astDirectHttpRule?.enabled && astDirectHttpRule.mode !== 'shadow'
           ? (occ) =>
               Boolean(occ.inComponentClass) &&
               matchesRuleGlobs(
@@ -869,5 +1207,5 @@ export function analyzeConsistencyDrift(
     findings.push(...httpResult.findings);
   }
 
-  return { metrics, findings: stripInlineIgnoredFindings(findings, filesByPath) };
+  return { metrics, findings };
 }

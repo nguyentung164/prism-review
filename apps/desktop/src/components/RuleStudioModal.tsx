@@ -155,9 +155,15 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const [badSampleInput, setBadSampleInput] = useState('');
   const [goodSampleInput, setGoodSampleInput] = useState('');
 
-  // Auto-Import Repo Instructions (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules)
+  // Auto-Import Repo Instructions (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules) — preview-first!
   const [discoveredFiles, setDiscoveredFiles] = useState<RepoInstructionFile[]>([]);
   const [importingRepoRules, setImportingRepoRules] = useState(false);
+  const [savingImportedRules, setSavingImportedRules] = useState(false);
+  const [importedPreviewRules, setImportedPreviewRules] = useState<ReviewRule[]>([]);
+  const [selectedImportRuleIds, setSelectedImportRuleIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [importPreviewSourceLabel, setImportPreviewSourceLabel] = useState('');
   const [importBannerExpanded, setImportBannerExpanded] = useState(true);
   const [importResultMsg, setImportResultMsg] = useState<string | null>(null);
 
@@ -485,17 +491,66 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     loadRuleIntoEditor(blankRule, desc, false, false);
   };
 
+  // Step 1: Preview-first Repo Guidelines import (never blindly auto-saves untrusted rules to disk)
   const handleImportRepoRules = async () => {
     if (importingRepoRules || !hasRepo) return;
     setImportingRepoRules(true);
     setImportResultMsg(null);
-    const seq = ++rulesMutationSeqRef.current;
+    setImportedPreviewRules([]);
+    setSelectedImportRuleIds(new Set());
     try {
       const res = await apiClient.importRepoRules({
         repoPath: normalizedRepoPath,
-        save: true
+        save: false
       });
       onAiUsageUpdated?.();
+
+      const fileList = (res.files.length > 0 ? res.files : discoveredFiles)
+        .map((f) => f.relativePath)
+        .slice(0, 4)
+        .join(' / ');
+      setImportPreviewSourceLabel(fileList);
+
+      if (res.importedRules.length === 0) {
+        const msg = `Chưa trích xuất được rule mới từ ${fileList}`;
+        setImportResultMsg(msg);
+        onNotify('info', 'Đã quét file quy ước repo', msg);
+        return;
+      }
+
+      setImportedPreviewRules(res.importedRules);
+      setSelectedImportRuleIds(new Set(res.importedRules.map((r) => r.id)));
+      setImportBannerExpanded(true);
+      onNotify(
+        'info',
+        `Tìm thấy ${res.importedRules.length} rule đề xuất từ ${fileList}`,
+        'Vui lòng kiểm tra nội dung từng rule trước khi bấm Lưu để tránh nhập nhầm rule không tin cậy.'
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Trích xuất Rule từ Repo Guidelines thất bại',
+        err instanceof Error ? err.message : 'Vui lòng kiểm tra Engine server'
+      );
+    } finally {
+      setImportingRepoRules(false);
+    }
+  };
+
+  // Step 2: Explicitly save ONLY user-approved rules from the preview list
+  const handleConfirmSaveImportedRules = async () => {
+    if (savingImportedRules || !hasRepo) return;
+    const toSave = importedPreviewRules.filter((r) => selectedImportRuleIds.has(r.id));
+    if (toSave.length === 0) return;
+
+    setSavingImportedRules(true);
+    const seq = ++rulesMutationSeqRef.current;
+    try {
+      let savedCount = 0;
+      for (const rule of toSave) {
+        await apiClient.saveRule(normalizedRepoPath, rule);
+        savedCount++;
+      }
       try {
         const listRes = await apiClient.listRules(normalizedRepoPath);
         if (seq === rulesMutationSeqRef.current) {
@@ -505,43 +560,28 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
           setListError(null);
         }
       } catch {
-        if (seq === rulesMutationSeqRef.current && res.importedRules.length > 0) {
+        if (seq === rulesMutationSeqRef.current) {
           setRules((prev) => {
             const byId = new Map(prev.map((r) => [r.id, r]));
-            for (const r of res.importedRules) {
-              byId.set(r.id, r);
-            }
+            for (const r of toSave) byId.set(r.id, r);
             return Array.from(byId.values());
           });
         }
       }
 
-      const fileList = (res.files.length > 0 ? res.files : discoveredFiles)
-        .map((f) => f.relativePath)
-        .slice(0, 4)
-        .join(' / ');
-      const confirmation =
-        res.savedCount > 0
-          ? `Đã import ${res.savedCount} rule mới từ ${fileList}`
-          : res.importedRules.length > 0
-            ? `Đã đồng bộ ${res.importedRules.length} rule từ ${fileList} (không có rule mới)`
-            : `Chưa trích xuất được rule mới từ ${fileList}`;
+      const confirmation = `Đã lưu ${savedCount} rule đã duyệt từ ${importPreviewSourceLabel || 'Repo Guidelines'}`;
       setImportResultMsg(confirmation);
-      onNotify(
-        res.savedCount > 0 ? 'success' : 'info',
-        res.savedCount > 0
-          ? `Đã import ${res.savedCount} rule mới`
-          : 'Đã quét file quy ước repo',
-        confirmation
-      );
+      setImportedPreviewRules([]);
+      setSelectedImportRuleIds(new Set());
+      onNotify('success', `Đã lưu ${savedCount} rule từ Repo Guidelines`, confirmation);
     } catch (err) {
       onNotify(
         'error',
-        'Import Rule tự động thất bại',
+        'Lưu Rule từ Repo Guidelines thất bại',
         err instanceof Error ? err.message : 'Vui lòng kiểm tra Engine server'
       );
     } finally {
-      setImportingRepoRules(false);
+      setSavingImportedRules(false);
     }
   };
 
@@ -695,8 +735,11 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const failedTests = dryRunResult
     ? dryRunResult.testResults.filter((t) => !t.passed)
     : [];
+  // Suppress highNoiseWarning for curated built-in AST rules (ast-builtin) during Dry-Run
   const highNoiseWarning = Boolean(
-    dryRunResult && (dryRunResult.prMatchCount > 20 || dryRunResult.warning)
+    dryRunResult &&
+      draftRule?.engine !== 'ast-builtin' &&
+      (dryRunResult.prMatchCount > 20 || dryRunResult.warning)
   );
 
   return (
@@ -821,16 +864,16 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
                     <button
                       type="button"
-                      disabled={importingRepoRules || !hasRepo}
+                      disabled={importingRepoRules || savingImportedRules || !hasRepo}
                       onClick={() => void handleImportRepoRules()}
                       className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition-colors hover:bg-indigo-500 disabled:opacity-50"
                     >
                       {importingRepoRules ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        <Download className="h-3.5 w-3.5" />
+                        <Eye className="h-3.5 w-3.5" />
                       )}
-                      {importingRepoRules ? 'Đang import...' : 'Import Rule tự động'}
+                      {importingRepoRules ? 'Đang trích xuất...' : 'Xem trước Rule từ Repo'}
                     </button>
                   </div>
 
@@ -852,6 +895,86 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           </span>
                         ))}
                       </div>
+
+                      {importedPreviewRules.length > 0 && (
+                        <div className="mt-1 flex flex-col gap-2 rounded-xl bg-[var(--bg-surface)] p-3 shadow-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-[var(--text-primary)]">
+                              Xem trước {importedPreviewRules.length} rule trích xuất (chưa lưu vào ổ đĩa — kiểm tra kỹ trước khi chấp nhận):
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={savingImportedRules}
+                                onClick={() => {
+                                  setImportedPreviewRules([]);
+                                  setSelectedImportRuleIds(new Set());
+                                }}
+                                className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              >
+                                Hủy
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingImportedRules || selectedImportRuleIds.size === 0}
+                                onClick={() => void handleConfirmSaveImportedRules()}
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[10.5px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                              >
+                                {savingImportedRules ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Download className="h-3 w-3" />
+                                )}
+                                <span>
+                                  Lưu {selectedImportRuleIds.size}/{importedPreviewRules.length} rule đã chọn
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex max-h-48 flex-col gap-1.5 overflow-y-auto pr-0.5">
+                            {importedPreviewRules.map((rule) => {
+                              const checked = selectedImportRuleIds.has(rule.id);
+                              return (
+                                <label
+                                  key={rule.id}
+                                  className="flex cursor-pointer items-start gap-2 rounded-lg bg-[var(--bg-canvas)]/65 px-2.5 py-2 text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setSelectedImportRuleIds((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(rule.id)) next.delete(rule.id);
+                                        else next.add(rule.id);
+                                        return next;
+                                      })
+                                    }
+                                    className="mt-0.5 h-3.5 w-3.5 rounded accent-violet-600"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="font-semibold text-[var(--text-primary)]">
+                                        {rule.name}
+                                      </span>
+                                      <code className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-muted)]">
+                                        {rule.engine}
+                                      </code>
+                                      <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-secondary)]">
+                                        {rule.severity}
+                                      </span>
+                                    </div>
+                                    <p className="mt-0.5 line-clamp-2 text-[10.5px] text-[var(--text-muted)]">
+                                      {rule.promptInstruction || rule.pattern || rule.description}
+                                    </p>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
 
                       {importResultMsg && (
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/14 px-3 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">

@@ -21,8 +21,19 @@ import type {
 import { runClaudeStructured } from '../ai/claude-cli.js';
 import { runCodexStructured } from '../ai/codex-cli.js';
 import { generateFixPrompt } from '../ai/fix-prompt.js';
+import {
+  BASE_CLI_HARNESS_TOKENS_CLAUDE,
+  BASE_CLI_HARNESS_TOKENS_CODEX,
+  calculateCostUsd,
+  estimateTokensFromText,
+  evaluateBudgetGuard,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
+  resolveModelRates,
+} from '../ai/pricing.js';
 import { runCompilerCheck } from '../analyzer/compiler-check.js';
 import { applyFindingFixToLocalFile } from '../rules/local-patch.js';
+import type { PrismDatabase } from '../storage/db.js';
 import { runPrRuntimeVerification } from './playwright-runner.js';
 import { generatePrTestPlan } from './pr-test-planner.js';
 
@@ -55,6 +66,7 @@ const SEVERITY_RANK: Record<FindingSeverity, number> = {
 
 interface CapturedFileSnapshot {
   relativePosixPath: string;
+  baselineSha256: string | null;
   afterBuffer: Buffer;
   fileMode: number;
 }
@@ -64,6 +76,7 @@ interface StoredHealerSession {
   fileSnapshots: Map<string, CapturedFileSnapshot>;
   preAppliedStatus: 'verified-ready' | 'partial';
   baseCommitSha: string;
+  isWorkingTreeRun: boolean;
 }
 
 interface HealerBackupFileEntry {
@@ -71,6 +84,7 @@ interface HealerBackupFileEntry {
   absoluteFilePath: string;
   existedBefore: boolean;
   beforeBuffer: Buffer | null;
+  afterSha256: string;
   fileMode: number;
 }
 
@@ -78,6 +92,7 @@ interface StoredHealerBackup {
   backupId: string;
   sessionId: string;
   repoReal: string;
+  appliedHeadSha: string;
   createdAt: string;
   files: HealerBackupFileEntry[];
 }
@@ -247,6 +262,35 @@ async function writeBufferAtomically(
   }
 }
 
+function sha256Buffer(buffer: Buffer): string {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+function createHttpStatusError(message: string, statusCode: number): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
+async function readWorktreeHeadFileSha256(
+  worktreeReal: string,
+  relPosixPath: string,
+): Promise<string | null> {
+  try {
+    const { stdout } = await execFile('git', ['show', `HEAD:${relPosixPath}`], {
+      cwd: worktreeReal,
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_MAX_BUFFER,
+      encoding: 'buffer',
+      env: process.env,
+    });
+    const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout ?? ''), 'utf8');
+    return sha256Buffer(buf);
+  } catch {
+    return null;
+  }
+}
+
 async function execGit(
   cwd: string,
   args: string[],
@@ -395,7 +439,10 @@ function sortFindingsByPriority(findings: Finding[]): Finding[] {
 }
 
 function selectTargetFindings(run: ReviewRun, request?: PrHealerRequest): Finding[] {
-  if (request?.findingIds && request.findingIds.length > 0) {
+  if (Array.isArray(request?.findingIds)) {
+    if (request.findingIds.length === 0) {
+      return [];
+    }
     const wanted = new Set(request.findingIds);
     return sortFindingsByPriority(run.findings.filter((f) => wanted.has(f.id))).slice(
       0,
@@ -534,7 +581,7 @@ function applyDeterministicOnPushTransform(
   candidates.sort((a, b) => a.distance - b.distance);
   const chosen = candidates[0].objLit;
 
-  const hasChangeDetection = chosen.properties.some((prop) => {
+  const existingCdProp = chosen.properties.find((prop) => {
     if (!prop.name) return false;
     if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) {
       return prop.name.text === 'changeDetection';
@@ -542,13 +589,47 @@ function applyDeterministicOnPushTransform(
     return false;
   });
 
-  if (hasChangeDetection) {
-    const withImport = ensureAngularCoreImport(content, 'ChangeDetectionStrategy', eol);
-    return {
-      changed: withImport !== content,
-      nextContent: withImport,
-      alreadySatisfied: true,
-    };
+  if (existingCdProp) {
+    if (ts.isPropertyAssignment(existingCdProp)) {
+      const initText = existingCdProp.initializer.getText(sf).trim();
+      if (/\bOnPush\b/.test(initText)) {
+        const withImport = ensureAngularCoreImport(content, 'ChangeDetectionStrategy', eol);
+        return {
+          changed: withImport !== content,
+          nextContent: withImport,
+          alreadySatisfied: true,
+        };
+      }
+      // Replace non-OnPush value (e.g. ChangeDetectionStrategy.Default) in-place — NEVER duplicate key
+      const initStart = existingCdProp.initializer.getStart(sf);
+      const initEnd = existingCdProp.initializer.getEnd();
+      const replaced =
+        content.slice(0, initStart) +
+        'ChangeDetectionStrategy.OnPush' +
+        content.slice(initEnd);
+      const finalContent = ensureAngularCoreImport(replaced, 'ChangeDetectionStrategy', eol);
+      return {
+        changed: finalContent !== content,
+        nextContent: finalContent,
+      };
+    }
+
+    if (ts.isShorthandPropertyAssignment(existingCdProp)) {
+      const propStart = existingCdProp.getStart(sf);
+      const propEnd = existingCdProp.getEnd();
+      const replaced =
+        content.slice(0, propStart) +
+        'changeDetection: ChangeDetectionStrategy.OnPush' +
+        content.slice(propEnd);
+      const finalContent = ensureAngularCoreImport(replaced, 'ChangeDetectionStrategy', eol);
+      return {
+        changed: finalContent !== content,
+        nextContent: finalContent,
+      };
+    }
+
+    // Unsupported property form (e.g., method/accessor); do not falsely report alreadySatisfied
+    return { changed: false, nextContent: content };
   }
 
   const objStart = chosen.getStart(sf);
@@ -732,6 +813,193 @@ function applyDeterministicConsoleLogTransform(
   };
 }
 
+function isIdentifierValueReference(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return false;
+  if (ts.isPropertySignature(parent) && parent.name === node) return false;
+  if (ts.isMethodDeclaration(parent) && parent.name === node) return false;
+  if (ts.isMethodSignature(parent) && parent.name === node) return false;
+  if (ts.isPropertyDeclaration(parent) && parent.name === node) return false;
+  if (ts.isTypeReferenceNode(parent) && parent.typeName === node) return false;
+  if (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) return false;
+  if (ts.isLabeledStatement(parent) && parent.label === node) return false;
+  return true;
+}
+
+function isUnknownSafeCallTarget(call: ts.CallExpression | ts.NewExpression): boolean {
+  if (ts.isNewExpression(call)) return false;
+  const callee = call.expression;
+  if (ts.isIdentifier(callee)) {
+    return (
+      callee.text === 'String' ||
+      callee.text === 'Boolean' ||
+      callee.text === 'Number' ||
+      callee.text === 'Object'
+    );
+  }
+  if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
+    if (callee.expression.text === 'console') return true;
+    if (callee.expression.text === 'JSON' && callee.name.text === 'stringify') return true;
+    if (callee.expression.text === 'Array' && callee.name.text === 'isArray') return true;
+    if (callee.expression.text === 'Object' && callee.name.text === 'is') return true;
+  }
+  return false;
+}
+
+function findEnclosingFunctionLike(node: ts.Node): ts.SignatureDeclarationBase | null {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur) {
+    if (ts.isFunctionLike(cur)) {
+      return cur;
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function isUnsafeUnknownOperationOnExpr(expr: ts.Node): boolean {
+  const parent = expr.parent;
+  if (!parent) return false;
+  if (ts.isParenthesizedExpression(parent)) {
+    return isUnsafeUnknownOperationOnExpr(parent);
+  }
+  // Direct member/index access: user.name, user['name'], items[0] -> TS18046 / TS2571
+  if (ts.isPropertyAccessExpression(parent) && parent.expression === expr) return true;
+  if (ts.isElementAccessExpression(parent) && parent.expression === expr) return true;
+  // Direct invocation / constructor call: fn(), new Ctor()
+  if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === expr) return true;
+  // Passing unknown as a typed call/constructor argument (e.g., greet(payload) where greet(name: string)) -> TS2345
+  if (
+    (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
+    Array.isArray(parent.arguments) &&
+    parent.arguments.includes(expr as ts.Expression) &&
+    !isUnknownSafeCallTarget(parent)
+  ) {
+    return true;
+  }
+  if (ts.isTaggedTemplateExpression(parent) && parent.tag === expr) return true;
+  // Spread or iteration on unknown
+  if (ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent)) return true;
+  if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.expression === expr) return true;
+  // Destructuring from unknown (`const { a } = user`) or assigning to an explicitly typed non-unknown variable (`const s: string = user`)
+  if (ts.isVariableDeclaration(parent) && parent.initializer === expr) {
+    if (!ts.isIdentifier(parent.name)) {
+      return true;
+    }
+    if (
+      parent.type &&
+      parent.type.kind !== ts.SyntaxKind.UnknownKeyword &&
+      parent.type.kind !== ts.SyntaxKind.AnyKeyword
+    ) {
+      return true;
+    }
+  }
+  // Returning unknown from a function with an explicit non-unknown/non-any return type -> TS2322
+  if (ts.isReturnStatement(parent) && parent.expression === expr) {
+    const fn = findEnclosingFunctionLike(parent);
+    if (
+      fn?.type &&
+      fn.type.kind !== ts.SyntaxKind.UnknownKeyword &&
+      fn.type.kind !== ts.SyntaxKind.AnyKeyword &&
+      fn.type.kind !== ts.SyntaxKind.VoidKeyword
+    ) {
+      return true;
+    }
+  }
+  // Arithmetic / relational / bitwise binary ops on unknown
+  if (ts.isBinaryExpression(parent) && (parent.left === expr || parent.right === expr)) {
+    const op = parent.operatorToken.kind;
+    if (
+      op === ts.SyntaxKind.PlusToken ||
+      op === ts.SyntaxKind.MinusToken ||
+      op === ts.SyntaxKind.AsteriskToken ||
+      op === ts.SyntaxKind.SlashToken ||
+      op === ts.SyntaxKind.PercentToken ||
+      op === ts.SyntaxKind.AsteriskAsteriskToken ||
+      op === ts.SyntaxKind.LessThanToken ||
+      op === ts.SyntaxKind.LessThanEqualsToken ||
+      op === ts.SyntaxKind.GreaterThanToken ||
+      op === ts.SyntaxKind.GreaterThanEqualsToken ||
+      op === ts.SyntaxKind.AmpersandToken ||
+      op === ts.SyntaxKind.BarToken ||
+      op === ts.SyntaxKind.CaretToken ||
+      op === ts.SyntaxKind.LessThanLessThanToken ||
+      op === ts.SyntaxKind.GreaterThanGreaterThanToken ||
+      op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken
+    ) {
+      return true;
+    }
+  }
+  // Unary numeric ops (+x, -x, ~x, ++x, --x)
+  if (ts.isPrefixUnaryExpression(parent) && parent.operator !== ts.SyntaxKind.ExclamationToken) {
+    return true;
+  }
+  if (ts.isPostfixUnaryExpression(parent)) {
+    return true;
+  }
+  return false;
+}
+
+function hasUnsafeUnknownUsageInNode(
+  scope: ts.Node,
+  identName: string,
+  declIdent: ts.Identifier,
+): boolean {
+  let unsafe = false;
+
+  const shadowsName = (node: ts.Node): boolean => {
+    if (ts.isFunctionLike(node) && node !== scope) {
+      return node.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === identName);
+    }
+    return false;
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (unsafe) return;
+    if (node !== scope && shadowsName(node)) return;
+
+    if (
+      ts.isIdentifier(node) &&
+      node !== declIdent &&
+      node.text === identName &&
+      isIdentifierValueReference(node) &&
+      isUnsafeUnknownOperationOnExpr(node)
+    ) {
+      unsafe = true;
+      return;
+    }
+
+    ts.forEachChild(node, visit);
+  };
+
+  visit(scope);
+  return unsafe;
+}
+
+function hasUnsafeUnknownPropertyUsageInClass(
+  classNode: ts.ClassLikeDeclaration,
+  propName: string,
+): boolean {
+  let unsafe = false;
+  const visit = (node: ts.Node): void => {
+    if (unsafe) return;
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ThisKeyword &&
+      node.name.text === propName &&
+      isUnsafeUnknownOperationOnExpr(node)
+    ) {
+      unsafe = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(classNode);
+  return unsafe;
+}
+
 function isSafeExplicitAnyReplacement(anyNode: ts.Node, content: string, sf: ts.SourceFile): boolean {
   const parent = anyNode.parent;
   if (!parent) return false;
@@ -748,7 +1016,45 @@ function isSafeExplicitAnyReplacement(anyNode: ts.Node, content: string, sf: ts.
   }
   const typeStart = typeRoot.getStart(sf);
   const prefixBeforeType = content.slice(Math.max(0, typeStart - 16), typeStart).trimEnd();
-  return prefixBeforeType.endsWith(':');
+  if (!prefixBeforeType.endsWith(':')) {
+    return false;
+  }
+
+  // Prevent TS18046 / TS2339 by verifying the annotated binding does not undergo direct member/index/call access
+  const owner = typeRoot.parent;
+  if (!owner) return false;
+
+  if (ts.isParameter(owner)) {
+    if (!ts.isIdentifier(owner.name)) {
+      // Destructured parameter like `({ name }: any)` breaks immediately when changed to `unknown`
+      return false;
+    }
+    const fnLike = owner.parent;
+    const fnBody = fnLike && 'body' in fnLike ? (fnLike as { body?: ts.Node }).body : undefined;
+    if (fnLike && ts.isFunctionLike(fnLike) && fnBody) {
+      if (hasUnsafeUnknownUsageInNode(fnBody, owner.name.text, owner.name)) {
+        return false;
+      }
+    }
+  } else if (ts.isVariableDeclaration(owner)) {
+    if (!ts.isIdentifier(owner.name)) {
+      return false;
+    }
+    const declList = owner.parent;
+    const stmt = declList?.parent;
+    const scope = stmt?.parent ?? sf;
+    if (hasUnsafeUnknownUsageInNode(scope, owner.name.text, owner.name)) {
+      return false;
+    }
+  } else if (ts.isPropertyDeclaration(owner)) {
+    if (ts.isIdentifier(owner.name) && ts.isClassLike(owner.parent)) {
+      if (hasUnsafeUnknownPropertyUsageInClass(owner.parent, owner.name.text)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 function applyDeterministicExplicitAnyTransform(
@@ -877,6 +1183,7 @@ async function attemptAiCliRepairInWorktree(params: {
   provider: 'auto' | 'claude-cli' | 'codex-cli';
   remainingFindings: Finding[];
   brokenCallers: BlastRadiusCaller[];
+  db?: PrismDatabase;
 }): Promise<{
   appliedEditsCount: number;
   resolvedFindingIds: string[];
@@ -884,7 +1191,7 @@ async function attemptAiCliRepairInWorktree(params: {
   providerUsed?: 'claude-cli' | 'codex-cli';
   warning?: string;
 }> {
-  const { worktreeReal, run, provider, remainingFindings, brokenCallers } = params;
+  const { worktreeReal, run, provider, remainingFindings, brokenCallers, db } = params;
   const fileFixedMap = new Map<string, Set<string>>();
 
   if (remainingFindings.length === 0 && brokenCallers.length === 0) {
@@ -966,7 +1273,53 @@ async function attemptAiCliRepairInWorktree(params: {
   let providerUsed: 'claude-cli' | 'codex-cli' | undefined;
   let lastError: string | undefined;
 
+  const budgetStatus = db?.getAiBudgetStatus();
+  const budgetSettings = budgetStatus?.settings;
+  const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
+
   for (const p of providersToTry) {
+    const modelForProvider = p === 'claude-cli' ? run.claudeModel : run.codexModel;
+
+    // Enforce AI Budget Guard BEFORE spawning AI CLI subprocess
+    if (budgetStatus && budgetSettings) {
+      const harnessTok =
+        p === 'claude-cli' ? BASE_CLI_HARNESS_TOKENS_CLAUDE : BASE_CLI_HARNESS_TOKENS_CODEX;
+      const unleanOverhead = leanCliFlags
+        ? 0
+        : p === 'claude-cli'
+          ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
+          : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX;
+      const estIn =
+        estimateTokensFromText(systemPrompt) +
+        estimateTokensFromText(userPrompt) +
+        harnessTok +
+        unleanOverhead;
+      const estOut = 1_200;
+      const estCost = calculateCostUsd(
+        p,
+        modelForProvider,
+        estIn,
+        estOut,
+        0,
+        budgetSettings,
+      );
+      const runSpentSoFarUsd =
+        (run.aiUsage?.costUsd ?? 0) + (run.crossExamReport?.costUsd ?? 0);
+      const guard = evaluateBudgetGuard(
+        budgetStatus,
+        estCost,
+        estIn + estOut,
+        p,
+        runSpentSoFarUsd,
+      );
+      if (guard.wouldBlock) {
+        lastError =
+          guard.warningMessage ??
+          `Đã chặn gọi ${p} trong PR Healer do vượt hạn mức ngân sách AI.`;
+        continue;
+      }
+    }
+
     try {
       const res =
         p === 'claude-cli'
@@ -977,6 +1330,7 @@ async function attemptAiCliRepairInWorktree(params: {
               schema: AI_HEALER_SCHEMA,
               timeoutMs: AI_HEAL_TIMEOUT_MS,
               model: run.claudeModel,
+              leanCliFlags,
             })
           : await runCodexStructured<AiHealerResponsePayload>({
               repoPath: worktreeReal,
@@ -985,7 +1339,55 @@ async function attemptAiCliRepairInWorktree(params: {
               schema: AI_HEALER_SCHEMA,
               timeoutMs: AI_HEAL_TIMEOUT_MS,
               model: run.codexModel,
+              leanCliFlags,
             });
+
+      if (db && budgetSettings) {
+        const rates = resolveModelRates(p, res.usage.model ?? modelForProvider, budgetSettings);
+        const callCacheWrite = res.usage.cacheWriteTokens ?? 0;
+        const costUsd =
+          typeof res.usage.costUsd === 'number' && Number.isFinite(res.usage.costUsd)
+            ? Number(res.usage.costUsd.toFixed(6))
+            : calculateCostUsd(
+                p,
+                res.usage.model ?? modelForProvider,
+                res.usage.inputTokens,
+                res.usage.outputTokens,
+                res.usage.cacheReadTokens,
+                budgetSettings,
+                callCacheWrite,
+              );
+        const savedTok = leanCliFlags
+          ? p === 'claude-cli'
+            ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
+            : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX
+          : 0;
+        const savedCostUsd = calculateCostUsd(
+          p,
+          rates.modelLabel,
+          savedTok,
+          0,
+          0,
+          budgetSettings,
+        );
+        db.recordAiUsage({
+          id: `usage-healer-${crypto.randomBytes(6).toString('hex')}`,
+          runId: run.id,
+          batchId: 'pr-healer',
+          repoName: run.repoPath.split(/[/\\]/).filter(Boolean).pop() || 'repo',
+          provider: p,
+          model: rates.modelLabel,
+          inputTokens: res.usage.inputTokens + callCacheWrite,
+          outputTokens: res.usage.outputTokens,
+          cacheReadTokens: res.usage.cacheReadTokens,
+          savedInputTokens: savedTok,
+          costUsd,
+          savedCostUsd,
+          cached: false,
+          createdAt: new Date().toISOString(),
+        });
+      }
+
       payload = res.data;
       providerUsed = p;
       break;
@@ -1178,8 +1580,9 @@ export async function runAutonomousPrHealer(params: {
   run: ReviewRun;
   request?: PrHealerRequest;
   onProgress?: (session: PrHealerSession) => void;
+  db?: PrismDatabase;
 }): Promise<PrHealerSession> {
-  const { run, request, onProgress } = params;
+  const { run, request, onProgress, db } = params;
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
   const sessionId = `healer-${crypto.randomBytes(6).toString('hex')}`;
@@ -1271,8 +1674,8 @@ export async function runAutonomousPrHealer(params: {
       os.tmpdir(),
       `prism-healer-wt-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
     );
-    await execGit(repoReal, ['worktree', 'add', '--detach', tmpCandidate, worktreeCommitTarget]);
     tmpWorktreePath = tmpCandidate;
+    await execGit(repoReal, ['worktree', 'add', '--detach', tmpCandidate, worktreeCommitTarget]);
     worktreeReal = await fs.realpath(tmpCandidate);
 
     let syncedDirtyCount = 0;
@@ -1329,24 +1732,14 @@ export async function runAutonomousPrHealer(params: {
 
       for (const finding of ordered) {
         let fixed = false;
+        const preferSafeAstOnly =
+          finding.ruleId === 'ng-missing-onpush' ||
+          finding.ruleId === 'ts-explicit-any-or-ignore';
 
-        // 2a. Try deterministic local-patch when finding has githubSuggestion or fenced suggestion code
-        if (hasFencedSuggestionCode(finding)) {
-          try {
-            const applied = await applyFindingFixToLocalFile({
-              repoPath: worktreeReal,
-              finding,
-            });
-            resolvedSet.add(finding.id);
-            recordFixedFinding(applied.filePath, finding.id);
-            fixed = true;
-          } catch {
-            // Fall through to built-in AST transform if supported
-          }
-        }
-
-        // 2b. Built-in safe deterministic AST transforms
-        if (!fixed && isDeterministicTransformSupported(finding)) {
+        // For ng-missing-onpush & ts-explicit-any-or-ignore, ALWAYS use our AST-aware
+        // deterministic transform instead of blind line/fenced replacement so we never
+        // duplicate `changeDetection` keys (TS1117) or break `unknown` member access (TS18046).
+        if (preferSafeAstOnly) {
           try {
             const res = await applyBuiltInDeterministicTransform(worktreeReal, finding);
             if (res.applied) {
@@ -1356,6 +1749,35 @@ export async function runAutonomousPrHealer(params: {
             }
           } catch {
             // Leave unresolved cleanly
+          }
+        } else {
+          // 2a. Try deterministic local-patch when finding has githubSuggestion or fenced suggestion code
+          if (hasFencedSuggestionCode(finding)) {
+            try {
+              const applied = await applyFindingFixToLocalFile({
+                repoPath: worktreeReal,
+                finding,
+              });
+              resolvedSet.add(finding.id);
+              recordFixedFinding(applied.filePath, finding.id);
+              fixed = true;
+            } catch {
+              // Fall through to built-in AST transform if supported
+            }
+          }
+
+          // 2b. Built-in safe deterministic AST transforms
+          if (!fixed && isDeterministicTransformSupported(finding)) {
+            try {
+              const res = await applyBuiltInDeterministicTransform(worktreeReal, finding);
+              if (res.applied) {
+                resolvedSet.add(finding.id);
+                recordFixedFinding(res.relativePosixPath, finding.id);
+                fixed = true;
+              }
+            } catch {
+              // Leave unresolved cleanly
+            }
           }
         }
 
@@ -1371,6 +1793,7 @@ export async function runAutonomousPrHealer(params: {
       : [];
     const providerMode = request?.provider ?? 'auto';
     let aiRepairNote = '';
+    let aiAppliedEditsCount = 0;
 
     if (
       providerMode !== 'deterministic-only' &&
@@ -1382,8 +1805,10 @@ export async function runAutonomousPrHealer(params: {
         provider: providerMode,
         remainingFindings: unresolvedFindings,
         brokenCallers,
+        db,
       });
 
+      aiAppliedEditsCount = aiResult.appliedEditsCount;
       for (const fid of aiResult.resolvedFindingIds) {
         resolvedSet.add(fid);
       }
@@ -1408,12 +1833,19 @@ export async function runAutonomousPrHealer(params: {
       .filter((id) => !resolvedSet.has(id));
 
     updateStep('apply-fixes', {
-      status: session.resolvedFindingIds.length > 0 ? 'passed' : targetFindings.length === 0 ? 'skipped' : 'failed',
+      status:
+        session.resolvedFindingIds.length > 0 || aiAppliedEditsCount > 0
+          ? 'passed'
+          : targetFindings.length === 0 && brokenCallers.length === 0
+            ? 'skipped'
+            : 'failed',
       durationMs: Math.max(1, Date.now() - step2Start),
       detail:
-        targetFindings.length === 0
+        targetFindings.length === 0 && brokenCallers.length === 0
           ? 'Không có finding mục tiêu phù hợp để tự động vá.'
-          : `Đã xử lý ${session.resolvedFindingIds.length}/${targetFindings.length} finding${aiRepairNote}.`,
+          : targetFindings.length === 0 && aiAppliedEditsCount > 0
+            ? `Đã vá ${aiAppliedEditsCount} lỗi caller ngoài PR${aiRepairNote}.`
+            : `Đã xử lý ${session.resolvedFindingIds.length}/${targetFindings.length} finding${aiRepairNote}.`,
     });
 
     // ------------------------------------------------------------------------
@@ -1432,13 +1864,30 @@ export async function runAutonomousPrHealer(params: {
         detail: 'Đang chạy TypeScript compiler xác minh trước & sau bản vá...',
       });
 
+      // Resolve a real git baseRef for pre-existing diagnostic filtering so `runCompilerCheck`
+      // NEVER falls back to reading the healed worktree disk file as the "base" branch.
+      let compilerBaseRef: string | undefined = run.pr?.baseRef;
+      if (compilerBaseRef && !compilerBaseRef.startsWith('-')) {
+        try {
+          await execGit(worktreeReal, ['rev-parse', '--verify', `${compilerBaseRef}^{commit}`]);
+        } catch {
+          compilerBaseRef = baseCommitSha || 'HEAD';
+        }
+      } else {
+        compilerBaseRef = baseCommitSha || 'HEAD';
+      }
+
       if (run.compilerCheck?.ran) {
         session.compilerBefore = {
           totalErrors: run.compilerCheck.totalErrors,
           brokenExternalCallers: run.compilerCheck.brokenExternalCallers,
         };
       } else {
-        const beforeCheck = await runCompilerCheck(repoReal, cloneUnitsForCompilerCheck(run.units));
+        const beforeCheck = await runCompilerCheck(
+          repoReal,
+          cloneUnitsForCompilerCheck(run.units),
+          { baseRef: compilerBaseRef },
+        );
         if (beforeCheck.ran) {
           session.compilerBefore = {
             totalErrors: beforeCheck.totalErrors,
@@ -1468,7 +1917,9 @@ export async function runAutonomousPrHealer(params: {
       let afterCheck: Awaited<ReturnType<typeof runCompilerCheck>>;
       try {
         const healedUnits = (await buildWorktreeRunView(run, worktreeReal)).units;
-        afterCheck = await runCompilerCheck(worktreeReal, healedUnits);
+        afterCheck = await runCompilerCheck(worktreeReal, healedUnits, {
+          baseRef: compilerBaseRef,
+        });
       } finally {
         if (nodeModulesSymlinkPath) {
           await fs.unlink(nodeModulesSymlinkPath).catch(() => {});
@@ -1492,12 +1943,14 @@ export async function runAutonomousPrHealer(params: {
         if (!session.compilerBefore) {
           session.compilerBefore = { ...session.compilerAfter };
         }
-        const regressed = session.compilerAfter.totalErrors > session.compilerBefore.totalErrors;
+        const regressed =
+          session.compilerAfter.totalErrors > session.compilerBefore.totalErrors ||
+          session.compilerAfter.brokenExternalCallers > session.compilerBefore.brokenExternalCallers;
         updateStep('compiler-check', {
           status: regressed ? 'failed' : 'passed',
           durationMs: Math.max(1, Date.now() - step3Start),
           detail: regressed
-            ? `Phát hiện lỗi biên dịch tăng: ${session.compilerBefore.totalErrors} → ${session.compilerAfter.totalErrors} lỗi (${afterCheck.tool}).`
+            ? `Phát hiện lỗi biên dịch tăng: ${session.compilerBefore.totalErrors} → ${session.compilerAfter.totalErrors} lỗi, caller vỡ: ${session.compilerBefore.brokenExternalCallers} → ${session.compilerAfter.brokenExternalCallers} (${afterCheck.tool}).`
             : `Xác minh ${afterCheck.tool}: ${session.compilerBefore.totalErrors} → ${session.compilerAfter.totalErrors} lỗi, caller vỡ: ${session.compilerBefore.brokenExternalCallers} → ${session.compilerAfter.brokenExternalCallers}.`,
         });
       }
@@ -1582,8 +2035,10 @@ export async function runAutonomousPrHealer(params: {
 
       const resolvedInWt = await resolveSafePathInRepo(worktreeReal, relPath, { mustExist: true });
       const afterBuffer = await fs.readFile(resolvedInWt.absolutePath);
+      const baselineSha256 = await readWorktreeHeadFileSha256(worktreeReal, relPath);
       fileSnapshots.set(relPath, {
         relativePosixPath: relPath,
+        baselineSha256,
         afterBuffer,
         fileMode: resolvedInWt.fileMode,
       });
@@ -1612,7 +2067,8 @@ export async function runAutonomousPrHealer(params: {
     // Compute final status
     const compilerRegressed =
       Boolean(session.compilerBefore && session.compilerAfter) &&
-      session.compilerAfter!.totalErrors > session.compilerBefore!.totalErrors;
+      (session.compilerAfter!.totalErrors > session.compilerBefore!.totalErrors ||
+        session.compilerAfter!.brokenExternalCallers > session.compilerBefore!.brokenExternalCallers);
 
     if (filePatches.length === 0) {
       session.status = 'failed';
@@ -1661,13 +2117,22 @@ export async function runAutonomousPrHealer(params: {
         await execGit(repoReal, ['worktree', 'prune']).catch(() => {});
       }
     } finally {
-      session.worktreeCleaned = true;
+      let cleanedOk = true;
+      if (tmpWorktreePath) {
+        cleanedOk = await fs
+          .access(tmpWorktreePath)
+          .then(() => false)
+          .catch(() => true);
+      }
+      session.worktreeCleaned = cleanedOk;
       session.completedAt = new Date().toISOString();
       session.durationMs = Math.max(0, Date.now() - startedMs);
       updateStep('cleanup-worktree', {
-        status: 'passed',
+        status: cleanedOk ? 'passed' : 'failed',
         durationMs: Math.max(1, Date.now() - step6Start),
-        detail: 'Đã xóa hoàn toàn Git Worktree cô lập và chạy git worktree prune.',
+        detail: cleanedOk
+          ? 'Đã xóa hoàn toàn Git Worktree cô lập và chạy git worktree prune.'
+          : `Không thể xóa hoàn toàn thư mục worktree tạm: ${tmpWorktreePath}`,
       });
     }
   }
@@ -1680,6 +2145,7 @@ export async function runAutonomousPrHealer(params: {
     fileSnapshots,
     preAppliedStatus,
     baseCommitSha,
+    isWorkingTreeRun: run.pr?.source === 'working-tree',
   });
 
   return cloneSession(session);
@@ -1706,49 +2172,73 @@ export function listHealerSessionsForRun(runId: string): PrHealerSession[] {
 
 export async function applyHealerSessionToRepo(
   sessionId: string,
+  options?: { forceApply?: boolean },
 ): Promise<ApplyHealerPatchResponse> {
   const stored = healerSessionStore.get(sessionId);
   if (!stored) {
-    throw new Error(`Không tìm thấy phiên PR Healer "${sessionId}".`);
+    throw createHttpStatusError(`Không tìm thấy phiên PR Healer "${sessionId}".`, 404);
   }
   if (stored.session.status === 'running') {
-    throw new Error('Phiên PR Healer vẫn đang chạy, chưa thể áp dụng.');
+    throw createHttpStatusError('Conflict: Phiên PR Healer vẫn đang chạy, chưa thể áp dụng.', 409);
   }
   if (stored.session.status === 'applied') {
-    throw new Error('Phiên PR Healer này đã được áp dụng trước đó. Hãy hoàn tác trước nếu muốn áp dụng lại.');
+    throw createHttpStatusError(
+      'Conflict: Phiên PR Healer này đã được áp dụng trước đó. Hãy hoàn tác trước nếu muốn áp dụng lại.',
+      409,
+    );
   }
   if (stored.session.status === 'discarded') {
-    throw new Error('Phiên PR Healer này đã bị hủy bỏ.');
+    throw createHttpStatusError('Conflict: Phiên PR Healer này đã bị hủy bỏ.', 409);
   }
   if (stored.fileSnapshots.size === 0) {
-    throw new Error('Phiên PR Healer không có bản vá nào để áp dụng.');
+    throw createHttpStatusError('Phiên PR Healer không có bản vá nào để áp dụng.', 400);
+  }
+
+  // Block applying patches that caused TypeScript compiler errors or broken external callers to increase
+  if (
+    stored.session.compilerAfter &&
+    stored.session.compilerBefore &&
+    (stored.session.compilerAfter.totalErrors > stored.session.compilerBefore.totalErrors ||
+      stored.session.compilerAfter.brokenExternalCallers >
+        stored.session.compilerBefore.brokenExternalCallers) &&
+    !options?.forceApply
+  ) {
+    throw createHttpStatusError(
+      `Conflict: Từ chối áp dụng bản vá vì lỗi biên dịch tsc tăng (${stored.session.compilerBefore.totalErrors} → ${stored.session.compilerAfter.totalErrors}, caller vỡ: ${stored.session.compilerBefore.brokenExternalCallers} → ${stored.session.compilerAfter.brokenExternalCallers}). Hãy kiểm tra lại bản vá hoặc bật forceApply nếu bạn chắc chắn.`,
+      409,
+    );
   }
 
   let repoReal: string;
   try {
     repoReal = await fs.realpath(stored.session.repoPath);
   } catch (err) {
-    throw new Error(
+    throw createHttpStatusError(
       `Không thể truy cập repository "${stored.session.repoPath}": ${err instanceof Error ? err.message : String(err)}`,
+      400,
     );
   }
 
-  if (stored.baseCommitSha) {
-    try {
-      const currentHead = (await execGit(repoReal, ['rev-parse', '--verify', 'HEAD'])).stdout.trim();
-      if (currentHead && currentHead !== stored.baseCommitSha) {
-        throw new Error(
+  let appliedHeadSha = stored.baseCommitSha;
+  try {
+    const currentHead = (await execGit(repoReal, ['rev-parse', '--verify', 'HEAD'])).stdout.trim();
+    if (currentHead) {
+      if (stored.baseCommitSha && currentHead !== stored.baseCommitSha) {
+        throw createHttpStatusError(
           `Conflict: nhánh cục bộ hiện tại (HEAD ${currentHead.slice(0, 7)}) khác với commit gốc của PR Healer (${stored.baseCommitSha.slice(0, 7)}). Hãy checkout đúng nhánh PR trước khi áp dụng bản vá.`,
+          409,
         );
       }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith('Conflict:')) {
-        throw err;
-      }
+      appliedHeadSha = currentHead;
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Conflict:')) {
+      throw err;
     }
   }
 
-  // Pass 1: Validate all target paths & capture exact byte-for-byte before snapshots
+  // Pass 1: Validate all target paths, enforce dirty working tree / baseline hash guard,
+  // and capture exact byte-for-byte before snapshots
   const backupEntries: HealerBackupFileEntry[] = [];
   const writePlan: Array<{
     entry: HealerBackupFileEntry;
@@ -1766,11 +2256,43 @@ export async function applyHealerSessionToRepo(
       beforeBuffer = await fs.readFile(resolved.absolutePath);
     }
 
+    if (!options?.forceApply) {
+      const diskSha256 = beforeBuffer !== null ? sha256Buffer(beforeBuffer) : null;
+      if (diskSha256 !== snapshot.baselineSha256) {
+        throw createHttpStatusError(
+          `Conflict: File "${resolved.relativePosixPath}" trên đĩa có thay đổi chưa commit hoặc đã bị chỉnh sửa khác với bản gốc (${stored.baseCommitSha.slice(0, 7) || 'baseline'}). Hủy áp dụng để bảo vệ code chưa commit của bạn.`,
+          409,
+        );
+      }
+
+      if (!stored.isWorkingTreeRun) {
+        try {
+          const porcelain = await execGit(repoReal, [
+            'status',
+            '--porcelain',
+            '--',
+            resolved.relativePosixPath,
+          ]);
+          if (porcelain.stdout.trim().length > 0) {
+            throw createHttpStatusError(
+              `Conflict: File "${resolved.relativePosixPath}" đang có thay đổi chưa commit (dirty working tree). Hãy commit hoặc stash trước khi áp dụng bản vá PR Healer.`,
+              409,
+            );
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith('Conflict:')) {
+            throw err;
+          }
+        }
+      }
+    }
+
     const entry: HealerBackupFileEntry = {
       relativePosixPath: resolved.relativePosixPath,
       absoluteFilePath: resolved.absolutePath,
       existedBefore: resolved.exists,
       beforeBuffer,
+      afterSha256: sha256Buffer(snapshot.afterBuffer),
       fileMode: resolved.exists ? resolved.fileMode : snapshot.fileMode,
     };
     backupEntries.push(entry);
@@ -1807,6 +2329,7 @@ export async function applyHealerSessionToRepo(
     backupId,
     sessionId: stored.session.id,
     repoReal,
+    appliedHeadSha,
     createdAt: appliedAt,
     files: backupEntries,
   });
@@ -1822,27 +2345,70 @@ export async function applyHealerSessionToRepo(
   };
 }
 
+export const applyPrHealerSession = applyHealerSessionToRepo;
+
 export async function undoHealerPatch(
   backupId: string,
+  options?: { force?: boolean },
 ): Promise<{ backupId: string; restoredFiles: string[]; revertedAt: string }> {
   if (typeof backupId !== 'string' || backupId.trim().length === 0) {
-    throw new Error('backupId là bắt buộc để hoàn tác.');
+    throw createHttpStatusError('backupId là bắt buộc để hoàn tác.', 400);
   }
 
   const backup = healerBackupStore.get(backupId);
   if (!backup) {
-    throw new Error(`Không tìm thấy bản sao lưu "${backupId}" hoặc đã được hoàn tác trước đó.`);
+    throw createHttpStatusError(
+      `Không tìm thấy bản sao lưu "${backupId}" hoặc đã được hoàn tác trước đó.`,
+      404,
+    );
   }
 
-  // Re-verify path containment before restoring and use freshly resolved paths
+  // Verify repository HEAD has not moved / switched branch since apply (unless forced)
+  if (!options?.force && backup.appliedHeadSha) {
+    try {
+      const currentHead = (
+        await execGit(backup.repoReal, ['rev-parse', '--verify', 'HEAD'])
+      ).stdout.trim();
+      if (currentHead && currentHead !== backup.appliedHeadSha) {
+        throw createHttpStatusError(
+          `Conflict: Nhánh cục bộ hiện tại (HEAD ${currentHead.slice(0, 7)}) khác với commit lúc áp dụng PR Healer (${backup.appliedHeadSha.slice(0, 7)}). Hủy hoàn tác để tránh ghi đè lên nhánh khác.`,
+          409,
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Conflict:')) {
+        throw err;
+      }
+    }
+  }
+
+  // Pass 1: Re-verify path containment AND verify every file still matches the exact post-apply SHA-256
+  // so Safe Undo NEVER destroys post-apply uncommitted user edits!
   const verifiedEntries: Array<{ entry: HealerBackupFileEntry; targetPath: string }> = [];
   for (const entry of backup.files) {
     const resolved = await resolveSafePathInRepo(backup.repoReal, entry.relativePosixPath, {
       mustExist: false,
     });
+    if (!options?.force) {
+      if (!resolved.exists) {
+        throw createHttpStatusError(
+          `Conflict: File "${entry.relativePosixPath}" đã bị xóa hoặc di chuyển sau khi áp dụng PR Healer. Hủy hoàn tác để bảo vệ trạng thái hiện tại.`,
+          409,
+        );
+      }
+      const currentBuf = await fs.readFile(resolved.absolutePath);
+      const currentSha = sha256Buffer(currentBuf);
+      if (currentSha !== entry.afterSha256) {
+        throw createHttpStatusError(
+          `Conflict: File "${entry.relativePosixPath}" đã bị chỉnh sửa thêm sau khi áp dụng bản vá PR Healer. Hủy hoàn tác để bảo vệ các thay đổi chưa lưu của bạn.`,
+          409,
+        );
+      }
+    }
     verifiedEntries.push({ entry, targetPath: resolved.absolutePath });
   }
 
+  // Pass 2: Atomically restore all pre-apply snapshots
   const restoredFiles: string[] = [];
   for (const { entry, targetPath } of verifiedEntries) {
     if (entry.existedBefore && entry.beforeBuffer !== null) {
@@ -1871,6 +2437,12 @@ export async function undoHealerPatch(
 export function discardHealerSession(sessionId: string): PrHealerSession | null {
   const stored = healerSessionStore.get(sessionId);
   if (!stored) return null;
+  if (stored.session.status === 'applied') {
+    throw createHttpStatusError(
+      'Conflict: Phiên PR Healer đã được áp dụng lên đĩa — hãy hoàn tác (Undo) trước thay vì hủy bỏ trực tiếp.',
+      409,
+    );
+  }
   stored.session.status = 'discarded';
   stored.fileSnapshots.clear();
   return cloneSession(stored.session);

@@ -1,16 +1,19 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import fsSync, { constants as fsConstants } from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import {
   chromium,
   type Browser,
   type BrowserContext,
+  type CDPSession,
   type ConsoleMessage,
   type Page,
   type Request,
   type Response,
+  type Route,
 } from 'playwright-core';
 import type {
   AngularUnit,
@@ -30,10 +33,14 @@ import type {
   SelfHealingProposal,
   SelfHealingStrategy,
 } from '@prism/shared';
-import { runBackendApiVerification } from './api-runner.js';
+import {
+  isAllowedApiHostname,
+  runBackendApiVerification,
+  validateApiBaseUrl,
+} from './api-runner.js';
 import { loadAuthStorageState } from './auth-profiles.js';
 import { recordVerificationRegressions } from './regression-memory.js';
-import { findSpecFileMatchForSelector } from './self-healer.js';
+import { findSpecFileMatchForSelector, hasSemanticActionConflict } from './self-healer.js';
 
 // ============================================================================
 // Constants & Internal Types
@@ -298,16 +305,29 @@ export async function detectLocalChromiumExecutable(): Promise<DetectedChromiumE
 // 2. Live Server Reachability Probe (1500ms budget)
 // ============================================================================
 
-function normalizeHttpBaseUrl(raw?: string): string | null {
+function validateLiveHttpBaseUrl(raw?: string): {
+  ok: true;
+  url: string;
+} | {
+  ok: false;
+  error: string;
+  ssrfBlocked: boolean;
+} {
   const trimmed = raw?.trim();
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return { ok: false, error: 'baseUrl is empty.', ssrfBlocked: false };
+  }
 
   let candidate = trimmed;
   const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate);
   if (!hasExplicitScheme) {
     // Reject dangerous or non-HTTP schemes like javascript:, data:, file:, mailto:
     if (/^(?:javascript|data|file|mailto|blob|ftp|ws|wss):/i.test(candidate)) {
-      return null;
+      return {
+        ok: false,
+        error: `Blocked baseUrl "${trimmed}": only http: and https: protocols are allowed for Chromium verification.`,
+        ssrfBlocked: true,
+      };
     }
     // Auto-prepend http:// for bare host[:port][/path] inputs like "localhost:4200" or "127.0.0.1:3000"
     if (
@@ -317,19 +337,44 @@ function normalizeHttpBaseUrl(raw?: string): string | null {
     ) {
       candidate = `http://${candidate}`;
     } else {
-      return null;
+      return {
+        ok: false,
+        error: `Invalid baseUrl "${trimmed}": must be a valid local/private http(s) URL.`,
+        ssrfBlocked: false,
+      };
     }
   }
 
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
+      return {
+        ok: false,
+        error: `Blocked baseUrl "${trimmed}": only http: and https: protocols are allowed (received "${parsed.protocol}").`,
+        ssrfBlocked: true,
+      };
     }
-    if (!parsed.hostname) return null;
-    return parsed.toString().replace(/\/+$/, '');
+    if (parsed.username || parsed.password) {
+      return {
+        ok: false,
+        error: `Blocked baseUrl "${trimmed}": embedded URL credentials are not allowed.`,
+        ssrfBlocked: true,
+      };
+    }
+    if (!parsed.hostname || !isAllowedApiHostname(parsed.hostname)) {
+      return {
+        ok: false,
+        error: `Blocked baseUrl "${trimmed}": SSRF protection only permits loopback (localhost, 127.0.0.1, [::1]), RFC1918 private LAN (10.x, 172.16-31.x, 192.168.x), or Tailscale (100.64-127.x) hosts.`,
+        ssrfBlocked: true,
+      };
+    }
+    return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
   } catch {
-    return null;
+    return {
+      ok: false,
+      error: `Invalid baseUrl "${trimmed}": failed to parse URL.`,
+      ssrfBlocked: false,
+    };
   }
 }
 
@@ -339,26 +384,265 @@ function isReachableHttpStatus(status?: number): boolean {
   return (status >= 200 && status < 400) || status === 401 || status === 403;
 }
 
+function isLoopbackHostForSelfSignedHttps(hostname: string): boolean {
+  const bare = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return bare === 'localhost' || bare === '127.0.0.1' || bare === '::1' || bare === '0:0:0:0:0:0:0:1';
+}
+
+function isLoopbackHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' && isLoopbackHostForSelfSignedHttps(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedBrowserRequestUrl(
+  rawUrl: string,
+  mode: 'chromium-live' | 'chromium-sandbox',
+): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'about:' || parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
+      return true;
+    }
+    if (mode === 'chromium-sandbox') {
+      // Offline PR Sandbox must NEVER send outbound HTTP/HTTPS/file/ws requests
+      return parsed.protocol === 'sandbox:';
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    return isAllowedApiHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+async function attachCdpSsrfGuard(
+  context: BrowserContext,
+  page: Page,
+  mode: 'chromium-live' | 'chromium-sandbox',
+): Promise<{ attached: boolean; detach: () => Promise<void> }> {
+  let cdp: CDPSession | null = null;
+  try {
+    cdp = await context.newCDPSession(page);
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+    });
+    cdp.on('Fetch.requestPaused', (ev: { requestId: string; request: { url: string } }) => {
+      const allowed = isAllowedBrowserRequestUrl(ev.request?.url ?? '', mode);
+      if (allowed) {
+        void cdp?.send('Fetch.continueRequest', { requestId: ev.requestId }).catch(() => {});
+      } else {
+        void cdp
+          ?.send('Fetch.failRequest', {
+            requestId: ev.requestId,
+            errorReason: 'BlockedByClient',
+          })
+          .catch(() => {});
+      }
+    });
+    return {
+      attached: true,
+      detach: async () => {
+        await cdp?.detach().catch(() => {});
+      },
+    };
+  } catch {
+    await cdp?.detach().catch(() => {});
+    return {
+      attached: false,
+      detach: async () => {},
+    };
+  }
+}
+
+async function handleRouteWithManualRedirectGuard(
+  route: Route,
+  mode: 'chromium-live' | 'chromium-sandbox',
+  cdpActive: boolean,
+): Promise<void> {
+  const reqUrl = route.request().url();
+  if (!isAllowedBrowserRequestUrl(reqUrl, mode)) {
+    await route.abort('blockedbyclient');
+    return;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(reqUrl);
+  } catch {
+    await route.abort('blockedbyclient');
+    return;
+  }
+
+  if (
+    parsed.protocol === 'about:' ||
+    parsed.protocol === 'data:' ||
+    parsed.protocol === 'blob:' ||
+    parsed.protocol === 'sandbox:'
+  ) {
+    await route.continue();
+    return;
+  }
+
+  // When CDP Fetch.enable is attached, CDP intercepts every server-side 3xx redirect hop
+  // natively while preserving page.url() and cookie semantics.
+  if (cdpActive) {
+    await route.continue();
+    return;
+  }
+
+  // Fallback defense-in-depth when CDP is unavailable: manually validate every 3xx Location hop
+  try {
+    let currentUrl = reqUrl;
+    let resp = await route.fetch({ maxRedirects: 0 });
+    let hops = 0;
+    while (resp.status() >= 300 && resp.status() < 400 && hops < 10) {
+      const loc = resp.headers()['location'];
+      if (!loc) break;
+      const nextUrl = new URL(loc, currentUrl).toString();
+      if (!isAllowedBrowserRequestUrl(nextUrl, mode)) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      hops += 1;
+      currentUrl = nextUrl;
+      const nextMethod =
+        resp.status() === 301 || resp.status() === 302 || resp.status() === 303
+          ? 'GET'
+          : route.request().method();
+      resp = await route.fetch({
+        url: nextUrl,
+        method: nextMethod,
+        maxRedirects: 0,
+        ...(nextMethod === 'GET' ? { postData: undefined } : {}),
+      });
+    }
+    if (resp.status() >= 300 && resp.status() < 400 && resp.headers()['location']) {
+      await route.abort('blockedbyclient');
+      return;
+    }
+    await route.fulfill({ response: resp });
+  } catch {
+    await route.abort('failed');
+  }
+}
+
+async function probeLoopbackSelfSignedHttps(
+  urlObj: URL,
+  method: 'HEAD' | 'GET',
+  timeoutMs: number,
+): Promise<{ ok: boolean; status?: number; location?: string }> {
+  // Defense-in-depth: NEVER disable TLS verification for non-loopback hosts or non-https protocols
+  if (urlObj.protocol !== 'https:' || !isLoopbackHostForSelfSignedHttps(urlObj.hostname)) {
+    return { ok: false };
+  }
+  const effectiveTimeout = Math.max(100, timeoutMs);
+  return new Promise((resolve) => {
+    let settled = false;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (val: { ok: boolean; status?: number; location?: string }) => {
+      if (settled) return;
+      settled = true;
+      if (hardTimer) clearTimeout(hardTimer);
+      resolve(val);
+    };
+    const req = https.request(
+      {
+        protocol: 'https:',
+        hostname: urlObj.hostname.replace(/^\[|\]$/g, ''),
+        port: urlObj.port || 443,
+        path: `${urlObj.pathname || '/'}${urlObj.search || ''}`,
+        method,
+        rejectUnauthorized: false,
+        agent: false,
+        timeout: effectiveTimeout,
+        headers: {
+          Connection: 'close',
+        },
+      },
+      (res) => {
+        const loc = typeof res.headers.location === 'string' ? res.headers.location : undefined;
+        res.resume();
+        finish({ ok: true, status: res.statusCode, location: loc });
+      },
+    );
+    hardTimer = setTimeout(() => {
+      req.destroy();
+      finish({ ok: false });
+    }, effectiveTimeout);
+    req.on('timeout', () => {
+      req.destroy();
+      finish({ ok: false });
+    });
+    req.on('error', () => {
+      finish({ ok: false });
+    });
+    req.end();
+  });
+}
+
 async function probeLiveBaseUrl(baseUrl: string): Promise<boolean> {
   const started = Date.now();
 
-  const tryMethod = async (method: 'HEAD' | 'GET', timeoutMs: number): Promise<{ ok: boolean; status?: number }> => {
+  const tryMethod = async (
+    method: 'HEAD' | 'GET',
+    timeoutMs: number,
+  ): Promise<{ ok: boolean; status?: number }> => {
     if (timeoutMs <= 50) return { ok: false };
+    const parsedBase = new URL(baseUrl);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let status: number | undefined;
+    let locationHeader: string | null = null;
     try {
       const response = await fetch(baseUrl, {
         method,
-        redirect: 'follow',
+        redirect: 'manual',
         signal: controller.signal,
       });
+      status = response.status;
+      locationHeader = response.headers.get('location');
       await response.body?.cancel().catch(() => {});
-      return { ok: true, status: response.status };
     } catch {
-      return { ok: false };
+      clearTimeout(timer);
+      // Allow self-signed TLS certificates strictly on validated loopback HTTPS dev servers
+      if (parsedBase.protocol === 'https:' && isLoopbackHostForSelfSignedHttps(parsedBase.hostname)) {
+        const fallbackRes = await probeLoopbackSelfSignedHttps(parsedBase, method, timeoutMs);
+        if (!fallbackRes.ok) return { ok: false };
+        status = fallbackRes.status;
+        locationHeader = fallbackRes.location ?? null;
+      } else {
+        return { ok: false };
+      }
     } finally {
       clearTimeout(timer);
     }
+
+    // If the live server redirects to a disallowed host (SSRF pivot), reject it
+    if (typeof status === 'number' && status >= 300 && status < 400 && locationHeader) {
+      try {
+        const target = new URL(locationHeader, baseUrl);
+        if (
+          (target.protocol !== 'http:' && target.protocol !== 'https:') ||
+          target.username ||
+          target.password ||
+          !isAllowedApiHostname(target.hostname)
+        ) {
+          return { ok: false };
+        }
+      } catch {
+        return { ok: false };
+      }
+    }
+
+    return { ok: true, status };
   };
 
   const headRes = await tryMethod('HEAD', Math.min(950, LIVE_PROBE_TIMEOUT_MS));
@@ -524,6 +808,7 @@ function extractRenamedTestIds(run: ReviewRun): RenamedTestIdHint[] {
 
           for (const newItem of added) {
             if (removedSet.has(newItem.id)) continue;
+            if (hasSemanticActionConflict(oldItem.id, newItem.id)) continue;
             const newTokens = tokenizeIdentifier(newItem.id);
             const score = Math.max(
               tokenSimilarity(oldTokens, newTokens),
@@ -535,7 +820,7 @@ function extractRenamedTestIds(run: ReviewRun): RenamedTestIdHint[] {
             }
           }
 
-          if (bestMatch && (bestScore >= 0.25 || (removed.length === 1 && added.length === 1))) {
+          if (bestMatch && bestScore >= 0.3) {
             const key = `${oldItem.id}->${bestMatch.id}`;
             if (!seen.has(key)) {
               seen.add(key);
@@ -823,28 +1108,38 @@ async function attemptDomSelfHeal(
         ? 0.08
         : 0;
 
-    // 2. Fuzzy data-testid token similarity
+    // 2. Fuzzy data-testid token similarity (guarded against opposite action semantics)
     if (candidate.testId) {
       const candTokens = tokenizeIdentifier(candidate.testId);
       const targetStr = parsedTestId?.value ?? originalSelector;
-      const targetTokens = parsedTestId ? tokenizeIdentifier(parsedTestId.value) : combinedTokens;
-      const sim = Math.max(
-        tokenSimilarity(targetTokens, candTokens),
-        parsedTestId ? normalizedStringSimilarity(parsedTestId.value, candidate.testId) : 0,
-        normalizedStringSimilarity(targetStr, candidate.testId) * 0.9,
-      );
-      const score = Math.min(0.93, sim + actionBonus);
-      if (score > bestScore && sim >= 0.4) {
-        bestScore = score;
-        bestCandidate = candidate;
-        bestStrategy = 'data-testid';
-        bestReason = `Fuzzy ${candidate.testIdAttr || 'data-testid'} token match ("${candidate.testId}") found in live DOM.`;
-        matchedRenameHint = undefined;
+      const semanticConflict =
+        hasSemanticActionConflict(targetStr, candidate.testId) ||
+        hasSemanticActionConflict(stepLabel, candidate.testId) ||
+        (Boolean(candidate.text) && hasSemanticActionConflict(targetStr, candidate.text));
+      if (!semanticConflict) {
+        const targetTokens = parsedTestId ? tokenizeIdentifier(parsedTestId.value) : combinedTokens;
+        const sim = Math.max(
+          tokenSimilarity(targetTokens, candTokens),
+          parsedTestId ? normalizedStringSimilarity(parsedTestId.value, candidate.testId) : 0,
+          normalizedStringSimilarity(targetStr, candidate.testId) * 0.9,
+        );
+        const score = Math.min(0.93, sim + actionBonus);
+        if (score > bestScore && sim >= 0.4) {
+          bestScore = score;
+          bestCandidate = candidate;
+          bestStrategy = 'data-testid';
+          bestReason = `Fuzzy ${candidate.testIdAttr || 'data-testid'} token match ("${candidate.testId}") found in live DOM.`;
+          matchedRenameHint = undefined;
+        }
       }
     }
 
-    // 3. ARIA label / role similarity
-    if (candidate.ariaLabel) {
+    // 3. ARIA label / role similarity (guarded against opposite action semantics)
+    if (
+      candidate.ariaLabel &&
+      !hasSemanticActionConflict(originalSelector, candidate.ariaLabel) &&
+      !hasSemanticActionConflict(stepLabel, candidate.ariaLabel)
+    ) {
       const ariaTokens = tokenizeIdentifier(candidate.ariaLabel);
       const sim = Math.max(
         tokenSimilarity(combinedTokens, ariaTokens),
@@ -860,9 +1155,13 @@ async function attemptDomSelfHeal(
       }
     }
 
-    // 4. Button / input label / placeholder text similarity
+    // 4. Button / input label / placeholder text similarity (guarded against opposite action semantics)
     const labelSurface = candidate.text || candidate.placeholder || candidate.name;
-    if (labelSurface) {
+    if (
+      labelSurface &&
+      !hasSemanticActionConflict(originalSelector, labelSurface) &&
+      !hasSemanticActionConflict(stepLabel, labelSurface)
+    ) {
       const textTokens = tokenizeIdentifier(labelSurface);
       const sim = Math.max(
         tokenSimilarity(combinedTokens, textTokens),
@@ -878,9 +1177,13 @@ async function attemptDomSelfHeal(
       }
     }
 
-    // 5. CSS id / name / class similarity
+    // 5. CSS id / name / class similarity (guarded against opposite action semantics)
     const cssSurface = [candidate.id, candidate.name, candidate.className].filter(Boolean).join(' ');
-    if (cssSurface) {
+    if (
+      cssSurface &&
+      !hasSemanticActionConflict(originalSelector, cssSurface) &&
+      !hasSemanticActionConflict(stepLabel, cssSurface)
+    ) {
       const cssTokens = tokenizeIdentifier(cssSurface);
       const sim = tokenSimilarity(selectorTokens.length > 0 ? selectorTokens : combinedTokens, cssTokens);
       const score = Math.min(0.8, sim + actionBonus * 0.5);
@@ -1365,10 +1668,49 @@ function buildSandboxHtmlForTestCase(
     .filter((a) => a.kind === 'text' && a.expected)
     .map((a) => a.expected as string);
 
-  const routesToRender =
-    plan.detectedRoutes.length > 0
-      ? plan.detectedRoutes.slice(0, 8)
-      : [{ path: tc.routePath, componentName: componentTitle, filePath: tc.sourceFilePath, changedInPr: true }];
+  const normalizeSandboxRoute = (rawRoute: string): string => {
+    const trimmed = (rawRoute || '/').trim();
+    if (!trimmed) return '/';
+    return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  };
+  const initialSandboxRoute = normalizeSandboxRoute(tc.routePath || '/');
+
+  // Preserve EVERY route in multi-route test cases (e.g. /checkout -> /confirmation -> /receipt)
+  // alongside plan.detectedRoutes so trailing routes are never dropped from the sandbox virtual router.
+  const routeMap = new Map<
+    string,
+    { path: string; componentName?: string; filePath: string; changedInPr: boolean }
+  >();
+  const registerSandboxRoute = (
+    rawRoute: string,
+    meta?: { componentName?: string; filePath?: string; changedInPr?: boolean },
+  ): void => {
+    const norm = normalizeSandboxRoute(rawRoute);
+    if (!routeMap.has(norm)) {
+      routeMap.set(norm, {
+        path: norm,
+        componentName: meta?.componentName ?? componentTitle,
+        filePath: meta?.filePath ?? tc.sourceFilePath,
+        changedInPr: meta?.changedInPr ?? true,
+      });
+    }
+  };
+
+  registerSandboxRoute(initialSandboxRoute);
+  for (const step of tc.steps) {
+    if (step.action === 'goto' && step.value) {
+      registerSandboxRoute(step.value);
+    }
+  }
+  for (const detected of plan.detectedRoutes) {
+    if (routeMap.size >= 16) break;
+    registerSandboxRoute(detected.path, {
+      componentName: detected.componentName,
+      filePath: detected.filePath,
+      changedInPr: detected.changedInPr,
+    });
+  }
+  const routesToRender = Array.from(routeMap.values());
 
   const riskTier = unit?.riskTier ?? (hazards.length > 0 ? 'critical' : 'low');
   const riskColorMap: Record<string, string> = {
@@ -1427,7 +1769,11 @@ function buildSandboxHtmlForTestCase(
         </label>`;
     }
     if (ctrl.kind === 'link') {
-      return `<a class="prism-link${extraClass}" href="${escapeHtml(ctrl.href ?? '#')}" data-prism-action="link" data-prism-idx="${idx}"${attrStr}>${escapeHtml(ctrl.label)}</a>`;
+      const rawHref = (ctrl.href ?? '#').trim();
+      const isSafeHash = rawHref.startsWith('#') && !/^#?javascript:/i.test(rawHref);
+      const safeHref = isSafeHash ? rawHref : '#';
+      const displayHrefAttr = rawHref ? ` data-prism-href="${escapeHtml(rawHref)}"` : '';
+      return `<a class="prism-link${extraClass}" href="${escapeHtml(safeHref)}"${displayHrefAttr} data-prism-action="link" data-prism-idx="${idx}"${attrStr}>${escapeHtml(ctrl.label)}</a>`;
     }
 
     const primaryClass = idx === 0 ? ' prism-btn--primary' : '';
@@ -1439,9 +1785,9 @@ function buildSandboxHtmlForTestCase(
 
   const routeItemsHtml = routesToRender
     .map((r) => {
-      const isActive = r.path === tc.routePath;
+      const isActive = r.path === initialSandboxRoute;
       return `
-        <div class="nav-item ${isActive ? 'nav-item--active' : ''}">
+        <div class="nav-item ${isActive ? 'nav-item--active' : ''}" data-prism-nav-route="${escapeHtml(r.path)}">
           <span class="nav-dot ${r.changedInPr ? 'nav-dot--changed' : ''}"></span>
           <span class="nav-path">${escapeHtml(r.path)}</span>
         </div>`;
@@ -1491,10 +1837,11 @@ function buildSandboxHtmlForTestCase(
     : '';
 
   const serializedHazards = JSON.stringify(hazards).replace(/</g, '\\u003c');
+  const serializedRoutes = JSON.stringify(routesToRender.map((r) => r.path)).replace(/</g, '\\u003c');
 
   const isLight = theme === 'light';
   const html = `<!DOCTYPE html>
-<html lang="en" data-prism-mode="chromium-sandbox" data-prism-route="${escapeHtml(tc.routePath)}" data-prism-theme="${theme}">
+<html lang="en" data-prism-mode="chromium-sandbox" data-prism-route="${escapeHtml(initialSandboxRoute)}" data-prism-route-history="${escapeHtml(initialSandboxRoute)}" data-prism-known-routes="${escapeHtml(routesToRender.map((r) => r.path).join(','))}" data-prism-theme="${theme}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -1865,6 +2212,9 @@ function buildSandboxHtmlForTestCase(
       var logEl = document.getElementById('prism-event-log');
       var statusText = document.getElementById('prism-status-text');
       var countEl = document.getElementById('prism-interaction-count');
+      var urlBarEl = document.querySelector('.url-bar');
+      var knownRoutes = ${serializedRoutes};
+      var routeHistory = [${JSON.stringify(initialSandboxRoute).replace(/</g, '\\u003c')}];
 
       function appendLog(msg) {
         if (!logEl) return;
@@ -1874,9 +2224,60 @@ function buildSandboxHtmlForTestCase(
         logEl.appendChild(row);
       }
 
+      function normalizeVirtualRoute(raw) {
+        var s = String(raw || '/').trim();
+        if (!s) return '/';
+        return s.charAt(0) === '/' ? s : '/' + s;
+      }
+
+      function navigateVirtualRoute(nextRoute) {
+        var clean = normalizeVirtualRoute(nextRoute);
+        if (knownRoutes.indexOf(clean) === -1) {
+          knownRoutes.push(clean);
+          document.documentElement.setAttribute('data-prism-known-routes', knownRoutes.join(','));
+        }
+        if (routeHistory[routeHistory.length - 1] !== clean) {
+          routeHistory.push(clean);
+        }
+        document.documentElement.setAttribute('data-prism-route', clean);
+        document.documentElement.setAttribute('data-prism-route-history', routeHistory.join(','));
+        if (urlBarEl) {
+          urlBarEl.textContent = 'https://prism-sandbox.local' + clean;
+        }
+        var navItems = document.querySelectorAll('.nav-item[data-prism-nav-route]');
+        for (var n = 0; n < navItems.length; n++) {
+          var item = navItems[n];
+          if (item.getAttribute('data-prism-nav-route') === clean) {
+            item.classList.add('nav-item--active');
+          } else {
+            item.classList.remove('nav-item--active');
+          }
+        }
+        if (statusText) {
+          statusText.textContent = 'Ready on route ' + clean;
+        }
+        appendLog('[route] ' + clean);
+        window.__prismSandboxRouter.currentRoute = clean;
+        return clean;
+      }
+
+      window.__prismSandboxRouter = {
+        currentRoute: routeHistory[0],
+        routes: knownRoutes,
+        history: routeHistory,
+        navigate: navigateVirtualRoute
+      };
+
       document.addEventListener('click', function (ev) {
         var target = ev.target && ev.target.closest ? ev.target.closest('button, a') : null;
         if (!target) return;
+        if (target.tagName === 'A') {
+          ev.preventDefault();
+          var targetHref = target.getAttribute('data-prism-href') || '';
+          if (targetHref.charAt(0) === '/' && targetHref.indexOf('//') !== 0) {
+            navigateVirtualRoute(targetHref);
+          }
+        }
         count += 1;
         if (countEl) countEl.textContent = String(count);
         var label = (target.getAttribute('data-testid') || target.textContent || 'control').trim();
@@ -2150,15 +2551,73 @@ function buildAgentFeedbackPrompt(
 // ============================================================================
 
 function resolveTargetUrl(baseUrl: string, routeOrUrl: string): string {
-  try {
-    if (/^https?:\/\//i.test(routeOrUrl)) {
-      return new URL(routeOrUrl).toString();
-    }
-    const normalizedRoute = routeOrUrl.startsWith('/') ? routeOrUrl : `/${routeOrUrl}`;
-    return new URL(normalizedRoute, `${baseUrl}/`).toString();
-  } catch {
-    return baseUrl;
+  const base = new URL(baseUrl);
+  const raw = (routeOrUrl ?? '').trim();
+  if (!raw) {
+    return base.toString();
   }
+
+  if (raw.includes('\0') || raw.includes('\\')) {
+    throw new Error(`Blocked navigation target "${raw}": control characters and backslashes are not allowed.`);
+  }
+
+  // Block protocol-relative URLs (`//host/...`) which discard baseUrl origin
+  if (raw.startsWith('//')) {
+    throw new Error(`Blocked protocol-relative navigation target "${raw}": must stay within ${base.origin}.`);
+  }
+
+  // Block non-HTTP(S) schemes (e.g. file:, javascript:, data:, ftp:) both raw and after leading slashes
+  const strippedLeadingSlashes = raw.replace(/^\/+/, '');
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(strippedLeadingSlashes) && !/^https?:\/\//i.test(raw)) {
+    throw new Error(`Blocked navigation target "${raw}": only relative paths on ${base.origin} are allowed.`);
+  }
+
+  if (/^https?:\/\//i.test(raw)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error(`Invalid navigation target URL "${raw}".`);
+    }
+    if (
+      parsed.protocol !== base.protocol ||
+      parsed.origin !== base.origin ||
+      parsed.username ||
+      parsed.password ||
+      !isAllowedApiHostname(parsed.hostname)
+    ) {
+      throw new Error(
+        `Blocked cross-origin navigation target "${raw}": navigation must stay strictly within ${base.origin}.`,
+      );
+    }
+    return parsed.toString();
+  }
+
+  const normalizedRoute = raw.startsWith('/') ? raw : `/${raw}`;
+  if (normalizedRoute.startsWith('//')) {
+    throw new Error(`Blocked protocol-relative navigation target "${raw}": must stay within ${base.origin}.`);
+  }
+
+  let resolved: URL;
+  try {
+    resolved = new URL(normalizedRoute, base.origin);
+  } catch {
+    throw new Error(`Invalid navigation route "${raw}".`);
+  }
+
+  if (
+    resolved.protocol !== base.protocol ||
+    resolved.origin !== base.origin ||
+    resolved.username ||
+    resolved.password ||
+    !isAllowedApiHostname(resolved.hostname)
+  ) {
+    throw new Error(
+      `Blocked navigation target "${raw}": resolved URL "${resolved.toString()}" escaped ${base.origin}.`,
+    );
+  }
+
+  return resolved.toString();
 }
 
 function isApiRequestUrl(url: string, resourceType: string): boolean {
@@ -2189,8 +2648,20 @@ async function executeTestCaseInContext(params: {
   enableSelfHealing: boolean;
   renameHints: RenamedTestIdHint[];
   theme?: 'dark' | 'light';
+  cdpStateRef?: { active: boolean };
 }): Promise<PrTestCaseResult> {
-  const { context, run, plan, tc, mode, baseUrl, enableSelfHealing, renameHints, theme = 'dark' } = params;
+  const {
+    context,
+    run,
+    plan,
+    tc,
+    mode,
+    baseUrl,
+    enableSelfHealing,
+    renameHints,
+    theme = 'dark',
+    cdpStateRef,
+  } = params;
   const startedAt = Date.now();
   const stepTimeoutMs = mode === 'chromium-live' ? LIVE_STEP_TIMEOUT_MS : SANDBOX_STEP_TIMEOUT_MS;
 
@@ -2200,6 +2671,7 @@ async function executeTestCaseInContext(params: {
   const unit = findUnitForTestCase(run, tc);
 
   let page: Page | null = null;
+  let detachCdpGuard: (() => Promise<void>) | null = null;
   let sandboxHtmlCache: { html: string; hazards: RuntimeHazard[] } | null = null;
   let pageLoaded = false;
   let navigationFailed = false;
@@ -2218,26 +2690,45 @@ async function executeTestCaseInContext(params: {
       navigationFailed = false;
       navigationErrorMsg = undefined;
     } else {
+      const rawSandboxRoute = (routeOrUrl || tc.routePath || '/').trim() || '/';
+      const targetSandboxRoute = rawSandboxRoute.startsWith('/')
+        ? rawSandboxRoute
+        : `/${rawSandboxRoute}`;
       if (!sandboxHtmlCache) {
         sandboxHtmlCache = buildSandboxHtmlForTestCase(run, plan, tc, renameHints, theme);
-      }
-      await page.setContent(sandboxHtmlCache.html, {
-        waitUntil: 'domcontentloaded',
-        timeout: LIVE_STEP_TIMEOUT_MS,
-      });
-      // Record any simulated API network hazards explicitly tied to critical PR API findings
-      for (const h of sandboxHtmlCache.hazards) {
-        if (h.kind === 'network-error') {
-          diagnostics.push({
-            kind: 'network-error',
-            message: h.message,
-            url: h.url,
-            statusCode: h.statusCode ?? 500,
-            filePath: h.filePath,
-            line: h.line,
-          });
+        await page.setContent(sandboxHtmlCache.html, {
+          waitUntil: 'domcontentloaded',
+          timeout: LIVE_STEP_TIMEOUT_MS,
+        });
+        // Record any simulated API network hazards explicitly tied to critical PR API findings
+        for (const h of sandboxHtmlCache.hazards) {
+          if (h.kind === 'network-error') {
+            diagnostics.push({
+              kind: 'network-error',
+              message: h.message,
+              url: h.url,
+              statusCode: h.statusCode ?? 500,
+              filePath: h.filePath,
+              line: h.line,
+            });
+          }
         }
       }
+      await page.evaluate((nextRoute: string) => {
+        const win = window as unknown as {
+          __prismSandboxRouter?: { navigate: (r: string) => string };
+        };
+        if (win.__prismSandboxRouter && typeof win.__prismSandboxRouter.navigate === 'function') {
+          win.__prismSandboxRouter.navigate(nextRoute);
+          return;
+        }
+        const clean = nextRoute.startsWith('/') ? nextRoute : `/${nextRoute}`;
+        document.documentElement.setAttribute('data-prism-route', clean);
+        const urlBar = document.querySelector('.url-bar');
+        if (urlBar) {
+          urlBar.textContent = `https://prism-sandbox.local${clean}`;
+        }
+      }, targetSandboxRoute);
       await page.waitForTimeout(20);
       pageLoaded = true;
       navigationFailed = false;
@@ -2247,6 +2738,11 @@ async function executeTestCaseInContext(params: {
 
   try {
     page = await context.newPage();
+    const cdpGuard = await attachCdpSsrfGuard(context, page, mode);
+    detachCdpGuard = cdpGuard.detach;
+    if (cdpStateRef) {
+      cdpStateRef.active = cdpGuard.attached;
+    }
     page.setDefaultTimeout(stepTimeoutMs);
 
     // Attach real Playwright runtime listeners
@@ -2311,7 +2807,7 @@ async function executeTestCaseInContext(params: {
         diagnostics.push({
           kind: 'network-error',
           message: `Failed to load route ${tc.routePath}: ${msg}`,
-          url: mode === 'chromium-live' ? resolveTargetUrl(baseUrl, tc.routePath) : tc.routePath,
+          url: tc.routePath,
         });
       }
     }
@@ -2673,6 +3169,9 @@ async function executeTestCaseInContext(params: {
       healedSelectors,
     };
   } finally {
+    if (detachCdpGuard) {
+      await detachCdpGuard().catch(() => {});
+    }
     if (page) {
       await page.close().catch(() => {});
     }
@@ -2857,8 +3356,14 @@ function clampViewport(viewport?: { width: number; height: number }): { width: n
 export async function runPrRuntimeVerification(
   run: ReviewRun,
   plan: PrTestPlan,
-  req?: RunPrVerificationRequest & { theme?: 'dark' | 'light' },
-): Promise<PrRuntimeVerificationRun & { fallbackReason?: string }> {
+  req?: RunPrVerificationRequest & { theme?: 'dark' | 'light'; allowSandboxFallback?: boolean },
+): Promise<
+  PrRuntimeVerificationRun & {
+    fallbackReason?: string;
+    mode?: 'live-url' | 'chromium-sandbox';
+    unreachable?: boolean;
+  }
+> {
   const verificationId = `verify-${crypto.randomBytes(6).toString('hex')}`;
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
@@ -2866,14 +3371,92 @@ export async function runPrRuntimeVerification(
   const viewport = clampViewport(req?.viewport);
   const selectedCases = selectTestCases(plan, req);
   const sandboxTheme: 'dark' | 'light' = req?.theme === 'light' ? 'light' : 'dark';
+  const allowSandboxFallback = req?.allowSandboxFallback === true;
 
   // 1. Detect local Chromium executable (zero-download)
   const detectedBrowser = await detectLocalChromiumExecutable();
 
-  // 2. Probe live baseUrl (if provided in req.baseUrl) within 1500ms
+  // 2. Validate & probe live baseUrl (if provided in req.baseUrl) with SSRF guard
   const rawReqUrl = req?.baseUrl?.trim();
-  const normalizedReqUrl = normalizeHttpBaseUrl(rawReqUrl);
+  const urlValidation = rawReqUrl ? validateLiveHttpBaseUrl(rawReqUrl) : null;
+  const normalizedReqUrl = urlValidation && urlValidation.ok ? urlValidation.url : null;
   const liveReachable = normalizedReqUrl ? await probeLiveBaseUrl(normalizedReqUrl) : false;
+
+  // Q-05: When user explicitly passes a non-empty baseUrl that is invalid/SSRF-blocked or unreachable,
+  // NEVER silently fall back to chromium-sandbox and return status:'passed' (unless allowSandboxFallback: true and URL is safe).
+  if (rawReqUrl && !liveReachable) {
+    const ssrfBlocked = Boolean(urlValidation && !urlValidation.ok && urlValidation.ssrfBlocked);
+    if (ssrfBlocked || !allowSandboxFallback) {
+      const errorMessage =
+        urlValidation && !urlValidation.ok
+          ? urlValidation.error
+          : `Không kết nối được Live URL tại ${normalizedReqUrl ?? rawReqUrl} (ECONNREFUSED / timeout). Kiểm tra lại dev server hoặc để trống baseUrl để chạy PR Sandbox.`;
+      const completedAt = new Date().toISOString();
+      const failedResults: PrTestCaseResult[] = selectedCases.map((tc) => ({
+        testCaseId: tc.id,
+        title: tc.title,
+        routePath: tc.routePath,
+        status: 'failed',
+        durationMs: 0,
+        steps: [],
+        diagnostics: [
+          {
+            kind: 'network-error',
+            message: errorMessage,
+            url: normalizedReqUrl ?? rawReqUrl,
+          },
+        ],
+        rootCause: {
+          layer: 'api-network',
+          summary: errorMessage,
+          suggestedFix: ssrfBlocked
+            ? 'Use a valid local loopback or RFC1918 private LAN http(s) URL (e.g. http://localhost:4200).'
+            : `Start the local dev server at ${normalizedReqUrl ?? rawReqUrl}, or omit baseUrl to run PR Sandbox.`,
+          probableFilePath: tc.sourceFilePath,
+        },
+        healedSelectors: [],
+      }));
+      const failedTotals = {
+        total: selectedCases.length,
+        passed: 0,
+        healed: 0,
+        failed: selectedCases.length,
+        consoleErrors: 0,
+        networkErrors: Math.max(1, selectedCases.length),
+      };
+      const targetDisplayUrl = normalizedReqUrl ?? rawReqUrl;
+      return {
+        id: verificationId,
+        runId: run.id,
+        planId: plan.id,
+        baseUrl: targetDisplayUrl,
+        mode: 'live-url',
+        startedAt,
+        completedAt,
+        durationMs: Date.now() - startedMs,
+        browserInfo: {
+          name: detectedBrowser.name,
+          executablePath: detectedBrowser.executablePath,
+          mode: 'chromium-live',
+        },
+        status: 'failed',
+        unreachable: !ssrfBlocked,
+        totals: failedTotals,
+        results: failedResults,
+        agentFeedbackPrompt: buildAgentFeedbackPrompt(run, plan, {
+          mode: 'chromium-live',
+          browserName: detectedBrowser.name,
+          baseUrl: targetDisplayUrl,
+          status: 'failed',
+          totals: failedTotals,
+          results: failedResults,
+          error: errorMessage,
+        }),
+        error: errorMessage,
+      };
+    }
+  }
+
   const mode: 'chromium-live' | 'chromium-sandbox' = liveReachable ? 'chromium-live' : 'chromium-sandbox';
   let fallbackReason: string | undefined;
   if (rawReqUrl && !liveReachable) {
@@ -2888,10 +3471,38 @@ export async function runPrRuntimeVerification(
   // 3. Extract PR diff data-testid rename hints for Autify-style self-healing
   const renameHints = extractRenamedTestIds(run);
 
-  // 3b. Load encrypted Playwright storageState if an authProfileId was specified
-  const loadedAuth = req?.authProfileId
-    ? await loadAuthStorageState(req.authProfileId).catch(() => null)
-    : null;
+  // 3b. Validate explicit apiBaseUrl (SSRF guard) and authProfileId BEFORE launching browser — never swallow errors
+  if (req?.includeBackendApi && req.apiBaseUrl?.trim()) {
+    try {
+      validateApiBaseUrl(req.apiBaseUrl.trim());
+    } catch (ssrfErr) {
+      const err = new Error(
+        ssrfErr instanceof Error ? ssrfErr.message : String(ssrfErr),
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  let loadedAuth: Awaited<ReturnType<typeof loadAuthStorageState>> = null;
+  if (req?.authProfileId && req.authProfileId.trim().length > 0) {
+    try {
+      loadedAuth = await loadAuthStorageState(req.authProfileId.trim());
+    } catch (authErr) {
+      const err = new Error(
+        `Failed to load auth profile "${req.authProfileId}": ${authErr instanceof Error ? authErr.message : String(authErr)}`,
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!loadedAuth) {
+      const err = new Error(
+        `Auth profile "${req.authProfileId}" not found.`,
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+  }
   const playwrightStorageState = loadedAuth
     ? {
         cookies: loadedAuth.storageState.cookies.map((c) => ({
@@ -2991,9 +3602,21 @@ export async function runPrRuntimeVerification(
           context = await browser!.newContext({
             viewport,
             colorScheme: sandboxTheme,
-            ignoreHTTPSErrors: true,
+            // Only ignore self-signed TLS certs for verified loopback HTTPS dev servers
+            ignoreHTTPSErrors: mode === 'chromium-live' && isLoopbackHttpsUrl(effectiveBaseUrl),
             ...(playwrightStorageState ? { storageState: playwrightStorageState } : {}),
           });
+          // Enforce SSRF & offline isolation in BOTH live and sandbox modes:
+          // - In chromium-sandbox mode: abort ALL outbound http/https/file/ws requests (only about/data/blob/sandbox allowed)
+          // - In chromium-live mode: CDP Fetch.enable intercepts every 301/302/307/308 redirect hop before Chromium connects,
+          //   and context.route enforces host/protocol validation (plus manual redirect validation fallback if CDP unavailable)
+          const cdpStateRef = { active: false };
+          context.on('page', (popupPage) => {
+            void attachCdpSsrfGuard(context!, popupPage, mode);
+          });
+          await context.route('**/*', (route) =>
+            handleRouteWithManualRedirectGuard(route, mode, cdpStateRef.active),
+          );
           results[idx] = await executeTestCaseInContext({
             context,
             run,
@@ -3004,6 +3627,7 @@ export async function runPrRuntimeVerification(
             enableSelfHealing,
             renameHints,
             theme: sandboxTheme,
+            cdpStateRef,
           });
         } catch (caseErr) {
           const errMsg = caseErr instanceof Error ? caseErr.message : String(caseErr);
@@ -3052,14 +3676,12 @@ export async function runPrRuntimeVerification(
     let apiReport: PrRuntimeVerificationRun['apiReport'];
     const targetApiUrl = req?.apiBaseUrl?.trim() || (liveReachable ? effectiveBaseUrl : '');
     if (req?.includeBackendApi && targetApiUrl) {
-      const cookieHeader = loadedAuth?.storageState.cookies.length
-        ? loadedAuth.storageState.cookies.map((c) => `${c.name}=${c.value}`).join('; ')
-        : undefined;
+      // RFC 6265 per-endpoint cookie filtering inside runBackendApiVerification (preserves path: '/api' cookies!)
       apiReport = await runBackendApiVerification(run, {
         apiBaseUrl: targetApiUrl,
-        cookieHeader,
+        storageStateCookies: loadedAuth?.storageState.cookies,
         bearerToken: req.bearerToken,
-      }).catch(() => undefined);
+      });
     }
 
     const overallStatus: PrRuntimeVerificationRun['status'] =
@@ -3084,11 +3706,15 @@ export async function runPrRuntimeVerification(
         ? `${feFeedbackPrompt}\n\n---\n\n${apiReport.agentFeedbackPrompt}`
         : feFeedbackPrompt;
 
-    const finalVerification: PrRuntimeVerificationRun & { fallbackReason?: string } = {
+    const finalVerification: PrRuntimeVerificationRun & {
+      fallbackReason?: string;
+      mode?: 'live-url' | 'chromium-sandbox';
+    } = {
       id: verificationId,
       runId: run.id,
       planId: plan.id,
       baseUrl: effectiveBaseUrl,
+      mode: mode === 'chromium-live' ? 'live-url' : 'chromium-sandbox',
       startedAt,
       completedAt,
       durationMs: Date.now() - startedMs,

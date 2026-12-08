@@ -1,9 +1,13 @@
+import { execFile as execFileCb } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type ts from 'typescript';
 import type {
+  AiTokenUsage,
   AngularUnit,
   BatchCheckpoint,
   ConsistencyMetric,
@@ -13,6 +17,7 @@ import type {
   FindingCategory,
   FindingDecision,
   FindingSeverity,
+  GitHubReviewComment,
   ParsedFileDiff,
   PrSummary,
   RepoDNA,
@@ -45,9 +50,12 @@ import { runFullStackAstRules } from './analyzer/fullstack-rules.js';
 import {
   buildReviewBatches,
   deduplicateFindings,
-  runAiBatches
+  estimateUnitsAiCost,
+  runAiBatches,
+  type AiReviewBatch
 } from './ai/batch-reviewer.js';
-import { mergeAiUsage } from './ai/pricing.js';
+import { createEmptyAiUsage, mergeAiUsage } from './ai/pricing.js';
+import * as gitModule from './git/index.js';
 import {
   fetchGitHubPrComments,
   fetchPrDiff,
@@ -67,9 +75,97 @@ import { readCombinedRepoGuidelines } from './rules/repo-guidelines.js';
 import { loadTeamMemoryProfile, matchFindingsWithTeamMemory } from './rules/team-memory.js';
 import { computeHealthScore, type PrismDatabase } from './storage/db.js';
 
+const execFileAsync = promisify(execFileCb);
+
 const DNA_CACHE_TTL_MS = 30 * 60 * 1000;
 const PROGRESS_HISTORY_TTL_MS = 5 * 60 * 1000;
 const MAX_TRACKED_DELETED_RUNS = 500;
+
+function expandHomeDir(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function countVisibleFindings(findings: Finding[]): number {
+  let count = 0;
+  for (const f of findings) {
+    if (f.shadow !== true) count++;
+  }
+  return count;
+}
+
+interface GitHubPrCommentsSyncResult {
+  comments?: GitHubReviewComment[];
+  synced: boolean;
+  error?: string;
+}
+
+async function syncGitHubPrComments(
+  repoPath: string,
+  prNumber: number
+): Promise<GitHubPrCommentsSyncResult> {
+  const mod = gitModule as unknown as {
+    fetchGitHubPrCommentsWithStatus?: (
+      repoPath: string,
+      prNumber: number
+    ) => Promise<{ comments: GitHubReviewComment[]; synced: boolean; error?: string }>;
+  };
+
+  if (typeof mod.fetchGitHubPrCommentsWithStatus === 'function') {
+    try {
+      const res = await mod.fetchGitHubPrCommentsWithStatus(repoPath, prNumber);
+      return {
+        comments: res.synced ? res.comments : undefined,
+        synced: Boolean(res.synced),
+        error: res.error
+      };
+    } catch (err) {
+      return {
+        synced: false,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+
+  try {
+    const comments = await fetchGitHubPrComments(repoPath, prNumber);
+    if (!Array.isArray(comments)) {
+      return {
+        synced: false,
+        error: 'GitHub PR comments fetch returned an invalid payload.'
+      };
+    }
+    // `fetchGitHubPrComments` currently catches `gh` errors and returns `[]`.
+    // Verify `gh` auth when 0 comments come back so Merge Gate never shows false-green "0 thread mở"
+    // when `gh` is missing or unauthenticated.
+    if (comments.length === 0) {
+      try {
+        await execFileAsync('gh', ['auth', 'status'], {
+          cwd: repoPath,
+          timeout: 4000,
+          windowsHide: true
+        });
+      } catch (authErr) {
+        const msg =
+          authErr instanceof Error ? authErr.message : 'GitHub CLI (gh) authentication unavailable';
+        return {
+          synced: false,
+          error: `Không thể đồng bộ review thread GitHub (${msg.slice(0, 180)})`
+        };
+      }
+    }
+    return { comments, synced: true };
+  } catch (err) {
+    return {
+      synced: false,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
 
 class PipelineStatusError extends Error {
   public readonly statusCode: number;
@@ -352,6 +448,28 @@ function isRuleEnabled(ruleId: string, rules: ReviewRule[]): boolean {
   return found ? found.enabled : true;
 }
 
+function applyRuleOverrides(finding: Finding, rules: ReviewRule[]): Finding {
+  const rule = rules.find((r) => r.id === finding.ruleId);
+  if (!rule) return finding;
+  const nextShadow = rule.mode === 'shadow' ? true : finding.shadow;
+  // Never downgrade critical Full-Stack API Contract Drift findings (e.g. broken HTTP method /
+  // missing endpoint / API version mismatch) to the built-in rule's default 'high' severity.
+  const nextSeverity =
+    finding.ruleId === 'fullstack-api-contract-drift' &&
+    finding.severity === 'critical' &&
+    rule.severity === 'high'
+      ? 'critical'
+      : (rule.severity ?? finding.severity);
+  if (nextShadow === finding.shadow && nextSeverity === finding.severity) {
+    return finding;
+  }
+  return {
+    ...finding,
+    severity: nextSeverity,
+    ...(nextShadow ? { shadow: true } : {})
+  };
+}
+
 function hasHydratedFileContents(run: ReviewRun): boolean {
   for (const unit of run.units) {
     for (const file of unit.files) {
@@ -447,6 +565,13 @@ export class ReviewPipelineManager extends EventEmitter {
   }
 
   public markRunDeleted(runId: string): void {
+    const controller = this.activeControllers.get(runId);
+    const hasSubscribers =
+      Boolean(controller) ||
+      this.listenerCount(`progress:${runId}`) > 0 ||
+      this.listenerCount(`run-updated:${runId}`) > 0;
+    const existing = hasSubscribers ? this.db.getRun(runId) : null;
+
     this.deletedRunIds.add(runId);
     if (this.deletedRunIds.size > MAX_TRACKED_DELETED_RUNS) {
       const oldest = this.deletedRunIds.values().next().value;
@@ -455,13 +580,64 @@ export class ReviewPipelineManager extends EventEmitter {
       }
     }
 
-    const controller = this.activeControllers.get(runId);
     if (controller) {
       controller.abort();
       this.activeControllers.delete(runId);
     }
     this.clearProgressCleanupTimer(runId);
     this.progressHistory.delete(runId);
+
+    if (hasSubscribers) {
+      const nowIso = new Date().toISOString();
+      const deletedEv: ScanProgressEvent = {
+        runId,
+        stage: 'error',
+        percent: 100,
+        message: 'Review run deleted',
+        timestamp: nowIso
+      };
+      this.emit(`progress:${runId}`, deletedEv);
+      this.emit('progress', deletedEv);
+
+      const terminalRun: ReviewRun = existing
+        ? {
+            ...existing,
+            status: 'cancelled',
+            completedAt: nowIso,
+            error: 'Deleted by user'
+          }
+        : {
+            id: runId,
+            repoPath: '',
+            repoName: '',
+            pr: {
+              id: runId,
+              source: 'local-branch',
+              title: 'Deleted run',
+              author: 'local',
+              baseRef: '',
+              headRef: '',
+              state: 'LOCAL',
+              additions: 0,
+              deletions: 0,
+              changedFiles: 0,
+              updatedAt: nowIso
+            },
+            provider: 'ast-only',
+            status: 'cancelled',
+            startedAt: nowIso,
+            completedAt: nowIso,
+            summary: emptySummary(),
+            units: [],
+            clusters: [],
+            findings: [],
+            consistencyMetrics: [],
+            duplicates: [],
+            checkpoints: [],
+            error: 'Deleted by user'
+          };
+      this.emitRunUpdated(terminalRun);
+    }
   }
 
   public cancelAllRuns(): void {
@@ -645,7 +821,7 @@ export class ReviewPipelineManager extends EventEmitter {
     this.inFlightUnitAiRuns.add(runId);
     try {
       const [dna, repoGuidelines] = await Promise.all([
-        this.getOrScanRepoDNA(run.repoPath),
+        this.getOrScanRepoDNA(run.repoPath, run.pr?.baseRef),
         readCombinedRepoGuidelines(run.repoPath, 3500).catch(() => '')
       ]);
       const rules = loadEffectiveRules(run.repoPath);
@@ -666,7 +842,7 @@ export class ReviewPipelineManager extends EventEmitter {
         rules,
         dna,
         existingFindings: run.findings,
-        provider: req.provider,
+        provider: req.provider ?? 'ast-only',
         claudeModel: req.claudeModel ?? run.claudeModel,
         codexModel: req.codexModel ?? run.codexModel,
         concurrency: 2,
@@ -681,8 +857,18 @@ export class ReviewPipelineManager extends EventEmitter {
 
       // Propagate rate-limit / CLI failures instead of swallowing into a fake empty 200 OK
       const failedCheckpoints = aiResult.checkpoints.filter((c) => c.status === 'failed');
+      const pausedCheckpoints = aiResult.checkpoints.filter(
+        (c) => c.status === 'paused-rate-limit'
+      );
       const completedCheckpoints = aiResult.checkpoints.filter((c) => c.status === 'completed');
       const cachedUnits = aiResult.usage?.cachedUnits ?? 0;
+      const errorReasons = Array.from(
+        new Set(
+          [...failedCheckpoints, ...pausedCheckpoints]
+            .map((c) => c.error?.trim())
+            .filter((e): e is string => Boolean(e))
+        )
+      );
 
       if (aiResult.pausedRateLimit && completedCheckpoints.length === 0 && cachedUnits === 0) {
         throw new PipelineStatusError(
@@ -698,9 +884,6 @@ export class ReviewPipelineManager extends EventEmitter {
         cachedUnits === 0 &&
         !aiResult.usage?.budgetNotice
       ) {
-        const errorReasons = Array.from(
-          new Set(failedCheckpoints.map((c) => c.error?.trim()).filter(Boolean))
-        );
         throw new PipelineStatusError(
           502,
           errorReasons.length > 0
@@ -759,21 +942,40 @@ export class ReviewPipelineManager extends EventEmitter {
       const persisted = this.persistRun(updatedRun);
       this.emitRunUpdated(persisted);
 
-      return {
+      const partialFailedCount = failedCheckpoints.length + pausedCheckpoints.length;
+      const hasPartialRateLimit = aiResult.pausedRateLimit || pausedCheckpoints.length > 0;
+      const hasPartialErrors = hasPartialRateLimit || failedCheckpoints.length > 0;
+      const partialRateLimitMessage = hasPartialRateLimit
+        ? (aiResult.rateLimitError ??
+          pausedCheckpoints[0]?.error ??
+          'Một nhà cung cấp AI chạm giới hạn rate limit trong khi nhà cung cấp còn lại đã hoàn tất.')
+        : undefined;
+
+      const response: UnitAiReviewResponse & {
+        status?: 'completed' | 'partial' | 'failed' | 'paused-rate-limit';
+        errors?: string[];
+        rateLimitError?: string;
+        failedBatches?: number;
+      } = {
         unitId,
         addedFindings,
         findings: mergedFindings,
         summary: updatedSummary,
         aiUsage: aiResult.usage,
-        runAiUsage: mergedRunAiUsage
+        runAiUsage: mergedRunAiUsage,
+        status: hasPartialErrors ? 'partial' : 'completed',
+        ...(partialRateLimitMessage ? { rateLimitError: partialRateLimitMessage } : {}),
+        ...(errorReasons.length > 0 ? { errors: errorReasons } : {}),
+        ...(partialFailedCount > 0 ? { failedBatches: partialFailedCount } : {})
       };
+      return response;
     } finally {
       this.inFlightUnitAiRuns.delete(runId);
     }
   }
 
   public async startReview(req: StartReviewRequest): Promise<{ runId: string }> {
-    const resolvedRepoPath = path.resolve(req.repoPath);
+    const resolvedRepoPath = path.resolve(expandHomeDir(req.repoPath));
     let runId: string;
     let resumeCheckpoints: BatchCheckpoint[] = [];
     let priorAiFindings: Finding[] = [];
@@ -781,6 +983,7 @@ export class ReviewPipelineManager extends EventEmitter {
       | Map<string, { decision: FindingDecision; editedMessage?: string }>
       | undefined;
     let initialRun: ReviewRun;
+    let effectiveWorkingTreeMode = req.workingTreeMode;
 
     if (req.resumeRunId) {
       // Single-flight guard: prevent double-click Resume from spawning parallel pipelines for same runId
@@ -794,6 +997,18 @@ export class ReviewPipelineManager extends EventEmitter {
       }
       runId = existing.id;
       this.deletedRunIds.delete(runId);
+      if (!effectiveWorkingTreeMode && existing.pr.source === 'working-tree') {
+        if (existing.pr.id === 'working-tree-staged' || existing.pr.labels?.includes('staged')) {
+          effectiveWorkingTreeMode = 'staged';
+        } else if (
+          existing.pr.id === 'working-tree-unstaged' ||
+          existing.pr.labels?.includes('unstaged')
+        ) {
+          effectiveWorkingTreeMode = 'unstaged';
+        } else {
+          effectiveWorkingTreeMode = 'all';
+        }
+      }
       resumeCheckpoints = this.db.getCheckpoints(runId);
       if (resumeCheckpoints.length === 0 && existing.checkpoints.length > 0) {
         resumeCheckpoints = existing.checkpoints;
@@ -872,7 +1087,7 @@ export class ReviewPipelineManager extends EventEmitter {
         repoPath: resolvedRepoPath,
         repoName: path.basename(resolvedRepoPath),
         pr: placeholderPr,
-        provider: req.provider,
+        provider: req.provider ?? 'ast-only',
         claudeModel: req.claudeModel,
         codexModel: req.codexModel,
         status: 'running',
@@ -896,7 +1111,12 @@ export class ReviewPipelineManager extends EventEmitter {
 
     // Kick off pipeline asynchronously without blocking the HTTP response
     void this.executePipeline(
-      { ...req, repoPath: resolvedRepoPath },
+      {
+        ...req,
+        repoPath: resolvedRepoPath,
+        provider: initialRun.provider,
+        workingTreeMode: effectiveWorkingTreeMode
+      },
       initialRun,
       resumeCheckpoints,
       priorAiFindings,
@@ -946,16 +1166,36 @@ export class ReviewPipelineManager extends EventEmitter {
     });
   }
 
-  private async getOrScanRepoDNA(repoPath: string): Promise<RepoDNA> {
-    const cached = this.db.getRepoDNA(repoPath);
+  private async getOrScanRepoDNA(repoPath: string, baseRef?: string): Promise<RepoDNA> {
+    const normalizedBaseRef =
+      baseRef && baseRef.trim().length > 0 ? baseRef.trim() : undefined;
+    let expectedCommitSha: string | undefined;
+    if (normalizedBaseRef) {
+      expectedCommitSha =
+        (await getHeadCommitSha(repoPath, normalizedBaseRef).catch(() => undefined)) ??
+        (normalizedBaseRef.startsWith('origin/')
+          ? undefined
+          : await getHeadCommitSha(repoPath, `origin/${normalizedBaseRef}`).catch(() => undefined)) ??
+        (await getHeadCommitSha(repoPath, 'HEAD').catch(() => undefined));
+    } else {
+      expectedCommitSha = await getHeadCommitSha(repoPath, 'HEAD').catch(() => undefined);
+    }
+
+    const cached = this.db.getRepoDNA(repoPath, {
+      baseRef: normalizedBaseRef ?? '',
+      commitSha: expectedCommitSha
+    });
     if (cached) {
       const ageMs = Date.now() - Date.parse(cached.scannedAt);
       if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < DNA_CACHE_TTL_MS) {
         return cached;
       }
     }
-    const fresh = await scanRepoDNA(repoPath);
-    this.db.saveRepoDNA(fresh);
+    const fresh = await scanRepoDNA(
+      repoPath,
+      normalizedBaseRef ? { baseRef: normalizedBaseRef } : undefined
+    );
+    this.db.saveRepoDNA(fresh, { baseRef: normalizedBaseRef });
     return fresh;
   }
 
@@ -992,9 +1232,9 @@ export class ReviewPipelineManager extends EventEmitter {
 
       const isWorkingTree = Boolean(req.workingTreeMode);
       const prNumber = isWorkingTree ? undefined : (req.prNumber ?? run.pr.number);
-      const ghCommentsPromise =
+      const ghCommentsPromise: Promise<GitHubPrCommentsSyncResult | undefined> =
         !isWorkingTree && prNumber
-          ? fetchGitHubPrComments(repoPath, prNumber).catch(() => [])
+          ? syncGitHubPrComments(repoPath, prNumber)
           : Promise.resolve(undefined);
 
       const [diffPayload, repoName] = await Promise.all([
@@ -1028,10 +1268,14 @@ export class ReviewPipelineManager extends EventEmitter {
         timestamp: new Date().toISOString()
       });
 
-      const parsedFiles = parseUnifiedDiff(rawDiff, repoPath, {
+      const parseDiffOptions: NonNullable<Parameters<typeof parseUnifiedDiff>[2]> & {
+        isStaged?: boolean;
+      } = {
         headRef: pr.source === 'working-tree' ? undefined : (prHeadCommitSha || pr.headRef),
-        isWorkingTree: pr.source === 'working-tree'
-      });
+        isWorkingTree: pr.source === 'working-tree',
+        isStaged: req.workingTreeMode === 'staged'
+      };
+      const parsedFiles = parseUnifiedDiff(rawDiff, repoPath, parseDiffOptions);
       const filesByPath = new Map(parsedFiles.map((f) => [f.path, f]));
       // Shared TypeScript AST cache across Semantic Diff, Blast Radius, AST Rules, Hygiene, Duplicates & Drift
       const sourceFileCache = new Map<string, ts.SourceFile>();
@@ -1054,12 +1298,17 @@ export class ReviewPipelineManager extends EventEmitter {
       });
 
       const [dna, localHeadCommitSha] = await Promise.all([
-        this.getOrScanRepoDNA(repoPath),
+        this.getOrScanRepoDNA(repoPath, pr.baseRef),
         getHeadCommitSha(repoPath, pr.source === 'working-tree' ? 'HEAD' : pr.headRef).catch(
           () => undefined
         )
       ]);
-      const headCommitSha = localHeadCommitSha ?? prHeadCommitSha;
+      // For GitHub PRs, ALWAYS prefer remote GitHub headRefOid (`prHeadCommitSha`) over a
+      // potentially stale local branch SHA of the same name.
+      const headCommitSha =
+        pr.source === 'github-pr'
+          ? (prHeadCommitSha ?? localHeadCommitSha)
+          : (localHeadCommitSha ?? prHeadCommitSha);
       checkCancelled();
 
       if (headCommitSha) {
@@ -1076,7 +1325,8 @@ export class ReviewPipelineManager extends EventEmitter {
 
       // Group into Angular Triplets + Blast Radius (async git grep) + Compiler Ground-Truth
       const { units, clusters } = groupIntoAngularUnits(parsedFiles);
-      const blastMap = await computeBlastRadius(repoPath, units, sourceFileCache);
+      const effectiveHeadRef = pr.source === 'working-tree' ? undefined : pr.headRef;
+      const blastMap = await computeBlastRadius(repoPath, units, sourceFileCache, effectiveHeadRef);
       checkCancelled();
 
       const unitByFile = new Map<string, string>();
@@ -1087,18 +1337,72 @@ export class ReviewPipelineManager extends EventEmitter {
         }
       }
 
-      const [compilerCheck, githubComments] = await Promise.all([
-        runCompilerCheck(repoPath, units),
+      const [compilerCheck, ghCommentsResult] = await Promise.all([
+        runCompilerCheck(repoPath, units, {
+          headRef: effectiveHeadRef,
+          baseRef: pr.baseRef,
+          isWorkingTree: pr.source === 'working-tree'
+        }),
         pr.source === 'working-tree' ? Promise.resolve(undefined) : ghCommentsPromise
       ]);
       checkCancelled();
+
+      // Promote pure-rename / noise units out of 'noise' whenever tsc confirms broken callers,
+      // so build-breaking `git mv` / renames are NEVER trapped inside the Noise Drawer!
+      const promotedNoiseUnitIds = new Set<string>();
+      for (const unit of units) {
+        const brokenCallers = (unit.blastRadius ?? []).filter((c) => c.compilerBroken === true);
+        if (brokenCallers.length > 0 && unit.riskTier === 'noise') {
+          const brokenExternalCount = brokenCallers.filter((c) => !c.inPr).length;
+          unit.riskTier = brokenExternalCount > 0 ? 'critical' : 'high';
+          unit.riskScore = Math.max(unit.riskScore, brokenExternalCount > 0 ? 88 : 74);
+          const reason = `Compiler-confirmed breaking change (${brokenCallers.length} broken caller${brokenCallers.length === 1 ? '' : 's'})`;
+          if (!unit.riskReasons.includes(reason)) {
+            unit.riskReasons.unshift(reason);
+          }
+          for (const f of unit.files) {
+            f.isNoise = false;
+            f.noiseReason = undefined;
+          }
+          promotedNoiseUnitIds.add(unit.id);
+        }
+      }
+      if (promotedNoiseUnitIds.size > 0) {
+        const tierWeight: Record<AngularUnit['riskTier'], number> = {
+          critical: 5,
+          high: 4,
+          medium: 3,
+          low: 2,
+          noise: 1
+        };
+        const unitById = new Map(units.map((u) => [u.id, u]));
+        for (const cluster of clusters) {
+          if (!cluster.unitIds.some((uid) => promotedNoiseUnitIds.has(uid))) continue;
+          let maxTier = cluster.maxRiskTier;
+          for (const uid of cluster.unitIds) {
+            const u = unitById.get(uid);
+            if (u && tierWeight[u.riskTier] > tierWeight[maxTier]) {
+              maxTier = u.riskTier;
+            }
+          }
+          cluster.maxRiskTier = maxTier;
+        }
+      }
 
       // Recompute Guided Reading Order now that real Blast Radius callers & compiler checks are attached
       assignReadingOrder(units);
 
       run.compilerCheck = compilerCheck;
-      if (githubComments !== undefined) {
-        run.githubComments = githubComments;
+      if (ghCommentsResult !== undefined) {
+        run.githubCommentsSynced = ghCommentsResult.synced;
+        if (ghCommentsResult.synced) {
+          run.githubComments = ghCommentsResult.comments ?? [];
+          run.githubCommentsError = undefined;
+        } else {
+          run.githubComments = undefined;
+          run.githubCommentsError =
+            ghCommentsResult.error ?? 'Failed to sync GitHub PR comments via gh CLI.';
+        }
       }
       run.units = units;
       run.clusters = clusters;
@@ -1137,7 +1441,11 @@ export class ReviewPipelineManager extends EventEmitter {
         stage: 'checking-duplicates',
         percent: 52,
         message: `Checking PR symbols against ${dna.assets.length} Repo DNA assets...`,
-        findingsSoFar: astFindings.length + astGrepFindings.length + hygieneFindings.length,
+        findingsSoFar: countVisibleFindings([
+          ...astFindings,
+          ...astGrepFindings,
+          ...hygieneFindings
+        ]),
         timestamp: new Date().toISOString()
       });
 
@@ -1149,7 +1457,6 @@ export class ReviewPipelineManager extends EventEmitter {
         sourceFileCache,
         rules
       );
-      const duplicateMatches: DuplicateMatch[] = dupResult.matches;
       const duplicateFindings = dupResult.findings.filter((f) => isRuleEnabled(f.ruleId, rules));
       checkCancelled();
 
@@ -1159,11 +1466,12 @@ export class ReviewPipelineManager extends EventEmitter {
         stage: 'checking-consistency',
         percent: 62,
         message: 'Analyzing Intra-PR & Repo Golden Pattern consistency drift...',
-        findingsSoFar:
-          astFindings.length +
-          astGrepFindings.length +
-          hygieneFindings.length +
-          duplicateFindings.length,
+        findingsSoFar: countVisibleFindings([
+          ...astFindings,
+          ...astGrepFindings,
+          ...hygieneFindings,
+          ...duplicateFindings
+        ]),
         timestamp: new Date().toISOString()
       });
 
@@ -1183,12 +1491,28 @@ export class ReviewPipelineManager extends EventEmitter {
 
       // Feature #6 (Full-Stack Monorepo): multi-stack AST rules + FE<->BE contract bridge
       // Runs BEFORE stripNewContentFromRun and BEFORE buildArchitectureGraphSafe so Archify draws FE<->BE bridges.
-      const fullStackFindings = runFullStackAstRules(parsedFiles, runId, unitByFile).filter((f) =>
-        isRuleEnabled(f.ruleId, rules)
-      );
-      const { report: fullstackReport, contractFindings: rawContractFindings } =
-        analyzeFullStackMonorepo(parsedFiles, runId, unitByFile, repoPath);
-      const contractFindings = rawContractFindings.filter((f) => isRuleEnabled(f.ruleId, rules));
+      const activeRules = rules.filter((r) => r.enabled);
+      const fullStackFindings = runFullStackAstRules(
+        parsedFiles,
+        runId,
+        unitByFile,
+        activeRules,
+        repoPath
+      )
+        .filter((f) => isRuleEnabled(f.ruleId, rules))
+        .map((f) => applyRuleOverrides(f, rules));
+      const { report: fullstackReport, contractFindings: rawContractFindings } = (
+        analyzeFullStackMonorepo as (
+          files: ParsedFileDiff[],
+          runId: string,
+          unitIdByFile: Map<string, string>,
+          repoPath?: string,
+          rules?: ReviewRule[]
+        ) => ReturnType<typeof analyzeFullStackMonorepo>
+      )(parsedFiles, runId, unitByFile, repoPath, activeRules);
+      const contractFindings = rawContractFindings
+        .filter((f) => isRuleEnabled(f.ruleId, rules))
+        .map((f) => applyRuleOverrides(f, rules));
       run.fullstackReport = fullstackReport;
 
       const deterministicRawFindings = applySuppressions(
@@ -1206,6 +1530,9 @@ export class ReviewPipelineManager extends EventEmitter {
         ),
         suppressions
       );
+      const keptDuplicateMatches: DuplicateMatch[] = deterministicRawFindings
+        .filter((f) => f.category === 'duplicate' && f.shadow !== true && f.duplicateMatch)
+        .map((f) => f.duplicateMatch!);
 
       // Feature #5 (Team Review Memory) & Feature #7 (AI Slop Radar commit churn) — non-blocking
       const slopBaseRef = run.pr.baseRef || req.baseRef;
@@ -1315,7 +1642,7 @@ export class ReviewPipelineManager extends EventEmitter {
         priorDecisionsByFingerprint
       );
 
-      run.duplicates = duplicateMatches;
+      run.duplicates = keptDuplicateMatches;
       run.consistencyMetrics = consistencyMetrics;
       run.findings = stage6CombinedFindings;
       run.previousRunId = deterministicDelta.previousRunId;
@@ -1347,82 +1674,339 @@ export class ReviewPipelineManager extends EventEmitter {
           stage: 'running-ai-batches',
           percent: 66,
           message: `Starting scoped AI review batches (${req.provider})...`,
-          findingsSoFar: run.findings.length,
+          findingsSoFar: countVisibleFindings(run.findings),
           timestamp: new Date().toISOString()
         });
 
         const repoGuidelines = await readCombinedRepoGuidelines(repoPath, 3500).catch(() => '');
         checkCancelled();
 
-        const aiResult = await runAiBatches({
-          runId,
-          repoPath,
-          repoName: run.repoName,
-          units,
-          rules,
-          dna,
-          existingFindings: [...deterministicRawFindings, ...priorAiFindings],
-          provider: req.provider,
-          claudeModel: req.claudeModel,
-          codexModel: req.codexModel,
-          concurrency: req.concurrency ?? 2,
-          smartScope: req.smartScope ?? true,
-          existingCheckpoints: resumeCheckpoints,
-          suppressions,
-          repoGuidelines: repoGuidelines || undefined,
-          initialRunCostUsd: req.resumeRunId ? (run.aiUsage?.costUsd ?? 0) : 0,
-          db: this.db,
-          signal,
-          onCheckpoint: (cp) => {
-            const idx = run.checkpoints.findIndex((c) => c.batchId === cp.batchId);
-            if (idx >= 0) {
-              run.checkpoints[idx] = cp;
-            } else {
-              run.checkpoints.push(cp);
+        const configuredAiRules = rules.filter((r) => r.engine === 'ai-scoped');
+        const allAiScopedDisabled =
+          configuredAiRules.length > 0 && configuredAiRules.every((r) => !r.enabled);
+
+        const allBatches: AiReviewBatch[] = allAiScopedDisabled
+          ? []
+          : buildReviewBatches(units, req.provider ?? 'claude-cli', req.smartScope ?? true);
+
+        // Seed checkpoints for Resume, guarding against pre-fix crash states where a batch was
+        // marked 'completed' with findingsCount > 0 in `batch_checkpoints` but its findings were
+        // never persisted into `review_runs.data_json`.
+        const stage7CheckpointMap = new Map<string, BatchCheckpoint>();
+        for (const cp of resumeCheckpoints) {
+          if (cp.batchId.startsWith('deepdive-')) continue;
+          if (cp.status === 'completed' && (cp.findingsCount ?? 0) > 0) {
+            const unitIdSet = new Set(cp.unitIds ?? []);
+            const hasPersistedBatchFindings = priorAiFindings.some(
+              (f) => f.source === cp.provider && unitIdSet.has(f.unitId)
+            );
+            if (!hasPersistedBatchFindings) {
+              continue; // Re-run (hydrating from ai_unit_cache if present) so findings are recovered!
             }
-          },
-          onProgress: (info) => {
-            const ratio = info.totalBatches > 0 ? info.completedBatches / info.totalBatches : 1;
-            const percent = Math.min(90, Math.round(66 + ratio * 24));
-            this.emitProgress({
-              runId,
-              stage: 'running-ai-batches',
-              percent,
-              message: `AI batch ${info.completedBatches}/${info.totalBatches}: ${info.auditorName}`,
-              detail: info.detail,
-              completedBatches: info.completedBatches,
-              totalBatches: info.totalBatches,
-              findingsSoFar: info.findingsSoFar,
-              aiUsage: info.aiUsage,
-              timestamp: new Date().toISOString()
-            });
           }
-        });
+          stage7CheckpointMap.set(cp.batchId, cp);
+        }
+
+        const stage7Findings: Finding[] = [];
+        let stage7Usage: AiTokenUsage = createEmptyAiUsage();
+        const baseRunCostUsd = req.resumeRunId ? (run.aiUsage?.costUsd ?? 0) : 0;
+        const pausedProviders = new Set<'claude-cli' | 'codex-cli'>();
+        let rateLimitError: string | undefined;
+        const budgetBlockedProviders = new Set<'claude-cli' | 'codex-cli'>();
+        let completedBatchesCount = allBatches.filter(
+          (b) => stage7CheckpointMap.get(b.batchId)?.status === 'completed'
+        ).length;
+        const totalBatchesCount = allBatches.length;
+
+        const buildOrderedStage7Checkpoints = (
+          deepDiveCheckpoints: BatchCheckpoint[]
+        ): BatchCheckpoint[] => {
+          const orderedStage7 = allBatches
+            .map((b) => stage7CheckpointMap.get(b.batchId))
+            .filter((cp): cp is BatchCheckpoint => Boolean(cp))
+            .filter((cp) => !(budgetBlockedProviders.has(cp.provider) && cp.status === 'pending'));
+          const seen = new Set(orderedStage7.map((cp) => cp.batchId));
+          const merged = [...orderedStage7];
+          for (const dd of deepDiveCheckpoints) {
+            if (!seen.has(dd.batchId)) {
+              seen.add(dd.batchId);
+              merged.push(dd);
+            }
+          }
+          return merged;
+        };
+
+        const persistStage7BatchIncremental = (
+          batchUsageDelta: AiTokenUsage | undefined,
+          auditorName: string,
+          detail?: string
+        ): void => {
+          if (signal.aborted || this.deletedRunIds.has(runId)) return;
+          const latestDbRun = this.db.getRun(runId);
+          const currentManualFindings = this.db.getManualFindings(runId);
+          const concurrentAiFindings = (latestDbRun?.findings ?? []).filter(
+            (f) => f.source === 'claude-cli' || f.source === 'codex-cli'
+          );
+          const deepDiveCheckpoints = (latestDbRun?.checkpoints ?? []).filter((cp) =>
+            cp.batchId.startsWith('deepdive-')
+          );
+
+          const mergedAiIncremental = applySuppressions(
+            stripInlineIgnoredFindings(
+              deduplicateFindings([...priorAiFindings, ...concurrentAiFindings, ...stage7Findings]),
+              filesByPath
+            ),
+            suppressions
+          );
+          const incrementalDelta = applyIncrementalDelta(
+            deduplicateFindings([...deterministicRawFindings, ...mergedAiIncremental]),
+            previousRun
+          );
+          run.findings = this.hydrateDecisionsFromDb(
+            runId,
+            deduplicateFindings([...incrementalDelta.findings, ...currentManualFindings]),
+            priorDecisionsByFingerprint
+          );
+          run.checkpoints = buildOrderedStage7Checkpoints(deepDiveCheckpoints);
+          if (batchUsageDelta) {
+            run.aiUsage = mergeAiUsage(latestDbRun?.aiUsage ?? run.aiUsage, batchUsageDelta);
+          } else if (latestDbRun?.aiUsage) {
+            run.aiUsage = latestDbRun.aiUsage;
+          }
+          run.summary = attachFindingCountsAndSummary(
+            parsedFiles,
+            units,
+            clusters,
+            run.findings,
+            consistencyMetrics
+          );
+
+          const persistedIncremental = this.persistRun(run);
+          const ratio = totalBatchesCount > 0 ? completedBatchesCount / totalBatchesCount : 1;
+          const percent = Math.min(90, Math.round(66 + ratio * 24));
+          this.emitProgress({
+            runId,
+            stage: 'running-ai-batches',
+            percent,
+            message: `AI batch ${completedBatchesCount}/${totalBatchesCount}: ${auditorName}`,
+            detail,
+            completedBatches: completedBatchesCount,
+            totalBatches: totalBatchesCount,
+            findingsSoFar: countVisibleFindings(run.findings),
+            aiUsage: run.aiUsage,
+            timestamp: new Date().toISOString()
+          });
+          this.emitRunUpdated(persistedIncremental);
+        };
+
+        const pendingBatches = allBatches.filter(
+          (b) => stage7CheckpointMap.get(b.batchId)?.status !== 'completed'
+        );
+
+        const maxConcurrency = Math.max(1, Math.min(4, req.concurrency ?? 2));
+        const runStage7Queue = async (
+          queue: AiReviewBatch[],
+          concurrency: number
+        ): Promise<void> => {
+          let cursor = 0;
+          const worker = async (): Promise<void> => {
+            while (cursor < queue.length) {
+              if (signal.aborted || this.deletedRunIds.has(runId)) break;
+              const batch = queue[cursor++];
+              if (!batch) break;
+              if (pausedProviders.has(batch.provider)) break;
+
+              // Even after a provider hits a daily/monthly/per-run budget cap, never silently
+              // drop subsequent 100%-cached batches (0 live tokens, $0, 0 CLI calls).
+              if (budgetBlockedProviders.has(batch.provider)) {
+                const currentBudget = this.db.getAiBudgetStatus();
+                if (
+                  currentBudget.settings.optimizations.unitDiffCache === false ||
+                  currentBudget.cacheStats.cachedEntries === 0
+                ) {
+                  break;
+                }
+                const cacheProbe = estimateUnitsAiCost({
+                  units,
+                  preBuiltBatches: [batch],
+                  provider: batch.provider,
+                  db: this.db,
+                  rules,
+                  dna,
+                  repoGuidelines: repoGuidelines || undefined,
+                  claudeModel: req.claudeModel,
+                  codexModel: req.codexModel,
+                  smartScope: false,
+                  suppressions,
+                  repoPath,
+                  existingFindings: [...deterministicRawFindings, ...priorAiFindings, ...stage7Findings]
+                });
+                if (cacheProbe.cachedUnits === 0 || cacheProbe.estimatedBatches > 0) {
+                  continue;
+                }
+              }
+
+              const batchRes = await runAiBatches({
+                runId,
+                repoPath,
+                repoName: run.repoName,
+                units,
+                batches: [batch],
+                rules,
+                dna,
+                existingFindings: [...deterministicRawFindings, ...priorAiFindings, ...stage7Findings],
+                provider: batch.provider,
+                claudeModel: req.claudeModel,
+                codexModel: req.codexModel,
+                concurrency: 1,
+                smartScope: false,
+                existingCheckpoints: [],
+                suppressions,
+                repoGuidelines: repoGuidelines || undefined,
+                initialRunCostUsd: baseRunCostUsd + stage7Usage.costUsd,
+                db: this.db,
+                signal,
+                onCheckpoint: (cp) => {
+                  stage7CheckpointMap.set(cp.batchId, cp);
+                  const idx = run.checkpoints.findIndex((c) => c.batchId === cp.batchId);
+                  if (idx >= 0) {
+                    run.checkpoints[idx] = cp;
+                  } else {
+                    run.checkpoints.push(cp);
+                  }
+                }
+              });
+
+              if (signal.aborted || this.deletedRunIds.has(runId)) break;
+
+              for (const cp of batchRes.checkpoints) {
+                stage7CheckpointMap.set(cp.batchId, cp);
+              }
+              if (batchRes.findings.length > 0) {
+                stage7Findings.push(...batchRes.findings);
+              }
+              stage7Usage = mergeAiUsage(stage7Usage, batchRes.usage);
+
+              const batchCp = stage7CheckpointMap.get(batch.batchId);
+              if (batchRes.pausedRateLimit || batchCp?.status === 'paused-rate-limit') {
+                pausedProviders.add(batch.provider);
+                rateLimitError = batchRes.rateLimitError ?? batchCp?.error ?? rateLimitError;
+                persistStage7BatchIncremental(
+                  batchRes.usage,
+                  batch.auditorName,
+                  rateLimitError
+                );
+                break;
+              }
+
+              const hitBudgetBlock =
+                Boolean(batchRes.usage.budgetNotice) &&
+                batchCp?.status !== 'completed' &&
+                batchRes.findings.length === 0 &&
+                batchRes.usage.cachedUnits === 0 &&
+                batchRes.usage.liveBatches === 0;
+              if (hitBudgetBlock) {
+                budgetBlockedProviders.add(batch.provider);
+                persistStage7BatchIncremental(
+                  batchRes.usage,
+                  batch.auditorName,
+                  batchRes.usage.budgetNotice
+                );
+                continue;
+              }
+
+              if (batchCp?.status === 'completed' || batchCp?.status === 'failed') {
+                completedBatchesCount++;
+              }
+
+              const detail =
+                batchCp?.status === 'failed'
+                  ? `Batch failed: ${(batchCp.error ?? 'Unknown error').slice(0, 120)}`
+                  : batchRes.usage.cachedUnits > 0 && batchRes.usage.liveBatches === 0
+                    ? `Cache hit (${batchRes.usage.cachedUnits} unit)`
+                    : batchRes.usage.budgetNotice;
+              persistStage7BatchIncremental(batchRes.usage, batch.auditorName, detail);
+            }
+          };
+
+          const workers = Array.from(
+            { length: Math.min(concurrency, Math.max(1, queue.length)) },
+            () => worker()
+          );
+          await Promise.all(workers);
+        };
+
+        if (pendingBatches.length > 0) {
+          if (req.provider === 'both') {
+            const claudeQueue = pendingBatches.filter((b) => b.provider === 'claude-cli');
+            const codexQueue = pendingBatches.filter((b) => b.provider === 'codex-cli');
+            await Promise.all([
+              claudeQueue.length > 0 ? runStage7Queue(claudeQueue, maxConcurrency) : Promise.resolve(),
+              codexQueue.length > 0 ? runStage7Queue(codexQueue, maxConcurrency) : Promise.resolve()
+            ]);
+          } else {
+            await runStage7Queue(pendingBatches, maxConcurrency);
+          }
+        }
 
         checkCancelled();
-        run.checkpoints = aiResult.checkpoints;
-        run.aiUsage = mergeAiUsage(req.resumeRunId ? run.aiUsage : undefined, aiResult.usage);
+
+        const pausedRateLimit = pausedProviders.size > 0;
+        if (pausedRateLimit) {
+          for (const batch of allBatches) {
+            const cp = stage7CheckpointMap.get(batch.batchId);
+            if (!cp || cp.status === 'pending' || cp.status === 'running') {
+              const pausedCp: BatchCheckpoint = {
+                batchId: batch.batchId,
+                provider: batch.provider,
+                auditorName: batch.auditorName,
+                unitIds: batch.units.map((u) => u.id),
+                status: 'paused-rate-limit',
+                findingsCount: cp?.findingsCount ?? 0,
+                durationMs: cp?.durationMs,
+                error: rateLimitError,
+                updatedAt: new Date().toISOString()
+              };
+              stage7CheckpointMap.set(batch.batchId, pausedCp);
+              this.db.saveCheckpoint(runId, pausedCp);
+            }
+          }
+        }
+
+        // Reload latest SQLite state so concurrent Unit AI Review (`deepdive-*`) findings,
+        // checkpoints, manual comments & user triage decisions are 100% preserved!
+        const latestDbAtStage8 = this.db.getRun(runId);
+        const concurrentAiAtStage8 = (latestDbAtStage8?.findings ?? []).filter(
+          (f) => f.source === 'claude-cli' || f.source === 'codex-cli'
+        );
+        const deepDiveCheckpointsAtStage8 = (latestDbAtStage8?.checkpoints ?? []).filter((cp) =>
+          cp.batchId.startsWith('deepdive-')
+        );
+        run.checkpoints = buildOrderedStage7Checkpoints(deepDiveCheckpointsAtStage8);
+        if (latestDbAtStage8?.aiUsage) {
+          run.aiUsage = latestDbAtStage8.aiUsage;
+        }
 
         // ── Stage 8: Verifying & Merging ───────────────────────────────────
-        this.emitProgress({
-          runId,
-          stage: 'verifying',
-          percent: 93,
-          message: 'Verifying AI findings, filtering suppressions & computing health score...',
-          findingsSoFar:
-            deterministicRawFindings.length + priorAiFindings.length + aiResult.findings.length,
-          aiUsage: run.aiUsage,
-          timestamp: new Date().toISOString()
-        });
-
         const mergedAi = applySuppressions(
           stripInlineIgnoredFindings(
-            deduplicateFindings([...priorAiFindings, ...aiResult.findings]),
+            deduplicateFindings([...priorAiFindings, ...concurrentAiAtStage8, ...stage7Findings]),
             filesByPath
           ),
           suppressions
         );
         const mergedAllRaw = deduplicateFindings([...deterministicRawFindings, ...mergedAi]);
+
+        this.emitProgress({
+          runId,
+          stage: 'verifying',
+          percent: 93,
+          message: 'Verifying AI findings, filtering suppressions & computing health score...',
+          findingsSoFar: countVisibleFindings(mergedAllRaw),
+          aiUsage: run.aiUsage,
+          timestamp: new Date().toISOString()
+        });
+
         const finalDelta = applyIncrementalDelta(mergedAllRaw, previousRun);
         // Reload latest manual comments AND latest user triage decisions from SQLite
         // so triage performed during Streaming Live Review is never wiped!
@@ -1448,11 +2032,11 @@ export class ReviewPipelineManager extends EventEmitter {
           consistencyMetrics
         );
 
-        if (aiResult.pausedRateLimit) {
+        if (pausedRateLimit) {
           checkCancelled();
           run.status = 'paused-rate-limit';
           run.error =
-            aiResult.rateLimitError ??
+            rateLimitError ??
             'Subscription rate limit reached. Click Resume once quota resets.';
           applyTeamMemoryToRun();
           computeSlopRadarForRun();
@@ -1464,9 +2048,11 @@ export class ReviewPipelineManager extends EventEmitter {
             percent: 95,
             message: 'Paused due to CLI rate limit. Checkpoints saved — resume anytime.',
             detail: run.error,
-            completedBatches: aiResult.checkpoints.filter((c) => c.status === 'completed').length,
-            totalBatches: aiResult.checkpoints.length,
-            findingsSoFar: finalFindings.length,
+            completedBatches: run.checkpoints.filter(
+              (c) => !c.batchId.startsWith('deepdive-') && c.status === 'completed'
+            ).length,
+            totalBatches: allBatches.length,
+            findingsSoFar: countVisibleFindings(finalFindings),
             aiUsage: run.aiUsage,
             timestamp: new Date().toISOString()
           });
@@ -1477,12 +2063,27 @@ export class ReviewPipelineManager extends EventEmitter {
 
       // ── Stage 9: Completed ───────────────────────────────────────────────
       checkCancelled();
-      // Final reload of latest decisions & manual findings right before completing
+      // Final reload of latest decisions, manual findings & any concurrent Unit AI Review findings
+      const latestDbAtComplete = this.db.getRun(runId);
       const latestManualAtComplete = this.db.getManualFindings(runId);
+      const concurrentAiAtComplete = (latestDbAtComplete?.findings ?? []).filter(
+        (f) => f.source === 'claude-cli' || f.source === 'codex-cli'
+      );
+      if (latestDbAtComplete?.checkpoints) {
+        const existingCpIds = new Set(run.checkpoints.map((cp) => cp.batchId));
+        for (const cp of latestDbAtComplete.checkpoints) {
+          if (cp.batchId.startsWith('deepdive-') && !existingCpIds.has(cp.batchId)) {
+            run.checkpoints.push(cp);
+          }
+        }
+      }
+      if (latestDbAtComplete?.aiUsage && !run.aiUsage) {
+        run.aiUsage = latestDbAtComplete.aiUsage;
+      }
       const nonHumanFinal = finalFindings.filter((f) => f.source !== 'human');
       finalFindings = this.hydrateDecisionsFromDb(
         runId,
-        deduplicateFindings([...nonHumanFinal, ...latestManualAtComplete]),
+        deduplicateFindings([...nonHumanFinal, ...concurrentAiAtComplete, ...latestManualAtComplete]),
         priorDecisionsByFingerprint
       );
 
@@ -1502,13 +2103,14 @@ export class ReviewPipelineManager extends EventEmitter {
       run.architectureGraph = buildArchitectureGraphSafe(run);
       checkCancelled();
       const persistedDone = this.persistRun(run);
+      const visibleFinalCount = countVisibleFindings(finalFindings);
 
       this.emitProgress({
         runId,
         stage: 'completed',
         percent: 100,
-        message: `Review complete — Health Score ${run.summary.healthScore}/100 (${finalFindings.length} findings across ${run.summary.logicalUnits} reviewable units)`,
-        findingsSoFar: finalFindings.length,
+        message: `Review complete — Health Score ${run.summary.healthScore}/100 (${visibleFinalCount} findings across ${run.summary.logicalUnits} reviewable units)`,
+        findingsSoFar: visibleFinalCount,
         aiUsage: run.aiUsage,
         timestamp: new Date().toISOString()
       });

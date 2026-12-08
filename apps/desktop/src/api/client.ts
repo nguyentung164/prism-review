@@ -6,6 +6,7 @@ import {
   type AiEstimateRequest,
   type AiEstimateResponse,
   type AiSlopRadarReport,
+  type AppliedLocalPatchSummary,
   type ApplyHealerPatchResponse,
   type ApplyLocalFixRequest,
   type ApplyLocalFixResponse,
@@ -121,6 +122,54 @@ export const ENGINE_URL: string =
   (import.meta.env.VITE_ENGINE_URL as string | undefined)?.replace(/\/+$/, '') ||
   DEFAULT_ENGINE_URL;
 
+export interface TauriEngineStatus {
+  source: string;
+  authenticated: boolean;
+  trusted: boolean;
+}
+
+let cachedEngineStatus: TauriEngineStatus | null = null;
+let engineStatusPromise: Promise<TauriEngineStatus | null> | null = null;
+
+export async function getTauriEngineStatus(): Promise<TauriEngineStatus | null> {
+  if (!isTauri()) return null;
+  if (cachedEngineStatus && cachedEngineStatus.source !== 'initializing') {
+    return cachedEngineStatus;
+  }
+  if (!engineStatusPromise) {
+    engineStatusPromise = import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke<TauriEngineStatus>('get_engine_status'))
+      .then((status) => {
+        if (status && typeof status.source === 'string') {
+          if (status.source !== 'initializing') {
+            cachedEngineStatus = status;
+          }
+          return status;
+        }
+        return { source: 'unknown', authenticated: false, trusted: false };
+      })
+      .catch(() => ({ source: 'unavailable', authenticated: false, trusted: false }))
+      .finally(() => {
+        engineStatusPromise = null;
+      });
+  }
+  return engineStatusPromise;
+}
+
+async function assertTauriEngineTrusted(): Promise<void> {
+  if (!isTauri()) return;
+  const status = await getTauriEngineStatus();
+  if (!status || !status.trusted) {
+    const reason =
+      status?.source === 'port-conflict'
+        ? 'Cổng 47891 đang bị tiến trình khác không xác thực chiếm dụng — PrismReview từ chối kết nối để bảo vệ dữ liệu local.'
+        : status?.source === 'spawn-failed'
+          ? 'Không thể khởi động PrismReview Engine cục bộ.'
+          : 'PrismReview Engine chưa sẵn sàng xác thực an toàn.';
+    throw new ApiError(reason, 503, true);
+  }
+}
+
 let cachedEngineAuthToken: string | null | undefined = undefined;
 let engineAuthTokenPromise: Promise<string | null> | null = null;
 
@@ -135,13 +184,12 @@ export async function getEngineAuthToken(): Promise<string | null> {
       .then(({ invoke }) => invoke<string | null>('get_engine_auth_token'))
       .then((tok) => {
         const clean = typeof tok === 'string' && tok.trim().length > 0 ? tok.trim() : null;
-        cachedEngineAuthToken = clean;
+        if (clean) {
+          cachedEngineAuthToken = clean;
+        }
         return clean;
       })
-      .catch(() => {
-        cachedEngineAuthToken = null;
-        return null;
-      })
+      .catch(() => null)
       .finally(() => {
         engineAuthTokenPromise = null;
       });
@@ -191,8 +239,13 @@ export async function getDesktopDiagnosticsReport(): Promise<DesktopDiagnosticsR
   }
 }
 
+export type AutopilotStatusWithError = AutopilotStatusResponse & {
+  lastError?: string;
+};
+
 export interface RepoInfoResponse {
   repoName: string;
+  repoPath?: string;
   currentBranch: string;
   prs: PrSummary[];
   branches: string[];
@@ -221,6 +274,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  await assertTauriEngineTrusted();
   const token = await getEngineAuthToken();
   let response: Response;
   try {
@@ -288,9 +342,12 @@ export const apiClient = {
     );
   },
 
-  getRepoInfo(repoPath: string): Promise<RepoInfoResponse> {
+  getRepoInfo(repoPath: string, opts?: { localOnly?: boolean }): Promise<RepoInfoResponse> {
     return request<RepoInfoResponse>(
-      `${API_ROUTES.REPO_INFO}${encodeQuery({ repoPath })}`
+      `${API_ROUTES.REPO_INFO}${encodeQuery({
+        repoPath,
+        localOnly: opts?.localOnly ? '1' : undefined
+      })}`
     );
   },
 
@@ -298,14 +355,17 @@ export const apiClient = {
     repoPath: string,
     filePath: string,
     line: number,
-    radius = 15
+    radius = 15,
+    opts?: { runId?: string; headRef?: string }
   ): Promise<FileSliceResponse> {
     return request<FileSliceResponse>(
       `${API_ROUTES.REPO_FILE_SLICE}${encodeQuery({
         repoPath,
         filePath,
         line: String(line),
-        radius: String(radius)
+        radius: String(radius),
+        runId: opts?.runId,
+        headRef: opts?.headRef
       })}`
     );
   },
@@ -378,11 +438,12 @@ export const apiClient = {
 
   getInbox(repoPaths: string[] = []): Promise<InboxResponse> {
     const cleanPaths = repoPaths.map((p) => p.trim()).filter(Boolean);
-    return request<InboxResponse>(
-      `${API_ROUTES.INBOX}${encodeQuery({
-        repoPaths: cleanPaths.length > 0 ? cleanPaths.join(',') : undefined
-      })}`
-    );
+    const params = new URLSearchParams();
+    for (const p of cleanPaths) {
+      params.append('repoPath', p);
+    }
+    const qs = params.toString();
+    return request<InboxResponse>(`${API_ROUTES.INBOX}${qs ? `?${qs}` : ''}`);
   },
 
   async consumeLaunchTarget(): Promise<LaunchTarget | null> {
@@ -567,6 +628,12 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify(req ?? {})
       }
+    );
+  },
+
+  listLocalPatches(runId: string): Promise<{ patches: AppliedLocalPatchSummary[] }> {
+    return request<{ patches: AppliedLocalPatchSummary[] }>(
+      `${API_ROUTES.UNDO_LOCAL_PATCH}${encodeQuery({ runId })}`
     );
   },
 
@@ -872,33 +939,33 @@ export const apiClient = {
   },
 
   // Feature #4 — macOS Menu Bar Autopilot
-  getAutopilotStatus(): Promise<AutopilotStatusResponse> {
-    return request<AutopilotStatusResponse>('/api/autopilot/status');
+  getAutopilotStatus(): Promise<AutopilotStatusWithError> {
+    return request<AutopilotStatusWithError>('/api/autopilot/status');
   },
 
-  updateAutopilotConfig(patch: Partial<AutopilotConfig>): Promise<AutopilotStatusResponse> {
-    return request<AutopilotStatusResponse>('/api/autopilot/config', {
+  updateAutopilotConfig(patch: Partial<AutopilotConfig>): Promise<AutopilotStatusWithError> {
+    return request<AutopilotStatusWithError>('/api/autopilot/config', {
       method: 'PUT',
       body: JSON.stringify(patch)
     });
   },
 
-  addAutopilotRepo(repoPath: string): Promise<AutopilotStatusResponse> {
-    return request<AutopilotStatusResponse>('/api/autopilot/repos', {
+  addAutopilotRepo(repoPath: string): Promise<AutopilotStatusWithError> {
+    return request<AutopilotStatusWithError>('/api/autopilot/repos', {
       method: 'POST',
       body: JSON.stringify({ repoPath })
     });
   },
 
-  removeAutopilotRepo(repoPath: string): Promise<AutopilotStatusResponse> {
-    return request<AutopilotStatusResponse>(
+  removeAutopilotRepo(repoPath: string): Promise<AutopilotStatusWithError> {
+    return request<AutopilotStatusWithError>(
       `/api/autopilot/repos?repoPath=${encodeURIComponent(repoPath)}`,
       { method: 'DELETE' }
     );
   },
 
-  pollAutopilotNow(): Promise<{ newEvents: AutopilotEvent[]; status: AutopilotStatusResponse }> {
-    return request<{ newEvents: AutopilotEvent[]; status: AutopilotStatusResponse }>(
+  pollAutopilotNow(): Promise<{ newEvents: AutopilotEvent[]; status: AutopilotStatusWithError }> {
+    return request<{ newEvents: AutopilotEvent[]; status: AutopilotStatusWithError }>(
       '/api/autopilot/poll',
       {
         method: 'POST',
@@ -907,15 +974,15 @@ export const apiClient = {
     );
   },
 
-  markAllAutopilotEventsRead(): Promise<AutopilotStatusResponse> {
-    return request<AutopilotStatusResponse>('/api/autopilot/events/read-all', {
+  markAllAutopilotEventsRead(): Promise<AutopilotStatusWithError> {
+    return request<AutopilotStatusWithError>('/api/autopilot/events/read-all', {
       method: 'POST',
       body: JSON.stringify({})
     });
   },
 
-  markAutopilotEventRead(eventId: string): Promise<AutopilotStatusResponse> {
-    return request<AutopilotStatusResponse>(
+  markAutopilotEventRead(eventId: string): Promise<AutopilotStatusWithError> {
+    return request<AutopilotStatusWithError>(
       `/api/autopilot/events/${encodeURIComponent(eventId)}/read`,
       {
         method: 'POST',
@@ -1022,10 +1089,13 @@ export const apiClient = {
   },
 
   getPrWalkthrough(
-    runId: string
+    runId: string,
+    forceRefresh = false
   ): Promise<{ walkthrough: PrWalkthroughBundle; slopRadar: AiSlopRadarReport }> {
     return request<{ walkthrough: PrWalkthroughBundle; slopRadar: AiSlopRadarReport }>(
-      `/api/runs/${encodeURIComponent(runId)}/walkthrough`
+      `/api/runs/${encodeURIComponent(runId)}/walkthrough${encodeQuery({
+        refresh: forceRefresh ? '1' : undefined
+      })}`
     );
   },
 
@@ -1119,9 +1189,22 @@ export const apiClient = {
     );
   },
 
+  undoVerificationHealBackup(
+    backupId: string,
+    opts?: { forceUndo?: boolean }
+  ): Promise<{ backupId: string; restoredFiles: string[]; revertedAt: string }> {
+    return request<{ backupId: string; restoredFiles: string[]; revertedAt: string }>(
+      `/api/verification/heal-loop/backups/${encodeURIComponent(backupId)}/undo`,
+      { method: 'POST', body: JSON.stringify(opts ?? {}) }
+    );
+  },
+
   exportPlaywrightSpec(
     runId: string,
-    payload: ExportPlaywrightSpecRequest
+    payload: ExportPlaywrightSpecRequest & {
+      baseUrl?: string;
+      prdMarkdown?: string;
+    }
   ): Promise<ExportPlaywrightSpecResponse> {
     return request<ExportPlaywrightSpecResponse>(
       `/api/runs/${encodeURIComponent(runId)}/export-spec`,
@@ -1135,6 +1218,13 @@ export const apiClient = {
   listRegressionMemory(repoPath: string): Promise<{ entries: RegressionMemoryEntry[] }> {
     return request<{ entries: RegressionMemoryEntry[] }>(
       `/api/verification/regression-memory?repoPath=${encodeURIComponent(repoPath)}`
+    );
+  },
+
+  deleteRegressionMemoryEntry(id: string): Promise<{ deleted: boolean; id: string }> {
+    return request<{ deleted: boolean; id: string }>(
+      `/api/verification/regression-memory/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
     );
   },
 
@@ -1313,6 +1403,11 @@ export function subscribeRunStream(runId: string, handlers: StreamHandlers): () 
   };
 
   const openEventSource = async () => {
+    try {
+      await assertTauriEngineTrusted();
+    } catch {
+      return;
+    }
     const token = await getEngineAuthToken();
     if (closed) return;
     const authedUrl = token ? `${url}?token=${encodeURIComponent(token)}` : url;
@@ -1392,6 +1487,12 @@ export function subscribeWorkingTreeWatch(
   };
 
   const openWatch = async () => {
+    try {
+      await assertTauriEngineTrusted();
+    } catch {
+      onError?.();
+      return;
+    }
     const token = await getEngineAuthToken();
     if (closed) return;
     const authedUrl = token ? `${url}&token=${encodeURIComponent(token)}` : url;
@@ -1465,6 +1566,11 @@ export function subscribeCompanionEvents(
 
   const openStream = async () => {
     if (closed) return;
+    try {
+      await assertTauriEngineTrusted();
+    } catch {
+      return;
+    }
     const token = await getEngineAuthToken();
     if (closed) return;
     const base = `${ENGINE_URL}/api/companion/stream`;

@@ -14,11 +14,15 @@ const MAX_AST_FILE_BYTES = 1024 * 1024;
 
 const MIN_BLOCK_LINES = 5;
 const MIN_MOVED_LINE_SHIFT = 4;
-const MIN_MOVED_SIMILARITY = 0.92;
+const MIN_MOVED_SIMILARITY = 1.0;
 const MIN_DIFF_OVERLAP_RATIO = 0.6;
 
 const TS_JS_EXT_RE = /\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$/i;
 const JSX_EXT_RE = /\.(tsx|jsx)$/i;
+const HTML_LIKE_EXT_RE = /\.(?:html?|xml|svg|vue|svelte)$/i;
+const INDENT_SENSITIVE_EXT_RE =
+  /(?:^|\/)(?:Makefile|GNUmakefile|makefile)$|\.(?:py|pyi|ya?ml|sh|bash|zsh|fish|md|mdx|markdown|rst|tsv|coffee|haml|pug|jade|sass|nim|hs|lhs|Makefile)$/i;
+const HTML_WHITESPACE_TAG_RE = /<(?:pre|textarea)\b|white-space\s*:\s*pre/i;
 
 // ----------------------------------------------------------------------------
 // A. Format-Only Hunk Detection
@@ -30,14 +34,171 @@ const ASI_SENSITIVE_PREV_KINDS = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.BreakKeyword,
   ts.SyntaxKind.ContinueKeyword,
   ts.SyntaxKind.YieldKeyword,
+  ts.SyntaxKind.AsyncKeyword,
+  ts.SyntaxKind.PlusPlusToken,
+  ts.SyntaxKind.MinusMinusToken,
 ]);
 
-function normalizeTsFragment(text: string, isJsx: boolean): string {
+const REGEX_PRECEDING_KINDS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.OpenParenToken,
+  ts.SyntaxKind.OpenBracketToken,
+  ts.SyntaxKind.OpenBraceToken,
+  ts.SyntaxKind.CommaToken,
+  ts.SyntaxKind.SemicolonToken,
+  ts.SyntaxKind.ColonToken,
+  ts.SyntaxKind.QuestionToken,
+  ts.SyntaxKind.QuestionQuestionToken,
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.EqualsGreaterThanToken,
+  ts.SyntaxKind.ExclamationToken,
+  ts.SyntaxKind.TildeToken,
+  ts.SyntaxKind.AmpersandAmpersandToken,
+  ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.AmpersandToken,
+  ts.SyntaxKind.BarToken,
+  ts.SyntaxKind.CaretToken,
+  ts.SyntaxKind.PlusToken,
+  ts.SyntaxKind.MinusToken,
+  ts.SyntaxKind.AsteriskToken,
+  ts.SyntaxKind.AsteriskAsteriskToken,
+  ts.SyntaxKind.PercentToken,
+  ts.SyntaxKind.EqualsEqualsToken,
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.LessThanToken,
+  ts.SyntaxKind.LessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanToken,
+  ts.SyntaxKind.GreaterThanEqualsToken,
+  ts.SyntaxKind.PlusEqualsToken,
+  ts.SyntaxKind.MinusEqualsToken,
+  ts.SyntaxKind.AsteriskEqualsToken,
+  ts.SyntaxKind.PercentEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken,
+  ts.SyntaxKind.QuestionQuestionEqualsToken,
+  ts.SyntaxKind.ReturnKeyword,
+  ts.SyntaxKind.CaseKeyword,
+  ts.SyntaxKind.ThrowKeyword,
+  ts.SyntaxKind.AwaitKeyword,
+  ts.SyntaxKind.YieldKeyword,
+  ts.SyntaxKind.TypeOfKeyword,
+  ts.SyntaxKind.VoidKeyword,
+  ts.SyntaxKind.DeleteKeyword,
+  ts.SyntaxKind.InKeyword,
+  ts.SyntaxKind.InstanceOfKeyword,
+  ts.SyntaxKind.NewKeyword,
+  ts.SyntaxKind.ElseKeyword,
+  ts.SyntaxKind.DoKeyword,
+  ts.SyntaxKind.OfKeyword,
+  ts.SyntaxKind.TemplateHead,
+  ts.SyntaxKind.TemplateMiddle,
+]);
+
+const CONTROL_PAREN_KEYWORDS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.IfKeyword,
+  ts.SyntaxKind.WhileKeyword,
+  ts.SyntaxKind.ForKeyword,
+  ts.SyntaxKind.WithKeyword,
+]);
+
+const ASI_DANGEROUS_NEXT_AFTER_SEMI = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.OpenParenToken,
+  ts.SyntaxKind.OpenBracketToken,
+  ts.SyntaxKind.NoSubstitutionTemplateLiteral,
+  ts.SyntaxKind.TemplateHead,
+  ts.SyntaxKind.PlusToken,
+  ts.SyntaxKind.MinusToken,
+  ts.SyntaxKind.PlusPlusToken,
+  ts.SyntaxKind.MinusMinusToken,
+  ts.SyntaxKind.SlashToken,
+  ts.SyntaxKind.RegularExpressionLiteral,
+]);
+
+function isCommentOrBlankLine(line: string): boolean {
+  const t = line.trim();
+  return !t || t.startsWith('//') || t.startsWith('/*') || t.startsWith('*') || t === '*/';
+}
+
+function prevLineEndsWithControlHeader(prevLine?: string): boolean {
+  if (!prevLine) return false;
+  const cleaned = prevLine.replace(/\/\/.*$/, '').trim();
+  if (!cleaned) return false;
+  if (/(?:^|[\s;{}])(?:else|do)\s*$/.test(cleaned)) return true;
+  if (/(?:^|[\s;{}])(?:if|while|for|with)\b.*\)\s*$/.test(cleaned)) return true;
+  return false;
+}
+
+function nextContextStartsWithAsiHazard(nextCodeLine?: string): boolean {
+  if (!nextCodeLine) return false;
+  const first = nextCodeLine.trimStart()[0];
+  return (
+    first === '(' ||
+    first === '[' ||
+    first === '`' ||
+    first === '+' ||
+    first === '-' ||
+    first === '/'
+  );
+}
+
+function hasUnbalancedBackticks(text: string): boolean {
+  let count = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === '`') {
+      count++;
+    }
+  }
+  return count % 2 === 1;
+}
+
+function extractJsxTextRuns(text: string): string[] {
+  const runs: string[] = [];
+  const re = />([^<{]+)</g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const raw = m[1];
+    if (raw.trim().length > 0) {
+      runs.push(raw.replace(/^\s*\r?\n\s*|\s*\r?\n\s*$/g, ''));
+    }
+  }
+  return runs;
+}
+
+function normalizeTsFragment(
+  text: string,
+  isJsx: boolean,
+  prevContextLine?: string,
+  nextContextLine?: string,
+  nextCodeLineUnknown = false,
+): string {
   const variant = isJsx ? ts.LanguageVariant.JSX : ts.LanguageVariant.Standard;
   const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, variant, text);
   const rawTokens: Array<{ kind: ts.SyntaxKind; value: string }> = [];
   let prevNonTriviaKind: ts.SyntaxKind | null = null;
-  let sawNewlineAfterAsiKeyword = false;
+  let sawNewlineSinceCode = false;
+  // Track nested parentheses so we know when `)` closes `if (...)` / `while (...)` / `for (...)` / `with (...)`
+  // and whether we are currently inside a `for (...; ...; ...)` header.
+  const parenStack: Array<{ isControlHeader: boolean; isForHeader: boolean }> = [];
+  const templateBraceDepthStack: number[] = [];
+  let afterControlHeader = prevLineEndsWithControlHeader(prevContextLine);
+  let pendingDroppedSemicolon = false;
+  let sawNewlineAfterPendingSemi = false;
 
   while (true) {
     let kind = scanner.scan();
@@ -48,37 +209,35 @@ function normalizeTsFragment(text: string, isJsx: boolean): string {
     }
 
     if (kind === ts.SyntaxKind.NewLineTrivia) {
-      if (prevNonTriviaKind !== null && ASI_SENSITIVE_PREV_KINDS.has(prevNonTriviaKind)) {
-        sawNewlineAfterAsiKeyword = true;
+      sawNewlineSinceCode = true;
+      if (pendingDroppedSemicolon) {
+        sawNewlineAfterPendingSemi = true;
       }
       continue;
     }
 
-    // Re-scan regex literal after expression-starting tokens so `/don't/` isn't corrupted
-    if (
-      (kind === ts.SyntaxKind.SlashToken || kind === ts.SyntaxKind.SlashEqualsToken) &&
-      (prevNonTriviaKind === null ||
-        prevNonTriviaKind === ts.SyntaxKind.OpenParenToken ||
-        prevNonTriviaKind === ts.SyntaxKind.OpenBracketToken ||
-        prevNonTriviaKind === ts.SyntaxKind.OpenBraceToken ||
-        prevNonTriviaKind === ts.SyntaxKind.CommaToken ||
-        prevNonTriviaKind === ts.SyntaxKind.SemicolonToken ||
-        prevNonTriviaKind === ts.SyntaxKind.ColonToken ||
-        prevNonTriviaKind === ts.SyntaxKind.EqualsToken ||
-        prevNonTriviaKind === ts.SyntaxKind.EqualsGreaterThanToken ||
-        prevNonTriviaKind === ts.SyntaxKind.ReturnKeyword ||
-        prevNonTriviaKind === ts.SyntaxKind.ExclamationToken ||
-        prevNonTriviaKind === ts.SyntaxKind.AmpersandAmpersandToken ||
-        prevNonTriviaKind === ts.SyntaxKind.BarBarToken)
-    ) {
-      kind = scanner.reScanSlashToken();
+    // Re-scan template continuation after closing `}` of `${expr}`
+    if (kind === ts.SyntaxKind.TemplateHead) {
+      templateBraceDepthStack.push(0);
+    } else if (kind === ts.SyntaxKind.OpenBraceToken && templateBraceDepthStack.length > 0) {
+      templateBraceDepthStack[templateBraceDepthStack.length - 1]++;
+    } else if (kind === ts.SyntaxKind.CloseBraceToken && templateBraceDepthStack.length > 0) {
+      if (templateBraceDepthStack[templateBraceDepthStack.length - 1] === 0) {
+        kind = scanner.reScanTemplateToken(false);
+        if (kind === ts.SyntaxKind.TemplateTail) {
+          templateBraceDepthStack.pop();
+        }
+      } else {
+        templateBraceDepthStack[templateBraceDepthStack.length - 1]--;
+      }
     }
 
-    if (kind === ts.SyntaxKind.SemicolonToken) {
-      // Explicit semicolon terminates an ASI-sensitive statement cleanly
-      sawNewlineAfterAsiKeyword = false;
-      prevNonTriviaKind = kind;
-      continue;
+    // Re-scan regex literal after expression-starting tokens so `/foo  bar/` & `ok ? /foo  bar/ : /baz/` aren't corrupted
+    if (
+      (kind === ts.SyntaxKind.SlashToken || kind === ts.SyntaxKind.SlashEqualsToken) &&
+      (prevNonTriviaKind === null || REGEX_PRECEDING_KINDS.has(prevNonTriviaKind))
+    ) {
+      kind = scanner.reScanSlashToken();
     }
 
     if (
@@ -92,36 +251,121 @@ function normalizeTsFragment(text: string, isJsx: boolean): string {
       continue;
     }
 
-    // Preserve ASI-sensitive newline (`return\nvalue` != `return value` — fixes S1-C3-05!)
-    if (sawNewlineAfterAsiKeyword) {
+    if (kind === ts.SyntaxKind.SemicolonToken) {
+      const inForHeader =
+        parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader;
+      // Preserve semicolons that are semantically meaningful:
+      // 1) Leading semicolon at start of block (e.g. `;deleteAllRecords()` after `if (isAdmin)` or defensive `;[1,2]`)
+      // 2) Empty statement right after `while (...);`, `for (...);`, `if (...);`, `else;`, `do;`
+      // 3) Inside `for (init; cond; incr)` headers
+      if (rawTokens.length === 0 || afterControlHeader || inForHeader) {
+        rawTokens.push({ kind, value: ';' });
+        afterControlHeader = false;
+        pendingDroppedSemicolon = false;
+        sawNewlineAfterPendingSemi = false;
+      } else {
+        // Defer decision: keep if next token is on the SAME line (e.g. `return; deleteAllUsers();`)
+        // OR if next token (including on next context line) starts with an ASI-dangerous token!
+        pendingDroppedSemicolon = true;
+        sawNewlineAfterPendingSemi = false;
+      }
+      sawNewlineSinceCode = false;
+      prevNonTriviaKind = kind;
+      continue;
+    }
+
+    // Resolve deferred semicolon:
+    // - Same-line statement separator (not before `}`) MUST be kept (fixes `return; deleteAllUsers()` -> `return deleteAllUsers()`)
+    // - Across newline, keep before `(`, `[`, `` ` ``, `+`, `-`, `++`, `--`, `/`, regex
+    if (pendingDroppedSemicolon) {
+      if (
+        (!sawNewlineAfterPendingSemi && kind !== ts.SyntaxKind.CloseBraceToken) ||
+        ASI_DANGEROUS_NEXT_AFTER_SEMI.has(kind)
+      ) {
+        rawTokens.push({ kind: ts.SyntaxKind.SemicolonToken, value: ';' });
+      }
+      pendingDroppedSemicolon = false;
+      sawNewlineAfterPendingSemi = false;
+    }
+
+    // Preserve ASI-sensitive and restricted-production newlines:
+    // - `return\nvalue`, `throw\n`, `break\n`, `continue\n`, `yield\n`, `async\nfunction`
+    // - `a\n++b` vs `a++\nb`, `(x)\n=> x` (newline before `=>` is a syntax error!)
+    if (
+      sawNewlineSinceCode &&
+      prevNonTriviaKind !== null &&
+      (ASI_SENSITIVE_PREV_KINDS.has(prevNonTriviaKind) ||
+        kind === ts.SyntaxKind.PlusPlusToken ||
+        kind === ts.SyntaxKind.MinusMinusToken ||
+        kind === ts.SyntaxKind.EqualsGreaterThanToken) &&
+      kind !== ts.SyntaxKind.CloseBraceToken
+    ) {
       rawTokens.push({ kind: ts.SyntaxKind.NewLineTrivia, value: 'ASI_NL' });
-      sawNewlineAfterAsiKeyword = false;
+    }
+
+    // Update control-flow header tracking
+    if (kind === ts.SyntaxKind.OpenParenToken) {
+      const isControlHeader =
+        prevNonTriviaKind !== null && CONTROL_PAREN_KEYWORDS.has(prevNonTriviaKind);
+      const isForHeader = prevNonTriviaKind === ts.SyntaxKind.ForKeyword;
+      parenStack.push({ isControlHeader, isForHeader });
+      afterControlHeader = false;
+    } else if (kind === ts.SyntaxKind.CloseParenToken) {
+      const top = parenStack.pop();
+      afterControlHeader = Boolean(top?.isControlHeader);
+    } else if (kind === ts.SyntaxKind.ElseKeyword || kind === ts.SyntaxKind.DoKeyword) {
+      afterControlHeader = true;
+    } else {
+      afterControlHeader = false;
     }
 
     if (kind === ts.SyntaxKind.StringLiteral) {
       // Normalize single vs double quotes while preserving exact string contents
       rawTokens.push({ kind, value: `STR:${scanner.getTokenValue()}` });
       prevNonTriviaKind = kind;
+      sawNewlineSinceCode = false;
       continue;
     }
 
     rawTokens.push({ kind, value: scanner.getTokenText() });
     prevNonTriviaKind = kind;
+    sawNewlineSinceCode = false;
   }
 
-  // Drop trailing commas immediately before '}', ']', or ')'
+  // CRITICAL: Check trailing deferred semicolon against the next context line (ASI hazard at block EOF!)
+  if (pendingDroppedSemicolon) {
+    if (nextContextStartsWithAsiHazard(nextContextLine) || nextCodeLineUnknown) {
+      rawTokens.push({ kind: ts.SyntaxKind.SemicolonToken, value: ';' });
+    }
+    pendingDroppedSemicolon = false;
+  }
+
+  // Drop trailing commas immediately before '}', ']', or ')' (including when closing token is on next context line)
+  const nextContextFirstChar = nextContextLine?.trimStart()[0];
+  const nextContextClosesCollection =
+    nextContextFirstChar === '}' ||
+    nextContextFirstChar === ']' ||
+    nextContextFirstChar === ')';
+
   const filtered: string[] = [];
   for (let i = 0; i < rawTokens.length; i++) {
     const cur = rawTokens[i];
     if (cur.kind === ts.SyntaxKind.CommaToken) {
+      const prev = i > 0 ? rawTokens[i - 1] : undefined;
       const next = rawTokens[i + 1];
-      if (
-        next &&
-        (next.kind === ts.SyntaxKind.CloseBraceToken ||
-          next.kind === ts.SyntaxKind.CloseBracketToken ||
-          next.kind === ts.SyntaxKind.CloseParenToken)
-      ) {
-        continue;
+      const isSparseArrayComma = prev?.kind === ts.SyntaxKind.CommaToken;
+      if (!isSparseArrayComma) {
+        if (
+          next &&
+          (next.kind === ts.SyntaxKind.CloseBraceToken ||
+            next.kind === ts.SyntaxKind.CloseBracketToken ||
+            next.kind === ts.SyntaxKind.CloseParenToken)
+        ) {
+          continue;
+        }
+        if (!next && nextContextClosesCollection && prev) {
+          continue;
+        }
       }
     }
     filtered.push(cur.value);
@@ -199,15 +443,141 @@ function normalizeGenericFragment(text: string): string {
   return normalizedLines.join('\n');
 }
 
+interface LineSpan {
+  startLine: number;
+  endLine: number;
+}
+
+interface SensitiveSourceSpans {
+  multilineTemplates: LineSpan[];
+  jsxTexts: LineSpan[];
+  htmlPreRanges: LineSpan[];
+  fileLines?: string[];
+}
+
+function collectHtmlPreRanges(content: string): LineSpan[] {
+  const ranges: LineSpan[] = [];
+  const lines = content.split(/\r?\n/);
+  let openStart: number | null = null;
+  let openTag: 'pre' | 'textarea' | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNum = i + 1;
+    const line = lines[i];
+    if (openStart === null) {
+      const openMatch = line.match(/<(pre|textarea)\b/i);
+      if (openMatch) {
+        const tag = openMatch[1].toLowerCase() as 'pre' | 'textarea';
+        const closeRe = new RegExp(`</${tag}\\s*>`, 'i');
+        if (closeRe.test(line.slice((openMatch.index ?? 0) + openMatch[0].length))) {
+          ranges.push({ startLine: lineNum, endLine: lineNum });
+        } else {
+          openStart = lineNum;
+          openTag = tag;
+        }
+      }
+    } else if (openTag) {
+      const closeRe = new RegExp(`</${openTag}\\s*>`, 'i');
+      if (closeRe.test(line)) {
+        ranges.push({ startLine: openStart, endLine: lineNum });
+        openStart = null;
+        openTag = null;
+      }
+    }
+  }
+  if (openStart !== null) {
+    ranges.push({ startLine: openStart, endLine: lines.length });
+  }
+  return ranges;
+}
+
+function collectSensitiveSourceSpans(
+  file: ParsedFileDiff,
+  isTsOrJs: boolean,
+  isJsx: boolean,
+  sourceFileCache?: Map<string, ts.SourceFile>,
+): SensitiveSourceSpans {
+  const multilineTemplates: LineSpan[] = [];
+  const jsxTexts: LineSpan[] = [];
+  const htmlPreRanges: LineSpan[] = [];
+
+  if (!file.newContent || file.newContent.length > MAX_AST_FILE_BYTES) {
+    return { multilineTemplates, jsxTexts, htmlPreRanges };
+  }
+
+  const fileLines = file.newContent.split(/\r?\n/);
+
+  if (HTML_LIKE_EXT_RE.test(file.path)) {
+    htmlPreRanges.push(...collectHtmlPreRanges(file.newContent));
+    return { multilineTemplates, jsxTexts, htmlPreRanges, fileLines };
+  }
+
+  if (!isTsOrJs) {
+    return { multilineTemplates, jsxTexts, htmlPreRanges, fileLines };
+  }
+
+  try {
+    const sf = getOrParseSourceFile(file.path, file.newContent, sourceFileCache);
+    const visit = (node: ts.Node): void => {
+      if (
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateHead(node) ||
+        ts.isTemplateMiddle(node) ||
+        ts.isTemplateTail(node)
+      ) {
+        const startLine = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        const endLine = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+        if (endLine > startLine) {
+          multilineTemplates.push({ startLine, endLine });
+        }
+      } else if (isJsx && ts.isJsxText(node) && !node.containsOnlyTriviaWhiteSpaces) {
+        const startLine = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        const endLine = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+        jsxTexts.push({ startLine, endLine });
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  } catch {
+    // fallback safely
+  }
+
+  return { multilineTemplates, jsxTexts, htmlPreRanges, fileLines };
+}
+
+function lineNumbersOverlapSpans(lineNumbers: number[], spans: LineSpan[]): boolean {
+  if (lineNumbers.length === 0 || spans.length === 0) return false;
+  for (const ln of lineNumbers) {
+    for (const span of spans) {
+      if (ln >= span.startLine && ln <= span.endLine) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isFormatOnlyChangeBlock(
   delLines: string[],
   addLines: string[],
+  addLineNumbers: number[],
   isTsOrJs: boolean,
   isJsx: boolean,
+  prevContextLine?: string,
+  nextContextLine?: string,
+  nextCodeLineUnknown = false,
+  spans?: SensitiveSourceSpans,
 ): boolean {
   // Pure blank-line insertion/deletion within a hunk is formatting-only
+  // UNLESS it occurs inside a multi-line template literal or HTML <pre>/<textarea> block
   const allDelBlank = delLines.every((l) => l.trim() === '');
   const allAddBlank = addLines.every((l) => l.trim() === '');
+  if (spans && lineNumbersOverlapSpans(addLineNumbers, spans.multilineTemplates)) {
+    return false;
+  }
+  if (spans && lineNumbersOverlapSpans(addLineNumbers, spans.htmlPreRanges)) {
+    return false;
+  }
   if (allDelBlank && allAddBlank) {
     return true;
   }
@@ -220,13 +590,56 @@ function isFormatOnlyChangeBlock(
   const delText = delLines.join('\n');
   const addText = addLines.join('\n');
 
+  if (isTsOrJs) {
+    // Reject edits spanning unbalanced template literals when full AST isn't available
+    if (hasUnbalancedBackticks(delText) || hasUnbalancedBackticks(addText)) {
+      return false;
+    }
+
+    // Protect JSX/TSX visible text edits (spaces, semicolons, punctuation inside JSX text)
+    if (isJsx) {
+      const delJsxRuns = extractJsxTextRuns(delText);
+      const addJsxRuns = extractJsxTextRuns(addText);
+      if (delJsxRuns.length !== addJsxRuns.length) {
+        return false;
+      }
+      for (let i = 0; i < delJsxRuns.length; i++) {
+        if (delJsxRuns[i] !== addJsxRuns[i]) {
+          return false;
+        }
+      }
+      if (spans && lineNumbersOverlapSpans(addLineNumbers, spans.jsxTexts)) {
+        const delTrimmed = delLines.map((l) => l.trim()).filter(Boolean);
+        const addTrimmed = addLines.map((l) => l.trim()).filter(Boolean);
+        if (
+          delTrimmed.length !== addTrimmed.length ||
+          !delTrimmed.every((l, idx) => l === addTrimmed[idx])
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+
   let normDel: string;
   let normAdd: string;
 
   if (isTsOrJs) {
     try {
-      normDel = normalizeTsFragment(delText, isJsx);
-      normAdd = normalizeTsFragment(addText, isJsx);
+      normDel = normalizeTsFragment(
+        delText,
+        isJsx,
+        prevContextLine,
+        nextContextLine,
+        nextCodeLineUnknown,
+      );
+      normAdd = normalizeTsFragment(
+        addText,
+        isJsx,
+        prevContextLine,
+        nextContextLine,
+        nextCodeLineUnknown,
+      );
     } catch {
       normDel = normalizeGenericFragment(delText);
       normAdd = normalizeGenericFragment(addText);
@@ -243,49 +656,157 @@ function isFormatOnlyChangeBlock(
   return normDel === normAdd;
 }
 
-function isFormatOnlyHunk(hunk: DiffHunk, isTsOrJs: boolean, isJsx: boolean): boolean {
+function isFormatOnlyHunk(
+  hunk: DiffHunk,
+  filePath: string,
+  isTsOrJs: boolean,
+  isJsx: boolean,
+  spans: SensitiveSourceSpans,
+): boolean {
+  // Never collapse HTML/XML/SVG hunks touching <pre>, <textarea>, or white-space: pre
+  if (HTML_LIKE_EXT_RE.test(filePath)) {
+    const hunkText = hunk.lines.map((l) => l.content).join('\n');
+    if (HTML_WHITESPACE_TAG_RE.test(hunkText)) {
+      return false;
+    }
+  }
+
   // CRITICAL (S1-C3-05): Split hunk into contiguous change blocks separated by `context` lines.
   // NEVER combine `del` and `add` lines across intervening `context` lines (moving a guard past
   // a context statement like `deleteAllOrders()` is a CRITICAL logic change, NOT formatting!).
-  const blocks: Array<{ delLines: string[]; addLines: string[] }> = [];
+  interface HunkChangeBlock {
+    delLines: string[];
+    addLines: string[];
+    addLineNumbers: number[];
+    prevContextLine?: string;
+    nextContextLine?: string;
+    nextCodeLineUnknown: boolean;
+  }
+
+  const blocks: HunkChangeBlock[] = [];
   let curDel: string[] = [];
   let curAdd: string[] = [];
+  let curAddLineNums: number[] = [];
+  let blockStartIdx = -1;
+  let blockLastNewLine: number | null = null;
 
-  const flushBlock = (): void => {
+  const findPrevCodeContext = (beforeIdx: number): string | undefined => {
+    for (let j = beforeIdx - 1; j >= 0; j--) {
+      const l = hunk.lines[j];
+      if (l.type === 'context' && !isCommentOrBlankLine(l.content)) {
+        return l.content;
+      }
+      if (l.type !== 'context') break;
+    }
+    return undefined;
+  };
+
+  const findNextCodeContext = (
+    fromIdx: number,
+    lastNewLine: number | null,
+  ): { line?: string; unknown: boolean } => {
+    for (let j = fromIdx; j < hunk.lines.length; j++) {
+      const l = hunk.lines[j];
+      if (l.type === 'context') {
+        if (!isCommentOrBlankLine(l.content)) {
+          return { line: l.content, unknown: false };
+        }
+      } else {
+        // Another change block follows immediately without code context
+        break;
+      }
+    }
+    // Check fileLines beyond hunk if full newContent is available
+    if (spans.fileLines && lastNewLine !== null) {
+      for (let ln = lastNewLine; ln < spans.fileLines.length; ln++) {
+        if (!isCommentOrBlankLine(spans.fileLines[ln])) {
+          return { line: spans.fileLines[ln], unknown: false };
+        }
+      }
+      // Reached EOF of file -> safe (no ASI hazard after EOF)
+      return { line: undefined, unknown: false };
+    }
+    // If hunk ends with at least one context line, we are likely at EOF or comment-only tail;
+    // if hunk has zero trailing context and no fileLines, next code line is unknown.
+    const endedWithContext = fromIdx < hunk.lines.length && hunk.lines[fromIdx]?.type === 'context';
+    return { line: undefined, unknown: !endedWithContext && !spans.fileLines };
+  };
+
+  const flushBlock = (endIdx: number): void => {
     if (curDel.length > 0 || curAdd.length > 0) {
-      blocks.push({ delLines: curDel, addLines: curAdd });
+      const prevContextLine = findPrevCodeContext(blockStartIdx);
+      const nextCtx = findNextCodeContext(endIdx, blockLastNewLine);
+      blocks.push({
+        delLines: curDel,
+        addLines: curAdd,
+        addLineNumbers: curAddLineNums,
+        prevContextLine,
+        nextContextLine: nextCtx.line,
+        nextCodeLineUnknown: nextCtx.unknown,
+      });
       curDel = [];
       curAdd = [];
+      curAddLineNums = [];
+      blockStartIdx = -1;
     }
   };
 
-  for (const line of hunk.lines) {
+  for (let idx = 0; idx < hunk.lines.length; idx++) {
+    const line = hunk.lines[idx];
     if (line.type === 'del') {
+      if (blockStartIdx === -1) blockStartIdx = idx;
       curDel.push(line.content);
     } else if (line.type === 'add') {
+      if (blockStartIdx === -1) blockStartIdx = idx;
       curAdd.push(line.content);
+      if (line.newLineNumber !== null) {
+        curAddLineNums.push(line.newLineNumber);
+        blockLastNewLine = line.newLineNumber;
+      }
     } else {
-      flushBlock();
+      flushBlock(idx);
+      if (line.newLineNumber !== null) {
+        blockLastNewLine = line.newLineNumber;
+      }
     }
   }
-  flushBlock();
+  flushBlock(hunk.lines.length);
 
   if (blocks.length === 0) {
     return false;
   }
 
   return blocks.every((block) =>
-    isFormatOnlyChangeBlock(block.delLines, block.addLines, isTsOrJs, isJsx),
+    isFormatOnlyChangeBlock(
+      block.delLines,
+      block.addLines,
+      block.addLineNumbers,
+      isTsOrJs,
+      isJsx,
+      block.prevContextLine,
+      block.nextContextLine,
+      block.nextCodeLineUnknown,
+      spans,
+    ),
   );
 }
 
-function detectFormatOnlyHunks(file: ParsedFileDiff): number[] {
+function detectFormatOnlyHunks(
+  file: ParsedFileDiff,
+  sourceFileCache?: Map<string, ts.SourceFile>,
+): number[] {
+  // NEVER mark indentation/whitespace-sensitive languages (.py, .pyi, .sh, .md, .tsv, .yaml, Makefile, etc.) as format-only!
+  if (INDENT_SENSITIVE_EXT_RE.test(file.path)) {
+    return [];
+  }
+
   const isTsOrJs = TS_JS_EXT_RE.test(file.path);
   const isJsx = JSX_EXT_RE.test(file.path);
+  const spans = collectSensitiveSourceSpans(file, isTsOrJs, isJsx, sourceFileCache);
   const indices: number[] = [];
 
   for (let hIdx = 0; hIdx < file.hunks.length; hIdx++) {
-    if (isFormatOnlyHunk(file.hunks[hIdx], isTsOrJs, isJsx)) {
+    if (isFormatOnlyHunk(file.hunks[hIdx], file.path, isTsOrJs, isJsx, spans)) {
       indices.push(hIdx);
     }
   }
@@ -303,8 +824,8 @@ interface ExtractedDeclaration {
   startLine: number;
   endLine: number;
   lineCount: number;
+  /** Strict ordered normalized token sequence (with comments & non-ASI whitespace stripped only). */
   normalizedBody: string;
-  tokenCounts: Map<string, number>;
   totalTokens: number;
 }
 
@@ -338,24 +859,89 @@ function unwrapInitializer(expr: ts.Expression): ts.Expression {
 function tokenizeBodyWithoutComments(
   rawText: string,
   isJsx: boolean,
-): { normalizedBody: string; tokenCounts: Map<string, number>; totalTokens: number } {
+  jsxTexts: string[] = [],
+): { normalizedBody: string; totalTokens: number } {
   const variant = isJsx ? ts.LanguageVariant.JSX : ts.LanguageVariant.Standard;
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, variant, rawText);
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, variant, rawText);
   const tokens: string[] = [];
-  const tokenCounts = new Map<string, number>();
+  const templateBraceDepthStack: number[] = [];
+  let prevNonTriviaKind: ts.SyntaxKind | null = null;
+  let sawNewlineSinceCode = false;
 
   while (true) {
-    const kind = scanner.scan();
+    let kind = scanner.scan();
     if (kind === ts.SyntaxKind.EndOfFileToken) break;
-    const tok = scanner.getTokenText();
-    if (!tok) continue;
-    tokens.push(tok);
-    tokenCounts.set(tok, (tokenCounts.get(tok) ?? 0) + 1);
+
+    if (kind === ts.SyntaxKind.WhitespaceTrivia) {
+      continue;
+    }
+    if (kind === ts.SyntaxKind.NewLineTrivia) {
+      sawNewlineSinceCode = true;
+      continue;
+    }
+    if (
+      kind === ts.SyntaxKind.SingleLineCommentTrivia ||
+      kind === ts.SyntaxKind.MultiLineCommentTrivia
+    ) {
+      continue;
+    }
+
+    // Re-scan template continuation after closing `}` of `${expr}`
+    if (kind === ts.SyntaxKind.TemplateHead) {
+      templateBraceDepthStack.push(0);
+    } else if (kind === ts.SyntaxKind.OpenBraceToken && templateBraceDepthStack.length > 0) {
+      templateBraceDepthStack[templateBraceDepthStack.length - 1]++;
+    } else if (kind === ts.SyntaxKind.CloseBraceToken && templateBraceDepthStack.length > 0) {
+      if (templateBraceDepthStack[templateBraceDepthStack.length - 1] === 0) {
+        kind = scanner.reScanTemplateToken(false);
+        if (kind === ts.SyntaxKind.TemplateTail) {
+          templateBraceDepthStack.pop();
+        }
+      } else {
+        templateBraceDepthStack[templateBraceDepthStack.length - 1]--;
+      }
+    }
+
+    // Re-scan regex literal after expression-starting tokens
+    if (
+      (kind === ts.SyntaxKind.SlashToken || kind === ts.SyntaxKind.SlashEqualsToken) &&
+      (prevNonTriviaKind === null || REGEX_PRECEDING_KINDS.has(prevNonTriviaKind))
+    ) {
+      kind = scanner.reScanSlashToken();
+    }
+
+    // Preserve ASI-sensitive newlines so moving a function while breaking `return`/`async`/`=>` never collapses
+    if (
+      sawNewlineSinceCode &&
+      prevNonTriviaKind !== null &&
+      (ASI_SENSITIVE_PREV_KINDS.has(prevNonTriviaKind) ||
+        kind === ts.SyntaxKind.PlusPlusToken ||
+        kind === ts.SyntaxKind.MinusMinusToken ||
+        kind === ts.SyntaxKind.EqualsGreaterThanToken) &&
+      kind !== ts.SyntaxKind.CloseBraceToken
+    ) {
+      tokens.push('ASI_NL');
+    }
+
+    if (kind === ts.SyntaxKind.StringLiteral) {
+      tokens.push(`STR:${scanner.getTokenValue()}`);
+    } else {
+      const tok = scanner.getTokenText();
+      if (tok) {
+        tokens.push(`${kind}:${tok}`);
+      }
+    }
+
+    prevNonTriviaKind = kind;
+    sawNewlineSinceCode = false;
+  }
+
+  for (const jt of jsxTexts) {
+    tokens.push(`JSXTEXT:${jt}`);
   }
 
   return {
-    normalizedBody: tokens.join(' '),
-    tokenCounts,
+    normalizedBody: tokens.join('\0'),
     totalTokens: tokens.length,
   };
 }
@@ -370,6 +956,21 @@ function extractPropertyNameText(name: ts.PropertyName): string | null {
     return name.text;
   }
   return null;
+}
+
+function collectNodeJsxTexts(node: ts.Node, sf: ts.SourceFile): string[] {
+  const texts: string[] = [];
+  const visit = (n: ts.Node): void => {
+    if (ts.isJsxText(n) && !n.containsOnlyTriviaWhiteSpaces) {
+      const raw = n.getText(sf).replace(/^\s*\r?\n\s*|\s*\r?\n\s*$/g, '');
+      if (raw.length > 0) {
+        texts.push(raw);
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(node);
+  return texts;
 }
 
 function extractDeclarations(sf: ts.SourceFile, isJsx: boolean): ExtractedDeclaration[] {
@@ -389,9 +990,11 @@ function extractDeclarations(sf: ts.SourceFile, isJsx: boolean): ExtractedDeclar
     if (lineCount < MIN_BLOCK_LINES) return;
 
     const rawText = sourceText.slice(startPos, endPos);
-    const { normalizedBody, tokenCounts, totalTokens } = tokenizeBodyWithoutComments(
+    const jsxTexts = isJsx ? collectNodeJsxTexts(node, sf) : [];
+    const { normalizedBody, totalTokens } = tokenizeBodyWithoutComments(
       rawText,
       isJsx,
+      jsxTexts,
     );
     if (totalTokens === 0) return;
 
@@ -402,7 +1005,6 @@ function extractDeclarations(sf: ts.SourceFile, isJsx: boolean): ExtractedDeclar
       endLine,
       lineCount,
       normalizedBody,
-      tokenCounts,
       totalTokens,
     });
   };
@@ -453,39 +1055,19 @@ function extractDeclarations(sf: ts.SourceFile, isJsx: boolean): ExtractedDeclar
   return decls;
 }
 
+/**
+ * Strict ordered normalized token-sequence equality (100% exact ordered match after stripping
+ * comments and non-ASI formatting whitespace only). Swapping arguments, inverting operators,
+ * or reordering statements NEVER produces a collapsed movedBlock!
+ */
 function computeBodySimilarity(a: ExtractedDeclaration, b: ExtractedDeclaration): number {
-  if (a.normalizedBody === b.normalizedBody) {
-    return 1.0;
-  }
-
   if (a.totalTokens === 0 || b.totalTokens === 0) {
     return 0;
   }
-
-  // Fast upper-bound check before scanning token maps:
-  // multiset Jaccard <= min(|A|, |B|) / max(|A|, |B|)
-  const minTotal = Math.min(a.totalTokens, b.totalTokens);
-  const maxTotal = Math.max(a.totalTokens, b.totalTokens);
-  if (minTotal / maxTotal < MIN_MOVED_SIMILARITY) {
+  if (a.totalTokens !== b.totalTokens) {
     return 0;
   }
-
-  let intersection = 0;
-  const [smaller, larger] =
-    a.tokenCounts.size <= b.tokenCounts.size
-      ? [a.tokenCounts, b.tokenCounts]
-      : [b.tokenCounts, a.tokenCounts];
-
-  for (const [token, countA] of smaller.entries()) {
-    const countB = larger.get(token);
-    if (countB !== undefined) {
-      intersection += countA < countB ? countA : countB;
-    }
-  }
-
-  const union = a.totalTokens + b.totalTokens - intersection;
-  if (union <= 0) return 0;
-  return intersection / union;
+  return a.normalizedBody === b.normalizedBody ? 1.0 : 0;
 }
 
 function countRangeOverlap(startLine: number, endLine: number, lineSet: Set<number>): number {
@@ -685,7 +1267,12 @@ export async function analyzeSemanticDiff(
 ): Promise<void> {
   try {
     const eligibleFiles = files
-      .filter((f) => !f.isNoise && !f.isBinary && f.status === 'modified')
+      .filter(
+        (f) =>
+          !f.isNoise &&
+          !f.isBinary &&
+          (f.status === 'modified' || f.status === 'renamed'),
+      )
       .slice(0, MAX_MODIFIED_FILES);
 
     if (eligibleFiles.length === 0) {
@@ -697,7 +1284,7 @@ export async function analyzeSemanticDiff(
     // Pass A: Format-only hunk detection (synchronous, fast)
     for (const file of eligibleFiles) {
       try {
-        const formatOnlyIndices = detectFormatOnlyHunks(file);
+        const formatOnlyIndices = detectFormatOnlyHunks(file, sourceFileCache);
         if (formatOnlyIndices.length > 0) {
           file.formatOnlyHunkIndices = formatOnlyIndices;
         } else {

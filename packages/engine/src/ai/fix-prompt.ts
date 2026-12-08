@@ -40,7 +40,29 @@ function sortFindings(list: Finding[]): Finding[] {
 }
 
 function formatLocation(f: Finding): string {
-  return f.endLine && f.endLine > f.line ? `${f.filePath}:${f.line}-${f.endLine}` : `${f.filePath}:${f.line}`;
+  const gsStart = f.githubSuggestion?.startLine;
+  const gsEnd = f.githubSuggestion?.endLine;
+  const startLine = gsStart !== undefined ? Math.min(f.line, gsStart) : f.line;
+  const endLine = Math.max(f.endLine ?? f.line, gsEnd ?? f.line);
+  return endLine > startLine ? `${f.filePath}:${startLine}-${endLine}` : `${f.filePath}:${f.line}`;
+}
+
+function formatInlineCode(value: string): string {
+  const singleLine = value.replace(/\r?\n/g, ' ');
+  let maxBackticks = 0;
+  for (const m of singleLine.matchAll(/`+/g)) {
+    if (m[0].length > maxBackticks) maxBackticks = m[0].length;
+  }
+  const delim = '`'.repeat(maxBackticks + 1);
+  const needsSpacePadding =
+    singleLine.startsWith('`') ||
+    singleLine.endsWith('`') ||
+    (singleLine.length > 0 && (singleLine.startsWith(' ') || singleLine.endsWith(' ')) && singleLine.trim().length > 0);
+  return needsSpacePadding ? `${delim} ${singleLine} ${delim}` : `${delim}${singleLine}${delim}`;
+}
+
+function sanitizeInlineHeadingText(text: string): string {
+  return text.replace(/\r?\n+/g, ' ').trim();
 }
 
 function inferFenceLang(filePath: string): string {
@@ -69,6 +91,139 @@ function buildSafeCodeFence(code: string, lang = '', indent = '     '): string[]
   return out;
 }
 
+function appendLabeledMarkdownBlock(
+  lines: string[],
+  label: string | null,
+  rawText: string,
+  filePath: string,
+  indent = '     ',
+): void {
+  const normalized = rawText.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return;
+
+  const hasTripleBacktick = /`{3,}/.test(normalized);
+  const hasTildeFence = /^[ \t]*~{3,}/m.test(normalized);
+  const isMultiLine = normalized.includes('\n');
+
+  if (!isMultiLine && !hasTripleBacktick && !hasTildeFence) {
+    if (label) {
+      lines.push(`   - **${label}:** ${normalized}`);
+    } else {
+      lines.push(`   - ${normalized}`);
+    }
+    return;
+  }
+
+  if (label) {
+    lines.push(`   - **${label}:**`);
+  }
+
+  // Case 1: Entire text is a standalone fenced code block (possibly with nested triple backticks inside!)
+  const standaloneFenceMatch = normalized.match(/^(`{3,})([^\n`]*)\n([\s\S]*?)\n(`{3,})$/);
+  if (standaloneFenceMatch && standaloneFenceMatch[4].length >= standaloneFenceMatch[1].length) {
+    const lang = standaloneFenceMatch[2].trim() || inferFenceLang(filePath);
+    const body = standaloneFenceMatch[3];
+    if (!label) {
+      lines.push('   -');
+    }
+    lines.push(...buildSafeCodeFence(body, lang, indent));
+    return;
+  }
+
+  // Case 2: Text contains triple backticks / fences (mixed prose + fenced blocks, or inline/nested triple backticks)
+  if (hasTripleBacktick || hasTildeFence) {
+    const rawLines = normalized.split('\n');
+    // Attempt structured parse of standalone prose + balanced fenced blocks
+    interface Segment {
+      kind: 'prose' | 'fence';
+      lang?: string;
+      lines: string[];
+    }
+    const segments: Segment[] = [];
+    let currentProse: string[] = [];
+    let inFence = false;
+    let fenceLen = 0;
+    let fenceLang = '';
+    let fenceBody: string[] = [];
+    let hasInlineOrUnbalancedFence = false;
+
+    for (let i = 0; i < rawLines.length; i++) {
+      const line = rawLines[i];
+      if (!inFence) {
+        const openMatch = line.match(/^[ \t]*(`{3,})([^`\n]*)$/);
+        if (openMatch) {
+          if (currentProse.length > 0) {
+            segments.push({ kind: 'prose', lines: currentProse });
+            currentProse = [];
+          }
+          inFence = true;
+          fenceLen = openMatch[1].length;
+          fenceLang = openMatch[2].trim();
+          fenceBody = [];
+          continue;
+        }
+        if (/`{3,}/.test(line) || /^[ \t]*~{3,}/.test(line)) {
+          hasInlineOrUnbalancedFence = true;
+          break;
+        }
+        currentProse.push(line);
+      } else {
+        const closeMatch = line.match(/^[ \t]*(`{3,})[ \t]*$/);
+        if (closeMatch && closeMatch[1].length >= fenceLen) {
+          segments.push({ kind: 'fence', lang: fenceLang, lines: fenceBody });
+          inFence = false;
+          fenceLen = 0;
+          fenceLang = '';
+          fenceBody = [];
+          continue;
+        }
+        fenceBody.push(line);
+      }
+    }
+
+    if (inFence) {
+      hasInlineOrUnbalancedFence = true;
+    } else if (currentProse.length > 0) {
+      segments.push({ kind: 'prose', lines: currentProse });
+    }
+
+    if (!label) {
+      lines.push('   -');
+    }
+
+    if (hasInlineOrUnbalancedFence || segments.length === 0) {
+      // Safely wrap with dynamically sized 4+ backtick fence so nested/unbalanced triple backticks cannot break GFM
+      lines.push(...buildSafeCodeFence(normalized, '', indent));
+      return;
+    }
+
+    for (const seg of segments) {
+      if (seg.kind === 'fence') {
+        lines.push(...buildSafeCodeFence(seg.lines.join('\n'), seg.lang || inferFenceLang(filePath), indent));
+      } else {
+        for (const pLine of seg.lines) {
+          lines.push(pLine.trim().length === 0 ? '' : `${indent}${pLine}`);
+        }
+      }
+    }
+    return;
+  }
+
+  // Case 3: Multi-line prose without fenced blocks — indent continuation lines cleanly inside the list item
+  const proseLines = normalized.split('\n');
+  if (!label) {
+    lines.push(`   - ${proseLines[0]}`);
+    for (let i = 1; i < proseLines.length; i++) {
+      lines.push(proseLines[i].trim().length === 0 ? '' : `${indent}${proseLines[i]}`);
+    }
+    return;
+  }
+
+  for (const pLine of proseLines) {
+    lines.push(pLine.trim().length === 0 ? '' : `${indent}${pLine}`);
+  }
+}
+
 function appendCodeSnippetLines(lines: string[], snippet: string, filePath: string): void {
   const trimmed = snippet.trim();
   if (!trimmed) return;
@@ -83,7 +238,12 @@ function appendCodeSnippetLines(lines: string[], snippet: string, filePath: stri
 function appendGithubSuggestionLines(lines: string[], f: Finding, isVi: boolean): void {
   if (!f.githubSuggestion) return;
   const rep = f.githubSuggestion.replacement;
-  const label = isVi ? 'Đề xuất thay thế chính xác' : 'Exact replacement suggestion';
+  const startLine = f.githubSuggestion.startLine ?? f.githubSuggestion.endLine;
+  const endLine = f.githubSuggestion.endLine;
+  const rangeSuffix = endLine > startLine ? ` (L${startLine}-L${endLine})` : '';
+  const label = isVi
+    ? `Đề xuất thay thế chính xác${rangeSuffix}`
+    : `Exact replacement suggestion${rangeSuffix}`;
   if (rep === '') {
     lines.push(`   - **${label}:** ${isVi ? '(Xóa dòng này)' : '(Delete this line)'}`);
     return;
@@ -93,12 +253,16 @@ function appendGithubSuggestionLines(lines: string[], f: Finding, isVi: boolean)
 }
 
 function selectTargetFindings(run: ReviewRun, opts: FixPromptOptions): Finding[] {
-  if (opts.findingIds && opts.findingIds.length > 0) {
+  const nonShadow = run.findings.filter((f) => f.shadow !== true);
+
+  if (Array.isArray(opts.findingIds)) {
+    if (opts.findingIds.length === 0) {
+      return [];
+    }
     const wanted = new Set(opts.findingIds);
-    return sortFindings(run.findings.filter((f) => wanted.has(f.id)));
+    return sortFindings(nonShadow.filter((f) => wanted.has(f.id)));
   }
 
-  const nonShadow = run.findings.filter((f) => f.shadow !== true);
   const accepted = nonShadow.filter((f) => f.decision === 'accepted');
   if (accepted.length > 0) {
     return sortFindings(accepted);
@@ -191,46 +355,58 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
       const f = duplicateFindings[i];
       const msg = f.editedMessage?.trim() || f.message;
       const hasEdited = Boolean(f.editedMessage && f.editedMessage.trim().length > 0);
-      lines.push(`${i + 1}. **${severityBadge(f.severity)} \`${formatLocation(f)}\`** — ${f.title}`);
+      lines.push(
+        `${i + 1}. **${severityBadge(f.severity)} ${formatInlineCode(formatLocation(f))}** — ${sanitizeInlineHeadingText(f.title)}`,
+      );
       if (f.duplicateMatch) {
         const dm = f.duplicateMatch;
         if (hasEdited) {
-          lines.push(`   - **${isVi ? 'Yêu cầu chỉnh sửa từ Reviewer' : 'Reviewer note'}:** ${msg}`);
+          appendLabeledMarkdownBlock(
+            lines,
+            isVi ? 'Yêu cầu chỉnh sửa từ Reviewer' : 'Reviewer note',
+            msg,
+            f.filePath,
+          );
         }
         if (isVi) {
           lines.push(
-            `   - **Đã có sẵn trong repo:** \`${dm.existingAsset.name}\` tại \`${dm.existingAsset.filePath}:${dm.existingAsset.line}\` (độ trùng ${(Math.round(dm.similarity * 100))}%, kiểu: \`${dm.matchType}\`)`
+            `   - **Đã có sẵn trong repo:** ${formatInlineCode(dm.existingAsset.name)} tại ${formatInlineCode(`${dm.existingAsset.filePath}:${dm.existingAsset.line}`)} (độ trùng ${Math.round(dm.similarity * 100)}%, kiểu: ${formatInlineCode(dm.matchType)})`,
           );
           if (dm.overlappingValues.length > 0) {
             lines.push(
-              `   - **Giá trị trùng:** ${dm.overlappingValues.slice(0, 8).map((v) => `\`${v}\``).join(', ')}`
+              `   - **Giá trị trùng:** ${dm.overlappingValues.slice(0, 8).map((v) => formatInlineCode(v)).join(', ')}`,
             );
           }
           lines.push(
-            `   - **Hành động:** Xóa/gỡ \`${dm.newSymbol}\` trong \`${dm.newFilePath}\` và import lại \`${dm.existingAsset.name}\` từ \`${dm.existingAsset.filePath}\`.`
+            `   - **Hành động:** Xóa/gỡ ${formatInlineCode(dm.newSymbol)} trong ${formatInlineCode(dm.newFilePath)} và import lại ${formatInlineCode(dm.existingAsset.name)} từ ${formatInlineCode(dm.existingAsset.filePath)}.`,
           );
         } else {
           lines.push(
-            `   - **Existing shared asset:** \`${dm.existingAsset.name}\` in \`${dm.existingAsset.filePath}:${dm.existingAsset.line}\` (${Math.round(dm.similarity * 100)}% ${dm.matchType} match)`
+            `   - **Existing shared asset:** ${formatInlineCode(dm.existingAsset.name)} in ${formatInlineCode(`${dm.existingAsset.filePath}:${dm.existingAsset.line}`)} (${Math.round(dm.similarity * 100)}% ${dm.matchType} match)`,
           );
           if (dm.overlappingValues.length > 0) {
             lines.push(
-              `   - **Overlapping values:** ${dm.overlappingValues.slice(0, 8).map((v) => `\`${v}\``).join(', ')}`
+              `   - **Overlapping values:** ${dm.overlappingValues.slice(0, 8).map((v) => formatInlineCode(v)).join(', ')}`,
             );
           }
           lines.push(
-            `   - **Action:** Remove \`${dm.newSymbol}\` from \`${dm.newFilePath}\` and import \`${dm.existingAsset.name}\` from \`${dm.existingAsset.filePath}\`.`
+            `   - **Action:** Remove ${formatInlineCode(dm.newSymbol)} from ${formatInlineCode(dm.newFilePath)} and import ${formatInlineCode(dm.existingAsset.name)} from ${formatInlineCode(dm.existingAsset.filePath)}.`,
           );
         }
       } else {
-        lines.push(`   - ${msg}`);
+        appendLabeledMarkdownBlock(lines, null, msg, f.filePath);
       }
       if (f.codeSnippet) {
         appendCodeSnippetLines(lines, f.codeSnippet, f.filePath);
       }
       appendGithubSuggestionLines(lines, f, isVi);
       if (f.suggestion) {
-        lines.push(`   - **${isVi ? 'Gợi ý sửa' : 'Suggested fix'}:** ${f.suggestion}`);
+        appendLabeledMarkdownBlock(
+          lines,
+          isVi ? 'Gợi ý sửa' : 'Suggested fix',
+          f.suggestion,
+          f.filePath,
+        );
       }
       lines.push('');
     }
@@ -265,15 +441,15 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
       const f = structureAndConsistency[i];
       const msg = f.editedMessage?.trim() || f.message;
       lines.push(
-        `${i + 1}. **${severityBadge(f.severity)} \`${formatLocation(f)}\`** (\`${f.ruleId}\`) — ${f.title}`
+        `${i + 1}. **${severityBadge(f.severity)} ${formatInlineCode(formatLocation(f))}** (${formatInlineCode(f.ruleId)}) — ${sanitizeInlineHeadingText(f.title)}`,
       );
-      lines.push(`   - **${isVi ? 'Chi tiết' : 'Details'}:** ${msg}`);
+      appendLabeledMarkdownBlock(lines, isVi ? 'Chi tiết' : 'Details', msg, f.filePath);
       if (f.codeSnippet) {
         appendCodeSnippetLines(lines, f.codeSnippet, f.filePath);
       }
       appendGithubSuggestionLines(lines, f, isVi);
       if (f.suggestion) {
-        lines.push(`   - **${isVi ? 'Cách sửa' : 'How to fix'}:** ${f.suggestion}`);
+        appendLabeledMarkdownBlock(lines, isVi ? 'Cách sửa' : 'How to fix', f.suggestion, f.filePath);
       }
       lines.push('');
     }
@@ -291,25 +467,32 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
       const f = logicAstSecurity[i];
       const msg = f.editedMessage?.trim() || f.message;
       if (f.source === 'human') {
-        const displayTitle = f.editedMessage?.trim() ? msg.split('\n')[0].slice(0, 120) : f.title;
+        const displayTitle = f.editedMessage?.trim()
+          ? sanitizeInlineHeadingText(msg.split('\n')[0].slice(0, 120))
+          : sanitizeInlineHeadingText(f.title);
         lines.push(
-          `${i + 1}. **${severityBadge(f.severity)} [Reviewer] \`${formatLocation(f)}\`** — ${displayTitle}`
+          `${i + 1}. **${severityBadge(f.severity)} [Reviewer] ${formatInlineCode(formatLocation(f))}** — ${displayTitle}`,
         );
         if (msg.trim() !== displayTitle.trim()) {
-          lines.push(`   - **${isVi ? 'Vấn đề' : 'Issue'}:** ${msg}`);
+          appendLabeledMarkdownBlock(lines, isVi ? 'Vấn đề' : 'Issue', msg, f.filePath);
         }
       } else {
         lines.push(
-          `${i + 1}. **${severityBadge(f.severity)} \`${formatLocation(f)}\`** (\`${f.ruleId}\`, source: \`${f.source}\`) — ${f.title}`
+          `${i + 1}. **${severityBadge(f.severity)} ${formatInlineCode(formatLocation(f))}** (${formatInlineCode(f.ruleId)}, source: ${formatInlineCode(f.source)}) — ${sanitizeInlineHeadingText(f.title)}`,
         );
-        lines.push(`   - **${isVi ? 'Vấn đề' : 'Issue'}:** ${msg}`);
+        appendLabeledMarkdownBlock(lines, isVi ? 'Vấn đề' : 'Issue', msg, f.filePath);
       }
       if (f.codeSnippet) {
         appendCodeSnippetLines(lines, f.codeSnippet, f.filePath);
       }
       appendGithubSuggestionLines(lines, f, isVi);
       if (f.suggestion) {
-        lines.push(`   - **${isVi ? 'Hướng dẫn sửa' : 'Fix instruction'}:** ${f.suggestion}`);
+        appendLabeledMarkdownBlock(
+          lines,
+          isVi ? 'Hướng dẫn sửa' : 'Fix instruction',
+          f.suggestion,
+          f.filePath,
+        );
       }
       lines.push('');
     }

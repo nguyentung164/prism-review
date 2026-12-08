@@ -44,9 +44,18 @@ import type {
 } from '@prism/shared';
 import { isTauri } from '../api/client';
 import { formatUsd, PROVIDER_META } from '../utils/format';
+import { CURRENT_APP_VERSION } from '../utils/updater';
 import type { VerificationStudioTab } from './VerificationStudioModal';
 
 export type WorkspacePage = 'review' | 'briefing' | 'verification';
+
+export interface RepoUpdateNotice {
+  kind: 'committed' | 'new-commit' | 'branch-switched' | 'working-tree-changed' | 'pr-local-commit';
+  headSha?: string;
+  branch?: string;
+  workingTreeFiles?: number;
+  detectedAt: string;
+}
 
 interface TitleBarProps {
   theme: 'dark' | 'light';
@@ -84,6 +93,7 @@ interface TitleBarProps {
   liveWatchActive?: boolean;
   liveWatchRefreshing?: boolean;
   liveWatchResolvedDelta?: number;
+  repoUpdateNotice?: RepoUpdateNotice | null;
   onToggleLiveWatch?: () => void;
   editors?: DetectedEditor[];
   selectedEditor?: EditorId;
@@ -92,6 +102,7 @@ interface TitleBarProps {
   onOpenAiBudget?: () => void;
   onOpenCrossExam?: () => void;
   crossExamConsensusCount?: number;
+  crossExamMode?: 'live-cli' | 'deterministic-fallback' | 'single-model' | null;
   onOpenPrHealer?: () => void;
   onOpenWalkthrough?: () => void;
   slopScore?: number | null;
@@ -193,6 +204,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     liveWatchActive = false,
     liveWatchRefreshing = false,
     liveWatchResolvedDelta = 0,
+    repoUpdateNotice = null,
     onToggleLiveWatch,
     editors,
     selectedEditor,
@@ -201,6 +213,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenAiBudget,
     onOpenCrossExam,
     crossExamConsensusCount = 0,
+    crossExamMode = null,
     onOpenPrHealer,
     onOpenWalkthrough,
     slopScore = null,
@@ -334,7 +347,37 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
       (activeRun?.status === 'completed' || activeRun?.status === 'paused-rate-limit');
     const isWorkingTreeRun =
       activeRun?.pr.source === 'working-tree' || activeRun?.pr.headRef === 'WORKING_TREE';
-    const canToggleLiveWatch = isWorkingTreeRun || liveWatchActive;
+    const canToggleLiveWatch = liveWatchAvailable || liveWatchActive;
+    const shortNoticeSha =
+      repoUpdateNotice?.headSha && repoUpdateNotice.headSha !== 'UNBORN'
+        ? repoUpdateNotice.headSha.slice(0, 7)
+        : '';
+    const repoUpdateMeta = repoUpdateNotice
+      ? repoUpdateNotice.kind === 'committed'
+        ? {
+            label: `Đã commit${shortNoticeSha ? ` ${shortNoticeSha}` : ''} · Cập nhật`,
+            title: `Phát hiện commit mới qua CLI${shortNoticeSha ? ` (${shortNoticeSha})` : ''}${repoUpdateNotice.branch ? ` trên ${repoUpdateNotice.branch}` : ''} — Working Tree hiện còn ${repoUpdateNotice.workingTreeFiles ?? 0} file chưa commit. Bấm để cập nhật lại phiên review.`
+          }
+        : repoUpdateNotice.kind === 'new-commit'
+          ? {
+              label: `Commit mới${shortNoticeSha ? ` ${shortNoticeSha}` : ''} · Cập nhật`,
+              title: `Phát hiện commit mới${shortNoticeSha ? ` (${shortNoticeSha})` : ''}${repoUpdateNotice.branch ? ` trên nhánh ${repoUpdateNotice.branch}` : ''}. Bấm để quét lại & đối chiếu Delta (Incremental Re-Review).`
+            }
+          : repoUpdateNotice.kind === 'branch-switched'
+            ? {
+                label: `Đổi nhánh${repoUpdateNotice.branch ? ` ${repoUpdateNotice.branch}` : ''} · Cập nhật`,
+                title: `Git vừa chuyển sang nhánh ${repoUpdateNotice.branch || 'khác'}. Bấm để quét lại theo trạng thái hiện tại.`
+              }
+            : repoUpdateNotice.kind === 'pr-local-commit'
+              ? {
+                  label: `Commit local${shortNoticeSha ? ` ${shortNoticeSha}` : ''} · Quét lại`,
+                  title: `Phát hiện commit local mới${shortNoticeSha ? ` (${shortNoticeSha})` : ''}${repoUpdateNotice.branch ? ` trên ${repoUpdateNotice.branch}` : ''}. Hãy git push lên GitHub rồi bấm để quét lại PR.`
+                }
+              : {
+                  label: `Code đã đổi · Cập nhật`,
+                  title: `Working Tree vừa thay đổi (${repoUpdateNotice.workingTreeFiles ?? 0} file). Bấm để quét lại diff mới nhất.`
+                }
+      : null;
 
     const handleWindowMouseDown = (e: React.MouseEvent<HTMLElement>) => {
       if (!inTauri || e.button !== 0 || e.detail >= 2) return;
@@ -611,8 +654,21 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                               </span>
                             </span>
                             {crossExamConsensusCount > 0 && (
-                              <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
-                                {crossExamConsensusCount} · 2/2
+                              <span
+                                className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                                  crossExamMode === 'deterministic-fallback'
+                                    ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                    : crossExamMode === 'single-model'
+                                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                {crossExamConsensusCount} ·{' '}
+                                {crossExamMode === 'deterministic-fallback'
+                                  ? 'Tĩnh'
+                                  : crossExamMode === 'single-model'
+                                    ? '1/1'
+                                    : '2/2'}
                               </span>
                             )}
                           </button>
@@ -756,10 +812,14 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     }}
                     title={
                       !canToggleLiveWatch
-                        ? 'Live Watch chỉ khả dụng cho phiên Working Tree (thay đổi chưa commit trên máy)'
+                        ? 'Live Watch khả dụng cho phiên Working Tree hoặc nhánh local'
                         : liveWatchActive
-                          ? 'Live Watch đang bật — tự động quét lại Working Tree khi lưu file (bấm để tắt)'
-                          : 'Bật Live Watch — tự động quét lại Working Tree theo thời gian thực khi lưu file'
+                          ? isWorkingTreeRun
+                            ? 'Live Watch đang bật — tự động quét lại khi lưu file, git add hoặc git commit (bấm để tắt)'
+                            : 'Live Watch đang bật — tự động quét lại khi có commit mới qua CLI trên nhánh này (bấm để tắt)'
+                          : isWorkingTreeRun
+                            ? 'Bật Live Watch — tự động quét lại Working Tree theo thời gian thực khi lưu file hoặc commit'
+                            : 'Bật Live Watch — tự động quét lại khi có commit mới qua CLI trên nhánh này'
                     }
                     className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                       liveWatchActive
@@ -809,18 +869,37 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   </button>
                 )}
 
-                {canRescan && (
-                  <button
-                    type="button"
-                    disabled={rescanning}
-                    onClick={onRescanRun}
-                    title="Quét lại PR (Incremental Re-Review)"
-                    aria-label="Quét lại PR (Incremental Re-Review)"
-                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin' : ''}`} />
-                  </button>
-                )}
+                {canRescan &&
+                  (repoUpdateMeta ? (
+                    <button
+                      type="button"
+                      disabled={rescanning}
+                      onClick={onRescanRun}
+                      title={repoUpdateMeta.title}
+                      aria-label={repoUpdateMeta.label}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-amber-500/18 px-2.5 text-[11px] font-semibold text-amber-800 ring-1 ring-inset ring-amber-500/35 transition-colors hover:bg-amber-500/26 disabled:opacity-50 dark:text-amber-200"
+                    >
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
+                      </span>
+                      <span className="whitespace-nowrap">{repoUpdateMeta.label}</span>
+                      <RefreshCw
+                        className={`h-3 w-3 shrink-0 ${rescanning ? 'animate-spin' : ''}`}
+                      />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={rescanning}
+                      onClick={onRescanRun}
+                      title="Quét lại PR (Incremental Re-Review)"
+                      aria-label="Quét lại PR (Incremental Re-Review)"
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin' : ''}`} />
+                    </button>
+                  ))}
 
                 {backgroundScanning && (
                   <button
@@ -1321,7 +1400,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                         Hệ thống &amp; Chẩn đoán
                       </span>
                       <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                        v0.1.0
+                        v{CURRENT_APP_VERSION}
                       </span>
                     </div>
                     <div className="space-y-0.5">

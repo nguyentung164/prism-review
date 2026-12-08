@@ -117,7 +117,7 @@ interface McpToolCallResult {
 }
 
 // ============================================================================
-// Tool Catalog (7 PrismReview Closed-Loop MCP Tools)
+// Tool Catalog (9 PrismReview Closed-Loop MCP Tools)
 // ============================================================================
 
 export const PRISM_MCP_TOOLS: McpToolInfo[] = [
@@ -463,6 +463,9 @@ const MCP_TOOL_DEFINITIONS: McpToolSchema[] = [
         outputPath: { type: 'string', description: 'Relative path inside repository (e.g. tests/prism-review/pr-42.spec.ts).' },
         overwrite: { type: 'boolean', default: true },
         includeApiTests: { type: 'boolean', default: true },
+        onlyPassedOrHealed: { type: 'boolean', default: false },
+        baseUrl: { type: 'string', description: 'Optional live frontend base URL for exported Playwright spec.' },
+        prdMarkdown: { type: 'string', description: 'Optional PRD / acceptance criteria markdown for intent-driven tests.' },
       },
       additionalProperties: false,
     },
@@ -535,7 +538,7 @@ export function getMcpConfigSnippet(cliScriptPath?: string): McpConfigResponse {
   );
 
   const codexToml = [
-    '[mcp_servers.prism_review]',
+    '[mcp_servers.prism-review]',
     `command = ${JSON.stringify(command)}`,
     `args = [${args.map((a) => JSON.stringify(a)).join(', ')}]`,
   ].join('\n');
@@ -554,6 +557,25 @@ export function getMcpConfigSnippet(cliScriptPath?: string): McpConfigResponse {
 // ============================================================================
 // Internal Helpers
 // ============================================================================
+
+interface CachedMcpVerificationContext {
+  verification: PrRuntimeVerificationRun;
+  baseUrl?: string;
+  prdMarkdown?: string;
+}
+
+const MAX_CACHED_MCP_VERIFICATIONS = 20;
+const mcpVerificationCache = new Map<string, CachedMcpVerificationContext>();
+
+function cacheMcpVerification(runId: string, entry: CachedMcpVerificationContext): void {
+  mcpVerificationCache.delete(runId);
+  mcpVerificationCache.set(runId, entry);
+  while (mcpVerificationCache.size > MAX_CACHED_MCP_VERIFICATIONS) {
+    const oldest = mcpVerificationCache.keys().next().value;
+    if (oldest === undefined) break;
+    mcpVerificationCache.delete(oldest);
+  }
+}
 
 function logStderr(message: string): void {
   try {
@@ -1475,6 +1497,11 @@ async function executeMcpTool(
 
       if (extensions?.runPrRuntimeVerification) {
         const verified = await extensions.runPrRuntimeVerification(run, verifyReq, plan);
+        cacheMcpVerification(run.id, {
+          verification: verified,
+          baseUrl,
+          prdMarkdown,
+        });
         return compactVerificationRunForMcp(verified, includeScreenshots);
       }
 
@@ -1540,6 +1567,11 @@ async function executeMcpTool(
 
       if (extensions?.runPrRuntimeVerification) {
         const verified = await extensions.runPrRuntimeVerification(run, verifyReq, plan);
+        cacheMcpVerification(run.id, {
+          verification: verified,
+          baseUrl,
+          prdMarkdown,
+        });
         return {
           standardizedPrd: plan.standardizedPrd,
           regressionCaseCount: plan.regressionCaseCount ?? 0,
@@ -1559,11 +1591,23 @@ async function executeMcpTool(
       const outputPath = readOptionalString(args, 'outputPath');
       const overwrite = readOptionalBoolean(args, 'overwrite') ?? true;
       const includeApiTests = readOptionalBoolean(args, 'includeApiTests') ?? true;
-      const plan = await generateIntentDrivenTestPlan(run, { includeRegressionMemory: true });
+      const onlyPassedOrHealed = readOptionalBoolean(args, 'onlyPassedOrHealed') ?? false;
+      const cached = mcpVerificationCache.get(run.id);
+      const baseUrl = readOptionalString(args, 'baseUrl') ?? cached?.baseUrl;
+      const prdMarkdown = readOptionalString(args, 'prdMarkdown') ?? cached?.prdMarkdown;
+      const plan = await generateIntentDrivenTestPlan(run, {
+        ...(baseUrl ? { baseUrl } : {}),
+        ...(prdMarkdown ? { prdMarkdown } : {}),
+        includeRegressionMemory: true,
+      });
       return await exportPlaywrightSpecToRepo(run, plan, {
         outputPath,
         overwrite,
         includeApiTests,
+        onlyPassedOrHealed,
+        ...(baseUrl ? { baseUrl } : {}),
+        verification: cached?.verification ?? null,
+        apiReport: cached?.verification?.apiReport ?? null,
       });
     }
 

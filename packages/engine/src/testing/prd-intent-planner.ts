@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type {
   AngularUnit,
   DetectedPrRoute,
@@ -16,6 +16,17 @@ import type {
 } from '@prism/shared';
 import { runClaudeStructured } from '../ai/claude-cli.js';
 import { runCodexStructured } from '../ai/codex-cli.js';
+import {
+  BASE_CLI_HARNESS_TOKENS_CLAUDE,
+  BASE_CLI_HARNESS_TOKENS_CODEX,
+  calculateCostUsd,
+  estimateTokensFromText,
+  evaluateBudgetGuard,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
+  resolveModelRates,
+} from '../ai/pricing.js';
+import type { PrismDatabase } from '../storage/db.js';
 import { generatePrTestPlan } from './pr-test-planner.js';
 import { matchRegressionCasesForRun } from './regression-memory.js';
 
@@ -23,11 +34,13 @@ export interface BuildStandardizedPrdOptions {
   prdMarkdown?: string;
   useAi?: boolean;
   provider?: 'claude-cli' | 'codex-cli';
+  db?: PrismDatabase;
 }
 
 export interface GenerateIntentDrivenTestPlanOptions
   extends GenerateIntentTestPlanRequest {
   memoryPath?: string;
+  db?: PrismDatabase;
 }
 
 type DetectedFramework = PrTestPlan['detectedFramework'];
@@ -245,7 +258,7 @@ export async function buildStandardizedPrd(
     return deterministicPrd;
   }
 
-  return enrichPrdWithAiFallback(run, deterministicPrd, opts.provider ?? 'claude-cli');
+  return enrichPrdWithAiFallback(run, deterministicPrd, opts.provider ?? 'claude-cli', opts.db);
 }
 
 /**
@@ -264,6 +277,7 @@ export async function generateIntentDrivenTestPlan(
     prdMarkdown: opts?.prdMarkdown,
     useAi: opts?.useAi,
     provider: opts?.provider,
+    db: opts?.db,
   });
 
   const codeSignals = collectCodeSignals(run, basePlan.detectedRoutes);
@@ -687,9 +701,9 @@ function extractRoutesAndEndpoints(text: string): {
     return ' ';
   });
 
-  // 3. Extract UI routes and bare /api/... paths
+  // 3. Extract UI routes and bare /api/... paths (preserving arrow/comma-chained flows like /checkout->/confirmation->/receipt)
   const routeRegex =
-    /(?:^|[\s`'"(\[:=])(\/[a-zA-Z][a-zA-Z0-9._:-]*(?:\/[a-zA-Z0-9._:{}-]+)*)/g;
+    /(?:^|[\s`'"(\[:=,;|→➜⇒]|->)(\/[a-zA-Z][a-zA-Z0-9._:-]*(?:\/[a-zA-Z0-9._:{}-]+)*)/g;
   let match: RegExpExecArray | null;
   while ((match = routeRegex.exec(withoutUrls)) !== null) {
     const rawCandidate = stripTrailingPunctuation(match[1] ?? '');
@@ -854,7 +868,7 @@ function synthesizeInferredFeatures(
       userGoal,
       acceptanceCriteria: acceptanceCriteria.slice(0, 5),
       edgeCases: edgeCases.slice(0, 4),
-      relatedRoutes: relatedRoutes.slice(0, 4),
+      relatedRoutes: relatedRoutes.slice(0, 8),
       relatedEndpoints: relatedEndpoints.slice(0, 4),
       priority,
     });
@@ -894,6 +908,7 @@ async function enrichPrdWithAiFallback(
   run: ReviewRun,
   deterministic: StandardizedPrd,
   provider: 'claude-cli' | 'codex-cli',
+  db?: PrismDatabase,
 ): Promise<StandardizedPrd> {
   try {
     const systemPrompt = [
@@ -925,20 +940,107 @@ async function enrichPrdWithAiFallback(
         : []),
     ].join('\n');
 
+    // Honor AI Budget Guard BEFORE spawning AI CLI subprocess when `db` is provided
+    const budgetStatus = db?.getAiBudgetStatus();
+    const budgetSettings = budgetStatus?.settings;
+    const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
+    const modelForProvider = provider === 'claude-cli' ? run.claudeModel : run.codexModel;
+
+    if (budgetStatus && budgetSettings) {
+      const harnessTok =
+        provider === 'claude-cli'
+          ? BASE_CLI_HARNESS_TOKENS_CLAUDE
+          : BASE_CLI_HARNESS_TOKENS_CODEX;
+      const unleanOverhead = leanCliFlags
+        ? 0
+        : provider === 'claude-cli'
+          ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
+          : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX;
+      const estIn =
+        estimateTokensFromText(systemPrompt) +
+        estimateTokensFromText(userPrompt) +
+        harnessTok +
+        unleanOverhead;
+      const estOut = 900;
+      const estCost = calculateCostUsd(
+        provider,
+        modelForProvider,
+        estIn,
+        estOut,
+        0,
+        budgetSettings,
+      );
+      const guard = evaluateBudgetGuard(budgetStatus, estCost, estIn + estOut, provider);
+      if (guard.wouldBlock) {
+        return deterministic;
+      }
+    }
+
     const callOpts = {
       repoPath: run.repoPath || process.cwd(),
       systemPrompt,
       userPrompt,
       schema: STANDARDIZED_PRD_AI_SCHEMA,
       effort: 'low' as const,
-      leanCliFlags: true,
+      leanCliFlags,
       timeoutMs: AI_ENRICH_TIMEOUT_MS,
+      ...(modelForProvider ? { model: modelForProvider } : {}),
     };
 
     const result =
       provider === 'codex-cli'
         ? await runCodexStructured<AiPrdPayload>(callOpts)
         : await runClaudeStructured<AiPrdPayload>(callOpts);
+
+    if (db && budgetSettings && result?.usage) {
+      const rates = resolveModelRates(
+        provider,
+        result.usage.model ?? modelForProvider,
+        budgetSettings,
+      );
+      const callCacheWrite = result.usage.cacheWriteTokens ?? 0;
+      const costUsd =
+        typeof result.usage.costUsd === 'number' && Number.isFinite(result.usage.costUsd)
+          ? Number(result.usage.costUsd.toFixed(6))
+          : calculateCostUsd(
+              provider,
+              result.usage.model ?? modelForProvider,
+              result.usage.inputTokens,
+              result.usage.outputTokens,
+              result.usage.cacheReadTokens,
+              budgetSettings,
+              callCacheWrite,
+            );
+      const savedTok = leanCliFlags
+        ? provider === 'claude-cli'
+          ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
+          : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX
+        : 0;
+      const savedCostUsd = calculateCostUsd(
+        provider,
+        rates.modelLabel,
+        savedTok,
+        0,
+        0,
+        budgetSettings,
+      );
+      db.recordAiUsage({
+        id: `usage-prd-${randomBytes(6).toString('hex')}`,
+        runId: run.id,
+        batchId: 'prd-intent-planner',
+        repoName: run.repoName || run.repoPath.split(/[/\\]/).filter(Boolean).pop() || 'repo',
+        provider,
+        model: rates.modelLabel,
+        inputTokens: result.usage.inputTokens + callCacheWrite,
+        outputTokens: result.usage.outputTokens,
+        cacheReadTokens: result.usage.cacheReadTokens,
+        savedInputTokens: savedTok,
+        costUsd,
+        savedCostUsd,
+        cached: false,
+        createdAt: new Date().toISOString(),
+      });
+    }
 
     const validated = sanitizeAiPrdPayload(result?.data, deterministic);
     if (!validated) {
@@ -1153,6 +1255,19 @@ function buildBusinessFlowTestCase(params: {
     },
   ];
 
+  // Preserve ALL non-auth follow-up routes in multi-route journeys (e.g. /checkout -> /confirmation -> /receipt)
+  const followUpRoutes: string[] = [];
+  const seenFlowRoutes = new Set<string>([routeUrl]);
+  for (const candidate of feature.relatedRoutes.slice(1)) {
+    if (AUTH_GUARD_RE.test(candidate)) continue;
+    const materialized = materializeRoutePath(candidate);
+    if (!materialized || seenFlowRoutes.has(materialized)) continue;
+    seenFlowRoutes.add(materialized);
+    followUpRoutes.push(materialized);
+    if (followUpRoutes.length >= 8) break;
+  }
+  const hasSecondaryRoute = followUpRoutes.length > 0;
+
   const interactionPlaywrightLines: string[] = [];
   let usedInput = false;
   let usedButton = false;
@@ -1178,11 +1293,20 @@ function buildBusinessFlowTestCase(params: {
         value: input.sampleValue,
         label: `Verify AC: ${truncateText(criterion, 110)}`,
       });
-      assertions.push({
-        kind: 'selector-exists',
-        target: input.selector,
-        description: `Input ${input.selector} accepts data for AC: ${truncateText(criterion, 90)}`,
-      });
+      if (hasSecondaryRoute) {
+        // In multi-route flows, assert page-1 element BEFORE navigating to page 2
+        steps.push({
+          action: 'assert',
+          selector: input.selector,
+          label: `Assert input ${input.selector} visible on ${routeUrl} before navigating to follow-up route`,
+        });
+      } else {
+        assertions.push({
+          kind: 'selector-exists',
+          target: input.selector,
+          description: `Input ${input.selector} accepts data for AC: ${truncateText(criterion, 90)}`,
+        });
+      }
       interactionPlaywrightLines.push(
         `  // AC: ${sanitizeSingleLine(criterion)}`,
         `  const flowEl${varCounter} = page.locator('${escapeSingleQuoted(input.selector)}').first();`,
@@ -1193,16 +1317,26 @@ function buildBusinessFlowTestCase(params: {
       usedButton = true;
       const btn = unitButtons[0];
       varCounter += 1;
+      if (hasSecondaryRoute) {
+        // Assert page-1 action button is visible BEFORE clicking & navigating away to page 2
+        steps.push({
+          action: 'assert',
+          selector: btn.selector,
+          label: `Assert action control ${btn.selector} visible on ${routeUrl} before navigating to follow-up route`,
+        });
+      }
       steps.push({
         action: 'click',
         selector: btn.selector,
         label: `Verify AC: ${truncateText(criterion, 110)}`,
       });
-      assertions.push({
-        kind: 'visible',
-        target: btn.selector,
-        description: `Action control ${btn.selector} responds cleanly for AC: ${truncateText(criterion, 90)}`,
-      });
+      if (!hasSecondaryRoute) {
+        assertions.push({
+          kind: 'visible',
+          target: btn.selector,
+          description: `Action control ${btn.selector} responds cleanly for AC: ${truncateText(criterion, 90)}`,
+        });
+      }
       interactionPlaywrightLines.push(
         `  // AC: ${sanitizeSingleLine(criterion)}`,
         `  const flowEl${varCounter} = page.locator('${escapeSingleQuoted(btn.selector)}').first();`,
@@ -1223,29 +1357,38 @@ function buildBusinessFlowTestCase(params: {
     }
   }
 
-  // Follow secondary route in multi-step journey if feature explicitly specifies one
-  const secondaryRoute = feature.relatedRoutes
-    .slice(1)
-    .find((r) => !AUTH_GUARD_RE.test(r) && materializeRoutePath(r) !== routeUrl);
-  if (secondaryRoute) {
-    const nextUrl = materializeRoutePath(secondaryRoute);
-    steps.push({
-      action: 'goto',
-      value: nextUrl,
-      label: `Verify follow-up flow route ${nextUrl}`,
-    });
+  // Follow every secondary/trailing route in multi-step journeys (e.g. /checkout -> /confirmation -> /receipt)
+  if (followUpRoutes.length > 0) {
+    for (const nextUrl of followUpRoutes) {
+      steps.push({
+        action: 'goto',
+        value: nextUrl,
+        label: `Verify follow-up flow route ${nextUrl}`,
+      });
+      steps.push({
+        action: 'wait',
+        value: 'networkidle',
+        label: `Wait for ${nextUrl} to settle`,
+      });
+      steps.push({
+        action: 'assert',
+        selector: rootSelector,
+        label: `Assert workspace container is visible on ${nextUrl}`,
+      });
+      interactionPlaywrightLines.push(
+        `  await page.goto(\`\${baseUrl}${escapeTemplateLiteral(nextUrl)}\`, { waitUntil: 'domcontentloaded' });`,
+        `  await page.waitForLoadState('networkidle').catch(() => {});`,
+        `  await expect(page.locator('${escapeSingleQuoted(rootSelector)}').first()).toBeVisible();`,
+      );
+    }
     // Align trailing url-matches assertion with the final navigated route so multi-route flows
-    // don't false-fail by checking the initial route after transitioning to follow-up route.
+    // don't false-fail by checking the initial route after transitioning through all follow-up routes.
+    const finalRouteUrl = followUpRoutes[followUpRoutes.length - 1];
     const urlAssertion = assertions.find((a) => a.kind === 'url-matches');
     if (urlAssertion) {
-      urlAssertion.expected = nextUrl;
-      urlAssertion.description = `Follow-up route ${nextUrl} loads cleanly for "${feature.title}"`;
+      urlAssertion.expected = finalRouteUrl;
+      urlAssertion.description = `Follow-up route ${finalRouteUrl} loads cleanly for "${feature.title}"`;
     }
-    interactionPlaywrightLines.push(
-      `  await page.goto(\`\${baseUrl}${escapeTemplateLiteral(nextUrl)}\`, { waitUntil: 'domcontentloaded' });`,
-      `  await page.waitForLoadState('networkidle').catch(() => {});`,
-      `  await expect(page.locator('${escapeSingleQuoted(rootSelector)}').first()).toBeVisible();`,
-    );
   }
 
   steps.push({
@@ -1326,7 +1469,18 @@ function buildEdgeOrAuthGuardTestCase(params: {
       `${feature.title} ${feature.userGoal} ${feature.edgeCases.join(' ')} ${feature.relatedRoutes.join(' ')}`,
     );
 
+  const edgeMentionedRoute = feature.edgeCases
+    .map((e) => e.match(/\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_:-]+)*/)?.[0])
+    .find((r): r is string => Boolean(r));
+  const authRelatedRoute = isAuthSensitive
+    ? feature.relatedRoutes.find((r) => AUTH_GUARD_RE.test(r)) ??
+      (edgeMentionedRoute && AUTH_GUARD_RE.test(edgeMentionedRoute) ? edgeMentionedRoute : undefined) ??
+      plan.detectedRoutes.find((r) => AUTH_GUARD_RE.test(r.path))?.path
+    : undefined;
+
   const rawRoute =
+    authRelatedRoute ??
+    edgeMentionedRoute ??
     feature.relatedRoutes[0] ??
     matchCodeRoutesForFeature(feature.title, feature.userGoal, plan.detectedRoutes)[0] ??
     plan.detectedRoutes[0]?.path ??
@@ -1705,7 +1859,7 @@ function matchCodeRoutesForFeature(
     .filter((item) => item.hits > 0)
     .sort((a, b) => b.hits - a.hits);
 
-  return scored.slice(0, 2).map((s) => s.path);
+  return scored.slice(0, 5).map((s) => s.path);
 }
 
 function matchCodeEndpointsForFeature(
@@ -1810,6 +1964,18 @@ function mergeDetectedRoutes(
         filePath: tc.sourceFilePath,
         changedInPr: true,
       });
+    }
+    for (const step of tc.steps) {
+      if (step.action === 'goto' && step.value) {
+        const stepNorm = normalizeRoutePath(step.value);
+        if (!byPath.has(stepNorm)) {
+          byPath.set(stepNorm, {
+            path: stepNorm,
+            filePath: tc.sourceFilePath,
+            changedInPr: true,
+          });
+        }
+      }
     }
   }
   return Array.from(byPath.values());

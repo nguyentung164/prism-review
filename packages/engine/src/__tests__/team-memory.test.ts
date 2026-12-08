@@ -288,6 +288,14 @@ describe('Team Review Memory (Feature #5)', () => {
       }),
     ];
 
+    // DESK-C12: Unapproved patterns (approved: false) must NOT attach hints/citations until approved.
+    const unapprovedHints = matchFindingsWithTeamMemory(findings, profile);
+    expect(unapprovedHints.map((h) => h.findingId)).toEqual(['finding-boundary']);
+
+    // Once patterns are approved, all 4 findings receive accurate Team Memory citations.
+    for (const pattern of profile.patterns) {
+      pattern.approved = true;
+    }
     const hints = matchFindingsWithTeamMemory(findings, profile);
     expect(hints.length).toBe(4);
 

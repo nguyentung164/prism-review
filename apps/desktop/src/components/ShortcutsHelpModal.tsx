@@ -185,7 +185,7 @@ const GLOSSARY: Array<{ term: string; badge: string; explanation: string }> = [
     term: 'Live Watch & MCP Server',
     badge: 'Vòng lặp AI',
     explanation:
-      'Live Watch tự quét lại Working Tree ngay khi AI/bạn lưu file để đếm lỗi giảm real-time; MCP Server cấp 7 tool gốc để Claude Code / Cursor / Codex tự hỏi PrismReview.'
+      'Live Watch tự quét lại Working Tree và nhánh local ngay khi AI/bạn lưu file hoặc commit qua CLI để đếm lỗi giảm real-time; MCP Server cấp 9 tool gốc để Claude Code / Cursor / Codex tự hỏi PrismReview.'
   }
 ];
 
@@ -209,7 +209,7 @@ const QUICK_STEPS: QuickStepItem[] = [
     title: 'Đọc theo Triplet & Lọc 5 tab ưu tiên',
     shortLabel: 'Cockpit 3 cột',
     summary:
-      '129 file tự thu gọn thành 45 nhóm logic (44 file nhiễu lock/snap tự gập lại). Dùng phím 1–5 lọc theo Trùng lặp, Lệch chuẩn, Lỗi cứng và chuyển nhóm bằng j/k.',
+      '129 file tự thu gọn thành 41 nhóm logic (48 file nhiễu lock/snap tự gập lại). Dùng phím 1–5 lọc theo Trùng lặp, Lệch chuẩn, Lỗi cứng và chuyển nhóm bằng j/k.',
     tip: 'Đổi chế độ nhóm Sidebar sang “Trình tự đọc” để đi từ Kiến trúc → Service → Component.',
     keys: ['j', 'k', '1–5'],
     accentBg: 'bg-sky-500/14',
@@ -399,7 +399,7 @@ const FEATURE_GUIDE: FeatureGuideItem[] = [
   {
     id: 'mcp-cli',
     category: 'automation',
-    title: 'MCP Server (7 Tools) & Terminal CLI',
+    title: 'MCP Server (9 Tools) & Terminal CLI',
     tag: 'Claude Code · Cursor · Codex',
     accentBg: 'bg-cyan-500/14',
     accentText: 'text-cyan-700 dark:text-cyan-300',

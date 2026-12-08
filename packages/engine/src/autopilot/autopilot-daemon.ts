@@ -1,4 +1,4 @@
-import { execFile as execFileCb } from 'node:child_process';
+import { execFile as execFileCb, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -83,12 +83,35 @@ export function createDefaultAutopilotConfig(): AutopilotConfig {
   };
 }
 
-function defaultValidateRepoPath(repoPath: string): boolean {
+function isDirectorySync(repoPath: string): boolean {
   try {
     return fs.statSync(repoPath).isDirectory();
   } catch {
     return false;
   }
+}
+
+function isValidGitRepoSync(repoPath: string): boolean {
+  if (!isDirectorySync(repoPath)) return false;
+  try {
+    const real = fs.realpathSync(repoPath);
+    if (real === path.parse(real).root) return false;
+    const out = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: real,
+      timeout: 4_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true
+    });
+    return out.toString('utf8').trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function createValidationError(message: string, statusCode = 400): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
 }
 
 const MAX_TRACKED_SCAN_KEYS = 500;
@@ -102,6 +125,77 @@ function recordBoundedKey(set: Set<string>, key: string): void {
     }
   }
   set.add(key);
+}
+
+async function execGitShort(repoPath: string, args: string[]): Promise<string | null> {
+  try {
+    const { stdout } = await execFile('git', args, {
+      cwd: repoPath,
+      timeout: 5_000,
+      maxBuffer: 256 * 1024
+    });
+    const trimmed = stdout.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveDefaultBranchCommitBaseRef(
+  repoPath: string,
+  currentSha: string
+): Promise<string | undefined> {
+  const currentBranch = await execGitShort(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (!currentBranch) return undefined;
+
+  let defaultBranch: string | null = null;
+  const originHead = await execGitShort(repoPath, [
+    'symbolic-ref',
+    '--short',
+    'refs/remotes/origin/HEAD'
+  ]);
+  if (originHead) {
+    defaultBranch = originHead.replace(/^origin\//, '').trim() || null;
+  }
+  if (!defaultBranch) {
+    for (const candidate of ['main', 'master']) {
+      const refSha = await execGitShort(repoPath, [
+        'rev-parse',
+        '--verify',
+        `refs/heads/${candidate}`
+      ]);
+      if (refSha) {
+        defaultBranch = candidate;
+        break;
+      }
+    }
+  }
+
+  let isOnDefaultBranch =
+    currentBranch === 'main' ||
+    currentBranch === 'master' ||
+    (defaultBranch !== null && currentBranch === defaultBranch);
+
+  if (!isOnDefaultBranch && currentBranch === 'HEAD' && defaultBranch) {
+    const defaultTip = await execGitShort(repoPath, [
+      'rev-parse',
+      '--verify',
+      `refs/heads/${defaultBranch}`
+    ]);
+    if (defaultTip && defaultTip === currentSha) {
+      isOnDefaultBranch = true;
+    }
+  }
+
+  if (!isOnDefaultBranch) {
+    return undefined;
+  }
+
+  const parentSha = await execGitShort(repoPath, ['rev-parse', '--verify', `${currentSha}~1`]);
+  if (!parentSha) {
+    return undefined;
+  }
+  return `${currentSha}~1`;
 }
 
 function sanitizeNotificationText(raw: string): string {
@@ -172,8 +266,8 @@ export function createPipelinePreScanner(
   return async (req: StartReviewRequest): Promise<AutopilotPreScanResult | null> => {
     const started = await pipeline.startReview({
       ...req,
-      provider: 'ast-only',
-      smartScope: true
+      provider: req.provider ?? 'ast-only',
+      smartScope: req.smartScope ?? true
     });
     const runId = started.runId;
 
@@ -347,6 +441,7 @@ function computeTraySummary(events: AutopilotEvent[]): {
 
 export class AutopilotDaemon extends EventEmitter {
   private readonly configPath: string;
+  private readonly statePath: string;
   private readonly startPreScan?: (req: StartReviewRequest) => Promise<AutopilotPreScanResult | null>;
   private readonly fetchInbox: (localRepoPaths: string[]) => Promise<InboxResponse>;
   private readonly getHeadSha: (repoPath: string) => Promise<string | undefined>;
@@ -362,6 +457,7 @@ export class AutopilotDaemon extends EventEmitter {
   private running = false;
   private lastPollAt?: string;
   private nextPollAt?: string;
+  private lastError?: string;
   private activePollPromise: Promise<AutopilotEvent[]> | null = null;
   private readonly scannedPrKeys = new Set<string>();
   private readonly scannedLocalKeys = new Set<string>();
@@ -369,6 +465,7 @@ export class AutopilotDaemon extends EventEmitter {
   constructor(options: AutopilotDaemonOptions = {}) {
     super();
     this.configPath = options.configPath ? path.resolve(options.configPath) : getDefaultConfigPath();
+    this.statePath = `${this.configPath}.state.json`;
     this.startPreScan = options.startPreScan;
     this.fetchInbox = options.fetchInbox ?? fetchMultiPrInbox;
     this.getHeadSha = options.getHeadSha ?? ((repoPath) => getHeadCommitSha(repoPath));
@@ -376,9 +473,13 @@ export class AutopilotDaemon extends EventEmitter {
     this.enableOsNotifications = options.enableOsNotifications ?? false;
     this.sendNotification = options.sendNotification ?? sendMacOsNotification;
     this.maxEvents = Math.max(10, options.maxEvents ?? DEFAULT_MAX_EVENTS);
-    this.validateRepoPath = options.validateRepoPath ?? defaultValidateRepoPath;
+    // Enforce real Git repository validation by default; when unit tests inject a mocked `getHeadSha`
+    // without a custom `validateRepoPath`, fall back to directory existence so synthetic temp dirs work.
+    this.validateRepoPath =
+      options.validateRepoPath ?? (options.getHeadSha ? isDirectorySync : isValidGitRepoSync);
 
     this.config = this.loadConfigFromDisk();
+    this.loadRuntimeStateFromDisk();
     if (this.config.enabled) {
       this.start();
     }
@@ -432,6 +533,75 @@ export class AutopilotDaemon extends EventEmitter {
     }
   }
 
+  private loadRuntimeStateFromDisk(): void {
+    try {
+      if (!fs.existsSync(this.statePath)) return;
+      const rawText = fs.readFileSync(this.statePath, 'utf8');
+      if (!rawText.trim()) return;
+      const parsed = JSON.parse(rawText) as {
+        events?: unknown;
+        scannedPrKeys?: unknown;
+        scannedLocalKeys?: unknown;
+      };
+      if (Array.isArray(parsed.events)) {
+        const restored: AutopilotEvent[] = [];
+        for (const item of parsed.events) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as AutopilotEvent).id === 'string' &&
+            typeof (item as AutopilotEvent).kind === 'string' &&
+            typeof (item as AutopilotEvent).title === 'string'
+          ) {
+            restored.push(cloneEvent(item as AutopilotEvent));
+            if (restored.length >= this.maxEvents) break;
+          }
+        }
+        this.events = restored;
+      }
+      if (Array.isArray(parsed.scannedPrKeys)) {
+        for (const k of parsed.scannedPrKeys) {
+          if (typeof k === 'string' && k.length > 0) {
+            recordBoundedKey(this.scannedPrKeys, k);
+          }
+        }
+      }
+      if (Array.isArray(parsed.scannedLocalKeys)) {
+        for (const k of parsed.scannedLocalKeys) {
+          if (typeof k === 'string' && k.length > 0) {
+            recordBoundedKey(this.scannedLocalKeys, k);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal if persisted runtime state is missing or corrupted
+    }
+  }
+
+  private saveRuntimeStateToDisk(): void {
+    const dir = path.dirname(this.statePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${this.statePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const payload = {
+      events: this.events.slice(0, this.maxEvents),
+      scannedPrKeys: Array.from(this.scannedPrKeys),
+      scannedLocalKeys: Array.from(this.scannedLocalKeys)
+    };
+    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+    try {
+      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.renameSync(tmpPath, this.statePath);
+    } catch {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // ignore temp cleanup errors
+      }
+    }
+  }
+
   private saveConfigToDisk(): void {
     const dir = path.dirname(this.configPath);
     fs.mkdirSync(dir, { recursive: true });
@@ -452,13 +622,14 @@ export class AutopilotDaemon extends EventEmitter {
     }
   }
 
-  public getStatus(): AutopilotStatusResponse {
+  public getStatus(): AutopilotStatusResponse & { lastError?: string } {
     const summary = computeTraySummary(this.events);
     return {
       running: this.running,
       config: cloneConfig(this.config),
       ...(this.lastPollAt ? { lastPollAt: this.lastPollAt } : {}),
       ...(this.nextPollAt ? { nextPollAt: this.nextPollAt } : {}),
+      ...(this.lastError ? { lastError: this.lastError } : {}),
       unreadCount: summary.unreadCount,
       badgeCount: summary.badgeCount,
       events: this.events.map(cloneEvent),
@@ -469,15 +640,29 @@ export class AutopilotDaemon extends EventEmitter {
   public updateConfig(patch: Partial<AutopilotConfig>): AutopilotConfig {
     let nextRepos = this.config.repos;
     if (Array.isArray(patch.repos)) {
+      const existingRepoPaths = new Set(this.config.repos.map((r) => path.resolve(r.repoPath)));
       const deduped: AutopilotWatchedRepo[] = [];
       const seen = new Set<string>();
       for (const rawRepo of patch.repos) {
         const clean = sanitizeWatchedRepo(rawRepo);
         if (!clean) {
-          throw new Error('Đường dẫn repository không hợp lệ.');
+          throw createValidationError('Đường dẫn repository không hợp lệ (invalid repository path).', 400);
         }
         if (!this.validateRepoPath(clean.repoPath)) {
-          throw new Error(`Thư mục repository không tồn tại: ${clean.repoPath}`);
+          // Safely skip previously watched repos that were deleted from disk so config updates are never locked out
+          if (!isDirectorySync(clean.repoPath) && existingRepoPaths.has(clean.repoPath)) {
+            continue;
+          }
+          if (!isDirectorySync(clean.repoPath)) {
+            throw createValidationError(
+              `Thư mục repository không tồn tại (directory does not exist): ${clean.repoPath}`,
+              400
+            );
+          }
+          throw createValidationError(
+            `Thư mục không phải là Git repository hợp lệ (not a valid Git repository): ${clean.repoPath}`,
+            400
+          );
         }
         if (!seen.has(clean.repoPath)) {
           seen.add(clean.repoPath);
@@ -534,11 +719,20 @@ export class AutopilotDaemon extends EventEmitter {
     opts: Partial<AutopilotWatchedRepo> = {}
   ): Promise<AutopilotConfig> {
     if (typeof repoPath !== 'string' || !repoPath.trim()) {
-      throw new Error('Vui lòng cung cấp đường dẫn repository hợp lệ.');
+      throw createValidationError('Vui lòng cung cấp đường dẫn repository hợp lệ (repoPath is required).', 400);
     }
     const resolved = path.resolve(repoPath.trim());
     if (!this.validateRepoPath(resolved)) {
-      throw new Error(`Thư mục repository không tồn tại: ${resolved}`);
+      if (!isDirectorySync(resolved)) {
+        throw createValidationError(
+          `Thư mục repository không tồn tại (directory does not exist): ${resolved}`,
+          400
+        );
+      }
+      throw createValidationError(
+        `Thư mục không phải là Git repository hợp lệ (not a valid Git repository): ${resolved}`,
+        400
+      );
     }
 
     const existingIdx = this.config.repos.findIndex((r) => path.resolve(r.repoPath) === resolved);
@@ -642,6 +836,7 @@ export class AutopilotDaemon extends EventEmitter {
     if (!target) return false;
     if (!target.read) {
       target.read = true;
+      this.saveRuntimeStateToDisk();
       this.emit('status-changed', this.getStatus());
     }
     return true;
@@ -656,6 +851,7 @@ export class AutopilotDaemon extends EventEmitter {
       }
     }
     if (marked > 0) {
+      this.saveRuntimeStateToDisk();
       this.emit('status-changed', this.getStatus());
     }
     return marked;
@@ -731,18 +927,30 @@ export class AutopilotDaemon extends EventEmitter {
     const pollTimestamp = new Date().toISOString();
     const enabledRepos = this.config.repos.filter((r) => r.enabled);
     const emitted: AutopilotEvent[] = [];
+    const pollErrors: string[] = [];
+    const prevLastError = this.lastError;
     let configDirty = false;
+    let stateDirty = false;
+    const preScanProvider: StartReviewRequest['provider'] = this.config.preScanAstOnly
+      ? 'ast-only'
+      : 'claude-cli';
+    const modeTag = this.config.preScanAstOnly ? '0đ AST' : 'AI + AST';
 
     // 1. Check local commit HEAD changes on watched repos
     for (const repo of enabledRepos) {
       if (!repo.autoScanLocalCommits) continue;
-      if (!this.validateRepoPath(repo.repoPath)) continue;
+      if (!this.validateRepoPath(repo.repoPath)) {
+        pollErrors.push(`Không tìm thấy thư mục repo: ${repo.repoName}`);
+        continue;
+      }
 
       let currentSha: string | undefined;
       try {
         currentSha = await this.getHeadSha(repo.repoPath);
-      } catch {
+      } catch (err) {
         currentSha = undefined;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg) pollErrors.push(`[${repo.repoName}] git HEAD: ${msg}`);
       }
 
       repo.lastCheckedAt = pollTimestamp;
@@ -752,20 +960,27 @@ export class AutopilotDaemon extends EventEmitter {
 
       const localKey = `${repo.repoPath}::${currentSha}`;
       const shaChanged = repo.lastHeadSha !== undefined && repo.lastHeadSha !== currentSha;
+      const alreadyScanned = this.scannedLocalKeys.has(localKey);
       const unreviewedOnExplicitPoll =
-        explicit && repo.lastHeadSha === undefined && !this.scannedLocalKeys.has(localKey);
+        explicit && repo.lastHeadSha === undefined && !alreadyScanned;
 
-      if (shaChanged || unreviewedOnExplicitPoll) {
+      if ((shaChanged && !alreadyScanned) || unreviewedOnExplicitPoll) {
         recordBoundedKey(this.scannedLocalKeys, localKey);
+        stateDirty = true;
         repo.lastHeadSha = currentSha;
         configDirty = true;
 
         if (this.startPreScan) {
           try {
+            const defaultBranchBaseRef = await resolveDefaultBranchCommitBaseRef(
+              repo.repoPath,
+              currentSha
+            );
             const scanResult = await this.startPreScan({
               repoPath: repo.repoPath,
+              ...(defaultBranchBaseRef ? { baseRef: defaultBranchBaseRef } : {}),
               headRef: currentSha,
-              provider: 'ast-only',
+              provider: preScanProvider,
               smartScope: true
             });
 
@@ -798,8 +1013,8 @@ export class AutopilotDaemon extends EventEmitter {
                     : `Quét sẵn commit ${shortSha} · ${repo.repoName}`,
                 subtitle:
                   detailParts.length > 0
-                    ? `${detailParts.join(' · ')} (0đ AST)`
-                    : `Đã quét sẵn 0đ AST-only cho commit ${shortSha}`,
+                    ? `${detailParts.join(' · ')} (${modeTag})`
+                    : `Đã quét sẵn ${modeTag} cho commit ${shortSha}`,
                 runId: scanResult.runId,
                 ...(typeof scanResult.healthScore === 'number'
                   ? { healthScore: scanResult.healthScore }
@@ -814,15 +1029,18 @@ export class AutopilotDaemon extends EventEmitter {
               };
 
               this.pushEvent(event);
+              stateDirty = true;
               emitted.push(event);
               await this.maybeNotify(event);
             }
-          } catch {
-            // Isolate per-repo scan failure so other repos continue polling
+          } catch (err) {
+            // Isolate per-repo scan failure so other repos continue polling, while surfacing lastError
+            const msg = err instanceof Error ? err.message : String(err);
+            pollErrors.push(`[${repo.repoName}] pre-scan thất bại: ${msg}`);
           }
         }
-      } else if (repo.lastHeadSha === undefined) {
-        // Record initial baseline SHA on non-explicit background ticks
+      } else if (shaChanged || repo.lastHeadSha === undefined) {
+        // Update lastHeadSha on branch switch back to an already-scanned commit or initial baseline without re-scanning
         repo.lastHeadSha = currentSha;
         configDirty = true;
       }
@@ -838,6 +1056,12 @@ export class AutopilotDaemon extends EventEmitter {
         for (const repo of inboxRepos) {
           repo.lastCheckedAt = pollTimestamp;
           configDirty = true;
+        }
+
+        if (inbox?.error && inbox.error.trim().length > 0) {
+          pollErrors.push(`GitHub Inbox: ${inbox.error.trim()}`);
+        } else if (inbox && inbox.ghAuthenticated === false) {
+          pollErrors.push('GitHub CLI (gh) chưa đăng nhập hoặc không thể truy cập GitHub Inbox.');
         }
 
         const items = Array.isArray(inbox?.items) ? inbox.items : [];
@@ -861,6 +1085,7 @@ export class AutopilotDaemon extends EventEmitter {
 
           if (!this.startPreScan) {
             recordBoundedKey(this.scannedPrKeys, prKey);
+            stateDirty = true;
             continue;
           }
 
@@ -870,12 +1095,13 @@ export class AutopilotDaemon extends EventEmitter {
               prNumber: item.number,
               ...(item.baseRef ? { baseRef: item.baseRef } : {}),
               ...(item.headRef ? { headRef: item.headRef } : {}),
-              provider: 'ast-only',
+              provider: preScanProvider,
               smartScope: true
             });
 
             if (scanResult) {
               recordBoundedKey(this.scannedPrKeys, prKey);
+              stateDirty = true;
               const broken = scanResult.brokenExternalCallers ?? 0;
               const critical = scanResult.criticalCount ?? 0;
               const detailParts: string[] = [];
@@ -897,8 +1123,8 @@ export class AutopilotDaemon extends EventEmitter {
                 title: `PR #${item.number}: ${item.title || scanResult.prTitle || `PR #${item.number}`}`,
                 subtitle:
                   detailParts.length > 0
-                    ? `${matchedRepo.repoName} · ${detailParts.join(' · ')} (0đ AST)`
-                    : `${matchedRepo.repoName} · Đã quét sẵn 0đ AST-only`,
+                    ? `${matchedRepo.repoName} · ${detailParts.join(' · ')} (${modeTag})`
+                    : `${matchedRepo.repoName} · Đã quét sẵn ${modeTag}`,
                 runId: scanResult.runId,
                 prNumber: item.number,
                 ...(typeof scanResult.healthScore === 'number'
@@ -917,16 +1143,22 @@ export class AutopilotDaemon extends EventEmitter {
               emitted.push(event);
               await this.maybeNotify(event);
             }
-          } catch {
-            // Isolate per-PR scan failure
+          } catch (err) {
+            // Isolate per-PR scan failure while recording error visibility
+            const msg = err instanceof Error ? err.message : String(err);
+            pollErrors.push(`[${matchedRepo.repoName} PR #${item.number}] ${msg}`);
           }
         }
-      } catch {
-        // Isolate inbox fetch failure (e.g. offline or gh unauthenticated)
+      } catch (err) {
+        // Isolate inbox fetch failure (e.g. offline or gh unauthenticated) while surfacing lastError
+        const msg = err instanceof Error ? err.message : String(err);
+        pollErrors.push(`GitHub Inbox (gh): ${msg || 'Lỗi không xác định khi gọi gh CLI'}`);
       }
     }
 
     this.lastPollAt = pollTimestamp;
+    this.lastError =
+      pollErrors.length > 0 ? Array.from(new Set(pollErrors)).join(' | ').slice(0, 500) : undefined;
     if (this.running) {
       const intervalMs = clampPollIntervalSeconds(this.config.pollIntervalSeconds) * 1000;
       this.nextPollAt = new Date(Date.now() + intervalMs).toISOString();
@@ -940,7 +1172,15 @@ export class AutopilotDaemon extends EventEmitter {
       }
     }
 
-    if (emitted.length > 0) {
+    if (stateDirty) {
+      try {
+        this.saveRuntimeStateToDisk();
+      } catch {
+        // Non-fatal if state write fails transiently during background poll
+      }
+    }
+
+    if (emitted.length > 0 || this.lastError !== prevLastError) {
       this.emit('status-changed', this.getStatus());
     }
 

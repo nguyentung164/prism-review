@@ -1,10 +1,10 @@
 import React from 'react';
 import { AlertTriangle, CheckCircle2, MinusCircle, ShieldAlert, ShieldCheck } from 'lucide-react';
-import type { MergeReadinessGate } from '@prism/shared';
+import type { MergeReadinessGate, RichMergeReadinessGate } from '@prism/shared';
 import type { MergeCheckVisualStatus, RichMergeReadinessCheck } from '../utils/format';
 
 interface MergeReadinessStripProps {
-  gate: MergeReadinessGate;
+  gate: MergeReadinessGate | RichMergeReadinessGate;
   compact?: boolean;
 }
 
@@ -12,29 +12,48 @@ export const MergeReadinessStrip: React.FC<MergeReadinessStripProps> = ({
   gate,
   compact = false
 }) => {
+  const richGate = gate as Partial<RichMergeReadinessGate>;
+  const warningCount =
+    typeof richGate.warningCount === 'number'
+      ? richGate.warningCount
+      : gate.checks.filter((c) => !c.blocking && !c.passed).length;
+  const needsCaution =
+    gate.ready && (richGate.recommendation === 'review-carefully' || warningCount > 0);
+
   return (
     <div
       className={`rounded-xl transition-colors ${
-        gate.ready ? 'bg-emerald-500/[0.08]' : 'bg-rose-500/[0.08]'
+        !gate.ready
+          ? 'bg-rose-500/[0.08]'
+          : needsCaution
+            ? 'bg-amber-500/[0.08]'
+            : 'bg-emerald-500/[0.08]'
       } ${compact ? 'p-2.5' : 'p-3'}`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          {gate.ready ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-              <ShieldCheck className="h-3.5 w-3.5" />
-              Sẵn sàng Merge ✓
-            </span>
-          ) : (
+          {!gate.ready ? (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
               <ShieldAlert className="h-3.5 w-3.5" />
               Chưa nên Merge · {gate.blockingFailed} chốt chặn
             </span>
+          ) : needsCaution ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+              <AlertTriangle className="h-3.5 w-3.5" />
+              Cần Review Kỹ{warningCount > 0 ? ` · ${warningCount} cảnh báo` : ''}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              Sẵn sàng Merge ✓
+            </span>
           )}
           <span className="text-[11px] text-[var(--text-muted)]">
-            {gate.ready
-              ? 'Không còn chốt chặn nghiêm trọng — có thể Approve hoặc Comment nhẹ.'
-              : 'Khuyên dùng Request Changes cho tới khi xử lý hết chốt chặn.'}
+            {!gate.ready
+              ? 'Khuyên dùng Request Changes cho tới khi xử lý hết chốt chặn.'
+              : needsCaution
+                ? 'Không có chốt chặn cứng nhưng vẫn còn cảnh báo/lỗi High — nên xem kỹ trước khi Approve.'
+                : 'Không còn chốt chặn nghiêm trọng — có thể Approve hoặc Comment nhẹ.'}
           </span>
         </div>
       </div>

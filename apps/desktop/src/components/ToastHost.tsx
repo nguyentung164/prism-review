@@ -1,5 +1,27 @@
 import React from 'react';
-import { AlertCircle, CheckCircle2, Info, RotateCcw, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  ExternalLink,
+  Info,
+  RotateCcw,
+  X
+} from 'lucide-react';
+
+function renderToastActionIcon(label: string): React.ReactNode {
+  if (/hoàn tác|undo/i.test(label)) {
+    return <RotateCcw className="h-3 w-3" />;
+  }
+  if (/releases|github|external|liên kết|link/i.test(label)) {
+    return <ExternalLink className="h-3 w-3" />;
+  }
+  if (/cập nhật|áp dụng|xác nhận|chốt|đồng ý/i.test(label)) {
+    return <Check className="h-3 w-3" />;
+  }
+  return <ArrowUpRight className="h-3 w-3" />;
+}
 
 export interface ToastAction {
   label: string;
@@ -62,7 +84,7 @@ export const ToastHost: React.FC<ToastHostProps> = React.memo(({ toasts, onDismi
                   }}
                   className="inline-flex items-center gap-1 rounded-md bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
                 >
-                  <RotateCcw className="h-3 w-3" />
+                  {renderToastActionIcon(toast.action.label)}
                   {toast.action.label}
                 </button>
               </div>

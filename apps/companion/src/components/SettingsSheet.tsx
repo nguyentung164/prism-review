@@ -145,6 +145,14 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     }
   }, [client]);
 
+  // Immediately clear host-scoped diagnostics & AI budget when switching active host
+  useEffect(() => {
+    setPingMs(null);
+    setPingError(false);
+    setBudget(null);
+    setBudgetError(null);
+  }, [profile.id]);
+
   // Refresh diagnostics & AI budget whenever sheet opens or active host changes
   useEffect(() => {
     if (!isOpen || !client) return;
@@ -176,6 +184,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
       })
       .catch((err) => {
         if (active) {
+          setBudget(null);
           setBudgetError(err instanceof Error ? err.message : 'Không thể tải ngân sách AI.');
         }
       })
@@ -607,6 +616,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
           <div className="space-y-2">
             {profiles.map((host) => {
               const isActive = host.id === profile.id;
+              const isRevoked = Boolean(host.revoked);
               return (
                 <motion.button
                   key={host.id}
@@ -615,6 +625,11 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                   transition={SPRING_SNAPPY}
                   onClick={() => {
                     triggerHaptic('selection');
+                    if (isRevoked) {
+                      onClose();
+                      onOpenPairing();
+                      return;
+                    }
                     if (!isActive) {
                       onSelectProfile(host);
                     }
@@ -623,23 +638,31 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                   className={`flex w-full items-center justify-between gap-3 rounded-xl p-3 text-left transition-colors ${
                     isActive
                       ? 'bg-violet-500/14'
-                      : 'bg-[var(--bg-surface-2)]/65 hover:bg-[var(--bg-surface-2)]'
+                      : isRevoked
+                        ? 'bg-rose-500/10 hover:bg-rose-500/15'
+                        : 'bg-[var(--bg-surface-2)]/65 hover:bg-[var(--bg-surface-2)]'
                   }`}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate text-xs font-bold text-[var(--text-primary)]">
                         {host.hostName}
                       </span>
-                      <span
-                        className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
-                          host.permissionMode === 'full'
-                            ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-[var(--bg-surface)] text-[var(--text-muted)]'
-                        }`}
-                      >
-                        {host.permissionMode === 'full' ? 'Full' : 'Triage'}
-                      </span>
+                      {isRevoked ? (
+                        <span className="shrink-0 rounded-md bg-rose-500/18 px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 dark:text-rose-300">
+                          Đã bị thu hồi
+                        </span>
+                      ) : (
+                        <span
+                          className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                            host.permissionMode === 'full'
+                              ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                          }`}
+                        >
+                          {host.permissionMode === 'full' ? 'Full' : 'Triage'}
+                        </span>
+                      )}
                     </div>
                     <div className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--text-muted)]">
                       {host.hostUrl}
@@ -655,6 +678,10 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                     >
                       <Check className="h-3.5 w-3.5" />
                     </motion.span>
+                  ) : isRevoked ? (
+                    <span className="shrink-0 text-[11px] font-semibold text-rose-600 dark:text-rose-300">
+                      Ghép lại
+                    </span>
                   ) : (
                     <span className="shrink-0 text-[11px] font-semibold text-violet-600 dark:text-violet-300">
                       Chuyển

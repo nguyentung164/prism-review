@@ -1,12 +1,13 @@
-import type {
-  AiSlopRadarReport,
-  AngularUnit,
-  BlastRadiusCaller,
-  Finding,
-  PrWalkthroughBundle,
-  PrWalkthroughChapter,
-  ReviewRun,
-  RiskTier,
+import {
+  evaluateMergeReadiness,
+  type AiSlopRadarReport,
+  type AngularUnit,
+  type BlastRadiusCaller,
+  type Finding,
+  type PrWalkthroughBundle,
+  type PrWalkthroughChapter,
+  type ReviewRun,
+  type RiskTier,
 } from '@prism/shared';
 import { analyzeAiSlopRadar } from './ai-slop-radar.js';
 
@@ -62,12 +63,233 @@ function fileBasename(filePath: string): string {
   return idx >= 0 ? norm.slice(idx + 1) : norm;
 }
 
+const ARROW_CHAIN_RE =
+  /([A-Za-z0-9_@./\\-]+\.[A-Za-z0-9]+(?:\s*(?:->|→)\s*[A-Za-z0-9_@./\\-]+\.[A-Za-z0-9]+)+)/g;
+const BACKTICK_ARROW_CHAIN_RE = /`([^`\n]*(?:->|→)[^`\n]*)`/g;
+const CODE_EXT_STRIP_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
+
+function canonicalizeCycleKey(nodes: string[]): string | null {
+  if (nodes.length < 2) return null;
+  let minIdx = 0;
+  for (let i = 1; i < nodes.length; i++) {
+    if (nodes[i] < nodes[minIdx]) {
+      minIdx = i;
+    }
+  }
+  return [...nodes.slice(minIdx), ...nodes.slice(0, minIdx)].join('->');
+}
+
+function extractCanonicalCycleKeyFromFinding(finding: Finding): string | null {
+  const sources = [finding.message, finding.title, finding.codeSnippet ?? ''];
+  const tryChain = (rawChain: string): string | null => {
+    const parts = rawChain
+      .split(/\s*(?:->|→)\s*/)
+      .map((p) => {
+        const clean = normalizePath(p.replace(/^['"`]+|['"`.,;:)]+$/g, '')).toLowerCase();
+        const base = fileBasename(clean) || clean;
+        return base.replace(CODE_EXT_STRIP_RE, '');
+      })
+      .filter(Boolean);
+    if (parts.length < 2) return null;
+    if (parts.length >= 3 && parts[0] === parts[parts.length - 1]) {
+      parts.pop();
+    }
+    const deduped: string[] = [];
+    for (const tok of parts) {
+      if (deduped[deduped.length - 1] !== tok) deduped.push(tok);
+    }
+    return canonicalizeCycleKey(deduped);
+  };
+
+  for (const text of sources) {
+    if (!text) continue;
+    BACKTICK_ARROW_CHAIN_RE.lastIndex = 0;
+    let bm: RegExpExecArray | null;
+    while ((bm = BACKTICK_ARROW_CHAIN_RE.exec(text)) !== null) {
+      const key = tryChain(bm[1]);
+      if (key) return key;
+    }
+    ARROW_CHAIN_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ARROW_CHAIN_RE.exec(text)) !== null) {
+      const key = tryChain(m[1]);
+      if (key) return key;
+    }
+  }
+  return null;
+}
+
+function dedupeCircularFindingsByCycle(findings: Finding[]): Finding[] {
+  const seenKeys = new Set<string>();
+  const unique: Finding[] = [];
+  for (const f of findings) {
+    const key = extractCanonicalCycleKeyFromFinding(f) ?? `finding:${f.id}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    unique.push(f);
+  }
+  return unique;
+}
+
+/**
+ * Counts distinct circular cycles in an ArchitectureGraph without conflating raw circular edges
+ * (e.g. a single 3-node cycle A->B->C->A has 3 edges but only 1 distinct cycle — K5-P2-14).
+ */
+function countDistinctCircularCyclesFromGraph(
+  graph: ReviewRun['architectureGraph'],
+): number {
+  if (!graph) return 0;
+  const statsExt = graph.stats as NonNullable<ReviewRun['architectureGraph']>['stats'] & {
+    circularCycleCount?: number;
+  };
+  if (typeof statsExt.circularCycleCount === 'number' && Number.isFinite(statsExt.circularCycleCount)) {
+    return Math.max(0, Math.floor(statsExt.circularCycleCount));
+  }
+
+  const circularEdges = (graph.edges ?? []).filter((e) => e.kind === 'circular');
+  if (circularEdges.length === 0) {
+    return statsExt.circularEdgeCount > 0 ? 1 : 0;
+  }
+
+  // Build directed adjacency and compute distinct elementary cycles via Tarjan SCC
+  const adj = new Map<string, Set<string>>();
+  const nodesSet = new Set<string>();
+  const addDir = (u: string, v: string): void => {
+    if (u === v) return;
+    nodesSet.add(u);
+    nodesSet.add(v);
+    let s = adj.get(u);
+    if (!s) {
+      s = new Set<string>();
+      adj.set(u, s);
+    }
+    s.add(v);
+  };
+
+  for (const e of circularEdges) {
+    addDir(e.source, e.target);
+    if (e.bidirectional) {
+      addDir(e.target, e.source);
+    }
+  }
+
+  const nodeIds = Array.from(nodesSet).sort();
+  let idxCounter = 0;
+  const indices = new Map<string, number>();
+  const lowlink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const sccs: string[][] = [];
+
+  const strongConnect = (v: string): void => {
+    indices.set(v, idxCounter);
+    lowlink.set(v, idxCounter);
+    idxCounter++;
+    stack.push(v);
+    onStack.add(v);
+    for (const w of Array.from(adj.get(v) ?? []).sort()) {
+      if (!indices.has(w)) {
+        strongConnect(w);
+        lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
+      } else if (onStack.has(w)) {
+        lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
+      }
+    }
+    if (lowlink.get(v) === indices.get(v)) {
+      const scc: string[] = [];
+      let w: string;
+      do {
+        w = stack.pop()!;
+        onStack.delete(w);
+        scc.push(w);
+      } while (w !== v);
+      if (scc.length >= 2) sccs.push(scc.sort());
+    }
+  };
+
+  for (const id of nodeIds) {
+    if (!indices.has(id)) strongConnect(id);
+  }
+
+  const distinctCycles = new Set<string>();
+  for (const scc of sccs) {
+    const sccSet = new Set(scc);
+    let foundInScc = 0;
+    for (let startIdx = 0; startIdx < scc.length && distinctCycles.size < 32; startIdx++) {
+      const start = scc[startIdx];
+      const allowed = new Set(scc.slice(startIdx));
+      const pathStack = [start];
+      const visited = new Set([start]);
+      let steps = 0;
+      const dfs = (curr: string): void => {
+        if (distinctCycles.size >= 32 || steps >= 300) return;
+        steps++;
+        for (const next of Array.from(adj.get(curr) ?? []).sort()) {
+          if (!sccSet.has(next) || !allowed.has(next)) continue;
+          if (next === start && pathStack.length >= 2) {
+            const key = canonicalizeCycleKey(pathStack);
+            if (key) {
+              distinctCycles.add(key);
+              foundInScc++;
+            }
+          } else if (!visited.has(next) && pathStack.length < 8) {
+            visited.add(next);
+            pathStack.push(next);
+            dfs(next);
+            pathStack.pop();
+            visited.delete(next);
+          }
+        }
+      };
+      dfs(start);
+    }
+    if (foundInScc === 0) {
+      const fallback = canonicalizeCycleKey(scc);
+      if (fallback) distinctCycles.add(fallback);
+    }
+  }
+
+  if (distinctCycles.size > 0) {
+    return distinctCycles.size;
+  }
+
+  // Fallback for open circular edge chains (e.g. external/omitted partner node): count connected components
+  const undirected = new Map<string, Set<string>>();
+  for (const e of circularEdges) {
+    if (!undirected.has(e.source)) undirected.set(e.source, new Set());
+    if (!undirected.has(e.target)) undirected.set(e.target, new Set());
+    undirected.get(e.source)!.add(e.target);
+    undirected.get(e.target)!.add(e.source);
+  }
+  const seenComp = new Set<string>();
+  let components = 0;
+  for (const id of undirected.keys()) {
+    if (seenComp.has(id)) continue;
+    components++;
+    const queue = [id];
+    seenComp.add(id);
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const nxt of undirected.get(cur) ?? []) {
+        if (!seenComp.has(nxt)) {
+          seenComp.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+  }
+  return Math.max(1, components);
+}
+
 interface DetectedRouteInfo {
   routePath: string;
   filePath: string;
   unitId: string;
   source: 'route-file' | 'feature-ui' | 'api-call';
 }
+
+const SPEC_OR_TEST_FILE_RE = /\.(?:spec|test|e2e-spec|e2e\.spec)\.[cm]?[jt]sx?$/i;
+const TEST_DIR_RE = /(?:^|\/)(?:__tests__|tests|e2e)\//i;
 
 function extractAffectedRoutes(run: ReviewRun, activeUnits: AngularUnit[]): DetectedRouteInfo[] {
   const routes = new Map<string, DetectedRouteInfo>();
@@ -76,6 +298,11 @@ function extractAffectedRoutes(run: ReviewRun, activeUnits: AngularUnit[]): Dete
     for (const file of unit.files) {
       if (file.isNoise) continue;
       const norm = normalizePath(file.path);
+
+      // Never fabricate UI/app routes from test/spec files
+      if (file.role === 'spec' || SPEC_OR_TEST_FILE_RE.test(norm) || TEST_DIR_RE.test(norm)) {
+        continue;
+      }
 
       // 1. Parse explicit path: '...' literals in route/routing files
       if (file.role === 'route' || /(?:routes?|routing)\.[cm]?[jt]sx?$/i.test(norm)) {
@@ -122,9 +349,10 @@ function extractAffectedRoutes(run: ReviewRun, activeUnits: AngularUnit[]): Dete
       );
       if (
         featureMatch &&
-        (unit.kind === 'component-triplet' ||
-          file.role === 'component-ts' ||
-          file.role === 'component-html')
+        (file.role === 'component-ts' ||
+          file.role === 'component-html' ||
+          file.role === 'component-scss' ||
+          /\.(?:component|page|view)\.(?:[jt]sx?|html)$/i.test(norm))
       ) {
         const routePath = `/${featureMatch[1].toLowerCase()}`;
         if (!routes.has(routePath)) {
@@ -910,7 +1138,7 @@ export function buildPrWalkthrough(
   const highFindings = activeFindings.filter((f) => f.severity === 'high');
   const resolvedFindingsCount = activeFindings.filter((f) => f.decision === 'accepted').length;
 
-  // External blast radius callers (deduped by filePath:line)
+  // External blast radius callers (deduped by filePath:line for highlights, by unique file for counts)
   const externalCallersMap = new Map<
     string,
     { caller: BlastRadiusCaller; unitId: string; unitName: string }
@@ -931,24 +1159,53 @@ export function buildPrWalkthrough(
       a.caller.filePath.localeCompare(b.caller.filePath),
   );
   const brokenExternalCallers = externalCallers.filter((c) => c.caller.compilerBroken);
+  const uniqueExternalFiles = new Set(
+    externalCallers.map((c) => normalizePath(c.caller.filePath).toLowerCase()),
+  );
+  const uniqueBrokenExternalFiles = new Set(
+    brokenExternalCallers.map((c) => normalizePath(c.caller.filePath).toLowerCase()),
+  );
+  const graphStats = run.architectureGraph?.stats as
+    | (NonNullable<ReviewRun['architectureGraph']>['stats'] & {
+        circularCycleCount?: number;
+        totalExternalImpactCount?: number;
+      })
+    | undefined;
   const externalBlastCount = Math.max(
-    externalCallers.length,
-    run.architectureGraph?.stats.externalImpactCount ?? 0,
+    uniqueExternalFiles.size,
+    graphStats?.totalExternalImpactCount ?? graphStats?.externalImpactCount ?? 0,
   );
   const brokenExternalCount = Math.max(
-    brokenExternalCallers.length,
+    uniqueBrokenExternalFiles.size,
     run.compilerCheck?.brokenExternalCallers ?? 0,
   );
 
   // Circular dependencies & cross-feature coupling
+  // Count DISTINCT circular cycles (never raw circular edges or per-file duplicate findings)
+  // and exclude dismissed / false-positive findings (K5-P2-14).
+  const allCircularFindings = (run.findings ?? []).filter(
+    (f) => !f.shadow && f.ruleId === 'hygiene-circular-dependency',
+  );
   const circularFindings = activeFindings.filter(
     (f) => f.ruleId === 'hygiene-circular-dependency',
   );
-  const circularCount = Math.max(
-    circularFindings.length,
-    run.architectureGraph?.stats.circularEdgeCount ?? 0,
+  const distinctCircularFindings = dedupeCircularFindingsByCycle(circularFindings);
+  const graphCircularCycles = countDistinctCircularCyclesFromGraph(run.architectureGraph);
+  const circularCount =
+    allCircularFindings.length > 0
+      ? distinctCircularFindings.length
+      : graphCircularCycles;
+
+  const isCrossFeatureRuleId = (ruleId: string): boolean =>
+    ruleId === 'arch-cross-feature-import' || ruleId === 'struct-cross-feature-import';
+  const allCrossFeatureFindings = (run.findings ?? []).filter(
+    (f) => !f.shadow && isCrossFeatureRuleId(f.ruleId),
   );
-  const crossFeatureCount = run.architectureGraph?.stats.crossFeatureEdgeCount ?? 0;
+  const activeCrossFeatureFindings = activeFindings.filter((f) => isCrossFeatureRuleId(f.ruleId));
+  const crossFeatureCount =
+    allCrossFeatureFindings.length > activeCrossFeatureFindings.length
+      ? activeCrossFeatureFindings.length
+      : (run.architectureGraph?.stats.crossFeatureEdgeCount ?? activeCrossFeatureFindings.length);
 
   // Full-Stack FE <-> BE Bridges
   const fullstack = run.fullstackReport;
@@ -958,27 +1215,53 @@ export function buildPrWalkthrough(
     fullstack?.bridges.some((b) => b.status !== 'matched' && b.severity === 'critical'),
   );
 
-  // Merge Recommendation
+  // Single Source of Truth Merge Recommendation (Q-03):
+  // Always derived directly from shared `evaluateMergeReadiness` so Walkthrough NEVER contradicts
+  // MergeReadinessStrip or PrBriefingModal!
+  const mergeGate = evaluateMergeReadiness(
+    run.slopRadar === slopRadar ? run : { ...run, slopRadar },
+  );
   const mergeRecommendation: PrWalkthroughBundle['mergeRecommendation'] =
-    criticalFindings.length > 0 ||
-    brokenExternalCount > 0 ||
-    slopRadar.verdict === 'high-ai-slop' ||
-    hasCriticalContractDrift
-      ? 'block'
-      : highFindings.length > 0 ||
-          externalBlastCount > 0 ||
-          circularCount > 0 ||
-          slopRadar.verdict === 'mixed-ai' ||
-          contractDriftCount > 0 ||
-          healthScore < 75
-        ? 'review-carefully'
-        : 'ready';
+    mergeGate.recommendation;
 
-  // Top Feature Clusters
-  const unitById = new Map(activeUnits.map((u) => [u.id, u]));
+  // Top Feature Clusters — exclude `riskTier === 'noise'` units so cluster unit sum <= logicalUnits!
+  const activeFindingCountByUnit = new Map<string, number>();
+  for (const f of activeFindings) {
+    if (f.unitId) {
+      activeFindingCountByUnit.set(f.unitId, (activeFindingCountByUnit.get(f.unitId) ?? 0) + 1);
+    }
+  }
+  const nonNoiseUnitById = new Map(
+    reviewableUnits.filter((u) => u.riskTier !== 'noise').map((u) => [u.id, u]),
+  );
   const topClusters =
     run.clusters.length > 0
-      ? [...run.clusters]
+      ? run.clusters
+          .map((c) => {
+            const clusterUnits = c.unitIds
+              .map((id) => nonNoiseUnitById.get(id))
+              .filter((u): u is AngularUnit => Boolean(u));
+            if (clusterUnits.length === 0) return null;
+            const sortedUnits = [...clusterUnits].sort(
+              (a, b) => RISK_ORDER[a.riskTier] - RISK_ORDER[b.riskTier] || b.riskScore - a.riskScore,
+            );
+            const topUnit = sortedUnits[0];
+            return {
+              name: c.name,
+              unitCount: clusterUnits.length,
+              fileCount: clusterUnits.reduce((sum, u) => sum + u.files.length, 0),
+              additions: clusterUnits.reduce((sum, u) => sum + u.totalAdditions, 0),
+              deletions: clusterUnits.reduce((sum, u) => sum + u.totalDeletions, 0),
+              maxRiskTier: topUnit.riskTier,
+              findingCount: clusterUnits.reduce(
+                (sum, u) => sum + (activeFindingCountByUnit.get(u.id) ?? 0),
+                0,
+              ),
+              topUnitId: topUnit.id,
+              topFilePath: topUnit.files[0]?.path,
+            };
+          })
+          .filter((c): c is NonNullable<typeof c> => c !== null)
           .sort(
             (a, b) =>
               RISK_ORDER[a.maxRiskTier] - RISK_ORDER[b.maxRiskTier] ||
@@ -986,24 +1269,8 @@ export function buildPrWalkthrough(
               b.fileCount - a.fileCount,
           )
           .slice(0, 4)
-          .map((c) => {
-            const topUnit = c.unitIds
-              .map((id) => unitById.get(id))
-              .filter((u): u is AngularUnit => Boolean(u))
-              .sort((a, b) => RISK_ORDER[a.riskTier] - RISK_ORDER[b.riskTier] || b.riskScore - a.riskScore)[0];
-            return {
-              name: c.name,
-              unitCount: c.unitIds.length,
-              fileCount: c.fileCount,
-              additions: c.additions,
-              deletions: c.deletions,
-              maxRiskTier: c.maxRiskTier,
-              findingCount: c.findingCount,
-              topUnitId: topUnit?.id,
-              topFilePath: topUnit?.files[0]?.path,
-            };
-          })
-      : activeUnits
+      : reviewableUnits
+          .filter((u) => u.riskTier !== 'noise')
           .slice()
           .sort((a, b) => RISK_ORDER[a.riskTier] - RISK_ORDER[b.riskTier] || b.riskScore - a.riskScore)
           .slice(0, 4)
@@ -1014,7 +1281,7 @@ export function buildPrWalkthrough(
             additions: u.totalAdditions,
             deletions: u.totalDeletions,
             maxRiskTier: u.riskTier,
-            findingCount: u.findingCounts.total,
+            findingCount: activeFindingCountByUnit.get(u.id) ?? 0,
             topUnitId: u.id,
             topFilePath: u.files[0]?.path,
           }));
@@ -1098,7 +1365,7 @@ export function buildPrWalkthrough(
         : 'BLAST RADIUS',
     });
   }
-  for (const cf of circularFindings.slice(0, 2)) {
+  for (const cf of distinctCircularFindings.slice(0, 2)) {
     archHighlights.push({
       title: cf.title || 'Phát hiện vòng lặp phụ thuộc (Circular Dependency)',
       detail: cf.message,
@@ -1129,7 +1396,13 @@ export function buildPrWalkthrough(
 
   const focusNodeIds = run.architectureGraph
     ? run.architectureGraph.nodes
-        .filter((n) => n.hasBlastRadius || n.hasCircular || n.hasCrossFeature || n.compilerErrorCount > 0)
+        .filter(
+          (n) =>
+            n.hasBlastRadius ||
+            (circularCount > 0 && n.hasCircular) ||
+            (crossFeatureCount > 0 && n.hasCrossFeature) ||
+            n.compilerErrorCount > 0,
+        )
         .slice(0, 8)
         .map((n) => n.id)
     : undefined;
@@ -1400,7 +1673,7 @@ export function buildPrWalkthrough(
     const firstDel = slopRadar.signals.find((s) => s.kind === 'deleted-test-assertion');
     addQa(
       `Xác minh lý do xóa assertion hoặc thêm .skip() trong ${slopRadar.stats.deletedTests} vị trí test`,
-      'must',
+      mergeRecommendation === 'ready' ? 'should' : 'must',
       firstDel ? { filePath: firstDel.filePath } : undefined,
     );
   }
@@ -1409,7 +1682,7 @@ export function buildPrWalkthrough(
     const firstCatch = slopRadar.signals.find((s) => s.kind === 'silent-catch-swallow');
     addQa(
       `Bổ sung xử lý lỗi / logging cho ${slopRadar.stats.silentCatches} khối catch{} đang nuốt lỗi âm thầm`,
-      'must',
+      mergeRecommendation === 'ready' ? 'should' : 'must',
       firstCatch ? { filePath: firstCatch.filePath } : undefined,
     );
   }
@@ -1438,11 +1711,27 @@ export function buildPrWalkthrough(
     });
   }
 
-  if ((run.duplicates?.length ?? 0) > 0) {
+  const dismissedDupKeys = new Set<string>();
+  const activeDupKeys = new Set<string>();
+  for (const f of run.findings ?? []) {
+    if (!f.duplicateMatch) continue;
+    const key = `${normalizePath(f.duplicateMatch.newFilePath)}::${f.duplicateMatch.newSymbol}`;
+    if (f.shadow || f.decision === 'dismissed' || f.decision === 'false-positive') {
+      dismissedDupKeys.add(key);
+    } else {
+      activeDupKeys.add(key);
+    }
+  }
+  const activeDuplicates = (run.duplicates ?? []).filter((d) => {
+    const key = `${normalizePath(d.newFilePath)}::${d.newSymbol}`;
+    return !(dismissedDupKeys.has(key) && !activeDupKeys.has(key));
+  });
+
+  if (activeDuplicates.length > 0) {
     addQa(
-      `Kiểm tra ${run.duplicates.length} tài sản trùng Repo DNA để tái sử dụng thay vì tạo trùng`,
+      `Kiểm tra ${activeDuplicates.length} tài sản trùng Repo DNA để tái sử dụng thay vì tạo trùng`,
       'should',
-      { filePath: run.duplicates[0].newFilePath },
+      { filePath: activeDuplicates[0].newFilePath },
     );
   }
 

@@ -32,6 +32,7 @@ interface PairingViewProps {
   initialHostUrl?: string;
   initialNonce?: string;
   initialCode?: string;
+  onConsumeInitialQr?: () => void;
   onPaired: (profile: CompanionHostProfile) => void;
   onSelectProfile: (profile: CompanionHostProfile) => void;
   onRemoveProfile: (id: string) => void;
@@ -42,6 +43,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
   initialHostUrl = '',
   initialNonce = '',
   initialCode = '',
+  onConsumeInitialQr,
   onPaired,
   onSelectProfile,
   onRemoveProfile
@@ -105,23 +107,41 @@ export const PairingView: React.FC<PairingViewProps> = ({
     if (autoPairedRef.current) return;
     if (initialHostUrl && initialCode) {
       autoPairedRef.current = true;
+      onConsumeInitialQr?.();
       void submitPair({ hostUrl: initialHostUrl, nonce: initialNonce, code: initialCode });
     }
-  }, [initialHostUrl, initialNonce, initialCode]);
+  }, [initialHostUrl, initialNonce, initialCode, onConsumeInitialQr]);
 
   // Universal Camera QR Scanner (works on iOS WKWebView, iOS Safari, iPadOS & Android via jsQR canvas decoding)
   useEffect(() => {
     if (!scannerOpen) return;
     let stream: MediaStream | null = null;
     let timerId = 0;
+    let readyTimeoutId = 0;
     let active = true;
+    let receivedFrame = false;
+
+    const NO_CAMERA_MSG = 'Không phát hiện camera khả dụng — hãy nhập mã PIN 6 số bên dưới.';
+
+    const stopMedia = () => {
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
+      if (readyTimeoutId) {
+        window.clearTimeout(readyTimeoutId);
+        readyTimeoutId = 0;
+      }
+      if (stream) {
+        for (const t of stream.getTracks()) t.stop();
+        stream = null;
+      }
+    };
 
     const startCamera = async () => {
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
-          setScannerMsg(
-            'Không thể truy cập Camera trong môi trường này — hãy cấp quyền Camera trong Cài đặt hoặc nhập địa chỉ + mã PIN 6 số bên dưới.'
-          );
+          setScannerMsg(NO_CAMERA_MSG);
           return;
         }
         stream = await navigator.mediaDevices.getUserMedia({
@@ -133,9 +153,17 @@ export const PairingView: React.FC<PairingViewProps> = ({
           audio: false
         });
         if (!active) {
-          for (const t of stream.getTracks()) t.stop();
+          stopMedia();
           return;
         }
+
+        const videoTracks = stream.getVideoTracks();
+        if (videoTracks.length === 0 || videoTracks.every((t) => t.readyState === 'ended')) {
+          stopMedia();
+          setScannerMsg(NO_CAMERA_MSG);
+          return;
+        }
+
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
@@ -144,14 +172,31 @@ export const PairingView: React.FC<PairingViewProps> = ({
         const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) {
+          stopMedia();
           setScannerMsg('Không khởi tạo được bộ giải mã khung hình QR — hãy nhập mã PIN 6 số bên dưới.');
           return;
         }
+
+        // Detect iOS Simulator / headless / virtual camera with black non-ready video track
+        readyTimeoutId = window.setTimeout(() => {
+          if (!active || receivedFrame) return;
+          const video = videoRef.current;
+          if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+            active = false;
+            stopMedia();
+            setScannerMsg(NO_CAMERA_MSG);
+          }
+        }, 3000);
 
         const scanFrame = () => {
           if (!active) return;
           const video = videoRef.current;
           if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+            receivedFrame = true;
+            if (readyTimeoutId) {
+              window.clearTimeout(readyTimeoutId);
+              readyTimeoutId = 0;
+            }
             try {
               const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
               const w = Math.max(1, Math.round(video.videoWidth * scale));
@@ -167,6 +212,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
                 const parsed = parsePairingInput(decoded.data);
                 if (parsed) {
                   active = false;
+                  stopMedia();
                   try {
                     if (typeof navigator.vibrate === 'function') navigator.vibrate(15);
                   } catch {
@@ -189,11 +235,17 @@ export const PairingView: React.FC<PairingViewProps> = ({
 
         timerId = window.setTimeout(scanFrame, 180);
       } catch (err) {
-        setScannerMsg(
-          err instanceof Error
-            ? `Không mở được camera: ${err.message}`
-            : 'Không mở được camera. Hãy nhập địa chỉ + PIN 6 số bên dưới.'
-        );
+        stopMedia();
+        const errName = err instanceof DOMException ? err.name : '';
+        if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+          setScannerMsg(NO_CAMERA_MSG);
+        } else {
+          setScannerMsg(
+            err instanceof Error
+              ? `Không mở được camera: ${err.message}`
+              : NO_CAMERA_MSG
+          );
+        }
       }
     };
 
@@ -201,10 +253,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
 
     return () => {
       active = false;
-      if (timerId) window.clearTimeout(timerId);
-      if (stream) {
-        for (const t of stream.getTracks()) t.stop();
-      }
+      stopMedia();
     };
   }, [scannerOpen]);
 
@@ -248,46 +297,75 @@ export const PairingView: React.FC<PairingViewProps> = ({
                 Máy chủ đã ghép đôi
               </div>
               <AnimatePresence initial={false}>
-                {profiles.map((p) => (
-                  <motion.div
-                    key={p.id}
-                    layout
-                    initial={{ opacity: 0, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, x: -24, height: 0 }}
-                    transition={SPRING_GENTLE}
-                    className="flex items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface-2)]/70 p-2.5"
-                  >
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.985 }}
-                      onClick={() => onSelectProfile(p)}
-                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                {profiles.map((p) => {
+                  const isRevoked = Boolean(p.revoked);
+                  return (
+                    <motion.div
+                      key={p.id}
+                      layout
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, x: -24, height: 0 }}
+                      transition={SPRING_GENTLE}
+                      className={`flex items-center justify-between gap-2 rounded-xl p-2.5 ${
+                        isRevoked ? 'bg-rose-500/10' : 'bg-[var(--bg-surface-2)]/70'
+                      }`}
                     >
-                      <Laptop className="h-4 w-4 shrink-0 text-violet-400" />
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                          {p.hostName}
+                      <motion.button
+                        type="button"
+                        whileTap={{ scale: 0.985 }}
+                        onClick={() => {
+                          if (isRevoked) {
+                            triggerHaptic('warning');
+                            setHostUrl(p.hostUrl);
+                            setNonce('');
+                            setCode('');
+                            setError(
+                              `Phiên của ${p.hostName} đã bị thu hồi — hãy nhập mã PIN 6 số mới hoặc quét lại mã QR trên Desktop.`
+                            );
+                            setErrorSeq((s) => s + 1);
+                            return;
+                          }
+                          onSelectProfile(p);
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                      >
+                        <Laptop
+                          className={`h-4 w-4 shrink-0 ${
+                            isRevoked ? 'text-rose-400' : 'text-violet-400'
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                              {p.hostName}
+                            </span>
+                            {isRevoked && (
+                              <span className="shrink-0 rounded-md bg-rose-500/18 px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 dark:text-rose-300">
+                                Đã bị thu hồi — cần ghép đôi lại
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                            {p.hostUrl}
+                          </div>
                         </div>
-                        <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                          {p.hostUrl}
-                        </div>
-                      </div>
-                    </motion.button>
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.88 }}
-                      onClick={() => {
-                        triggerHaptic('light');
-                        onRemoveProfile(p.id);
-                      }}
-                      aria-label="Xóa máy chủ"
-                      className="rounded-lg p-2 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </motion.button>
-                  </motion.div>
-                ))}
+                      </motion.button>
+                      <motion.button
+                        type="button"
+                        whileTap={{ scale: 0.88 }}
+                        onClick={() => {
+                          triggerHaptic('light');
+                          onRemoveProfile(p.id);
+                        }}
+                        aria-label="Xóa máy chủ"
+                        className="rounded-lg p-2 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </motion.button>
+                    </motion.div>
+                  );
+                })}
               </AnimatePresence>
             </motion.div>
           )}
@@ -327,25 +405,36 @@ export const PairingView: React.FC<PairingViewProps> = ({
               >
                 <div className="relative overflow-hidden rounded-2xl bg-black">
                   <video ref={videoRef} playsInline muted className="h-60 w-full object-cover" />
-                  {/* Subtle centered QR viewfinder frame + live laser sweep */}
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 flex items-center justify-center"
-                  >
-                    <div className="prism-qr-corners relative h-40 w-40">
-                      <span className="absolute left-0 top-0 h-5 w-5 rounded-tl-lg bg-transparent shadow-[-3px_-3px_0_0_rgba(139,92,246,0.95)]" />
-                      <span className="absolute right-0 top-0 h-5 w-5 rounded-tr-lg bg-transparent shadow-[3px_-3px_0_0_rgba(139,92,246,0.95)]" />
-                      <span className="absolute bottom-0 left-0 h-5 w-5 rounded-bl-lg bg-transparent shadow-[-3px_3px_0_0_rgba(34,211,238,0.95)]" />
-                      <span className="absolute bottom-0 right-0 h-5 w-5 rounded-br-lg bg-transparent shadow-[3px_3px_0_0_rgba(34,211,238,0.95)]" />
-                      {/* Animated Violet-Cyan Laser Scan Line */}
-                      <div className="prism-qr-laser absolute inset-x-2 top-0 h-0.5 rounded-full bg-gradient-to-r from-violet-400 via-cyan-300 to-violet-400 shadow-[0_0_12px_2px_rgba(34,211,238,0.65)]" />
+                  {scannerMsg ? (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/85 px-5 text-center">
+                      <Camera className="h-7 w-7 text-amber-400" />
+                      <p className="text-xs font-medium leading-relaxed text-amber-200">
+                        {scannerMsg}
+                      </p>
                     </div>
-                  </div>
-                  <div className="pointer-events-none absolute inset-x-0 bottom-2.5 flex justify-center">
-                    <span className="rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-white/90 backdrop-blur-md">
-                      Đưa mã QR trên Desktop vào khung hình…
-                    </span>
-                  </div>
+                  ) : (
+                    <>
+                      {/* Subtle centered QR viewfinder frame + live laser sweep */}
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                      >
+                        <div className="prism-qr-corners relative h-40 w-40">
+                          <span className="absolute left-0 top-0 h-5 w-5 rounded-tl-lg bg-transparent shadow-[-3px_-3px_0_0_rgba(139,92,246,0.95)]" />
+                          <span className="absolute right-0 top-0 h-5 w-5 rounded-tr-lg bg-transparent shadow-[3px_-3px_0_0_rgba(139,92,246,0.95)]" />
+                          <span className="absolute bottom-0 left-0 h-5 w-5 rounded-bl-lg bg-transparent shadow-[-3px_3px_0_0_rgba(34,211,238,0.95)]" />
+                          <span className="absolute bottom-0 right-0 h-5 w-5 rounded-br-lg bg-transparent shadow-[3px_3px_0_0_rgba(34,211,238,0.95)]" />
+                          {/* Animated Violet-Cyan Laser Scan Line */}
+                          <div className="prism-qr-laser absolute inset-x-2 top-0 h-0.5 rounded-full bg-gradient-to-r from-violet-400 via-cyan-300 to-violet-400 shadow-[0_0_12px_2px_rgba(34,211,238,0.65)]" />
+                        </div>
+                      </div>
+                      <div className="pointer-events-none absolute inset-x-0 bottom-2.5 flex justify-center">
+                        <span className="rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-white/90 backdrop-blur-md">
+                          Đưa mã QR trên Desktop vào khung hình…
+                        </span>
+                      </div>
+                    </>
+                  )}
                   <motion.button
                     type="button"
                     whileTap={{ scale: 0.9 }}
@@ -354,16 +443,11 @@ export const PairingView: React.FC<PairingViewProps> = ({
                       setScannerOpen(false);
                     }}
                     aria-label="Đóng camera"
-                    className="absolute right-2.5 top-2.5 rounded-full bg-black/65 p-1.5 text-white backdrop-blur-md"
+                    className="absolute right-2.5 top-2.5 z-10 rounded-full bg-black/65 p-1.5 text-white backdrop-blur-md"
                   >
                     <X className="h-4 w-4" />
                   </motion.button>
                 </div>
-                {scannerMsg && (
-                  <p className="text-[11px] leading-snug text-amber-600 dark:text-amber-300">
-                    {scannerMsg}
-                  </p>
-                )}
               </motion.div>
             ) : (
               <motion.button
@@ -397,9 +481,20 @@ export const PairingView: React.FC<PairingViewProps> = ({
                 <input
                   type="url"
                   value={hostUrl}
-                  onChange={(e) => setHostUrl(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const parsedQr = parsePairingInput(val);
+                    if (parsedQr) {
+                      setHostUrl(parsedQr.hostUrl);
+                      setNonce(parsedQr.nonce);
+                      setCode(parsedQr.code);
+                    } else {
+                      setHostUrl(val);
+                      setNonce('');
+                    }
+                  }}
                   placeholder="http://192.168.1.10:47892"
-                  className="h-11 w-full bg-transparent font-mono text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                  className="h-11 w-full bg-transparent font-mono text-[16px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
                 />
               </div>
             </div>
@@ -416,9 +511,12 @@ export const PairingView: React.FC<PairingViewProps> = ({
                     inputMode="numeric"
                     maxLength={8}
                     value={code}
-                    onChange={(e) => setCode(e.target.value)}
+                    onChange={(e) => {
+                      setCode(e.target.value);
+                      setNonce('');
+                    }}
                     placeholder="123456"
-                    className="h-11 w-full bg-transparent font-mono text-sm font-bold tracking-widest text-[var(--text-primary)] outline-none placeholder:font-normal placeholder:tracking-normal placeholder:text-[var(--text-muted)]"
+                    className="h-11 w-full bg-transparent font-mono text-[16px] font-bold tracking-widest text-[var(--text-primary)] outline-none placeholder:font-normal placeholder:tracking-normal placeholder:text-[var(--text-muted)]"
                   />
                 </div>
               </div>
@@ -432,7 +530,7 @@ export const PairingView: React.FC<PairingViewProps> = ({
                   value={deviceName}
                   onChange={(e) => setDeviceName(e.target.value)}
                   placeholder="iPhone của tôi"
-                  className="h-11 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 text-xs text-[var(--text-primary)] outline-none transition-shadow focus:ring-2 focus:ring-violet-500/35"
+                  className="h-11 w-full rounded-xl bg-[var(--bg-surface-2)] px-3 text-[16px] text-[var(--text-primary)] outline-none transition-shadow focus:ring-2 focus:ring-violet-500/35"
                 />
               </div>
             </div>

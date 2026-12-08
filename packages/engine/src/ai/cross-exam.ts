@@ -23,6 +23,8 @@ import { runCodexStructured } from './codex-cli.js';
 import {
   BASE_CLI_HARNESS_TOKENS_CLAUDE,
   BASE_CLI_HARNESS_TOKENS_CODEX,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
   calculateCostUsd,
   createDefaultAiBudgetSettings,
   estimateTokensFromText,
@@ -198,12 +200,14 @@ function isAiFinding(finding: Finding): boolean {
   return finding.source === 'claude-cli' || finding.source === 'codex-cli';
 }
 
-function providerDisplayName(provider: Finding['source'] | AiCliProvider): string {
+function providerDisplayName(provider: Finding['source'] | AiCliProvider | 'deterministic'): string {
   switch (provider) {
     case 'claude-cli':
       return 'Claude CLI';
     case 'codex-cli':
       return 'Codex CLI';
+    case 'deterministic':
+      return 'Kiểm chứng tĩnh';
     case 'ast-100':
       return 'AST 100%';
     case 'repo-dna':
@@ -243,7 +247,7 @@ export function selectTargetFindings(
     for (const id of request.findingIds) {
       if (seen.has(id)) continue;
       const found = byId.get(id);
-      if (found) {
+      if (found && found.shadow !== true) {
         seen.add(id);
         selected.push(found);
       }
@@ -521,11 +525,52 @@ async function gatherFindingContext(
     diskSource = 'snapshot';
   }
 
+  const targetLineText =
+    diskLines && finding.line >= 1 && finding.line <= diskLines.length
+      ? diskLines[finding.line - 1]
+      : (diffLineMap.get(finding.line) ?? '');
+  const findingTextBlob = [
+    finding.title,
+    finding.message,
+    finding.evidenceQuote ?? '',
+    finding.codeSnippet ?? '',
+    targetLineText
+  ].join(' ');
+  const isUnrelatedStyleOrBoundaryRule =
+    /^(?:struct-cross-feature-import|ng-missing-onpush|ts-console-log|ng-xss-innerhtml|ng-rxjs-subscribe-leak|hygiene-copy-paste-block|dna-duplicate-|drift-)/i.test(
+      finding.ruleId
+    );
+  const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const isCompilerCallerRelevant = (c: BlastRadiusCaller): boolean => {
+    const callerPath = normalizePosixPath(c.filePath);
+    // 1. Direct match on the same file & target line (±2 lines)
+    if (callerPath === normalizedFilePath && Math.abs(c.line - finding.line) <= 2) {
+      return true;
+    }
+    // 2. Explicit compiler error code cited in finding message
+    if (c.compilerCode && findingTextBlob.includes(c.compilerCode)) {
+      return true;
+    }
+    // 3. Symbol match on target line or finding text (skip unrelated structural/style rules)
+    if (isUnrelatedStyleOrBoundaryRule) {
+      return false;
+    }
+    const sym = (c.symbol ?? '').trim();
+    if (sym.length >= 2) {
+      const symRe = new RegExp(`\\b${escapeRe(sym)}\\b`);
+      if (symRe.test(findingTextBlob)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const compilerBrokenCallers: BlastRadiusCaller[] = [];
   const seenCaller = new Set<string>();
   const collectCallers = (callers: BlastRadiusCaller[]) => {
     for (const c of callers) {
       if (!c.compilerBroken) continue;
+      if (!isCompilerCallerRelevant(c)) continue;
       const key = `${c.filePath}:${c.line}:${c.compilerCode ?? ''}`;
       if (seenCaller.has(key)) continue;
       seenCaller.add(key);
@@ -571,37 +616,241 @@ function buildProsecutorSummary(finding: Finding): string {
   return parts.join(' — ');
 }
 
+function isHtmlFilePath(filePath: string): boolean {
+  return /\.(?:html?|svg|xml)$/i.test(filePath);
+}
+
+/**
+ * Strips comments (`// ...`, `/* ... *\/`, `<!-- ... -->`) while preserving exact newline
+ * offsets and leaving string literals intact so commented TODOs never count as executable code.
+ */
+function stripCodeCommentsPreserveLines(source: string, isHtml: boolean): string {
+  if (!source) return source;
+  const out: string[] = [];
+  const len = source.length;
+  let i = 0;
+
+  if (isHtml) {
+    while (i < len) {
+      if (
+        source[i] === '<' &&
+        source[i + 1] === '!' &&
+        source[i + 2] === '-' &&
+        source[i + 3] === '-'
+      ) {
+        const end = source.indexOf('-->', i + 4);
+        const stop = end >= 0 ? end + 3 : len;
+        for (let k = i; k < stop; k++) {
+          out.push(source[k] === '\n' ? '\n' : ' ');
+        }
+        i = stop;
+        continue;
+      }
+      out.push(source[i]);
+      i++;
+    }
+    return out.join('');
+  }
+
+  let quote: "'" | '"' | '`' | null = null;
+  while (i < len) {
+    const ch = source[i];
+    const next = i + 1 < len ? source[i + 1] : '';
+
+    if (quote !== null) {
+      out.push(ch);
+      if (ch === '\\' && i + 1 < len) {
+        out.push(source[i + 1]);
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === '\n' && quote !== '`') {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      out.push(ch);
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      while (i < len && source[i] !== '\n') {
+        out.push(' ');
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2);
+      const stop = end >= 0 ? end + 2 : len;
+      for (let k = i; k < stop; k++) {
+        out.push(source[k] === '\n' ? '\n' : ' ');
+      }
+      i = stop;
+      continue;
+    }
+
+    if (
+      ch === '<' &&
+      next === '!' &&
+      source[i + 2] === '-' &&
+      source[i + 3] === '-'
+    ) {
+      const end = source.indexOf('-->', i + 4);
+      const stop = end >= 0 ? end + 3 : len;
+      for (let k = i; k < stop; k++) {
+        out.push(source[k] === '\n' ? '\n' : ' ');
+      }
+      i = stop;
+      continue;
+    }
+
+    out.push(ch);
+    i++;
+  }
+
+  return out.join('');
+}
+
+/**
+ * Extracts actual comment bodies from a single source line while skipping string literals.
+ * Also reports whether any non-whitespace executable code precedes the comment.
+ */
+function extractLineComments(
+  lineText: string
+): Array<{ body: string; hasLeadingCode: boolean }> {
+  const comments: Array<{ body: string; hasLeadingCode: boolean }> = [];
+  const len = lineText.length;
+  let i = 0;
+  let quote: "'" | '"' | '`' | null = null;
+  let sawCode = false;
+
+  while (i < len) {
+    const ch = lineText[i];
+    const next = i + 1 < len ? lineText[i + 1] : '';
+
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      sawCode = true;
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      comments.push({
+        body: lineText.slice(i + 2).trim(),
+        hasLeadingCode: sawCode
+      });
+      break;
+    }
+
+    if (ch === '/' && next === '*') {
+      const end = lineText.indexOf('*/', i + 2);
+      const rawBody = end >= 0 ? lineText.slice(i + 2, end) : lineText.slice(i + 2);
+      comments.push({
+        body: rawBody.replace(/^\*+/, '').trim(),
+        hasLeadingCode: sawCode
+      });
+      i = end >= 0 ? end + 2 : len;
+      continue;
+    }
+
+    if (
+      ch === '<' &&
+      next === '!' &&
+      lineText[i + 2] === '-' &&
+      lineText[i + 3] === '-'
+    ) {
+      const end = lineText.indexOf('-->', i + 4);
+      const rawBody = end >= 0 ? lineText.slice(i + 4, end) : lineText.slice(i + 4);
+      comments.push({
+        body: rawBody.trim(),
+        hasLeadingCode: sawCode
+      });
+      i = end >= 0 ? end + 3 : len;
+      continue;
+    }
+
+    if (ch === '#' && !sawCode) {
+      comments.push({
+        body: lineText.slice(i + 1).trim(),
+        hasLeadingCode: false
+      });
+      break;
+    }
+
+    if (!/\s/.test(ch)) {
+      sawCode = true;
+    }
+    i++;
+  }
+
+  return comments;
+}
+
 function parseIgnoreDirectiveRules(
   lineText: string,
-  directive: 'prism-ignore-file' | 'prism-ignore-next-line' | 'prism-ignore-line'
+  directive: 'prism-ignore-file' | 'prism-ignore-next-line' | 'prism-ignore-line',
+  requireCommentOnlyLine = false
 ): ParsedIgnoreDirective {
-  const re = new RegExp(`\\b${directive}\\b([^\\r\\n]*)`, 'i');
-  const m = lineText.match(re);
-  if (!m) {
+  const comments = extractLineComments(lineText);
+  if (comments.length === 0) {
     return { matched: false, all: false, ruleIds: new Set() };
   }
 
-  const tail = (m[1] ?? '')
-    .replace(/-->.*$/, '')
-    .replace(/\*\/.*$/, '')
-    .replace(/--.*$/, '')
-    .replace(/^\s*:/, '')
-    .trim();
+  const re = new RegExp(`^${directive}(?=$|[\\s:,(\\[])([^\\r\\n]*)$`, 'i');
+  for (const comment of comments) {
+    if (requireCommentOnlyLine && comment.hasLeadingCode) continue;
+    const m = comment.body.match(re);
+    if (!m) continue;
 
-  if (!tail) {
-    return { matched: true, all: true, ruleIds: new Set() };
+    const tail = (m[1] ?? '')
+      .replace(/\s+(?:--|—)\s.*$/, '')
+      .replace(/^\s*:/, '')
+      .trim();
+
+    if (!tail) {
+      return { matched: true, all: true, ruleIds: new Set() };
+    }
+
+    // Preserve rule IDs with `/`, `.`, `:`, `@`, or wrapping `()` — NEVER drop
+    // explicit non-matching tokens into `all: true`!
+    const tokens = tail
+      .split(/[\s,]+/)
+      .map((t) => t.trim().replace(/^[(\[]+|[)\]]+$/g, ''))
+      .filter((t) => t.length > 0);
+
+    if (tokens.some((t) => t === '*' || t.toLowerCase() === 'all')) {
+      return { matched: true, all: true, ruleIds: new Set() };
+    }
+
+    if (tokens.length === 0) {
+      // Tail was non-empty (e.g. punctuation only) — do NOT treat as wildcard `all: true`.
+      return { matched: true, all: false, ruleIds: new Set() };
+    }
+
+    return { matched: true, all: false, ruleIds: new Set(tokens) };
   }
 
-  const tokens = tail
-    .split(/[\s,]+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0 && /^[a-zA-Z0-9_*-]+$/.test(t));
-
-  if (tokens.length === 0 || tokens.includes('*')) {
-    return { matched: true, all: true, ruleIds: new Set() };
-  }
-
-  return { matched: true, all: false, ruleIds: new Set(tokens) };
+  return { matched: false, all: false, ruleIds: new Set() };
 }
 
 function directiveMatchesRule(parsed: ParsedIgnoreDirective, ruleId: string): boolean {
@@ -620,34 +869,41 @@ function findPrismIgnoreDirective(
     return diffLineMap.get(ln);
   };
 
-  // 1. Top 5 lines for prism-ignore-file
+  // 1. Top 5 lines for prism-ignore-file (must be a comment-only line)
   for (let ln = 1; ln <= 5; ln++) {
     const text = getLine(ln);
     if (text && /prism-ignore-file/i.test(text)) {
-      if (directiveMatchesRule(parseIgnoreDirectiveRules(text, 'prism-ignore-file'), finding.ruleId)) {
+      if (
+        directiveMatchesRule(
+          parseIgnoreDirectiveRules(text, 'prism-ignore-file', true),
+          finding.ruleId
+        )
+      ) {
         return { directive: 'prism-ignore-file', line: ln, text: text.trim() };
       }
     }
   }
 
-  // 2. Target line for prism-ignore-line or prism-ignore-next-line
+  // 2. Target line for prism-ignore-line ONLY (never accept prism-ignore-next-line on the same line)
   const targetText = getLine(finding.line);
-  if (targetText && /prism-ignore-(?:line|next-line)/i.test(targetText)) {
+  if (targetText && /prism-ignore-line\b/i.test(targetText)) {
     if (
-      directiveMatchesRule(parseIgnoreDirectiveRules(targetText, 'prism-ignore-line'), finding.ruleId) ||
-      directiveMatchesRule(parseIgnoreDirectiveRules(targetText, 'prism-ignore-next-line'), finding.ruleId)
+      directiveMatchesRule(
+        parseIgnoreDirectiveRules(targetText, 'prism-ignore-line', false),
+        finding.ruleId
+      )
     ) {
       return { directive: 'prism-ignore-line', line: finding.line, text: targetText.trim() };
     }
   }
 
-  // 3. Preceding line (line - 1) for prism-ignore-next-line
+  // 3. Preceding line (line - 1) for prism-ignore-next-line (must be inside a comment, not a string literal)
   if (finding.line > 1) {
     const prevText = getLine(finding.line - 1);
-    if (prevText && /prism-ignore-next-line/i.test(prevText)) {
+    if (prevText && /prism-ignore-next-line\b/i.test(prevText)) {
       if (
         directiveMatchesRule(
-          parseIgnoreDirectiveRules(prevText, 'prism-ignore-next-line'),
+          parseIgnoreDirectiveRules(prevText, 'prism-ignore-next-line', true),
           finding.ruleId
         )
       ) {
@@ -663,44 +919,171 @@ function findPrismIgnoreDirective(
   return null;
 }
 
-function detectCodeMitigation(ctx: FindingEvidenceContext): string | null {
-  const { finding, diskLines, diffLineMap } = ctx;
-  const probe = `${finding.ruleId} ${finding.title} ${finding.message}`.toLowerCase();
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  const collectWindow = (before: number, after: number): string => {
+function extractMethodBody(source: string, methodName: string): string | null {
+  const re = new RegExp(
+    `\\b${escapeRegExp(methodName)}\\s*\\([^)]*\\)(?:\\s*:\\s*[\\w<>\\[\\]\\s|]+)?\\s*\\{`
+  );
+  const match = re.exec(source);
+  if (!match) return null;
+  const openIdx = match.index + match[0].length - 1;
+  let depth = 0;
+  for (let i = openIdx; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return source.slice(openIdx + 1, i);
+      }
+    }
+  }
+  return source.slice(openIdx + 1);
+}
+
+/**
+ * Extracts ONLY the target `[innerHTML]` / `bind-innerHTML` attribute expression on or spanning
+ * `targetLineNum`, never bleeding into sibling HTML elements or adjacent lines lacking `;`.
+ */
+function extractHtmlInnerHtmlBinding(
+  getStrippedLine: (ln: number) => string | undefined,
+  targetLineNum: number
+): string {
+  const line = getStrippedLine(targetLineNum) ?? '';
+  const bindingRe = /(?:\[innerHTML\]|bind-innerHTML)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  const sameLineExprs: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = bindingRe.exec(line)) !== null) {
+    sameLineExprs.push(m[1] ?? m[2] ?? '');
+  }
+  if (sameLineExprs.length > 0) {
+    return sameLineExprs.join(' ');
+  }
+
+  // Handle a single multi-line attribute like `[innerHTML]="expr\n  | safeHtml"`
+  const openAttrRe = /(?:\[innerHTML\]|bind-innerHTML)\s*=\s*(["'])/i;
+  const selfOpen = openAttrRe.exec(line);
+  if (selfOpen) {
+    const quoteChar = selfOpen[1];
+    const startAfterQuote = selfOpen.index + selfOpen[0].length;
+    const chunks = [line.slice(startAfterQuote)];
+    for (let ln = targetLineNum + 1; ln <= targetLineNum + 2; ln++) {
+      const nextLine = getStrippedLine(ln);
+      if (nextLine === undefined) break;
+      const closeIdx = nextLine.indexOf(quoteChar);
+      const tagEndIdx = nextLine.indexOf('>');
+      if (closeIdx >= 0 && (tagEndIdx < 0 || closeIdx < tagEndIdx)) {
+        chunks.push(nextLine.slice(0, closeIdx));
+        return chunks.join('\n');
+      }
+      if (tagEndIdx >= 0) break;
+      chunks.push(nextLine);
+    }
+    return chunks.join('\n');
+  }
+
+  if (targetLineNum > 1) {
+    const prevLine = getStrippedLine(targetLineNum - 1) ?? '';
+    const prevOpen = openAttrRe.exec(prevLine);
+    if (prevOpen) {
+      const quoteChar = prevOpen[1];
+      const restPrev = prevLine.slice(prevOpen.index + prevOpen[0].length);
+      if (!restPrev.includes(quoteChar) && !restPrev.includes('>')) {
+        const closeIdx = line.indexOf(quoteChar);
+        if (closeIdx >= 0) {
+          return `${restPrev}\n${line.slice(0, closeIdx)}`;
+        }
+      }
+    }
+  }
+
+  // Fall back strictly to the single target line — never merge sibling lines
+  return line;
+}
+
+function getStrippedSourceHelpers(ctx: FindingEvidenceContext): {
+  isHtml: boolean;
+  strippedFullText: string;
+  getRawLine: (ln: number) => string | undefined;
+  getStrippedLine: (ln: number) => string | undefined;
+  collectStrippedWindow: (before: number, after: number) => string;
+  collectStrippedStatementWindow: (maxBefore: number, maxAfter: number) => string;
+} {
+  const { finding, diskLines, diffLineMap, normalizedFilePath } = ctx;
+  const isHtml = isHtmlFilePath(normalizedFilePath);
+
+  let strippedDiskLines: string[] | null = null;
+  let strippedFullText = '';
+  if (diskLines && diskLines.length > 0) {
+    strippedFullText = stripCodeCommentsPreserveLines(diskLines.join('\n'), isHtml);
+    strippedDiskLines = strippedFullText.split('\n');
+  }
+
+  const getRawLine = (ln: number): string | undefined =>
+    diskLines && ln >= 1 && ln <= diskLines.length ? diskLines[ln - 1] : diffLineMap.get(ln);
+
+  const getStrippedLine = (ln: number): string | undefined => {
+    if (strippedDiskLines && ln >= 1 && ln <= strippedDiskLines.length) {
+      return strippedDiskLines[ln - 1];
+    }
+    const diffLine = diffLineMap.get(ln);
+    return diffLine !== undefined ? stripCodeCommentsPreserveLines(diffLine, isHtml) : undefined;
+  };
+
+  const collectStrippedWindow = (before: number, after: number): string => {
     const chunks: string[] = [];
-    if (diskLines && diskLines.length > 0) {
+    if (strippedDiskLines && strippedDiskLines.length > 0) {
       const start = Math.max(1, finding.line - before);
-      const end = Math.min(diskLines.length, finding.line + after);
+      const end = Math.min(strippedDiskLines.length, finding.line + after);
       for (let ln = start; ln <= end; ln++) {
-        chunks.push(diskLines[ln - 1]);
+        chunks.push(strippedDiskLines[ln - 1]);
       }
     } else {
       for (let ln = Math.max(1, finding.line - before); ln <= finding.line + after; ln++) {
-        const line = diffLineMap.get(ln);
+        const line = getStrippedLine(ln);
         if (line !== undefined) chunks.push(line);
       }
     }
     return chunks.join('\n');
   };
 
-  const collectStatementWindow = (maxBefore: number, maxAfter: number): string => {
-    const getLine = (ln: number): string | undefined =>
-      diskLines && ln >= 1 && ln <= diskLines.length
-        ? diskLines[ln - 1]
-        : diffLineMap.get(ln);
+  if (!strippedFullText) {
+    strippedFullText = collectStrippedWindow(30, 30);
+  }
 
-    const target = getLine(finding.line);
+  const startsWithContinuation = (trimmed: string): boolean =>
+    /^(?:\.|[)\]]|\?(?!\.)|:|\||&&|\|\||\?\?|\+|,)/.test(trimmed);
+  const endsWithContinuation = (trimmed: string): boolean =>
+    /(?:[([,=+\-?:.|]|&&|\|\||\?\?|=>|\breturn)$/.test(trimmed);
+
+  const collectStrippedStatementWindow = (maxBefore: number, maxAfter: number): string => {
+    const targetStripped = getStrippedLine(finding.line);
+    if (targetStripped === undefined) return '';
+    if (isHtml) {
+      return targetStripped;
+    }
+
     const lines: string[] = [];
-
-    // Scan upward within the same statement/call-chain (stop at prior statement `;`, block close `}`, or block/method opener `{`)
     const above: string[] = [];
+    let nextCodeTrimmed = targetStripped.trim();
+
+    // Scan upward ONLY across genuine statement/call-chain continuations, skipping pure comment lines
+    // and refusing to pull unrelated no-semicolon prior statements.
     for (let ln = finding.line - 1; ln >= Math.max(1, finding.line - maxBefore); ln--) {
-      const text = getLine(ln);
-      if (text === undefined) break;
-      const trimmed = text.trim();
+      const raw = getRawLine(ln);
+      const stripped = getStrippedLine(ln);
+      if (raw === undefined || stripped === undefined) break;
+      const rawTrimmed = raw.trim();
+      const trimmed = stripped.trim();
+      if (rawTrimmed === '') break;
+      if (trimmed === '') {
+        // Pure comment line inside or above statement: skip its content without injecting comments
+        continue;
+      }
       if (
-        trimmed === '' ||
         trimmed.endsWith(';') ||
         trimmed === '}' ||
         trimmed === '};' ||
@@ -708,23 +1091,32 @@ function detectCodeMitigation(ctx: FindingEvidenceContext): string | null {
       ) {
         break;
       }
-      above.unshift(text);
+      if (!startsWithContinuation(nextCodeTrimmed) && !endsWithContinuation(trimmed)) {
+        break;
+      }
+      above.unshift(stripped);
+      nextCodeTrimmed = trimmed;
     }
     lines.push(...above);
+    lines.push(targetStripped);
 
-    if (target !== undefined) {
-      lines.push(target);
-    }
-
-    // Scan downward only if the target line didn't already terminate the statement with `;`
-    const targetTrimmed = (target ?? '').trim();
-    if (!targetTrimmed.endsWith(';')) {
+    // Scan downward only while statement is genuinely unclosed/continued
+    let prevCodeTrimmed = targetStripped.trim();
+    if (!prevCodeTrimmed.endsWith(';')) {
       for (let ln = finding.line + 1; ln <= finding.line + maxAfter; ln++) {
-        const text = getLine(ln);
-        if (text === undefined) break;
-        const trimmed = text.trim();
+        const raw = getRawLine(ln);
+        const stripped = getStrippedLine(ln);
+        if (raw === undefined || stripped === undefined) break;
+        const rawTrimmed = raw.trim();
+        const trimmed = stripped.trim();
+        if (rawTrimmed === '') break;
+        if (trimmed === '') continue;
         if (trimmed === '}' || trimmed === '};') break;
-        lines.push(text);
+        if (!endsWithContinuation(prevCodeTrimmed) && !startsWithContinuation(trimmed)) {
+          break;
+        }
+        lines.push(stripped);
+        prevCodeTrimmed = trimmed;
         if (trimmed.endsWith(';')) break;
       }
     }
@@ -732,52 +1124,134 @@ function detectCodeMitigation(ctx: FindingEvidenceContext): string | null {
     return lines.join('\n');
   };
 
-  const fullText = diskLines ? diskLines.join('\n') : collectWindow(30, 30);
+  return {
+    isHtml,
+    strippedFullText,
+    getRawLine,
+    getStrippedLine,
+    collectStrippedWindow,
+    collectStrippedStatementWindow
+  };
+}
 
-  // 1. RxJS subscribe leak mitigation (takeUntilDestroyed / takeUntil / first / take(1) / ngOnDestroy unsubscribe)
+function detectCodeMitigation(ctx: FindingEvidenceContext): string | null {
+  const { finding, diskLines } = ctx;
+  const probe = `${finding.ruleId} ${finding.title} ${finding.message}`.toLowerCase();
+  const {
+    isHtml,
+    strippedFullText,
+    getRawLine,
+    getStrippedLine,
+    collectStrippedWindow,
+    collectStrippedStatementWindow
+  } = getStrippedSourceHelpers(ctx);
+
+  // 1. RxJS subscribe leak mitigation (takeUntilDestroyed / takeUntil / first / take(1) / matching ngOnDestroy unsubscribe)
   if (
     /subscribe|rxjs.*leak|memory\s*leak/i.test(probe) &&
     !/nested/i.test(finding.ruleId)
   ) {
-    const stmtWin = collectStatementWindow(8, 5);
-    if (/\btakeUntilDestroyed\b/.test(stmtWin)) {
+    const stmtWin = collectStrippedStatementWindow(8, 5);
+    const subIdx = stmtWin.search(/\.subscribe\s*\(/);
+    const beforeSubscribe = subIdx >= 0 ? stmtWin.slice(0, subIdx) : stmtWin;
+
+    if (/\btakeUntilDestroyed\s*\(/.test(beforeSubscribe)) {
       return 'phát hiện `takeUntilDestroyed(...)` ngay trong chuỗi RxJS của lệnh `.subscribe()` này nên stream đã tự hủy an toàn';
     }
-    if (/\btakeUntil\s*\(/.test(stmtWin)) {
+    if (/(?<![.\w$])\btakeUntil\s*\(/.test(beforeSubscribe)) {
       return 'phát hiện toán tử `takeUntil(...)` trong cùng chuỗi pipe giúp tự động unsubscribe';
     }
-    if (/\b(?:first|take\s*\(\s*1\s*\)|last)\s*\(/.test(stmtWin)) {
-      return 'phát hiện toán tử kết thúc tự động (`first()` / `take(1)`) trong cùng chuỗi pipe';
+    const pipeIdx = beforeSubscribe.search(/\.pipe\s*\(/);
+    if (pipeIdx >= 0) {
+      const pipeSegment = beforeSubscribe.slice(pipeIdx);
+      // Reject method calls like `list.first()` via negative lookbehind `(?<![.\w$])` and require `.pipe(...)` before `.subscribe(`
+      if (/(?<![.\w$])\b(?:first|last)\s*\(|(?<![.\w$])\btake\s*\(\s*1\s*\)/.test(pipeSegment)) {
+        return 'phát hiện toán tử kết thúc tự động (`first()` / `take(1)`) trong cùng chuỗi pipe';
+      }
     }
-    const targetLine = diskLines?.[finding.line - 1] ?? diffLineMap.get(finding.line) ?? '';
-    if (
-      /=\s*[^=].*\.subscribe\s*\(|\.add\s*\([^)]*\.subscribe\s*\(/.test(targetLine) &&
-      /\bngOnDestroy\b/.test(fullText) &&
-      /\.unsubscribe\s*\(/.test(fullText)
-    ) {
-      return 'subscription được lưu vào biến/container và file đã có `ngOnDestroy` gọi `.unsubscribe()`';
+
+    const strippedTargetLine = getStrippedLine(finding.line) ?? '';
+    const subAssignScope = `${stmtWin}\n${strippedTargetLine}`;
+    const assignedMatch = subAssignScope.match(
+      /(?:this\.)?([A-Za-z_$][\w$]*)\s*=\s*[^=\n]*\.subscribe\s*\(/
+    );
+    const containerMatch = subAssignScope.match(
+      /(?:this\.)?([A-Za-z_$][\w$]*)\.(?:add|push)\s*\([^)]*\.subscribe\s*\(/
+    );
+    const subVarName = assignedMatch?.[1] ?? containerMatch?.[1];
+    if (subVarName) {
+      const destroyBody = extractMethodBody(strippedFullText, 'ngOnDestroy');
+      if (destroyBody) {
+        const escapedVar = escapeRegExp(subVarName);
+        const directUnsub = new RegExp(
+          `(?:\\bthis\\.)?\\b${escapedVar}\\s*(?:\\?\\.|\\.)\\s*unsubscribe\\s*\\(`
+        );
+        const arrayUnsub = new RegExp(
+          `(?:\\bthis\\.)?\\b${escapedVar}\\s*(?:\\?\\.|\\.)\\s*forEach\\s*\\([^)]*unsubscribe\\s*\\(|for\\s*\\([^)]*\\bof\\s+(?:this\\.)?${escapedVar}\\b[^)]*\\)[\\s\\S]{0,160}\\.unsubscribe\\s*\\(`
+        );
+        let matchesDestroy = directUnsub.test(destroyBody) || arrayUnsub.test(destroyBody);
+        if (!matchesDestroy) {
+          // Also allow `this.subs.add(this.mySub)` when `subs` is unsubscribed in ngOnDestroy
+          const addedToContainerRe = new RegExp(
+            `(?:this\\.)?([A-Za-z_$][\\w$]*)\\.(?:add|push)\\s*\\(\\s*(?:this\\.)?${escapedVar}\\s*\\)`
+          );
+          const containerAddHit = strippedFullText.match(addedToContainerRe);
+          if (containerAddHit?.[1]) {
+            const escContainer = escapeRegExp(containerAddHit[1]);
+            const containerUnsubRe = new RegExp(
+              `(?:\\bthis\\.)?\\b${escContainer}\\s*(?:\\?\\.|\\.)\\s*(?:unsubscribe|forEach)\\s*\\(`
+            );
+            matchesDestroy = containerUnsubRe.test(destroyBody);
+          }
+        }
+        if (matchesDestroy) {
+          return `subscription \`${subVarName}\` đã được hủy trực tiếp trong \`ngOnDestroy()\` bằng \`.unsubscribe()\``;
+        }
+      }
     }
   }
 
-  // 2. ChangeDetectionStrategy.OnPush already present in the target @Component block
+  // 2. ChangeDetectionStrategy.OnPush already present in the target @Component block (comments stripped!)
   if (/onpush|change-?detection/i.test(probe)) {
-    const win = collectWindow(10, 28);
-    if (/ChangeDetectionStrategy\.OnPush/.test(win)) {
+    const win = collectStrippedWindow(10, 28);
+    if (/\bChangeDetectionStrategy\.OnPush\b/.test(win)) {
       return 'component đã khai báo `ChangeDetectionStrategy.OnPush` trong mã nguồn thực tế trên đĩa';
     }
   }
 
-  // 3. XSS / [innerHTML] already sanitized via safeHtml / DomSanitizer / DOMPurify
+  // 3. XSS / [innerHTML] already sanitized via real sanitizer (DOMPurify.sanitize / sanitize() / safeHtml or dompurify pipe)
+  // NEVER treat bypassSecurityTrust* (which DISABLES Angular's sanitizer) or comments or sibling HTML lines as mitigation!
   if (/innerhtml|xss/i.test(probe)) {
-    const win = collectWindow(6, 6);
-    if (/\b(?:safeHtml|DomSanitizer|bypassSecurityTrust\w+|DOMPurify|sanitize\s*\()/i.test(win)) {
-      return 'biểu thức `[innerHTML]` đã đi qua lớp làm sạch (`safeHtml` / `DomSanitizer` / `DOMPurify`) trong ngữ cảnh liền kề';
+    const strippedTargetLine = getStrippedLine(finding.line) ?? '';
+    const isHtmlBindingTarget =
+      isHtml || /(?:\[innerHTML\]|bind-innerHTML)\s*=/i.test(strippedTargetLine);
+
+    if (isHtmlBindingTarget) {
+      const bindingExpr = extractHtmlInnerHtmlBinding(getStrippedLine, finding.line);
+      const hasSafePipe = /\|\s*(?:safeHtml|dompurify)\b/i.test(bindingExpr);
+      const hasDomPurify = /\bDOMPurify\.sanitize\s*\(/i.test(bindingExpr);
+      if (hasSafePipe || hasDomPurify) {
+        return 'biểu thức `[innerHTML]` đích đã đi qua lớp làm sạch thực sự (`| safeHtml` / `DOMPurify.sanitize`) ngay trên dòng binding này';
+      }
+    } else {
+      const stmtWin = collectStrippedStatementWindow(2, 2);
+      const hasExplicitBypass = /\bbypassSecurityTrust\w+\s*\(/i.test(stmtWin);
+      const hasNonHtmlBypass =
+        /\bbypassSecurityTrust(?:Script|Style|Url|ResourceUrl)\s*\(/i.test(stmtWin);
+      const hasZeroSecurityContext =
+        /\bsanitize\s*\(\s*(?:(?:[\w$.]+\.)?SecurityContext\.NONE|0)\b/.test(stmtWin);
+      const hasDomPurify = !hasNonHtmlBypass && /\bDOMPurify\.sanitize\s*\(/i.test(stmtWin);
+      const hasSanitizeCall = !hasZeroSecurityContext && /\bsanitize\s*\(/i.test(stmtWin);
+      const hasSafePipe = /\|\s*(?:safeHtml|dompurify)\b/i.test(stmtWin);
+      if (hasDomPurify || (!hasExplicitBypass && (hasSanitizeCall || hasSafePipe))) {
+        return 'biểu thức `[innerHTML]` đã đi qua lớp làm sạch thực sự (`DOMPurify.sanitize` / `sanitize()` / pipe `safeHtml`) ngay trong biểu thức đích';
+      }
     }
   }
 
-  // 4. @for / *ngFor track already present
+  // 4. @for / *ngFor track already present (comments stripped!)
   if (finding.ruleId === 'ng-for-missing-track') {
-    const win = collectWindow(2, 3);
+    const win = collectStrippedWindow(1, 2);
     if (/\btrackBy\s*:/.test(win) || /\btrack\s+(?!\$index\b)[a-zA-Z_$][\w$.]*/.test(win)) {
       return 'vòng lặp đã khai báo `trackBy` hoặc `track` theo định danh ổn định trong mã nguồn thực tế';
     }
@@ -785,22 +1259,66 @@ function detectCodeMitigation(ctx: FindingEvidenceContext): string | null {
 
   // 5. Explicit any / console.log already removed on disk
   if (ctx.diskSource === 'disk' && diskLines && finding.line >= 1 && finding.line <= diskLines.length) {
-    const targetLine = diskLines[finding.line - 1];
+    const rawTargetLine = getRawLine(finding.line) ?? '';
+    const strippedTargetLine = getStrippedLine(finding.line) ?? '';
     if (
       finding.ruleId === 'ts-explicit-any-or-ignore' &&
-      !/\bany\b|@ts-ignore|@ts-expect-error/.test(targetLine)
+      !/\bany\b/.test(strippedTargetLine) &&
+      !/@ts-ignore|@ts-expect-error/.test(rawTargetLine)
     ) {
       return 'dòng mã thực tế trên đĩa không còn chứa kiểu `any` hay `@ts-ignore`';
     }
     if (
       finding.ruleId === 'ts-console-log' &&
-      !/\bconsole\.\w+|\bdebugger\b/.test(targetLine)
+      !/\bconsole\.\w+|\bdebugger\b/.test(strippedTargetLine)
     ) {
       return 'dòng mã thực tế trên đĩa đã không còn lệnh `console.*` hay `debugger`';
     }
   }
 
   return null;
+}
+
+/**
+ * Returns true ONLY when deterministic static/AST verification can directly prove the finding's
+ * rule violation on the target line/statement (not just that the line exists in the diff).
+ */
+function canDeterministicallyVerifyRule(ctx: FindingEvidenceContext): boolean {
+  const { finding } = ctx;
+  if (finding.source === 'ast-100' || finding.source === 'repo-dna') {
+    return true;
+  }
+
+  const { getRawLine, getStrippedLine, collectStrippedWindow, collectStrippedStatementWindow } =
+    getStrippedSourceHelpers(ctx);
+  const rawLine = getRawLine(finding.line) ?? '';
+  const strippedLine = getStrippedLine(finding.line) ?? '';
+
+  switch (finding.ruleId) {
+    case 'ng-rxjs-subscribe-leak': {
+      const stmtWin = collectStrippedStatementWindow(4, 3);
+      return /\.subscribe\s*\(/.test(strippedLine) || /\.subscribe\s*\(/.test(stmtWin);
+    }
+    case 'ng-missing-onpush': {
+      const win = collectStrippedWindow(4, 6);
+      return /@Component\s*\(/.test(win);
+    }
+    case 'ng-xss-innerhtml':
+      return /\[innerHTML\]|bind-innerHTML|\.innerHTML\s*=|\bbypassSecurityTrust\w+\s*\(/i.test(
+        strippedLine
+      );
+    case 'ng-for-missing-track':
+      return /\*ngFor|@for\s*\(/.test(strippedLine);
+    case 'ts-explicit-any-or-ignore':
+      return (
+        /:\s*any\b|\bas\s+any\b|<any>/.test(strippedLine) ||
+        /@ts-ignore|@ts-expect-error/.test(rawLine)
+      );
+    case 'ts-console-log':
+      return /\bconsole\.(?:log|debug|info|warn|error)\s*\(|\bdebugger\b/.test(strippedLine);
+    default:
+      return false;
+  }
 }
 
 function checkQuoteMatchesLines(
@@ -845,9 +1363,9 @@ function checkQuoteMatchesDiffMap(
 
 function evaluateDeterministicVerdict(
   ctx: FindingEvidenceContext,
-  defenseProvider: AiCliProvider,
   examinedAt: string
 ): CrossExamVerdict {
+  const defenseProvider: CrossExamVerdict['defenseProvider'] = 'deterministic';
   const { finding, diskLines, diskSource, lineInDiffHunk, nearDiffHunk, diffLineMap, compilerBrokenCallers } =
     ctx;
   const prosecutorSummary = buildProsecutorSummary(finding);
@@ -945,7 +1463,7 @@ function evaluateDeterministicVerdict(
       defenseProvider,
       prosecutorSummary,
       defenseArgument: `Không tìm thấy bằng chứng phản bác hợp lệ. Trình biên dịch thực tế (tsc/ngc) đã xác nhận vỡ build tại ${compilerBrokenCallers.length} caller liên quan (ví dụ \`${sample.filePath}:${sample.line}\`${codePart}).`,
-      judgeVerdict: `Xác thực kép với độ tin cậy rất cao nhờ bằng chứng compiler ground-truth (${sample.compilerMessage ? sample.compilerMessage.slice(0, 120) : 'build broken'}). Cần giữ và xử lý trước khi merge.`,
+      judgeVerdict: `Xác thực tĩnh bởi trình biên dịch với độ tin cậy rất cao nhờ bằng chứng compiler ground-truth (${sample.compilerMessage ? sample.compilerMessage.slice(0, 120) : 'build broken'}). Cần giữ và xử lý trước khi merge.`,
       confidenceAfter: 0.96,
       recommendedAction: 'keep',
       examinedAt,
@@ -954,7 +1472,8 @@ function evaluateDeterministicVerdict(
     };
   }
 
-  // 6. Real file / diff hunk exact confirmation
+  // 6. Real file / diff hunk confirmation — ONLY elevate to verified-consensus when
+  // deterministic AST/static verification directly verifies the rule (never rubber-stamp arbitrary AI findings!)
   const diskTargetLine =
     diskLines && finding.line >= 1 && finding.line <= diskLines.length
       ? diskLines[finding.line - 1]
@@ -978,31 +1497,34 @@ function evaluateDeterministicVerdict(
     : false;
 
   const isDeterministicSource = finding.source === 'ast-100' || finding.source === 'repo-dna';
+  const directlyVerifiedByStaticAst = canDeterministicallyVerifyRule(ctx);
 
-  if (
+  const lineVerifiedOnDisk = Boolean(
     diskLines &&
-    diskTargetLine !== undefined &&
-    diskTargetLine.trim().length > 0 &&
-    (quoteMatchesDisk === true ||
-      snippetMatchesDisk ||
-      diffMatchesDisk ||
-      (isDeterministicSource && (lineInDiffHunk || nearDiffHunk)))
-  ) {
+      diskTargetLine !== undefined &&
+      diskTargetLine.trim().length > 0 &&
+      (quoteMatchesDisk === true ||
+        snippetMatchesDisk ||
+        diffMatchesDisk ||
+        (isDeterministicSource && (lineInDiffHunk || nearDiffHunk)))
+  );
+
+  if (lineVerifiedOnDisk && directlyVerifiedByStaticAst) {
     const evidenceBits: string[] = [];
     if (diskSource === 'disk') evidenceBits.push(`file thực tế trên đĩa tại L${finding.line}`);
     if (quoteMatchesDisk === true) evidenceBits.push('khớp chính xác `evidenceQuote`');
     if (lineInDiffHunk) evidenceBits.push('nằm đúng trong diff hunk của PR');
     if (isDeterministicSource) evidenceBits.push(`nguồn phân tích tĩnh ${providerDisplayName(finding.source)}`);
 
-    const confidence = isDeterministicSource ? 0.92 : quoteMatchesDisk ? 0.86 : 0.82;
+    const confidence = isDeterministicSource ? 0.92 : 0.85;
     return {
       findingId: finding.id,
       status: 'verified-consensus',
       prosecutorProvider: finding.source,
       defenseProvider,
       prosecutorSummary,
-      defenseArgument: `Đã rà soát đối chiếu ${evidenceBits.join(', ')} và kiểm tra các mẫu miễn trừ (\`prism-ignore\`, \`takeUntilDestroyed\`, \`OnPush\`, \`safeHtml\`) nhưng không có yếu tố phủ định hợp lệ.`,
-      judgeVerdict: `Xác thực đồng thuận — dòng mã thực tế khớp hoàn toàn với cáo buộc \`${finding.ruleId}\` và chưa có biện pháp xử lý trong ngữ cảnh liền kề. Khuyên giữ (Chốt).`,
+      defenseArgument: `Kiểm chứng tĩnh trực tiếp xác nhận mẫu vi phạm \`${finding.ruleId}\` trên ${evidenceBits.join(', ')} và không tìm thấy biện pháp phòng ngừa hợp lệ (\`prism-ignore\`, \`takeUntilDestroyed\`, \`OnPush\`, \`safeHtml\`).`,
+      judgeVerdict: `Xác thực tĩnh — dòng mã thực tế khớp trực tiếp với mẫu vi phạm \`${finding.ruleId}\` và chưa có biện pháp xử lý. Khuyên giữ (Chốt).`,
       confidenceAfter: confidence,
       recommendedAction: 'keep',
       examinedAt,
@@ -1011,17 +1533,36 @@ function evaluateDeterministicVerdict(
     };
   }
 
-  if (lineInDiffHunk && (quoteMatchesDiff || isDeterministicSource)) {
+  if (lineInDiffHunk && directlyVerifiedByStaticAst && (quoteMatchesDiff || isDeterministicSource)) {
     return {
       findingId: finding.id,
       status: 'verified-consensus',
       prosecutorProvider: finding.source,
       defenseProvider,
       prosecutorSummary,
-      defenseArgument: `Dòng L${finding.line} tồn tại trong diff hunk của PR và khớp bằng chứng tĩnh${diskSource === 'none' ? ' (không có bản sao file đầy đủ trên đĩa để mở rộng ngữ cảnh ngoài diff)' : ''}; không thấy chỉ thị miễn trừ.`,
-      judgeVerdict: `Xác thực đồng thuận trên phạm vi diff hunk hiện có. Khuyên giữ (Chốt).`,
-      confidenceAfter: isDeterministicSource ? 0.88 : 0.8,
+      defenseArgument: `Kiểm chứng tĩnh xác nhận mẫu vi phạm \`${finding.ruleId}\` tại L${finding.line} trong diff hunk của PR${diskSource === 'none' ? ' (không có bản sao file đầy đủ trên đĩa để mở rộng ngữ cảnh ngoài diff)' : ''}; không thấy chỉ thị miễn trừ.`,
+      judgeVerdict: `Xác thực tĩnh trên phạm vi diff hunk hiện có. Khuyên giữ (Chốt).`,
+      confidenceAfter: isDeterministicSource ? 0.88 : 0.82,
       recommendedAction: 'keep',
+      examinedAt,
+      tokensUsed: 0,
+      costUsd: 0
+    };
+  }
+
+  // 7. Arbitrary AI / semantic findings that deterministic fallback cannot prove -> cap at disputed (conf <= 0.65)
+  if (lineVerifiedOnDisk || (lineInDiffHunk && quoteMatchesDiff)) {
+    const cappedConfidence = quoteMatchesDisk === true ? 0.62 : 0.56;
+    return {
+      findingId: finding.id,
+      status: 'disputed',
+      prosecutorProvider: finding.source,
+      defenseProvider,
+      prosecutorSummary,
+      defenseArgument: `Dòng mã L${finding.line} tồn tại trong mã nguồn/diff và chưa thấy chỉ thị miễn trừ tĩnh, nhưng chế độ Kiểm chứng tĩnh không thể tự chứng minh hoặc bác bỏ cáo buộc ngữ nghĩa/AI \`${finding.ruleId}\` khi thiếu mô hình AI phản biện đối lập.`,
+      judgeVerdict: `Tranh luận (Disputed · Kiểm chứng tĩnh) — chưa đủ bằng chứng AST/compiler để xác thực tuyệt đối; cần Tech Lead xem trực tiếp L${finding.line} hoặc chạy phản biện AI đối lập.`,
+      confidenceAfter: cappedConfidence,
+      recommendedAction: 'review-human',
       examinedAt,
       tokensUsed: 0,
       costUsd: 0
@@ -1061,7 +1602,7 @@ function buildCrossExamPrompts(
     '',
     'ROLE & PROTOCOL:',
     'For EACH finding submitted by the Prosecutor, perform two strict steps:',
-    '1. DEFENSE ATTORNEY (Luật sư phản biện): Aggressively challenge the finding using ONLY facts from the real disk file context, the diff hunk, and compiler/blast-radius ground truth. Check for false positives: existing mitigations (`takeUntilDestroyed`, `takeUntil`, `first()`, `take(1)`, `ngOnDestroy`, `ChangeDetectionStrategy.OnPush`, `DomSanitizer`/`safeHtml`, `trackBy`/`track`), `prism-ignore` comments, line mismatches, hallucinated `evidenceQuote`, or framework guarantees.',
+    '1. DEFENSE ATTORNEY (Luật sư phản biện): Aggressively challenge the finding using ONLY facts from the real disk file context, the diff hunk, and compiler/blast-radius ground truth. Check for false positives: existing mitigations (`takeUntilDestroyed`, `takeUntil`, `first()`, `take(1)`, `ngOnDestroy`, `ChangeDetectionStrategy.OnPush`, `DOMPurify.sanitize`/`sanitize()`/`| safeHtml` pipe — NEVER `bypassSecurityTrust*` or bare `DomSanitizer`, `trackBy`/`track`), `prism-ignore` comments, line mismatches, hallucinated `evidenceQuote`, or framework guarantees.',
     '2. IMPARTIAL JUDGE (Thẩm phán độc lập): Weigh Prosecutor vs Defense objectively and issue a final verdict:',
     '   - `verified-consensus`: Real, reproducible issue confirmed by actual code/diff/compiler; no valid mitigation -> `recommendedAction: "keep"`, `confidenceAfter` 0.78..1.0.',
     '   - `disputed`: Genuine nuance, missing runtime/business context, or architectural tradeoff needing Tech Lead decision -> `recommendedAction: "review-human"`, `confidenceAfter` 0.40..0.75.',
@@ -1207,8 +1748,12 @@ function chunkArray<T>(items: T[], chunkSize: number): T[][] {
 
 function resolvePrimaryDefenseProvider(
   verdicts: CrossExamVerdict[],
+  mode: CrossExamReport['mode'],
   requested?: CrossExamRequest['defenseProvider']
-): AiCliProvider {
+): CrossExamReport['defenseProvider'] {
+  if (mode === 'deterministic-fallback') {
+    return 'deterministic';
+  }
   if (requested === 'claude-cli' || requested === 'codex-cli') {
     return requested;
   }
@@ -1216,10 +1761,11 @@ function resolvePrimaryDefenseProvider(
   let codexCount = 0;
   for (const v of verdicts) {
     if (v.defenseProvider === 'claude-cli') claudeCount++;
-    else codexCount++;
+    else if (v.defenseProvider === 'codex-cli') codexCount++;
   }
   if (codexCount >= claudeCount && codexCount > 0) return 'codex-cli';
-  return 'claude-cli';
+  if (claudeCount > 0) return 'claude-cli';
+  return 'deterministic';
 }
 
 /**
@@ -1243,18 +1789,12 @@ export async function runCrossExamination(
   const reportId = `xexam-${crypto.randomBytes(6).toString('hex')}`;
 
   if (targetFindings.length === 0) {
-    const defaultDefense: AiCliProvider =
-      request?.defenseProvider === 'claude-cli' || request?.defenseProvider === 'codex-cli'
-        ? request.defenseProvider
-        : run.provider === 'claude-cli'
-          ? 'codex-cli'
-          : 'claude-cli';
     return {
       id: reportId,
       runId: run.id,
       generatedAt: new Date().toISOString(),
       durationMs: Date.now() - startedAt,
-      defenseProvider: defaultDefense,
+      defenseProvider: 'deterministic',
       mode: 'deterministic-fallback',
       summary: {
         totalExamined: 0,
@@ -1393,14 +1933,20 @@ export async function runCrossExamination(
         // Enforce AI Budget Guard before invoking live CLI
         if (db) {
           const liveBudgetStatus = db.getAiBudgetStatus();
-          const harnessTokens =
+          const baseHarnessTokens =
             defenseProvider === 'codex-cli'
               ? BASE_CLI_HARNESS_TOKENS_CODEX
               : BASE_CLI_HARNESS_TOKENS_CLAUDE;
+          const unleanOverhead = leanCliFlags
+            ? 0
+            : defenseProvider === 'codex-cli'
+              ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX
+              : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE;
           const estIn =
             estimateTokensFromText(systemPrompt) +
             estimateTokensFromText(userPrompt) +
-            harnessTokens;
+            baseHarnessTokens +
+            unleanOverhead;
           const estOut = Math.min(2400, Math.max(320, batchFindings.length * 240));
           const estCost = calculateCostUsd(
             defenseProvider,
@@ -1415,7 +1961,7 @@ export async function runCrossExamination(
             estCost,
             estIn + estOut,
             defenseProvider,
-            (run.aiUsage?.costUsd ?? 0) + totalCostUsd
+            (run.aiUsage?.costUsd ?? 0) + (run.crossExamReport?.costUsd ?? 0) + totalCostUsd
           );
           if (guard.wouldBlock) {
             budgetBlockedLive = true;
@@ -1501,8 +2047,12 @@ export async function runCrossExamination(
               budgetSettings
             );
             usedModelLabel = resolvedRates.modelLabel;
+            const modelLower = (cliRes.usage.model || model || '').trim().toLowerCase();
+            const isDedicatedClaudeTier =
+              modelLower.includes('opus') || modelLower.includes('haiku');
             const claudeCustomizedRates =
               defenseProvider === 'claude-cli' &&
+              !isDedicatedClaudeTier &&
               (budgetSettings.accounts.claude.inputPricePer1M !== 3.0 ||
                 budgetSettings.accounts.claude.outputPricePer1M !== 15.0);
             callCostUsd =
@@ -1567,12 +2117,18 @@ export async function runCrossExamination(
           for (const f of batchFindings) {
             const rawItem = byId.get(f.id);
             if (!rawItem) continue;
-            const status = normalizeLiveStatus(rawItem.status);
+            const isSameModelSelfExam = f.source === defenseProvider;
+            let status = normalizeLiveStatus(rawItem.status);
+            if (isSameModelSelfExam && status === 'verified-consensus') {
+              status = 'single-model';
+            }
             const recommendedAction = normalizeRecommendedAction(
               rawItem.recommendedAction,
               status
             );
-            const confidenceAfter = normalizeConfidence(rawItem.confidenceAfter, status);
+            const rawConfidence = normalizeConfidence(rawItem.confidenceAfter, status);
+            const confidenceAfter =
+              status === 'single-model' ? Math.min(rawConfidence, 0.78) : rawConfidence;
 
             verdictByFindingId.set(f.id, {
               findingId: f.id,
@@ -1590,9 +2146,11 @@ export async function runCrossExamination(
                   ? rawItem.judgeVerdict.trim()
                   : status === 'verified-consensus'
                     ? 'Hội đồng đồng thuận xác nhận lỗi có cơ sở rõ ràng.'
-                    : status === 'refuted'
-                      ? 'Hội đồng bác bỏ cảnh báo dựa trên bằng chứng mã nguồn thực tế.'
-                      : 'Hội đồng đề nghị Tech Lead rà soát thêm ngữ cảnh nghiệp vụ.',
+                    : status === 'single-model'
+                      ? 'Phản biện đơn mô hình (cùng nhà cung cấp) — chưa có mô hình đối lập xác thực chéo.'
+                      : status === 'refuted'
+                        ? 'Hội đồng bác bỏ cảnh báo dựa trên bằng chứng mã nguồn thực tế.'
+                        : 'Hội đồng đề nghị Tech Lead rà soát thêm ngữ cảnh nghiệp vụ.',
               confidenceAfter,
               recommendedAction,
               examinedAt: nowIso,
@@ -1628,8 +2186,7 @@ export async function runCrossExamination(
   for (const f of targetFindings) {
     if (verdictByFindingId.has(f.id)) continue;
     const ctx = contextByFindingId.get(f.id)!;
-    const defenseProvider = providerAssignments.get(f.id) ?? 'codex-cli';
-    const detVerdict = evaluateDeterministicVerdict(ctx, defenseProvider, fallbackNow);
+    const detVerdict = evaluateDeterministicVerdict(ctx, fallbackNow);
     verdictByFindingId.set(f.id, detVerdict);
     deterministicFallbackCount++;
   }
@@ -1645,8 +2202,22 @@ export async function runCrossExamination(
     .map((f) => verdictByFindingId.get(f.id))
     .filter((v): v is CrossExamVerdict => Boolean(v));
 
-  const mode: CrossExamReport['mode'] =
-    liveVerdictCount > 0 ? 'live-cli' : 'deterministic-fallback';
+  const hasSameModelLiveVerdict = verdicts.some(
+    (v) =>
+      v.defenseProvider !== 'deterministic' &&
+      (v.prosecutorProvider === v.defenseProvider || v.status === 'single-model')
+  );
+
+  // Report 'live-cli' ONLY when genuinely dual-model/independent live CLI verified every verdict
+  const resolvedMode =
+    liveVerdictCount === 0
+      ? 'deterministic-fallback'
+      : deterministicFallbackCount > 0
+        ? 'mixed'
+        : hasSameModelLiveVerdict
+          ? 'single-model'
+          : 'live-cli';
+  const mode = resolvedMode as CrossExamReport['mode'];
 
   const summary = {
     totalExamined: verdicts.length,
@@ -1662,7 +2233,7 @@ export async function runCrossExamination(
     runId: run.id,
     generatedAt: new Date().toISOString(),
     durationMs: Date.now() - startedAt,
-    defenseProvider: resolvePrimaryDefenseProvider(verdicts, request?.defenseProvider),
+    defenseProvider: resolvePrimaryDefenseProvider(verdicts, mode, request?.defenseProvider),
     mode,
     summary,
     verdicts,

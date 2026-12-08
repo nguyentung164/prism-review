@@ -41,7 +41,14 @@ export interface ArchitectureTabProps {
   loading: boolean;
   onFilterTriageByNode?: (nodeLabel: string, filePath?: string) => void;
   onOpenFileInDiff?: (filePath: string) => void;
+  onNotify?: (kind: 'success' | 'error' | 'info', text: string) => void;
 }
+
+type ExtendedArchStats = ArchifyDiagramBundle['architecture']['stats'] & {
+  totalExternalImpactCount?: number;
+  omittedExternalNodes?: number;
+  brokenExternalCount?: number;
+};
 
 type ViewMode = 'graph' | 'layers';
 
@@ -177,7 +184,7 @@ const LANE_HEADER_H = 44;
 const LANE_PAD_BOTTOM = 16;
 const NODE_GAP_Y = 12;
 const CANVAS_PAD = 24;
-const MIN_SCALE = 0.35;
+const MIN_SCALE = 0.16;
 const MAX_SCALE = 2.4;
 
 interface PositionedNode {
@@ -268,11 +275,14 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
   bundle,
   loading,
   onFilterTriageByNode,
-  onOpenFileInDiff
+  onOpenFileInDiff,
+  onNotify
 }) => {
   const [viewMode, setViewMode] = useState<ViewMode>('graph');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [showAllRiskEdges, setShowAllRiskEdges] = useState(false);
+  const [showAllIncoming, setShowAllIncoming] = useState(false);
+  const [showAllOutgoing, setShowAllOutgoing] = useState(false);
   const [expandedLayers, setExpandedLayers] = useState<Record<string, boolean>>({});
   const [transform, setTransform] = useState<GraphTransform>({ x: 16, y: 16, scale: 0.9 });
 
@@ -307,8 +317,39 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
   useEffect(() => {
     setSelectedNodeId(null);
     setShowAllRiskEdges(false);
+    setShowAllIncoming(false);
+    setShowAllOutgoing(false);
     setExpandedLayers({});
   }, [run?.id, bundle?.generatedAt]);
+
+  useEffect(() => {
+    setShowAllIncoming(false);
+    setShowAllOutgoing(false);
+  }, [selectedNodeId]);
+
+  const prFilePathsSet = useMemo(() => {
+    const set = new Set<string>();
+    if (!run) return set;
+    for (const unit of run.units) {
+      for (const file of unit.files) {
+        set.add(file.path.replace(/\\/g, '/').replace(/^\.\//, ''));
+      }
+    }
+    return set;
+  }, [run]);
+
+  const isNodeInPrDiff = useCallback(
+    (node: ArchitectureGraphNode): boolean => {
+      if (node.isExternal || !node.filePath) return false;
+      const norm = node.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+      if (prFilePathsSet.has(norm)) return true;
+      for (const p of prFilePathsSet) {
+        if (p.endsWith(`/${norm}`) || norm.endsWith(`/${p}`)) return true;
+      }
+      return false;
+    },
+    [prFilePathsSet]
+  );
 
   const allNodes = bundle?.architecture.nodes ?? [];
   const allEdges = bundle?.architecture.edges ?? [];
@@ -665,6 +706,11 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
   // Unified 1-finger pan + 2-finger pinch-to-zoom handlers
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     cancelTransformAnim();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture is unsupported
+    }
     const targetEl = e.target as Element | null;
     const nodeEl = targetEl?.closest?.('[data-node-id]');
     const hitNodeId = nodeEl?.getAttribute('data-node-id') ?? null;
@@ -750,6 +796,13 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
   };
 
   const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
     const wasTracked = pointersRef.current.has(e.pointerId);
     pointersRef.current.delete(e.pointerId);
     if (!wasTracked) return;
@@ -879,8 +932,12 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
     );
   }
 
-  const { stats } = bundle.architecture;
-  const visibleRiskEdges = showAllRiskEdges ? riskEdges.slice(0, 24) : riskEdges.slice(0, 4);
+  const stats = bundle.architecture.stats as ExtendedArchStats;
+  const totalExternalImpact = stats.totalExternalImpactCount ?? stats.externalImpactCount;
+  const omittedExternalNodes = stats.omittedExternalNodes ?? 0;
+  const brokenExternalCount = stats.brokenExternalCount ?? 0;
+  const omittedPrUnits = stats.omittedPrUnits ?? 0;
+  const visibleRiskEdges = showAllRiskEdges ? riskEdges : riskEdges.slice(0, 4);
 
   return (
     <div className="mx-auto max-w-5xl space-y-4 px-4 py-4">
@@ -897,6 +954,11 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
             value={stats.prNodeCount}
             className="mt-0.5 block font-mono text-lg font-bold text-[var(--text-primary)]"
           />
+          {omittedPrUnits > 0 && (
+            <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+              +{omittedPrUnits} unit thu gọn
+            </div>
+          )}
         </motion.div>
         <motion.div
           initial={{ opacity: 0, y: 10 }}
@@ -906,9 +968,23 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
         >
           <div className="text-[11px] text-[var(--text-muted)]">Ảnh hưởng ngoài PR</div>
           <AnimatedNumber
-            value={stats.externalImpactCount}
+            value={totalExternalImpact}
             className="mt-0.5 block font-mono text-lg font-bold text-amber-600 dark:text-amber-400"
           />
+          {(omittedExternalNodes > 0 || brokenExternalCount > 0) && (
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]">
+              {omittedExternalNodes > 0 && (
+                <span className="text-[var(--text-muted)]">
+                  vẽ {stats.externalImpactCount} (+{omittedExternalNodes} ẩn)
+                </span>
+              )}
+              {brokenExternalCount > 0 && (
+                <span className="font-semibold text-rose-600 dark:text-rose-400">
+                  {brokenExternalCount} vỡ tsc
+                </span>
+              )}
+            </div>
+          )}
         </motion.div>
         <motion.div
           initial={{ opacity: 0, y: 10 }}
@@ -1652,7 +1728,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                 <div className="text-[11px] text-[var(--text-muted)]">Không có kết nối vào.</div>
               ) : (
                 <div className="flex flex-wrap gap-1.5">
-                  {incomingEdges.slice(0, 10).map((edge) => {
+                  {(showAllIncoming ? incomingEdges : incomingEdges.slice(0, 10)).map((edge) => {
                     const peer = nodeById.get(edge.source);
                     return (
                       <button
@@ -1669,6 +1745,18 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                       </button>
                     );
                   })}
+                  {incomingEdges.length > 10 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light');
+                        setShowAllIncoming((v) => !v);
+                      }}
+                      className="rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-semibold text-violet-600 dark:text-violet-300"
+                    >
+                      {showAllIncoming ? 'Thu gọn' : `+${incomingEdges.length - 10} kết nối`}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1682,7 +1770,7 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                 <div className="text-[11px] text-[var(--text-muted)]">Không có kết nối ra.</div>
               ) : (
                 <div className="flex flex-wrap gap-1.5">
-                  {outgoingEdges.slice(0, 10).map((edge) => {
+                  {(showAllOutgoing ? outgoingEdges : outgoingEdges.slice(0, 10)).map((edge) => {
                     const peer = nodeById.get(edge.target);
                     return (
                       <button
@@ -1699,6 +1787,18 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
                       </button>
                     );
                   })}
+                  {outgoingEdges.length > 10 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light');
+                        setShowAllOutgoing((v) => !v);
+                      }}
+                      className="rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-semibold text-violet-600 dark:text-violet-300"
+                    >
+                      {showAllOutgoing ? 'Thu gọn' : `+${outgoingEdges.length - 10} kết nối`}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1721,21 +1821,36 @@ export const ArchitectureTab: React.FC<ArchitectureTabProps> = ({
               <span>Lọc lỗi module này</span>
             </button>
 
-            {selectedNode.filePath && (
-              <motion.button
-                type="button"
-                whileTap={TAP_PRESS}
-                transition={SPRING_SNAPPY}
-                onClick={() => {
-                  triggerHaptic('light');
-                  onOpenFileInDiff?.(selectedNode.filePath);
-                }}
-                className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3.5 text-xs font-semibold text-[var(--text-primary)]"
-              >
-                <FileCode2 className="h-3.5 w-3.5" />
-                <span>Mở Diff</span>
-              </motion.button>
-            )}
+            {selectedNode.filePath && (() => {
+              const inPrDiff = isNodeInPrDiff(selectedNode);
+              return (
+                <motion.button
+                  type="button"
+                  whileTap={TAP_PRESS}
+                  transition={SPRING_SNAPPY}
+                  onClick={() => {
+                    if (!inPrDiff) {
+                      triggerHaptic('warning');
+                      onNotify?.(
+                        'info',
+                        'File này nằm ngoài PR diff (caller bị ảnh hưởng).'
+                      );
+                      return;
+                    }
+                    triggerHaptic('light');
+                    onOpenFileInDiff?.(selectedNode.filePath);
+                  }}
+                  className={`inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold ${
+                    inPrDiff
+                      ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                      : 'bg-[var(--bg-surface-2)]/65 text-[var(--text-muted)]'
+                  }`}
+                >
+                  <FileCode2 className="h-3.5 w-3.5" />
+                  <span>{inPrDiff ? 'Mở Diff' : 'Mở Diff (Ngoài PR)'}</span>
+                </motion.button>
+              );
+            })()}
           </div>
         </motion.div>
         )}

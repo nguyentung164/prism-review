@@ -28,6 +28,32 @@ const SKIP_DIRS = new Set([
 ]);
 
 const IDENTIFIER_RE = /\b[A-Za-z_$][A-Za-z0-9_$]{2,}\b/g;
+const CODE_FILE_EXT_RE = /\.(?:[cm]?[jt]sx?)$/i;
+const TEST_CODE_FILE_RE = /\.(?:spec|test)\.(?:[cm]?[jt]sx?)$/i;
+
+function isCodeSourceFile(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return CODE_FILE_EXT_RE.test(lower) && !lower.endsWith('.d.ts');
+}
+
+function stripTsComments(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+}
+
+function parseExportListNames(inner: string): string[] {
+  const out: string[] = [];
+  const cleaned = stripTsComments(inner);
+  for (const item of cleaned.split(',')) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+as\s+/);
+    const name = (parts[1] ?? parts[0] ?? '').replace(/^type\s+/, '').trim();
+    if (/^[A-Za-z_$][A-Za-z0-9_$]{2,}$/.test(name)) {
+      out.push(name);
+    }
+  }
+  return out;
+}
 
 function hasExportModifier(node: ts.Node): boolean {
   if (!ts.canHaveModifiers(node)) return false;
@@ -78,36 +104,98 @@ function extractExportedSymbols(
 }
 
 /**
- * Extracts exported symbol names from deleted diff lines so renaming or removing
- * an exported class/function/const/type/enum still computes its external Blast Radius (S1-C4-22).
+ * Extracts exported symbol names removed or renamed in diff hunks — including single-line
+ * `export function/class/const/...` declarations AND multi-line `export { ... }` blocks
+ * (both full-block and partial-item removals) so Blast Radius catches every broken caller.
  */
-function extractDeletedExportedSymbols(hunks: AngularUnit['files'][number]['hunks']): string[] {
+function extractDeletedExportedSymbols(
+  hunks: AngularUnit['files'][number]['hunks'],
+  newContent?: string,
+  filePath?: string,
+  sourceFileCache?: Map<string, ts.SourceFile>,
+): string[] {
   const symbols = new Set<string>();
   const exportDeclRe =
     /\bexport\s+(?:default\s+)?(?:abstract\s+)?(?:declare\s+)?(?:async\s+)?(?:class|function|interface|type|enum|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{2,})\b/g;
-  const exportListRe = /\bexport\s+(?:type\s+)?\{([^}]+)\}/g;
+  const exportListRe = /\bexport\s+(?:type\s+)?\{([\s\S]*?)\}/g;
+
+  // Pre-compute line ranges of `export { ... }` declarations in the new file to handle partial
+  // removals inside huge multi-line export blocks whose opening `export {` is outside hunk context.
+  const newExportBlockRanges: Array<{ start: number; end: number }> = [];
+  if (newContent && filePath) {
+    try {
+      const sf = getOrParseSourceFile(filePath, newContent, sourceFileCache);
+      for (const stmt of sf.statements) {
+        if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+          const start = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
+          const end = sf.getLineAndCharacterOfPosition(stmt.getEnd()).line + 1;
+          newExportBlockRanges.push({ start, end });
+        }
+      }
+    } catch {
+      // ignore parse failures
+    }
+  }
 
   for (const h of hunks) {
+    const oldLines: string[] = [];
+    const newLines: string[] = [];
+    let lastNewLine = h.newStart;
+
     for (const line of h.lines) {
-      if (line.type !== 'del') continue;
-      const trimmed = line.content.trim();
-      if (!trimmed || isCommentLine(trimmed)) continue;
+      if (line.newLineNumber !== null) lastNewLine = line.newLineNumber;
+      if (line.type === 'del') {
+        oldLines.push(line.content);
+        const trimmed = line.content.trim();
+        if (!trimmed || isCommentLine(trimmed)) continue;
 
-      exportDeclRe.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = exportDeclRe.exec(trimmed)) !== null) {
-        symbols.add(m[1]);
-      }
+        exportDeclRe.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = exportDeclRe.exec(trimmed)) !== null) {
+          symbols.add(m[1]);
+        }
 
-      exportListRe.lastIndex = 0;
-      while ((m = exportListRe.exec(trimmed)) !== null) {
-        for (const item of m[1].split(',')) {
-          const parts = item.trim().split(/\s+as\s+/);
-          const name = (parts[1] ?? parts[0] ?? '').replace(/^type\s+/, '').trim();
-          if (/^[A-Za-z_$][A-Za-z0-9_$]{2,}$/.test(name)) {
+        // If this deleted line lies inside an existing multi-line `export { ... }` block in the new file,
+        // parse exported item(s) directly from the deleted line!
+        const insideNewExportBlock = newExportBlockRanges.some(
+          (r) => lastNewLine >= r.start && lastNewLine <= r.end,
+        );
+        if (insideNewExportBlock) {
+          for (const name of parseExportListNames(trimmed.replace(/^[{}]+|[{}]+;?$/g, ''))) {
             symbols.add(name);
           }
         }
+      } else if (line.type === 'add') {
+        newLines.push(line.content);
+      } else {
+        oldLines.push(line.content);
+        newLines.push(line.content);
+      }
+    }
+
+    // Reconstruct full old-side vs new-side hunk text to accurately diff multi-line `export { ... }` blocks!
+    const oldText = stripTsComments(oldLines.join('\n'));
+    const newText = stripTsComments(newLines.join('\n'));
+    const oldBlockExports = new Set<string>();
+    const newBlockExports = new Set<string>();
+
+    exportListRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = exportListRe.exec(oldText)) !== null) {
+      for (const name of parseExportListNames(m[1])) {
+        oldBlockExports.add(name);
+      }
+    }
+    exportListRe.lastIndex = 0;
+    while ((m = exportListRe.exec(newText)) !== null) {
+      for (const name of parseExportListNames(m[1])) {
+        newBlockExports.add(name);
+      }
+    }
+
+    for (const name of oldBlockExports) {
+      if (!newBlockExports.has(name)) {
+        symbols.add(name);
       }
     }
   }
@@ -118,6 +206,9 @@ function extractDeletedExportedSymbols(hunks: AngularUnit['files'][number]['hunk
 interface UnitTarget {
   unit: AngularUnit;
   ownFiles: Set<string>;
+  ownDirPrefixes: string[];
+  ownModuleStems: string[];
+  symbols: Set<string>;
   callerByFile: Map<string, { caller: BlastRadiusCaller; isImportOnly: boolean }>;
   externalCallers: BlastRadiusCaller[];
   inPrCallers: BlastRadiusCaller[];
@@ -134,67 +225,10 @@ function isCommentLine(trimmed: string): boolean {
 }
 
 /**
- * Strips inline comments (`// ...`, `/* ... *\/`, `<!-- ... -->`) and string literals from a single line
- * so comment-only and string-only grep matches are skipped (S1-C4-22).
+ * Strips multi-line HTML comments `<!-- ... -->` while preserving newlines so line numbers stay exact.
  */
-function stripInlineCommentsAndStrings(line: string, isHtml: boolean): string {
-  if (isHtml) {
-    return line.replace(/<!--[\s\S]*?-->/g, ' ');
-  }
-  let out = '';
-  let i = 0;
-  const len = line.length;
-  let quote: '"' | "'" | '`' | null = null;
-  let inBlockComment = false;
-
-  while (i < len) {
-    const ch = line[i];
-    const next = line[i + 1];
-
-    if (inBlockComment) {
-      if (ch === '*' && next === '/') {
-        inBlockComment = false;
-        out += ' ';
-        i += 2;
-      } else {
-        i++;
-      }
-      continue;
-    }
-
-    if (quote) {
-      if (ch === '\\' && i + 1 < len) {
-        i += 2;
-        continue;
-      }
-      if (ch === quote) {
-        quote = null;
-        out += ' ';
-      }
-      i++;
-      continue;
-    }
-
-    if (ch === '/' && next === '/') {
-      break;
-    }
-    if (ch === '/' && next === '*') {
-      inBlockComment = true;
-      i += 2;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch;
-      out += ' ';
-      i++;
-      continue;
-    }
-
-    out += ch;
-    i++;
-  }
-
-  return out;
+function stripMultiLineHtmlComments(html: string): string {
+  return html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
 }
 
 function isExcludedPath(relPath: string): boolean {
@@ -209,81 +243,383 @@ function isExcludedPath(relPath: string): boolean {
   return false;
 }
 
-function recordLineMatches(
+function addCallerToTarget(
+  target: UnitTarget,
   relPath: string,
   lineNum: number,
-  rawLine: string,
+  symbol: string,
+  snippet: string,
+  inPr: boolean,
+  isImportOnly: boolean,
+): void {
+  if (target.ownFiles.has(relPath)) return;
+
+  const existing = target.callerByFile.get(relPath);
+  if (existing) {
+    if (existing.isImportOnly && !isImportOnly) {
+      existing.caller.line = lineNum;
+      existing.caller.symbol = symbol;
+      existing.caller.snippet = snippet.slice(0, 160);
+      existing.isImportOnly = false;
+    }
+    return;
+  }
+
+  if (!inPr && target.externalCallers.length >= MAX_CALLERS_PER_UNIT) return;
+  if (inPr && target.inPrCallers.length >= MAX_CALLERS_PER_UNIT) return;
+
+  const caller: BlastRadiusCaller = {
+    filePath: relPath,
+    line: lineNum,
+    symbol,
+    snippet: snippet.slice(0, 160),
+    inPr,
+  };
+  target.callerByFile.set(relPath, { caller, isImportOnly });
+  if (inPr) {
+    target.inPrCallers.push(caller);
+  } else {
+    target.externalCallers.push(caller);
+  }
+}
+
+function matchSpecifierAgainstTarget(
+  fromRelPath: string,
+  specifier: string,
+  target: UnitTarget,
+): 'direct' | 'barrel' | null {
+  const cleanedSpec = specifier.replace(CODE_FILE_EXT_RE, '');
+  if (!cleanedSpec) return null;
+
+  if (cleanedSpec.startsWith('./') || cleanedSpec.startsWith('../')) {
+    const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromRelPath), cleanedSpec));
+    if (
+      target.ownFiles.has(`${base}.ts`) ||
+      target.ownFiles.has(`${base}.tsx`) ||
+      target.ownFiles.has(`${base}.js`) ||
+      target.ownFiles.has(`${base}.jsx`) ||
+      target.ownFiles.has(`${base}/index.ts`) ||
+      target.ownFiles.has(`${base}/index.tsx`) ||
+      target.ownFiles.has(`${base}/index.js`) ||
+      target.ownFiles.has(`${base}/index.jsx`) ||
+      target.ownFiles.has(base)
+    ) {
+      return 'direct';
+    }
+    // Check if specifier points to an ancestor barrel (e.g. `../shared` or `../core/services`)
+    const dirPrefix = base === '.' ? '' : `${base.replace(/\/index$/, '')}/`;
+    for (const own of target.ownFiles) {
+      if (dirPrefix === '' || own.startsWith(dirPrefix)) {
+        return 'barrel';
+      }
+    }
+    return null;
+  }
+
+  // Non-relative specifier: ignore bare external packages unless aliased (e.g. `@core/...`, `@shared/...`, `src/...`)
+  if (!cleanedSpec.startsWith('@') && !cleanedSpec.startsWith('src/')) {
+    return null;
+  }
+  // Ignore Angular / RxJS / standard npm scoped packages
+  if (/^@(?:angular|ngrx|rxjs|types|nx|nestjs|testing-library)\//i.test(cleanedSpec)) {
+    return null;
+  }
+
+  const aliasRootMatch = cleanedSpec.match(/^@([^/]+)(?:\/|$)/);
+  const aliasRoot = aliasRootMatch?.[1]?.toLowerCase();
+  const withoutAlias = cleanedSpec.replace(/^@[^/]+\/?/, '');
+  const isKnownFolderAlias =
+    aliasRoot !== undefined &&
+    /^(?:shared|core|common|features|pages|modules|app|components|services|utils|models)$/.test(
+      aliasRoot,
+    );
+
+  if (withoutAlias) {
+    for (const own of target.ownFiles) {
+      const ownNoExt = own.replace(CODE_FILE_EXT_RE, '');
+      const ownLower = ownNoExt.toLowerCase();
+      // Prevent `@shared/utils` from falsely matching `features/billing/utils.ts`!
+      if (
+        isKnownFolderAlias &&
+        aliasRoot &&
+        !ownLower.includes(`/${aliasRoot}/`) &&
+        !ownLower.startsWith(`${aliasRoot}/`)
+      ) {
+        continue;
+      }
+      if (
+        ownNoExt === withoutAlias ||
+        ownNoExt.endsWith(`/${withoutAlias}`) ||
+        ownNoExt.endsWith(`/${withoutAlias}/index`)
+      ) {
+        // For non-folder org scopes (e.g. `@acme/utils`), require symbol check via `'barrel'`
+        return !aliasRoot || isKnownFolderAlias ? 'direct' : 'barrel';
+      }
+    }
+    // Check barrel directory alias (e.g. `@shared/utils` or `@core/services`)
+    const seg = `/${withoutAlias.replace(/\/index$/, '')}/`;
+    for (const own of target.ownFiles) {
+      const ownLower = own.toLowerCase();
+      if (
+        isKnownFolderAlias &&
+        aliasRoot &&
+        !ownLower.includes(`/${aliasRoot}/`) &&
+        !ownLower.startsWith(`${aliasRoot}/`)
+      ) {
+        continue;
+      }
+      if (own.includes(seg) || own.startsWith(`${withoutAlias}/`)) {
+        return 'barrel';
+      }
+    }
+  } else {
+    // Root alias barrel like `@shared`, `@core`, `@app`
+    const aliasName = cleanedSpec.slice(1).toLowerCase();
+    for (const own of target.ownFiles) {
+      if (
+        own.toLowerCase().includes(`/${aliasName}/`) ||
+        own.toLowerCase().startsWith(`${aliasName}/`)
+      ) {
+        return 'barrel';
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Finds the first real AST usage line of any of `localNames` in a TypeScript SourceFile
+ * (excluding comments, string/template literals, imports, and object property keys `{ Foo: 'v1' }`).
+ */
+function findFirstRealIdentifierUsage(
+  sf: ts.SourceFile,
+  localNames: Map<string, string>,
+): { line: number; exportedSymbol: string } | null {
+  let best: { line: number; exportedSymbol: string } | null = null;
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) return;
+    if (ts.isIdentifier(node)) {
+      const exported = localNames.get(node.text);
+      if (exported) {
+        const parent = node.parent;
+        // Skip object literal property key `{ PaymentService: 'v1' }` (non-shorthand)
+        if (parent && ts.isPropertyAssignment(parent) && parent.name === node) {
+          return;
+        }
+        // Skip property access member name `obj.reset()` unless `node` is the left-hand receiver
+        if (parent && ts.isPropertyAccessExpression(parent) && parent.name === node) {
+          return;
+        }
+        // Skip local declaration name shadowing the imported name
+        if (
+          parent &&
+          ((ts.isVariableDeclaration(parent) && parent.name === node) ||
+            (ts.isParameter(parent) && parent.name === node) ||
+            (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+            (ts.isClassDeclaration(parent) && parent.name === node) ||
+            (ts.isInterfaceDeclaration(parent) && parent.name === node) ||
+            (ts.isTypeAliasDeclaration(parent) && parent.name === node) ||
+            (ts.isPropertyDeclaration(parent) && parent.name === node) ||
+            (ts.isMethodDeclaration(parent) && parent.name === node))
+        ) {
+          return;
+        }
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        if (!best || line < best.line) {
+          best = { line, exportedSymbol: exported };
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
+  return best;
+}
+
+function verifyTsCandidateFile(
+  relPath: string,
+  content: string,
+  inPr: boolean,
+  targets: UnitTarget[],
+  sourceFileCache?: Map<string, ts.SourceFile>,
+): void {
+  let sf: ts.SourceFile;
+  try {
+    sf = getOrParseSourceFile(relPath, content, sourceFileCache);
+  } catch {
+    return;
+  }
+
+  const lines = content.split('\n');
+  // target -> { importLine, importSymbol, localToExported }
+  const matchedByTarget = new Map<
+    UnitTarget,
+    { importLine: number; importSymbol: string; localToExported: Map<string, string> }
+  >();
+
+  const recordMatch = (
+    target: UnitTarget,
+    importLine: number,
+    exportedSym: string,
+    localName?: string,
+  ): void => {
+    if (target.ownFiles.has(relPath)) return;
+    let entry = matchedByTarget.get(target);
+    if (!entry) {
+      entry = {
+        importLine,
+        importSymbol: exportedSym,
+        localToExported: new Map<string, string>(),
+      };
+      matchedByTarget.set(target, entry);
+    }
+    if (localName) {
+      entry.localToExported.set(localName, exportedSym);
+    }
+  };
+
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const spec = stmt.moduleSpecifier.text;
+      const importLine = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
+      const clause = stmt.importClause;
+
+      for (const target of targets) {
+        if (target.ownFiles.has(relPath)) continue;
+        const kind = matchSpecifierAgainstTarget(relPath, spec, target);
+        if (!kind) continue;
+
+        if (!clause) {
+          if (kind === 'direct') {
+            recordMatch(target, importLine, Array.from(target.symbols)[0] ?? target.unit.name);
+          }
+          continue;
+        }
+
+        if (clause.name) {
+          const defName = clause.name.text;
+          if (kind === 'direct' || target.symbols.has(defName)) {
+            recordMatch(target, importLine, defName, defName);
+          }
+        }
+
+        if (clause.namedBindings) {
+          if (ts.isNamespaceImport(clause.namedBindings)) {
+            if (kind === 'direct') {
+              const ns = clause.namedBindings.name.text;
+              recordMatch(target, importLine, Array.from(target.symbols)[0] ?? ns, ns);
+            }
+          } else if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+              const exportedName = (el.propertyName ?? el.name).text;
+              const localName = el.name.text;
+              if (kind === 'direct' || target.symbols.has(exportedName)) {
+                recordMatch(target, importLine, exportedName, localName);
+              }
+            }
+          }
+        }
+      }
+    } else if (
+      ts.isExportDeclaration(stmt) &&
+      stmt.moduleSpecifier &&
+      ts.isStringLiteral(stmt.moduleSpecifier)
+    ) {
+      const spec = stmt.moduleSpecifier.text;
+      const exportLine = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
+      for (const target of targets) {
+        if (target.ownFiles.has(relPath)) continue;
+        const kind = matchSpecifierAgainstTarget(relPath, spec, target);
+        if (!kind) continue;
+
+        if (!stmt.exportClause) {
+          if (kind === 'direct') {
+            recordMatch(target, exportLine, Array.from(target.symbols)[0] ?? target.unit.name);
+          }
+        } else if (ts.isNamedExports(stmt.exportClause)) {
+          for (const el of stmt.exportClause.elements) {
+            const exportedName = (el.propertyName ?? el.name).text;
+            if (kind === 'direct' || target.symbols.has(exportedName)) {
+              recordMatch(target, exportLine, exportedName);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const [target, info] of matchedByTarget.entries()) {
+    const usage =
+      info.localToExported.size > 0
+        ? findFirstRealIdentifierUsage(sf, info.localToExported)
+        : null;
+    const chosenLine = usage ? usage.line : info.importLine;
+    const chosenSym = usage ? usage.exportedSymbol : info.importSymbol;
+    const snippet = (lines[chosenLine - 1] ?? '').trim();
+    addCallerToTarget(target, relPath, chosenLine, chosenSym, snippet, inPr, !usage);
+  }
+}
+
+function verifyHtmlCandidateFile(
+  relPath: string,
+  content: string,
   inPr: boolean,
   allWatchedSymbols: Set<string>,
   symbolToTargets: Map<string, UnitTarget[]>,
+  companionTsImportedSymbols?: Set<string>,
 ): void {
-  const trimmed = rawLine.trim();
-  if (isCommentLine(trimmed)) return;
+  const stripped = stripMultiLineHtmlComments(content);
+  const rawLines = content.split('\n');
+  const strippedLines = stripped.split('\n');
 
-  const isHtml = relPath.toLowerCase().endsWith('.html');
-  const codeOnly = stripInlineCommentsAndStrings(trimmed, isHtml);
-  if (!codeOnly.trim()) return;
+  for (let idx = 0; idx < strippedLines.length; idx++) {
+    const lineText = strippedLines[idx];
+    if (!lineText.trim()) continue;
 
-  const isImportLine = !isHtml && /^\s*(?:import|export)\b/.test(trimmed);
-
-  IDENTIFIER_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = IDENTIFIER_RE.exec(codeOnly)) !== null) {
-    const ident = match[0];
-    if (!allWatchedSymbols.has(ident)) continue;
-    const owners = symbolToTargets.get(ident);
-    if (!owners) continue;
-
-    for (const target of owners) {
-      if (target.ownFiles.has(relPath)) continue;
-
-      const existing = target.callerByFile.get(relPath);
-      if (existing) {
-        // Upgrade from an `import` line to the first real usage/call-site line in the same file (S1-C4-22)
-        if (existing.isImportOnly && !isImportLine) {
-          existing.caller.line = lineNum;
-          existing.caller.symbol = ident;
-          existing.caller.snippet = trimmed.slice(0, 160);
-          existing.isImportOnly = false;
+    // Only consider Angular template interpolation / binding expressions (`{{ ... }}`, `[attr]="..."`, `(ev)="..."`, `@if (...)`)
+    const exprMatches = lineText.matchAll(/\{\{([^}]+)\}\}|\[[^\]]+\]="([^"]+)"|\([^)]+\)="([^"]+)"|\*ng\w+="([^"]+)"|@(?:if|for|switch)\s*\(([^)]+)\)/g);
+    for (const em of exprMatches) {
+      const expr = em[1] ?? em[2] ?? em[3] ?? em[4] ?? em[5] ?? '';
+      if (!expr) continue;
+      IDENTIFIER_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = IDENTIFIER_RE.exec(expr)) !== null) {
+        const ident = m[0];
+        if (!allWatchedSymbols.has(ident)) continue;
+        // If companion .ts exists, require the symbol to actually be imported/declared by the component
+        if (companionTsImportedSymbols && !companionTsImportedSymbols.has(ident)) continue;
+        const owners = symbolToTargets.get(ident);
+        if (!owners) continue;
+        const snippet = (rawLines[idx] ?? '').trim();
+        for (const target of owners) {
+          addCallerToTarget(target, relPath, idx + 1, ident, snippet, inPr, false);
         }
-        continue;
-      }
-
-      if (!inPr && target.externalCallers.length >= MAX_CALLERS_PER_UNIT) continue;
-      if (inPr && target.inPrCallers.length >= MAX_CALLERS_PER_UNIT) continue;
-
-      const caller: BlastRadiusCaller = {
-        filePath: relPath,
-        line: lineNum,
-        symbol: ident,
-        snippet: trimmed.slice(0, 160),
-        inPr,
-      };
-      target.callerByFile.set(relPath, { caller, isImportOnly: isImportLine });
-      if (inPr) {
-        target.inPrCallers.push(caller);
-      } else {
-        target.externalCallers.push(caller);
       }
     }
   }
 }
 
-async function runGitGrepBatches(
+async function discoverCandidateFilesViaGitGrep(
   resolvedRoot: string,
-  symbols: string[],
-  allPrFiles: Set<string>,
-  allWatchedSymbols: Set<string>,
-  symbolToTargets: Map<string, UnitTarget[]>,
-): Promise<boolean> {
+  searchTerms: string[],
+  headRef?: string,
+): Promise<{ ok: boolean; files: Set<string> }> {
+  const files = new Set<string>();
   const batches: string[][] = [];
-  for (let i = 0; i < symbols.length; i += SYMBOL_BATCH_SIZE) {
-    batches.push(symbols.slice(i, i + SYMBOL_BATCH_SIZE));
+  for (let i = 0; i < searchTerms.length; i += SYMBOL_BATCH_SIZE) {
+    batches.push(searchTerms.slice(i, i + SYMBOL_BATCH_SIZE));
   }
 
   let gitFailed = false;
   let cursor = 0;
   const workerCount = Math.min(GIT_GREP_CONCURRENCY, batches.length);
+  const safeRef =
+    headRef && !headRef.startsWith('-') && !headRef.includes('..') && !/\s/.test(headRef)
+      ? headRef.trim()
+      : undefined;
 
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
@@ -293,17 +629,23 @@ async function runGitGrepBatches(
           '-c',
           'core.quotepath=false',
           'grep',
-          '-n',
+          '-l',
           '-I',
           '-F',
           '--no-color',
         ];
-        for (const sym of batch) {
-          args.push('-e', sym);
+        for (const term of batch) {
+          args.push('-e', term);
+        }
+        if (safeRef) {
+          args.push(safeRef);
         }
         args.push(
           '--',
           '*.ts',
+          '*.tsx',
+          '*.js',
+          '*.jsx',
           '*.html',
           ':(exclude,glob)**/node_modules/**',
           ':(exclude,glob)**/dist/**',
@@ -325,32 +667,21 @@ async function runGitGrepBatches(
           });
           if (!stdout) continue;
 
-          const lines = stdout.split('\n');
-          for (let i = 0; i < lines.length; i++) {
-            const line = lines[i];
-            if (!line) continue;
-            const firstColon = line.indexOf(':');
-            if (firstColon <= 0) continue;
-            const secondColon = line.indexOf(':', firstColon + 1);
-            if (secondColon <= firstColon + 1) continue;
-
-            const relPath = line.slice(0, firstColon).replace(/\\/g, '/');
-            if (isExcludedPath(relPath)) continue;
-            const lineNum = Number.parseInt(line.slice(firstColon + 1, secondColon), 10);
-            if (!Number.isFinite(lineNum) || lineNum < 1) continue;
-            const text = line.slice(secondColon + 1);
-            recordLineMatches(
-              relPath,
-              lineNum,
-              text,
-              allPrFiles.has(relPath),
-              allWatchedSymbols,
-              symbolToTargets,
-            );
+          for (const rawLine of stdout.split('\n')) {
+            const trimmed = rawLine.trim();
+            if (!trimmed) continue;
+            // When grepping a git ref, output lines are prefixed with `<ref>:<path>`
+            const relRaw =
+              safeRef && trimmed.startsWith(`${safeRef}:`)
+                ? trimmed.slice(safeRef.length + 1)
+                : trimmed;
+            const relPath = relRaw.replace(/\\/g, '/').replace(/^\.\//, '');
+            if (!isExcludedPath(relPath)) {
+              files.add(relPath);
+            }
           }
         } catch (err: unknown) {
           const e = err as { code?: number | string; status?: number };
-          // Exit code 1 simply means zero matches for this batch (valid git repo)
           if (e?.code === 1 || e?.status === 1) {
             continue;
           }
@@ -361,7 +692,7 @@ async function runGitGrepBatches(
     }),
   );
 
-  return !gitFailed;
+  return { ok: !gitFailed, files };
 }
 
 async function collectFilesFallback(rootDir: string, maxFiles: number): Promise<string[]> {
@@ -385,7 +716,7 @@ async function collectFilesFallback(rootDir: string, maxFiles: number): Promise<
       } else if (entry.isFile()) {
         const lower = entry.name.toLowerCase();
         if (
-          (lower.endsWith('.ts') || lower.endsWith('.html')) &&
+          (isCodeSourceFile(lower) || lower.endsWith('.html')) &&
           !lower.endsWith('.d.ts') &&
           !lower.endsWith('.generated.ts') &&
           !lower.endsWith('.g.ts')
@@ -400,14 +731,13 @@ async function collectFilesFallback(rootDir: string, maxFiles: number): Promise<
   return results;
 }
 
-async function runFsFallbackScan(
+async function discoverCandidateFilesFallback(
   resolvedRoot: string,
-  allPrFiles: Set<string>,
-  allWatchedSymbols: Set<string>,
-  symbolToTargets: Map<string, UnitTarget[]>,
-): Promise<void> {
+  searchTerms: Set<string>,
+): Promise<Set<string>> {
   const files = await collectFilesFallback(resolvedRoot, FALLBACK_MAX_SCAN_FILES);
-  if (files.length === 0) return;
+  const matched = new Set<string>();
+  if (files.length === 0) return matched;
 
   let cursor = 0;
   const workerCount = Math.min(FALLBACK_READ_CONCURRENCY, files.length);
@@ -417,7 +747,6 @@ async function runFsFallbackScan(
       while (cursor < files.length) {
         const fullPath = files[cursor++];
         const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
-        const inPr = allPrFiles.has(relPath);
 
         let content: string;
         try {
@@ -426,32 +755,41 @@ async function runFsFallbackScan(
           continue;
         }
 
-        // Quick whole-file identifier pre-check before splitting into lines
-        let anyHit = false;
-        IDENTIFIER_RE.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = IDENTIFIER_RE.exec(content)) !== null) {
-          if (allWatchedSymbols.has(m[0])) {
-            anyHit = true;
+        for (const term of searchTerms) {
+          if (content.includes(term)) {
+            matched.add(relPath);
             break;
           }
-        }
-        if (!anyHit) continue;
-
-        const lines = content.split('\n');
-        for (let idx = 0; idx < lines.length; idx++) {
-          recordLineMatches(
-            relPath,
-            idx + 1,
-            lines[idx],
-            inPr,
-            allWatchedSymbols,
-            symbolToTargets,
-          );
         }
       }
     }),
   );
+
+  return matched;
+}
+
+async function readExternalFileContent(
+  resolvedRoot: string,
+  relPath: string,
+  headRef?: string,
+): Promise<string | null> {
+  if (headRef) {
+    try {
+      const { stdout } = await execFile('git', ['show', `${headRef}:${relPath}`], {
+        cwd: resolvedRoot,
+        maxBuffer: GIT_GREP_MAX_BUFFER,
+        timeout: 5000,
+      });
+      return stdout;
+    } catch {
+      // fall through to disk
+    }
+  }
+  try {
+    return await fs.readFile(path.join(resolvedRoot, relPath), 'utf8');
+  } catch {
+    return null;
+  }
 }
 
 export function sortBlastRadiusCallers(callers: BlastRadiusCaller[]): BlastRadiusCaller[] {
@@ -467,56 +805,112 @@ export async function computeBlastRadius(
   repoPath: string,
   units: AngularUnit[],
   sourceFileCache?: Map<string, ts.SourceFile>,
+  headRef?: string,
 ): Promise<Map<string, BlastRadiusCaller[]>> {
   const result = new Map<string, BlastRadiusCaller[]>();
   const resolvedRoot = path.resolve(repoPath);
 
   const allPrFiles = new Set<string>();
+  const prContentByPath = new Map<string, string>();
   for (const unit of units) {
     for (const f of unit.files) {
-      allPrFiles.add(f.path.replace(/\\/g, '/'));
+      const norm = f.path.replace(/\\/g, '/').replace(/^\.\//, '');
+      allPrFiles.add(norm);
+      if (f.status !== 'deleted' && f.newContent !== undefined) {
+        prContentByPath.set(norm, f.newContent);
+      }
+      if (f.oldPath) {
+        allPrFiles.add(f.oldPath.replace(/\\/g, '/').replace(/^\.\//, ''));
+      }
     }
   }
 
   const targets: UnitTarget[] = [];
   const allWatchedSymbols = new Set<string>();
+  const allSearchTerms = new Set<string>();
   const symbolToTargets = new Map<string, UnitTarget[]>();
 
   for (const unit of units) {
-    if (
-      unit.riskTier !== 'critical' &&
-      unit.riskTier !== 'high' &&
-      unit.riskTier !== 'medium'
-    ) {
+    // Scan critical, high, medium, PLUS `low`-risk units that modify exported symbols or delete/rename files,
+    // AND pure-rename/deleted `.ts` units so breaking signature or path changes are NEVER silently skipped!
+    const hasRelevantLowOrRenameTs = unit.files.some((f) => {
+      const norm = f.path.replace(/\\/g, '/');
+      if (TEST_CODE_FILE_RE.test(norm)) return false;
+      if (f.status === 'deleted' || f.status === 'renamed') return isCodeSourceFile(norm);
+      return unit.riskTier === 'low' && isCodeSourceFile(norm);
+    });
+
+    const shouldScan =
+      unit.riskTier === 'critical' ||
+      unit.riskTier === 'high' ||
+      unit.riskTier === 'medium' ||
+      hasRelevantLowOrRenameTs;
+
+    if (!shouldScan) {
       result.set(unit.id, []);
       unit.blastRadius = [];
       continue;
     }
 
     const ownFiles = new Set<string>();
+    const ownDirPrefixes = new Set<string>();
+    const ownModuleStems = new Set<string>();
     const symbolSet = new Set<string>();
 
     for (const f of unit.files) {
       const norm = f.path.replace(/\\/g, '/').replace(/^\.\//, '');
       ownFiles.add(norm);
-      if (norm.endsWith('.ts') && !norm.endsWith('.spec.ts')) {
-        if (f.newContent) {
-          for (const sym of extractExportedSymbols(norm, f.newContent, sourceFileCache)) {
+      ownDirPrefixes.add(path.posix.dirname(norm));
+      const stem = path.posix.basename(norm).replace(CODE_FILE_EXT_RE, '');
+      if (stem.length >= 3) ownModuleStems.add(stem);
+
+      if (f.oldPath) {
+        const oldNorm = f.oldPath.replace(/\\/g, '/').replace(/^\.\//, '');
+        ownFiles.add(oldNorm);
+        ownDirPrefixes.add(path.posix.dirname(oldNorm));
+        const oldStem = path.posix.basename(oldNorm).replace(CODE_FILE_EXT_RE, '');
+        if (oldStem.length >= 3) {
+          ownModuleStems.add(oldStem);
+          allSearchTerms.add(oldStem);
+        }
+      }
+
+      if (isCodeSourceFile(norm) && !TEST_CODE_FILE_RE.test(norm)) {
+        if (f.status === 'deleted' && stem.length >= 3) {
+          allSearchTerms.add(stem);
+        }
+        let contentForSymbols = f.newContent;
+        // For pure-rename `R100` where diff-parser omitted newContent, read disk/oldPath to get exported symbols
+        if (!contentForSymbols && f.status === 'renamed') {
+          contentForSymbols =
+            (await readExternalFileContent(resolvedRoot, norm, headRef)) ??
+            (f.oldPath ? await readExternalFileContent(resolvedRoot, f.oldPath, headRef) : null) ??
+            undefined;
+        }
+        if (contentForSymbols) {
+          for (const sym of extractExportedSymbols(norm, contentForSymbols, sourceFileCache)) {
             symbolSet.add(sym);
             allWatchedSymbols.add(sym);
+            allSearchTerms.add(sym);
           }
         }
-        // Also extract symbols from deleted diff lines (catches renamed/removed exports — S1-C4-22!)
+        // Also extract symbols from deleted diff lines & multi-line `export { ... }` blocks (S1-C4-22, DESK-H03!)
         if (f.hunks && f.hunks.length > 0) {
-          for (const sym of extractDeletedExportedSymbols(f.hunks)) {
+          for (const sym of extractDeletedExportedSymbols(
+            f.hunks,
+            contentForSymbols,
+            norm,
+            sourceFileCache,
+          )) {
             symbolSet.add(sym);
             allWatchedSymbols.add(sym);
+            allSearchTerms.add(sym);
           }
         }
       }
     }
 
-    if (symbolSet.size === 0) {
+    if (symbolSet.size === 0 && !unit.files.some((f) => f.status === 'deleted' || f.status === 'renamed')) {
       result.set(unit.id, []);
       unit.blastRadius = [];
       continue;
@@ -525,6 +919,9 @@ export async function computeBlastRadius(
     const target: UnitTarget = {
       unit,
       ownFiles,
+      ownDirPrefixes: Array.from(ownDirPrefixes),
+      ownModuleStems: Array.from(ownModuleStems),
+      symbols: symbolSet,
       callerByFile: new Map<string, { caller: BlastRadiusCaller; isImportOnly: boolean }>(),
       externalCallers: [],
       inPrCallers: [],
@@ -541,27 +938,87 @@ export async function computeBlastRadius(
     }
   }
 
-  if (targets.length === 0 || allWatchedSymbols.size === 0) {
+  if (targets.length === 0 || allSearchTerms.size === 0) {
     return result;
   }
 
-  const symbolsList = Array.from(allWatchedSymbols);
-  const gitOk = await runGitGrepBatches(
-    resolvedRoot,
-    symbolsList,
-    allPrFiles,
-    allWatchedSymbols,
-    symbolToTargets,
-  );
-
-  if (!gitOk) {
-    // Clear any partial results from failed git invocation and run async fs fallback
-    for (const target of targets) {
-      target.callerByFile.clear();
-      target.externalCallers.length = 0;
-      target.inPrCallers.length = 0;
+  // Phase 1: Scan all in-PR files directly from in-memory `f.newContent` (accurate even when disk is on `main`!)
+  for (const [relPath, content] of prContentByPath.entries()) {
+    if (isExcludedPath(relPath)) continue;
+    if (isCodeSourceFile(relPath)) {
+      verifyTsCandidateFile(relPath, content, true, targets, sourceFileCache);
+    } else if (relPath.endsWith('.html')) {
+      verifyHtmlCandidateFile(relPath, content, true, allWatchedSymbols, symbolToTargets);
     }
-    await runFsFallbackScan(resolvedRoot, allPrFiles, allWatchedSymbols, symbolToTargets);
+  }
+
+  // Phase 2: Discover external candidate files via fast `git grep -l` (or FS fallback)
+  const searchTermsList = Array.from(allSearchTerms);
+  const gitRes = await discoverCandidateFilesViaGitGrep(resolvedRoot, searchTermsList, headRef);
+  let candidateFiles: Set<string>;
+  if (gitRes.ok) {
+    candidateFiles = gitRes.files;
+  } else {
+    candidateFiles = await discoverCandidateFilesFallback(resolvedRoot, allSearchTerms);
+  }
+
+  // Filter to external non-PR files (PR files were already verified from in-memory `f.newContent`)
+  const externalCandidates = Array.from(candidateFiles)
+    .filter((relPath) => !allPrFiles.has(relPath) && !isExcludedPath(relPath))
+    .sort();
+
+  // Phase 3: Whole-file AST/comment-stripped verification on each external candidate file
+  if (externalCandidates.length > 0) {
+    let cursor = 0;
+    const workerCount = Math.min(FALLBACK_READ_CONCURRENCY, externalCandidates.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < externalCandidates.length) {
+          const relPath = externalCandidates[cursor++];
+          const content = await readExternalFileContent(resolvedRoot, relPath, headRef);
+          if (content === null) continue;
+
+          if (isCodeSourceFile(relPath)) {
+            verifyTsCandidateFile(relPath, content, false, targets, sourceFileCache);
+          } else if (relPath.endsWith('.html')) {
+            // Load companion .ts file if present so HTML matches require real component import/binding
+            const compTsRel = relPath.replace(/\.html$/i, '.ts');
+            const compTsContent =
+              prContentByPath.get(compTsRel) ??
+              (await readExternalFileContent(resolvedRoot, compTsRel, headRef));
+            let companionImported: Set<string> | undefined;
+            if (compTsContent) {
+              companionImported = new Set<string>();
+              try {
+                const compSf = getOrParseSourceFile(compTsRel, compTsContent, sourceFileCache);
+                for (const stmt of compSf.statements) {
+                  if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+                    if (stmt.importClause.name) companionImported.add(stmt.importClause.name.text);
+                    const nb = stmt.importClause.namedBindings;
+                    if (nb && ts.isNamedImports(nb)) {
+                      for (const el of nb.elements) {
+                        companionImported.add(el.name.text);
+                        if (el.propertyName) companionImported.add(el.propertyName.text);
+                      }
+                    }
+                  }
+                }
+              } catch {
+                companionImported = undefined;
+              }
+            }
+            verifyHtmlCandidateFile(
+              relPath,
+              content,
+              false,
+              allWatchedSymbols,
+              symbolToTargets,
+              companionImported,
+            );
+          }
+        }
+      }),
+    );
   }
 
   for (const target of targets) {

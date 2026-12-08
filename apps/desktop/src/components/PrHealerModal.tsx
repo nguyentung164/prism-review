@@ -382,13 +382,23 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
     return activeDiffText.replace(/\r\n/g, '\n').split('\n');
   }, [activeDiffText]);
 
-  const canApply = Boolean(
+  const compilerRegressed = Boolean(
+    session?.compilerBefore &&
+      session?.compilerAfter &&
+      (session.compilerAfter.totalErrors > session.compilerBefore.totalErrors ||
+        (session.compilerAfter.brokenExternalCallers ?? 0) >
+          (session.compilerBefore.brokenExternalCallers ?? 0))
+  );
+
+  const hasApplicablePatch = Boolean(
     session &&
       !running &&
       !applying &&
       session.filePatches.length > 0 &&
       (session.status === 'verified-ready' || session.status === 'partial'),
   );
+
+  const canApply = hasApplicablePatch && !compilerRegressed;
 
   const canDiscard = Boolean(
     session &&
@@ -975,6 +985,13 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
                 Đã áp dụng an toàn vào {appliedBackup.appliedFiles.length} file · Đã lưu snapshot
                 Safe Undo
               </span>
+            ) : compilerRegressed && session?.compilerBefore && session?.compilerAfter ? (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-rose-700 dark:text-rose-300">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                Đã chặn Áp dụng: lỗi biên dịch tăng từ {session.compilerBefore.totalErrors} →{' '}
+                {session.compilerAfter.totalErrors} lỗi (tsc). Hãy hủy bản vá hoặc sửa lại trước
+                khi ghi vào nhánh làm việc.
+              </span>
             ) : session ? (
               <span className="truncate">{session.summary}</span>
             ) : (
@@ -1025,17 +1042,34 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
               </button>
             )}
 
-            {canApply && session && (
+            {hasApplicablePatch && session && (
               <button
                 type="button"
-                onClick={() => void onApplyPatch(session.id)}
-                disabled={applying}
-                className="prism-btn-glow inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-semibold"
+                onClick={() => {
+                  if (!canApply) return;
+                  void onApplyPatch(session.id);
+                }}
+                disabled={applying || compilerRegressed}
+                title={
+                  compilerRegressed
+                    ? 'Bị chặn vì bản vá làm tăng số lỗi biên dịch (tsc)'
+                    : undefined
+                }
+                className={
+                  compilerRegressed
+                    ? 'inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg bg-rose-500/15 px-4 py-1.5 text-xs font-semibold text-rose-700 opacity-75 dark:text-rose-300'
+                    : 'prism-btn-glow inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-semibold'
+                }
               >
                 {applying ? (
                   <>
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     Đang áp dụng...
+                  </>
+                ) : compilerRegressed ? (
+                  <>
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    Bị chặn (Lỗi compile tăng)
                   </>
                 ) : (
                   <>

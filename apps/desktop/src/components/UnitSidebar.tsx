@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { AngularUnit, FeatureCluster, Finding, ReadingChapterId } from '@prism/shared';
 import {
+  compareUnitsByRisk,
   fileBasename,
   inferUnitChapter,
   matchesFilterTab,
@@ -27,6 +28,62 @@ import {
   shortRolePill,
   type ReviewFilterTab
 } from '../utils/format';
+
+function buildUnitDisambiguationHints(units: AngularUnit[]): Map<string, string> {
+  const groups = new Map<string, AngularUnit[]>();
+  for (const u of units) {
+    if (u.riskTier === 'noise' || u.files.every((f) => f.isNoise)) continue;
+    const key = u.name.trim().toLowerCase();
+    const list = groups.get(key) ?? [];
+    list.push(u);
+    groups.set(key, list);
+  }
+
+  const hints = new Map<string, string>();
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+
+    const dirsByUnit = group.map((u) => {
+      const raw = (u.basePath || u.files[0]?.path || '').replace(/\\/g, '/');
+      const segs = raw.split('/').filter(Boolean);
+      let dir = segs.length > 1 ? segs.slice(0, -1) : [];
+      if (dir[0] === 'src' && dir[1] === 'app' && dir.length > 2) {
+        dir = dir.slice(2);
+      } else if (dir[0] === 'src' && dir.length > 1) {
+        dir = dir.slice(1);
+      }
+      return { unit: u, dir };
+    });
+
+    let commonPrefixLen = 0;
+    const minLen = Math.min(...dirsByUnit.map((d) => d.dir.length));
+    while (
+      commonPrefixLen < minLen &&
+      dirsByUnit.every((d) => d.dir[commonPrefixLen] === dirsByUnit[0].dir[commonPrefixLen])
+    ) {
+      commonPrefixLen++;
+    }
+
+    for (const { unit, dir } of dirsByUnit) {
+      if (dir.length === 0) {
+        if (unit.featureCluster) hints.set(unit.id, `${unit.featureCluster}/`);
+        continue;
+      }
+      const startIdx =
+        commonPrefixLen > 1 && commonPrefixLen < dir.length ? commonPrefixLen - 1 : 0;
+      const slice = dir.slice(startIdx);
+      let label =
+        slice.length > 3
+          ? `${slice.slice(0, 2).join('/')}/…/${slice[slice.length - 1]}`
+          : `${slice.join('/')}/`;
+      if (startIdx > 0 && !label.startsWith('features/') && !label.startsWith('modules/')) {
+        label = `…/${label}`;
+      }
+      hints.set(unit.id, label);
+    }
+  }
+  return hints;
+}
 
 export type SidebarGroupMode = 'risk' | 'cluster' | 'chapters';
 
@@ -182,6 +239,17 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       [units]
     );
 
+    const disambiguationHints = useMemo(() => buildUnitDisambiguationHints(units), [units]);
+
+    const riskSortedUnits = useMemo(() => {
+      if (groupMode !== 'risk') return orderedUnits;
+      const counts = new Map<string, number>();
+      for (const [unitId, list] of findingsByUnit.entries()) {
+        counts.set(unitId, list.length);
+      }
+      return [...orderedUnits].sort((a, b) => compareUnitsByRisk(a, b, counts));
+    }, [groupMode, orderedUnits, findingsByUnit]);
+
     const noiseFiles = useMemo(() => {
       const items: Array<{
         unitId: string;
@@ -191,8 +259,12 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         deletions: number;
       }> = [];
       for (const u of units) {
+        // Only list files from pure-noise units so noise files inside active mixed triplets
+        // are never double-counted between the active unit list and the Noise Drawer.
+        const isPureNoiseUnit = u.riskTier === 'noise' || u.files.every((f) => f.isNoise);
+        if (!isPureNoiseUnit) continue;
         for (const f of u.files) {
-          if (f.isNoise) {
+          if (f.isNoise || u.riskTier === 'noise') {
             items.push({
               unitId: u.id,
               path: f.path,
@@ -270,6 +342,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     const renderUnitCard = (unit: AngularUnit) => {
       const isSelected = unit.id === selectedUnitId;
       const isReviewed = reviewedUnitIds.has(unit.id);
+      const disambiguationHint = disambiguationHints.get(unit.id);
       const unitFindings = findingsByUnit.get(unit.id) ?? [];
       const pendingFindings = unitFindings.filter((f) => f.decision === 'pending');
       const pendingCount = pendingFindings.length;
@@ -298,6 +371,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
           data-unit-id={unit.id}
           type="button"
           onClick={() => onSelectUnit(unit.id)}
+          title={unit.basePath || unit.files[0]?.path || unit.name}
           className={`group relative flex w-full flex-col gap-1.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
             isSelected
               ? 'bg-[var(--bg-active)] before:absolute before:inset-y-1.5 before:left-0 before:w-[3px] before:rounded-r-full before:bg-violet-500'
@@ -311,7 +385,10 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               ) : (
                 <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
               )}
-              <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+              <span
+                className="truncate text-xs font-semibold text-[var(--text-primary)]"
+                title={unit.basePath || unit.files[0]?.path || unit.name}
+              >
                 {unit.name}
               </span>
             </div>
@@ -338,6 +415,15 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               </span>
             ) : null}
           </div>
+
+          {disambiguationHint && (
+            <div
+              className="truncate pl-4 font-mono text-[10px] leading-tight text-[var(--text-muted)]"
+              title={unit.basePath || unit.files[0]?.path || disambiguationHint}
+            >
+              {disambiguationHint}
+            </div>
+          )}
 
           {/* Calm Neutral Mini Role Pills + Diff Stats */}
           <div className="flex items-center justify-between gap-2">
@@ -547,7 +633,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               )}
             </div>
           ) : groupMode === 'risk' ? (
-            <div className="flex flex-col gap-0.5">{orderedUnits.map(renderUnitCard)}</div>
+            <div className="flex flex-col gap-0.5">{riskSortedUnits.map(renderUnitCard)}</div>
           ) : groupMode === 'chapters' ? (
             <div className="flex flex-col gap-2.5">
               {groupedByChapter.map((chapter) => {

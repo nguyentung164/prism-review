@@ -41,7 +41,7 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'structure',
     category: 'structure',
     severity: 'high',
-    globs: ['**/*.const.ts', '**/*.constants.ts', '**/constants.ts', '**/const.ts'],
+    globs: ['**/*.const.ts', '**/*.constant.ts', '**/*.constants.ts', '**/constants.ts', '**/const.ts'],
     goodExample: `src/app/shared/constants/order.constants.ts`,
     badExample: `src/app/features/orders/components/order-card/order-card.const.ts`,
     source: 'builtin'
@@ -55,7 +55,16 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ast-builtin',
     category: 'structure',
     severity: 'high',
-    globs: ['src/app/features/**/*.ts'],
+    globs: [
+      '**/src/app/features/**/*.ts',
+      '**/features/**/*.ts',
+      '!**/shared/features/**',
+      '!**/core/features/**',
+      '!**/common/features/**',
+      '!**/*.spec.ts',
+      '!**/*.test.ts',
+    ],
+    excludeGlobs: ['**/shared/features/**', '**/*.spec.ts', '**/*.test.ts'],
     goodExample: `import { OrderSummary } from '@shared/models/order.model';`,
     badExample: `import { OrderHelper } from '../../orders/components/order-list/order.helper';`,
     source: 'builtin'
@@ -119,7 +128,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'consistency',
     category: 'consistency',
     severity: 'medium',
-    globs: ['**/*.component.ts'],
+    globs: ['**/*.ts', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     source: 'builtin'
   },
   {
@@ -145,7 +155,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ast-builtin',
     category: 'ast',
     severity: 'critical',
-    globs: ['**/*.component.ts', '**/*.directive.ts'],
+    globs: ['**/*.ts', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     goodExample: `this.orderService.list$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(...);`,
     badExample: `this.orderService.list$.subscribe(data => this.items = data);`,
     source: 'builtin'
@@ -159,7 +170,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ast-builtin',
     category: 'ast',
     severity: 'high',
-    globs: ['**/*.ts'],
+    globs: ['**/*.ts', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     goodExample: `this.route.params.pipe(switchMap(p => this.api.getOrder(p['id']))).subscribe(...);`,
     badExample: `this.route.params.subscribe(p => { this.api.getOrder(p['id']).subscribe(...); });`,
     source: 'builtin'
@@ -173,7 +185,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ast-builtin',
     category: 'ast',
     severity: 'medium',
-    globs: ['**/*.component.ts'],
+    globs: ['**/*.ts', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     goodExample: `@Component({ ..., changeDetection: ChangeDetectionStrategy.OnPush })`,
     badExample: `@Component({ selector: 'app-foo', templateUrl: './foo.component.html' })`,
     source: 'builtin'
@@ -187,7 +200,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ast-builtin',
     category: 'structure',
     severity: 'high',
-    globs: ['**/*.component.ts'],
+    globs: ['**/*.ts', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     source: 'builtin'
   },
   {
@@ -199,7 +213,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ast-builtin',
     category: 'ast',
     severity: 'high',
-    globs: ['**/*.component.html'],
+    globs: ['**/*.html', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     goodExample: `{{ item.price | currencyVnd }} hoặc {{ totalSignal() }}`,
     badExample: `{{ formatTotalPrice(item) }}`,
     source: 'builtin'
@@ -213,19 +228,21 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ast-builtin',
     category: 'ast',
     severity: 'medium',
-    globs: ['**/*.component.html'],
+    globs: ['**/*.html', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     source: 'builtin'
   },
   {
     id: 'ng-xss-innerhtml',
     name: 'Binding [innerHTML] không qua DomSanitizer / nguy cơ XSS',
     description:
-      'Gán trực tiếp dữ liệu động vào [innerHTML] có thể gây XSS nếu dữ liệu đến từ người dùng hoặc API chưa làm sạch.',
+      'Gán trực tiếp dữ liệu động vào [innerHTML] hoặc gọi DOM XSS sinks / bypassSecurityTrust* không qua sanitizer có thể gây lỗ hổng XSS.',
     enabled: true,
     engine: 'ast-builtin',
     category: 'security',
     severity: 'critical',
-    globs: ['**/*.component.html'],
+    globs: ['**/*.html', '**/*.ts', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     source: 'builtin'
   },
   {
@@ -237,7 +254,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ast-builtin',
     category: 'ast',
     severity: 'medium',
-    globs: ['**/*.ts', '!**/*.spec.ts'],
+    globs: ['**/*.ts', '!**/*.spec.ts', '!**/*.test.ts', '!**/*.d.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts', '**/*.d.ts'],
     source: 'builtin'
   },
   {
@@ -249,19 +267,20 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ast-builtin',
     category: 'ast',
     severity: 'low',
-    globs: ['**/*.ts', '!**/*.spec.ts'],
+    globs: ['**/*.ts', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     source: 'builtin'
   },
   {
     id: 'scss-hardcoded-hex',
-    name: 'Hardcode mã màu HEX trong SCSS thay vì dùng design token',
+    name: 'Hardcode mã màu HEX trong SCSS/CSS thay vì dùng design token',
     description:
       'Nên dùng biến CSS/SCSS design token (var(--color-*), $primary) thay vì hardcode mã màu HEX rải rác.',
     enabled: true,
     engine: 'ast-builtin',
     category: 'ast',
     severity: 'low',
-    globs: ['**/*.scss'],
+    globs: ['**/*.scss', '**/*.css'],
     source: 'builtin'
   },
   {
@@ -275,7 +294,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     pattern: 'effect(() => { $$$BEFORE $SIG.set($$$VAL) $$$AFTER })',
     category: 'ast',
     severity: 'high',
-    globs: ['**/*.ts', '!**/*.spec.ts'],
+    globs: ['**/*.ts', '!**/*.spec.ts', '!**/*.test.ts'],
+    excludeGlobs: ['**/*.spec.ts', '**/*.test.ts'],
     goodExample: `readonly doubled = computed(() => this.count() * 2);`,
     badExample: `effect(() => { this.doubled.set(this.count() * 2); });`,
     source: 'builtin'
@@ -317,6 +337,143 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     source: 'builtin'
   },
 
+  // ── 4b. Full-Stack (React / Next.js / NestJS) & FE↔BE Contract Bridge Rules
+  {
+    id: 'nextjs-client-server-boundary',
+    name: 'Vi phạm ranh giới Next.js Client / Server Component',
+    description:
+      "Phát hiện Client Component ('use client') import module server-only (fs, prisma, next/headers...) hoặc Server Component gọi React client hooks / browser globals (window, document) mà thiếu 'use client'.",
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'ast',
+    severity: 'high',
+    globs: ['**/*.ts', '**/*.tsx', '**/*.js', '**/*.jsx', '!**/*.spec.*', '!**/*.test.*'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*'],
+    goodExample: `// Server Component gọi DB trực tiếp; Client Component có 'use client' chỉ gọi Server Action hoặc fetch API`,
+    badExample: `'use client';\nimport { prisma } from '@/lib/prisma';`,
+    source: 'builtin'
+  },
+  {
+    id: 'react-useeffect-missing-cleanup',
+    name: 'React useEffect thiếu hàm cleanup tài nguyên',
+    description:
+      'Phát hiện useEffect / useLayoutEffect đăng ký addEventListener, setInterval, setTimeout, WebSocket, Observer hoặc subscription mà không trả về hàm cleanup.',
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'ast',
+    severity: 'high',
+    globs: ['**/*.tsx', '**/*.jsx', '**/*.ts', '**/*.js', '!**/*.spec.*', '!**/*.test.*'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*'],
+    goodExample: `useEffect(() => {\n  const id = setInterval(tick, 1000);\n  return () => clearInterval(id);\n}, []);`,
+    badExample: `useEffect(() => {\n  setInterval(tick, 1000);\n}, []);`,
+    source: 'builtin'
+  },
+  {
+    id: 'react-dangerously-set-innerhtml',
+    name: 'Dùng dangerouslySetInnerHTML không qua bộ lọc XSS',
+    description:
+      'Chèn HTML thô vào dangerouslySetInnerHTML mà chưa làm sạch bằng DOMPurify.sanitize() gây nguy cơ Cross-Site Scripting (XSS) nghiêm trọng.',
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'security',
+    severity: 'critical',
+    globs: ['**/*.{tsx,jsx,ts,mts,js,mjs}', '!**/*.spec.*', '!**/*.test.*'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*'],
+    goodExample: `<div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html) }} />`,
+    badExample: `<div dangerouslySetInnerHTML={{ __html: rawHtml }} />`,
+    source: 'builtin'
+  },
+  {
+    id: 'react-index-as-key',
+    name: 'Dùng chỉ số mảng (index) làm React JSX key',
+    description:
+      'Sử dụng tham số index trong .map((item, idx) => <Row key={idx} />) gây sai state và re-render DOM lỗi khi danh sách thêm/xóa/sắp xếp.',
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'ast',
+    severity: 'medium',
+    globs: ['**/*.tsx', '**/*.jsx', '!**/*.spec.*', '!**/*.test.*'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*'],
+    goodExample: `{items.map((item) => <OrderRow key={item.id} item={item} />)}`,
+    badExample: `{items.map((item, index) => <OrderRow key={index} item={item} />)}`,
+    source: 'builtin'
+  },
+  {
+    id: 'nestjs-missing-auth-guard',
+    name: 'Backend / NestJS mutation route thiếu Auth Guard / @UseGuards() / @Public()',
+    description:
+      'Endpoint thay đổi dữ liệu (@Post, @Put, @Patch, @Delete trên NestJS hoặc Express/Fastify route) phải khai báo @UseGuards(...) / auth middleware hoặc đánh dấu @Public() tường minh.',
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'security',
+    severity: 'critical',
+    globs: ['**/*.{ts,mts,cts,js,mjs,cjs}', '!**/*.spec.*', '!**/*.test.*'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*'],
+    goodExample: `@UseGuards(JwtAuthGuard)\n@Post('orders')\ncreateOrder(@Body() dto: CreateOrderDto) {}`,
+    badExample: `@Post('orders')\ncreateOrder(@Body() dto: CreateOrderDto) {}`,
+    source: 'builtin'
+  },
+  {
+    id: 'nestjs-unvalidated-body',
+    name: 'NestJS @Body() không dùng DTO class để validate',
+    description:
+      'Tham số @Body() khai báo kiểu any / unknown / object / Record / inline type khiến NestJS ValidationPipe không thể kiểm tra dữ liệu đầu vào tại runtime.',
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'ast',
+    severity: 'medium',
+    globs: ['**/*.{ts,mts,cts,js,mjs,cjs}', '!**/*.spec.*', '!**/*.test.*'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*'],
+    goodExample: `@Post()\ncreate(@Body() dto: CreateOrderDto) {}`,
+    badExample: `@Post()\ncreate(@Body() payload: Record<string, unknown>) {}`,
+    source: 'builtin'
+  },
+  {
+    id: 'nestjs-raw-sql-interpolation',
+    name: 'Nội suy chuỗi trực tiếp trong Raw SQL (SQL Injection)',
+    description:
+      'Ghép chuỗi hoặc nội suy biến ${...} trực tiếp vào truy vấn SQL (.query(), .execute(), .where(), $queryRawUnsafe) gây lỗ hổng SQL Injection nghiêm trọng.',
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'security',
+    severity: 'critical',
+    globs: ['**/*.{ts,mts,cts,tsx,js,mjs,cjs,jsx}', '!**/*.spec.*', '!**/*.test.*'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*'],
+    goodExample: `await this.db.query('SELECT * FROM users WHERE id = $1', [userId]);`,
+    badExample: `await this.db.query(\`SELECT * FROM users WHERE id = \${userId}\`);`,
+    source: 'builtin'
+  },
+  {
+    id: 'nestjs-n-plus-one-loop',
+    name: 'Truy vấn DB / HTTP với await bên trong vòng lặp (N+1)',
+    description:
+      'Thực hiện await truy vấn DB/repository/HTTP tuần tự trong for/while gây bài toán N+1 query, tăng độ trễ và cạn connection pool.',
+    enabled: true,
+    engine: 'ast-builtin',
+    category: 'ast',
+    severity: 'high',
+    globs: ['**/*.{ts,mts,cts,tsx,js,mjs,cjs,jsx}', '!**/*.spec.*', '!**/*.test.*'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*'],
+    goodExample: `const orders = await this.orderRepo.findBy({ id: In(orderIds) });`,
+    badExample: `for (const id of orderIds) { const order = await this.orderRepo.findOneBy({ id }); }`,
+    source: 'builtin'
+  },
+  {
+    id: 'fullstack-api-contract-drift',
+    name: 'Lệch hợp đồng API giữa Frontend và Backend (FE↔BE Contract Drift)',
+    description:
+      'Đối chiếu AST các lời gọi HTTP phía Frontend (Angular/React/Next.js) với endpoint & DTO phía Backend (NestJS/Express) để phát hiện sai HTTP method hoặc lệch field DTO.',
+    enabled: true,
+    engine: 'structure',
+    category: 'ast',
+    severity: 'high',
+    globs: ['**/*.ts', '**/*.tsx', '**/*.js', '**/*.jsx', '!**/*.spec.*', '!**/*.test.*'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*'],
+    goodExample: `// Shared DTO contract khớp giữa Frontend HttpClient.post<OrderDto>('/api/orders') và Backend @Post('orders'): OrderDto`,
+    badExample: `// Frontend gọi PUT /api/orders với field totalAmount nhưng Backend chỉ có PATCH /api/orders với field totalPrice`,
+    source: 'builtin'
+  },
+
   // ── 5. Scoped Semantic AI Auditors (Claude Code / Codex CLI) ─────────────
   {
     id: 'ai-business-logic-and-edge-cases',
@@ -327,7 +484,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ai-scoped',
     category: 'ai-logic',
     severity: 'high',
-    globs: ['**/*.component.ts', '**/*.component.html', '**/*.service.ts', '**/*.store.ts'],
+    globs: ['**/*.ts', '**/*.tsx', '**/*.html', '!**/*.spec.*', '!**/*.test.*', '!**/*.d.ts'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*', '**/*.d.ts'],
     triggers: ['subscribe', 'http', 'submit', 'save', 'delete', 'pay', 'effect', 'computed', 'Router'],
     promptInstruction:
       'Review this Angular logical unit (TS + HTML paired together) for REAL bugs only: business logic errors, race conditions, double-click submit bugs, missing error/loading/empty states, stale closures, broken template bindings, or null-dereference risks. Ignore formatting/nitpicks.',
@@ -357,7 +515,8 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     engine: 'ai-scoped',
     category: 'security',
     severity: 'critical',
-    globs: ['**/*route*.ts', '**/*guard*.ts', '**/*interceptor*.ts', '**/*auth*.ts', '**/*.service.ts'],
+    globs: ['**/*.ts', '**/*.tsx', '!**/*.spec.*', '!**/*.test.*', '!**/*.d.ts'],
+    excludeGlobs: ['**/*.spec.*', '**/*.test.*', '**/*.d.ts'],
     triggers: ['canActivate', 'HttpInterceptor', 'localStorage', 'sessionStorage', 'token', 'password', 'role', 'permission'],
     promptInstruction:
       'Audit routing, auth guards, interceptors, and API service changes for missing route guards, authorization bypass, insecure token storage, sensitive PII leakage, or breaking API request/response contract changes.',

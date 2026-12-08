@@ -15,6 +15,8 @@ import { detectLanguage, tokenizeLine } from '../utils/syntax';
 interface CodePeekModalProps {
   open: boolean;
   repoPath: string;
+  runId?: string;
+  headRef?: string;
   filePath: string | null;
   line: number;
   title?: string;
@@ -29,6 +31,8 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
   ({
     open,
     repoPath,
+    runId,
+    headRef,
     filePath,
     line,
     title,
@@ -57,7 +61,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
       setSlice(null);
 
       void apiClient
-        .getFileSlice(repoPath, filePath, Math.max(1, line), 15)
+        .getFileSlice(repoPath, filePath, Math.max(1, line), 15, { runId, headRef })
         .then((res) => {
           if (!cancelled) setSlice(res);
         })
@@ -75,7 +79,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
       return () => {
         cancelled = true;
       };
-    }, [open, repoPath, filePath, line]);
+    }, [open, repoPath, runId, headRef, filePath, line]);
 
     useEffect(() => {
       if (!open || !slice) return;
@@ -96,10 +100,11 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
 
     if (!open || !filePath) return null;
 
+    const displayLine = slice?.highlightLine ?? Math.max(1, line || 1);
     const resolvedEditorLabel = editorLabel || 'VS Code';
 
     const handleOpenInEditor = () => {
-      const targetLine = slice?.highlightLine || line || 1;
+      const targetLine = displayLine;
       if (onOpenInEditor) {
         onOpenInEditor(filePath, targetLine);
         return;
@@ -111,7 +116,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
     };
 
     const handleCopyPath = async () => {
-      const text = `${filePath}:${line}`;
+      const text = `${filePath}:${displayLine}`;
       try {
         if (navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(text);
@@ -147,7 +152,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
         <div
           role="dialog"
           aria-modal="true"
-          aria-label={`Xem nhanh ${fileBasename(filePath)}:${line}`}
+          aria-label={`Xem nhanh ${fileBasename(filePath)}:${displayLine}`}
           className="prism-modal animate-fade-slide-up flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl"
           onClick={(e) => e.stopPropagation()}
         >
@@ -160,7 +165,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
-                    {fileBasename(filePath)}:{line}
+                    {fileBasename(filePath)}:{displayLine}
                   </span>
                   {title && (
                     <span className="shrink-0 rounded-md bg-violet-500/14 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
@@ -198,6 +203,7 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
               <button
                 type="button"
                 onClick={onClose}
+                aria-label="Đóng"
                 className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 title="Đóng (ESC)"
               >

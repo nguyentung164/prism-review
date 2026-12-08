@@ -53,6 +53,29 @@ function normalizeJumpFilePath(rawPath: string): string {
   return rawPath.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
 }
 
+function buildRunRevision(run: ReviewRun | null): string {
+  if (!run) return '';
+  let pending = 0;
+  let accepted = 0;
+  let dismissed = 0;
+  let fp = 0;
+  let hash = 2166136261;
+  for (const f of run.findings) {
+    if (!f.shadow) {
+      if (f.decision === 'pending') pending++;
+      else if (f.decision === 'accepted') accepted++;
+      else if (f.decision === 'dismissed') dismissed++;
+      else if (f.decision === 'false-positive') fp++;
+    }
+    const token = `${f.id}:${f.decision}:${f.shadow ? 1 : 0}`;
+    for (let i = 0; i < token.length; i++) {
+      hash ^= token.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+  }
+  return `${run.id}:${run.status}:${run.completedAt ?? ''}:${run.findings.length}:${pending}/${accepted}/${dismissed}/${fp}:${(hash >>> 0).toString(36)}`;
+}
+
 export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   open,
   run,
@@ -80,7 +103,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     graph: ArchitectureGraph;
   } | null>(() => {
     const cached = run ? apiClient.peekArchifyBundle(run.id) : null;
-    const rev = run ? `${run.id}:${run.status}:${run.completedAt ?? ''}:${run.findings.length}` : '';
+    const rev = buildRunRevision(run);
     return cached && run ? { runId: run.id, revision: rev, graph: cached.architecture } : null;
   });
   const [fetchedArchifyBundle, setFetchedArchifyBundle] = useState<{
@@ -89,14 +112,12 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     bundle: ArchifyDiagramBundle;
   } | null>(() => {
     const cached = run ? apiClient.peekArchifyBundle(run.id) : null;
-    const rev = run ? `${run.id}:${run.status}:${run.completedAt ?? ''}:${run.findings.length}` : '';
+    const rev = buildRunRevision(run);
     return cached && run ? { runId: run.id, revision: rev, bundle: cached } : null;
   });
   const [graphLoading, setGraphLoading] = useState(false);
 
-  const runRevision = run
-    ? `${run.id}:${run.status}:${run.completedAt ?? ''}:${run.findings.length}`
-    : '';
+  const runRevision = useMemo(() => buildRunRevision(run), [run]);
   const prevRunIdRef = useRef<string | null>(run?.id ?? null);
   const prevRunRevisionRef = useRef<string>(runRevision);
   const fetchedGraphRevRef = useRef<string | null>(fetchedGraph?.revision ?? null);
@@ -116,14 +137,14 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     }
   }, [open, initialTab]);
 
-  // Lazily load 60s PR Walkthrough & AI Slop Radar when switching to Tab 3
+  // Lazily load 60s PR Walkthrough & AI Slop Radar when switching to Tab 3 or after triage revision changes
   useEffect(() => {
     if (open && activeTab === 'walkthrough') {
       onEnsureWalkthrough?.();
     }
-  }, [open, activeTab, onEnsureWalkthrough]);
+  }, [open, activeTab, runRevision, onEnsureWalkthrough]);
 
-  // Reset local modal state cleanly when run.id changes or run revision mutates (e.g. AI completion / finding edit)
+  // Reset local modal state cleanly when run.id changes or run revision mutates (e.g. AI completion / finding triage)
   useEffect(() => {
     const nextRunId = run?.id ?? null;
     if (prevRunIdRef.current !== nextRunId) {
@@ -145,8 +166,11 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
       archifyFailedRevRef.current = null;
       setFetchedArchifyBundle(null);
       setFetchedGraph(null);
+      if (open && activeTab === 'walkthrough') {
+        onRefreshWalkthrough?.();
+      }
     }
-  }, [run?.id, runRevision]);
+  }, [run?.id, runRevision, open, activeTab, onRefreshWalkthrough]);
 
   // Lazily fetch Archify Pro Multi-Diagram Bundle when opening Graph/Archify tab
   useEffect(() => {
@@ -392,7 +416,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     [run]
   );
 
-  const mergeGate = useMemo(() => (run ? computeMergeReadiness(run) : null), [run]);
+  const mergeGate = useMemo(() => (run ? computeMergeReadiness(run) : null), [run, runRevision]);
 
   if (!open || !run) return null;
 
@@ -621,6 +645,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                 handleNormalizedJumpToFile(filePath, line);
                 onClose();
               }}
+              onPeekExternalFile={onPeekExternalFile}
             />
           ) : activeTab === 'graph' ? (
             <ArchitectureGraphView

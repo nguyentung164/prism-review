@@ -22,8 +22,19 @@ import type {
 } from '@prism/shared';
 import { runClaudeStructured } from '../ai/claude-cli.js';
 import { runCodexStructured } from '../ai/codex-cli.js';
+import {
+  BASE_CLI_HARNESS_TOKENS_CLAUDE,
+  BASE_CLI_HARNESS_TOKENS_CODEX,
+  calculateCostUsd,
+  estimateTokensFromText,
+  evaluateBudgetGuard,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
+  LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
+  resolveModelRates,
+} from '../ai/pricing.js';
 import { runCompilerCheck } from '../analyzer/compiler-check.js';
 import { applyFindingFixToLocalFile } from '../rules/local-patch.js';
+import type { PrismDatabase } from '../storage/db.js';
 import { runPrRuntimeVerification } from './playwright-runner.js';
 import { generatePrTestPlan } from './pr-test-planner.js';
 import { applySelfHealingProposal } from './self-healer.js';
@@ -41,6 +52,55 @@ const AI_FIX_TIMEOUT_MS = 90_000;
 const HIGH_CONFIDENCE_SELECTOR_THRESHOLD = 0.75;
 const MAX_EVIDENCE_FILES = 6;
 const MAX_EVIDENCE_FILE_CHARS = 12_000;
+
+const SPEC_FILE_RE =
+  /(?:\.(?:spec|e2e|e2e-spec|cy|test|pw|playwright)\.(?:ts|tsx|js|jsx|mts|cts))$/i;
+
+const ALLOWED_AI_PATCH_EXT_RE =
+  /\.(?:[cm]?[jt]sx?|html?|css|scss|sass|less|vue|svelte|graphql|gql|prisma|sql|py|go|rs|java|kt|cs|rb|php|swift)$/i;
+
+const FORBIDDEN_AI_PATCH_DIRS = new Set([
+  '.git',
+  '.github',
+  '.vscode',
+  '.husky',
+  'node_modules',
+]);
+
+const FORBIDDEN_AI_PATCH_BASENAMES = new Set([
+  'package.json',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+  'npm-shrinkwrap.json',
+  'tsconfig.json',
+  '.npmrc',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.gitconfig',
+  '.gitattributes',
+  '.gitignore',
+  '.env',
+]);
+
+const SAFE_VHEAL_BACKUP_ID_RE = /^vheal-bak-[a-zA-Z0-9_-]{8,128}$/;
+
+function isSafeAiPatchTargetPath(relPosixPath: string): boolean {
+  const norm = normalizePosixRelativePath(relPosixPath);
+  if (!norm || hasForbiddenGitSegment(norm)) return false;
+  const segments = norm.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+  for (const seg of segments.slice(0, -1)) {
+    if (FORBIDDEN_AI_PATCH_DIRS.has(seg.toLowerCase())) return false;
+  }
+  const base = segments[segments.length - 1].toLowerCase();
+  if (FORBIDDEN_AI_PATCH_BASENAMES.has(base) || base.startsWith('.env.') || /^tsconfig\..*\.json$/i.test(base)) {
+    return false;
+  }
+  return ALLOWED_AI_PATCH_EXT_RE.test(base);
+}
 
 const IGNORED_COPY_DIRS = new Set([
   '.git',
@@ -65,6 +125,7 @@ export interface AiVerificationFixPatch {
 }
 
 export interface VerificationHealLoopDeps {
+  db?: PrismDatabase;
   generatePlan?: (
     run: ReviewRun,
     baseUrl?: string,
@@ -84,8 +145,19 @@ export interface VerificationHealLoopDeps {
 
 interface CapturedFileSnapshot {
   relativePosixPath: string;
+  baselineSha256: string | null;
   afterBuffer: Buffer;
   fileMode: number;
+}
+
+function sha256Buffer(buffer: Buffer): string {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+function createLoopStatusError(message: string, statusCode: number): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
 }
 
 interface StoredVerificationHealLoop {
@@ -191,8 +263,27 @@ async function resolveSafePathInRepo(
     throw new Error(`Security violation: path "${relFilePath}" escapes repository boundary.`);
   }
 
+  // Inspect lstat first so broken symlinks (e.g. `src/hook -> ../.git/hooks/pre-commit`) are rejected
+  // instead of falling into the non-existent ENOENT branch.
+  let existingLstat: Awaited<ReturnType<typeof fs.lstat>> | null = null;
   try {
-    const realTarget = await fs.realpath(candidate);
+    existingLstat = await fs.lstat(candidate);
+  } catch (lstatErr) {
+    const code = (lstatErr as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') {
+      throw lstatErr;
+    }
+  }
+
+  if (existingLstat) {
+    let realTarget: string;
+    try {
+      realTarget = await fs.realpath(candidate);
+    } catch {
+      throw new Error(
+        `Security violation: refusing dangling or unresolvable symlink "${relFilePath}".`,
+      );
+    }
     if (!isContainedInDir(realTarget, rootReal)) {
       throw new Error(`Security violation: symlink "${relFilePath}" escapes repository boundary.`);
     }
@@ -210,47 +301,60 @@ async function resolveSafePathInRepo(
       exists: true,
       fileMode: stat.mode & 0o777,
     };
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== 'ENOENT') {
-      throw err;
-    }
-    if (opts?.mustExist) {
-      throw new Error(`File does not exist inside workspace: "${normalized}".`);
-    }
-
-    // Verify nearest existing ancestor does not symlink outside rootReal
-    let cursor = path.dirname(candidate);
-    while (cursor !== path.dirname(cursor)) {
-      try {
-        const ancestorReal = await fs.realpath(cursor);
-        if (ancestorReal !== rootReal && !isContainedInDir(ancestorReal, rootReal)) {
-          throw new Error(
-            `Security violation: parent directory of "${relFilePath}" resolves outside workspace.`,
-          );
-        }
-        break;
-      } catch (innerErr) {
-        const innerCode = (innerErr as NodeJS.ErrnoException | undefined)?.code;
-        if (innerCode === 'ENOENT') {
-          cursor = path.dirname(cursor);
-          continue;
-        }
-        throw innerErr;
-      }
-    }
-
-    const relPosix = path.relative(rootReal, candidate).split(path.sep).join('/');
-    if (hasForbiddenGitSegment(relPosix)) {
-      throw new Error(`Security violation: refusing path inside ".git/": "${relPosix}".`);
-    }
-    return {
-      absolutePath: candidate,
-      relativePosixPath: relPosix,
-      exists: false,
-      fileMode: 0o644,
-    };
   }
+
+  if (opts?.mustExist) {
+    throw new Error(`File does not exist inside workspace: "${normalized}".`);
+  }
+
+  // Target does not exist yet: walk upward to nearest existing ancestor and verify realpath containment
+  // AND check hasForbiddenGitSegment on the RESOLVED path (ancestorReal + remainingTail) so
+  // in-repo directory symlinks pointing to `.git` or `.git/hooks` can never bypass `.git` protection.
+  let cursor = path.dirname(candidate);
+  let ancestorReal: string | null = null;
+  let remainingTail = '';
+  while (cursor !== path.dirname(cursor)) {
+    try {
+      ancestorReal = await fs.realpath(cursor);
+      remainingTail = path.relative(cursor, candidate);
+      break;
+    } catch (innerErr) {
+      const innerCode = (innerErr as NodeJS.ErrnoException | undefined)?.code;
+      if (innerCode === 'ENOENT') {
+        cursor = path.dirname(cursor);
+        continue;
+      }
+      throw innerErr;
+    }
+  }
+
+  if (!ancestorReal) {
+    throw new Error(
+      `Security violation: unable to resolve parent directory of "${relFilePath}" inside workspace.`,
+    );
+  }
+
+  if (ancestorReal !== rootReal && !isContainedInDir(ancestorReal, rootReal)) {
+    throw new Error(
+      `Security violation: parent directory of "${relFilePath}" resolves outside workspace.`,
+    );
+  }
+
+  const resolvedTarget = path.resolve(ancestorReal, remainingTail);
+  if (!isContainedInDir(resolvedTarget, rootReal)) {
+    throw new Error(`Security violation: resolved path "${relFilePath}" escapes repository boundary.`);
+  }
+
+  const resolvedRelPosix = path.relative(rootReal, resolvedTarget).split(path.sep).join('/');
+  if (hasForbiddenGitSegment(resolvedRelPosix)) {
+    throw new Error(`Security violation: refusing path inside ".git/": "${resolvedRelPosix}".`);
+  }
+  return {
+    absolutePath: resolvedTarget,
+    relativePosixPath: resolvedRelPosix,
+    exists: false,
+    fileMode: 0o644,
+  };
 }
 
 async function writeBufferAtomically(
@@ -329,6 +433,55 @@ async function copyDirectoryRecursive(
   }
 }
 
+async function removePathInWorktree(worktreeReal: string, relPosixPath: string): Promise<boolean> {
+  const norm = normalizePosixRelativePath(relPosixPath).replace(/\/+$/, '');
+  if (!norm || hasForbiddenGitSegment(norm)) return false;
+  const candidate = path.resolve(worktreeReal, norm);
+  if (!isContainedInDir(candidate, worktreeReal)) return false;
+  try {
+    const lst = await fs.lstat(candidate);
+    if (lst.isDirectory()) {
+      await fs.rm(candidate, { recursive: true, force: true });
+    } else {
+      await fs.unlink(candidate);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function copyUntrackedSubdirToWorktree(
+  repoReal: string,
+  worktreeReal: string,
+  relPosixPath: string,
+): Promise<boolean> {
+  const norm = normalizePosixRelativePath(relPosixPath).replace(/\/+$/, '');
+  if (!norm || hasForbiddenGitSegment(norm)) return false;
+  const segments = norm.split('/').filter(Boolean);
+  if (segments.some((seg) => IGNORED_COPY_DIRS.has(seg))) return false;
+
+  const srcCandidate = path.resolve(repoReal, norm);
+  if (!isContainedInDir(srcCandidate, repoReal)) return false;
+  const srcReal = await fs.realpath(srcCandidate);
+  if (!isContainedInDir(srcReal, repoReal)) return false;
+  const srcStat = await fs.stat(srcReal);
+  if (!srcStat.isDirectory()) return false;
+
+  const dstCandidate = path.resolve(worktreeReal, norm);
+  if (!isContainedInDir(dstCandidate, worktreeReal)) return false;
+  try {
+    const dstLst = await fs.lstat(dstCandidate);
+    if (!dstLst.isDirectory()) {
+      await fs.unlink(dstCandidate);
+    }
+  } catch {
+    // destination does not exist yet
+  }
+  await copyDirectoryRecursive(srcReal, dstCandidate, repoReal);
+  return true;
+}
+
 interface IsolatedWorkspaceHandle {
   mode: 'git-worktree' | 'temp-copy';
   tmpPath: string;
@@ -367,6 +520,8 @@ async function createIsolatedWorkspace(repoPath: string): Promise<IsolatedWorksp
       const worktreeReal = await fs.realpath(tmpCandidate);
 
       // Sync any uncommitted working-tree changes into the detached worktree baseline
+      // (handles unicode/space filenames via core.quotepath=false, untracked subdirs via -uall + recursive fallback,
+      // git renames removing old paths, and deletions).
       try {
         const statusRes = await execGit(repoReal, [
           '-c',
@@ -374,6 +529,7 @@ async function createIsolatedWorkspace(repoPath: string): Promise<IsolatedWorksp
           'status',
           '--porcelain',
           '-z',
+          '-uall',
         ]);
         if (statusRes.stdout.length > 0) {
           const tokens = statusRes.stdout.split('\0').filter(Boolean);
@@ -383,24 +539,63 @@ async function createIsolatedWorkspace(repoPath: string): Promise<IsolatedWorksp
             if (entry.length < 4) continue;
             const statusCode = entry.slice(0, 2);
             const relRaw = entry.slice(3);
-            // Skip second path emitted for renames/copies
+            // For renames/copies (`R` / `C`), git `-z` emits new path then old path as next NUL token
+            let renamedFromRaw: string | null = null;
             if (statusCode.includes('R') || statusCode.includes('C')) {
+              renamedFromRaw = tokens[i + 1] ?? null;
               i += 1;
+            }
+            if (statusCode.includes('R') && renamedFromRaw) {
+              if (await removePathInWorktree(worktreeReal, renamedFromRaw)) {
+                syncedAny = true;
+              }
             }
             const relNorm = normalizePosixRelativePath(relRaw);
             if (!relNorm || hasForbiddenGitSegment(relNorm)) continue;
             if (statusCode.includes('D')) {
-              try {
-                const dst = await resolveSafePathInRepo(worktreeReal, relNorm, { mustExist: true });
-                await fs.unlink(dst.absolutePath);
+              if (await removePathInWorktree(worktreeReal, relNorm)) {
                 syncedAny = true;
-              } catch {
-                // ignore if already absent
               }
               continue;
             }
+            const cleanedRel = relNorm.replace(/\/+$/, '');
+            const srcCandidate = path.resolve(repoReal, cleanedRel);
+            if (!isContainedInDir(srcCandidate, repoReal)) continue;
+
+            // Handle untracked/nested directories recursively if git emitted a directory entry
+            let srcIsDir = relNorm.endsWith('/');
+            if (!srcIsDir) {
+              try {
+                const lst = await fs.lstat(srcCandidate);
+                srcIsDir = lst.isDirectory();
+              } catch {
+                srcIsDir = false;
+              }
+            }
+            if (srcIsDir) {
+              try {
+                if (await copyUntrackedSubdirToWorktree(repoReal, worktreeReal, cleanedRel)) {
+                  syncedAny = true;
+                }
+              } catch {
+                // skip unreadable/external directory symlinks
+              }
+              continue;
+            }
+
             try {
-              const src = await resolveSafePathInRepo(repoReal, relNorm, { mustExist: true });
+              const src = await resolveSafePathInRepo(repoReal, cleanedRel, { mustExist: true });
+              const dstCandidate = path.resolve(worktreeReal, src.relativePosixPath);
+              if (isContainedInDir(dstCandidate, worktreeReal)) {
+                try {
+                  const dstLst = await fs.lstat(dstCandidate);
+                  if (dstLst.isDirectory()) {
+                    await fs.rm(dstCandidate, { recursive: true, force: true });
+                  }
+                } catch {
+                  // destination does not exist yet
+                }
+              }
               const dst = await resolveSafePathInRepo(worktreeReal, src.relativePosixPath, {
                 mustExist: false,
               });
@@ -413,7 +608,13 @@ async function createIsolatedWorkspace(repoPath: string): Promise<IsolatedWorksp
           }
 
           if (syncedAny) {
-            const wtStatus = await execGit(worktreeReal, ['status', '--porcelain']);
+            const wtStatus = await execGit(worktreeReal, [
+              '-c',
+              'core.quotepath=false',
+              'status',
+              '--porcelain',
+              '-uall',
+            ]);
             if (wtStatus.stdout.trim().length > 0) {
               await execGit(worktreeReal, ['add', '-A']);
               await execGit(worktreeReal, [
@@ -421,6 +622,8 @@ async function createIsolatedWorkspace(repoPath: string): Promise<IsolatedWorksp
                 'user.name=PrismVerifyHeal',
                 '-c',
                 'user.email=verify-heal@prism.local',
+                '-c',
+                'commit.gpgsign=false',
                 'commit',
                 '--no-verify',
                 '-m',
@@ -487,6 +690,29 @@ function getFailedTestIds(verification: PrRuntimeVerificationRun): string[] {
     }
   }
   return ids;
+}
+
+function getHealedTestIds(verification: PrRuntimeVerificationRun): string[] {
+  const ids: string[] = [];
+  for (const res of verification.results ?? []) {
+    if (res.status === 'healed') {
+      ids.push(res.testCaseId);
+    }
+  }
+  return ids;
+}
+
+function hasRealSpecHealedSelector(
+  verification: PrRuntimeVerificationRun,
+  testCaseId: string,
+): boolean {
+  const res = (verification.results ?? []).find((r) => r.testCaseId === testCaseId);
+  if (!res) return false;
+  return (res.healedSelectors ?? []).some(
+    (h) =>
+      Boolean(h.specFilePath) &&
+      SPEC_FILE_RE.test(normalizePosixRelativePath(h.specFilePath)),
+  );
 }
 
 function computePassRate(verification: PrRuntimeVerificationRun): number {
@@ -642,8 +868,9 @@ async function buildDiagnosticEvidenceBundle(params: {
   verification: PrRuntimeVerificationRun;
   worktreeReal: string;
   iteration: number;
+  previousTscError?: string;
 }): Promise<string> {
-  const { run, plan, verification, worktreeReal, iteration } = params;
+  const { run, plan, verification, worktreeReal, iteration, previousTscError } = params;
   const testCaseById = new Map<string, PrTestCase>();
   for (const tc of plan.testCases ?? []) {
     testCaseById.set(tc.id, tc);
@@ -651,6 +878,9 @@ async function buildDiagnosticEvidenceBundle(params: {
 
   const failedUiResults: PrTestCaseResult[] = (verification.results ?? []).filter(
     (r) => r.status === 'failed',
+  );
+  const healedUiResults: PrTestCaseResult[] = (verification.results ?? []).filter(
+    (r) => r.status === 'healed' && (r.healedSelectors?.length ?? 0) > 0,
   );
   const failedApiResults: BackendApiTestCaseResult[] = (
     verification.apiReport?.results ?? []
@@ -660,8 +890,11 @@ async function buildDiagnosticEvidenceBundle(params: {
   lines.push(`# Verification Heal Loop — Iteration ${iteration} Diagnostic Evidence Bundle`);
   lines.push(`- Repo: ${run.repoName} | Framework: ${plan.detectedFramework} | Base URL: ${verification.baseUrl}`);
   lines.push(
-    `- Failed UI Tests: ${failedUiResults.length} | Failed API Tests: ${failedApiResults.length}`,
+    `- Failed UI Tests: ${failedUiResults.length} | Runtime-Healed Selector Drift Tests: ${healedUiResults.length} | Failed API Tests: ${failedApiResults.length}`,
   );
+  if (previousTscError) {
+    lines.push(`- Previous Iteration TypeScript Compiler Failure: ${previousTscError}`);
+  }
   lines.push('');
 
   const candidateFiles = new Set<string>();
@@ -724,6 +957,27 @@ async function buildDiagnosticEvidenceBundle(params: {
         if (h.specFilePath) {
           candidateFiles.add(normalizePosixRelativePath(h.specFilePath));
         }
+      }
+    }
+    lines.push('');
+  }
+
+  for (const res of healedUiResults) {
+    lines.push(`## [HEALED UI — BROKEN SELECTOR DRIFT] ${res.testCaseId}: ${res.title} (${res.routePath})`);
+    if (res.rootCause) {
+      lines.push(`- Root Cause (${res.rootCause.layer}): ${res.rootCause.summary}`);
+      lines.push(`- Suggested Fix: ${res.rootCause.suggestedFix}`);
+      if (res.rootCause.probableFilePath) {
+        candidateFiles.add(normalizePosixRelativePath(res.rootCause.probableFilePath));
+      }
+    }
+    lines.push('- Self-Healed Selectors Needing Spec Patch:');
+    for (const h of (res.healedSelectors ?? []).slice(0, 4)) {
+      lines.push(
+        `  - ${h.originalSelector} -> ${h.healedSelector} (${h.strategy}, ${Math.round(h.confidence * 100)}%) [${h.specFilePath}:${h.specLine}]`,
+      );
+      if (h.specFilePath) {
+        candidateFiles.add(normalizePosixRelativePath(h.specFilePath));
       }
     }
     lines.push('');
@@ -809,12 +1063,18 @@ async function applyDeterministicSelectorProposalInWorktree(
   proposal: SelfHealingProposal,
   baselineFileContents: Map<string, string | null>,
 ): Promise<string | null> {
-  if (!proposal.specFilePath || proposal.confidence < HIGH_CONFIDENCE_SELECTOR_THRESHOLD) {
+  if (
+    !proposal.canAutoPatch ||
+    !proposal.specFilePath ||
+    proposal.confidence < HIGH_CONFIDENCE_SELECTOR_THRESHOLD
+  ) {
     return null;
   }
 
   const normPath = normalizePosixRelativePath(proposal.specFilePath);
-  if (!normPath || hasForbiddenGitSegment(normPath)) return null;
+  if (!normPath || hasForbiddenGitSegment(normPath) || !SPEC_FILE_RE.test(normPath)) {
+    return null;
+  }
 
   let resolved: Awaited<ReturnType<typeof resolveSafePathInRepo>>;
   try {
@@ -823,19 +1083,27 @@ async function applyDeterministicSelectorProposalInWorktree(
     return null;
   }
 
+  // Re-validate resolved realpath against SPEC_FILE_RE & .git so symlinks to package.json / source files are never patched
+  if (
+    !SPEC_FILE_RE.test(resolved.relativePosixPath) ||
+    hasForbiddenGitSegment(resolved.relativePosixPath)
+  ) {
+    return null;
+  }
+
   await recordBaselineBeforeEdit(worktreeReal, resolved.relativePosixPath, baselineFileContents);
 
   // Strategy 1: Use official applySelfHealingProposal when proposal is fully auto-patchable
-  if (proposal.canAutoPatch && proposal.specLine >= 1 && proposal.afterSpecLine.trim().length > 0) {
+  if (proposal.specLine >= 1 && proposal.afterSpecLine.trim().length > 0) {
     try {
       const applied = await applySelfHealingProposal(worktreeReal, proposal);
       return normalizePosixRelativePath(applied.filePath);
     } catch {
-      // Fall through to unambiguous literal selector replacement
+      // Fall through to unambiguous literal selector replacement (already guarded by canAutoPatch & SPEC_FILE_RE)
     }
   }
 
-  // Strategy 2: Safe unambiguous selector string replacement inside spec file
+  // Strategy 2: Safe unambiguous selector string replacement inside verified .spec/.test file
   if (
     proposal.originalSelector &&
     proposal.healedSelector &&
@@ -904,7 +1172,10 @@ async function applyDeterministicFixesInWorktree(params: {
         notes.push(
           `Self-healed selector "${proposal.originalSelector}" -> "${proposal.healedSelector}" in ${patchedFile}`,
         );
-        if (res.status === 'failed' && res.rootCause?.layer === 'selector-drift') {
+        if (
+          res.status === 'healed' ||
+          (res.status === 'failed' && res.rootCause?.layer === 'selector-drift')
+        ) {
           addressedFailedTestIds.add(res.testCaseId);
         }
       }
@@ -989,24 +1260,81 @@ async function requestAiVerificationPatches(params: {
         ? ['codex-cli']
         : ['claude-cli', 'codex-cli'];
 
-  if (deps?.runAiFix) {
-    const selectedProvider = providersToTry[0];
-    const patches = await deps.runAiFix(prompt, worktreeReal, selectedProvider);
-    return {
-      patches: Array.isArray(patches) ? patches : [],
-      providerUsed: selectedProvider,
-    };
-  }
-
   const systemPrompt = [
     'You are PrismReview Closed-Loop Verification Auto-Healer operating inside an isolated Git worktree.',
     'Analyze the verification failure evidence and produce minimal, exact, type-safe file patches in JSON.',
     'Return full updated file contents for each modified repo-relative file path.',
-    'Never modify files outside the repository, never touch .git/, and never introduce unrelated edits.',
+    'Never modify files outside the repository, never touch .git/, package.json, lockfiles, or .env files, and never introduce unrelated edits.',
   ].join(' ');
+
+  const db = deps?.db;
+  const budgetStatus = db?.getAiBudgetStatus();
+  const budgetSettings = budgetStatus?.settings;
+  const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
+
+  const checkProviderBudget = (provider: 'claude-cli' | 'codex-cli'): string | null => {
+    if (!budgetStatus || !budgetSettings) return null;
+    const modelForProvider = provider === 'claude-cli' ? run.claudeModel : run.codexModel;
+    const harnessTok =
+      provider === 'claude-cli' ? BASE_CLI_HARNESS_TOKENS_CLAUDE : BASE_CLI_HARNESS_TOKENS_CODEX;
+    const unleanOverhead = leanCliFlags
+      ? 0
+      : provider === 'claude-cli'
+        ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
+        : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX;
+    const estIn =
+      estimateTokensFromText(systemPrompt) +
+      estimateTokensFromText(prompt) +
+      harnessTok +
+      unleanOverhead;
+    const estOut = 1_200;
+    const estCost = calculateCostUsd(
+      provider,
+      modelForProvider,
+      estIn,
+      estOut,
+      0,
+      budgetSettings,
+    );
+    const guard = evaluateBudgetGuard(budgetStatus, estCost, estIn + estOut, provider);
+    if (guard.wouldBlock) {
+      return (
+        guard.warningMessage ??
+        `Đã chặn gọi ${provider} trong Verification Heal Loop do vượt hạn mức ngân sách AI.`
+      );
+    }
+    return null;
+  };
+
+  if (deps?.runAiFix) {
+    let blockedReason: string | undefined;
+    for (const provider of providersToTry) {
+      const budgetBlock = checkProviderBudget(provider);
+      if (budgetBlock) {
+        blockedReason = budgetBlock;
+        continue;
+      }
+      const patches = await deps.runAiFix(prompt, worktreeReal, provider);
+      return {
+        patches: Array.isArray(patches) ? patches : [],
+        providerUsed: provider,
+      };
+    }
+    return {
+      patches: [],
+      ...(blockedReason ? { warning: blockedReason } : {}),
+    };
+  }
 
   let lastError: string | undefined;
   for (const provider of providersToTry) {
+    const budgetBlock = checkProviderBudget(provider);
+    if (budgetBlock) {
+      lastError = budgetBlock;
+      continue;
+    }
+
+    const modelForProvider = provider === 'claude-cli' ? run.claudeModel : run.codexModel;
     try {
       const res =
         provider === 'claude-cli'
@@ -1017,6 +1345,7 @@ async function requestAiVerificationPatches(params: {
               schema: AI_VERIFICATION_PATCHES_SCHEMA,
               timeoutMs: AI_FIX_TIMEOUT_MS,
               model: run.claudeModel,
+              leanCliFlags,
             })
           : await runCodexStructured<AiStructuredPatchesPayload>({
               repoPath: worktreeReal,
@@ -1025,7 +1354,55 @@ async function requestAiVerificationPatches(params: {
               schema: AI_VERIFICATION_PATCHES_SCHEMA,
               timeoutMs: AI_FIX_TIMEOUT_MS,
               model: run.codexModel,
+              leanCliFlags,
             });
+
+      if (db && budgetSettings && res.usage) {
+        const rates = resolveModelRates(provider, res.usage.model ?? modelForProvider, budgetSettings);
+        const callCacheWrite = res.usage.cacheWriteTokens ?? 0;
+        const costUsd =
+          typeof res.usage.costUsd === 'number' && Number.isFinite(res.usage.costUsd)
+            ? Number(res.usage.costUsd.toFixed(6))
+            : calculateCostUsd(
+                provider,
+                res.usage.model ?? modelForProvider,
+                res.usage.inputTokens,
+                res.usage.outputTokens,
+                res.usage.cacheReadTokens,
+                budgetSettings,
+                callCacheWrite,
+              );
+        const savedTok = leanCliFlags
+          ? provider === 'claude-cli'
+            ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
+            : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX
+          : 0;
+        const savedCostUsd = calculateCostUsd(
+          provider,
+          rates.modelLabel,
+          savedTok,
+          0,
+          0,
+          budgetSettings,
+        );
+        db.recordAiUsage({
+          id: `usage-vheal-${crypto.randomBytes(6).toString('hex')}`,
+          runId: run.id,
+          batchId: 'verify-heal-loop',
+          repoName: run.repoPath.split(/[/\\]/).filter(Boolean).pop() || 'repo',
+          provider,
+          model: rates.modelLabel,
+          inputTokens: res.usage.inputTokens + callCacheWrite,
+          outputTokens: res.usage.outputTokens,
+          cacheReadTokens: res.usage.cacheReadTokens,
+          savedInputTokens: savedTok,
+          costUsd,
+          savedCostUsd,
+          cached: false,
+          createdAt: new Date().toISOString(),
+        });
+      }
+
       const patches = Array.isArray(res.data?.patches) ? res.data.patches : [];
       return {
         patches,
@@ -1047,10 +1424,12 @@ async function requestAiVerificationPatches(params: {
 // ============================================================================
 
 async function runWorktreeCompilerSanityCheck(
-  repoReal: string,
-  worktreeReal: string,
+  workspace: IsolatedWorkspaceHandle,
   worktreeRun: ReviewRun,
+  touchedFiles: Set<string>,
+  baselineFileContents: Map<string, string | null>,
 ): Promise<{ tscPassed: boolean; detail: string }> {
+  const { repoReal, worktreeReal } = workspace;
   let nodeModulesSymlinkPath: string | null = null;
   try {
     const repoNodeModules = path.join(repoReal, 'node_modules');
@@ -1066,7 +1445,88 @@ async function runWorktreeCompilerSanityCheck(
         .catch(() => {});
     }
 
-    const check = await runCompilerCheck(worktreeReal, cloneUnits(worktreeRun.units));
+    const unitsForCheck = cloneUnits(worktreeRun.units);
+    const coveredPaths = new Set<string>();
+    for (const u of unitsForCheck) {
+      for (const f of u.files) {
+        const norm = normalizePosixRelativePath(f.path);
+        if (norm) coveredPaths.add(norm);
+      }
+    }
+
+    // Ensure every file patched during this heal loop is included in compiler-check units
+    // so new TS errors introduced in non-PR files (or when run.units is empty) are always caught.
+    const extraPatchedFiles: AngularUnit['files'] = [];
+    for (const relPath of touchedFiles) {
+      const norm = normalizePosixRelativePath(relPath);
+      if (!norm || coveredPaths.has(norm)) continue;
+      try {
+        const resolved = await resolveSafePathInRepo(worktreeReal, norm, { mustExist: true });
+        const afterText = await fs.readFile(resolved.absolutePath, 'utf8');
+        const beforeText = baselineFileContents.get(norm) ?? null;
+        const oldLines = beforeText === null ? [] : beforeText.split(/\r?\n/);
+        const newLines = afterText.split(/\r?\n/);
+        extraPatchedFiles.push({
+          path: norm,
+          status: beforeText === null ? 'added' : 'modified',
+          role: 'other',
+          additions: newLines.length,
+          deletions: oldLines.length,
+          isBinary: false,
+          isNoise: false,
+          newContent: afterText,
+          hunks: [
+            {
+              oldStart: oldLines.length > 0 ? 1 : 0,
+              oldCount: oldLines.length,
+              newStart: newLines.length > 0 ? 1 : 0,
+              newCount: newLines.length,
+              header: `@@ -${oldLines.length > 0 ? 1 : 0},${oldLines.length} +${newLines.length > 0 ? 1 : 0},${newLines.length} @@`,
+              lines: [
+                ...oldLines.map((content, idx) => ({
+                  type: 'del' as const,
+                  content,
+                  oldLineNumber: idx + 1,
+                  newLineNumber: null,
+                })),
+                ...newLines.map((content, idx) => ({
+                  type: 'add' as const,
+                  content,
+                  oldLineNumber: null,
+                  newLineNumber: idx + 1,
+                })),
+              ],
+            },
+          ],
+        });
+        coveredPaths.add(norm);
+      } catch {
+        // Ignore deleted/unreadable files
+      }
+    }
+
+    if (extraPatchedFiles.length > 0) {
+      unitsForCheck.push({
+        id: '__vheal_patched_files__',
+        name: 'VerificationHealPatchedFiles',
+        basePath: extraPatchedFiles[0].path,
+        featureCluster: 'verification-heal',
+        kind: 'standalone',
+        riskTier: 'high',
+        riskScore: 80,
+        riskReasons: ['Modified during verification auto-heal loop'],
+        files: extraPatchedFiles,
+        totalAdditions: extraPatchedFiles.reduce((sum, f) => sum + f.additions, 0),
+        totalDeletions: extraPatchedFiles.reduce((sum, f) => sum + f.deletions, 0),
+        blastRadius: [],
+        findingCounts: { duplicate: 0, structure: 0, consistency: 0, ast: 0, ai: 0, total: 0 },
+      });
+    }
+
+    const check = await runCompilerCheck(worktreeReal, unitsForCheck, {
+      ...(workspace.mode === 'git-worktree' ? { baseRef: 'HEAD' } : {}),
+      isWorkingTree: true,
+    });
     if (!check.ran) {
       return {
         tscPassed: true,
@@ -1177,8 +1637,26 @@ async function captureWorktreePatches(params: {
       continue;
     }
 
+    // Capture exact SHA-256 of the file on the real repository disk BEFORE patch application
+    let baselineSha256: string | null = null;
+    try {
+      const origResolved = await resolveSafePathInRepo(workspace.repoReal, resolved.relativePosixPath, {
+        mustExist: false,
+      });
+      if (origResolved.exists) {
+        const origBuf = await fs.readFile(origResolved.absolutePath);
+        baselineSha256 = sha256Buffer(origBuf);
+      } else {
+        baselineSha256 = null;
+      }
+    } catch {
+      const beforeText = baselineFileContents.get(resolved.relativePosixPath) ?? null;
+      baselineSha256 = beforeText !== null ? sha256Buffer(Buffer.from(beforeText, 'utf8')) : null;
+    }
+
     fileSnapshots.set(resolved.relativePosixPath, {
       relativePosixPath: resolved.relativePosixPath,
+      baselineSha256,
       afterBuffer,
       fileMode: resolved.fileMode,
     });
@@ -1239,7 +1717,25 @@ export async function runVerificationHealLoop(
     currentVerification = baselineVerification;
     baselinePassRate = computePassRate(baselineVerification);
 
-    if (baselineVerification.status === 'error' && baselineVerification.totals.total === 0) {
+    // Never report fake improvement or convergence when an explicit live baseUrl is unreachable / blocked
+    const hasExplicitBaseUrl = Boolean(req.baseUrl && req.baseUrl.trim().length > 0);
+    const baselineFallbackReason = (
+      baselineVerification as PrRuntimeVerificationRun & { fallbackReason?: string }
+    ).fallbackReason;
+    const liveUrlUnavailable =
+      hasExplicitBaseUrl &&
+      (Boolean(baselineFallbackReason) ||
+        baselineVerification.status === 'error' ||
+        (baselineVerification.status === 'failed' && Boolean(baselineVerification.error)));
+
+    if (
+      liveUrlUnavailable ||
+      (baselineVerification.status === 'error' && baselineVerification.totals.total === 0)
+    ) {
+      const reason =
+        baselineVerification.error ??
+        baselineFallbackReason ??
+        'Baseline verification failed because target baseUrl is unreachable.';
       return {
         id: loopId,
         runId: run.id,
@@ -1252,15 +1748,19 @@ export async function runVerificationHealLoop(
         iterations: [],
         filePatches: [],
         finalVerification: baselineVerification,
-        summary: `Baseline verification errored: ${baselineVerification.error ?? 'unknown error'}`,
-        error: baselineVerification.error ?? 'Baseline verification errored.',
+        summary: `Verification heal loop aborted: ${reason}`,
+        error: reason,
       };
     }
 
     const baselineFailedIds = getFailedTestIds(baselineVerification);
+    const baselineHealedIds = getHealedTestIds(baselineVerification);
+    const baselineNeedsSelectorHealing =
+      baselineHealedIds.length > 0 || baselineVerification.status === 'healed';
 
-    // Step 2: Short-circuit immediately when baseline already passes 100%
-    if (baselineFailedIds.length === 0) {
+    // Step 2: Short-circuit immediately ONLY when baseline passed cleanly with 0 failures
+    // AND 0 runtime-healed selectors (when status === 'healed', broken .spec.ts selectors still need patching!)
+    if (baselineFailedIds.length === 0 && !baselineNeedsSelectorHealing) {
       return {
         id: loopId,
         runId: run.id,
@@ -1283,13 +1783,19 @@ export async function runVerificationHealLoop(
     const touchedFiles = new Set<string>();
     const baselineFileContents = new Map<string, string | null>();
     const fileFixedIds = new Map<string, Set<string>>();
+    let lastTscPassed = true;
+    let lastTscDetail = '';
 
     // Step 4: Execute closed-loop verification & healing iterations inside isolated worktree
     for (let iteration = 1; iteration <= maxIterations; iteration++) {
       const iterStartedAt = new Date().toISOString();
       const failedBeforeIds = getFailedTestIds(currentVerification);
-      const failedBefore = failedBeforeIds.length;
-      if (failedBefore === 0) break;
+      const healedBeforeIds = getHealedTestIds(currentVerification);
+      const attentionBeforeIds = Array.from(new Set([...failedBeforeIds, ...healedBeforeIds]));
+      const failedBefore = attentionBeforeIds.length;
+      if (attentionBeforeIds.length === 0 && currentVerification.status !== 'healed' && lastTscPassed) {
+        break;
+      }
 
       const iterChangedFiles = new Set<string>();
       const iterNotes: string[] = [];
@@ -1301,6 +1807,7 @@ export async function runVerificationHealLoop(
         verification: currentVerification,
         worktreeReal: workspace.worktreeReal,
         iteration,
+        ...(!lastTscPassed && lastTscDetail ? { previousTscError: lastTscDetail } : {}),
       });
 
       // 4b. Apply deterministic self-healing selector & finding rule patches first
@@ -1317,11 +1824,16 @@ export async function runVerificationHealLoop(
       }
       iterNotes.push(...detResult.notes);
 
-      // 4c. Invoke AI fixer if unaddressed failures remain
+      // 4c. Invoke AI fixer if unaddressed failures, unpatched real-spec healed selectors, or previous TS errors remain
       const unaddressedFailures = failedBeforeIds.filter(
         (id) => !detResult.addressedFailedTestIds.has(id),
       );
-      if (unaddressedFailures.length > 0) {
+      const unaddressedHealedSpecs = healedBeforeIds.filter(
+        (id) =>
+          !detResult.addressedFailedTestIds.has(id) &&
+          hasRealSpecHealedSelector(currentVerification!, id),
+      );
+      if (unaddressedFailures.length > 0 || unaddressedHealedSpecs.length > 0 || !lastTscPassed) {
         const aiResult = await requestAiVerificationPatches({
           run,
           prompt: evidenceBundle,
@@ -1346,6 +1858,12 @@ export async function runVerificationHealLoop(
             const resolved = await resolveSafePathInRepo(workspace.worktreeReal, patch.filePath, {
               mustExist: false,
             });
+            if (!isSafeAiPatchTargetPath(resolved.relativePosixPath)) {
+              iterNotes.push(
+                `Skipped disallowed AI patch target "${resolved.relativePosixPath}" (restricted manifest/config/non-source file).`,
+              );
+              continue;
+            }
             await recordBaselineBeforeEdit(
               workspace.worktreeReal,
               resolved.relativePosixPath,
@@ -1382,9 +1900,9 @@ export async function runVerificationHealLoop(
           completedAt: new Date().toISOString(),
           failedBefore,
           failedAfter: failedBefore,
-          tscPassed: true,
+          tscPassed: lastTscPassed,
           fixedTestIds: [],
-          remainingTestIds: failedBeforeIds,
+          remainingTestIds: attentionBeforeIds,
           changedFiles: [],
           summary:
             iterNotes.length > 0
@@ -1397,15 +1915,20 @@ export async function runVerificationHealLoop(
       // 4d. Run compiler sanity check + re-verify inside isolated worktree
       const worktreeRun = await buildWorktreeRunView(run, workspace.worktreeReal);
       const tscCheck = await runWorktreeCompilerSanityCheck(
-        workspace.repoReal,
-        workspace.worktreeReal,
+        workspace,
         worktreeRun,
+        touchedFiles,
+        baselineFileContents,
       );
+      lastTscPassed = tscCheck.tscPassed;
+      lastTscDetail = tscCheck.detail;
 
       const nextVerification = await runVerifyFn(worktreeRun, plan, verifyRequest);
       const failedAfterIds = getFailedTestIds(nextVerification);
-      const failedAfterSet = new Set(failedAfterIds);
-      const fixedTestIds = failedBeforeIds.filter((id) => !failedAfterSet.has(id));
+      const healedAfterIds = getHealedTestIds(nextVerification);
+      const attentionAfterIds = Array.from(new Set([...failedAfterIds, ...healedAfterIds]));
+      const attentionAfterSet = new Set(attentionAfterIds);
+      const fixedTestIds = attentionBeforeIds.filter((id) => !attentionAfterSet.has(id));
       const changedFilesList = Array.from(iterChangedFiles).sort();
 
       for (const relPath of changedFilesList) {
@@ -1426,16 +1949,21 @@ export async function runVerificationHealLoop(
         startedAt: iterStartedAt,
         completedAt: new Date().toISOString(),
         failedBefore,
-        failedAfter: failedAfterIds.length,
+        failedAfter: attentionAfterIds.length,
         tscPassed: tscCheck.tscPassed,
         fixedTestIds,
-        remainingTestIds: failedAfterIds,
+        remainingTestIds: attentionAfterIds,
         changedFiles: changedFilesList,
-        summary: `Iteration ${iteration}: ${failedBefore} -> ${failedAfterIds.length} failed (${fixedTestIds.length} fixed), ${changedFilesList.length} file(s) patched, ${tscCheck.detail}.`,
+        summary: `Iteration ${iteration}: ${failedBefore} -> ${attentionAfterIds.length} remaining (${fixedTestIds.length} fixed), ${changedFilesList.length} file(s) patched, ${tscCheck.detail}.`,
       });
 
-      // Stop early as soon as all failures converge to 0
-      if (failedAfterIds.length === 0) {
+      // Stop early ONLY when all failures & healed-selector drift converge to 0 AND TypeScript compiler check passed
+      if (
+        failedAfterIds.length === 0 &&
+        healedAfterIds.length === 0 &&
+        nextVerification.status !== 'healed' &&
+        tscCheck.tscPassed
+      ) {
         break;
       }
     }
@@ -1463,13 +1991,24 @@ export async function runVerificationHealLoop(
 
     const finalPassRate = computePassRate(currentVerification);
     const finalFailedIds = getFailedTestIds(currentVerification);
+    const finalHealedIds = getHealedTestIds(currentVerification);
+    const compilerHealthy = iterations.length === 0 ? true : lastTscPassed;
 
     let status: VerificationHealLoopResult['status'];
-    if (finalFailedIds.length === 0 && currentVerification.status !== 'error') {
+    if (!compilerHealthy) {
+      // NEVER report 'converged' when TypeScript compiler sanity check failed!
+      status = 'failed';
+    } else if (
+      finalFailedIds.length === 0 &&
+      finalHealedIds.length === 0 &&
+      currentVerification.status !== 'error' &&
+      currentVerification.status !== 'healed'
+    ) {
       status = 'converged';
     } else if (
       finalPassRate > baselinePassRate ||
-      finalFailedIds.length < baselineFailedIds.length
+      finalFailedIds.length < baselineFailedIds.length ||
+      finalHealedIds.length < baselineHealedIds.length
     ) {
       status = 'improved';
     } else {
@@ -1477,11 +2016,13 @@ export async function runVerificationHealLoop(
     }
 
     const summary =
-      status === 'converged'
-        ? `Converged to 100% pass rate (baseline ${baselinePassRate}% -> 100%) in ${iterations.length} iteration(s) across ${filePatches.length} patched file(s).`
-        : status === 'improved'
-          ? `Improved pass rate from ${baselinePassRate}% to ${finalPassRate}% (${finalFailedIds.length} failure(s) remaining) across ${filePatches.length} patched file(s).`
-          : `No convergence achieved (pass rate stayed at ${finalPassRate}%, ${finalFailedIds.length} failure(s) remaining).`;
+      !compilerHealthy
+        ? `TypeScript compiler check failed (${lastTscDetail || 'tsc errors detected'}) — patches did not converge (${finalPassRate}% test pass rate across ${filePatches.length} patched file(s)).`
+        : status === 'converged'
+          ? `Converged to 100% pass rate (baseline ${baselinePassRate}% -> 100%) in ${iterations.length} iteration(s) across ${filePatches.length} patched file(s).`
+          : status === 'improved'
+            ? `Improved verification state from ${baselinePassRate}% to ${finalPassRate}% (${finalFailedIds.length} failure(s), ${finalHealedIds.length} healed selector(s) remaining) across ${filePatches.length} patched file(s).`
+            : `No convergence achieved (pass rate stayed at ${finalPassRate}%, ${finalFailedIds.length} failure(s), ${finalHealedIds.length} healed selector(s) remaining).`;
 
     return {
       id: loopId,
@@ -1496,6 +2037,9 @@ export async function runVerificationHealLoop(
       filePatches,
       finalVerification: currentVerification,
       summary,
+      ...(!compilerHealthy
+        ? { error: `Compiler sanity check failed: ${lastTscDetail || 'tsc reported errors'}` }
+        : {}),
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -1527,20 +2071,30 @@ export async function runVerificationHealLoop(
 
 export async function applyVerificationHealLoopPatches(
   loopId: string,
+  options?: { forceApply?: boolean },
 ): Promise<{ appliedFiles: string[]; backupId: string }> {
   if (typeof loopId !== 'string' || loopId.trim().length === 0) {
-    throw new Error('loopId is required to apply verification heal patches.');
+    throw createLoopStatusError('loopId is required to apply verification heal patches.', 400);
   }
 
   const stored = verificationHealLoopStore.get(loopId);
   if (!stored) {
-    throw new Error(`Verification heal loop "${loopId}" not found or has been evicted.`);
+    throw createLoopStatusError(
+      `Verification heal loop "${loopId}" not found or has been evicted.`,
+      404,
+    );
   }
   if (stored.applied) {
-    throw new Error(`Verification heal loop "${loopId}" patches were already applied.`);
+    throw createLoopStatusError(
+      `Conflict: Verification heal loop "${loopId}" patches were already applied.`,
+      409,
+    );
   }
   if (stored.fileSnapshots.size === 0) {
-    throw new Error(`Verification heal loop "${loopId}" has no patches to apply.`);
+    throw createLoopStatusError(
+      `Verification heal loop "${loopId}" has no patches to apply.`,
+      400,
+    );
   }
 
   const repoReal = await fs.realpath(stored.repoPath);
@@ -1554,13 +2108,23 @@ export async function applyVerificationHealLoopPatches(
     fileMode: number;
   }
 
-  // Pass 1: Validate every path stays inside repoReal and capture exact original bytes
+  // Pass 1: Validate every path stays inside repoReal, enforce TOCTOU baseline hash drift check,
+  // and capture exact original bytes
   const planEntries: BackupPlanEntry[] = [];
   for (const snapshot of stored.fileSnapshots.values()) {
     const resolved = await resolveSafePathInRepo(repoReal, snapshot.relativePosixPath, {
       mustExist: false,
     });
     const beforeBuffer = resolved.exists ? await fs.readFile(resolved.absolutePath) : null;
+    if (!options?.forceApply) {
+      const currentDiskSha256 = beforeBuffer !== null ? sha256Buffer(beforeBuffer) : null;
+      if (currentDiskSha256 !== snapshot.baselineSha256) {
+        throw createLoopStatusError(
+          `Conflict: File "${resolved.relativePosixPath}" was modified on disk after the verification heal loop ran. Refusing to overwrite local edits.`,
+          409,
+        );
+      }
+    }
     planEntries.push({
       relativePosixPath: resolved.relativePosixPath,
       absolutePath: resolved.absolutePath,
@@ -1577,14 +2141,18 @@ export async function applyVerificationHealLoopPatches(
   const backupFilesDir = path.join(backupRoot, 'files');
   await fs.mkdir(backupFilesDir, { recursive: true });
 
-  const manifestFiles: Array<{
+  interface VerificationHealBackupManifestFile {
     relativePosixPath: string;
     existedBefore: boolean;
     fileMode: number;
+    appliedSha256: string;
     backupFile?: string;
-  }> = [];
+  }
+
+  const manifestFiles: VerificationHealBackupManifestFile[] = [];
 
   for (const entry of planEntries) {
+    const appliedSha256 = sha256Buffer(entry.afterBuffer);
     if (entry.existedBefore && entry.beforeBuffer !== null) {
       const backupTarget = path.join(backupFilesDir, ...entry.relativePosixPath.split('/'));
       await writeBufferAtomically(backupTarget, entry.beforeBuffer, 0o600);
@@ -1592,6 +2160,7 @@ export async function applyVerificationHealLoopPatches(
         relativePosixPath: entry.relativePosixPath,
         existedBefore: true,
         fileMode: entry.fileMode,
+        appliedSha256,
         backupFile: path.relative(backupRoot, backupTarget).split(path.sep).join('/'),
       });
     } else {
@@ -1599,6 +2168,7 @@ export async function applyVerificationHealLoopPatches(
         relativePosixPath: entry.relativePosixPath,
         existedBefore: false,
         fileMode: entry.fileMode,
+        appliedSha256,
       });
     }
   }
@@ -1642,5 +2212,206 @@ export async function applyVerificationHealLoopPatches(
   return {
     appliedFiles: planEntries.map((e) => e.relativePosixPath),
     backupId,
+  };
+}
+
+// ============================================================================
+// Public API: Safe Rollback / Undo for Persisted vheal-bak-* Backups
+// ============================================================================
+
+interface StoredVerificationHealBackupManifest {
+  backupId: string;
+  loopId?: string;
+  runId?: string;
+  repoPath: string;
+  createdAt?: string;
+  revertedAt?: string;
+  files: Array<{
+    relativePosixPath: string;
+    existedBefore: boolean;
+    fileMode?: number;
+    appliedSha256?: string;
+    backupFile?: string;
+  }>;
+}
+
+export async function undoVerificationHealBackup(
+  backupId: string,
+  options?: { forceUndo?: boolean; backupBaseDir?: string },
+): Promise<{ backupId: string; restoredFiles: string[]; revertedAt: string }> {
+  if (typeof backupId !== 'string' || !SAFE_VHEAL_BACKUP_ID_RE.test(backupId.trim())) {
+    throw createLoopStatusError(
+      `Invalid verification heal backupId "${String(backupId ?? '')}": expected format "vheal-bak-*".`,
+      400,
+    );
+  }
+  const cleanBackupId = backupId.trim();
+
+  const backupsBase = path.resolve(
+    options?.backupBaseDir?.trim() || path.join(os.homedir(), '.prism-review', 'heal-backups'),
+  );
+  const backupRoot = path.resolve(backupsBase, cleanBackupId);
+  if (!isContainedInDir(backupRoot, backupsBase)) {
+    throw createLoopStatusError(`Invalid verification heal backupId "${cleanBackupId}".`, 400);
+  }
+
+  let backupRootReal: string;
+  try {
+    backupRootReal = await fs.realpath(backupRoot);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      throw createLoopStatusError(
+        `Không tìm thấy bản sao lưu "${cleanBackupId}" hoặc đã bị xóa.`,
+        404,
+      );
+    }
+    throw err;
+  }
+
+  const backupsBaseReal = await fs.realpath(backupsBase).catch(() => backupsBase);
+  if (!isContainedInDir(backupRootReal, backupsBaseReal)) {
+    throw createLoopStatusError(
+      `Security violation: backup directory "${cleanBackupId}" escapes heal-backups root.`,
+      400,
+    );
+  }
+
+  const manifestPath = path.join(backupRootReal, 'manifest.json');
+  let rawManifest: string;
+  try {
+    rawManifest = await fs.readFile(manifestPath, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      throw createLoopStatusError(
+        `Không tìm thấy manifest cho bản sao lưu "${cleanBackupId}".`,
+        404,
+      );
+    }
+    throw err;
+  }
+
+  let manifest: StoredVerificationHealBackupManifest;
+  try {
+    manifest = JSON.parse(rawManifest) as StoredVerificationHealBackupManifest;
+  } catch {
+    throw createLoopStatusError(`Backup manifest for "${cleanBackupId}" is corrupted.`, 400);
+  }
+
+  if (
+    !manifest ||
+    manifest.backupId !== cleanBackupId ||
+    typeof manifest.repoPath !== 'string' ||
+    !Array.isArray(manifest.files)
+  ) {
+    throw createLoopStatusError(`Backup manifest for "${cleanBackupId}" has an invalid format.`, 400);
+  }
+
+  if (manifest.revertedAt) {
+    throw createLoopStatusError(
+      `Conflict: Backup "${cleanBackupId}" was already reverted at ${manifest.revertedAt}.`,
+      409,
+    );
+  }
+
+  const repoReal = await fs.realpath(manifest.repoPath);
+
+  interface VerifiedRestoreEntry {
+    relativePosixPath: string;
+    targetPath: string;
+    existedBefore: boolean;
+    fileMode: number;
+    beforeBuffer: Buffer | null;
+  }
+
+  // Pass 1: Validate repo containment, backup file containment, and hash/dirty check before mutating disk
+  const verifiedEntries: VerifiedRestoreEntry[] = [];
+  for (const entry of manifest.files) {
+    if (!entry || typeof entry.relativePosixPath !== 'string') {
+      throw createLoopStatusError(`Backup manifest "${cleanBackupId}" contains an invalid file entry.`, 400);
+    }
+    const resolved = await resolveSafePathInRepo(repoReal, entry.relativePosixPath, {
+      mustExist: false,
+    });
+
+    if (!options?.forceUndo && typeof entry.appliedSha256 === 'string' && entry.appliedSha256.length > 0) {
+      const currentDiskBuf = resolved.exists ? await fs.readFile(resolved.absolutePath) : null;
+      const currentDiskSha = currentDiskBuf !== null ? sha256Buffer(currentDiskBuf) : null;
+      if (currentDiskSha !== entry.appliedSha256) {
+        throw createLoopStatusError(
+          `Conflict: File "${resolved.relativePosixPath}" was modified on disk after patches were applied. Pass forceUndo: true to overwrite local edits.`,
+          409,
+        );
+      }
+    }
+
+    let beforeBuffer: Buffer | null = null;
+    if (entry.existedBefore) {
+      if (typeof entry.backupFile !== 'string' || entry.backupFile.trim().length === 0) {
+        throw createLoopStatusError(
+          `Backup manifest "${cleanBackupId}" is missing backup file path for "${resolved.relativePosixPath}".`,
+          400,
+        );
+      }
+      const backupFileCandidate = path.resolve(backupRootReal, entry.backupFile);
+      if (!isContainedInDir(backupFileCandidate, backupRootReal)) {
+        throw createLoopStatusError(
+          `Security violation: backup file "${entry.backupFile}" escapes backup directory.`,
+          400,
+        );
+      }
+      const backupFileReal = await fs.realpath(backupFileCandidate);
+      if (!isContainedInDir(backupFileReal, backupRootReal)) {
+        throw createLoopStatusError(
+          `Security violation: backup file symlink "${entry.backupFile}" escapes backup directory.`,
+          400,
+        );
+      }
+      beforeBuffer = await fs.readFile(backupFileReal);
+    }
+
+    verifiedEntries.push({
+      relativePosixPath: resolved.relativePosixPath,
+      targetPath: resolved.absolutePath,
+      existedBefore: Boolean(entry.existedBefore),
+      fileMode: typeof entry.fileMode === 'number' ? entry.fileMode : 0o644,
+      beforeBuffer,
+    });
+  }
+
+  // Pass 2: Atomically restore original files / remove newly created files
+  const restoredFiles: string[] = [];
+  for (const item of verifiedEntries) {
+    if (item.existedBefore && item.beforeBuffer !== null) {
+      await writeBufferAtomically(item.targetPath, item.beforeBuffer, item.fileMode);
+      restoredFiles.push(item.relativePosixPath);
+    } else {
+      await fs.unlink(item.targetPath).catch((err: NodeJS.ErrnoException) => {
+        if (err?.code !== 'ENOENT') throw err;
+      });
+      restoredFiles.push(item.relativePosixPath);
+    }
+  }
+
+  const revertedAt = new Date().toISOString();
+  manifest.revertedAt = revertedAt;
+  await writeBufferAtomically(
+    manifestPath,
+    Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8'),
+    0o600,
+  );
+
+  if (manifest.loopId) {
+    const storedLoop = verificationHealLoopStore.get(manifest.loopId);
+    if (storedLoop) {
+      storedLoop.applied = false;
+    }
+  }
+
+  return {
+    backupId: cleanBackupId,
+    restoredFiles,
+    revertedAt,
   };
 }

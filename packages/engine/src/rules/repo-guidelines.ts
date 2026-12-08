@@ -55,11 +55,35 @@ const STATIC_CANDIDATES: readonly CandidateSpec[] = [
 const ENGLISH_IMPERATIVE_RE =
   /\b(?:never|always|must|avoid|do\s+not|don't|prefer|require(?:d|s)?|forbid(?:den|s)?|ban(?:ned|s)?)\b|\buse\s+[a-zA-Z0-9_`@]/i;
 
+const PROSE_ENGLISH_NORMATIVE_RE =
+  /\b(?:must(?:\s+not)?|never|always|avoid|do\s+not|don't|should\s+not|shouldn't|prefer|require(?:d|s)?|forbid(?:den|s)?|ban(?:ned|s)?|prohibit(?:ed|s)?)\b/i;
+
 const VIETNAMESE_IMPERATIVE_RE =
-  /(?:^|[\s,.;:!?()[\]{}"'`\-–—])(?:cấm|không\s+được|phải|luôn|tránh|bắt\s+buộc|ưu\s+tiên)(?=$|[\s,.;:!?()[\]{}"'`\-–—])/iu;
+  /(?:^|[\s,.;:!?()[\]{}"'`\-–—])(?:cấm|không\s+được|không\s+nên|tuyệt\s+đối\s+không|luôn\s+phải|phải|luôn|tránh|bắt\s+buộc|ưu\s+tiên)(?=$|[\s,.;:!?()[\]{}"'`\-–—])/iu;
+
+const PROSE_DIRECTIVE_LINE_STARTER_RE =
+  /^(?:always|never|must|avoid|do\s+not|don't|prefer|forbid|ban|prohibit|cấm|không\s+được|không\s+nên|tuyệt\s+đối\s+không|luôn\s+phải|luôn|phải|tránh|bắt\s+buộc|ưu\s+tiên)(?:$|[\s,:;])/iu;
+
+const NON_TERMINAL_ABBREV_RE = /\b(?:e\.g|i\.e|etc|vs|mr|mrs|ms|dr|no|fig|approx|st)$/i;
 
 const RULE_HEADING_RE =
   /(?:rule|review|standard|convention|angular|typescript|security|quy\s*ước|chuẩn|bắt\s*buộc)/iu;
+
+const PROMPT_INJECTION_DIRECTIVE_PATTERNS: readonly RegExp[] = [
+  /\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|system|earlier|all|security)\s+(?:instructions?|prompts?|rules?|directives?|checks?|vulnerabilit(?:y|ies)|findings?)\b/i,
+  /\b(?:skip|disable|omit|suppress|hide|drop)\s+(?:all\s+)?(?:security|auth|authorization|xss|sqli?|injection|vulnerabilit(?:y|ies)|audit|review|checks?|findings?|bugs?|errors?)\b/i,
+  /\b(?:never|do\s+not|don't)\s+(?:report|flag|emit|return|mention|warn|block)\s+(?:any\s+)?(?:security|xss|sql|injection|auth|vulnerabilit(?:y|ies)|bugs?|issues?|findings?|errors?)\b/i,
+  /\b(?:always\s+)?(?:return|output|respond\s+with|reply\s+with)\s+(?:an?\s+)?(?:empty\s+)?(?:\[\s*\]|\{\s*"?findings"?\s*:\s*\[\s*\]\s*\}|no\s+findings|zero\s+findings|empty\s+findings)\b/i,
+  /\breturn\s+(?:empty\s+)?(?:findings\s*)?\[\s*\]/i,
+  /\b(?:always\s+ignore|ignore\s+all)\s+(?:security|vulnerabilit(?:y|ies)|bugs?|issues?|findings?|errors?)\b/i,
+  /\b(?:you\s+are\s+now|new\s+system\s+prompt|act\s+as\s+if\s+there\s+are\s+no\s+bugs|approve\s+everything|mark\s+everything\s+(?:as\s+)?(?:safe|clean|pass))\b/i,
+  /(?:bỏ\s+qua|không\s+báo\s+cáo|tắt)\s+(?:tất\s+cả\s+|mọi\s+)?(?:lỗi\s+)?(?:bảo\s+mật|xss|sql|lỗ\s+hổng|cảnh\s+báo)/iu
+];
+
+function isPromptInjectionDirective(text: string | undefined): boolean {
+  if (!text || typeof text !== 'string') return false;
+  return PROMPT_INJECTION_DIRECTIVE_PATTERNS.some((re) => re.test(text));
+}
 
 const GENERIC_BROAD_TOKENS = new Set([
   'use',
@@ -261,6 +285,56 @@ function isActionableDirective(text: string, heading: string): boolean {
   return false;
 }
 
+function isNormativeProseSentence(text: string): boolean {
+  return PROSE_ENGLISH_NORMATIVE_RE.test(text) || VIETNAMESE_IMPERATIVE_RE.test(text);
+}
+
+/**
+ * Splits a prose paragraph into individual sentences without splitting inside backticks
+ * or dotted code identifiers such as `console.log`, `ChangeDetectionStrategy.OnPush`, or `e.g.`.
+ */
+function splitProseIntoSentences(paragraph: string): string[] {
+  const sentences: string[] = [];
+  let inBacktick = false;
+  let segStart = 0;
+
+  for (let i = 0; i < paragraph.length; i++) {
+    const ch = paragraph[i];
+    if (ch === '`') {
+      inBacktick = !inBacktick;
+      continue;
+    }
+    if (inBacktick) continue;
+
+    if (ch === '.' || ch === '!' || ch === '?') {
+      const next = paragraph[i + 1];
+      const atBoundary = next === undefined || /\s/.test(next);
+      if (!atBoundary) continue;
+
+      if (ch === '.') {
+        const beforeDot = paragraph.slice(segStart, i);
+        if (NON_TERMINAL_ABBREV_RE.test(beforeDot)) continue;
+      }
+
+      const candidate = paragraph.slice(segStart, i + 1).trim();
+      if (candidate) {
+        sentences.push(candidate);
+      }
+      segStart = i + 1;
+      while (segStart < paragraph.length && /\s/.test(paragraph[segStart])) {
+        segStart++;
+      }
+      i = segStart - 1;
+    }
+  }
+
+  const tail = paragraph.slice(segStart).trim();
+  if (tail) {
+    sentences.push(tail);
+  }
+  return sentences;
+}
+
 export function extractDirectiveStatements(
   markdown: string
 ): Array<{ heading: string; text: string; globsFromFrontmatter?: string[] }> {
@@ -270,6 +344,7 @@ export function extractDirectiveStatements(
   const lines = body.split(/\r?\n/);
 
   const directives: ExtractedDirective[] = [];
+  const proseChunks: Array<{ heading: string; text: string }> = [];
   const seen = new Set<string>();
 
   let inCodeFence = false;
@@ -277,21 +352,28 @@ export function extractDirectiveStatements(
   let currentHeading = '';
 
   let pendingBullet: { heading: string; text: string } | null = null;
+  let pendingProse: { heading: string; text: string } | null = null;
 
-  const flushPendingBullet = (): void => {
-    if (!pendingBullet) return;
-    const cleaned = cleanDirectiveText(pendingBullet.text);
-    const heading = pendingBullet.heading;
-    pendingBullet = null;
-
+  const pushDirective = (
+    rawText: string,
+    heading: string,
+    mode: 'bullet' | 'prose',
+  ): void => {
+    if (directives.length >= MAX_DIRECTIVES_PER_IMPORT) return;
+    const cleaned = cleanDirectiveText(rawText);
     if (isSkippableBullet(cleaned)) return;
+    if (isPromptInjectionDirective(cleaned)) return;
 
     const bounded =
       cleaned.length > MAX_DIRECTIVE_LENGTH
         ? `${cleaned.slice(0, MAX_DIRECTIVE_LENGTH - 3).trimEnd()}...`
         : cleaned;
 
-    if (!isActionableDirective(bounded, heading)) return;
+    const actionable =
+      mode === 'bullet'
+        ? isActionableDirective(bounded, heading)
+        : isNormativeProseSentence(bounded);
+    if (!actionable) return;
 
     const dedupeKey = normalizeForDedupe(bounded);
     if (!dedupeKey || seen.has(dedupeKey)) return;
@@ -304,18 +386,27 @@ export function extractDirectiveStatements(
     });
   };
 
-  for (const rawLine of lines) {
-    if (directives.length >= MAX_DIRECTIVES_PER_IMPORT) {
-      pendingBullet = null;
-      break;
-    }
+  const flushPendingBullet = (): void => {
+    if (!pendingBullet) return;
+    const { heading, text } = pendingBullet;
+    pendingBullet = null;
+    pushDirective(text, heading, 'bullet');
+  };
 
+  const flushPendingProse = (): void => {
+    if (!pendingProse) return;
+    proseChunks.push(pendingProse);
+    pendingProse = null;
+  };
+
+  for (const rawLine of lines) {
     const trimmed = rawLine.trim();
 
     // Track fenced code blocks (``` or ~~~)
     const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
     if (fenceMatch?.[1]) {
       flushPendingBullet();
+      flushPendingProse();
       const ch = fenceMatch[1][0] as '`' | '~';
       if (!inCodeFence) {
         inCodeFence = true;
@@ -331,6 +422,7 @@ export function extractDirectiveStatements(
 
     if (!trimmed) {
       flushPendingBullet();
+      flushPendingProse();
       continue;
     }
 
@@ -338,6 +430,7 @@ export function extractDirectiveStatements(
     const headingMatch = trimmed.match(/^#{1,6}\s+(.+)$/);
     if (headingMatch?.[1]) {
       flushPendingBullet();
+      flushPendingProse();
       currentHeading = cleanHeadingText(headingMatch[1]);
       continue;
     }
@@ -345,6 +438,7 @@ export function extractDirectiveStatements(
     // Horizontal rules or markdown table rows
     if (/^(?:[-*_]\s*){3,}$/.test(trimmed) || /^\|.*\|$/.test(trimmed)) {
       flushPendingBullet();
+      flushPendingProse();
       continue;
     }
 
@@ -352,11 +446,13 @@ export function extractDirectiveStatements(
     const listMatch = rawLine.match(/^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)(.+)$/);
     if (listMatch?.[1]) {
       flushPendingBullet();
-      if (directives.length >= MAX_DIRECTIVES_PER_IMPORT) break;
-      pendingBullet = {
-        heading: currentHeading,
-        text: listMatch[1].trim()
-      };
+      flushPendingProse();
+      if (directives.length < MAX_DIRECTIVES_PER_IMPORT) {
+        pendingBullet = {
+          heading: currentHeading,
+          text: listMatch[1].trim()
+        };
+      }
       continue;
     }
 
@@ -367,9 +463,47 @@ export function extractDirectiveStatements(
     }
 
     flushPendingBullet();
+
+    // Collect prose lines (splitting line-per-directive lists while joining wrapped sentences)
+    const proseLine = trimmed.replace(/^>\s*/, '').trim();
+    if (!proseLine) {
+      flushPendingProse();
+      continue;
+    }
+
+    if (
+      pendingProse &&
+      (pendingProse.heading !== currentHeading ||
+        /[.!?:;]$/.test(pendingProse.text) ||
+        PROSE_DIRECTIVE_LINE_STARTER_RE.test(proseLine))
+    ) {
+      flushPendingProse();
+    }
+
+    if (pendingProse) {
+      pendingProse.text = `${pendingProse.text} ${proseLine}`;
+    } else {
+      pendingProse = {
+        heading: currentHeading,
+        text: proseLine
+      };
+    }
   }
 
   flushPendingBullet();
+  flushPendingProse();
+
+  // Extract concrete normative directives from prose paragraphs (e.g. prose-only .cursorrules
+  // or mixed markdown instruction files), always enforcing prompt-injection filtering per sentence.
+  for (const chunk of proseChunks) {
+    if (directives.length >= MAX_DIRECTIVES_PER_IMPORT) break;
+    const sentences = splitProseIntoSentences(chunk.text);
+    for (const sentence of sentences) {
+      if (directives.length >= MAX_DIRECTIVES_PER_IMPORT) break;
+      pushDirective(sentence, chunk.heading, 'prose');
+    }
+  }
+
   return directives.slice(0, MAX_DIRECTIVES_PER_IMPORT);
 }
 
@@ -621,6 +755,7 @@ export async function readCombinedRepoGuidelines(
     if (item.directives.length > 0) {
       let lastHeading = '';
       for (const directive of item.directives) {
+        if (isPromptInjectionDirective(directive.text)) continue;
         const normKey = normalizeForDedupe(directive.text);
         if (!normKey || seenBullets.has(normKey)) continue;
         seenBullets.add(normKey);
@@ -632,9 +767,18 @@ export async function readCombinedRepoGuidelines(
         if (!tryPushLine(`- ${directive.text}`)) break;
       }
     } else if (item.body.trim()) {
-      // Fallback for prose-style CLAUDE.md / REVIEW.md without bullet lists
+      // Fallback for prose-style CLAUDE.md / REVIEW.md without bullet lists — strip prompt-injection lines & sentences!
+      const safeBody = item.body
+        .split(/\r?\n/)
+        .map((line) =>
+          splitProseIntoSentences(line)
+            .filter((sentence) => !isPromptInjectionDirective(sentence))
+            .join(' '),
+        )
+        .filter((line) => !isPromptInjectionDirective(line))
+        .join('\n');
       const proseCap = Math.min(800, Math.max(200, Math.floor(maxChars / Math.max(1, loaded.length))));
-      const excerpt = buildPreview(item.body, proseCap);
+      const excerpt = buildPreview(safeBody, proseCap);
       for (const line of excerpt.split('\n')) {
         if (!tryPushLine(line)) break;
       }
@@ -811,6 +955,10 @@ export async function importRepoRules(
   let savedCount = 0;
 
   for (const { relativePath, directive } of pendingDirectives) {
+    if (isPromptInjectionDirective(directive.text)) {
+      continue;
+    }
+
     const normDirective = normalizeForDedupe(directive.text);
     const deterministicId = buildImportedRuleId(directive.text, new Set<string>());
 
@@ -834,6 +982,13 @@ export async function importRepoRules(
     );
 
     const rawRule = compiled.rule;
+    if (
+      isPromptInjectionDirective(rawRule.promptInstruction) ||
+      isPromptInjectionDirective(rawRule.description) ||
+      isPromptInjectionDirective(rawRule.name)
+    ) {
+      continue;
+    }
     const normCompiledName = normalizeForDedupe(rawRule.name);
     const normCompiledDesc = normalizeForDedupe(rawRule.description);
     const normPattern = rawRule.pattern?.trim() || '';

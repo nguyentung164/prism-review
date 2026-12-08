@@ -118,11 +118,11 @@ pre,
 }
 
 .safe-bottom-dock {
-  padding-bottom: max(10px, calc(env(safe-area-inset-bottom, 0px) - 15px));
+  padding-bottom: max(8px, calc(env(safe-area-inset-bottom, 0px) - 6px));
 }
 
 .safe-main-bottom {
-  padding-bottom: calc(max(10px, env(safe-area-inset-bottom, 0px) - 15px) + 74px);
+  padding-bottom: calc(max(8px, calc(env(safe-area-inset-bottom, 0px) - 6px)) + 74px);
 }
 
 @media (min-width: 768px) {
@@ -459,7 +459,8 @@ body,
   .prism-halo-pulse,
   .prism-line-flash,
   .prism-card-promote,
-  .prism-radar-wave {
+  .prism-radar-wave,
+  .animate-pulse {
     animation: none !important;
   }
 }

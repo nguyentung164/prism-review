@@ -346,7 +346,12 @@ export interface DiffWorkspaceProps {
   onToggleCardsCollapsed: () => void;
   semanticDiff?: boolean;
   onToggleSemanticDiff?: () => void;
-  highlightLineRequest?: { filePath: string; line: number; seq: number } | null;
+  highlightLineRequest?: {
+    filePath: string;
+    line: number;
+    side?: 'LEFT' | 'RIGHT';
+    seq: number;
+  } | null;
   onOpenBlastRadius: () => void;
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onUpdateFinding: (
@@ -549,7 +554,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return () => ro.disconnect();
     }, [hasActiveUnit]);
 
-    // Reset per-file ephemeral UI state on unit/file switch ONLY when non-empty (zero wasted double-render!)
+    // Reset per-file ephemeral UI state on run/unit/file switch ONLY when non-empty (zero wasted double-render!)
     useEffect(() => {
       setRiskPopoverOpen((prev) => (prev ? false : prev));
       setAiPopoverOpen((prev) => (prev ? false : prev));
@@ -558,11 +563,13 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       setExpandedCleanHunks((prev) => (isRecordEmpty(prev) ? prev : {}));
       setExpandedCleanRanges((prev) => (isRecordEmpty(prev) ? prev : {}));
       setExpandedLineAccordions((prev) => (isRecordEmpty(prev) ? prev : {}));
+      setExpandedResolvedIds((prev) => (isRecordEmpty(prev) ? prev : {}));
       setExpandedFormatHunks((prev) => (isRecordEmpty(prev) ? prev : {}));
       setExpandedMovedBlocks((prev) => (isRecordEmpty(prev) ? prev : {}));
+      setTempHighlightLine((prev) => (prev === null ? prev : null));
       setCommentComposer((prev) => (prev === null ? prev : null));
       setVisibleLineCap((prev) => (prev === INITIAL_LINE_CAP ? prev : INITIAL_LINE_CAP));
-    }, [unit?.id, selectedFilePath]);
+    }, [runId, unit?.id, selectedFilePath]);
 
     const activeFile: ParsedFileDiff | null = useMemo(() => {
       if (!unit || unit.files.length === 0) return null;
@@ -624,11 +631,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return count;
     }, [activeFile]);
 
-    // Pre-compute pending count per ruleId across the entire run (for bulk rule buttons)
+    // Pre-compute pending count per ruleId across the entire run (excluding shadow findings for bulk rule buttons)
     const pendingByRuleId = useMemo(() => {
       const map = new Map<string, number>();
       for (const f of findings) {
-        if (f.decision !== 'pending') continue;
+        if (f.shadow || f.decision !== 'pending') continue;
         map.set(f.ruleId, (map.get(f.ruleId) ?? 0) + 1);
       }
       return map;
@@ -646,6 +653,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     const fileStatsMap = useMemo(() => {
       const map = new Map<string, { total: number; pending: number }>();
       for (const f of unitFindings) {
+        if (f.shadow) continue;
         const cur = map.get(f.filePath) ?? { total: 0, pending: 0 };
         cur.total++;
         if (f.decision === 'pending') cur.pending++;
@@ -662,7 +670,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     }, [unitFindings, activeFile]);
 
     const filePendingCount = useMemo(
-      () => fileFindings.filter((f) => f.decision === 'pending').length,
+      () => fileFindings.filter((f) => !f.shadow && f.decision === 'pending').length,
       [fileFindings]
     );
 
@@ -687,16 +695,12 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
 
       for (const f of fileFindings) {
         const preferredKey = f.side === 'LEFT' ? `L:${f.line}` : `R:${f.line}`;
-        const fallbackKey = f.side === 'LEFT' ? `R:${f.line}` : `L:${f.line}`;
         if (f.line > 0 && validKeys.has(preferredKey)) {
           const arr = byKey.get(preferredKey) ?? [];
           arr.push(f);
           byKey.set(preferredKey, arr);
-        } else if (f.line > 0 && validKeys.has(fallbackKey)) {
-          const arr = byKey.get(fallbackKey) ?? [];
-          arr.push(f);
-          byKey.set(fallbackKey, arr);
         } else {
+          // Never cross-fallback RIGHT findings to LEFT oldLineNumber (causes shifted anchors)
           top.push(f);
         }
       }
@@ -748,6 +752,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     useEffect(() => {
       if (!activeFile || totalFileLines <= LARGE_FILE_THRESHOLD) return;
       let targetLine: number | null = null;
+      let targetSide: 'LEFT' | 'RIGHT' | null = null;
       const hasUnconsumedHighlight =
         Boolean(highlightLineRequest) &&
         highlightLineRequest!.filePath === activeFile.path &&
@@ -755,9 +760,13 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
 
       if (hasUnconsumedHighlight) {
         targetLine = highlightLineRequest!.line;
+        targetSide = highlightLineRequest!.side ?? null;
       } else if (focusedFindingId) {
         const found = fileFindings.find((f) => f.id === focusedFindingId);
-        if (found && found.line > 0) targetLine = found.line;
+        if (found && found.line > 0) {
+          targetLine = found.line;
+          targetSide = found.side ?? null;
+        }
       }
       if (targetLine === null) return;
 
@@ -765,7 +774,13 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       for (const hunk of activeFile.hunks) {
         for (const line of hunk.lines) {
           cumulative++;
-          if (line.newLineNumber === targetLine || line.oldLineNumber === targetLine) {
+          const matchesTarget =
+            targetSide === 'LEFT'
+              ? line.oldLineNumber === targetLine
+              : targetSide === 'RIGHT'
+                ? line.newLineNumber === targetLine
+                : line.newLineNumber === targetLine || line.oldLineNumber === targetLine;
+          if (matchesTarget) {
             if (cumulative > visibleLineCap) {
               setVisibleLineCap(cumulative + 120);
             }
@@ -807,12 +822,16 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       }
       const reqSeq = highlightLineRequest.seq;
       const reqLine = highlightLineRequest.line;
+      const reqSide = highlightLineRequest.side;
       setTempHighlightLine(reqLine);
       const timer = window.setTimeout(() => {
         const container = scrollContainerRef.current;
         const el =
-          container?.querySelector<HTMLElement>(`[data-diff-line="${reqLine}"]`) ??
-          container?.querySelector<HTMLElement>(`[data-diff-old-line="${reqLine}"]`);
+          reqSide === 'LEFT'
+            ? container?.querySelector<HTMLElement>(`[data-diff-old-line="${reqLine}"]`) ??
+              container?.querySelector<HTMLElement>(`[data-diff-line="${reqLine}"]`)
+            : container?.querySelector<HTMLElement>(`[data-diff-line="${reqLine}"]`) ??
+              container?.querySelector<HTMLElement>(`[data-diff-old-line="${reqLine}"]`);
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'center' });
           lastConsumedHighlightSeqRef.current = reqSeq;
@@ -1080,7 +1099,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         {finding.ruleId}
                       </span>
                       <span className="truncate font-medium text-[var(--text-primary)]">
-                        {renderInlineMarkdown(finding.title)}
+                        {renderInlineMarkdown(
+                          finding.source === 'human' && finding.editedMessage?.trim()
+                            ? finding.editedMessage.trim().split('\n')[0]
+                            : finding.title
+                        )}
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-2 text-[10px]">
@@ -1142,8 +1165,11 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       );
     };
 
+    const hasUnresolvedGithubComments = Array.from(lineGithubCommentsMap.values()).some((list) =>
+      list.some((c) => !c.isResolved)
+    );
     const effectiveFocusMode =
-      focusMode && (lineFindingsMap.size > 0 || lineGithubCommentsMap.size > 0);
+      focusMode && (lineFindingsMap.size > 0 || hasUnresolvedGithubComments);
     const hiddenCleanHunkIndices = new Set<number>();
     if (effectiveFocusMode) {
       activeFile.hunks.forEach((hunk, hIdx) => {
@@ -1171,154 +1197,93 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         data-tour="diff-workspace"
         className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]"
       >
-        {/* Unified 1-Row Unit + Triplet File Tabs + Actions Header (saves ~36px vertical code space) */}
+        {/* Unit Header + Dedicated Triplet File Tabs Sub-row (never crushes tabs at 1280/1440px) */}
         <div className="shrink-0 bg-[var(--bg-elevated)] px-3.5 py-1.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <div className="flex min-w-0 shrink items-center gap-1.5">
-                <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
-                <h2
-                  className="max-w-[200px] truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)] xl:max-w-[260px]"
-                  title={unit.name}
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
+              <h2
+                className="min-w-0 truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]"
+                title={unit.name}
+              >
+                {unit.name}
+              </h2>
+              <span className="hidden shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] xl:inline-flex">
+                <FolderGit2 className="h-2.5 w-2.5 text-violet-700 dark:text-violet-300" />
+                {unit.featureCluster}
+              </span>
+
+              {/* Risk Badge with Popover for riskReasons */}
+              <div className="relative shrink-0" ref={riskPopoverRef}>
+                <button
+                  type="button"
+                  aria-expanded={riskPopoverOpen}
+                  aria-haspopup="dialog"
+                  onClick={() => setRiskPopoverOpen((v) => !v)}
+                  onMouseEnter={() => {
+                    if (unit.riskReasons.length > 0) setRiskPopoverOpen(true);
+                  }}
+                  onMouseLeave={() => setRiskPopoverOpen(false)}
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
+                  title={
+                    unit.riskReasons.length > 0
+                      ? unit.riskReasons.join(' • ')
+                      : `Điểm rủi ro: ${unit.riskScore}/100`
+                  }
                 >
-                  {unit.name}
-                </h2>
-                <span className="hidden shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] 2xl:inline-flex">
-                  <FolderGit2 className="h-2.5 w-2.5 text-violet-700 dark:text-violet-300" />
-                  {unit.featureCluster}
-                </span>
+                  {risk.label} · {unit.riskScore}
+                </button>
 
-                {/* Risk Badge with Popover for riskReasons */}
-                <div className="relative shrink-0" ref={riskPopoverRef}>
-                  <button
-                    type="button"
-                    aria-expanded={riskPopoverOpen}
-                    aria-haspopup="dialog"
-                    onClick={() => setRiskPopoverOpen((v) => !v)}
-                    onMouseEnter={() => {
-                      if (unit.riskReasons.length > 0) setRiskPopoverOpen(true);
-                    }}
+                {riskPopoverOpen && unit.riskReasons.length > 0 && (
+                  <div
+                    data-prism-popover="true"
+                    onMouseEnter={() => setRiskPopoverOpen(true)}
                     onMouseLeave={() => setRiskPopoverOpen(false)}
-                    className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
-                    title={
-                      unit.riskReasons.length > 0
-                        ? unit.riskReasons.join(' • ')
-                        : `Điểm rủi ro: ${unit.riskScore}/100`
-                    }
+                    className="prism-modal animate-fade-slide-up absolute left-0 top-7 z-40 w-72 rounded-xl p-2.5 text-left"
                   >
-                    {risk.label} · {unit.riskScore}
-                  </button>
-
-                  {riskPopoverOpen && unit.riskReasons.length > 0 && (
-                    <div
-                      data-prism-popover="true"
-                      onMouseEnter={() => setRiskPopoverOpen(true)}
-                      onMouseLeave={() => setRiskPopoverOpen(false)}
-                      className="prism-modal animate-fade-slide-up absolute left-0 top-7 z-40 w-72 rounded-xl p-2.5 text-left"
-                    >
-                      <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                        Lý do đánh giá rủi ro ({unit.riskReasons.length})
-                      </div>
-                      <ul className="flex flex-col gap-1">
-                        {unit.riskReasons.map((reason, idx) => (
-                          <li
-                            key={`${reason}-${idx}`}
-                            className="flex items-start gap-1.5 text-[11px] leading-snug text-[var(--text-secondary)]"
-                          >
-                            <span
-                              className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${risk.dotClass}`}
-                            />
-                            <span>{reason}</span>
-                          </li>
-                        ))}
-                      </ul>
+                    <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Lý do đánh giá rủi ro ({unit.riskReasons.length})
                     </div>
-                  )}
-                </div>
-
-                {/* Clickable External Blast Radius Warning Badge */}
-                {externalCallerCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={onOpenBlastRadius}
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
-                      brokenExternalCallerCount > 0
-                        ? 'bg-rose-500/20 text-rose-700 hover:bg-rose-500/28 dark:text-rose-200'
-                        : 'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:text-rose-300'
-                    }`}
-                    title={
-                      brokenExternalCallerCount > 0
-                        ? `Compiler xác nhận ${brokenExternalCallerCount} caller ngoài PR vỡ build! Bấm để mở tab Ảnh hưởng.`
-                        : 'Bấm để mở tab Ảnh hưởng (Blast Radius) xem các caller ngoài PR'
-                    }
-                  >
-                    <AlertTriangle className="h-3 w-3" />
-                    <span className="whitespace-nowrap">
-                      {brokenExternalCallerCount > 0
-                        ? `${brokenExternalCallerCount} vỡ build · ${externalCallerCount} ngoài PR`
-                        : `${externalCallerCount} ngoài PR`}
-                    </span>
-                  </button>
+                    <ul className="flex flex-col gap-1">
+                      {unit.riskReasons.map((reason, idx) => (
+                        <li
+                          key={`${reason}-${idx}`}
+                          className="flex items-start gap-1.5 text-[11px] leading-snug text-[var(--text-secondary)]"
+                        >
+                          <span
+                            className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${risk.dotClass}`}
+                          />
+                          <span>{reason}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
               </div>
 
-              {/* Inline Divider + Scrollable Triplet File Tabs (merged into Line 1) */}
-              {unit.files.length > 0 && (
-                <>
-                  <span
-                    aria-hidden="true"
-                    className="h-4 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
-                  />
-                  <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-                    {unit.files.map((file) => {
-                      const isActive = file.path === activeFile.path;
-                      const stats = fileStatsMap.get(file.path) ?? { total: 0, pending: 0 };
-                      const drained = stats.total > 0 && stats.pending === 0;
-                      const baseName = fileBasename(file.path);
-                      const tabLabel =
-                        unit.kind === 'component-triplet' && baseName.includes('.component.')
-                          ? `.${baseName.split('.component.')[1]}`
-                          : baseName;
-
-                      return (
-                        <button
-                          key={file.path}
-                          type="button"
-                          onClick={() => onSelectFilePath(file.path)}
-                          className={`group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition-all ${
-                            isActive
-                              ? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-xs'
-                              : 'bg-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
-                          }`}
-                          title={file.path}
-                        >
-                          <span className="max-w-[150px] truncate font-mono text-[11px]">
-                            {tabLabel}
-                          </span>
-                          <span className="font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]">
-                            <span className="text-emerald-700 dark:text-emerald-400">
-                              +{file.additions}
-                            </span>
-                            {file.deletions > 0 && (
-                              <span className="ml-0.5 text-rose-700 dark:text-rose-400">
-                                -{file.deletions}
-                              </span>
-                            )}
-                          </span>
-                          {stats.pending > 0 ? (
-                            <span className="rounded-full bg-amber-500/18 px-1.5 py-0 font-mono text-[9.5px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                              {stats.pending}
-                            </span>
-                          ) : drained ? (
-                            <span className="inline-flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-emerald-500/15 px-0.5 text-emerald-700 dark:text-emerald-300">
-                              <Check className="h-2.5 w-2.5 stroke-[3]" />
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </>
+              {/* Clickable External Blast Radius Warning Badge */}
+              {externalCallerCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenBlastRadius}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                    brokenExternalCallerCount > 0
+                      ? 'bg-rose-500/20 text-rose-700 hover:bg-rose-500/28 dark:text-rose-200'
+                      : 'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:text-rose-300'
+                  }`}
+                  title={
+                    brokenExternalCallerCount > 0
+                      ? `Compiler xác nhận ${brokenExternalCallerCount} caller ngoài PR vỡ build! Bấm để mở tab Ảnh hưởng.`
+                      : 'Bấm để mở tab Ảnh hưởng (Blast Radius) xem các caller ngoài PR'
+                  }
+                >
+                  <AlertTriangle className="h-3 w-3" />
+                  <span className="whitespace-nowrap">
+                    {brokenExternalCallerCount > 0
+                      ? `${brokenExternalCallerCount} vỡ build · ${externalCallerCount} ngoài PR`
+                      : `${externalCallerCount} ngoài PR`}
+                  </span>
+                </button>
               )}
             </div>
 
@@ -1587,6 +1552,65 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               </div>
             </div>
           </div>
+
+          {/* Dedicated Triplet File Tabs Sub-row — always visible & clickable at 1280×800 / 1440×900 */}
+          {unit.files.length > 0 && (
+            <div
+              role="tablist"
+              aria-label={`Các file trong nhóm ${unit.name}`}
+              className="mt-1.5 flex max-h-[68px] min-w-0 flex-wrap items-center gap-1 overflow-y-auto border-t border-[var(--text-muted)]/10 pt-1.5"
+            >
+              {unit.files.map((file) => {
+                const isActive = file.path === activeFile.path;
+                const stats = fileStatsMap.get(file.path) ?? { total: 0, pending: 0 };
+                const drained = stats.total > 0 && stats.pending === 0;
+                const baseName = fileBasename(file.path);
+                const tabLabel =
+                  unit.kind === 'component-triplet' && baseName.includes('.component.')
+                    ? `.${baseName.split('.component.')[1]}`
+                    : baseName;
+
+                return (
+                  <button
+                    key={file.path}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => onSelectFilePath(file.path)}
+                    className={`group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition-all ${
+                      isActive
+                        ? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-xs'
+                        : 'bg-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                    }`}
+                    title={file.path}
+                  >
+                    <span className="max-w-[220px] truncate font-mono text-[11px]">
+                      {tabLabel}
+                    </span>
+                    <span className="font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]">
+                      <span className="text-emerald-700 dark:text-emerald-400">
+                        +{file.additions}
+                      </span>
+                      {file.deletions > 0 && (
+                        <span className="ml-0.5 text-rose-700 dark:text-rose-400">
+                          -{file.deletions}
+                        </span>
+                      )}
+                    </span>
+                    {stats.pending > 0 ? (
+                      <span className="rounded-full bg-amber-500/18 px-1.5 py-0 font-mono text-[9.5px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                        {stats.pending}
+                      </span>
+                    ) : drained ? (
+                      <span className="inline-flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-emerald-500/15 px-0.5 text-emerald-700 dark:text-emerald-300">
+                        <Check className="h-2.5 w-2.5 stroke-[3]" />
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* File Path + Diff Toolbar Sub-bar — Strictly 1 Single Row */}
@@ -1737,43 +1761,46 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               </button>
             )}
 
-            {/* Icon-Only Focus Mode & Collapse Cards (Hidden when file has 0 findings!) */}
+            {/* Icon-Only Focus Mode (always shown while active so user can always disable it) & Collapse Cards */}
+            {(fileFindings.length > 0 || focusMode || effectiveFocusMode) && (
+              <button
+                type="button"
+                onClick={onToggleFocusMode}
+                aria-label="Chế độ tập trung lỗi"
+                aria-pressed={focusMode}
+                title={
+                  focusMode
+                    ? 'Tắt chế độ tập trung lỗi — hiện toàn bộ diff'
+                    : 'Chỉ hiện lỗi — thu gọn các đoạn code sạch (±4 dòng quanh lỗi)'
+                }
+                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                  focusMode
+                    ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Filter className="h-3 w-3" />
+              </button>
+            )}
             {fileFindings.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={onToggleFocusMode}
-                  aria-label="Chế độ tập trung lỗi"
-                  aria-pressed={focusMode}
-                  title="Chỉ hiện lỗi — thu gọn các đoạn code sạch (±4 dòng quanh lỗi)"
-                  className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                    focusMode
-                      ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <Filter className="h-3 w-3" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onToggleCardsCollapsed}
-                  aria-label={cardsCollapsed ? 'Hiện thẻ nhận xét' : 'Ẩn thẻ nhận xét'}
-                  aria-pressed={cardsCollapsed}
-                  title={cardsCollapsed ? 'Hiện thẻ nhận xét (Phím c)' : 'Ẩn thẻ nhận xét để đọc code thuần (Phím c)'}
-                  className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                    cardsCollapsed
-                      ? 'bg-amber-500/16 text-amber-700 dark:text-amber-300'
-                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {cardsCollapsed ? (
-                    <Eye className="h-3 w-3" />
-                  ) : (
-                    <MessageSquareOff className="h-3 w-3" />
-                  )}
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={onToggleCardsCollapsed}
+                aria-label={cardsCollapsed ? 'Hiện thẻ nhận xét' : 'Ẩn thẻ nhận xét'}
+                aria-pressed={cardsCollapsed}
+                title={cardsCollapsed ? 'Hiện thẻ nhận xét (Phím c)' : 'Ẩn thẻ nhận xét để đọc code thuần (Phím c)'}
+                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                  cardsCollapsed
+                    ? 'bg-amber-500/16 text-amber-700 dark:text-amber-300'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {cardsCollapsed ? (
+                  <Eye className="h-3 w-3" />
+                ) : (
+                  <MessageSquareOff className="h-3 w-3" />
+                )}
+              </button>
             )}
 
             {/* Open in Editor (Backend-wired 1-Click Button or Legacy Switcher Fallback) */}
@@ -2373,6 +2400,20 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     const anchoredGh = splitGithubPerRow[rIdx] ?? [];
                     const anchorLine =
                       row.right?.line.newLineNumber ?? row.left?.line.oldLineNumber ?? 0;
+                    const leftLineNum = row.left?.line.oldLineNumber ?? null;
+                    const rightLineNum = row.right?.line.newLineNumber ?? null;
+                    const leftFindings = anchored.filter((f) => f.side === 'LEFT');
+                    const rightFindings = anchored.filter((f) => f.side !== 'LEFT');
+                    const splitClustersSeparately =
+                      leftFindings.length > 0 &&
+                      rightFindings.length > 0 &&
+                      leftLineNum !== null &&
+                      rightLineNum !== null &&
+                      leftLineNum !== rightLineNum;
+                    const singleClusterLine =
+                      leftFindings.length > 0 && rightFindings.length === 0
+                        ? (leftLineNum ?? leftFindings[0].line)
+                        : (rightLineNum ?? anchored[0]?.line ?? anchorLine);
                     const isLineHighlighted =
                       tempHighlightLine !== null && row.lineNumbers.includes(tempHighlightLine);
 
@@ -2396,7 +2437,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                           />
                         )}
                         {renderGithubThreadCluster(rowKey, anchoredGh)}
-                        {renderFindingCluster(rowKey, anchorLine, anchored)}
+                        {splitClustersSeparately ? (
+                          <>
+                            {renderFindingCluster(`${rowKey}-L`, leftLineNum, leftFindings)}
+                            {renderFindingCluster(`${rowKey}-R`, rightLineNum, rightFindings)}
+                          </>
+                        ) : (
+                          renderFindingCluster(rowKey, singleClusterLine, anchored)
+                        )}
                       </React.Fragment>
                     );
                   };
@@ -3105,7 +3153,7 @@ const UnifiedDiffLineRow = React.memo<{
         ? 'diff-gutter-del'
         : 'bg-[var(--bg-elevated)]/40 text-[var(--text-secondary)]/85 dark:text-[var(--text-muted)]';
   const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ';
-  const dataLine = line.newLineNumber ?? line.oldLineNumber ?? undefined;
+  const dataLine = line.newLineNumber ?? undefined;
   const dataOldLine = line.oldLineNumber ?? undefined;
   const commentSide: 'RIGHT' | 'LEFT' =
     line.type === 'del' || line.newLineNumber === null ? 'LEFT' : 'RIGHT';
@@ -3274,7 +3322,7 @@ const SplitDiffLineRow = React.memo<{
 
   return (
     <div
-      data-diff-line={primaryLine || undefined}
+      data-diff-line={row.right?.line.newLineNumber ?? undefined}
       data-diff-old-line={row.left?.line.oldLineNumber ?? undefined}
       className="grid w-full grid-cols-2 gap-[3px] bg-[var(--bg-elevated)]"
     >
@@ -3472,7 +3520,11 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               {finding.source === 'human' ? sourceMeta.label : finding.ruleId}
             </span>
             <span className="truncate font-medium text-[var(--text-primary)]">
-              {renderInlineMarkdown(finding.title)}
+              {renderInlineMarkdown(
+                finding.source === 'human' && finding.editedMessage?.trim()
+                  ? finding.editedMessage.trim().split('\n')[0]
+                  : finding.title
+              )}
             </span>
             {finding.shadow && (
               <span
@@ -3640,27 +3692,41 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             )}
 
             {/* Feature #1: Cross-Examination Council Verdict Pill */}
-            {finding.crossExam && finding.crossExam.status !== 'single-model' && (
-              <span
-                title={finding.crossExam.judgeVerdict}
-                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
-                  finding.crossExam.status === 'verified-consensus'
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    : finding.crossExam.status === 'disputed'
-                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                }`}
-              >
-                <Scale className="h-2.5 w-2.5 shrink-0" />
-                <span>
-                  {finding.crossExam.status === 'verified-consensus'
-                    ? 'Xác thực kép 2/2'
-                    : finding.crossExam.status === 'disputed'
-                      ? 'Tranh luận (Claude ↔ Codex)'
-                      : 'Bị bác bỏ (Refuted)'}
+            {finding.crossExam && finding.crossExam.status !== 'single-model' && (() => {
+              const isDeterministic = finding.crossExam.defenseProvider === 'deterministic';
+              const label =
+                finding.crossExam.status === 'verified-consensus'
+                  ? isDeterministic
+                    ? 'Kiểm chứng tĩnh'
+                    : 'Xác thực kép 2/2'
+                  : finding.crossExam.status === 'disputed'
+                    ? isDeterministic
+                      ? 'Cần kiểm tra (tĩnh)'
+                      : 'Tranh luận (Claude ↔ Codex)'
+                    : isDeterministic
+                      ? 'Bác bỏ (Kiểm chứng tĩnh)'
+                      : 'Bị bác bỏ (Refuted)';
+              const realBugPct = Math.round(
+                Math.max(0, Math.min(1, finding.crossExam.confidenceAfter)) * 100
+              );
+              return (
+                <span
+                  title={`${finding.crossExam.judgeVerdict}\nKhả năng là lỗi thật sau phản biện: ${realBugPct}%`}
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                    finding.crossExam.status === 'verified-consensus'
+                      ? isDeterministic
+                        ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : finding.crossExam.status === 'disputed'
+                        ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  <Scale className="h-2.5 w-2.5 shrink-0" />
+                  <span>{label}</span>
                 </span>
-              </span>
-            )}
+              );
+            })()}
 
             {/* Feature #5: Team Review Memory Citation Pill */}
             {finding.teamMemoryCitation && (
@@ -3834,8 +3900,9 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                     dup.existingAsset.name,
                     dup.existingAsset.filePath
                   );
-                  void navigator.clipboard.writeText(importStmt);
-                  onCopySuccess('Đã copy dòng import có sẵn');
+                  void copyTextWithFallback(importStmt).then((ok) => {
+                    if (ok) onCopySuccess('Đã copy dòng import có sẵn');
+                  });
                 }}
                 className="inline-flex items-center gap-1 rounded-lg bg-amber-500/18 px-2 py-1 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-200"
               >
@@ -3932,8 +3999,9 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void navigator.clipboard.writeText(cleanedSuggestion);
-                    onCopySuccess('Đã copy gợi ý code');
+                    void copyTextWithFallback(cleanedSuggestion).then((ok) => {
+                      if (ok) onCopySuccess('Đã copy gợi ý code');
+                    });
                   }}
                   className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >

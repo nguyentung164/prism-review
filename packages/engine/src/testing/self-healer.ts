@@ -57,6 +57,244 @@ interface SpecFileContent {
 const MAX_SPEC_FILES = 200;
 const MIN_LEXICAL_SIMILARITY = 0.30;
 
+const DESTRUCTIVE_NEGATIVE_ACTION_TOKENS = new Set([
+  'delete',
+  'del',
+  'remove',
+  'destroy',
+  'drop',
+  'purge',
+  'erase',
+  'trash',
+  'revoke',
+  'ban',
+  'block',
+  'cancel',
+  'abort',
+  'close',
+  'dismiss',
+  'reject',
+  'decline',
+  'deny',
+  'discard',
+  'reset',
+  'clear',
+  'undo',
+  'logout',
+  'signout',
+  'unsubscribe',
+  'disable',
+  'deactivate',
+  'archive',
+  'danger',
+  'refund',
+  'chargeback',
+  'void',
+  'unpublish',
+  'revert',
+]);
+
+const CONSTRUCTIVE_POSITIVE_ACTION_TOKENS = new Set([
+  'submit',
+  'save',
+  'confirm',
+  'approve',
+  'accept',
+  'create',
+  'add',
+  'new',
+  'insert',
+  'apply',
+  'send',
+  'post',
+  'publish',
+  'place',
+  'pay',
+  'checkout',
+  'purchase',
+  'buy',
+  'export',
+  'download',
+  'import',
+  'upload',
+  'print',
+  'share',
+  'copy',
+  'edit',
+  'update',
+  'login',
+  'signin',
+  'signup',
+  'register',
+  'subscribe',
+  'enable',
+  'activate',
+  'restore',
+  'continue',
+  'proceed',
+  'next',
+  'finish',
+  'complete',
+  'ok',
+  'yes',
+]);
+
+const CONFLICTING_ACTION_GROUPS: ReadonlyArray<[ReadonlySet<string>, ReadonlySet<string>]> = [
+  [new Set(['prev', 'previous', 'back']), new Set(['next', 'forward'])],
+  [new Set(['import', 'upload']), new Set(['export', 'download'])],
+  [new Set(['expand', 'open', 'show']), new Set(['collapse', 'close', 'hide'])],
+  [new Set(['start', 'play', 'resume']), new Set(['stop', 'pause'])],
+  [new Set(['lock']), new Set(['unlock'])],
+  [new Set(['increment', 'increase', 'plus', 'up']), new Set(['decrement', 'decrease', 'minus', 'down'])],
+  [new Set(['yes', 'true']), new Set(['no', 'false'])],
+  [new Set(['approve', 'allow', 'accept']), new Set(['reject', 'deny', 'decline', 'block'])],
+  [new Set(['login', 'signin']), new Set(['logout', 'signout'])],
+  [new Set(['pay', 'charge', 'purchase', 'buy', 'checkout']), new Set(['refund', 'chargeback', 'void', 'cancel'])],
+  [new Set(['export', 'download']), new Set(['edit', 'update', 'modify', 'delete', 'remove', 'create', 'add', 'print', 'share'])],
+  [new Set(['edit', 'update', 'modify']), new Set(['delete', 'remove', 'copy', 'clone', 'duplicate', 'share', 'print'])],
+  [new Set(['view', 'read', 'preview', 'inspect']), new Set(['edit', 'update', 'modify', 'delete', 'remove', 'create', 'export', 'download'])],
+  [new Set(['publish']), new Set(['unpublish', 'draft', 'archive'])],
+  [new Set(['create', 'add']), new Set(['edit', 'update', 'modify', 'delete', 'remove', 'export', 'download'])],
+];
+
+const STRUCTURAL_IDENTIFIER_STOPWORDS = new Set([
+  'btn',
+  'button',
+  'link',
+  'input',
+  'field',
+  'el',
+  'element',
+  'icon',
+  'label',
+  'action',
+  'ctrl',
+  'control',
+  'wrapper',
+  'container',
+  'box',
+  'card',
+  'old',
+  'new',
+  'legacy',
+  'primary',
+  'secondary',
+  'cta',
+  'trigger',
+]);
+
+const KNOWN_SYNONYM_GROUPS: ReadonlyArray<ReadonlySet<string>> = [
+  new Set(['submit', 'confirm', 'save', 'apply', 'ok', 'checkout', 'order', 'pay', 'purchase', 'place', 'complete', 'finish']),
+  new Set(['login', 'signin', 'auth']),
+  new Set(['logout', 'signout']),
+  new Set(['search', 'find', 'query', 'lookup']),
+  new Set(['delete', 'remove', 'trash', 'destroy', 'del']),
+  new Set(['cancel', 'abort', 'dismiss', 'close']),
+  new Set(['edit', 'modify', 'update', 'change']),
+  new Set(['export', 'download']),
+  new Set(['import', 'upload']),
+  new Set(['create', 'add', 'insert']),
+  new Set(['promo', 'coupon', 'voucher', 'discount']),
+];
+
+function extractNumericIndexSignatures(tokens: string[]): {
+  standaloneDigits: Set<string>;
+  indexedPrefixes: Map<string, Set<string>>;
+} {
+  const standaloneDigits = new Set<string>();
+  const indexedPrefixes = new Map<string, Set<string>>();
+
+  for (const tok of tokens) {
+    if (/^\d+$/.test(tok)) {
+      standaloneDigits.add(tok);
+      continue;
+    }
+    // Match `tab1`, `step2`, `item3`, etc. while explicitly excluding version suffixes like `v1`/`v2`
+    const m = tok.match(/^(?!v\d+$)([a-z]{2,})(\d+)$/);
+    if (m) {
+      const prefix = m[1];
+      const num = m[2];
+      let set = indexedPrefixes.get(prefix);
+      if (!set) {
+        set = new Set<string>();
+        indexedPrefixes.set(prefix, set);
+      }
+      set.add(num);
+    }
+  }
+
+  return { standaloneDigits, indexedPrefixes };
+}
+
+function hasNumberedIndexConflict(tokensAList: string[], tokensBList: string[]): boolean {
+  const sigA = extractNumericIndexSignatures(tokensAList);
+  const sigB = extractNumericIndexSignatures(tokensBList);
+
+  if (sigA.standaloneDigits.size > 0 && sigB.standaloneDigits.size > 0) {
+    if (sigA.standaloneDigits.size !== sigB.standaloneDigits.size) return true;
+    for (const num of sigA.standaloneDigits) {
+      if (!sigB.standaloneDigits.has(num)) return true;
+    }
+  }
+
+  for (const [prefix, numsA] of sigA.indexedPrefixes) {
+    const numsB = sigB.indexedPrefixes.get(prefix);
+    if (!numsB) continue;
+    if (numsA.size !== numsB.size) return true;
+    for (const num of numsA) {
+      if (!numsB.has(num)) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Returns true when two selector identifiers / labels express conflicting user actions
+ * (e.g. `delete-account-btn` vs `export-csv-btn`, `pay-btn` vs `refund-btn`, `export-btn` vs `edit-btn`,
+ * `submit-order-btn` vs `cancel-order-btn`, or numbered sibling indices `tab-1` vs `tab-2`),
+ * so self-healing will NEVER auto-match or auto-patch across opposite action semantics or sibling items.
+ */
+export function hasSemanticActionConflict(a: string, b: string): boolean {
+  const tokensAList = tokenizeIdentifier(a);
+  const tokensBList = tokenizeIdentifier(b);
+  const tokensA = new Set(tokensAList);
+  const tokensB = new Set(tokensBList);
+  if (tokensA.size === 0 || tokensB.size === 0) return false;
+
+  if (hasNumberedIndexConflict(tokensAList, tokensBList)) {
+    return true;
+  }
+
+  const hasAny = (set: Set<string>, dict: ReadonlySet<string>): boolean => {
+    for (const tok of set) {
+      if (dict.has(tok)) return true;
+    }
+    return false;
+  };
+
+  const aNeg = hasAny(tokensA, DESTRUCTIVE_NEGATIVE_ACTION_TOKENS);
+  const aPos = hasAny(tokensA, CONSTRUCTIVE_POSITIVE_ACTION_TOKENS);
+  const bNeg = hasAny(tokensB, DESTRUCTIVE_NEGATIVE_ACTION_TOKENS);
+  const bPos = hasAny(tokensB, CONSTRUCTIVE_POSITIVE_ACTION_TOKENS);
+
+  if ((aNeg && !aPos && bPos && !bNeg) || (bNeg && !bPos && aPos && !aNeg)) {
+    return true;
+  }
+
+  for (const [group1, group2] of CONFLICTING_ACTION_GROUPS) {
+    const a1 = hasAny(tokensA, group1);
+    const a2 = hasAny(tokensA, group2);
+    const b1 = hasAny(tokensB, group1);
+    const b2 = hasAny(tokensB, group2);
+    if ((a1 && !a2 && b2 && !b1) || (b1 && !b2 && a2 && !a1)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 const IGNORED_WALK_DIRS = new Set([
   'node_modules',
   'dist',
@@ -215,7 +453,101 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function roundConfidence(value: number): number {
-  return Number(clamp(value, 0.65, 0.99).toFixed(2));
+  return Number(clamp(value, 0.40, 0.99).toFixed(2));
+}
+
+function isKnownSynonymTokenPair(tokA: string, tokB: string): boolean {
+  for (const group of KNOWN_SYNONYM_GROUPS) {
+    if (group.has(tokA) && group.has(tokB)) return true;
+  }
+  return false;
+}
+
+function extractCoreSemanticTokens(raw: string): string[] {
+  return tokenizeIdentifier(raw).filter(
+    (tok) => !STRUCTURAL_IDENTIFIER_STOPWORDS.has(tok) && !/^v\d+$/i.test(tok),
+  );
+}
+
+/**
+ * Detects when two same-tag identifiers merely share a structural/module wrapper
+ * (e.g. `user-billing-btn` vs `user-profile-btn`) while swapping an unrelated core domain noun.
+ * Such swaps must NEVER receive 0.99 confidence or `canAutoPatch: true`.
+ */
+function hasUnrelatedCoreTokenSwap(oldVal: string, newVal: string): boolean {
+  const coreA = new Set(extractCoreSemanticTokens(oldVal));
+  const coreB = new Set(extractCoreSemanticTokens(newVal));
+  if (coreA.size === 0 || coreB.size === 0) return false;
+
+  const onlyA = Array.from(coreA).filter((t) => !coreB.has(t));
+  const onlyB = Array.from(coreB).filter((t) => !coreA.has(t));
+  if (onlyA.length === 0 || onlyB.length === 0) return false;
+
+  for (const a of onlyA) {
+    for (const b of onlyB) {
+      if (isKnownSynonymTokenPair(a, b)) return false;
+      if (a.includes(b) || b.includes(a)) return false;
+      if (normalizedLevenshteinSimilarity(a, b) >= 0.55) return false;
+    }
+  }
+  return true;
+}
+
+function extractInlineVisibleTextFromRawLine(rawLine: string): string | null {
+  const m = rawLine.match(
+    /<(?:button|a|h[1-6]|label|th|summary|mat-button|p-button)\b[^>]*>([^<>{}]+)<\/(?:button|a|h[1-6]|label|th|summary|mat-button|p-button)>/i,
+  );
+  if (!m) return null;
+  const text = m[1].trim().replace(/\s+/g, ' ');
+  return text.length >= 2 ? text : null;
+}
+
+function extractSecondaryElementIdentity(rawLine: string): {
+  visibleText?: string;
+  placeholder?: string;
+  ariaLabel?: string;
+  controlName?: string;
+} {
+  const visibleText = extractInlineVisibleTextFromRawLine(rawLine)?.toLowerCase();
+  const placeholderMatch = rawLine.match(/(?<![\w-])placeholder\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+  const ariaMatch = rawLine.match(/\baria-label\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+  const nameMatch = rawLine.match(/\b(?:formControlName|name)\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+  return {
+    ...(visibleText ? { visibleText } : {}),
+    ...(placeholderMatch ? { placeholder: (placeholderMatch[1] ?? placeholderMatch[2] ?? '').trim().toLowerCase() } : {}),
+    ...(ariaMatch ? { ariaLabel: (ariaMatch[1] ?? ariaMatch[2] ?? '').trim().toLowerCase() } : {}),
+    ...(nameMatch ? { controlName: (nameMatch[1] ?? nameMatch[2] ?? '').trim().toLowerCase() } : {}),
+  };
+}
+
+function hasPreservedElementLabel(oldRawLine: string, newRawLine: string): boolean {
+  const oldId = extractSecondaryElementIdentity(oldRawLine);
+  const newId = extractSecondaryElementIdentity(newRawLine);
+  if (oldId.visibleText && newId.visibleText && oldId.visibleText === newId.visibleText) {
+    return true;
+  }
+  if (oldId.placeholder && newId.placeholder && oldId.placeholder === newId.placeholder) {
+    return true;
+  }
+  if (oldId.ariaLabel && newId.ariaLabel && oldId.ariaLabel === newId.ariaLabel) {
+    return true;
+  }
+  if (oldId.controlName && newId.controlName && oldId.controlName === newId.controlName) {
+    return true;
+  }
+  return false;
+}
+
+function isPenalizedUnrelatedSwap(oldAnchor: ExtractedAnchor, newAnchor: ExtractedAnchor): boolean {
+  if (!hasUnrelatedCoreTokenSwap(oldAnchor.value, newAnchor.value)) {
+    return false;
+  }
+  // If the exact same visible text / placeholder / aria-label / controlName stayed unchanged on the element,
+  // it's a genuine rename of the same control rather than an unrelated button swap.
+  if (hasPreservedElementLabel(oldAnchor.rawLine, newAnchor.rawLine)) {
+    return false;
+  }
+  return true;
 }
 
 function isDynamicExpression(value: string): boolean {
@@ -509,33 +841,60 @@ function inferStrategyAndConfidence(
 ): { strategy: SelfHealingStrategy; confidence: number } {
   const blockBonus = sameReplacementBlock ? 0.10 : 0;
   const tagBonus = sameTag ? 0.05 : 0;
+  const unrelatedSwap = isPenalizedUnrelatedSwap(oldAnchor, newAnchor);
+  const swapMaxConfidence = unrelatedSwap ? 0.72 : 0.99;
 
   if (isTestIdKind(newAnchor.kind)) {
     const strategy: SelfHealingStrategy = isTestIdKind(oldAnchor.kind)
       ? 'data-testid'
       : 'pr-diff-rename';
-    const raw = 0.78 + lexSim * 0.14 + blockBonus + tagBonus;
-    return { strategy, confidence: roundConfidence(clamp(raw, 0.80, 0.99)) };
+    const raw = unrelatedSwap
+      ? 0.52 + lexSim * 0.18 + (sameReplacementBlock ? 0.05 : 0)
+      : 0.78 + lexSim * 0.14 + blockBonus + tagBonus;
+    return {
+      strategy,
+      confidence: roundConfidence(clamp(raw, unrelatedSwap ? 0.50 : 0.80, swapMaxConfidence)),
+    };
   }
 
   if (newAnchor.kind === 'aria-label' || newAnchor.kind === 'placeholder') {
-    const raw = 0.74 + lexSim * 0.14 + blockBonus + tagBonus;
-    return { strategy: 'aria-role', confidence: roundConfidence(clamp(raw, 0.75, 0.95)) };
+    const raw = unrelatedSwap
+      ? 0.50 + lexSim * 0.18
+      : 0.74 + lexSim * 0.14 + blockBonus + tagBonus;
+    return {
+      strategy: 'aria-role',
+      confidence: roundConfidence(clamp(raw, unrelatedSwap ? 0.48 : 0.75, Math.min(0.95, swapMaxConfidence))),
+    };
   }
 
   if (newAnchor.kind === 'visible-text') {
-    const raw = 0.70 + lexSim * 0.14 + blockBonus + tagBonus;
-    return { strategy: 'label-text', confidence: roundConfidence(clamp(raw, 0.70, 0.92)) };
+    const raw = unrelatedSwap
+      ? 0.48 + lexSim * 0.18
+      : 0.70 + lexSim * 0.14 + blockBonus + tagBonus;
+    return {
+      strategy: 'label-text',
+      confidence: roundConfidence(clamp(raw, unrelatedSwap ? 0.46 : 0.70, Math.min(0.92, swapMaxConfidence))),
+    };
   }
 
   if (newAnchor.kind === 'id') {
-    const raw = 0.76 + lexSim * 0.14 + blockBonus + tagBonus;
-    return { strategy: 'pr-diff-rename', confidence: roundConfidence(clamp(raw, 0.76, 0.96)) };
+    const raw = unrelatedSwap
+      ? 0.50 + lexSim * 0.18
+      : 0.76 + lexSim * 0.14 + blockBonus + tagBonus;
+    return {
+      strategy: 'pr-diff-rename',
+      confidence: roundConfidence(clamp(raw, unrelatedSwap ? 0.48 : 0.76, Math.min(0.96, swapMaxConfidence))),
+    };
   }
 
   // class
-  const raw = 0.65 + lexSim * 0.18 + blockBonus + tagBonus;
-  return { strategy: 'css-similarity', confidence: roundConfidence(clamp(raw, 0.65, 0.91)) };
+  const raw = unrelatedSwap
+    ? 0.46 + lexSim * 0.18
+    : 0.65 + lexSim * 0.18 + blockBonus + tagBonus;
+  return {
+    strategy: 'css-similarity',
+    confidence: roundConfidence(clamp(raw, unrelatedSwap ? 0.44 : 0.65, Math.min(0.91, swapMaxConfidence))),
+  };
 }
 
 function isTemplateOrUiFile(file: ParsedFileDiff): boolean {
@@ -755,12 +1114,22 @@ function extractAnchorRenamesFromPr(run: ReviewRun): AnchorRename[] {
             if (!sameTag && lineGap > 2) continue;
           }
 
+          // Reject opposite/conflicting action semantics (e.g. delete vs export, pay vs refund, tab-1 vs tab-2)
+          if (hasSemanticActionConflict(rem.value, add.value)) {
+            continue;
+          }
+          const remVisText = extractInlineVisibleTextFromRawLine(rem.rawLine);
+          const addVisText = extractInlineVisibleTextFromRawLine(add.rawLine);
+          if (remVisText && addVisText && hasSemanticActionConflict(remVisText, addVisText)) {
+            continue;
+          }
+
           const lexSim = computeLexicalSimilarity(rem.value, add.value);
 
+          // Never bypass MIN_LEXICAL_SIMILARITY solely because two elements share a hunk/tag
           const meetsThreshold =
             (sameKindFamily && lexSim >= MIN_LEXICAL_SIMILARITY) ||
-            (sameKindFamily && sameReplacementBlock && (sameTag || lineGap <= 3)) ||
-            (!sameKindFamily && sameReplacementBlock && sameTag && (lexSim >= 0.20 || lineGap <= 2));
+            (!sameKindFamily && sameReplacementBlock && sameTag && lexSim >= 0.25);
 
           if (!meetsThreshold) continue;
 
@@ -1657,7 +2026,12 @@ export async function analyzePrSelfHealing(
           seenOriginalOnLine.add(matched.originalSelector);
 
           workingLine = matched.afterSpecLine;
-          const proximityBoost = pathProximityBonus(spec.relativePath, rename.oldAnchor.filePath);
+          const proximityBoost = isPenalizedUnrelatedSwap(
+            rename.oldAnchor,
+            rename.newAnchor,
+          )
+            ? 0
+            : pathProximityBonus(spec.relativePath, rename.oldAnchor.filePath);
           const finalConfidence = roundConfidence(rename.confidence + proximityBoost);
           matchedEntries.push({ rename, match: matched, confidence: finalConfidence });
         }
@@ -1690,7 +2064,7 @@ export async function analyzePrSelfHealing(
           sourceTemplateLine: primary.rename.newAnchor.lineNumber,
           beforeSpecLine: originalLine,
           afterSpecLine: workingLine,
-          canAutoPatch: true,
+          canAutoPatch: minConfidence >= 0.85,
         });
       }
     }
@@ -1745,12 +2119,24 @@ export async function applySelfHealingProposal(
   const fullTargetPath = path.resolve(repoReal, normalizedSpecPath);
   const targetReal = await fs.realpath(fullTargetPath);
   const relFromRepo = path.relative(repoReal, targetReal);
+  const relFromRepoPosix = toPosixPath(relFromRepo);
   if (
-    relFromRepo.startsWith('..') ||
+    !relFromRepoPosix ||
+    relFromRepoPosix === '..' ||
+    relFromRepoPosix.startsWith('../') ||
     path.isAbsolute(relFromRepo) ||
-    relFromRepo.split(path.sep).some((seg) => seg.toLowerCase() === '.git')
+    relFromRepoPosix.split('/').some((seg) => seg.toLowerCase() === '.git')
   ) {
-    throw new Error(`Rejected unsafe target path outside repository: "${proposal.specFilePath}".`);
+    throw new Error(
+      `Rejected unsafe target path outside repository or inside ".git/": "${proposal.specFilePath}".`,
+    );
+  }
+  // Re-validate SPEC_FILE_RE AFTER fs.realpath so in-repo symlinks like `e2e/evil.spec.ts -> ../package.json`
+  // can NEVER overwrite non-spec files even when applySelfHealingProposal is called directly.
+  if (!SPEC_FILE_RE.test(relFromRepoPosix)) {
+    throw new Error(
+      `Rejected non-spec resolved target "${relFromRepoPosix}" for "${proposal.specFilePath}": only .spec/.test/.e2e files may be patched.`,
+    );
   }
   const currentContent = await fs.readFile(targetReal, 'utf8');
   const diskLines = currentContent.split(/\r?\n/);
@@ -1791,7 +2177,7 @@ export async function applySelfHealingProposal(
     id: `self-heal:${proposal.id}`,
     runId: 'self-healing',
     unitId: 'self-healing',
-    filePath: normalizedSpecPath,
+    filePath: relFromRepoPosix,
     line: effectiveLine,
     endLine,
     side: 'RIGHT',

@@ -18,9 +18,35 @@ import type {
 // ============================================================================
 
 export type ExportPlaywrightSpecOptions = ExportPlaywrightSpecRequest & {
+  baseUrl?: string;
   verification?: PrRuntimeVerificationRun | null;
   apiReport?: BackendApiVerificationReport | null;
 };
+
+const ALLOWED_EXPORT_SPEC_EXT_RE = /\.(?:spec|test|e2e)\.(?:ts|js)$/i;
+
+function resolveExportableBaseUrl(candidates: Array<string | undefined | null>): string {
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    if (/sandbox:\/\//i.test(trimmed)) continue;
+    if (!/^https?:\/\//i.test(trimmed)) continue;
+    // Reject corrupted double-scheme URLs such as "http://sandbox://prism-preview"
+    if (trimmed.indexOf('://', 8) !== -1) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+        continue;
+      }
+      if (parsed.hostname.toLowerCase() === 'sandbox') continue;
+      return parsed.toString().replace(/\/+$/, '');
+    } catch {
+      continue;
+    }
+  }
+  return 'http://localhost:4200';
+}
 
 function repoRealPrefix(repoReal: string): string {
   return repoReal.endsWith(path.sep) ? repoReal : `${repoReal}${path.sep}`;
@@ -41,7 +67,22 @@ function escapeSingleQuoted(value: string): string {
   return value
     .replace(/\\/g, '\\\\')
     .replace(/'/g, "\\'")
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
     .replace(/\r?\n/g, ' ');
+}
+
+function escapeDoubleQuoted(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+    .replace(/\r?\n/g, ' ');
+}
+
+function quoteSingleJs(value: string): string {
+  return `'${escapeSingleQuoted(value)}'`;
 }
 
 function escapeTemplateLiteral(value: string): string {
@@ -123,6 +164,12 @@ async function resolveSafeExportPath(
     );
   }
 
+  if (!ALLOWED_EXPORT_SPEC_EXT_RE.test(normalized)) {
+    throw createBadRequestError(
+      `Invalid outputPath "${rawOutputPath}": output file must end with .spec.ts, .test.ts, .e2e.ts, .spec.js, .test.js, or .e2e.js.`,
+    );
+  }
+
   // Check if target already exists (including broken symlinks via lstat)
   let existingLstat: Awaited<ReturnType<typeof fs.lstat>> | null = null;
   try {
@@ -163,6 +210,12 @@ async function resolveSafeExportPath(
       );
     }
 
+    if (!ALLOWED_EXPORT_SPEC_EXT_RE.test(relFromReal)) {
+      throw createBadRequestError(
+        `Invalid outputPath "${rawOutputPath}": resolved file "${relFromReal}" must end with .spec.ts, .test.ts, .e2e.ts, .spec.js, .test.js, or .e2e.js.`,
+      );
+    }
+
     if (!allowOverwrite) {
       throw createBadRequestError(
         `File "${relFromReal}" already exists and overwrite is disabled.`,
@@ -177,15 +230,15 @@ async function resolveSafeExportPath(
   }
 
   // Target does not exist yet: walk upward to nearest existing ancestor and verify realpath containment
+  // AND check hasForbiddenGitSegment on the RESOLVED path (ancestorReal + remainingSegments) so
+  // in-repo directory symlinks pointing to `.git` or `.git/hooks` can never escape the `.git` guard.
   let cursor = path.dirname(candidate);
+  let ancestorReal: string | null = null;
+  let remainingTail = '';
   while (cursor !== path.dirname(cursor)) {
     try {
-      const ancestorReal = await fs.realpath(cursor);
-      if (ancestorReal !== repoReal && !isContainedInDir(ancestorReal, repoReal)) {
-        throw createBadRequestError(
-          `Invalid outputPath "${rawOutputPath}": parent directory resolves outside repository root.`,
-        );
-      }
+      ancestorReal = await fs.realpath(cursor);
+      remainingTail = path.relative(cursor, candidate);
       break;
     } catch (innerErr) {
       const innerCode = (innerErr as NodeJS.ErrnoException | undefined)?.code;
@@ -197,17 +250,42 @@ async function resolveSafeExportPath(
     }
   }
 
-  const relativePath = path.relative(repoReal, candidate).split(path.sep).join('/');
-  if (hasForbiddenGitSegment(relativePath)) {
+  if (!ancestorReal) {
+    throw createBadRequestError(
+      `Invalid outputPath "${rawOutputPath}": unable to resolve parent directory inside repository root.`,
+    );
+  }
+
+  if (ancestorReal !== repoReal && !isContainedInDir(ancestorReal, repoReal)) {
+    throw createBadRequestError(
+      `Invalid outputPath "${rawOutputPath}": parent directory resolves outside repository root.`,
+    );
+  }
+
+  const resolvedTarget = path.resolve(ancestorReal, remainingTail);
+  if (!isContainedInDir(resolvedTarget, repoReal)) {
+    throw createBadRequestError(
+      `Invalid outputPath "${rawOutputPath}": resolved path escapes repository root.`,
+    );
+  }
+
+  const resolvedRelativePath = path.relative(repoReal, resolvedTarget).split(path.sep).join('/');
+  if (hasForbiddenGitSegment(resolvedRelativePath)) {
     throw createBadRequestError(
       `Invalid outputPath "${rawOutputPath}": writing inside ".git/" is forbidden.`,
     );
   }
 
+  if (!ALLOWED_EXPORT_SPEC_EXT_RE.test(resolvedRelativePath)) {
+    throw createBadRequestError(
+      `Invalid outputPath "${rawOutputPath}": resolved file "${resolvedRelativePath}" must end with .spec.ts, .test.ts, .e2e.ts, .spec.js, .test.js, or .e2e.js.`,
+    );
+  }
+
   return {
     repoReal,
-    absolutePath: candidate,
-    relativePath,
+    absolutePath: resolvedTarget,
+    relativePath: resolvedRelativePath,
   };
 }
 
@@ -303,19 +381,195 @@ function collectSelectorReplacements(
   return replacements;
 }
 
+function replaceSelectorInsideStringLiterals(
+  code: string,
+  originalSelector: string,
+  healedSelector: string,
+): string {
+  const escapedOrigSingle = escapeSingleQuoted(originalSelector);
+  const escapedOrigDouble = escapeDoubleQuoted(originalSelector);
+  const escapedHealedSingle = escapeSingleQuoted(healedSelector);
+  const escapedHealedDouble = escapeDoubleQuoted(healedSelector);
+  const escapedHealedTemplate = escapeTemplateLiteral(healedSelector);
+
+  const replaceInChunk = (chunk: string, quote: "'" | '"' | '`'): string => {
+    const replacement =
+      quote === "'"
+        ? escapedHealedSingle
+        : quote === '"'
+          ? escapedHealedDouble
+          : escapedHealedTemplate;
+    const needles =
+      quote === "'"
+        ? [originalSelector, escapedOrigSingle]
+        : quote === '"'
+          ? [originalSelector, escapedOrigDouble]
+          : [originalSelector, escapeTemplateLiteral(originalSelector)];
+
+    let out = chunk;
+    for (const needle of new Set(needles)) {
+      if (needle && out.includes(needle)) {
+        out = out.split(needle).join(replacement);
+      }
+    }
+    return out;
+  };
+
+  let out = '';
+  let i = 0;
+  const len = code.length;
+
+  while (i < len) {
+    const ch = code[i];
+
+    // Preserve line comments verbatim
+    if (ch === '/' && code[i + 1] === '/') {
+      const nl = code.indexOf('\n', i);
+      if (nl === -1) {
+        out += code.slice(i);
+        break;
+      }
+      out += code.slice(i, nl + 1);
+      i = nl + 1;
+      continue;
+    }
+
+    // Preserve block comments verbatim
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      if (end === -1) {
+        out += code.slice(i);
+        break;
+      }
+      out += code.slice(i, end + 2);
+      i = end + 2;
+      continue;
+    }
+
+    // Quote-aware single/double string literals
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      let j = i + 1;
+      let escaped = false;
+      while (j < len) {
+        const c = code[j];
+        if (escaped) {
+          escaped = false;
+        } else if (c === '\\') {
+          escaped = true;
+        } else if (c === quote) {
+          break;
+        }
+        j += 1;
+      }
+      if (j < len && code[j] === quote) {
+        const inner = code.slice(i + 1, j);
+        out += `${quote}${replaceInChunk(inner, quote)}${quote}`;
+        i = j + 1;
+        continue;
+      }
+    }
+
+    // Template literals (preserving ${...} interpolations)
+    if (ch === '`') {
+      out += '`';
+      i += 1;
+      let segStart = i;
+      let escaped = false;
+      let exprDepth = 0;
+      while (i < len) {
+        const c = code[i];
+        if (exprDepth > 0) {
+          if (c === '{') exprDepth += 1;
+          else if (c === '}') {
+            exprDepth -= 1;
+            if (exprDepth === 0) {
+              out += '}';
+              i += 1;
+              segStart = i;
+              continue;
+            }
+          }
+          out += c;
+          i += 1;
+          continue;
+        }
+        if (escaped) {
+          escaped = false;
+          i += 1;
+          continue;
+        }
+        if (c === '\\') {
+          escaped = true;
+          i += 1;
+          continue;
+        }
+        if (c === '$' && code[i + 1] === '{') {
+          out += replaceInChunk(code.slice(segStart, i), '`');
+          out += '${';
+          exprDepth = 1;
+          i += 2;
+          continue;
+        }
+        if (c === '`') {
+          out += replaceInChunk(code.slice(segStart, i), '`');
+          out += '`';
+          i += 1;
+          segStart = i;
+          break;
+        }
+        i += 1;
+      }
+      if (i >= len && segStart < len && exprDepth === 0) {
+        out += code.slice(segStart);
+      }
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 function applySingleSelectorReplacement(code: string, pair: SelectorReplacement): string {
   let updated = code;
   const { originalSelector, healedSelector } = pair;
+  const jsonHealed = JSON.stringify(healedSelector);
 
-  // 1. Direct literal substitution (covers page.locator('[data-testid="old"]'), CSS selectors, etc.)
-  if (updated.includes(originalSelector)) {
-    updated = updated.split(originalSelector).join(healedSelector);
+  const singleHealed = quoteSingleJs(healedSelector);
+
+  // 1. Quoted literal substitution first so quotes (e.g. `Don't click`) are always safely escaped
+  const origVariants = new Set<string>([
+    originalSelector,
+    escapeSingleQuoted(originalSelector),
+    JSON.stringify(originalSelector).slice(1, -1),
+  ]);
+  for (const variant of origVariants) {
+    if (!variant) continue;
+    const singleQuoted = `'${variant}'`;
+    if (updated.includes(singleQuoted)) {
+      updated = updated.split(singleQuoted).join(singleHealed);
+    }
+    const doubleQuoted = `"${variant}"`;
+    if (updated.includes(doubleQuoted)) {
+      updated = updated.split(doubleQuoted).join(jsonHealed);
+    }
+    const backtickQuoted = `\`${variant}\``;
+    if (updated.includes(backtickQuoted)) {
+      updated = updated.split(backtickQuoted).join(singleHealed);
+    }
   }
 
-  const escapedOrigSingle = escapeSingleQuoted(originalSelector);
-  const escapedHealedSingle = escapeSingleQuoted(healedSelector);
-  if (escapedOrigSingle !== originalSelector && updated.includes(escapedOrigSingle)) {
-    updated = updated.split(escapedOrigSingle).join(escapedHealedSingle);
+  // Fallback for partial occurrences inside string literals: quote-context-aware escaping
+  // so replacing inside `"..."`, `'...'`, or `` `...` `` NEVER breaks TypeScript syntax.
+  if (
+    updated.includes(originalSelector) ||
+    updated.includes(escapeSingleQuoted(originalSelector)) ||
+    updated.includes(escapeDoubleQuoted(originalSelector))
+  ) {
+    updated = replaceSelectorInsideStringLiterals(updated, originalSelector, healedSelector);
   }
 
   // 2. Smart getByTestId('old') substitution when originalSelector is [data-testid="old"]
@@ -329,12 +583,12 @@ function applySingleSelectorReplacement(code: string, pair: SelectorReplacement)
     if (healedTestId) {
       updated = updated.replace(
         getByTestIdRe,
-        `page.getByTestId('${escapeSingleQuoted(healedTestId)}')`,
+        `page.getByTestId(${quoteSingleJs(healedTestId)})`,
       );
     } else {
       updated = updated.replace(
         getByTestIdRe,
-        `page.locator('${escapeSingleQuoted(healedSelector)}')`,
+        `page.locator(${singleHealed})`,
       );
     }
   }
@@ -350,8 +604,8 @@ function applySingleSelectorReplacement(code: string, pair: SelectorReplacement)
     updated = updated.replace(
       re,
       healedPlaceholder
-        ? `page.getByPlaceholder('${escapeSingleQuoted(healedPlaceholder)}')`
-        : `page.locator('${escapeSingleQuoted(healedSelector)}')`,
+        ? `page.getByPlaceholder(${quoteSingleJs(healedPlaceholder)})`
+        : `page.locator(${singleHealed})`,
     );
   }
 
@@ -369,14 +623,14 @@ function applySingleSelectorReplacement(code: string, pair: SelectorReplacement)
     updated = updated.replace(
       labelRe,
       healedAria
-        ? `page.getByLabel('${escapeSingleQuoted(healedAria)}')`
-        : `page.locator('${escapeSingleQuoted(healedSelector)}')`,
+        ? `page.getByLabel(${quoteSingleJs(healedAria)})`
+        : `page.locator(${singleHealed})`,
     );
     updated = updated.replace(
       roleRe,
       healedAria
-        ? `page.getByRole('button', { name: '${escapeSingleQuoted(healedAria)}' })`
-        : `page.locator('${escapeSingleQuoted(healedSelector)}')`,
+        ? `page.getByRole('button', { name: ${quoteSingleJs(healedAria)} })`
+        : `page.locator(${singleHealed})`,
     );
   }
 
@@ -385,9 +639,9 @@ function applySingleSelectorReplacement(code: string, pair: SelectorReplacement)
 
 function buildFallbackPlaywrightTestCode(tc: PrTestCase, baseUrl: string): string {
   const lines: string[] = [];
-  lines.push(`test('${escapeSingleQuoted(tc.title)}', async ({ page }) => {`);
+  lines.push(`test(${JSON.stringify(tc.title)}, async ({ page }) => {`);
   lines.push(
-    `  const baseUrl = process.env.BASE_URL ?? '${escapeSingleQuoted(baseUrl)}';`,
+    `  const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? process.env.BASE_URL ?? '${escapeSingleQuoted(baseUrl)}';`,
   );
   lines.push(`  const consoleErrors: string[] = [];`);
   lines.push(`  const pageErrors: string[] = [];`);
@@ -409,22 +663,22 @@ function buildFallbackPlaywrightTestCode(tc: PrTestCase, baseUrl: string): strin
     } else if (step.action === 'wait') {
       if (step.selector) {
         lines.push(
-          `  await expect(page.locator('${escapeSingleQuoted(step.selector)}').first()).toBeVisible();`,
+          `  await expect(page.locator(${JSON.stringify(step.selector)}).first()).toBeVisible();`,
         );
       } else {
         lines.push(`  await page.waitForLoadState('networkidle').catch(() => {});`);
       }
     } else if (step.action === 'click' && step.selector) {
       lines.push(
-        `  await page.locator('${escapeSingleQuoted(step.selector)}').first().click();`,
+        `  await page.locator(${JSON.stringify(step.selector)}).first().click();`,
       );
     } else if (step.action === 'fill' && step.selector) {
       lines.push(
-        `  await page.locator('${escapeSingleQuoted(step.selector)}').first().fill('${escapeSingleQuoted(step.value ?? 'test')}');`,
+        `  await page.locator(${JSON.stringify(step.selector)}).first().fill(${JSON.stringify(step.value ?? 'test')});`,
       );
     } else if (step.action === 'assert' && step.selector) {
       lines.push(
-        `  await expect(page.locator('${escapeSingleQuoted(step.selector)}').first()).toBeVisible();`,
+        `  await expect(page.locator(${JSON.stringify(step.selector)}).first()).toBeVisible();`,
       );
     }
   }
@@ -444,12 +698,17 @@ function buildFallbackPlaywrightTestCode(tc: PrTestCase, baseUrl: string): strin
 }
 
 function normalizeStandaloneTestCode(rawCode: string, baseUrl: string): string {
-  // Replace PrismReview-specific env var reference with standard BASE_URL while keeping optional fallback
+  // Replace PrismReview-specific env var references and strip any synthetic/corrupted sandbox:// URLs
   return rawCode
-    .replace(/process\.env\.PRISM_BASE_URL\s*\?\?/g, 'process.env.BASE_URL ??')
+    .replace(/https?:\/\/sandbox:\/\/prism-preview/gi, baseUrl)
+    .replace(/sandbox:\/\/prism-preview/gi, baseUrl)
     .replace(
-      /const\s+baseUrl\s*=\s*process\.env\.BASE_URL\s*\?\?\s*['"][^'"]*['"];/,
-      `const baseUrl = process.env.BASE_URL ?? '${escapeSingleQuoted(baseUrl)}';`,
+      /const\s+baseUrl\s*=\s*process\.env\.(?:PRISM_BASE_URL|PLAYWRIGHT_BASE_URL|BASE_URL)(?:\s*(?:\?\?|\|\|)\s*process\.env\.(?:PRISM_BASE_URL|PLAYWRIGHT_BASE_URL|BASE_URL))*\s*(?:\?\?|\|\|)\s*['"][^'"]*['"];/g,
+      `const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? process.env.BASE_URL ?? '${escapeSingleQuoted(baseUrl)}';`,
+    )
+    .replace(
+      /process\.env\.PRISM_BASE_URL\s*(?:\?\?|\|\|)/g,
+      'process.env.PLAYWRIGHT_BASE_URL ?? process.env.BASE_URL ??',
     );
 }
 
@@ -468,16 +727,93 @@ function formatExpectedStatusCheck(expectedStatus: number[]): string {
   return `expect(response.status()).toBeLessThan(500);`;
 }
 
+const SAFE_DTO_FIELD_RE = /^[a-zA-Z_$][a-zA-Z0-9_$-]{0,63}$/;
+const API_ERROR_ONLY_FIELDS = new Set([
+  'error',
+  'errors',
+  'message',
+  'statusCode',
+  'status',
+  'code',
+  'stack',
+  'detail',
+  'details',
+]);
+
+function extractExpectedApiFields(item: BackendApiTestCaseResult): string[] {
+  const fields: string[] = [];
+  const seen = new Set<string>();
+  const addField = (raw: string): void => {
+    const cleaned = raw.trim();
+    if (!cleaned || !SAFE_DTO_FIELD_RE.test(cleaned) || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    fields.push(cleaned);
+  };
+
+  // 1. Extract explicit DTO fields from schema-contract titles: e.g. `Schema contract: GET /api/orders (id, total)`
+  if (item.kind === 'schema-contract') {
+    const parenMatch = /\(([^()]+)\)\s*$/.exec(item.title.trim());
+    if (parenMatch?.[1]) {
+      for (const token of parenMatch[1].split(',')) {
+        addField(token);
+      }
+    }
+  }
+
+  // 2. Fallback: extract top-level JSON keys from non-truncated responsePreview for happy-path / schema-contract
+  if (
+    fields.length === 0 &&
+    (item.kind === 'happy-path' || item.kind === 'schema-contract') &&
+    typeof item.responsePreview === 'string' &&
+    item.responsePreview.trim().length > 0 &&
+    !item.responsePreview.trim().endsWith('…')
+  ) {
+    try {
+      const parsed: unknown = JSON.parse(item.responsePreview.trim());
+      let sampleObj: Record<string, unknown> | null = null;
+      if (Array.isArray(parsed) && parsed.length > 0 && parsed[0] && typeof parsed[0] === 'object' && !Array.isArray(parsed[0])) {
+        sampleObj = parsed[0] as Record<string, unknown>;
+      } else if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        const dataVal = obj.data;
+        if (Array.isArray(dataVal) && dataVal.length > 0 && dataVal[0] && typeof dataVal[0] === 'object' && !Array.isArray(dataVal[0])) {
+          sampleObj = dataVal[0] as Record<string, unknown>;
+        } else if (dataVal && typeof dataVal === 'object' && !Array.isArray(dataVal)) {
+          sampleObj = dataVal as Record<string, unknown>;
+        } else {
+          sampleObj = obj;
+        }
+      }
+      if (sampleObj) {
+        const keys = Object.keys(sampleObj);
+        const nonErrorKeys = keys.filter((k) => !API_ERROR_ONLY_FIELDS.has(k));
+        if (nonErrorKeys.length > 0) {
+          for (const key of keys.slice(0, 6)) {
+            addField(key);
+          }
+        }
+      }
+    } catch {
+      // Truncated or non-JSON preview — omit field list and keep generic JSON shape check
+    }
+  }
+
+  return fields.slice(0, 8);
+}
+
 function buildApiTestBlock(
   apiReport: BackendApiVerificationReport,
   selectedResults: BackendApiTestCaseResult[],
 ): string {
-  const apiBaseDefault = apiReport.apiBaseUrl.replace(/\/+$/, '');
+  const apiBaseDefault = resolveExportableBaseUrl([apiReport.apiBaseUrl]);
   const testBlocks = selectedResults.map((item) => {
     const normalizedEndpoint = item.endpoint.startsWith('/') ? item.endpoint : `/${item.endpoint}`;
     const testTitle = `[${item.kind}] ${item.method} ${normalizedEndpoint} — ${item.title}`;
     const isWriteMethod =
       item.method === 'POST' || item.method === 'PUT' || item.method === 'PATCH';
+    const expectedFields = extractExpectedApiFields(item);
+    const expectsJsonShape =
+      (item.kind === 'happy-path' || item.kind === 'schema-contract') && item.actualStatus !== 204;
 
     const lines: string[] = [];
     if (item.probableFilePath) {
@@ -485,7 +821,7 @@ function buildApiTestBlock(
     }
     lines.push(`  test('${escapeSingleQuoted(testTitle)}', async ({ request }) => {`);
     lines.push(
-      `    const apiBaseUrl = (process.env.API_BASE_URL ?? process.env.BASE_URL ?? '${escapeSingleQuoted(apiBaseDefault)}').replace(/\\/+$/, '');`,
+      `    const apiBaseUrl = (process.env.API_BASE_URL ?? process.env.BASE_URL ?? process.env.PLAYWRIGHT_BASE_URL ?? '${escapeSingleQuoted(apiBaseDefault)}').replace(/\\/+$/, '');`,
     );
     lines.push(`    const headers: Record<string, string> = { Accept: 'application/json' };`);
 
@@ -497,6 +833,9 @@ function buildApiTestBlock(
       lines.push(`    if (process.env.API_BEARER_TOKEN) {`);
       lines.push(`      headers['Authorization'] = \`Bearer \${process.env.API_BEARER_TOKEN}\`;`);
       lines.push(`    }`);
+      lines.push(`    if (process.env.API_COOKIE_HEADER) {`);
+      lines.push(`      headers['Cookie'] = process.env.API_COOKIE_HEADER;`);
+      lines.push(`    }`);
     }
 
     if (item.kind === 'bad-payload' && isWriteMethod) {
@@ -506,7 +845,7 @@ function buildApiTestBlock(
       );
       lines.push(`      method: '${item.method}',`);
       lines.push(`      headers,`);
-      lines.push(`      data: { __invalidPayload: true },`);
+      lines.push(`      data: {},`);
       lines.push(`    });`);
     } else {
       lines.push(
@@ -518,6 +857,38 @@ function buildApiTestBlock(
     }
 
     lines.push(`    ${formatExpectedStatusCheck(item.expectedStatus)}`);
+
+    if (expectsJsonShape) {
+      lines.push(`    if (response.status() >= 200 && response.status() < 300 && response.status() !== 204) {`);
+      lines.push(`      const contentType = (response.headers()['content-type'] ?? '').toLowerCase();`);
+      lines.push(`      expect(contentType).toContain('json');`);
+      lines.push(`      const body: unknown = await response.json();`);
+      lines.push(`      expect(body).toBeDefined();`);
+      lines.push(`      expect(body !== null && typeof body === 'object').toBe(true);`);
+      if (expectedFields.length > 0) {
+        const serializedFields = expectedFields.map((f) => quoteSingleJs(f)).join(', ');
+        lines.push(`      const expectedFields = [${serializedFields}] as const;`);
+        lines.push(`      const rawItem = Array.isArray(body) ? body[0] : body;`);
+        lines.push(`      if (rawItem && typeof rawItem === 'object') {`);
+        lines.push(`        const record = rawItem as Record<string, unknown>;`);
+        if (expectedFields.includes('data')) {
+          lines.push(`        const target: Record<string, unknown> = record;`);
+        } else {
+          lines.push(
+            `        const unwrapped = 'data' in record && record.data && typeof record.data === 'object' ? (Array.isArray(record.data) ? record.data[0] : record.data) : record;`,
+          );
+          lines.push(
+            `        const target = unwrapped && typeof unwrapped === 'object' ? (unwrapped as Record<string, unknown>) : record;`,
+          );
+        }
+        lines.push(`        for (const field of expectedFields) {`);
+        lines.push(`          expect(target).toHaveProperty(field);`);
+        lines.push(`        }`);
+        lines.push(`      }`);
+      }
+      lines.push(`    }`);
+    }
+
     lines.push(`  });`);
     return lines.join('\n');
   });
@@ -558,7 +929,11 @@ export async function exportPlaywrightSpecToRepo(
     resultByTestId.set(res.testCaseId, res);
   }
 
-  const effectiveBaseUrl = verification?.baseUrl || plan.baseUrl || 'http://localhost:4200';
+  const effectiveBaseUrl = resolveExportableBaseUrl([
+    opts?.baseUrl,
+    verification?.baseUrl,
+    plan.baseUrl,
+  ]);
   const allPlanCases = Array.isArray(plan.testCases) ? plan.testCases : [];
 
   const selectedUiCases =
@@ -622,7 +997,8 @@ export async function exportPlaywrightSpecToRepo(
       ` * Zero external runtime dependencies — runs directly with @playwright/test.`,
       ` *`,
       ` * Run locally:`,
-      ` *   BASE_URL=${sanitizeComment(effectiveBaseUrl)} npx playwright test ${sanitizeComment(relativePath)}`,
+      ` *   PLAYWRIGHT_BASE_URL=${sanitizeComment(effectiveBaseUrl)} npx playwright test ${sanitizeComment(relativePath)}`,
+      ` *   (BASE_URL=${sanitizeComment(effectiveBaseUrl)} is also supported for both UI and API tests)`,
       ` */`,
       `import { test, expect } from '@playwright/test';`,
     ].join('\n'),

@@ -109,14 +109,23 @@ fn engine_log_path() -> PathBuf {
     env::temp_dir().join("prismreview-engine.log")
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{}", stripped);
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    raw.to_string()
+}
+
 fn normalize_local_path(path: PathBuf) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         let raw = path.to_string_lossy();
-        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{}", stripped));
-        }
-        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let stripped = strip_windows_verbatim_prefix(&raw);
+        if stripped != raw {
             return PathBuf::from(stripped);
         }
     }
@@ -172,6 +181,32 @@ fn current_engine_token(app_handle: &tauri::AppHandle) -> Option<String> {
         .and_then(|s| s.token.lock().ok().and_then(|g| g.clone()))
 }
 
+fn should_allow_engine_requests(source: &str, has_token: bool) -> bool {
+    if matches!(source, "port-conflict" | "spawn-failed" | "initializing") {
+        return false;
+    }
+    has_token || source == "external-existing"
+}
+
+fn is_engine_trusted_for_host_requests(app_handle: &tauri::AppHandle) -> bool {
+    let Some(auth_state) = app_handle.try_state::<EngineAuthState>() else {
+        return false;
+    };
+    let source = auth_state
+        .source
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "initializing".to_string());
+    let has_token = auth_state
+        .token
+        .lock()
+        .ok()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    should_allow_engine_requests(&source, has_token)
+}
+
 #[tauri::command]
 fn get_engine_url() -> String {
     ENGINE_URL.to_string()
@@ -180,6 +215,28 @@ fn get_engine_url() -> String {
 #[tauri::command]
 fn get_engine_auth_token(state: tauri::State<'_, EngineAuthState>) -> Option<String> {
     state.token.lock().ok().and_then(|guard| guard.clone())
+}
+
+#[tauri::command]
+fn get_engine_status(state: tauri::State<'_, EngineAuthState>) -> serde_json::Value {
+    let source = state
+        .source
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "initializing".to_string());
+    let authenticated = state
+        .token
+        .lock()
+        .ok()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    let trusted = should_allow_engine_requests(&source, authenticated);
+    serde_json::json!({
+        "source": source,
+        "authenticated": authenticated,
+        "trusted": trusted,
+    })
 }
 
 #[tauri::command]
@@ -370,6 +427,9 @@ fn http_engine_request(
 }
 
 fn sync_tray_from_engine(app_handle: &tauri::AppHandle) {
+    if !is_engine_trusted_for_host_requests(app_handle) {
+        return;
+    }
     let token = current_engine_token(app_handle);
     let Some(body) = http_engine_request("GET", "/api/autopilot/status", 5, token.as_deref())
     else {
@@ -475,14 +535,16 @@ fn setup_autopilot_tray(app: &tauri::App) -> tauri::Result<()> {
                         let _ = thread::Builder::new()
                             .name("prism-autopilot-manual-poll".to_string())
                             .spawn(move || {
-                                let token = current_engine_token(&handle);
-                                let _ = http_engine_request(
-                                    "POST",
-                                    "/api/autopilot/poll",
-                                    25,
-                                    token.as_deref(),
-                                );
-                                sync_tray_from_engine(&handle);
+                                if is_engine_trusted_for_host_requests(&handle) {
+                                    let token = current_engine_token(&handle);
+                                    let _ = http_engine_request(
+                                        "POST",
+                                        "/api/autopilot/poll",
+                                        25,
+                                        token.as_deref(),
+                                    );
+                                    sync_tray_from_engine(&handle);
+                                }
                                 in_flight.store(false, Ordering::SeqCst);
                             });
                     }
@@ -715,7 +777,58 @@ fn clear_engine_pid() {
 enum ExistingEngineState {
     None,
     OpenUnauthenticated,
+    UnauthenticatedRejected,
     StaleTokenLocked,
+    OtherService,
+}
+
+fn allow_unauthenticated_engine_reuse() -> bool {
+    env::var("PRISM_ALLOW_UNAUTHENTICATED_ENGINE")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn classify_ping_response(
+    response_text: &str,
+    allow_unauthenticated_reuse: bool,
+) -> ExistingEngineState {
+    let status_code = response_text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+
+    match status_code {
+        Some(200) => {
+            let body = response_text
+                .split_once("\r\n\r\n")
+                .or_else(|| response_text.split_once("\n\n"))
+                .map(|(_, b)| b.trim())
+                .unwrap_or("");
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+                if json.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    match json.get("authRequired").and_then(|v| v.as_bool()) {
+                        Some(true) => return ExistingEngineState::StaleTokenLocked,
+                        Some(false) => {
+                            if allow_unauthenticated_reuse {
+                                return ExistingEngineState::OpenUnauthenticated;
+                            }
+                            return ExistingEngineState::UnauthenticatedRejected;
+                        }
+                        None => {
+                            // Never treat bare `{"ok":true}` without explicit `authRequired`
+                            // as a trusted PrismReview engine (prevents port-squat auth downgrade).
+                            return ExistingEngineState::OtherService;
+                        }
+                    }
+                }
+            }
+            ExistingEngineState::OtherService
+        }
+        Some(401) | Some(403) => ExistingEngineState::StaleTokenLocked,
+        _ => ExistingEngineState::OtherService,
+    }
 }
 
 fn is_engine_reachable() -> bool {
@@ -740,27 +853,132 @@ fn probe_existing_engine() -> ExistingEngineState {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let req = format!(
-        "GET /api/health HTTP/1.1\r\nHost: {ENGINE_HOST}:{ENGINE_PORT}\r\nConnection: close\r\n\r\n"
+        "GET /api/ping HTTP/1.1\r\nHost: {ENGINE_HOST}:{ENGINE_PORT}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
         return ExistingEngineState::StaleTokenLocked;
     }
-    let mut buf = [0u8; 512];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return ExistingEngineState::StaleTokenLocked,
-    };
-    let head = String::from_utf8_lossy(&buf[..n]);
-    let status_code = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok());
+    let mut raw = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() >= 4096 {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) =>
+            {
+                if !raw.is_empty() {
+                    break;
+                }
+                return ExistingEngineState::StaleTokenLocked;
+            }
+            Err(_) => {
+                if !raw.is_empty() {
+                    break;
+                }
+                return ExistingEngineState::StaleTokenLocked;
+            }
+        }
+    }
+    if raw.is_empty() {
+        return ExistingEngineState::StaleTokenLocked;
+    }
+    let response_text = String::from_utf8_lossy(&raw);
+    let state = classify_ping_response(&response_text, allow_unauthenticated_engine_reuse());
+    match state {
+        ExistingEngineState::UnauthenticatedRejected => {
+            append_engine_log_line(&format!(
+                "Port {} responded HTTP 200 to /api/ping with authRequired=false; refusing unauthenticated reuse in secure mode",
+                ENGINE_PORT
+            ));
+        }
+        ExistingEngineState::OtherService => {
+            append_engine_log_line(&format!(
+                "Port {} responded to /api/ping with non-PrismReview or unverified payload; refusing to attach",
+                ENGINE_PORT
+            ));
+        }
+        _ => {}
+    }
+    state
+}
 
-    match status_code {
-        Some(200) => ExistingEngineState::OpenUnauthenticated,
-        Some(401) | Some(403) => ExistingEngineState::StaleTokenLocked,
-        _ => ExistingEngineState::OpenUnauthenticated,
+fn is_prism_engine_cmdline(cmdline: &str) -> bool {
+    let normalized = cmdline.replace('\\', "/").to_ascii_lowercase();
+    if normalized.trim().is_empty() {
+        return false;
+    }
+
+    // Explicit PrismReview engine markers (autostart flag or workspace package filter)
+    if normalized.contains("prism_engine_autostart") || normalized.contains("@prism/engine") {
+        return true;
+    }
+
+    let has_server_entry = normalized
+        .split_whitespace()
+        .map(|tok| tok.trim_matches(|c| c == '"' || c == '\''))
+        .any(|tok| {
+            tok == "server.js"
+                || tok == "server.ts"
+                || tok.ends_with("/server.js")
+                || tok.ends_with("/server.ts")
+        });
+    if !has_server_entry {
+        return false;
+    }
+
+    normalized.contains("prism-review")
+        || normalized.contains("prismreview")
+        || normalized.contains("packages/engine")
+        || normalized.contains("resources/engine")
+}
+
+fn is_prism_engine_pid(pid: u32) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "command="])
+            .output()
+        {
+            if out.status.success() {
+                let cmdline = String::from_utf8_lossy(&out.stdout);
+                return is_prism_engine_cmdline(&cmdline);
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "(Get-CimInstance Win32_Process -Filter \"ProcessId={}\").CommandLine",
+                pid
+            ),
+        ]);
+        configure_background_command(&mut cmd);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let cmdline = String::from_utf8_lossy(&out.stdout);
+                return is_prism_engine_cmdline(&cmdline);
+            }
+        }
+        false
     }
 }
 
@@ -790,8 +1008,15 @@ fn terminate_pid(pid: u32) {
 fn evict_stale_orphan_engine() {
     if let Ok(raw) = fs::read_to_string(engine_pid_path()) {
         if let Ok(pid) = raw.trim().parse::<u32>() {
-            eprintln!("[PrismReview] Evicting stale orphaned engine PID {}", pid);
-            terminate_pid(pid);
+            if is_prism_engine_pid(pid) {
+                eprintln!("[PrismReview] Evicting stale orphaned engine PID {}", pid);
+                terminate_pid(pid);
+            } else {
+                append_engine_log_line(&format!(
+                    "Skipped terminating PID {} from engine.pid (process command line does not match PrismReview)",
+                    pid
+                ));
+            }
         }
     }
 
@@ -812,12 +1037,19 @@ fn evict_stale_orphan_engine() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
                     if let Ok(pid) = line.trim().parse::<u32>() {
-                        eprintln!(
-                            "[PrismReview] Evicting stale listener PID {} on port {}",
-                            pid, ENGINE_PORT
-                        );
-                        terminate_pid(pid);
-                        evicted_any = true;
+                        if is_prism_engine_pid(pid) {
+                            eprintln!(
+                                "[PrismReview] Evicting stale listener PID {} on port {}",
+                                pid, ENGINE_PORT
+                            );
+                            terminate_pid(pid);
+                            evicted_any = true;
+                        } else {
+                            append_engine_log_line(&format!(
+                                "Skipped terminating listener PID {} on port {} (not a PrismReview engine process)",
+                                pid, ENGINE_PORT
+                            ));
+                        }
                     }
                 }
             }
@@ -837,7 +1069,9 @@ fn evict_stale_orphan_engine() {
                                 .take_while(|c| c.is_ascii_digit())
                                 .collect();
                             if let Ok(pid) = digits.parse::<u32>() {
-                                terminate_pid(pid);
+                                if is_prism_engine_pid(pid) {
+                                    terminate_pid(pid);
+                                }
                             }
                         }
                     }
@@ -865,11 +1099,13 @@ fn evict_stale_orphan_engine() {
                     }
                     if let Some(pid_str) = trimmed.split_whitespace().last() {
                         if let Ok(pid) = pid_str.parse::<u32>() {
-                            append_engine_log_line(&format!(
-                                "Evicting stale Windows listener PID {} on port {}",
-                                pid, ENGINE_PORT
-                            ));
-                            terminate_pid(pid);
+                            if is_prism_engine_pid(pid) {
+                                append_engine_log_line(&format!(
+                                    "Evicting stale Windows listener PID {} on port {}",
+                                    pid, ENGINE_PORT
+                                ));
+                                terminate_pid(pid);
+                            }
                         }
                     }
                 }
@@ -879,8 +1115,8 @@ fn evict_stale_orphan_engine() {
 
     clear_engine_pid();
 
-    // Wait up to 2.5s for the stale engine to release port 47891
-    for _ in 0..25 {
+    // Wait up to 3.5s (> Engine's 3.0s forceExitTimer) for the stale engine to release port 47891
+    for _ in 0..35 {
         if !is_engine_reachable() {
             break;
         }
@@ -1114,125 +1350,172 @@ fn attach_engine_stdio(cmd: &mut Command) {
     cmd.stderr(Stdio::inherit());
 }
 
-fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, String)> {
-    let resource_dir = app.path().resource_dir().ok().map(normalize_local_path);
-    let enriched_path = build_enriched_path();
-    let demo_repo_dir = normalize_local_path(
-        user_home_dir()
-            .map(|h| h.join(".prismreview").join("demo-angular-repo"))
-            .unwrap_or_else(|| env::temp_dir().join("prismreview-demo-angular-repo")),
-    );
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineCandidate {
+    Bundled,
+    WorkspaceDist,
+    WorkspacePnpm,
+}
 
-    // 1. Prefer self-contained bundled engine inside app resources/engine
-    if let Some(ref res_dir) = resource_dir {
-        let engine_dir = normalize_local_path(res_dir.join("engine"));
-        let bundled_server = normalize_local_path(engine_dir.join("dist").join("server.js"));
-        if bundled_server.is_file() {
-            let bundled_node = normalize_local_path(if cfg!(windows) {
-                engine_dir.join("bin").join("node.exe")
-            } else {
-                engine_dir.join("bin").join("node")
-            });
-            let (node_bin, source_label) = if bundled_node.is_file() {
-                (bundled_node, "bundled-node-22".to_string())
-            } else {
-                (
-                    resolve_executable("node", &enriched_path),
-                    "bundled-engine-system-node".to_string(),
-                )
-            };
-
-            let mut cmd = Command::new(&node_bin);
-            cmd.arg(&bundled_server)
-                .current_dir(&engine_dir)
-                .env("PATH", &enriched_path)
-                .env("PRISM_PORT", ENGINE_PORT.to_string())
-                .env("PORT", ENGINE_PORT.to_string())
-                .env("PRISM_ENGINE_TOKEN", auth_token)
-                .env("PRISM_ENGINE_AUTOSTART", "1")
-                .env("PRISM_PARENT_PID", std::process::id().to_string())
-                .env("PRISM_DEMO_REPO_DIR", &demo_repo_dir)
-                .env("NODE_NO_WARNINGS", "1")
-                .stdin(Stdio::null());
-            configure_background_command(&mut cmd);
-            attach_engine_stdio(&mut cmd);
-            append_engine_log_line(&format!(
-                "Spawning engine ({}) bin={} entry={} cwd={}",
-                source_label,
-                node_bin.display(),
-                bundled_server.display(),
-                engine_dir.display()
-            ));
-
-            match cmd.spawn() {
-                Ok(child) => {
-                    append_engine_log_line(&format!(
-                        "Spawned engine PID={} ({})",
-                        child.id(),
-                        source_label
-                    ));
-                    return Some((child, source_label));
-                }
-                Err(err) => {
-                    let msg = format!(
-                        "Failed to spawn bundled engine ({}): {}",
-                        node_bin.display(),
-                        err
-                    );
-                    append_engine_log_line(&msg);
-                    eprintln!("[PrismReview] {}", msg);
-                }
-            }
-        } else {
-            append_engine_log_line(&format!(
-                "Bundled server not found at {} (resource_dir={})",
-                bundled_server.display(),
-                res_dir.display()
-            ));
-        }
+fn engine_candidate_order(is_debug_build: bool) -> [EngineCandidate; 3] {
+    if is_debug_build {
+        // In debug / `pnpm dev:tauri`, ALWAYS prioritize the freshly built workspace engine
+        // over any stale bundled copy inside `resources/engine`.
+        [
+            EngineCandidate::WorkspaceDist,
+            EngineCandidate::WorkspacePnpm,
+            EngineCandidate::Bundled,
+        ]
+    } else {
+        // In release builds, prefer the self-contained bundled engine inside app resources.
+        [
+            EngineCandidate::Bundled,
+            EngineCandidate::WorkspaceDist,
+            EngineCandidate::WorkspacePnpm,
+        ]
     }
+}
 
-    // 2. Dev fallback: locate monorepo workspace root
-    let workspace_root = find_workspace_root(resource_dir)?;
-    let dist_server = normalize_local_path(workspace_root.join("packages/engine/dist/server.js"));
+fn current_engine_candidate_order() -> [EngineCandidate; 3] {
+    #[cfg(not(debug_assertions))]
+    {
+        engine_candidate_order(false)
+    }
+    #[cfg(debug_assertions)]
+    {
+        engine_candidate_order(true)
+    }
+}
 
-    if dist_server.is_file() {
-        let node_bin = resolve_executable("node", &enriched_path);
-        let mut cmd = Command::new(&node_bin);
-        cmd.arg(&dist_server)
-            .current_dir(&workspace_root)
-            .env("PATH", &enriched_path)
-            .env("PRISM_PORT", ENGINE_PORT.to_string())
-            .env("PORT", ENGINE_PORT.to_string())
-            .env("PRISM_ENGINE_TOKEN", auth_token)
-            .env("PRISM_ENGINE_AUTOSTART", "1")
-            .env("PRISM_PARENT_PID", std::process::id().to_string())
-            .env("NODE_NO_WARNINGS", "1")
-            .stdin(Stdio::null());
-        configure_background_command(&mut cmd);
-        attach_engine_stdio(&mut cmd);
+fn try_spawn_bundled_engine(
+    resource_dir: Option<&PathBuf>,
+    enriched_path: &OsString,
+    demo_repo_dir: &PathBuf,
+    auth_token: &str,
+) -> Option<(Child, String)> {
+    let res_dir = resource_dir?;
+    let engine_dir = normalize_local_path(res_dir.join("engine"));
+    let bundled_server = normalize_local_path(engine_dir.join("dist").join("server.js"));
+    if !bundled_server.is_file() {
         append_engine_log_line(&format!(
-            "Spawning workspace engine bin={} entry={} cwd={}",
-            node_bin.display(),
-            dist_server.display(),
-            workspace_root.display()
+            "Bundled server not found at {} (resource_dir={})",
+            bundled_server.display(),
+            res_dir.display()
         ));
-        match cmd.spawn() {
-            Ok(child) => return Some((child, "workspace-node".to_string())),
-            Err(err) => {
-                let msg = format!("Failed to spawn node engine server: {}", err);
-                append_engine_log_line(&msg);
-                eprintln!("[PrismReview] {}", msg);
-            }
-        }
+        return None;
     }
 
-    // 3. Fallback to `pnpm --filter @prism/engine serve`
-    let pnpm_bin = resolve_executable("pnpm", &enriched_path);
+    let bundled_node = normalize_local_path(if cfg!(windows) {
+        engine_dir.join("bin").join("node.exe")
+    } else {
+        engine_dir.join("bin").join("node")
+    });
+    let (node_bin, source_label) = if bundled_node.is_file() {
+        (bundled_node, "bundled-node-22".to_string())
+    } else {
+        (
+            resolve_executable("node", enriched_path),
+            "bundled-engine-system-node".to_string(),
+        )
+    };
+
+    let mut cmd = Command::new(&node_bin);
+    cmd.arg(&bundled_server)
+        .current_dir(&engine_dir)
+        .env("PATH", enriched_path)
+        .env("PRISM_PORT", ENGINE_PORT.to_string())
+        .env("PORT", ENGINE_PORT.to_string())
+        .env("PRISM_ENGINE_TOKEN", auth_token)
+        .env("PRISM_ENGINE_AUTOSTART", "1")
+        .env("PRISM_PARENT_PID", std::process::id().to_string())
+        .env("PRISM_DEMO_REPO_DIR", demo_repo_dir)
+        .env("NODE_NO_WARNINGS", "1")
+        .stdin(Stdio::null());
+    configure_background_command(&mut cmd);
+    attach_engine_stdio(&mut cmd);
+    append_engine_log_line(&format!(
+        "Spawning engine ({}) bin={} entry={} cwd={}",
+        source_label,
+        node_bin.display(),
+        bundled_server.display(),
+        engine_dir.display()
+    ));
+
+    match cmd.spawn() {
+        Ok(child) => {
+            append_engine_log_line(&format!(
+                "Spawned engine PID={} ({})",
+                child.id(),
+                source_label
+            ));
+            Some((child, source_label))
+        }
+        Err(err) => {
+            let msg = format!(
+                "Failed to spawn bundled engine ({}): {}",
+                node_bin.display(),
+                err
+            );
+            append_engine_log_line(&msg);
+            eprintln!("[PrismReview] {}", msg);
+            None
+        }
+    }
+}
+
+fn try_spawn_workspace_dist_engine(
+    workspace_root: Option<&PathBuf>,
+    enriched_path: &OsString,
+    auth_token: &str,
+) -> Option<(Child, String)> {
+    let root = workspace_root?;
+    let dist_server = normalize_local_path(root.join("packages/engine/dist/server.js"));
+    if !dist_server.is_file() {
+        return None;
+    }
+
+    let node_bin = resolve_executable("node", enriched_path);
+    let mut cmd = Command::new(&node_bin);
+    cmd.arg(&dist_server)
+        .current_dir(root)
+        .env("PATH", enriched_path)
+        .env("PRISM_PORT", ENGINE_PORT.to_string())
+        .env("PORT", ENGINE_PORT.to_string())
+        .env("PRISM_ENGINE_TOKEN", auth_token)
+        .env("PRISM_ENGINE_AUTOSTART", "1")
+        .env("PRISM_PARENT_PID", std::process::id().to_string())
+        .env("NODE_NO_WARNINGS", "1")
+        .stdin(Stdio::null());
+    configure_background_command(&mut cmd);
+    attach_engine_stdio(&mut cmd);
+    append_engine_log_line(&format!(
+        "Spawning workspace engine bin={} entry={} cwd={}",
+        node_bin.display(),
+        dist_server.display(),
+        root.display()
+    ));
+    match cmd.spawn() {
+        Ok(child) => Some((child, "workspace-node".to_string())),
+        Err(err) => {
+            let msg = format!("Failed to spawn node engine server: {}", err);
+            append_engine_log_line(&msg);
+            eprintln!("[PrismReview] {}", msg);
+            None
+        }
+    }
+}
+
+fn try_spawn_workspace_pnpm_engine(
+    workspace_root: Option<&PathBuf>,
+    enriched_path: &OsString,
+    auth_token: &str,
+) -> Option<(Child, String)> {
+    let root = workspace_root?;
+    let pnpm_bin = resolve_executable("pnpm", enriched_path);
     let mut cmd = Command::new(&pnpm_bin);
     cmd.args(["--filter", "@prism/engine", "serve"])
-        .current_dir(&workspace_root)
-        .env("PATH", &enriched_path)
+        .current_dir(root)
+        .env("PATH", enriched_path)
         .env("PRISM_PORT", ENGINE_PORT.to_string())
         .env("PORT", ENGINE_PORT.to_string())
         .env("PRISM_ENGINE_TOKEN", auth_token)
@@ -1252,12 +1535,68 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
     }
 }
 
+fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, String)> {
+    let resource_dir = app.path().resource_dir().ok().map(normalize_local_path);
+    let enriched_path = build_enriched_path();
+    let demo_repo_dir = normalize_local_path(
+        user_home_dir()
+            .map(|h| h.join(".prismreview").join("demo-angular-repo"))
+            .unwrap_or_else(|| env::temp_dir().join("prismreview-demo-angular-repo")),
+    );
+    let workspace_root = find_workspace_root(resource_dir.clone());
+
+    for candidate in current_engine_candidate_order() {
+        let spawned = match candidate {
+            EngineCandidate::Bundled => try_spawn_bundled_engine(
+                resource_dir.as_ref(),
+                &enriched_path,
+                &demo_repo_dir,
+                auth_token,
+            ),
+            EngineCandidate::WorkspaceDist => {
+                try_spawn_workspace_dist_engine(workspace_root.as_ref(), &enriched_path, auth_token)
+            }
+            EngineCandidate::WorkspacePnpm => {
+                try_spawn_workspace_pnpm_engine(workspace_root.as_ref(), &enriched_path, auth_token)
+            }
+        };
+        if spawned.is_some() {
+            return spawned;
+        }
+    }
+
+    None
+}
+
 fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<EngineProcessState>() {
         if let Ok(mut guard) = state.child.lock() {
             if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                #[cfg(unix)]
+                {
+                    let pid = child.id();
+                    terminate_pid(pid);
+                    let mut exited = false;
+                    for _ in 0..30 {
+                        match child.try_wait() {
+                            Ok(Some(_)) => {
+                                exited = true;
+                                break;
+                            }
+                            Ok(None) => thread::sleep(Duration::from_millis(50)),
+                            Err(_) => break,
+                        }
+                    }
+                    if !exited {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
         }
     }
@@ -1358,6 +1697,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_engine_url,
             get_engine_auth_token,
+            get_engine_status,
             get_diagnostics_report,
             take_launch_args,
             update_tray_badge
@@ -1366,10 +1706,25 @@ pub fn run() {
             apply_borderless_window_style(app);
             let auth_state = app.state::<EngineAuthState>();
             let existing = probe_existing_engine();
-            if existing == ExistingEngineState::StaleTokenLocked {
+            if matches!(
+                existing,
+                ExistingEngineState::StaleTokenLocked
+                    | ExistingEngineState::UnauthenticatedRejected
+            ) {
                 evict_stale_orphan_engine();
             }
-            if existing != ExistingEngineState::OpenUnauthenticated {
+            let port_still_occupied = matches!(
+                existing,
+                ExistingEngineState::StaleTokenLocked
+                    | ExistingEngineState::UnauthenticatedRejected
+            ) && is_engine_reachable();
+
+            if existing == ExistingEngineState::OtherService || port_still_occupied {
+                // Never spawn onto an occupied port or send X-Prism-Token to an unverified service
+                if let Ok(mut src_guard) = auth_state.source.lock() {
+                    *src_guard = "port-conflict".to_string();
+                }
+            } else if existing != ExistingEngineState::OpenUnauthenticated {
                 let session_token = generate_engine_token();
                 if let Some((child, source_label)) = spawn_engine_server(app, &session_token) {
                     write_engine_pid(child.id());
@@ -1407,4 +1762,187 @@ pub fn run() {
             shutdown_engine_child(app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_candidate_order_prioritizes_workspace_in_debug_and_bundled_in_release() {
+        let debug_order = engine_candidate_order(true);
+        assert_eq!(debug_order[0], EngineCandidate::WorkspaceDist);
+        assert_eq!(debug_order[1], EngineCandidate::WorkspacePnpm);
+        assert_eq!(debug_order[2], EngineCandidate::Bundled);
+
+        let release_order = engine_candidate_order(false);
+        assert_eq!(release_order[0], EngineCandidate::Bundled);
+        assert_eq!(release_order[1], EngineCandidate::WorkspaceDist);
+        assert_eq!(release_order[2], EngineCandidate::WorkspacePnpm);
+
+        // Compile-time guard must match active Cargo profile
+        let active_order = current_engine_candidate_order();
+        if cfg!(debug_assertions) {
+            assert_eq!(active_order[0], EngineCandidate::WorkspaceDist);
+        } else {
+            assert_eq!(active_order[0], EngineCandidate::Bundled);
+        }
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_regular_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\prism-review\server.js"),
+            r"C:\Users\dev\prism-review\server.js"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\fileserver\share\repo"),
+            r"\\fileserver\share\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/Users/dev/prism-review/packages/engine/dist/server.js"),
+            "/Users/dev/prism-review/packages/engine/dist/server.js"
+        );
+    }
+
+    #[test]
+    fn classify_ping_response_blocks_port_squat_auth_downgrade() {
+        // Rogue listener returning bare `{"ok":true}` without authRequired -> must NEVER attach
+        let rogue_bare = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+        assert_eq!(
+            classify_ping_response(rogue_bare, false),
+            ExistingEngineState::OtherService
+        );
+        assert_eq!(
+            classify_ping_response(rogue_bare, true),
+            ExistingEngineState::OtherService
+        );
+
+        // Unauthenticated listener with authRequired=false -> rejected in default secure mode
+        let unauth = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"ts\":1234,\"authRequired\":false}";
+        assert_eq!(
+            classify_ping_response(unauth, false),
+            ExistingEngineState::UnauthenticatedRejected
+        );
+        // Only allowed when explicitly opted in via PRISM_ALLOW_UNAUTHENTICATED_ENGINE=1
+        assert_eq!(
+            classify_ping_response(unauth, true),
+            ExistingEngineState::OpenUnauthenticated
+        );
+
+        // Authenticated stale PrismReview engine -> StaleTokenLocked for safe eviction
+        let auth_required = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"ts\":1234,\"authRequired\":true}";
+        assert_eq!(
+            classify_ping_response(auth_required, false),
+            ExistingEngineState::StaleTokenLocked
+        );
+
+        // HTTP 401/403 -> StaleTokenLocked
+        assert_eq!(
+            classify_ping_response("HTTP/1.1 401 Unauthorized\r\n\r\n{}", false),
+            ExistingEngineState::StaleTokenLocked
+        );
+        assert_eq!(
+            classify_ping_response("HTTP/1.1 403 Forbidden\r\n\r\n{}", false),
+            ExistingEngineState::StaleTokenLocked
+        );
+
+        // Non-PrismReview HTTP service -> OtherService
+        assert_eq!(
+            classify_ping_response("HTTP/1.1 404 Not Found\r\n\r\nnot found", false),
+            ExistingEngineState::OtherService
+        );
+        assert_eq!(
+            classify_ping_response("HTTP/1.1 200 OK\r\n\r\n<html>hello</html>", false),
+            ExistingEngineState::OtherService
+        );
+    }
+
+    #[test]
+    fn generate_engine_token_returns_unique_64_hex_chars() {
+        let t1 = generate_engine_token();
+        let t2 = generate_engine_token();
+        assert!(t1.len() >= 40);
+        assert_eq!(t1.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn decode_chunked_body_parses_valid_and_rejects_malformed() {
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body(raw).expect("valid chunked body should decode");
+        assert_eq!(decoded, b"hello world");
+
+        assert!(decode_chunked_body(b"zz\r\nbad\r\n").is_none());
+        assert!(decode_chunked_body(b"10\r\nshort").is_none());
+    }
+
+    #[test]
+    fn normalize_working_tree_mode_maps_known_values() {
+        assert_eq!(normalize_working_tree_mode("staged").as_deref(), Some("staged"));
+        assert_eq!(normalize_working_tree_mode(" UNSTAGED ").as_deref(), Some("unstaged"));
+        assert_eq!(normalize_working_tree_mode("all").as_deref(), Some("all"));
+        assert_eq!(normalize_working_tree_mode("true").as_deref(), Some("all"));
+        assert_eq!(normalize_working_tree_mode("invalid"), None);
+    }
+
+    #[test]
+    fn should_allow_engine_requests_blocks_port_conflict_and_untrusted_sources() {
+        assert!(!should_allow_engine_requests("port-conflict", false));
+        assert!(!should_allow_engine_requests("port-conflict", true));
+        assert!(!should_allow_engine_requests("spawn-failed", false));
+        assert!(!should_allow_engine_requests("initializing", false));
+        assert!(!should_allow_engine_requests("workspace-node", false));
+        assert!(should_allow_engine_requests("workspace-node", true));
+        assert!(should_allow_engine_requests("bundled-node-22", true));
+        assert!(should_allow_engine_requests("external-existing", false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_semver_tuple_sorts_versions_numerically() {
+        assert!(parse_semver_tuple("v22.11.0") > parse_semver_tuple("v9.11.2"));
+        assert_eq!(parse_semver_tuple("v20.18.1-lts"), (20, 18, 1));
+        assert_eq!(parse_semver_tuple("invalid"), (0, 0, 0));
+    }
+
+    #[test]
+    fn is_prism_engine_cmdline_matches_only_prism_engine_processes() {
+        // Legitimate PrismReview engine processes
+        assert!(is_prism_engine_cmdline(
+            "/Applications/PrismReview.app/Contents/Resources/engine/bin/node /Applications/PrismReview.app/Contents/Resources/engine/dist/server.js"
+        ));
+        assert!(is_prism_engine_cmdline(
+            r#""C:\Program Files\PrismReview\resources\engine\bin\node.exe" "C:\Program Files\PrismReview\resources\engine\dist\server.js""#
+        ));
+        assert!(is_prism_engine_cmdline(
+            "node /Users/dev/prism-review/packages/engine/dist/server.js"
+        ));
+        assert!(is_prism_engine_cmdline(
+            "node /Users/dev/custom-checkout/packages/engine/dist/server.js --port 47891"
+        ));
+        assert!(is_prism_engine_cmdline(
+            "pnpm --filter @prism/engine serve"
+        ));
+        assert!(is_prism_engine_cmdline(
+            "PRISM_ENGINE_AUTOSTART=1 node server.js"
+        ));
+
+        // Arbitrary developer processes MUST NOT match (K1-D02-07)
+        assert!(!is_prism_engine_cmdline("node server.js"));
+        assert!(!is_prism_engine_cmdline("node /Users/dev/my-app/server.js"));
+        assert!(!is_prism_engine_cmdline("node /Users/dev/prism/server.js"));
+        assert!(!is_prism_engine_cmdline("node /Users/dev/prism-app/index.js"));
+        assert!(!is_prism_engine_cmdline(
+            "/Applications/PrismReview.app/Contents/MacOS/PrismReview"
+        ));
+        assert!(!is_prism_engine_cmdline(
+            "node /Users/dev/prism-review/apps/desktop/vite.config.ts"
+        ));
+        assert!(!is_prism_engine_cmdline(
+            "node /Users/dev/prism-review/other-server.js"
+        ));
+        assert!(!is_prism_engine_cmdline("   "));
+    }
 }

@@ -15,7 +15,6 @@ import type {
   ApplyHealerPatchResponse,
   AppliedLocalPatchSummary,
   AutopilotConfig,
-  AutopilotStatusResponse,
   BatchFindingUpdateItem,
   CompanionPairedDevice,
   CompanionStatusResponse,
@@ -51,10 +50,13 @@ import {
   subscribeRunStream,
   takeTauriLaunchArgs,
   updateTauriTrayBadge,
+  type AutopilotStatusWithError,
   type RepoInfoResponse,
   type RunUpdatePayload
 } from './api/client';
 import {
+  classifyFindingTab,
+  compareUnitsByRisk,
   countByTab,
   countPendingByTab,
   fileBasename,
@@ -63,7 +65,6 @@ import {
   inferUnitChapter,
   matchesFilterTab,
   READING_CHAPTER_ORDER,
-  RISK_META,
   sortFindingsDeterministic,
   type ReviewFilterTab
 } from './utils/format';
@@ -72,9 +73,9 @@ import {
   copyDiagnosticsReport,
   openGitHubReleases
 } from './utils/updater';
-import { TitleBar, type WorkspacePage } from './components/TitleBar';
+import { TitleBar, type RepoUpdateNotice, type WorkspacePage } from './components/TitleBar';
 import { WelcomeSetup } from './components/WelcomeSetup';
-import { ScanProgressOverlay } from './components/ScanProgressOverlay';
+import { ScanProgressOverlay, type PendingScanMeta } from './components/ScanProgressOverlay';
 import { ReviewSummaryBar } from './components/ReviewSummaryBar';
 import { UnitSidebar, type SidebarGroupMode } from './components/UnitSidebar';
 import { DiffWorkspace } from './components/DiffWorkspace';
@@ -197,7 +198,21 @@ const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
 const SIDEBAR_WIDTH_KEY = 'prism-sidebar-width';
 const INSPECTOR_WIDTH_KEY = 'prism-inspector-width';
 const EDITOR_PREF_KEY = 'prism.editor';
+const PROVIDER_PREF_KEY = 'prism.provider';
 const ONBOARDING_STATUS_KEY = 'prism-onboarding-v1';
+
+function isReviewProvider(value: unknown): value is ReviewProvider {
+  return (
+    value === 'ast-only' ||
+    value === 'claude-cli' ||
+    value === 'codex-cli' ||
+    value === 'both'
+  );
+}
+
+function extractRepoBasename(pathValue: string): string {
+  return pathValue.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || pathValue;
+}
 
 interface PersistedRunState {
   selectedUnitId: string | null;
@@ -279,6 +294,81 @@ function inferWorkingTreeMode(pr: ReviewRun['pr']): WorkingTreeMode | undefined 
     return 'all';
   }
   return undefined;
+}
+
+function isLocalBranchReview(pr: ReviewRun['pr']): boolean {
+  return pr.source === 'local-branch' || pr.source === 'local-commit-range';
+}
+
+function normalizeBranchRefName(ref?: string): string {
+  return (ref ?? '')
+    .trim()
+    .replace(/^refs\/heads\//, '')
+    .replace(/^origin\//, '');
+}
+
+interface WatchHeadSnapshot {
+  repoPath: string;
+  headSha?: string;
+  currentBranch?: string;
+  workingTreeFiles: number;
+  timestamp: string;
+}
+
+function computeStaleNoticeFromSnapshot(
+  run: ReviewRun | null,
+  snap: WatchHeadSnapshot | null
+): RepoUpdateNotice | null {
+  if (!run || !snap || run.repoPath !== snap.repoPath) return null;
+  if (!run.headCommitSha || !snap.headSha || snap.headSha === 'UNBORN') return null;
+  if (snap.headSha === run.headCommitSha) return null;
+
+  if (inferWorkingTreeMode(run.pr)) {
+    return {
+      kind: 'committed',
+      headSha: snap.headSha,
+      branch: snap.currentBranch,
+      workingTreeFiles: snap.workingTreeFiles,
+      detectedAt: snap.timestamp
+    };
+  }
+
+  const runHeadBranch = normalizeBranchRefName(run.pr.headRef);
+  const localBranch = normalizeBranchRefName(snap.currentBranch);
+
+  if (isLocalBranchReview(run.pr)) {
+    if (
+      runHeadBranch === 'HEAD' ||
+      run.pr.source === 'local-commit-range' ||
+      (Boolean(localBranch) && Boolean(runHeadBranch) && localBranch === runHeadBranch)
+    ) {
+      return {
+        kind: 'new-commit',
+        headSha: snap.headSha,
+        branch: snap.currentBranch,
+        workingTreeFiles: snap.workingTreeFiles,
+        detectedAt: snap.timestamp
+      };
+    }
+    return null;
+  }
+
+  if (
+    run.pr.source === 'github-pr' &&
+    Boolean(localBranch) &&
+    Boolean(runHeadBranch) &&
+    localBranch === runHeadBranch
+  ) {
+    return {
+      kind: 'pr-local-commit',
+      headSha: snap.headSha,
+      branch: snap.currentBranch,
+      workingTreeFiles: snap.workingTreeFiles,
+      detectedAt: snap.timestamp
+    };
+  }
+
+  return null;
 }
 
 function loadSavedRepos(): string[] {
@@ -435,8 +525,15 @@ export const App: React.FC = () => {
   const [envStatus, setEnvStatus] = useState<EnvironmentStatus | null>(null);
   const [engineConnected, setEngineConnected] = useState(false);
   const [engineOffline, setEngineOffline] = useState(false);
-  const [provider, setProvider] = useState<ReviewProvider>('ast-only');
-  const userChoseProviderRef = useRef(false);
+  const [provider, setProvider] = useState<ReviewProvider>(() => {
+    try {
+      const saved = localStorage.getItem(PROVIDER_PREF_KEY);
+      if (isReviewProvider(saved)) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'ast-only';
+  });
   const providerRef = useRef<ReviewProvider>(provider);
   providerRef.current = provider;
 
@@ -452,11 +549,15 @@ export const App: React.FC = () => {
   const [recentRuns, setRecentRuns] = useState<ReviewRun[]>([]);
   const [activeRun, setActiveRun] = useState<ReviewRun | null>(null);
   const [scanProgress, setScanProgress] = useState<ScanProgressEvent | null>(null);
+  const [pendingScanMeta, setPendingScanMeta] = useState<PendingScanMeta | null>(null);
   const [startingRun, setStartingRun] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [viewPartialPaused, setViewPartialPaused] = useState(false);
   const [dismissedRunningOverlay, setDismissedRunningOverlay] = useState(false);
-  const [aiReviewingUnitId, setAiReviewingUnitId] = useState<string | null>(null);
+  const [aiReviewingTarget, setAiReviewingTarget] = useState<{
+    runId: string;
+    unitId: string;
+  } | null>(null);
 
   const streamUnsubRef = useRef<(() => void) | null>(null);
   const restoredRunRef = useRef(false);
@@ -473,6 +574,10 @@ export const App: React.FC = () => {
   const activeRunIdRef = useRef<string | null>(null);
   const findingMutationSeqRef = useRef<Map<string, number>>(new Map());
   const findingMutationQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  const runMutationEpochRef = useRef(0);
+  const lastFpMetaRef = useRef<
+    Map<string, { scope?: SuppressionScope; reason?: string }>
+  >(new Map());
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const pendingGuideModalRef = useRef<GuideHubDemoTarget | null>(null);
 
@@ -499,6 +604,7 @@ export const App: React.FC = () => {
   const [highlightLineRequest, setHighlightLineRequest] = useState<{
     filePath: string;
     line: number;
+    side?: 'LEFT' | 'RIGHT';
     seq: number;
   } | null>(null);
 
@@ -576,7 +682,7 @@ export const App: React.FC = () => {
     useState<ApplyHealerPatchResponse | null>(null);
 
   const [autopilotOpen, setAutopilotOpen] = useState(false);
-  const [autopilotStatus, setAutopilotStatus] = useState<AutopilotStatusResponse | null>(null);
+  const [autopilotStatus, setAutopilotStatus] = useState<AutopilotStatusWithError | null>(null);
   const [autopilotLoading, setAutopilotLoading] = useState(false);
   const [autopilotPolling, setAutopilotPolling] = useState(false);
 
@@ -622,15 +728,20 @@ export const App: React.FC = () => {
   const [selectedEditor, setSelectedEditor] = useState<EditorId>('default');
   const loadedEditorsRef = useRef(false);
 
-  // WOW #3B: Live Watch Working Tree auto-refresh state
+  // WOW #3B: Live Watch (Working Tree + Local Git Commit) auto-refresh & stale detection state
   const [liveWatchActive, setLiveWatchActive] = useState(false);
   const [liveWatchRefreshing, setLiveWatchRefreshing] = useState(false);
   const [liveWatchResolvedDelta, setLiveWatchResolvedDelta] = useState(0);
+  const [repoUpdateNotice, setRepoUpdateNotice] = useState<RepoUpdateNotice | null>(null);
   const liveWatchBaselineFindingsRef = useRef<number | null>(null);
+  const liveWatchActiveRef = useRef(false);
   const liveWatchRefreshingRef = useRef(false);
   const rescanningRef = useRef(false);
   const liveWatchScanUnsubRef = useRef<(() => void) | null>(null);
   const liveWatchDebounceRef = useRef<number | null>(null);
+  const lastSilentRepoRefreshAtRef = useRef(0);
+  const lastFullRepoRefreshAtRef = useRef(0);
+  const lastWatchSnapshotRef = useRef<WatchHeadSnapshot | null>(null);
   const selectedUnitIdRef = useRef<string | null>(null);
   const selectedFilePathRef = useRef<string | null>(null);
   const focusedFindingIdRef = useRef<string | null>(null);
@@ -641,6 +752,7 @@ export const App: React.FC = () => {
   const tourOpenRef = useRef(tourOpen);
   const tourStepIndexRef = useRef(tourStepIndex);
 
+  liveWatchActiveRef.current = liveWatchActive;
   liveWatchRefreshingRef.current = liveWatchRefreshing;
   rescanningRef.current = rescanning;
   selectedUnitIdRef.current = selectedUnitId;
@@ -682,8 +794,12 @@ export const App: React.FC = () => {
   }, []);
 
   const handleChangeProvider = useCallback((p: ReviewProvider) => {
-    userChoseProviderRef.current = true;
     setProvider(p);
+    try {
+      localStorage.setItem(PROVIDER_PREF_KEY, p);
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   // Apply theme class to html element (disable transitions for 1 frame on user switch to prevent gray flash)
@@ -799,6 +915,8 @@ export const App: React.FC = () => {
             .getRun(ev.runId)
             .then((freshRun) => {
               if (!active || activeRunRef.current?.id !== ev.runId) return;
+              apiClient.invalidateRunCaches(ev.runId!);
+              setWalkthroughBundle(null);
               setActiveRun(freshRun);
             })
             .catch(() => {});
@@ -963,22 +1081,13 @@ export const App: React.FC = () => {
     // Sort consistently with visibleOrderedUnits: units with findings first, then risk tier
     const findingCountByUnit = new Map<string, number>();
     for (const f of run.findings) {
+      if (f.shadow) continue;
       if (!matchesFilterTab(f, restoredTab)) continue;
       findingCountByUnit.set(f.unitId, (findingCountByUnit.get(f.unitId) ?? 0) + 1);
     }
     const sorted = run.units
       .filter((u) => u.riskTier !== 'noise' && !u.files.every((f) => f.isNoise))
-      .sort((a, b) => {
-        const aCount = findingCountByUnit.get(a.id) ?? 0;
-        const bCount = findingCountByUnit.get(b.id) ?? 0;
-        const aHas = aCount > 0 ? 1 : 0;
-        const bHas = bCount > 0 ? 1 : 0;
-        if (bHas !== aHas) return bHas - aHas;
-        const tierDiff = RISK_META[a.riskTier].order - RISK_META[b.riskTier].order;
-        if (tierDiff !== 0) return tierDiff;
-        if (bCount !== aCount) return bCount - aCount;
-        return b.riskScore - a.riskScore;
-      });
+      .sort((a, b) => compareUnitsByRisk(a, b, findingCountByUnit));
     const first = sorted[0] ?? run.units[0] ?? null;
     setSelectedUnitId(first?.id ?? null);
     setSelectedFilePath(pickSmartFileForUnit(first, run.findings, restoredTab));
@@ -1008,6 +1117,7 @@ export const App: React.FC = () => {
 
       if (updatedRun.status === 'completed') {
         setScanProgress(null);
+        setPendingScanMeta(null);
         setDismissedRunningOverlay(false);
         if (!wasLiveReviewingSameRun) {
           initializeRunCockpit(updatedRun);
@@ -1046,16 +1156,18 @@ export const App: React.FC = () => {
               updatedRun.aiUsage.budgetNotice
             );
           } else {
+            const visibleFindingCount = updatedRun.findings.filter((f) => !f.shadow).length;
             notify(
               'success',
               wasLiveReviewingSameRun
                 ? 'AI chạy nền đã hoàn tất!'
                 : 'Hoàn tất phân tích PR!',
-              `Tổng cộng ${updatedRun.findings.length} vấn đề trên ${updatedRun.summary.logicalUnits} nhóm.`
+              `Tổng cộng ${visibleFindingCount} vấn đề trên ${updatedRun.summary.logicalUnits} nhóm.`
             );
           }
         }
       } else if (updatedRun.status === 'paused-rate-limit') {
+        setPendingScanMeta(null);
         setDismissedRunningOverlay(false);
         void refreshRuns();
         void refreshAiBudgetStatus();
@@ -1066,7 +1178,21 @@ export const App: React.FC = () => {
             'Kết quả các batch đã xong đều đã được lưu an toàn.'
           );
         }
+      } else if (updatedRun.status === 'cancelled') {
+        setScanProgress(null);
+        setPendingScanMeta(null);
+        setDismissedRunningOverlay(false);
+        pendingGuideModalRef.current = null;
+        if (tourOpenRef.current) {
+          setTourOpen(false);
+        }
+        void refreshRuns();
+        if (fromStream) {
+          setActiveRun(null);
+          notify('info', 'Đã hủy phiên review', 'Tiến trình phân tích đã được dừng sạch.');
+        }
       } else if (updatedRun.status === 'failed') {
+        setPendingScanMeta(null);
         setDismissedRunningOverlay(false);
         pendingGuideModalRef.current = null;
         if (tourOpenRef.current) {
@@ -1108,8 +1234,23 @@ export const App: React.FC = () => {
     [applyRunSnapshot]
   );
 
+  const pendingRunStateSaveRef = useRef<{
+    runId: string;
+    state: PersistedRunState;
+    timer: number;
+  } | null>(null);
+
+  const flushPendingRunState = useCallback(() => {
+    const pending = pendingRunStateSaveRef.current;
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    pendingRunStateSaveRef.current = null;
+    saveRunState(pending.runId, pending.state);
+  }, []);
+
   const attachToRun = useCallback(
     async (runId: string, silentIfMissing = false) => {
+      flushPendingRunState();
       const sessionSeq = ++runSessionSeqRef.current;
       streamUnsubRef.current?.();
       streamUnsubRef.current = null;
@@ -1130,6 +1271,21 @@ export const App: React.FC = () => {
           }
           return;
         }
+        if (initial.status === 'cancelled' && initial.units.length === 0) {
+          setActiveRun(null);
+          setScanProgress(null);
+          try {
+            localStorage.removeItem(ACTIVE_RUN_ID_KEY);
+          } catch {
+            // ignore
+          }
+          notify(
+            'info',
+            'Phiên review này đã bị hủy trước khi có kết quả',
+            'Bạn có thể chạy quét lại từ Launchpad hoặc xóa phiên này khỏi lịch sử.'
+          );
+          return;
+        }
         apiClient.invalidateRunCaches(initial.id);
         setActiveRun(initial);
         try {
@@ -1146,7 +1302,15 @@ export const App: React.FC = () => {
         }
         if (initial.status !== 'running') {
           setScanProgress(null);
+          setPendingScanMeta(null);
           initializeRunCockpit(initial);
+          if (initial.status === 'cancelled') {
+            notify(
+              'info',
+              'Đang xem phiên review đã bị hủy',
+              'Chỉ hiển thị các kết quả đã kịp lưu trước thời điểm dừng.'
+            );
+          }
           return;
         }
       } catch {
@@ -1179,7 +1343,14 @@ export const App: React.FC = () => {
         }
       });
     },
-    [applyRunSnapshot, fetchFullRunDeduplicated, initializeRunCockpit, syncRepoPath]
+    [
+      applyRunSnapshot,
+      fetchFullRunDeduplicated,
+      flushPendingRunState,
+      initializeRunCockpit,
+      notify,
+      syncRepoPath
+    ]
   );
 
   // Fast Cold Start: ping `/api/ping` with exponential backoff (150ms -> 300ms -> 600ms -> 1500ms),
@@ -1188,13 +1359,20 @@ export const App: React.FC = () => {
     try {
       const status = await apiClient.getHealth();
       setEnvStatus(status);
-      if (!userChoseProviderRef.current) {
-        if (status.claude.installed) {
-          setProvider('claude-cli');
-        } else if (status.codex.installed) {
-          setProvider('codex-cli');
-        } else {
-          setProvider('ast-only');
+      // Keep user's explicit/default 'ast-only' choice intact (K1-D01-04):
+      // NEVER auto-override 'ast-only' to paid Claude/Codex on boot.
+      // Only fall back to 'ast-only' if a previously persisted AI CLI is unavailable.
+      const current = providerRef.current;
+      const currentUnavailable =
+        (current === 'claude-cli' && !status.claude.installed) ||
+        (current === 'codex-cli' && !status.codex.installed) ||
+        (current === 'both' && (!status.claude.installed || !status.codex.installed));
+      if (currentUnavailable) {
+        setProvider('ast-only');
+        try {
+          localStorage.setItem(PROVIDER_PREF_KEY, 'ast-only');
+        } catch {
+          // ignore storage errors
         }
       }
     } catch {
@@ -1275,14 +1453,39 @@ export const App: React.FC = () => {
       });
   }, [engineConnected]);
 
-  // Clear applied local patches when switching to a different repository
+  // Hydrate applied local patches from Engine on load/reload & clear when switching repositories
   useEffect(() => {
     const nextRepo = activeRun?.repoPath ?? null;
     if (prevActiveRepoPathRef.current && nextRepo !== prevActiveRepoPathRef.current) {
       setAppliedPatches({});
     }
     prevActiveRepoPathRef.current = nextRepo;
-  }, [activeRun?.repoPath]);
+
+    const runId = activeRun?.id;
+    if (!engineConnected || !runId) {
+      if (!runId) setAppliedPatches({});
+      return;
+    }
+    let cancelled = false;
+    void apiClient
+      .listLocalPatches(runId)
+      .then((res) => {
+        if (cancelled || activeRunIdRef.current !== runId) return;
+        const hydrated: Record<string, AppliedLocalPatchSummary> = {};
+        for (const patch of res.patches ?? []) {
+          if (patch.findingId && patch.canUndo !== false) {
+            hydrated[patch.findingId] = patch;
+          }
+        }
+        setAppliedPatches(hydrated);
+      })
+      .catch(() => {
+        // Ignore if run is still initializing or engine restarted
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRun?.id, activeRun?.repoPath, engineConnected]);
 
   // Sync macOS Menu Bar tray badge whenever Autopilot status changes
   useEffect(() => {
@@ -1319,8 +1522,20 @@ export const App: React.FC = () => {
     };
   }, [refreshAutopilotStatus]);
 
-  // Reset run-scoped Next-Gen WOW Suite state when switching to a different review run
+  // Reset run-scoped Next-Gen WOW Suite state & per-run sidebar search/filter states when switching runs
+  const prevScopedRunIdRef = useRef<string | null>(null);
   useEffect(() => {
+    const nextRunId = activeRun?.id ?? null;
+    if (prevScopedRunIdRef.current !== nextRunId) {
+      prevScopedRunIdRef.current = nextRunId;
+      setSidebarSearch('');
+      setOnlyWithFindings(false);
+      setOnlyHighSeverity(false);
+      setHideReviewed(false);
+      setOnlyChangedSincePrevRun(false);
+      setHighlightLineRequest(null);
+      setRepoUpdateNotice(null);
+    }
     setCrossExamReport(activeRun?.crossExamReport ?? null);
     setCrossExamError(null);
     setPrHealerSession(null);
@@ -1444,18 +1659,30 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!activeRunId || activeRunStatus === 'running') return;
+    const state: PersistedRunState = {
+      selectedUnitId,
+      selectedFilePath,
+      activeTab,
+      reviewedUnitIds: Array.from(reviewedUnitIds),
+      diffViewMode,
+      focusMode,
+      groupMode
+    };
+    if (pendingRunStateSaveRef.current) {
+      if (pendingRunStateSaveRef.current.runId !== activeRunId) {
+        const prev = pendingRunStateSaveRef.current;
+        window.clearTimeout(prev.timer);
+        saveRunState(prev.runId, prev.state);
+      } else {
+        window.clearTimeout(pendingRunStateSaveRef.current.timer);
+      }
+      pendingRunStateSaveRef.current = null;
+    }
     const timer = window.setTimeout(() => {
-      saveRunState(activeRunId, {
-        selectedUnitId,
-        selectedFilePath,
-        activeTab,
-        reviewedUnitIds: Array.from(reviewedUnitIds),
-        diffViewMode,
-        focusMode,
-        groupMode
-      });
+      pendingRunStateSaveRef.current = null;
+      saveRunState(activeRunId, state);
     }, 300);
-    return () => window.clearTimeout(timer);
+    pendingRunStateSaveRef.current = { runId: activeRunId, state, timer };
   }, [
     activeRunId,
     activeRunStatus,
@@ -1467,6 +1694,15 @@ export const App: React.FC = () => {
     focusMode,
     groupMode
   ]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => flushPendingRunState();
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      flushPendingRunState();
+    };
+  }, [flushPendingRunState]);
 
   // Keep panes clamped on window resize so DiffWorkspace always retains at least 380px
   useEffect(() => {
@@ -1560,18 +1796,24 @@ export const App: React.FC = () => {
       const trimmed = path.trim();
       if (!trimmed) return;
       const reqSeq = ++repoLoadSeqRef.current;
+      repoInfoPathRef.current = null;
+      setRepoInfo(null);
       setLoadingRepo(true);
       setRepoError(null);
       try {
         const info = await apiClient.getRepoInfo(trimmed);
         if (reqSeq !== repoLoadSeqRef.current) return;
-        repoInfoPathRef.current = trimmed;
-        setRepoPath(trimmed);
+        const resolvedPath = info.repoPath?.trim() || trimmed;
+        repoInfoPathRef.current = resolvedPath;
+        lastFullRepoRefreshAtRef.current = Date.now();
+        setRepoPath(resolvedPath);
         setRepoInfo(info);
-        setRecentRepos((prev) => saveRecentRepo(trimmed, prev));
+        setRecentRepos((prev) => saveRecentRepo(resolvedPath, prev));
         void refreshRuns();
       } catch (err) {
         if (reqSeq !== repoLoadSeqRef.current) return;
+        repoInfoPathRef.current = null;
+        setRepoInfo(null);
         setRepoError(
           err instanceof Error ? err.message : 'Không thể đọc thông tin Git repository'
         );
@@ -1582,6 +1824,40 @@ export const App: React.FC = () => {
       }
     },
     [refreshRuns]
+  );
+
+  // Silent background refresh for Launchpad repoInfo (preserves selection & avoids gh network spam)
+  const refreshRepoInfoSilent = useCallback(
+    async (pathValue: string, opts?: { localOnly?: boolean }) => {
+      const trimmed = pathValue.trim();
+      if (!trimmed) return;
+      const reqSeq = repoLoadSeqRef.current;
+      try {
+        const info = await apiClient.getRepoInfo(trimmed, { localOnly: opts?.localOnly });
+        if (reqSeq !== repoLoadSeqRef.current) return;
+        const resolvedPath = info.repoPath?.trim() || trimmed;
+        if (repoInfoPathRef.current && repoInfoPathRef.current !== resolvedPath) return;
+        repoInfoPathRef.current = resolvedPath;
+        if (!opts?.localOnly) {
+          lastFullRepoRefreshAtRef.current = Date.now();
+          setRepoInfo(info);
+          return;
+        }
+        setRepoInfo((prev) => {
+          if (!prev || prev.repoPath !== resolvedPath) return info;
+          const keptGhPrs = prev.prs.filter((p) => p.source === 'github-pr');
+          const ghHeadBranches = new Set(keptGhPrs.map((p) => p.headRef));
+          const mergedPrs = [
+            ...keptGhPrs,
+            ...info.prs.filter((p) => p.source !== 'github-pr' && !ghHeadBranches.has(p.headRef))
+          ];
+          return { ...info, prs: mergedPrs };
+        });
+      } catch {
+        // Never wipe valid Launchpad state on a transient background refresh error
+      }
+    },
+    []
   );
 
   const handleScanDna = useCallback(
@@ -1620,6 +1896,11 @@ export const App: React.FC = () => {
       setLiveWatchActive(false);
       setLiveWatchResolvedDelta(0);
       liveWatchBaselineFindingsRef.current = null;
+      setPendingScanMeta({
+        repoName: 'demo-angular-enterprise',
+        targetLabel: 'Demo PR Angular 120+ file',
+        provider: chosenProvider
+      });
       setScanProgress({
         runId: 'pending',
         stage: 'fetching-pr',
@@ -1641,6 +1922,7 @@ export const App: React.FC = () => {
       } catch (err) {
         if (startSeq !== runSessionSeqRef.current) return;
         setScanProgress(null);
+        setPendingScanMeta(null);
         pendingGuideModalRef.current = null;
         if (tourOpenRef.current) {
           setTourOpen(false);
@@ -1674,13 +1956,33 @@ export const App: React.FC = () => {
       setStartingRun(true);
       setDismissedRunningOverlay(false);
       setViewPartialPaused(false);
-      setLiveWatchActive(Boolean(opts.workingTreeMode));
+      setLiveWatchActive(
+        Boolean(opts.workingTreeMode || (!opts.prNumber && opts.baseRef && opts.headRef))
+      );
       setLiveWatchResolvedDelta(0);
+      setRepoUpdateNotice(null);
       liveWatchBaselineFindingsRef.current = null;
       if (trimmedRepo) {
         syncRepoPath(trimmedRepo);
         setRecentRepos((prev) => saveRecentRepo(trimmedRepo, prev));
       }
+      const pendingRepoName = trimmedRepo ? extractRepoBasename(trimmedRepo) : 'Repository';
+      const pendingTargetLabel = opts.prNumber
+        ? `PR #${opts.prNumber}`
+        : opts.workingTreeMode
+          ? opts.workingTreeMode === 'staged'
+            ? 'Working Tree (Staged)'
+            : opts.workingTreeMode === 'unstaged'
+              ? 'Working Tree (Unstaged)'
+              : 'Working Tree (Tất cả chưa commit)'
+          : opts.headRef && opts.baseRef
+            ? `${opts.headRef} → ${opts.baseRef}`
+            : 'Pull Request';
+      setPendingScanMeta({
+        repoName: pendingRepoName,
+        targetLabel: pendingTargetLabel,
+        provider: opts.provider
+      });
       setScanProgress({
         runId: 'pending',
         stage: 'fetching-pr',
@@ -1711,6 +2013,7 @@ export const App: React.FC = () => {
       } catch (err) {
         if (startSeq !== runSessionSeqRef.current) return;
         setScanProgress(null);
+        setPendingScanMeta(null);
         notify(
           'error',
           'Không thể bắt đầu Review',
@@ -1806,8 +2109,7 @@ export const App: React.FC = () => {
 
       syncRepoPath(normalizedRepo);
       setRecentRepos((current) => saveRecentRepo(normalizedRepo, current));
-      const repoLabel =
-        normalizedRepo.replace(/\/+$/, '').split('/').pop() || normalizedRepo;
+      const repoLabel = extractRepoBasename(normalizedRepo);
       notify('info', `Mở từ CLI: ${repoLabel}`);
 
       await handleStartPrReview({
@@ -1850,15 +2152,26 @@ export const App: React.FC = () => {
     })();
   }, [engineConnected, checkPendingLaunchTarget, attachToRun]);
 
-  // Check for new CLI LaunchTarget whenever window regains focus (e.g. `prism .` while app is already open)
+  // Check for new CLI LaunchTarget & refresh Launchpad git state whenever window regains focus
   useEffect(() => {
     if (!engineConnected) return;
     const onFocus = () => {
       void checkPendingLaunchTarget();
+      const loadedRepo = repoInfoPathRef.current;
+      const now = Date.now();
+      if (
+        !activeRunRef.current &&
+        loadedRepo &&
+        now - lastSilentRepoRefreshAtRef.current > 3000
+      ) {
+        lastSilentRepoRefreshAtRef.current = now;
+        const shouldRefreshRemotePrs = now - lastFullRepoRefreshAtRef.current > 60_000;
+        void refreshRepoInfoSilent(loadedRepo, { localOnly: !shouldRefreshRemotePrs });
+      }
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [engineConnected, checkPendingLaunchTarget]);
+  }, [engineConnected, checkPendingLaunchTarget, refreshRepoInfoSilent]);
 
   const handleRescanRun = useCallback(async () => {
     if (!activeRun || rescanning) return;
@@ -1868,9 +2181,17 @@ export const App: React.FC = () => {
     streamUnsubRef.current?.();
     streamUnsubRef.current = null;
     setRescanning(true);
+    setRepoUpdateNotice(null);
+    setLiveWatchResolvedDelta(0);
+    liveWatchBaselineFindingsRef.current = null;
     setViewPartialPaused(false);
     setDismissedRunningOverlay(false);
     setActiveRun(null);
+    setPendingScanMeta({
+      repoName: prevRun.repoName,
+      targetLabel: `${prevRun.pr.number ? `#${prevRun.pr.number} ` : ''}${prevRun.pr.title}`,
+      provider
+    });
     setScanProgress({
       runId: 'pending',
       stage: 'fetching-pr',
@@ -1899,6 +2220,7 @@ export const App: React.FC = () => {
       if (startSeq !== runSessionSeqRef.current) return;
       setActiveRun(prevRun);
       setScanProgress(null);
+      setPendingScanMeta(null);
       notify(
         'error',
         'Không thể quét lại PR',
@@ -1921,10 +2243,25 @@ export const App: React.FC = () => {
       setViewPartialPaused(false);
       setDismissedRunningOverlay(false);
       setActiveRun(null);
+      const totalCp = run.checkpoints.length;
+      const doneCp = run.checkpoints.filter((c) => c.status === 'completed').length;
+      const resumeBaselinePercent =
+        totalCp > 0 ? Math.min(95, Math.round(55 + (doneCp / totalCp) * 35)) : 65;
+      setPendingScanMeta({
+        repoName: run.repoName,
+        targetLabel: `${run.pr.number ? `#${run.pr.number} ` : ''}${run.pr.title}`,
+        provider: run.provider,
+        isResume: true,
+        baselinePercent: resumeBaselinePercent,
+        completedBatches: totalCp > 0 ? doneCp : undefined,
+        totalBatches: totalCp > 0 ? totalCp : undefined
+      });
       setScanProgress({
         runId: run.id,
         stage: 'running-ai-batches',
-        percent: 65,
+        percent: resumeBaselinePercent,
+        completedBatches: totalCp > 0 ? doneCp : undefined,
+        totalBatches: totalCp > 0 ? totalCp : undefined,
         message: 'Đang tiếp tục các batch AI từ Checkpoint...',
         timestamp: new Date().toISOString()
       });
@@ -1948,6 +2285,7 @@ export const App: React.FC = () => {
         if (startSeq !== runSessionSeqRef.current) return;
         setActiveRun(prevRun);
         setScanProgress(null);
+        setPendingScanMeta(null);
         notify(
           'error',
           'Không thể tiếp tục từ Checkpoint',
@@ -2008,6 +2346,7 @@ export const App: React.FC = () => {
     pendingGuideModalRef.current = null;
     setActiveRun(null);
     setScanProgress(null);
+    setPendingScanMeta(null);
     setDismissedRunningOverlay(false);
     setWorkspacePage('review');
     setCrossExamOpen(false);
@@ -2024,6 +2363,7 @@ export const App: React.FC = () => {
     setLiveWatchActive(false);
     setLiveWatchRefreshing(false);
     setLiveWatchResolvedDelta(0);
+    setRepoUpdateNotice(null);
     liveWatchBaselineFindingsRef.current = null;
     setAppliedPatches({});
     try {
@@ -2036,14 +2376,17 @@ export const App: React.FC = () => {
 
   const handleEnterLiveReview = useCallback(async () => {
     const targetId = activeRun?.id || scanProgress?.runId;
+    const sessionSeq = runSessionSeqRef.current;
     if (targetId && targetId !== 'pending') {
       try {
         const latest = await apiClient.getRun(targetId);
+        if (sessionSeq !== runSessionSeqRef.current) return;
         setActiveRun(latest);
         if (!selectedUnitId || !latest.units.some((u) => u.id === selectedUnitId)) {
           initializeRunCockpit(latest);
         }
       } catch {
+        if (sessionSeq !== runSessionSeqRef.current) return;
         if (activeRun && !selectedUnitId) {
           initializeRunCockpit(activeRun);
         }
@@ -2051,6 +2394,7 @@ export const App: React.FC = () => {
     } else if (activeRun && !selectedUnitId) {
       initializeRunCockpit(activeRun);
     }
+    if (sessionSeq !== runSessionSeqRef.current) return;
     setDismissedRunningOverlay(true);
     notify(
       'info',
@@ -2060,6 +2404,7 @@ export const App: React.FC = () => {
   }, [activeRun, scanProgress, selectedUnitId, initializeRunCockpit, notify]);
 
   const handleGoHome = useCallback(() => {
+    flushPendingRunState();
     runSessionSeqRef.current += 1;
     streamUnsubRef.current?.();
     streamUnsubRef.current = null;
@@ -2072,6 +2417,7 @@ export const App: React.FC = () => {
     pendingGuideModalRef.current = null;
     setActiveRun(null);
     setScanProgress(null);
+    setPendingScanMeta(null);
     setDismissedRunningOverlay(false);
     setWorkspacePage('review');
     setCrossExamOpen(false);
@@ -2093,6 +2439,7 @@ export const App: React.FC = () => {
     setLiveWatchActive(false);
     setLiveWatchRefreshing(false);
     setLiveWatchResolvedDelta(0);
+    setRepoUpdateNotice(null);
     liveWatchBaselineFindingsRef.current = null;
     setAppliedPatches({});
     try {
@@ -2101,12 +2448,17 @@ export const App: React.FC = () => {
       // ignore
     }
     void refreshRuns();
-  }, [refreshRuns]);
+  }, [flushPendingRunState, refreshRuns]);
 
   // Derived cockpit values (excluding shadow findings from enforce/triage KPIs)
   const nonShadowFindings = useMemo(
     () => (activeRun ? activeRun.findings.filter((f) => !f.shadow) : []),
     [activeRun]
+  );
+
+  const changedFilesSincePrevSet = useMemo(
+    () => new Set(activeRun?.changedFilesSincePrevRun ?? []),
+    [activeRun?.changedFilesSincePrevRun]
   );
 
   const totalTabCounts = useMemo(
@@ -2119,31 +2471,6 @@ export const App: React.FC = () => {
     [nonShadowFindings]
   );
 
-  const { acceptedCount, resolvedFindingsCount, pendingAstCritHighCount } = useMemo(() => {
-    if (!activeRun) {
-      return { acceptedCount: 0, resolvedFindingsCount: 0, pendingAstCritHighCount: 0 };
-    }
-    let accepted = 0;
-    let resolved = 0;
-    let astCritHigh = 0;
-    for (const f of nonShadowFindings) {
-      if (f.decision === 'accepted') accepted++;
-      if (f.decision !== 'pending') resolved++;
-      if (
-        f.decision === 'pending' &&
-        f.source === 'ast-100' &&
-        (f.severity === 'critical' || f.severity === 'high')
-      ) {
-        astCritHigh++;
-      }
-    }
-    return {
-      acceptedCount: accepted,
-      resolvedFindingsCount: resolved,
-      pendingAstCritHighCount: astCritHigh
-    };
-  }, [activeRun, nonShadowFindings]);
-
   const reviewableUnits = useMemo(
     () =>
       activeRun
@@ -2151,6 +2478,104 @@ export const App: React.FC = () => {
         : [],
     [activeRun]
   );
+
+  // Unit IDs currently visible after reviewable / search / hideReviewed / delta filters (for exact bulk triage scoping)
+  const bulkVisibleUnitIds = useMemo(() => {
+    if (!activeRun || reviewableUnits.length === 0) return null;
+    const q = sidebarSearch.trim().toLowerCase();
+    const ids = new Set<string>();
+    for (const u of reviewableUnits) {
+      if (hideReviewed && reviewedUnitIds.has(u.id)) continue;
+      if (
+        onlyChangedSincePrevRun &&
+        changedFilesSincePrevSet.size > 0 &&
+        !u.files.some((f) => changedFilesSincePrevSet.has(f.path))
+      ) {
+        continue;
+      }
+      if (
+        q &&
+        !(
+          u.name.toLowerCase().includes(q) ||
+          u.featureCluster.toLowerCase().includes(q) ||
+          u.files.some((f) => f.path.toLowerCase().includes(q))
+        )
+      ) {
+        continue;
+      }
+      ids.add(u.id);
+    }
+    return ids;
+  }, [
+    activeRun,
+    reviewableUnits,
+    sidebarSearch,
+    hideReviewed,
+    reviewedUnitIds,
+    onlyChangedSincePrevRun,
+    changedFilesSincePrevSet
+  ]);
+
+  const {
+    acceptedCount,
+    resolvedFindingsCount,
+    pendingAstCritHighCount,
+    activeTabBulkPendingCount
+  } = useMemo(() => {
+    if (!activeRun) {
+      return {
+        acceptedCount: 0,
+        resolvedFindingsCount: 0,
+        pendingAstCritHighCount: 0,
+        activeTabBulkPendingCount: 0
+      };
+    }
+    let accepted = 0;
+    let resolved = 0;
+    let astCritHigh = 0;
+    let tabBulkPending = 0;
+    for (const f of nonShadowFindings) {
+      if (f.decision === 'accepted') accepted++;
+      if (f.decision !== 'pending') resolved++;
+      if (f.decision !== 'pending') continue;
+      const matchesPrevDelta =
+        !onlyChangedSincePrevRun ||
+        changedFilesSincePrevSet.size === 0 ||
+        changedFilesSincePrevSet.has(f.filePath);
+      const isAstHardRule =
+        classifyFindingTab(f) === 'ast' || (f.source === 'ast-100' && f.category === 'security');
+      if (
+        isAstHardRule &&
+        (f.severity === 'critical' || f.severity === 'high') &&
+        matchesPrevDelta
+      ) {
+        astCritHigh++;
+      }
+      if (
+        activeTab !== 'all' &&
+        matchesFilterTab(f, activeTab) &&
+        matchesSeverityFilter(f, onlyHighSeverity) &&
+        matchesPrevDelta &&
+        (!bulkVisibleUnitIds || bulkVisibleUnitIds.has(f.unitId))
+      ) {
+        tabBulkPending++;
+      }
+    }
+    return {
+      acceptedCount: accepted,
+      resolvedFindingsCount: resolved,
+      pendingAstCritHighCount: astCritHigh,
+      activeTabBulkPendingCount: tabBulkPending
+    };
+  }, [
+    activeRun,
+    nonShadowFindings,
+    activeTab,
+    onlyHighSeverity,
+    onlyChangedSincePrevRun,
+    changedFilesSincePrevSet,
+    bulkVisibleUnitIds
+  ]);
 
   const reviewedCount = useMemo(() => {
     if (reviewableUnits.length === 0) return 0;
@@ -2160,11 +2585,6 @@ export const App: React.FC = () => {
     }
     return count;
   }, [reviewableUnits, reviewedUnitIds]);
-
-  const changedFilesSincePrevSet = useMemo(
-    () => new Set(activeRun?.changedFilesSincePrevRun ?? []),
-    [activeRun?.changedFilesSincePrevRun]
-  );
 
   const selectedUnit = useMemo(
     () => activeRun?.units.find((u) => u.id === selectedUnitId) ?? null,
@@ -2197,6 +2617,7 @@ export const App: React.FC = () => {
     if (!activeRun) return [];
     const findingsMap = new Map<string, number>();
     for (const f of activeRun.findings) {
+      if (f.shadow) continue;
       if (!matchesFilterTab(f, activeTab)) continue;
       if (!matchesSeverityFilter(f, onlyHighSeverity)) continue;
       if (
@@ -2230,17 +2651,7 @@ export const App: React.FC = () => {
           u.files.some((f) => f.path.toLowerCase().includes(q))
         );
       })
-      .sort((a, b) => {
-        const aCount = findingsMap.get(a.id) ?? 0;
-        const bCount = findingsMap.get(b.id) ?? 0;
-        const aHas = aCount > 0 ? 1 : 0;
-        const bHas = bCount > 0 ? 1 : 0;
-        if (bHas !== aHas) return bHas - aHas;
-        const diff = RISK_META[a.riskTier].order - RISK_META[b.riskTier].order;
-        if (diff !== 0) return diff;
-        if (bCount !== aCount) return bCount - aCount;
-        return b.riskScore - a.riskScore;
-      });
+      .sort((a, b) => compareUnitsByRisk(a, b, findingsMap));
 
     if (groupMode === 'chapters') {
       const buckets = new Map<ReadingChapterId, AngularUnit[]>();
@@ -2291,12 +2702,13 @@ export const App: React.FC = () => {
     groupMode
   ]);
 
-  // Deterministic sorted findings for active file
+  // Deterministic sorted findings for active file (excludes shadow findings from auto-focus & n/p/a/d hotkeys)
   const activeFileFindings = useMemo(() => {
     if (!activeRun || !selectedUnitId || !effectiveFilePath) return [];
     return activeRun.findings
       .filter(
         (f) =>
+          !f.shadow &&
           f.unitId === selectedUnitId &&
           f.filePath === effectiveFilePath &&
           matchesFilterTab(f, activeTab) &&
@@ -2306,12 +2718,20 @@ export const App: React.FC = () => {
   }, [activeRun, selectedUnitId, effectiveFilePath, activeTab, onlyHighSeverity]);
   activeFileFindingsRef.current = activeFileFindings;
 
-  // Auto-fallback to first visible unit ONLY when no unit is selected or the selected unit
-  // no longer exists in activeRun.units (preserves Noise Drawer clicks & explicit jumps!).
+  // Auto-fallback to first visible unit when selected unit is missing or filtered out
+  // (while preserving explicit Noise Drawer selections!).
   useEffect(() => {
     if (!activeRun) return;
-    if (selectedUnitId && activeRun.units.some((u) => u.id === selectedUnitId)) {
-      return;
+    if (selectedUnitId) {
+      const currentUnit = activeRun.units.find((u) => u.id === selectedUnitId);
+      if (currentUnit) {
+        const isNoiseUnit =
+          currentUnit.riskTier === 'noise' || currentUnit.files.every((f) => f.isNoise);
+        const isVisible = visibleOrderedUnits.some((u) => u.id === selectedUnitId);
+        if (isVisible || isNoiseUnit || visibleOrderedUnits.length === 0) {
+          return;
+        }
+      }
     }
     if (visibleOrderedUnits.length === 0) {
       if (selectedUnitId !== null) {
@@ -2445,10 +2865,12 @@ export const App: React.FC = () => {
   const handleStepUnit = useCallback(
     (direction: 1 | -1) => {
       if (visibleOrderedUnits.length === 0) return;
-      const nextIdx = Math.max(
-        0,
-        Math.min(visibleOrderedUnits.length - 1, selectedUnitIndex + direction)
-      );
+      const nextIdx =
+        selectedUnitIndex === -1
+          ? direction === 1
+            ? 0
+            : visibleOrderedUnits.length - 1
+          : Math.max(0, Math.min(visibleOrderedUnits.length - 1, selectedUnitIndex + direction));
       const target = visibleOrderedUnits[nextIdx];
       if (target && target.id !== selectedUnitId) {
         handleSelectUnit(target.id);
@@ -2546,6 +2968,7 @@ export const App: React.FC = () => {
           const matches = activeRun.findings
             .filter(
               (f) =>
+                !f.shadow &&
                 f.unitId === selectedUnit.id &&
                 f.filePath === file.path &&
                 matchesFilterTab(f, activeTab) &&
@@ -2582,6 +3005,7 @@ export const App: React.FC = () => {
           for (const candidateUnit of orderedCandidates) {
             const unitMatches = activeRun.findings.filter(
               (f) =>
+                !f.shadow &&
                 f.unitId === candidateUnit.id &&
                 (!activeChangedSet || activeChangedSet.has(f.filePath)) &&
                 matchesFilterTab(f, activeTab) &&
@@ -2600,6 +3024,7 @@ export const App: React.FC = () => {
             const fileMatches = activeRun.findings
               .filter(
                 (f) =>
+                  !f.shadow &&
                   f.unitId === candidateUnit.id &&
                   f.filePath === smartFile &&
                   matchesFilterTab(f, activeTab) &&
@@ -2680,9 +3105,18 @@ export const App: React.FC = () => {
       const existing = currentRun.findings.find((f) => f.id === findingId);
       const prevDecision = existing?.decision;
 
-      // Increment per-finding mutation sequence so out-of-order HTTP responses cannot overwrite newer state
+      // Increment per-finding & run-wide monotonic mutation counters so out-of-order HTTP responses
+      // never overwrite newer triage decisions or desync healthScore/summary across concurrent edits.
       const seq = (findingMutationSeqRef.current.get(findingId) ?? 0) + 1;
       findingMutationSeqRef.current.set(findingId, seq);
+      const mutationEpoch = ++runMutationEpochRef.current;
+
+      if (patch.decision === 'false-positive') {
+        lastFpMetaRef.current.set(findingId, {
+          scope: patch.suppressionScope ?? 'repo',
+          reason: patch.falsePositiveReason
+        });
+      }
 
       // Auto-advance focus to next pending finding when triaging a finding out of 'pending'
       if (patch.decision && patch.decision !== 'pending') {
@@ -2722,7 +3156,25 @@ export const App: React.FC = () => {
         };
       });
 
-      // 5-second Undo toast for single-card Accept / Dismiss triage (reads live activeRunRef!)
+      const buildUndoPatch = (
+        targetDecision: FindingDecision
+      ): {
+        decision: FindingDecision;
+        suppressionScope?: SuppressionScope;
+        falsePositiveReason?: string;
+      } => {
+        if (targetDecision === 'false-positive') {
+          const savedMeta = lastFpMetaRef.current.get(findingId);
+          return {
+            decision: 'false-positive',
+            suppressionScope: savedMeta?.scope ?? 'repo',
+            ...(savedMeta?.reason ? { falsePositiveReason: savedMeta.reason } : {})
+          };
+        }
+        return { decision: targetDecision };
+      };
+
+      // 5-second Undo toast for single-card Accept / Dismiss triage (preserves scope: "repo" on FP rollback!)
       if (
         !options?.silentUndo &&
         prevDecision &&
@@ -2742,7 +3194,7 @@ export const App: React.FC = () => {
                 if (activeRunRef.current?.id !== runId) return;
                 void handleUpdateFindingRef.current(
                   findingId,
-                  { decision: prevDecision },
+                  buildUndoPatch(prevDecision),
                   { silentUndo: true }
                 );
               }
@@ -2760,6 +3212,7 @@ export const App: React.FC = () => {
             const rawUpdated = await apiClient.updateFinding(runId, findingId, patch);
             const { summary: returnedSummary, ...updatedFinding } = rawUpdated;
             apiClient.invalidateRunCaches(runId);
+            setWalkthroughBundle(null);
 
             // Out-of-order guard: ignore stale response if user already triggered a newer mutation
             if (findingMutationSeqRef.current.get(findingId) !== seq) return;
@@ -2772,19 +3225,37 @@ export const App: React.FC = () => {
               const revCount = prev.units.filter(
                 (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
               ).length;
+              const summaryIsFresh = runMutationEpochRef.current === mutationEpoch;
               return {
                 ...prev,
                 summary:
-                  returnedSummary ??
-                  recomputeRunSummaryLocal(prev.summary, nextFindings, revCount),
+                  summaryIsFresh && returnedSummary
+                    ? returnedSummary
+                    : recomputeRunSummaryLocal(prev.summary, nextFindings, revCount),
                 findings: nextFindings
               };
             });
-            if (patch.decision === 'false-positive') {
+            if (patch.decision === 'false-positive' && !options?.silentUndo) {
               notify(
                 'info',
                 'Đã ghi nhận Báo sai (False Positive)',
-                'PrismReview sẽ lọc bỏ mẫu tương tự trong các lần quét sau.'
+                'PrismReview sẽ lọc bỏ mẫu tương tự trong các lần quét sau.',
+                prevDecision && prevDecision !== 'false-positive'
+                  ? {
+                      durationMs: 6000,
+                      action: {
+                        label: 'Hoàn tác',
+                        onClick: () => {
+                          if (activeRunRef.current?.id !== runId) return;
+                          void handleUpdateFindingRef.current(
+                            findingId,
+                            buildUndoPatch(prevDecision),
+                            { silentUndo: true }
+                          );
+                        }
+                      }
+                    }
+                  : undefined
               );
             }
           } catch (err) {
@@ -2825,8 +3296,10 @@ export const App: React.FC = () => {
       if (!activeRun) return;
       const runId = activeRun.id;
       try {
+        const mutationEpoch = ++runMutationEpochRef.current;
         const res = await apiClient.createManualFinding(runId, req);
         apiClient.invalidateRunCaches(runId);
+        setWalkthroughBundle(null);
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
           const targetUnit = prev.units.find((u) => u.id === req.unitId);
@@ -2849,15 +3322,24 @@ export const App: React.FC = () => {
                   : c
               )
             : prev.clusters;
+          const nextFindings = [...prev.findings, res.finding];
+          const revCount = nextUnits.filter(
+            (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+          ).length;
           return {
             ...prev,
-            summary: res.summary,
+            summary:
+              runMutationEpochRef.current === mutationEpoch
+                ? res.summary
+                : recomputeRunSummaryLocal(prev.summary, nextFindings, revCount),
             units: nextUnits,
             clusters: nextClusters,
-            findings: [...prev.findings, res.finding]
+            findings: nextFindings
           };
         });
-        setFocusedFindingId(res.finding.id);
+        if (activeRunIdRef.current === runId) {
+          setFocusedFindingId(res.finding.id);
+        }
         notify('success', 'Đã thêm nhận xét thủ công (Đã chốt)', `${req.filePath}:${req.line}`);
       } catch (err) {
         notify(
@@ -2877,8 +3359,10 @@ export const App: React.FC = () => {
       const runId = activeRun.id;
       const target = activeRun.findings.find((f) => f.id === findingId);
       try {
+        const mutationEpoch = ++runMutationEpochRef.current;
         const res = await apiClient.deleteManualFinding(runId, findingId);
         apiClient.invalidateRunCaches(runId);
+        setWalkthroughBundle(null);
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
           const targetUnit = target ? prev.units.find((u) => u.id === target.unitId) : undefined;
@@ -2903,12 +3387,19 @@ export const App: React.FC = () => {
                   : c
               )
             : prev.clusters;
+          const nextFindings = prev.findings.filter((f) => f.id !== findingId);
+          const revCount = nextUnits.filter(
+            (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+          ).length;
           return {
             ...prev,
-            summary: res.summary,
+            summary:
+              runMutationEpochRef.current === mutationEpoch
+                ? res.summary
+                : recomputeRunSummaryLocal(prev.summary, nextFindings, revCount),
             units: nextUnits,
             clusters: nextClusters,
-            findings: prev.findings.filter((f) => f.id !== findingId)
+            findings: nextFindings
           };
         });
         notify('info', 'Đã xóa nhận xét thủ công');
@@ -2930,10 +3421,12 @@ export const App: React.FC = () => {
       chosenProvider: 'claude-cli' | 'codex-cli' | 'both',
       customFocus?: string
     ) => {
-      if (!activeRun || aiReviewingUnitId) return;
+      if (!activeRun || aiReviewingTarget) return;
       const runId = activeRun.id;
       const targetUnit = activeRun.units.find((u) => u.id === unitId);
-      setAiReviewingUnitId(unitId);
+      const startEpoch = runMutationEpochRef.current;
+      const seqSnapshot = new Map(findingMutationSeqRef.current);
+      setAiReviewingTarget({ runId, unitId });
       try {
         const res = (await apiClient.reviewUnitWithAi(runId, unitId, {
           provider: chosenProvider,
@@ -2945,9 +3438,32 @@ export const App: React.FC = () => {
           failedBatches?: number;
         };
         apiClient.invalidateRunCaches(runId);
+        setWalkthroughBundle(null);
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
-          const addedCount = res.addedFindings.length;
+          const addedCount = res.addedFindings.filter((f) => !f.shadow).length;
+          const prevById = new Map(prev.findings.map((f) => [f.id, f]));
+          const resIds = new Set<string>();
+          let preservedLocalTriage = false;
+          const mergedFindings = res.findings.map((rf) => {
+            resIds.add(rf.id);
+            const prevFinding = prevById.get(rf.id);
+            if (
+              prevFinding &&
+              findingMutationSeqRef.current.get(rf.id) !== seqSnapshot.get(rf.id)
+            ) {
+              preservedLocalTriage = true;
+              return prevFinding;
+            }
+            return rf;
+          });
+          // Preserve any manual comments added while Unit AI review was in flight
+          for (const pf of prev.findings) {
+            if (!resIds.has(pf.id) && pf.source === 'human') {
+              preservedLocalTriage = true;
+              mergedFindings.push(pf);
+            }
+          }
           const nextUnits = prev.units.map((u) =>
             u.id === unitId
               ? {
@@ -2960,11 +3476,27 @@ export const App: React.FC = () => {
                 }
               : u
           );
+          const nextClusters =
+            targetUnit && addedCount > 0
+              ? prev.clusters.map((c) =>
+                  c.name === targetUnit.featureCluster
+                    ? { ...c, findingCount: c.findingCount + addedCount }
+                    : c
+                )
+              : prev.clusters;
+          const revCount = nextUnits.filter(
+            (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+          ).length;
+          const summaryIsFresh =
+            !preservedLocalTriage && runMutationEpochRef.current === startEpoch;
           return {
             ...prev,
-            summary: res.summary,
+            summary: summaryIsFresh
+              ? res.summary
+              : recomputeRunSummaryLocal(res.summary, mergedFindings, revCount),
             units: nextUnits,
-            findings: res.findings,
+            clusters: nextClusters,
+            findings: mergedFindings,
             ...(res.runAiUsage ? { aiUsage: res.runAiUsage } : {})
           };
         });
@@ -3004,8 +3536,8 @@ export const App: React.FC = () => {
           );
         } else if (res.addedFindings.length > 0) {
           const firstAdded = res.addedFindings[0];
-          // Do not hijack file/focus if user already navigated away to another unit
-          if (selectedUnitIdRef.current === unitId) {
+          // Do not hijack file/focus if user already switched run or navigated away to another unit
+          if (activeRunIdRef.current === runId && selectedUnitIdRef.current === unitId) {
             setSelectedFilePath(firstAdded.filePath);
             setFocusedFindingId(firstAdded.id);
           }
@@ -3028,10 +3560,10 @@ export const App: React.FC = () => {
           err instanceof Error ? err.message : undefined
         );
       } finally {
-        setAiReviewingUnitId(null);
+        setAiReviewingTarget(null);
       }
     },
-    [activeRun, aiReviewingUnitId, notify, refreshAiBudgetStatus]
+    [activeRun, aiReviewingTarget, notify, refreshAiBudgetStatus]
   );
 
   // Unified Single-Request Bulk Triage with Seq Guard + 6-Second Safe Undo Toast
@@ -3054,13 +3586,14 @@ export const App: React.FC = () => {
       }));
       const targetIds = new Set(targets.map((t) => t.id));
 
-      // Bump findingMutationSeqRef for every mutated findingId so in-flight single PATCHes cannot overwrite batch
+      // Bump findingMutationSeqRef & runMutationEpochRef so in-flight single PATCHes cannot overwrite batch
       const batchSeqById = new Map<string, number>();
       for (const id of targetIds) {
         const nextSeq = (findingMutationSeqRef.current.get(id) ?? 0) + 1;
         findingMutationSeqRef.current.set(id, nextSeq);
         batchSeqById.set(id, nextSeq);
       }
+      const mutationEpoch = ++runMutationEpochRef.current;
 
       setBatchBusy(true);
       setActiveRun((prev) => {
@@ -3095,19 +3628,29 @@ export const App: React.FC = () => {
       try {
         const res = await apiClient.batchUpdateFindings(runId, updates);
         apiClient.invalidateRunCaches(runId);
+        setWalkthroughBundle(null);
         const updatedMap = new Map(res.updated.map((u) => [u.id, u]));
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
+          let skippedAny = false;
+          const nextFindings = prev.findings.map((f) => {
+            const expectedSeq = batchSeqById.get(f.id);
+            if (expectedSeq !== undefined && findingMutationSeqRef.current.get(f.id) !== expectedSeq) {
+              skippedAny = true;
+              return f;
+            }
+            return updatedMap.get(f.id) ?? f;
+          });
+          const revCount = prev.units.filter(
+            (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+          ).length;
           return {
             ...prev,
-            summary: res.summary,
-            findings: prev.findings.map((f) => {
-              const expectedSeq = batchSeqById.get(f.id);
-              if (expectedSeq !== undefined && findingMutationSeqRef.current.get(f.id) !== expectedSeq) {
-                return f;
-              }
-              return updatedMap.get(f.id) ?? f;
-            })
+            summary:
+              skippedAny || runMutationEpochRef.current !== mutationEpoch
+                ? recomputeRunSummaryLocal(res.summary, nextFindings, revCount)
+                : res.summary,
+            findings: nextFindings
           };
         });
 
@@ -3118,24 +3661,41 @@ export const App: React.FC = () => {
             onClick: () => {
               if (activeRunRef.current?.id !== runId) return;
               void (async () => {
-                // Bump seq for every reverted findingId as well
+                // Bump seq & run epoch for every reverted findingId as well
+                const undoSeqById = new Map<string, number>();
                 for (const item of undoSnapshot) {
-                  findingMutationSeqRef.current.set(
-                    item.findingId,
-                    (findingMutationSeqRef.current.get(item.findingId) ?? 0) + 1
-                  );
+                  const nextSeq = (findingMutationSeqRef.current.get(item.findingId) ?? 0) + 1;
+                  findingMutationSeqRef.current.set(item.findingId, nextSeq);
+                  undoSeqById.set(item.findingId, nextSeq);
                 }
+                const undoEpoch = ++runMutationEpochRef.current;
                 setBatchBusy(true);
                 try {
                   const undoRes = await apiClient.batchUpdateFindings(runId, undoSnapshot);
                   apiClient.invalidateRunCaches(runId);
+                  setWalkthroughBundle(null);
                   const revertedMap = new Map(undoRes.updated.map((u) => [u.id, u]));
                   setActiveRun((prev) => {
                     if (!prev || prev.id !== runId) return prev;
+                    let skippedUndo = false;
+                    const nextFindings = prev.findings.map((f) => {
+                      const exp = undoSeqById.get(f.id);
+                      if (exp !== undefined && findingMutationSeqRef.current.get(f.id) !== exp) {
+                        skippedUndo = true;
+                        return f;
+                      }
+                      return revertedMap.get(f.id) ?? f;
+                    });
+                    const revCount = prev.units.filter(
+                      (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+                    ).length;
                     return {
                       ...prev,
-                      summary: undoRes.summary,
-                      findings: prev.findings.map((f) => revertedMap.get(f.id) ?? f)
+                      summary:
+                        skippedUndo || runMutationEpochRef.current !== undoEpoch
+                          ? recomputeRunSummaryLocal(undoRes.summary, nextFindings, revCount)
+                          : undoRes.summary,
+                      findings: nextFindings
                     };
                   });
                   notify('info', `Đã hoàn tác ${undoSnapshot.length} nhận xét`);
@@ -3190,7 +3750,7 @@ export const App: React.FC = () => {
       (f) =>
         !f.shadow &&
         f.decision === 'pending' &&
-        f.source === 'ast-100' &&
+        (classifyFindingTab(f) === 'ast' || (f.source === 'ast-100' && f.category === 'security')) &&
         (f.severity === 'critical' || f.severity === 'high') &&
         (!onlyChangedSincePrevRun ||
           changedFilesSincePrevSet.size === 0 ||
@@ -3210,7 +3770,7 @@ export const App: React.FC = () => {
 
   const handleAcceptTabPending = useCallback(
     (tab: ReviewFilterTab) => {
-      if (!activeRun) return;
+      if (!activeRun || tab === 'all') return;
       const targets = activeRun.findings.filter(
         (f) =>
           !f.shadow &&
@@ -3219,7 +3779,8 @@ export const App: React.FC = () => {
           matchesSeverityFilter(f, onlyHighSeverity) &&
           (!onlyChangedSincePrevRun ||
             changedFilesSincePrevSet.size === 0 ||
-            changedFilesSincePrevSet.has(f.filePath))
+            changedFilesSincePrevSet.has(f.filePath)) &&
+          (!bulkVisibleUnitIds || bulkVisibleUnitIds.has(f.unitId))
       );
       if (targets.length === 0) return;
       void runBatchDecision(
@@ -3234,6 +3795,7 @@ export const App: React.FC = () => {
       onlyHighSeverity,
       onlyChangedSincePrevRun,
       changedFilesSincePrevSet,
+      bulkVisibleUnitIds,
       runBatchDecision
     ]
   );
@@ -3329,10 +3891,10 @@ export const App: React.FC = () => {
   );
 
   const handleJumpToDiffLine = useCallback(
-    (unitId: string, filePath: string, line: number, _side?: 'LEFT' | 'RIGHT') => {
+    (unitId: string, filePath: string, line: number, side?: 'LEFT' | 'RIGHT') => {
       handleNavigateToUnit(unitId, filePath);
       setFocusMode(false);
-      setHighlightLineRequest({ filePath, line: Math.max(1, line), seq: Date.now() });
+      setHighlightLineRequest({ filePath, line: Math.max(1, line), side, seq: Date.now() });
     },
     [handleNavigateToUnit]
   );
@@ -3704,17 +4266,19 @@ export const App: React.FC = () => {
   );
 
   const handleAddAutopilotRepo = useCallback(
-    async (targetPath: string) => {
+    async (targetPath: string): Promise<boolean> => {
       try {
         const status = await apiClient.addAutopilotRepo(targetPath);
         setAutopilotStatus(status);
         notify('success', 'Đã thêm repository vào danh sách theo dõi Autopilot', targetPath);
+        return true;
       } catch (err) {
         notify(
           'error',
           'Không thể thêm repository vào Autopilot',
           err instanceof Error ? err.message : undefined
         );
+        return false;
       }
     },
     [notify]
@@ -3875,11 +4439,11 @@ export const App: React.FC = () => {
   );
 
   const fetchPrWalkthrough = useCallback(
-    async (runId: string) => {
+    async (runId: string, forceRefresh = false) => {
       setWalkthroughLoading(true);
       setWalkthroughError(null);
       try {
-        const res = await apiClient.getPrWalkthrough(runId);
+        const res = await apiClient.getPrWalkthrough(runId, forceRefresh);
         if (activeRunIdRef.current === runId) {
           setWalkthroughBundle(res.walkthrough);
           setWalkthroughSlopRadar(res.slopRadar);
@@ -3925,7 +4489,7 @@ export const App: React.FC = () => {
   const handleRefreshWalkthrough = useCallback(() => {
     const currentRun = activeRunRef.current;
     if (!currentRun) return;
-    void fetchPrWalkthrough(currentRun.id);
+    void fetchPrWalkthrough(currentRun.id, true);
   }, [fetchPrWalkthrough]);
 
   const handleOpenGuideHub = useCallback((tab: GuideHubTab = 'quickstart') => {
@@ -4025,18 +4589,17 @@ export const App: React.FC = () => {
     }
     const extCount = extFiles.size;
 
-    const circularFindingsCount = activeRun.findings.filter(
-      (f) =>
-        f.ruleId === 'hygiene-circular-dependency' &&
-        !f.shadow &&
-        f.decision !== 'dismissed' &&
-        f.decision !== 'false-positive'
+    const allCircularFindings = activeRun.findings.filter(
+      (f) => f.ruleId === 'hygiene-circular-dependency' && !f.shadow
+    );
+    const circularFindingsCount = allCircularFindings.filter(
+      (f) => f.decision !== 'dismissed' && f.decision !== 'false-positive'
     ).length;
     const graphStats = activeRun.architectureGraph?.stats as
       | { circularCycleCount?: number; circularEdgeCount: number }
       | undefined;
     const graphCirc = graphStats?.circularCycleCount ?? graphStats?.circularEdgeCount ?? 0;
-    const circCount = circularFindingsCount > 0 ? circularFindingsCount : graphCirc;
+    const circCount = allCircularFindings.length > 0 ? circularFindingsCount : graphCirc;
 
     return {
       externalBlastCount: extCount,
@@ -4079,17 +4642,28 @@ export const App: React.FC = () => {
       const runId = activeRun.id;
       setApplyingFindingId(finding.id);
       try {
+        const mutationEpoch = ++runMutationEpochRef.current;
         const res = await apiClient.applyLocalFix(runId, finding.id, { markAccepted: true });
-        setAppliedPatches((prev) => ({ ...prev, [finding.id]: res.patch }));
+        setWalkthroughBundle(null);
+        if (activeRunIdRef.current === runId) {
+          setAppliedPatches((prev) => ({ ...prev, [finding.id]: res.patch }));
+        }
         if (res.finding || res.summary) {
           setActiveRun((prev) => {
             if (!prev || prev.id !== runId) return prev;
+            const nextFindings = res.finding
+              ? prev.findings.map((f) => (f.id === finding.id ? res.finding! : f))
+              : prev.findings;
+            const revCount = prev.units.filter(
+              (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+            ).length;
             return {
               ...prev,
-              summary: res.summary ?? prev.summary,
-              findings: res.finding
-                ? prev.findings.map((f) => (f.id === finding.id ? res.finding! : f))
-                : prev.findings
+              summary:
+                runMutationEpochRef.current === mutationEpoch && res.summary
+                  ? res.summary
+                  : recomputeRunSummaryLocal(prev.summary, nextFindings, revCount),
+              findings: nextFindings
             };
           });
         }
@@ -4174,10 +4748,18 @@ export const App: React.FC = () => {
   }, [activeRun, focusedFindingId, selectedUnit, effectiveFilePath, handleOpenInEditor]);
 
   const isWorkingTreeRun = Boolean(activeRun && inferWorkingTreeMode(activeRun.pr));
+  const isLocalBranchRun = Boolean(activeRun && isLocalBranchReview(activeRun.pr));
+  const isLiveWatchSupported = isWorkingTreeRun || isLocalBranchRun;
 
-  // WOW #3B: Live Watch Working Tree toggle + real-time incremental auto-refresh
+  // WOW #3B: Live Watch toggle (Working Tree + Local Branch CLI commit real-time auto-refresh)
   const handleToggleLiveWatch = useCallback(() => {
-    if (!activeRun?.repoPath || !inferWorkingTreeMode(activeRun.pr)) return;
+    if (
+      !activeRun?.repoPath ||
+      (!inferWorkingTreeMode(activeRun.pr) && !isLocalBranchReview(activeRun.pr))
+    ) {
+      return;
+    }
+    const wtMode = inferWorkingTreeMode(activeRun.pr);
     if (liveWatchActive) {
       setLiveWatchActive(false);
       setLiveWatchRefreshing(false);
@@ -4200,7 +4782,9 @@ export const App: React.FC = () => {
     notify(
       'info',
       'Live Watch đã bật',
-      'Tự động quét lại Working Tree theo thời gian thực khi bạn lưu file.',
+      wtMode
+        ? 'Tự động quét lại Working Tree theo thời gian thực khi lưu file hoặc git commit.'
+        : 'Tự động quét lại nhánh local khi bạn commit mới qua CLI.',
       { durationMs: 2800 }
     );
   }, [activeRun, liveWatchActive, notify]);
@@ -4209,9 +4793,66 @@ export const App: React.FC = () => {
     activeRun && activeRun.status === 'running' && dismissedRunningOverlay
   );
 
+  // Launchpad Live Repo Watch: automatically reflects CLI `git commit`, `git add`, `git checkout`
+  const launchpadWatchRepoPath =
+    engineConnected && !activeRun && !startingRun && !rescanning && repoInfo?.repoPath
+      ? repoInfo.repoPath
+      : null;
+
+  useEffect(() => {
+    if (!launchpadWatchRepoPath) return;
+    let unmounted = false;
+    let refreshTimer: number | null = null;
+
+    const unsub = apiClient.subscribeWorkingTreeWatch(launchpadWatchRepoPath, (ev) => {
+      if (unmounted) return;
+      if (ev.type !== 'ready' && ev.type !== 'changed') return;
+
+      setRepoInfo((prev) => {
+        if (!prev) return prev;
+        const nextBranch =
+          ev.currentBranch && ev.currentBranch !== 'HEAD' ? ev.currentBranch : prev.currentBranch;
+        return {
+          ...prev,
+          workingTree: ev.workingTree,
+          currentBranch: nextBranch
+        };
+      });
+
+      if (ev.type === 'changed' && ev.headChanged) {
+        if (refreshTimer !== null) {
+          window.clearTimeout(refreshTimer);
+        }
+        refreshTimer = window.setTimeout(() => {
+          refreshTimer = null;
+          if (!unmounted) {
+            void refreshRepoInfoSilent(launchpadWatchRepoPath, { localOnly: true });
+          }
+        }, 300);
+      }
+    });
+
+    return () => {
+      unmounted = true;
+      unsub();
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+    };
+  }, [launchpadWatchRepoPath, refreshRepoInfoSilent]);
+
+  // Active Run Unified Git Watcher:
+  // - Always-on passive detection for CLI `git commit`, `git add`, `git checkout`, and file edits
+  // - Auto-refreshes silently when Live Watch is ON for AST-only Working Tree & Local Branch runs
+  // - Lights up the 1-click TitleBar update pill when Live Watch is OFF or AI findings are protected
   const watchRepoPath =
-    liveWatchActive && isWorkingTreeRun && !backgroundScanning && activeRunStatus !== 'running'
-      ? activeRun?.repoPath || null
+    engineConnected &&
+    activeRun?.repoPath &&
+    activeRun.repoName !== 'demo-angular-enterprise' &&
+    !backgroundScanning &&
+    activeRunStatus !== 'running'
+      ? activeRun.repoPath
       : null;
 
   useEffect(() => {
@@ -4219,28 +4860,82 @@ export const App: React.FC = () => {
 
     if (liveWatchBaselineFindingsRef.current === null && activeRunRef.current) {
       liveWatchBaselineFindingsRef.current = activeRunRef.current.findings.filter(
-        (f) => f.decision === 'pending'
+        (f) => !f.shadow && f.decision === 'pending'
       ).length;
     }
 
     let unmounted = false;
+    let pendingRefresh = false;
+    let notifiedAiOverwriteRunId: string | null = null;
+    let lastChangeMeta: {
+      headChanged: boolean;
+      headSha?: string;
+      branch?: string;
+      workingTreeFiles?: number;
+    } | null = null;
+
+    const schedulePendingRefresh = () => {
+      if (unmounted || !pendingRefresh) return;
+      pendingRefresh = false;
+      if (liveWatchDebounceRef.current !== null) {
+        window.clearTimeout(liveWatchDebounceRef.current);
+      }
+      liveWatchDebounceRef.current = window.setTimeout(() => {
+        liveWatchDebounceRef.current = null;
+        void triggerSilentRefresh();
+      }, 200);
+    };
 
     const triggerSilentRefresh = async () => {
-      if (unmounted || liveWatchRefreshingRef.current || rescanningRef.current) return;
+      if (unmounted) return;
+      if (liveWatchRefreshingRef.current || rescanningRef.current) {
+        pendingRefresh = true;
+        return;
+      }
       const currentRun = activeRunRef.current;
       if (!currentRun || currentRun.repoPath !== watchRepoPath) return;
+      const mode = inferWorkingTreeMode(currentRun.pr);
+      const runIsLocalBranch = isLocalBranchReview(currentRun.pr);
+      if (!mode && !runIsLocalBranch) return;
 
+      // Never silently overwrite a Claude/Codex AI run with an ast-only refresh!
+      const isAiAnalyzedRun =
+        currentRun.provider !== 'ast-only' ||
+        currentRun.findings.some((f) => f.source === 'claude-cli' || f.source === 'codex-cli');
+      if (isAiAnalyzedRun) {
+        if (notifiedAiOverwriteRunId !== currentRun.id) {
+          notifiedAiOverwriteRunId = currentRun.id;
+          notify(
+            'info',
+            lastChangeMeta?.headChanged
+              ? 'Phát hiện commit mới qua CLI (giữ nguyên kết quả AI)'
+              : 'Live Watch phát hiện file thay đổi (giữ nguyên kết quả AI)',
+            'Phiên hiện tại đang có nhận xét AI (Claude/Codex) nên không tự ghi đè bằng AST-only. Bấm nút Cập nhật trên thanh tiêu đề khi sẵn sàng.',
+            { durationMs: 6000 }
+          );
+        }
+        return;
+      }
+
+      const changeMeta = lastChangeMeta;
       liveWatchRefreshingRef.current = true;
       setLiveWatchRefreshing(true);
 
-      const mode = inferWorkingTreeMode(currentRun.pr) ?? 'all';
       try {
-        const { runId } = await apiClient.startReview({
-          repoPath: watchRepoPath,
-          workingTreeMode: mode,
-          provider: 'ast-only',
-          smartScope: true
-        });
+        const { runId } = mode
+          ? await apiClient.startReview({
+              repoPath: watchRepoPath,
+              workingTreeMode: mode,
+              provider: 'ast-only',
+              smartScope: true
+            })
+          : await apiClient.startReview({
+              repoPath: watchRepoPath,
+              baseRef: currentRun.pr.baseRef,
+              headRef: currentRun.pr.headRef,
+              provider: 'ast-only',
+              smartScope: true
+            });
         if (unmounted) {
           liveWatchRefreshingRef.current = false;
           setLiveWatchRefreshing(false);
@@ -4257,12 +4952,17 @@ export const App: React.FC = () => {
           if (!unmounted) {
             setLiveWatchRefreshing(false);
           }
-          if (unmounted || !nextRun || nextRun.status !== 'completed') return;
+          if (unmounted) return;
+          if (!nextRun || nextRun.status !== 'completed') {
+            schedulePendingRefresh();
+            return;
+          }
 
           const prevUnitId = selectedUnitIdRef.current;
           const prevFilePath = selectedFilePathRef.current;
 
           apiClient.invalidateRunCaches(nextRun.id);
+          setRepoUpdateNotice(null);
           setActiveRun(nextRun);
           try {
             localStorage.setItem(ACTIVE_RUN_ID_KEY, nextRun.id);
@@ -4314,24 +5014,43 @@ export const App: React.FC = () => {
             liveWatchBaselineFindingsRef.current = newPendingCount;
           }
           const delta = liveWatchBaselineFindingsRef.current - newPendingCount;
-          if (delta > 0) {
+          const shortSha =
+            changeMeta?.headSha && changeMeta.headSha !== 'UNBORN'
+              ? changeMeta.headSha.slice(0, 7)
+              : '';
+
+          if (mode && changeMeta?.headChanged && nextRun.units.length === 0) {
+            setLiveWatchResolvedDelta(Math.max(0, delta));
+            notify(
+              'success',
+              `Live Watch: Đã commit${shortSha ? ` (${shortSha})` : ''} — Working Tree sạch!`,
+              'Tất cả thay đổi chưa commit đã được commit.',
+              { durationMs: 4200 }
+            );
+          } else if (delta > 0) {
             setLiveWatchResolvedDelta(delta);
             notify(
               'success',
-              `Live Watch: Đã cập nhật diff · Giảm ${delta} lỗi!`,
+              changeMeta?.headChanged && !mode
+                ? `Live Watch: Commit mới${shortSha ? ` (${shortSha})` : ''} · Giảm ${delta} lỗi!`
+                : `Live Watch: Đã cập nhật diff · Giảm ${delta} lỗi!`,
               `Còn ${newPendingCount} lỗi đang chờ xử lý trên ${nextRun.summary.logicalUnits} nhóm.`,
               { durationMs: 4200 }
             );
           } else {
             setLiveWatchResolvedDelta(0);
+            const nextVisibleCount = nextRun.findings.filter((f) => !f.shadow).length;
             notify(
               'info',
-              'Live Watch: Đã cập nhật diff',
-              `${nextRun.findings.length} vấn đề trên ${nextRun.summary.logicalUnits} nhóm.`,
-              { durationMs: 2600 }
+              changeMeta?.headChanged && !mode
+                ? `Live Watch: Đã cập nhật theo commit mới${shortSha ? ` (${shortSha})` : ''}`
+                : 'Live Watch: Đã cập nhật diff',
+              `${nextVisibleCount} vấn đề trên ${nextRun.summary.logicalUnits} nhóm.`,
+              { durationMs: 2800 }
             );
           }
           void refreshRuns();
+          schedulePendingRefresh();
         };
 
         liveWatchScanUnsubRef.current?.();
@@ -4361,23 +5080,209 @@ export const App: React.FC = () => {
         if (!unmounted) {
           setLiveWatchRefreshing(false);
         }
+        schedulePendingRefresh();
       }
     };
 
+    let lastWatchStatus: {
+      stagedFiles: number;
+      unstagedFiles: number;
+      untrackedFiles: number;
+    } | null = null;
+    let lastWatchHeadSha: string | undefined;
+    let lastWatchBranch = '';
+
     const unsubWatch = apiClient.subscribeWorkingTreeWatch(watchRepoPath, (ev) => {
-      if (unmounted || ev.type !== 'changed') return;
-      if (liveWatchDebounceRef.current !== null) {
-        window.clearTimeout(liveWatchDebounceRef.current);
+      if (unmounted) return;
+      if (ev.type === 'ready') {
+        lastWatchStatus = {
+          stagedFiles: ev.workingTree.stagedFiles,
+          unstagedFiles: ev.workingTree.unstagedFiles,
+          untrackedFiles: ev.workingTree.untrackedFiles
+        };
+        lastWatchHeadSha = ev.headSha;
+        lastWatchBranch = normalizeBranchRefName(ev.currentBranch);
+        const snap: WatchHeadSnapshot = {
+          repoPath: watchRepoPath,
+          headSha: ev.headSha,
+          currentBranch: ev.currentBranch,
+          workingTreeFiles: ev.workingTree.totalFiles,
+          timestamp: ev.timestamp
+        };
+        lastWatchSnapshotRef.current = snap;
+        // Immediately flag if an opened Working Tree, local-branch, or PR run is already behind local HEAD
+        const stale = computeStaleNoticeFromSnapshot(activeRunRef.current, snap);
+        if (stale) {
+          setRepoUpdateNotice(stale);
+        }
+        return;
       }
-      liveWatchDebounceRef.current = window.setTimeout(() => {
-        liveWatchDebounceRef.current = null;
-        void triggerSilentRefresh();
-      }, 350);
+      if (ev.type !== 'changed') return;
+
+      const prevStatus = lastWatchStatus;
+      const prevHeadSha = lastWatchHeadSha;
+      const prevBranch = lastWatchBranch;
+      lastWatchStatus = {
+        stagedFiles: ev.workingTree.stagedFiles,
+        unstagedFiles: ev.workingTree.unstagedFiles,
+        untrackedFiles: ev.workingTree.untrackedFiles
+      };
+      lastWatchHeadSha = ev.headSha;
+      lastWatchBranch = normalizeBranchRefName(ev.currentBranch);
+      lastWatchSnapshotRef.current = {
+        repoPath: watchRepoPath,
+        headSha: ev.headSha,
+        currentBranch: ev.currentBranch,
+        workingTreeFiles: ev.workingTree.totalFiles,
+        timestamp: ev.timestamp
+      };
+
+      const currentRun = activeRunRef.current;
+      if (!currentRun || currentRun.repoPath !== watchRepoPath) return;
+
+      const wtMode = inferWorkingTreeMode(currentRun.pr);
+      const runIsLocalBranch = isLocalBranchReview(currentRun.pr);
+      const isAiAnalyzedRun =
+        currentRun.provider !== 'ast-only' ||
+        currentRun.findings.some((f) => f.source === 'claude-cli' || f.source === 'codex-cli');
+
+      if (wtMode) {
+        if (wtMode === 'staged' && prevStatus) {
+          const stagedCountChanged = ev.workingTree.stagedFiles !== prevStatus.stagedFiles;
+          const unstagedDropped = ev.workingTree.unstagedFiles < prevStatus.unstagedFiles;
+          const indexTouched = ev.changedFiles.some(
+            (f) => f === '.git/index' || f === '.git/HEAD' || f.endsWith('/.git/index')
+          );
+          if (!stagedCountChanged && !unstagedDropped && !indexTouched && !ev.headChanged) {
+            return;
+          }
+        }
+
+        lastChangeMeta = {
+          headChanged: Boolean(ev.headChanged),
+          headSha: ev.headSha,
+          branch: ev.currentBranch,
+          workingTreeFiles: ev.workingTree.totalFiles
+        };
+
+        if (liveWatchActiveRef.current && !isAiAnalyzedRun) {
+          if (liveWatchDebounceRef.current !== null) {
+            window.clearTimeout(liveWatchDebounceRef.current);
+          }
+          liveWatchDebounceRef.current = window.setTimeout(() => {
+            liveWatchDebounceRef.current = null;
+            void triggerSilentRefresh();
+          }, 350);
+          return;
+        }
+
+        setRepoUpdateNotice({
+          kind: ev.headChanged ? 'committed' : 'working-tree-changed',
+          headSha: ev.headSha,
+          branch: ev.currentBranch,
+          workingTreeFiles: ev.workingTree.totalFiles,
+          detectedAt: ev.timestamp
+        });
+
+        if (liveWatchActiveRef.current && isAiAnalyzedRun) {
+          void triggerSilentRefresh();
+        }
+        return;
+      }
+
+      // Non-working-tree runs (Local Branch / Commit Range / GitHub PR) only care about HEAD / branch changes
+      if (!ev.headChanged) return;
+
+      const runHeadBranch = normalizeBranchRefName(currentRun.pr.headRef);
+      const runBaseBranch = normalizeBranchRefName(currentRun.pr.baseRef);
+      const localBranch = normalizeBranchRefName(ev.currentBranch);
+
+      if (runIsLocalBranch) {
+        const isHeadBranchUpdate =
+          runHeadBranch === 'HEAD' ||
+          currentRun.pr.source === 'local-commit-range' ||
+          (Boolean(localBranch) && Boolean(runHeadBranch) && localBranch === runHeadBranch);
+        // Only treat baseRef changes as a new commit when ALREADY on baseRef and its SHA advanced
+        // (avoids falsely alerting "Commit mới" when merely running `git checkout main`).
+        const isBaseBranchCommit =
+          Boolean(localBranch) &&
+          Boolean(runBaseBranch) &&
+          localBranch === runBaseBranch &&
+          prevBranch === runBaseBranch &&
+          Boolean(prevHeadSha) &&
+          Boolean(ev.headSha) &&
+          ev.headSha !== prevHeadSha;
+
+        if (!isHeadBranchUpdate && !isBaseBranchCommit) return;
+
+        if (
+          isHeadBranchUpdate &&
+          currentRun.headCommitSha &&
+          ev.headSha &&
+          ev.headSha === currentRun.headCommitSha
+        ) {
+          setRepoUpdateNotice(null);
+          return;
+        }
+
+        lastChangeMeta = {
+          headChanged: true,
+          headSha: ev.headSha,
+          branch: ev.currentBranch,
+          workingTreeFiles: ev.workingTree.totalFiles
+        };
+
+        if (liveWatchActiveRef.current && !isAiAnalyzedRun) {
+          if (liveWatchDebounceRef.current !== null) {
+            window.clearTimeout(liveWatchDebounceRef.current);
+          }
+          liveWatchDebounceRef.current = window.setTimeout(() => {
+            liveWatchDebounceRef.current = null;
+            void triggerSilentRefresh();
+          }, 350);
+          return;
+        }
+
+        setRepoUpdateNotice({
+          kind: 'new-commit',
+          headSha: ev.headSha,
+          branch: ev.currentBranch,
+          workingTreeFiles: ev.workingTree.totalFiles,
+          detectedAt: ev.timestamp
+        });
+
+        if (liveWatchActiveRef.current && isAiAnalyzedRun) {
+          void triggerSilentRefresh();
+        }
+        return;
+      }
+
+      if (currentRun.pr.source === 'github-pr') {
+        if (
+          ev.headSha &&
+          ev.headSha !== 'UNBORN' &&
+          ev.headSha !== currentRun.headCommitSha &&
+          Boolean(localBranch) &&
+          Boolean(runHeadBranch) &&
+          localBranch === runHeadBranch
+        ) {
+          setRepoUpdateNotice({
+            kind: 'pr-local-commit',
+            headSha: ev.headSha,
+            branch: ev.currentBranch,
+            workingTreeFiles: ev.workingTree.totalFiles,
+            detectedAt: ev.timestamp
+          });
+        }
+      }
     });
 
     return () => {
       unmounted = true;
       unsubWatch();
+      if (lastWatchSnapshotRef.current?.repoPath === watchRepoPath) {
+        lastWatchSnapshotRef.current = null;
+      }
       if (liveWatchDebounceRef.current !== null) {
         window.clearTimeout(liveWatchDebounceRef.current);
         liveWatchDebounceRef.current = null;
@@ -4389,10 +5294,26 @@ export const App: React.FC = () => {
     };
   }, [watchRepoPath, notify, refreshRuns]);
 
+  // Re-evaluate cached watch HEAD snapshot immediately when switching to another run of the SAME repo
+  useEffect(() => {
+    if (!activeRun || !watchRepoPath) return;
+    const stale = computeStaleNoticeFromSnapshot(activeRun, lastWatchSnapshotRef.current);
+    if (stale) {
+      setRepoUpdateNotice(stale);
+    }
+  }, [activeRun?.id, activeRun?.headCommitSha, watchRepoPath]);
+
   const showScanOverlay =
     (!dismissedRunningOverlay && (Boolean(scanProgress) || activeRun?.status === 'running')) ||
     (activeRun?.status === 'paused-rate-limit' && !viewPartialPaused) ||
     activeRun?.status === 'failed';
+
+  // Ensure CommandPalette never lingers above ScanProgressOverlay
+  useEffect(() => {
+    if (showScanOverlay) {
+      setCommandState((prev) => (prev.open ? { ...prev, open: false } : prev));
+    }
+  }, [showScanOverlay]);
 
   // Global keyboard shortcuts (⌘K, ⌘⇧F, ?, 1-5, j/k, n/p, a/d, v, c, g, t, o, z, [, ], Esc)
   useEffect(() => {
@@ -4403,7 +5324,7 @@ export const App: React.FC = () => {
       const tourBlocking = tourOpen && !showScanOverlay;
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        if (tourBlocking) return;
+        if (tourBlocking || showScanOverlay) return;
         e.preventDefault();
         setCommandState((prev) => {
           if (prev.open) return { ...prev, open: false };
@@ -4448,8 +5369,10 @@ export const App: React.FC = () => {
         if (e.defaultPrevented) return;
         let handled = true;
         if (tourBlocking) handleCloseTour(false);
-        else if (companionPairingOpen) setCompanionPairingOpen(false);
-        else if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
+        else if (companionPairingOpen) {
+          setCompanionPairingOpen(false);
+          setRecentlyPairedDevice(null);
+        } else if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
         else if (teamMemoryOpen) setTeamMemoryOpen(false);
         else if (crossExamOpen) setCrossExamOpen(false);
         else if (prHealerOpen) setPrHealerOpen(false);
@@ -4729,6 +5652,7 @@ export const App: React.FC = () => {
         onShowScanProgress={() => setDismissedRunningOverlay(false)}
         rescanning={rescanning}
         onRescanRun={() => void handleRescanRun()}
+        onResumeRun={activeRun ? () => void handleResumeRun(activeRun) : undefined}
         showSidebar={showSidebar}
         onToggleSidebar={handleToggleSidebar}
         showInspector={showInspector}
@@ -4738,7 +5662,9 @@ export const App: React.FC = () => {
           setRuleStudioDraft({});
           setRuleStudioOpen(true);
         }}
-        onOpenCommandPalette={() => setCommandState({ open: true, mode: 'all' })}
+        onOpenCommandPalette={() => {
+          if (!showScanOverlay) setCommandState({ open: true, mode: 'all' });
+        }}
         onOpenShortcutsHelp={() => handleOpenGuideHub('quickstart')}
         onStartTour={() => handleStartTour(0)}
         onOpenExportModal={() => setExportModal({ open: true, tab: 'github' })}
@@ -4750,10 +5676,11 @@ export const App: React.FC = () => {
         brokenSelectorCount={brokenSelectorCount}
         zenMode={zenMode}
         onToggleZenMode={handleToggleZenMode}
-        liveWatchAvailable={isWorkingTreeRun}
+        liveWatchAvailable={isLiveWatchSupported}
         liveWatchActive={liveWatchActive}
         liveWatchRefreshing={liveWatchRefreshing}
         liveWatchResolvedDelta={liveWatchResolvedDelta}
+        repoUpdateNotice={repoUpdateNotice}
         onToggleLiveWatch={handleToggleLiveWatch}
         editors={editors}
         selectedEditor={selectedEditor}
@@ -4762,6 +5689,20 @@ export const App: React.FC = () => {
         onOpenAiBudget={handleOpenAiBudget}
         onOpenCrossExam={handleOpenCrossExam}
         crossExamConsensusCount={effectiveCrossExamReport?.summary.consensus ?? 0}
+        crossExamMode={
+          !effectiveCrossExamReport
+            ? null
+            : effectiveCrossExamReport.mode === 'deterministic-fallback' ||
+                effectiveCrossExamReport.defenseProvider === 'deterministic'
+              ? 'deterministic-fallback'
+              : effectiveCrossExamReport.verdicts.length > 0 &&
+                  effectiveCrossExamReport.verdicts.every(
+                    (v) =>
+                      v.status === 'single-model' || v.prosecutorProvider === v.defenseProvider
+                  )
+                ? 'single-model'
+                : 'live-cli'
+        }
         onOpenPrHealer={handleOpenPrHealer}
         onOpenWalkthrough={handleOpenWalkthrough}
         slopScore={effectiveSlopScore}
@@ -4789,6 +5730,7 @@ export const App: React.FC = () => {
         <ScanProgressOverlay
           run={activeRun}
           progress={scanProgress}
+          pendingMeta={pendingScanMeta}
           onCancel={() => void handleCancelScan()}
           onResume={() => {
             if (activeRun) void handleResumeRun(activeRun);
@@ -4796,9 +5738,11 @@ export const App: React.FC = () => {
           onViewPartial={() => {
             setViewPartialPaused(true);
             setScanProgress(null);
+            setPendingScanMeta(null);
             if (activeRun) initializeRunCockpit(activeRun);
           }}
           onEnterLiveReview={() => void handleEnterLiveReview()}
+          resuming={startingRun}
         />
       ) : !activeRun ? (
         <WelcomeSetup
@@ -4853,6 +5797,7 @@ export const App: React.FC = () => {
             onChangeTab={handleChangeTab}
             totalTabCounts={totalTabCounts}
             pendingTabCounts={pendingTabCounts}
+            activeTabBulkCount={activeTabBulkPendingCount}
             pendingAstCritHighCount={pendingAstCritHighCount}
             reviewedCount={reviewedCount}
             totalReviewableUnits={reviewableUnits.length}
@@ -4882,6 +5827,7 @@ export const App: React.FC = () => {
             {showSidebar && (
               <>
                 <UnitSidebar
+                  runId={activeRun.id}
                   width={sidebarWidth}
                   units={activeRun.units}
                   orderedUnits={visibleOrderedUnits}
@@ -4889,6 +5835,7 @@ export const App: React.FC = () => {
                   findings={activeRun.findings}
                   activeTab={activeTab}
                   selectedUnitId={selectedUnitId}
+                  selectedFilePath={effectiveFilePath}
                   groupMode={groupMode}
                   onChangeGroupMode={setGroupMode}
                   search={sidebarSearch}
@@ -4905,6 +5852,14 @@ export const App: React.FC = () => {
                   onToggleOnlyChangedSincePrevRun={handleToggleOnlyChangedSincePrevRun}
                   reviewedUnitIds={reviewedUnitIds}
                   onSelectUnit={handleSelectUnit}
+                  onResetFilters={() => {
+                    setActiveTab('all');
+                    setSidebarSearch('');
+                    setOnlyWithFindings(false);
+                    setOnlyHighSeverity(false);
+                    setHideReviewed(false);
+                    setOnlyChangedSincePrevRun(false);
+                  }}
                 />
                 <div
                   role="separator"
@@ -4932,16 +5887,22 @@ export const App: React.FC = () => {
               onFocusFinding={setFocusedFindingId}
               onStepFinding={handleStepFinding}
               onStepUnit={handleStepUnit}
-              canStepPrevUnit={selectedUnitIndex > 0}
+              canStepPrevUnit={
+                visibleOrderedUnits.length > 0 &&
+                (selectedUnitIndex === -1 || selectedUnitIndex > 0)
+              }
               canStepNextUnit={
-                selectedUnitIndex >= 0 && selectedUnitIndex < visibleOrderedUnits.length - 1
+                visibleOrderedUnits.length > 0 &&
+                (selectedUnitIndex === -1 || selectedUnitIndex < visibleOrderedUnits.length - 1)
               }
               isUnitReviewed={Boolean(selectedUnit && reviewedUnitIds.has(selectedUnit.id))}
               onToggleUnitReviewed={handleToggleUnitReviewed}
               onMarkReviewedAndNext={handleMarkReviewedAndNext}
               provider={provider}
               envStatus={envStatus}
-              aiReviewingUnitId={aiReviewingUnitId}
+              aiReviewingUnitId={
+                aiReviewingTarget?.runId === activeRun.id ? aiReviewingTarget.unitId : null
+              }
               onReviewUnitWithAi={handleReviewUnitWithAi}
               diffViewMode={diffViewMode}
               onChangeDiffViewMode={setDiffViewMode}
@@ -4992,6 +5953,7 @@ export const App: React.FC = () => {
                   onJumpToFile={handleJumpToFile}
                   onPeekFile={handlePeekFile}
                   onUnacceptFinding={handleUnacceptFinding}
+                  onDeleteManualFinding={handleDeleteManualFinding}
                   onOpenExport={handleOpenExport}
                   appliedPatches={appliedPatches}
                   applyingFindingId={applyingFindingId}
@@ -5090,6 +6052,12 @@ export const App: React.FC = () => {
           <CodePeekModal
             open={codePeek.open}
             repoPath={activeRun?.repoPath || repoPath || ''}
+            runId={activeRun?.id}
+            headRef={
+              activeRun && activeRun.pr.source !== 'working-tree'
+                ? activeRun.headCommitSha || activeRun.pr.headRef || undefined
+                : undefined
+            }
             filePath={codePeek.filePath}
             line={codePeek.line}
             title={codePeek.title}
@@ -5146,7 +6114,7 @@ export const App: React.FC = () => {
             onOpenAutopilot={handleOpenAutopilot}
             onOpenTeamMemory={handleOpenTeamMemory}
             onOpenWalkthrough={handleOpenWalkthrough}
-            onToggleLiveWatch={isWorkingTreeRun ? handleToggleLiveWatch : undefined}
+            onToggleLiveWatch={isLiveWatchSupported ? handleToggleLiveWatch : undefined}
             liveWatchActive={liveWatchActive}
             onOpenCurrentInEditor={handleOpenCurrentInEditor}
             editorLabel={editorLabel}
@@ -5181,7 +6149,9 @@ export const App: React.FC = () => {
               void handleStartDemo('ast-only');
             }}
             onGoHome={handleGoHome}
-            onOpenCommandPalette={() => setCommandState({ open: true, mode: 'all' })}
+            onOpenCommandPalette={() => {
+          if (!showScanOverlay) setCommandState({ open: true, mode: 'all' });
+        }}
             onOpenArchitectureGraph={handleOpenArchitectureGraph}
             onOpenVerificationStudio={handleOpenVerificationStudio}
             onOpenRuleStudio={() => {
@@ -5280,6 +6250,7 @@ export const App: React.FC = () => {
             polling={autopilotPolling}
             currentRepoPath={activeRun?.repoPath || repoPath || undefined}
             onClose={() => setAutopilotOpen(false)}
+            onStatusChange={setAutopilotStatus}
             onUpdateConfig={handleUpdateAutopilotConfig}
             onAddRepo={handleAddAutopilotRepo}
             onRemoveRepo={handleRemoveAutopilotRepo}
@@ -5315,6 +6286,7 @@ export const App: React.FC = () => {
             onRefresh={handleRefreshWalkthrough}
             onJumpToUnit={(unitId) => handleNavigateToUnit(unitId)}
             onJumpToFile={(filePath, line) => handleJumpToFile(filePath, undefined, line)}
+            onPeekExternalFile={handlePeekFile}
           />
         )}
 

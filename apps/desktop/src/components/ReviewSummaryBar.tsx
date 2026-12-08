@@ -53,6 +53,7 @@ interface ReviewSummaryBarProps {
   onChangeTab: (tab: ReviewFilterTab) => void;
   totalTabCounts: Record<ReviewFilterTab, number>;
   pendingTabCounts: Record<ReviewFilterTab, number>;
+  activeTabBulkCount?: number;
   pendingAstCritHighCount: number;
   reviewedCount: number;
   totalReviewableUnits: number;
@@ -114,6 +115,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     onChangeTab,
     totalTabCounts,
     pendingTabCounts,
+    activeTabBulkCount,
     pendingAstCritHighCount,
     reviewedCount,
     totalReviewableUnits,
@@ -167,7 +169,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
             );
 
     const activeTabMeta = REVIEW_TABS.find((t) => t.id === activeTab);
-    const activeTabPending = pendingTabCounts[activeTab] ?? 0;
+    const activeTabPending = activeTabBulkCount ?? (pendingTabCounts[activeTab] ?? 0);
 
     const healthTooltip = [
       `Điểm sức khỏe PR: ${score}/100 (${scoreStyle.label})`,
@@ -203,16 +205,19 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
       (f) => !f.shadow && f.decision === 'pending' && f.severity === 'critical'
     ).length;
 
+    const showPrHealerChip = Boolean(pendingCriticalCount > 0 && onOpenPrHealer);
+
     const priorityItemCount =
       (externalBlastCount > 0 ? 1 : 0) +
       (brokenSelectorCount > 0 ? 1 : 0) +
       (circularCount > 0 ? 1 : 0) +
       (showSlopChip ? 1 : 0) +
       (showContractDriftChip ? 1 : 0) +
-      (aiUsage?.budgetNotice && onOpenAiBudget ? 1 : 0);
+      (aiUsage?.budgetNotice && onOpenAiBudget ? 1 : 0) +
+      (showPrHealerChip ? 1 : 0);
 
     const hasSeverePriority =
-      externalBlastCount > 0 || circularCount > 0 || showContractDriftChip;
+      externalBlastCount > 0 || circularCount > 0 || showContractDriftChip || showPrHealerChip;
 
     const showPriorityStrip = !zenMode && !priorityCollapsed && priorityItemCount > 0;
 

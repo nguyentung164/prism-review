@@ -90,10 +90,15 @@ export function normalizeAiBudgetSettings(
       ? raw.onLimitAction
       : def.onLimitAction;
 
+  const maxPerRunRaw =
+    raw.maxPerRunUsd !== undefined
+      ? raw.maxPerRunUsd
+      : (raw as Record<string, unknown>).perPrCostLimitUsd;
+
   return {
     monthlyLimitUsd: clampNum(raw.monthlyLimitUsd, def.monthlyLimitUsd, 0, 100_000),
     dailyTokenLimit: Math.round(clampNum(raw.dailyTokenLimit, def.dailyTokenLimit, 0, 100_000_000)),
-    maxPerRunUsd: clampNum(raw.maxPerRunUsd, def.maxPerRunUsd, 0, 10_000),
+    maxPerRunUsd: clampNum(maxPerRunRaw, def.maxPerRunUsd, 0, 10_000),
     usdToVndRate: Math.round(clampNum(raw.usdToVndRate, def.usdToVndRate, 1_000, 100_000)),
     onLimitAction: action,
     optimizations: {
@@ -140,95 +145,386 @@ export function resolveCacheReadMultiplier(provider: AiCliProvider, model: strin
   if (provider === 'claude-cli') {
     return 0.1;
   }
-  if (m.includes('gpt-5') || m.includes('gpt5')) {
+  if (
+    m.includes('gpt-6') ||
+    m.includes('gpt6') ||
+    m.includes('gpt-5') ||
+    m.includes('gpt5') ||
+    m === '' ||
+    m === 'codex-default'
+  ) {
     return 0.1;
   }
   if (m.includes('gpt-4o') || /\bo1(?:\b|[-_])/.test(m)) {
     return 0.5;
   }
-  // OpenAI o3, o4-mini, o3-mini, gpt-4.1 and codex default use 0.25x cached input pricing
+  // OpenAI o3, o4-mini, o3-mini, gpt-4.1, and codex-mini use 0.25x cached input pricing
   return 0.25;
+}
+
+function formatUsdCompact(amount: number): string {
+  if (amount > 0 && amount < 0.01) {
+    return `$${amount.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`;
+  }
+  return `$${amount.toFixed(2)}`;
 }
 
 export function resolveModelRates(
   provider: AiCliProvider,
   model: string | undefined,
   settings: AiBudgetSettings
-): { inputPer1M: number; outputPer1M: number; modelLabel: string; cacheReadMultiplier: number } {
+): {
+  inputPer1M: number;
+  outputPer1M: number;
+  modelLabel: string;
+  cacheReadMultiplier: number;
+  usedCustomAccountRate?: boolean;
+} {
   const m = (model ?? '').trim().toLowerCase();
   const account = provider === 'claude-cli' ? settings.accounts.claude : settings.accounts.codex;
   const cacheReadMultiplier = resolveCacheReadMultiplier(provider, model);
 
   if (provider === 'claude-cli') {
-    const isCustomized =
-      account.inputPricePer1M !== DEFAULT_CLAUDE_INPUT_PER_1M ||
-      account.outputPricePer1M !== DEFAULT_CLAUDE_OUTPUT_PER_1M;
-    if (isCustomized) {
+    // Claude 5.5 tiers (Sonnet 5.5 $2/$10, Opus 5.5 $4/$20, Haiku 5.5 $0.10/$0.50)
+    const is55 = /(?:5[.-]5)/.test(m);
+    if (is55 && m.includes('opus')) {
       return {
-        inputPer1M: account.inputPricePer1M,
-        outputPer1M: account.outputPricePer1M,
-        modelLabel: model || 'claude-custom',
-        cacheReadMultiplier
+        inputPer1M: 4.0,
+        outputPer1M: 20.0,
+        modelLabel: model || 'claude-opus-5-5',
+        cacheReadMultiplier,
+        usedCustomAccountRate: false
+      };
+    }
+    if (is55 && m.includes('sonnet')) {
+      return {
+        inputPer1M: 2.0,
+        outputPer1M: 10.0,
+        modelLabel: model || 'claude-sonnet-5-5',
+        cacheReadMultiplier,
+        usedCustomAccountRate: false
+      };
+    }
+    if (is55 && m.includes('haiku')) {
+      return {
+        inputPer1M: 0.1,
+        outputPer1M: 0.5,
+        modelLabel: model || 'claude-haiku-5-5',
+        cacheReadMultiplier,
+        usedCustomAccountRate: false
       };
     }
 
+    // Models with dedicated pricing tiers (Opus / Haiku) keep their own rates;
+    // account-level overrides only apply to the default Sonnet tier or unrecognized custom models.
     if (m.includes('opus')) {
       // Claude Opus 4.5 / 4.6 / 5.x official API pricing is $5 / $25; Opus 4.0 / 4.1 / 3 is $15 / $75
       const isOpus45Plus = /(?:opus[-_\s]*(?:4[.-][5-9]|[5-9])|(?:4[.-][5-9]|[5-9])[-_\s]*opus)/.test(m);
       return isOpus45Plus
-        ? { inputPer1M: 5.0, outputPer1M: 25.0, modelLabel: model || 'claude-opus-4-5', cacheReadMultiplier }
-        : { inputPer1M: 15.0, outputPer1M: 75.0, modelLabel: model || 'claude-opus', cacheReadMultiplier };
+        ? {
+            inputPer1M: 5.0,
+            outputPer1M: 25.0,
+            modelLabel: model || 'claude-opus-4-5',
+            cacheReadMultiplier,
+            usedCustomAccountRate: false
+          }
+        : {
+            inputPer1M: 15.0,
+            outputPer1M: 75.0,
+            modelLabel: model || 'claude-opus',
+            cacheReadMultiplier,
+            usedCustomAccountRate: false
+          };
     }
     if (m.includes('haiku')) {
-      const isHaiku45Plus = /haiku[-_\s]*(?:4[.-][5-9]|[5-9])/.test(m);
-      return isHaiku45Plus
-        ? { inputPer1M: 1.0, outputPer1M: 5.0, modelLabel: model || 'claude-haiku-4-5', cacheReadMultiplier }
-        : { inputPer1M: 0.8, outputPer1M: 4.0, modelLabel: model || 'claude-haiku', cacheReadMultiplier };
+      const isHaiku45Plus =
+        /(?:haiku[-_\s]*(?:4[.-][5-9]|[5-9])|(?:4[.-][5-9]|[5-9])[-_\s]*haiku)/.test(m);
+      if (isHaiku45Plus) {
+        return {
+          inputPer1M: 1.0,
+          outputPer1M: 5.0,
+          modelLabel: model || 'claude-haiku-4-5',
+          cacheReadMultiplier,
+          usedCustomAccountRate: false
+        };
+      }
+      const isHaiku35 = /(?:haiku[-_\s]*3[.-]5|3[.-]5[-_\s]*haiku)/.test(m);
+      if (isHaiku35) {
+        return {
+          inputPer1M: 0.8,
+          outputPer1M: 4.0,
+          modelLabel: model || 'claude-3-5-haiku',
+          cacheReadMultiplier,
+          usedCustomAccountRate: false
+        };
+      }
+      const isHaiku30 = /(?:claude-?3[-_\s]*haiku|haiku[-_\s]*3(?:\b|[-_]))/.test(m);
+      if (isHaiku30) {
+        return {
+          inputPer1M: 0.25,
+          outputPer1M: 1.25,
+          modelLabel: model || 'claude-3-haiku',
+          cacheReadMultiplier,
+          usedCustomAccountRate: false
+        };
+      }
+      return {
+        inputPer1M: 0.8,
+        outputPer1M: 4.0,
+        modelLabel: model || 'claude-haiku',
+        cacheReadMultiplier,
+        usedCustomAccountRate: false
+      };
     }
+    const isCustomized =
+      account.inputPricePer1M !== DEFAULT_CLAUDE_INPUT_PER_1M ||
+      account.outputPricePer1M !== DEFAULT_CLAUDE_OUTPUT_PER_1M;
     return {
       inputPer1M: account.inputPricePer1M,
       outputPer1M: account.outputPricePer1M,
-      modelLabel: model || 'claude-sonnet',
-      cacheReadMultiplier
+      modelLabel: model || (isCustomized ? 'claude-custom' : 'claude-sonnet'),
+      cacheReadMultiplier,
+      usedCustomAccountRate: isCustomized
     };
   }
 
+  // Match specific OpenAI / GPT / Codex model families in strict specificity order
+  // (GPT-6.2, *-nano, *-pro, specific *-mini BEFORE generic mini/gpt-5/gpt-4.1)
+
+  // 1. GPT-6.2 family (Sol $2/$10, Astra $8/$40)
+  if (/(?:gpt[-_]?6[.-]2|gpt[-_]?6)/.test(m)) {
+    if (m.includes('astra')) {
+      return {
+        inputPer1M: 8.0,
+        outputPer1M: 40.0,
+        modelLabel: model || 'gpt-6.2-astra',
+        cacheReadMultiplier,
+        usedCustomAccountRate: false
+      };
+    }
+    return {
+      inputPer1M: 2.0,
+      outputPer1M: 10.0,
+      modelLabel: model || 'gpt-6.2-sol',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+
+  // 2. *-nano tiers (MUST precede gpt-5.4 / gpt-5 / gpt-4.1!)
+  if (m.includes('nano')) {
+    if (/\bgpt-?5[.-]4\b|\bgpt-?5[.-]4[-_]/.test(m)) {
+      return {
+        inputPer1M: 0.2,
+        outputPer1M: 1.25,
+        modelLabel: model || 'gpt-5.4-nano',
+        cacheReadMultiplier,
+        usedCustomAccountRate: false
+      };
+    }
+    if (m.includes('gpt-5') || m.includes('gpt5')) {
+      return {
+        inputPer1M: 0.05,
+        outputPer1M: 0.4,
+        modelLabel: model || 'gpt-5-nano',
+        cacheReadMultiplier,
+        usedCustomAccountRate: false
+      };
+    }
+    if (m.includes('gpt-4.1') || m.includes('gpt-4-1')) {
+      return {
+        inputPer1M: 0.1,
+        outputPer1M: 0.4,
+        modelLabel: model || 'gpt-4.1-nano',
+        cacheReadMultiplier,
+        usedCustomAccountRate: false
+      };
+    }
+    return {
+      inputPer1M: 0.1,
+      outputPer1M: 0.4,
+      modelLabel: model || 'gpt-nano',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+
+  // 3. *-pro tiers (MUST precede gpt-5.4 / o3!)
+  if (/\bgpt-?5[.-]4[-_]?pro\b/.test(m)) {
+    return {
+      inputPer1M: 30.0,
+      outputPer1M: 180.0,
+      modelLabel: model || 'gpt-5.4-pro',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (/\bo3[-_]?pro\b/.test(m)) {
+    return {
+      inputPer1M: 20.0,
+      outputPer1M: 80.0,
+      modelLabel: model || 'o3-pro',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+
+  // 4. Specific *-mini tiers (MUST precede generic `mini`!)
+  if (/\bgpt-?5[.-]4[-_]?mini\b/.test(m)) {
+    return {
+      inputPer1M: 0.75,
+      outputPer1M: 4.5,
+      modelLabel: model || 'gpt-5.4-mini',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (m.includes('codex-mini')) {
+    if (m.includes('gpt-5')) {
+      return {
+        inputPer1M: 0.25,
+        outputPer1M: 2.0,
+        modelLabel: model || 'gpt-5.1-codex-mini',
+        cacheReadMultiplier,
+        usedCustomAccountRate: false
+      };
+    }
+    return {
+      inputPer1M: 1.5,
+      outputPer1M: 6.0,
+      modelLabel: model || 'codex-mini-latest',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (m.includes('o4-mini') || m.includes('o3-mini')) {
+    return {
+      inputPer1M: 1.1,
+      outputPer1M: 4.4,
+      modelLabel: model || 'o4-mini',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (m.includes('o1-mini')) {
+    return {
+      inputPer1M: 1.1,
+      outputPer1M: 4.4,
+      modelLabel: model || 'o1-mini',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (m.includes('gpt-4o-mini')) {
+    return {
+      inputPer1M: 0.15,
+      outputPer1M: 0.6,
+      modelLabel: model || 'gpt-4o-mini',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (m.includes('gpt-5-mini')) {
+    return {
+      inputPer1M: 0.25,
+      outputPer1M: 2.0,
+      modelLabel: model || 'gpt-5-mini',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (m.includes('gpt-4.1-mini') || m.includes('mini')) {
+    return {
+      inputPer1M: 0.4,
+      outputPer1M: 1.6,
+      modelLabel: model || 'gpt-4.1-mini',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+
+  // 5. Standard GPT-5 / o-series / GPT-4.x models
+  if (/\bgpt-?5[.-]4(?:\b|[-_])/.test(m)) {
+    return {
+      inputPer1M: 2.5,
+      outputPer1M: 15.0,
+      modelLabel: model || 'gpt-5.4',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (/\bgpt-?5[.-]3(?:\b|[-_])/.test(m)) {
+    return {
+      inputPer1M: 1.75,
+      outputPer1M: 14.0,
+      modelLabel: model || 'gpt-5.3-codex',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (/\bgpt-?5[.-]2(?:\b|[-_])/.test(m)) {
+    return {
+      inputPer1M: 1.75,
+      outputPer1M: 14.0,
+      modelLabel: model || 'gpt-5.2',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (m.includes('gpt-5') || m.includes('gpt5')) {
+    return {
+      inputPer1M: 1.25,
+      outputPer1M: 10.0,
+      modelLabel: model || 'gpt-5',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (/\bo3(?:\b|[-_])/.test(m) || m === 'o3') {
+    return {
+      inputPer1M: 2.0,
+      outputPer1M: 8.0,
+      modelLabel: model || 'o3',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (/\bo1(?:\b|[-_])/.test(m) || m === 'o1') {
+    return {
+      inputPer1M: 15.0,
+      outputPer1M: 60.0,
+      modelLabel: model || 'o1',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (m.includes('gpt-4.1')) {
+    return {
+      inputPer1M: 2.0,
+      outputPer1M: 8.0,
+      modelLabel: model || 'gpt-4.1',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
+  if (m.includes('gpt-4o')) {
+    return {
+      inputPer1M: 2.5,
+      outputPer1M: 10.0,
+      modelLabel: model || 'gpt-4o',
+      cacheReadMultiplier,
+      usedCustomAccountRate: false
+    };
+  }
   const isCodexCustomized =
     account.inputPricePer1M !== DEFAULT_CODEX_INPUT_PER_1M ||
     account.outputPricePer1M !== DEFAULT_CODEX_OUTPUT_PER_1M;
-  if (isCodexCustomized) {
-    return {
-      inputPer1M: account.inputPricePer1M,
-      outputPer1M: account.outputPricePer1M,
-      modelLabel: model || 'codex-custom',
-      cacheReadMultiplier
-    };
-  }
-
-  // Match specific OpenAI families before generic 'mini'
-  if (m.includes('o4-mini') || m.includes('o3-mini')) {
-    return { inputPer1M: 1.1, outputPer1M: 4.4, modelLabel: model || 'o4-mini', cacheReadMultiplier };
-  }
-  if (m.includes('gpt-5-mini') || m.includes('gpt-4.1-mini') || m.includes('gpt-4o-mini') || m.includes('mini')) {
-    return { inputPer1M: 0.4, outputPer1M: 1.6, modelLabel: model || 'codex-mini', cacheReadMultiplier };
-  }
-  if (m.includes('gpt-5') || m.includes('gpt5')) {
-    return { inputPer1M: 1.25, outputPer1M: 10.0, modelLabel: model || 'gpt-5', cacheReadMultiplier };
-  }
-  if (/\bo3(?:\b|[-_])/.test(m) || m === 'o3') {
-    return { inputPer1M: 2.0, outputPer1M: 8.0, modelLabel: model || 'o3', cacheReadMultiplier };
-  }
-  if (/\bo1(?:\b|[-_])/.test(m) || m === 'o1') {
-    return { inputPer1M: 15.0, outputPer1M: 60.0, modelLabel: model || 'o1', cacheReadMultiplier };
-  }
-  if (m.includes('gpt-4.1')) {
-    return { inputPer1M: 2.0, outputPer1M: 8.0, modelLabel: model || 'gpt-4.1', cacheReadMultiplier };
-  }
   return {
     inputPer1M: account.inputPricePer1M,
     outputPer1M: account.outputPricePer1M,
-    modelLabel: model || 'codex-default',
-    cacheReadMultiplier
+    modelLabel: model || (isCodexCustomized ? 'codex-custom' : 'codex-default'),
+    cacheReadMultiplier,
+    usedCustomAccountRate: isCodexCustomized
   };
 }
 
@@ -315,7 +611,7 @@ export function buildBudgetAlerts(
     }
   };
 
-  const fmtUsd = (n: number) => `$${n.toFixed(2)}`;
+  const fmtUsd = (n: number) => formatUsdCompact(n);
   const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K tok` : `${n} tok`);
 
   checkCap('monthly', monthUsage.costUsd, settings.monthlyLimitUsd, 'Hạn mức tháng', fmtUsd);
@@ -608,13 +904,13 @@ export function evaluateBudgetGuard(
   const { settings, monthUsage, todayUsage } = status;
   const totalRunCostUsd = runSpentSoFarUsd + projectedCostUsd;
   const exceedsPerRunLimit =
-    settings.maxPerRunUsd > 0 && totalRunCostUsd > settings.maxPerRunUsd;
+    settings.maxPerRunUsd > 0 && totalRunCostUsd >= settings.maxPerRunUsd;
   const exceedsGlobalDailyLimit =
     settings.dailyTokenLimit > 0 &&
-    todayUsage.totalTokens + projectedTokens > settings.dailyTokenLimit;
+    todayUsage.totalTokens + projectedTokens >= settings.dailyTokenLimit;
   const exceedsGlobalMonthlyLimit =
     settings.monthlyLimitUsd > 0 &&
-    monthUsage.costUsd + projectedCostUsd > settings.monthlyLimitUsd;
+    monthUsage.costUsd + projectedCostUsd >= settings.monthlyLimitUsd;
 
   const claudeAddedCost =
     provider === 'both'
@@ -644,22 +940,22 @@ export function evaluateBudgetGuard(
   const accountClaudeMonthlyExceeds =
     (provider === 'claude-cli' || provider === 'both') &&
     settings.accounts.claude.monthlyLimitUsd > 0 &&
-    monthUsage.claudeCostUsd + claudeAddedCost > settings.accounts.claude.monthlyLimitUsd;
+    monthUsage.claudeCostUsd + claudeAddedCost >= settings.accounts.claude.monthlyLimitUsd;
 
   const accountCodexMonthlyExceeds =
     (provider === 'codex-cli' || provider === 'both') &&
     settings.accounts.codex.monthlyLimitUsd > 0 &&
-    monthUsage.codexCostUsd + codexAddedCost > settings.accounts.codex.monthlyLimitUsd;
+    monthUsage.codexCostUsd + codexAddedCost >= settings.accounts.codex.monthlyLimitUsd;
 
   const accountClaudeDailyExceeds =
     (provider === 'claude-cli' || provider === 'both') &&
     settings.accounts.claude.dailyTokenLimit > 0 &&
-    todayUsage.claudeTokens + claudeAddedTok > settings.accounts.claude.dailyTokenLimit;
+    todayUsage.claudeTokens + claudeAddedTok >= settings.accounts.claude.dailyTokenLimit;
 
   const accountCodexDailyExceeds =
     (provider === 'codex-cli' || provider === 'both') &&
     settings.accounts.codex.dailyTokenLimit > 0 &&
-    todayUsage.codexTokens + codexAddedTok > settings.accounts.codex.dailyTokenLimit;
+    todayUsage.codexTokens + codexAddedTok >= settings.accounts.codex.dailyTokenLimit;
 
   const exceedsDailyLimit =
     exceedsGlobalDailyLimit || accountClaudeDailyExceeds || accountCodexDailyExceeds;
@@ -670,15 +966,15 @@ export function evaluateBudgetGuard(
 
   let warningMessage: string | undefined;
   if (exceedsPerRunLimit) {
-    warningMessage = `Chi phí dự kiến ($${totalRunCostUsd.toFixed(3)}) vượt trần mỗi PR ($${settings.maxPerRunUsd.toFixed(2)}).`;
+    warningMessage = `Chi phí dự kiến (${formatUsdCompact(totalRunCostUsd)}) vượt trần mỗi PR (${formatUsdCompact(settings.maxPerRunUsd)}).`;
   } else if (exceedsGlobalMonthlyLimit) {
-    warningMessage = `Sẽ vượt hạn mức tháng ($${(monthUsage.costUsd + projectedCostUsd).toFixed(2)} / $${settings.monthlyLimitUsd.toFixed(2)}).`;
+    warningMessage = `Sẽ vượt hạn mức tháng (${formatUsdCompact(monthUsage.costUsd + projectedCostUsd)} / ${formatUsdCompact(settings.monthlyLimitUsd)}).`;
   } else if (exceedsGlobalDailyLimit) {
     warningMessage = `Sẽ vượt hạn mức token ngày (${Math.round((todayUsage.totalTokens + projectedTokens) / 1000)}K / ${Math.round(settings.dailyTokenLimit / 1000)}K tok).`;
   } else if (accountClaudeMonthlyExceeds) {
-    warningMessage = `Tài khoản Claude sắp vượt hạn mức tháng ($${settings.accounts.claude.monthlyLimitUsd.toFixed(2)}).`;
+    warningMessage = `Tài khoản Claude sắp vượt hạn mức tháng (${formatUsdCompact(settings.accounts.claude.monthlyLimitUsd)}).`;
   } else if (accountCodexMonthlyExceeds) {
-    warningMessage = `Tài khoản Codex sắp vượt hạn mức tháng ($${settings.accounts.codex.monthlyLimitUsd.toFixed(2)}).`;
+    warningMessage = `Tài khoản Codex sắp vượt hạn mức tháng (${formatUsdCompact(settings.accounts.codex.monthlyLimitUsd)}).`;
   } else if (accountClaudeDailyExceeds) {
     warningMessage = `Tài khoản Claude sắp vượt hạn mức token ngày (${Math.round(settings.accounts.claude.dailyTokenLimit / 1000)}K tok).`;
   } else if (accountCodexDailyExceeds) {

@@ -18,12 +18,35 @@ import { normalizeFilePath } from '../analyzer/fullstack-rules.js';
 export interface RunBackendApiVerificationOptions {
   apiBaseUrl: string;
   cookieHeader?: string;
+  /** Optional Playwright storageState cookies filtered per-endpoint via RFC 6265 domain/path/secure/expiry rules */
+  storageStateCookies?: StorageStateCookieLike[];
   bearerToken?: string;
+  /** Optional custom auth headers (e.g. Authorization, X-API-Key, X-Auth-Token, Cookie) — all values redacted from outputs */
+  authHeaders?: Record<string, string>;
   timeoutMs?: number;
   maxEndpoints?: number;
 }
 
 export type HttpApiMethod = BackendApiTestCaseResult['method'];
+
+export type ExpectedJsonFieldType = 'string' | 'number' | 'boolean' | 'array' | 'object';
+
+export interface ExpectedFieldTypeSpec {
+  type: ExpectedJsonFieldType;
+  nullable?: boolean;
+  optional?: boolean;
+}
+
+export interface StorageStateCookieLike {
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+  expires?: number;
+  secure?: boolean;
+  httpOnly?: boolean;
+  sameSite?: string;
+}
 
 export interface DiscoveredApiEndpoint {
   method: HttpApiMethod;
@@ -37,6 +60,8 @@ export interface DiscoveredApiEndpoint {
   hasDynamicParams: boolean;
   /** Expected JSON response DTO property names when statically detected */
   expectedFields: string[];
+  /** Optional statically detected primitive/composite types for DTO fields */
+  expectedFieldTypes?: Record<string, ExpectedFieldTypeSpec>;
   /** Probable backend controller / router file path (falls back to FE caller) */
   probableFilePath?: string;
   /** True if controller/router explicitly declares auth guard or middleware */
@@ -54,7 +79,7 @@ const RESPONSE_PREVIEW_MAX_CHARS = 240;
 const MAX_RESPONSE_BODY_CHARS = 64 * 1024;
 
 const PROTECTED_PATH_RE =
-  /admin|auth|account|profile|orders|billing|payments|settings|users|me|private/i;
+  /\b(?:admin|auth|account|accounts|profile|profiles|orders|billing|payments|settings|users|me|private)\b/i;
 
 const STATIC_ASSET_EXT_RE =
   /\.(?:png|jpe?g|gif|webp|svg|ico|css|scss|less|js|mjs|cjs|map|woff2?|ttf|eot|html|htm|txt|md|pdf|zip)$/i;
@@ -135,7 +160,7 @@ export function isAllowedApiHostname(hostname: string): boolean {
   const ipv4 = parseStrictIpv4(normalized);
   if (!ipv4) return false;
 
-  const [a, b] = ipv4;
+  const [a, b, c, d] = ipv4;
   // Loopback: 127.0.0.0/8
   if (a === 127) return true;
   // RFC1918 Private LAN: 10.0.0.0/8
@@ -144,6 +169,8 @@ export function isAllowedApiHostname(hostname: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   // RFC1918 Private LAN: 192.168.0.0/16
   if (a === 192 && b === 168) return true;
+  // Explicitly block Alibaba Cloud IMDS IP inside CGNAT range
+  if (a === 100 && b === 100 && c === 100 && d === 200) return false;
   // Tailscale / CGNAT (RFC 6598): 100.64.0.0/10 (100.64.x.x - 100.127.x.x)
   if (a === 100 && b >= 64 && b <= 127) return true;
 
@@ -191,6 +218,112 @@ export function isAllowedApiBaseUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+// ============================================================================
+// 1b. RFC 6265 Cookie Filtering Helper (Prevents Cross-Domain & Secure Leaks)
+// ============================================================================
+
+function isIpAddressHost(host: string): boolean {
+  if (host.includes(':')) return true;
+  return parseStrictIpv4(host) !== null;
+}
+
+function cookieDomainMatchesHost(cookieDomain: string, reqHost: string): boolean {
+  const raw = cookieDomain.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!raw) return false;
+
+  const hasLeadingDot = raw.startsWith('.');
+  const cleanDomain = hasLeadingDot ? raw.slice(1) : raw;
+  if (!cleanDomain) return false;
+
+  if (reqHost === cleanDomain) return true;
+
+  // Subdomain suffix match only applies to non-IP hostnames and domain cookies (leading dot or explicit suffix)
+  if (!hasLeadingDot) return false;
+  if (isIpAddressHost(reqHost) || isIpAddressHost(cleanDomain)) return false;
+
+  return reqHost.endsWith(`.${cleanDomain}`);
+}
+
+function cookiePathMatchesRequestPath(cookiePath: string | undefined, reqPath: string): boolean {
+  const normCookiePath = cookiePath && cookiePath.startsWith('/') ? cookiePath : '/';
+  const normReqPath = reqPath && reqPath.startsWith('/') ? reqPath : '/';
+  if (normReqPath === normCookiePath) return true;
+  if (!normReqPath.startsWith(normCookiePath)) return false;
+  if (normCookiePath.endsWith('/')) return true;
+  return normReqPath[normCookiePath.length] === '/';
+}
+
+/**
+ * Filter Playwright `storageState.cookies` according to RFC 6265 rules for a target URL:
+ * - domain must match host (exact or leading-dot suffix for non-IP hosts)
+ * - path must match prefix boundary
+ * - `secure: true` cookies are ONLY sent over `https:`
+ * - expired cookies (`expires !== -1 && expires <= now`) are excluded
+ */
+export function filterStorageStateCookiesForUrl<T extends StorageStateCookieLike>(
+  cookies: ReadonlyArray<T> | undefined | null,
+  targetUrl: string | URL,
+  nowEpochSec = Math.floor(Date.now() / 1000),
+): T[] {
+  if (!Array.isArray(cookies) || cookies.length === 0) return [];
+
+  let parsed: URL;
+  try {
+    parsed = targetUrl instanceof URL ? targetUrl : new URL(targetUrl);
+  } catch {
+    return [];
+  }
+
+  const reqHost = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const reqPath = parsed.pathname || '/';
+  const isHttps = parsed.protocol === 'https:';
+  if (!reqHost) return [];
+
+  const matched: T[] = [];
+  for (const cookie of cookies) {
+    if (!cookie || typeof cookie.name !== 'string' || !cookie.name.trim()) continue;
+    if (typeof cookie.value !== 'string') continue;
+
+    // RFC 6265 §5.4: never send Secure cookies over plaintext HTTP
+    if (cookie.secure === true && !isHttps) continue;
+
+    // Playwright uses expires = -1 (or undefined) for session cookies; any non-negative epoch <= now is expired
+    if (
+      typeof cookie.expires === 'number' &&
+      Number.isFinite(cookie.expires) &&
+      cookie.expires !== -1 &&
+      cookie.expires <= nowEpochSec
+    ) {
+      continue;
+    }
+
+    if (typeof cookie.domain !== 'string' || !cookieDomainMatchesHost(cookie.domain, reqHost)) {
+      continue;
+    }
+
+    if (!cookiePathMatchesRequestPath(cookie.path, reqPath)) {
+      continue;
+    }
+
+    matched.push(cookie);
+  }
+
+  return matched;
+}
+
+export function buildCookieHeaderForUrl(
+  cookies: ReadonlyArray<StorageStateCookieLike> | undefined | null,
+  targetUrl: string | URL,
+  nowEpochSec = Math.floor(Date.now() / 1000),
+): string | undefined {
+  const matched = filterStorageStateCookiesForUrl(cookies, targetUrl, nowEpochSec);
+  if (matched.length === 0) return undefined;
+  return matched
+    .map((c) => `${c.name.replace(/[\r\n;=]/g, '').trim()}=${c.value.replace(/[\r\n;]/g, '')}`)
+    .filter((pair) => !pair.startsWith('='))
+    .join('; ') || undefined;
 }
 
 function buildSafeEndpointUrl(baseUrl: URL, materializedPath: string): string {
@@ -342,7 +475,28 @@ function isLikelyStaticAssetOrNoisePath(pathStr: string): boolean {
   return false;
 }
 
+const PUBLIC_AUTH_ACTION_RE =
+  /\/(?:login|log-in|signin|sign-in|register|signup|sign-up|forgot-password|reset-password|refresh|refresh-token)(?:\/|$)/i;
+
+const PUBLIC_HEALTH_STATUS_RE =
+  /^(?:\/(?:api(?:\/v\d+)?|v\d+))?\/(?:health|healthz|live|livez|ready|readyz|ping|status)(?:\/|$)/i;
+
+function isPublicUnauthEndpoint(ep: DiscoveredApiEndpoint): boolean {
+  return (
+    PUBLIC_AUTH_ACTION_RE.test(ep.normalizedPath) ||
+    PUBLIC_AUTH_ACTION_RE.test(ep.rawPath) ||
+    PUBLIC_HEALTH_STATUS_RE.test(ep.normalizedPath) ||
+    PUBLIC_HEALTH_STATUS_RE.test(ep.rawPath)
+  );
+}
+
 function isProtectedEndpoint(ep: DiscoveredApiEndpoint): boolean {
+  // Public auth entrypoints (/auth/login, /auth/register, /auth/refresh, etc.) and health/ping/status
+  // endpoints are intentionally reachable without prior credentials and must NOT be false-flagged
+  // as missing-auth failures even if validation/rate-limit middleware is attached.
+  if (isPublicUnauthEndpoint(ep)) {
+    return false;
+  }
   if (ep.hasAuthGuard) return true;
   if (ep.method === 'POST' || ep.method === 'PUT' || ep.method === 'PATCH' || ep.method === 'DELETE') {
     return true;
@@ -447,8 +601,104 @@ function extractPropName(nameNode: ts.PropertyName | undefined): string | null {
   return null;
 }
 
-function collectDtoFieldMap(files: ParsedFileDiff[]): Map<string, string[]> {
-  const fieldSets = new Map<string, Set<string>>();
+interface DtoShapeInfo {
+  fields: string[];
+  fieldTypes: Record<string, ExpectedFieldTypeSpec>;
+}
+
+function resolveTsTypeSpec(
+  typeNode: ts.TypeNode | undefined,
+  optional = false,
+): ExpectedFieldTypeSpec | null {
+  if (!typeNode) return null;
+
+  if (ts.isParenthesizedTypeNode(typeNode)) {
+    return resolveTsTypeSpec(typeNode.type, optional);
+  }
+
+  if (typeNode.kind === ts.SyntaxKind.StringKeyword) {
+    return { type: 'string', ...(optional ? { optional: true } : {}) };
+  }
+  if (typeNode.kind === ts.SyntaxKind.NumberKeyword) {
+    return { type: 'number', ...(optional ? { optional: true } : {}) };
+  }
+  if (typeNode.kind === ts.SyntaxKind.BooleanKeyword) {
+    return { type: 'boolean', ...(optional ? { optional: true } : {}) };
+  }
+
+  if (ts.isLiteralTypeNode(typeNode)) {
+    if (ts.isStringLiteral(typeNode.literal) || ts.isNoSubstitutionTemplateLiteral(typeNode.literal)) {
+      return { type: 'string', ...(optional ? { optional: true } : {}) };
+    }
+    if (
+      ts.isNumericLiteral(typeNode.literal) ||
+      (ts.isPrefixUnaryExpression(typeNode.literal) && ts.isNumericLiteral(typeNode.literal.operand))
+    ) {
+      return { type: 'number', ...(optional ? { optional: true } : {}) };
+    }
+    if (
+      typeNode.literal.kind === ts.SyntaxKind.TrueKeyword ||
+      typeNode.literal.kind === ts.SyntaxKind.FalseKeyword
+    ) {
+      return { type: 'boolean', ...(optional ? { optional: true } : {}) };
+    }
+    return null;
+  }
+
+  if (ts.isArrayTypeNode(typeNode) || ts.isTupleTypeNode(typeNode)) {
+    return { type: 'array', ...(optional ? { optional: true } : {}) };
+  }
+
+  if (ts.isTypeLiteralNode(typeNode)) {
+    return { type: 'object', ...(optional ? { optional: true } : {}) };
+  }
+
+  if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
+    const name = typeNode.typeName.text;
+    if (name === 'Array' || name === 'ReadonlyArray') {
+      return { type: 'array', ...(optional ? { optional: true } : {}) };
+    }
+    if (name === 'Record') {
+      return { type: 'object', ...(optional ? { optional: true } : {}) };
+    }
+    return null;
+  }
+
+  if (ts.isUnionTypeNode(typeNode)) {
+    let nullable = false;
+    const resolvedTypes = new Set<ExpectedJsonFieldType>();
+    for (const member of typeNode.types) {
+      if (
+        member.kind === ts.SyntaxKind.NullKeyword ||
+        member.kind === ts.SyntaxKind.UndefinedKeyword ||
+        (ts.isLiteralTypeNode(member) && member.literal.kind === ts.SyntaxKind.NullKeyword)
+      ) {
+        nullable = true;
+        continue;
+      }
+      const sub = resolveTsTypeSpec(member, optional);
+      if (!sub) return null;
+      resolvedTypes.add(sub.type);
+      if (sub.nullable) nullable = true;
+    }
+    if (resolvedTypes.size === 1) {
+      const [onlyType] = Array.from(resolvedTypes);
+      return {
+        type: onlyType,
+        ...(nullable ? { nullable: true } : {}),
+        ...(optional ? { optional: true } : {}),
+      };
+    }
+  }
+
+  return null;
+}
+
+function collectDtoFieldMap(files: ParsedFileDiff[]): Map<string, DtoShapeInfo> {
+  const shapes = new Map<
+    string,
+    { fields: Set<string>; fieldTypes: Record<string, ExpectedFieldTypeSpec> }
+  >();
 
   for (const file of files) {
     if (file.status === 'deleted' || file.isNoise || file.isBinary) continue;
@@ -467,14 +717,23 @@ function collectDtoFieldMap(files: ParsedFileDiff[]): Map<string, string[]> {
         norm.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
       );
 
-      const addField = (typeName: string, prop: string | null): void => {
+      const addField = (
+        typeName: string,
+        prop: string | null,
+        typeNode?: ts.TypeNode,
+        optional = false,
+      ): void => {
         if (!prop || prop.startsWith('_')) return;
-        let set = fieldSets.get(typeName);
-        if (!set) {
-          set = new Set<string>();
-          fieldSets.set(typeName, set);
+        let entry = shapes.get(typeName);
+        if (!entry) {
+          entry = { fields: new Set<string>(), fieldTypes: {} };
+          shapes.set(typeName, entry);
         }
-        set.add(prop);
+        entry.fields.add(prop);
+        const spec = resolveTsTypeSpec(typeNode, optional);
+        if (spec) {
+          entry.fieldTypes[prop] = spec;
+        }
       };
 
       const visit = (node: ts.Node): void => {
@@ -482,21 +741,36 @@ function collectDtoFieldMap(files: ParsedFileDiff[]): Map<string, string[]> {
           const name = node.name.text;
           for (const member of node.members) {
             if (ts.isPropertySignature(member)) {
-              addField(name, extractPropName(member.name));
+              addField(
+                name,
+                extractPropName(member.name),
+                member.type,
+                Boolean(member.questionToken),
+              );
             }
           }
         } else if (ts.isTypeAliasDeclaration(node) && ts.isTypeLiteralNode(node.type)) {
           const name = node.name.text;
           for (const member of node.type.members) {
             if (ts.isPropertySignature(member)) {
-              addField(name, extractPropName(member.name));
+              addField(
+                name,
+                extractPropName(member.name),
+                member.type,
+                Boolean(member.questionToken),
+              );
             }
           }
         } else if (ts.isClassDeclaration(node) && node.name) {
           const name = node.name.text;
           for (const member of node.members) {
             if (ts.isPropertyDeclaration(member)) {
-              addField(name, extractPropName(member.name));
+              addField(
+                name,
+                extractPropName(member.name),
+                member.type,
+                Boolean(member.questionToken),
+              );
             }
           }
         }
@@ -509,18 +783,21 @@ function collectDtoFieldMap(files: ParsedFileDiff[]): Map<string, string[]> {
     }
   }
 
-  const result = new Map<string, string[]>();
-  for (const [k, v] of fieldSets.entries()) {
-    if (v.size > 0) {
-      result.set(k, Array.from(v));
+  const result = new Map<string, DtoShapeInfo>();
+  for (const [k, v] of shapes.entries()) {
+    if (v.fields.size > 0) {
+      result.set(k, {
+        fields: Array.from(v.fields),
+        fieldTypes: v.fieldTypes,
+      });
     }
   }
   return result;
 }
 
-function extractInlineTypeFields(typeExpr: string, dtoMap: Map<string, string[]>): string[] {
+function extractInlineTypeShape(typeExpr: string, dtoMap: Map<string, DtoShapeInfo>): DtoShapeInfo {
   const trimmed = typeExpr.trim();
-  if (!trimmed) return [];
+  if (!trimmed) return { fields: [], fieldTypes: {} };
 
   // Inline object type: `{ id: string; total: number }` or `{ id: string; total: number }[]`
   const braceStart = trimmed.indexOf('{');
@@ -536,17 +813,22 @@ function extractInlineTypeFields(typeExpr: string, dtoMap: Map<string, string[]>
         ts.ScriptKind.TS,
       );
       const fields: string[] = [];
+      const fieldTypes: Record<string, ExpectedFieldTypeSpec> = {};
       for (const stmt of sf.statements) {
         if (ts.isTypeAliasDeclaration(stmt) && ts.isTypeLiteralNode(stmt.type)) {
           for (const m of stmt.type.members) {
             if (ts.isPropertySignature(m)) {
               const prop = extractPropName(m.name);
-              if (prop) fields.push(prop);
+              if (prop) {
+                fields.push(prop);
+                const spec = resolveTsTypeSpec(m.type, Boolean(m.questionToken));
+                if (spec) fieldTypes[prop] = spec;
+              }
             }
           }
         }
       }
-      if (fields.length > 0) return fields;
+      if (fields.length > 0) return { fields, fieldTypes };
     } catch {
       // Fall through to named type resolution
     }
@@ -559,19 +841,19 @@ function extractInlineTypeFields(typeExpr: string, dtoMap: Map<string, string[]>
     const outer = wrapperMatch[1];
     const inner = wrapperMatch[2].trim();
     if (GENERIC_WRAPPER_TYPES.has(outer)) {
-      return extractInlineTypeFields(inner, dtoMap);
+      return extractInlineTypeShape(inner, dtoMap);
     }
-    const outerFields = dtoMap.get(outer);
-    if (outerFields && outerFields.length > 0) return outerFields;
-    return extractInlineTypeFields(inner, dtoMap);
+    const outerShape = dtoMap.get(outer);
+    if (outerShape && outerShape.fields.length > 0) return outerShape;
+    return extractInlineTypeShape(inner, dtoMap);
   }
 
   const identMatch = unwrapped.match(/^([A-Za-z_][A-Za-z0-9_]*)$/);
   if (identMatch) {
-    return dtoMap.get(identMatch[1]) ?? [];
+    return dtoMap.get(identMatch[1]) ?? { fields: [], fieldTypes: {} };
   }
 
-  return [];
+  return { fields: [], fieldTypes: {} };
 }
 
 function extractBalancedObjectLiteral(text: string, openBraceIndex: number): string | null {
@@ -606,7 +888,29 @@ function extractBalancedObjectLiteral(text: string, openBraceIndex: number): str
   return null;
 }
 
-function extractObjectLiteralKeys(objLiteral: string): string[] {
+function inferLiteralValueType(expr: ts.Expression): ExpectedJsonFieldType | null {
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr) || ts.isTemplateExpression(expr)) {
+    return 'string';
+  }
+  if (
+    ts.isNumericLiteral(expr) ||
+    (ts.isPrefixUnaryExpression(expr) && ts.isNumericLiteral(expr.operand))
+  ) {
+    return 'number';
+  }
+  if (expr.kind === ts.SyntaxKind.TrueKeyword || expr.kind === ts.SyntaxKind.FalseKeyword) {
+    return 'boolean';
+  }
+  if (ts.isArrayLiteralExpression(expr)) {
+    return 'array';
+  }
+  if (ts.isObjectLiteralExpression(expr)) {
+    return 'object';
+  }
+  return null;
+}
+
+function extractObjectLiteralShape(objLiteral: string): DtoShapeInfo {
   try {
     const sf = ts.createSourceFile(
       'obj.ts',
@@ -616,12 +920,19 @@ function extractObjectLiteralKeys(objLiteral: string): string[] {
       ts.ScriptKind.TS,
     );
     const keys: string[] = [];
+    const fieldTypes: Record<string, ExpectedFieldTypeSpec> = {};
     const visit = (node: ts.Node): void => {
       if (ts.isObjectLiteralExpression(node)) {
         for (const prop of node.properties) {
           if (ts.isPropertyAssignment(prop)) {
             const name = extractPropName(prop.name);
-            if (name) keys.push(name);
+            if (name) {
+              keys.push(name);
+              const litType = inferLiteralValueType(prop.initializer);
+              if (litType) {
+                fieldTypes[name] = { type: litType };
+              }
+            }
           } else if (ts.isShorthandPropertyAssignment(prop)) {
             keys.push(prop.name.text);
           }
@@ -631,20 +942,20 @@ function extractObjectLiteralKeys(objLiteral: string): string[] {
       ts.forEachChild(node, visit);
     };
     visit(sf);
-    return keys;
+    return { fields: keys, fieldTypes };
   } catch {
-    return [];
+    return { fields: [], fieldTypes: {} };
   }
 }
 
 const NEXT_ROUTE_BOUNDARY_RE =
   /@(?:Get|Post|Put|Patch|Delete|All|Controller)\(|\b(?:app|router|apiRouter|v\d+Router|fastify|server|instance|[a-zA-Z_$][\w$]*Router)\.(?:get|post|put|patch|delete|route)\(/i;
 
-function inferResponseFieldsFromWindow(
+function inferResponseShapeFromWindow(
   lines: string[],
   startLineIdx: number,
-  dtoMap: Map<string, string[]>,
-): string[] {
+  dtoMap: Map<string, DtoShapeInfo>,
+): DtoShapeInfo {
   const maxEnd = Math.min(lines.length, startLineIdx + 14);
   const windowLines: string[] = [];
   for (let i = startLineIdx; i < maxEnd; i += 1) {
@@ -654,17 +965,20 @@ function inferResponseFieldsFromWindow(
     windowLines.push(lines[i]);
   }
   const fields = new Set<string>();
+  const fieldTypes: Record<string, ExpectedFieldTypeSpec> = {};
 
   // 1. Check method return type annotation in window (e.g. `findAll(): Promise<OrderDto[]>`)
   for (const line of windowLines.slice(0, 5)) {
     const retTypeMatch = line.match(/\)\s*:\s*([A-Za-z0-9_<>{}\s,:;?|[\]]+?)(?:\s*\{|$)/);
     if (retTypeMatch) {
-      for (const f of extractInlineTypeFields(retTypeMatch[1], dtoMap)) {
+      const shape = extractInlineTypeShape(retTypeMatch[1], dtoMap);
+      for (const f of shape.fields) {
         fields.add(f);
       }
+      Object.assign(fieldTypes, shape.fieldTypes);
     }
   }
-  if (fields.size > 0) return Array.from(fields);
+  if (fields.size > 0) return { fields: Array.from(fields), fieldTypes };
 
   // 2. Scan handler window for happy-path `res.json({ ... })`, `reply.send({ ... })`, or `return { ... }`
   //    Explicitly skipping error branches like `res.status(401).json({ error: ... })`.
@@ -681,18 +995,19 @@ function inferResponseFieldsFromWindow(
     if (bracePos === -1) continue;
     const objLit = extractBalancedObjectLiteral(joined, bracePos);
     if (!objLit) continue;
-    const keys = extractObjectLiteralKeys(objLit);
-    if (keys.length === 0) continue;
+    const shape = extractObjectLiteralShape(objLit);
+    if (shape.fields.length === 0) continue;
     // Skip obvious error-only payloads (e.g. `{ error: 'Unauthorized' }`)
-    const nonErrorKeys = keys.filter((k) => !ERROR_BODY_ONLY_KEYS.has(k));
+    const nonErrorKeys = shape.fields.filter((k) => !ERROR_BODY_ONLY_KEYS.has(k));
     if (nonErrorKeys.length === 0) continue;
-    for (const k of keys) {
+    for (const k of shape.fields) {
       fields.add(k);
     }
+    Object.assign(fieldTypes, shape.fieldTypes);
     break;
   }
 
-  return Array.from(fields);
+  return { fields: Array.from(fields), fieldTypes };
 }
 
 // ============================================================================
@@ -747,6 +1062,7 @@ export function discoverApiEndpoints(
     method: HttpApiMethod;
     rawPath: string;
     expectedFields?: string[];
+    expectedFieldTypes?: Record<string, ExpectedFieldTypeSpec>;
     probableFilePath?: string;
     hasAuthGuard?: boolean;
     source: DiscoveredApiEndpoint['source'];
@@ -756,7 +1072,15 @@ export function discoverApiEndpoints(
       return;
     }
 
+    // Reject orphan single-param paths without any resource/controller prefix (e.g. "/:id" -> "/1")
+    if (/^\/(?::[a-zA-Z_][a-zA-Z0-9_-]*(?:\([^)]*\))?\??|\{[^}]+\}|\$\{[^}]+\}|<[^>]+>)$/.test(cleanedRaw)) {
+      return;
+    }
+
     const normalizedPath = normalizeApiPath(cleanedRaw);
+    if (normalizedPath === '/:param' || normalizedPath === '/') {
+      return;
+    }
     const dedupeKey = `${candidate.method} ${normalizedPath}`;
     const existing = byKey.get(dedupeKey);
 
@@ -769,6 +1093,9 @@ export function discoverApiEndpoints(
         materializedPath,
         hasDynamicParams,
         expectedFields: Array.from(new Set(candidate.expectedFields ?? [])),
+        ...(candidate.expectedFieldTypes && Object.keys(candidate.expectedFieldTypes).length > 0
+          ? { expectedFieldTypes: { ...candidate.expectedFieldTypes } }
+          : {}),
         ...(candidate.probableFilePath ? { probableFilePath: candidate.probableFilePath } : {}),
         hasAuthGuard: Boolean(candidate.hasAuthGuard),
         source: candidate.source,
@@ -776,12 +1103,16 @@ export function discoverApiEndpoints(
       return;
     }
 
-    // Merge richer rawPath, fields, auth guard, and prefer backend probableFilePath
+    // Merge richer rawPath, fields, fieldTypes, auth guard, and prefer backend probableFilePath
     const mergedRaw = pickRicherRawPath(existing.rawPath, cleanedRaw);
     const { materializedPath, hasDynamicParams } = materializeEndpointPath(mergedRaw);
     const mergedFields = Array.from(
       new Set([...existing.expectedFields, ...(candidate.expectedFields ?? [])]),
     );
+    const mergedFieldTypes: Record<string, ExpectedFieldTypeSpec> = {
+      ...(existing.expectedFieldTypes ?? {}),
+      ...(candidate.expectedFieldTypes ?? {}),
+    };
     const incomingBetterSource =
       sourcePriority(candidate.source) > sourcePriority(existing.source);
 
@@ -789,6 +1120,9 @@ export function discoverApiEndpoints(
     existing.materializedPath = materializedPath;
     existing.hasDynamicParams = existing.hasDynamicParams || hasDynamicParams;
     existing.expectedFields = mergedFields;
+    if (Object.keys(mergedFieldTypes).length > 0) {
+      existing.expectedFieldTypes = mergedFieldTypes;
+    }
     existing.hasAuthGuard = existing.hasAuthGuard || Boolean(candidate.hasAuthGuard);
 
     if (incomingBetterSource) {
@@ -920,14 +1254,17 @@ export function discoverApiEndpoints(
         const combined = joinPathSegments(prefix, routeSuffix);
 
         const nearbyBefore = fullLines.slice(Math.max(0, lineIdx - 3), lineIdx + 3).join('\n');
+        const explicitlyPublic = /@(?:Public|AllowAnonymous|SkipAuth|NoAuth)\b/.test(nearbyBefore);
         const hasAuthGuard =
-          Boolean(classAuthGuardByLine[lineIdx]) || /@(?:UseGuards|Auth)\b/.test(nearbyBefore);
-        const expectedFields = inferResponseFieldsFromWindow(fullLines, lineIdx, dtoMap);
+          !explicitlyPublic &&
+          (Boolean(classAuthGuardByLine[lineIdx]) || /@(?:UseGuards|Auth)\b/.test(nearbyBefore));
+        const shape = inferResponseShapeFromWindow(fullLines, lineIdx, dtoMap);
 
         registerCandidate({
           method,
           rawPath: combined,
-          expectedFields,
+          expectedFields: shape.fields,
+          expectedFieldTypes: shape.fieldTypes,
           probableFilePath: normPath,
           hasAuthGuard,
           source: 'backend',
@@ -942,16 +1279,20 @@ export function discoverApiEndpoints(
         const rawRoute = expMatch[3];
         if (!method || !rawRoute || !rawRoute.startsWith('/')) continue;
 
+        // Strip quoted string literals before checking middleware identifiers so route paths like
+        // '/api/auth/login' do not falsely trigger `hasAuthGuard` via the word "auth".
+        const lineWithoutStrings = line.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, '');
         const hasAuthGuard =
           /\b(?:auth|requireAuth|ensureAuth|authenticate|jwt|verifyToken|guard|protect|isAuthenticated|preHandler)\b/i.test(
-            line,
+            lineWithoutStrings,
           );
-        const expectedFields = inferResponseFieldsFromWindow(fullLines, lineIdx, dtoMap);
+        const shape = inferResponseShapeFromWindow(fullLines, lineIdx, dtoMap);
 
         registerCandidate({
           method,
           rawPath: rawRoute,
-          expectedFields,
+          expectedFields: shape.fields,
+          expectedFieldTypes: shape.fieldTypes,
           probableFilePath: normPath,
           hasAuthGuard,
           source: 'backend',
@@ -966,12 +1307,14 @@ export function discoverApiEndpoints(
         if (mMatch && uMatch && uMatch[1].startsWith('/')) {
           const method = toHttpApiMethod(mMatch[1]);
           if (method) {
-            const hasAuthGuard = /\b(?:preHandler|onRequest|auth|verify|guard)\b/i.test(block);
-            const expectedFields = inferResponseFieldsFromWindow(fullLines, lineIdx, dtoMap);
+            const blockWithoutStrings = block.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, '');
+            const hasAuthGuard = /\b(?:preHandler|onRequest|auth|verify|guard)\b/i.test(blockWithoutStrings);
+            const shape = inferResponseShapeFromWindow(fullLines, lineIdx, dtoMap);
             registerCandidate({
               method,
               rawPath: uMatch[1],
-              expectedFields,
+              expectedFields: shape.fields,
+              expectedFieldTypes: shape.fieldTypes,
               probableFilePath: normPath,
               hasAuthGuard,
               source: 'backend',
@@ -997,11 +1340,14 @@ export function discoverApiEndpoints(
           BASE_URL_TEMPLATE_PREFIX_RE.test(rawUrl.trim());
         if (!looksApi) continue;
 
-        const expectedFields = genericType ? extractInlineTypeFields(genericType, dtoMap) : [];
+        const shape = genericType
+          ? extractInlineTypeShape(genericType, dtoMap)
+          : { fields: [], fieldTypes: {} };
         registerCandidate({
           method,
           rawPath: rawUrl,
-          expectedFields,
+          expectedFields: shape.fields,
+          expectedFieldTypes: shape.fieldTypes,
           probableFilePath: normPath,
           hasAuthGuard: false,
           source: 'frontend',
@@ -1054,32 +1400,176 @@ export function discoverApiEndpoints(
 // 5. HTTP Execution, Response Preview Sanitization & Schema Validation
 // ============================================================================
 
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const BLOCKED_CUSTOM_AUTH_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'accept',
+  'content-type',
+]);
+
 function sanitizeHeaderValue(value: string | undefined): string | undefined {
   if (!value) return undefined;
   const cleaned = value.replace(/[\r\n]+/g, '').trim();
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+function addAuthTokenRedactions(map: Map<string, string>, rawValue: string): void {
+  const rawSupplied = rawValue.trim();
+  if (!rawSupplied) return;
+  const schemeMatch = /^(bearer|basic|token|apikey|api-key)\s+/i.exec(rawSupplied);
+  const strippedToken = rawSupplied.replace(/^(?:bearer|basic|token|apikey|api-key)\s+/i, '').trim();
+  if (schemeMatch) {
+    addSecretReplacement(map, rawSupplied, `${schemeMatch[1]} [REDACTED]`);
+  } else if (rawSupplied.length >= 3) {
+    addSecretVariants(map, rawSupplied, 3);
+  }
+  addSecretVariants(map, strippedToken, 3);
+  if (strippedToken.length > 0 && strippedToken.length < 3) {
+    addSecretReplacement(map, `Bearer ${strippedToken}`, 'Bearer [REDACTED]');
+    addSecretReplacement(map, `Basic ${strippedToken}`, 'Basic [REDACTED]');
+    addSecretReplacement(map, `"${strippedToken}"`, '"[REDACTED]"');
+    addSecretReplacement(map, `'${strippedToken}'`, "'[REDACTED]'");
+  }
+}
+
 function formatBearerHeader(token: string | undefined): string | undefined {
   const cleaned = sanitizeHeaderValue(token);
   if (!cleaned) return undefined;
-  if (/^bearer\s+/i.test(cleaned)) return cleaned;
+  if (/^(?:bearer|basic)\s+/i.test(cleaned)) return cleaned;
   return `Bearer ${cleaned}`;
+}
+
+function stripAuthSchemePrefix(token: string): string {
+  return token.replace(/^(?:bearer|basic)\s+/i, '').trim();
+}
+
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|auth|password|passwd|pwd|sig|signature|session(?:[_-]?id)?|jwt|cred(?:ential)?s?|bearer|cookie|key)=)([^&#\s"'`>]+)/gi;
+
+function sanitizeUrlForDisplay(urlInput: string | URL): string {
+  try {
+    const parsed = urlInput instanceof URL ? new URL(urlInput.toString()) : new URL(urlInput);
+    parsed.username = '';
+    parsed.password = '';
+    const baseWithoutSearch = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    if (!parsed.search) {
+      return baseWithoutSearch;
+    }
+    const entries: string[] = [];
+    for (const [k] of parsed.searchParams.entries()) {
+      entries.push(`${encodeURIComponent(k)}=[REDACTED]`);
+    }
+    const pathPart = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${pathPart}?${entries.join('&')}`;
+  } catch {
+    return String(urlInput).replace(SENSITIVE_QUERY_PARAM_RE, '$1[REDACTED]');
+  }
+}
+
+interface SecretReplacement {
+  match: string;
+  replacement: string;
+}
+
+function addSecretReplacement(
+  map: Map<string, string>,
+  match: string,
+  replacement = '[REDACTED]',
+): void {
+  if (!match) return;
+  if (!map.has(match)) {
+    map.set(match, replacement);
+  }
+}
+
+function addSecretVariants(map: Map<string, string>, raw: string | undefined, minLength = 3): void {
+  if (!raw) return;
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  if (trimmed.length >= minLength) {
+    addSecretReplacement(map, trimmed, '[REDACTED]');
+  }
+  try {
+    const decoded = decodeURIComponent(trimmed);
+    if (decoded !== trimmed && decoded.length >= minLength) {
+      addSecretReplacement(map, decoded, '[REDACTED]');
+    }
+  } catch {
+    // ignore malformed percent encoding
+  }
+  try {
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded !== trimmed && encoded.length >= minLength) {
+      addSecretReplacement(map, encoded, '[REDACTED]');
+    }
+  } catch {
+    // ignore encoding error
+  }
+}
+
+function addCookieHeaderRedactions(
+  map: Map<string, string>,
+  cookieHeader: string | undefined,
+): void {
+  if (!cookieHeader) return;
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const cookieName = trimmed.slice(0, eqIdx).trim();
+    let rawVal = trimmed.slice(eqIdx + 1).trim();
+    let quoteChar = '';
+    if (
+      (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
+      (rawVal.startsWith("'") && rawVal.endsWith("'"))
+    ) {
+      quoteChar = rawVal[0]!;
+      rawVal = rawVal.slice(1, -1);
+    }
+    if (rawVal.length >= 1) {
+      if (cookieName) {
+        // Preserve non-secret cookie name while redacting even ultra-short cookie values
+        addSecretReplacement(
+          map,
+          trimmed,
+          quoteChar ? `${cookieName}=${quoteChar}[REDACTED]${quoteChar}` : `${cookieName}=[REDACTED]`,
+        );
+      }
+      addSecretVariants(map, rawVal, 3);
+    }
+  }
+}
+
+function redactSecrets(input: string, secrets: SecretReplacement[]): string {
+  if (!input) return input;
+  let text = input;
+
+  // Redact longest matches first so full headers/key=value pairs/tokens are scrubbed cleanly
+  const orderedSecrets = [...secrets].sort((a, b) => b.match.length - a.match.length);
+  for (const entry of orderedSecrets) {
+    if (entry.match && entry.match.length > 0 && text.includes(entry.match)) {
+      text = text.split(entry.match).join(entry.replacement);
+    }
+  }
+
+  // Always redact sensitive URL query parameter values (e.g. ?api_key=..., ?token=...)
+  text = text.replace(SENSITIVE_QUERY_PARAM_RE, '$1[REDACTED]');
+  return text;
 }
 
 function truncateAndRedactPreview(
   rawBody: string,
-  secrets: string[],
+  secrets: SecretReplacement[],
   maxChars = RESPONSE_PREVIEW_MAX_CHARS,
 ): string {
   let text = rawBody.replace(/\s+/g, ' ').trim();
   if (!text) return '';
 
-  for (const secret of secrets) {
-    if (secret && secret.length >= 8 && text.includes(secret)) {
-      text = text.split(secret).join('[REDACTED]');
-    }
-  }
+  text = redactSecrets(text, secrets);
 
   if (text.length <= maxChars) return text;
   return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
@@ -1153,20 +1643,91 @@ function isJsonContentType(contentType: string): boolean {
   return lower.includes('application/json') || lower.includes('+json');
 }
 
+function isHtmlFallbackResponse(contentType: string, bodyText: string): boolean {
+  const lower = contentType.toLowerCase();
+  if (lower.includes('text/html') || lower.includes('application/xhtml')) {
+    return true;
+  }
+  if (!isJsonContentType(contentType)) {
+    const trimmed = bodyText.trimStart().toLowerCase();
+    if (
+      trimmed.startsWith('<!doctype html') ||
+      trimmed.startsWith('<html') ||
+      trimmed.startsWith('<app-root')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function checkMissingFieldsOnRecord(
+function describeRuntimeJsonType(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
+
+function matchesExpectedFieldType(value: unknown, expected: ExpectedJsonFieldType): boolean {
+  switch (expected) {
+    case 'string':
+      return typeof value === 'string';
+    case 'number':
+      return typeof value === 'number' && Number.isFinite(value);
+    case 'boolean':
+      return typeof value === 'boolean';
+    case 'array':
+      return Array.isArray(value);
+    case 'object':
+      return isPlainObject(value);
+  }
+}
+
+function checkRecordAgainstSchema(
   record: Record<string, unknown>,
   expectedFields: string[],
-): string[] {
-  return expectedFields.filter((field) => !Object.prototype.hasOwnProperty.call(record, field));
+  expectedFieldTypes: Record<string, ExpectedFieldTypeSpec> | undefined,
+  location: string,
+): { missing: string[]; violations: string[] } {
+  const missing: string[] = [];
+  const violations: string[] = [];
+
+  for (const field of expectedFields) {
+    const typeSpec = expectedFieldTypes?.[field];
+    if (!Object.prototype.hasOwnProperty.call(record, field)) {
+      if (!typeSpec?.optional) {
+        missing.push(field);
+        violations.push(`Missing expected DTO field "${field}" in ${location}.`);
+      }
+      continue;
+    }
+
+    if (typeSpec) {
+      const actualVal = record[field];
+      if (actualVal === null || actualVal === undefined) {
+        if (!typeSpec.nullable && !typeSpec.optional) {
+          violations.push(
+            `DTO field "${field}" type mismatch in ${location}: expected ${typeSpec.type}, got ${actualVal === null ? 'null' : 'undefined'}.`,
+          );
+        }
+      } else if (!matchesExpectedFieldType(actualVal, typeSpec.type)) {
+        violations.push(
+          `DTO field "${field}" type mismatch in ${location}: expected ${typeSpec.type}, got ${describeRuntimeJsonType(actualVal)}.`,
+        );
+      }
+    }
+  }
+
+  return { missing, violations };
 }
 
 function evaluateSchemaContract(
   parsedJson: unknown,
   expectedFields: string[],
+  expectedFieldTypes?: Record<string, ExpectedFieldTypeSpec>,
 ): string[] {
   if (expectedFields.length === 0) return [];
 
@@ -1181,8 +1742,12 @@ function evaluateSchemaContract(
         `Expected array of JSON objects with fields [${expectedFields.join(', ')}], got array of ${typeof first}.`,
       ];
     }
-    const missing = checkMissingFieldsOnRecord(first, expectedFields);
-    return missing.map((f) => `Missing expected DTO field "${f}" in response array item[0].`);
+    return checkRecordAgainstSchema(
+      first,
+      expectedFields,
+      expectedFieldTypes,
+      'response array item[0]',
+    ).violations;
   }
 
   if (!isPlainObject(parsedJson)) {
@@ -1192,12 +1757,18 @@ function evaluateSchemaContract(
     ];
   }
 
-  const topMissing = checkMissingFieldsOnRecord(parsedJson, expectedFields);
-  if (topMissing.length === 0) return [];
+  const topCheck = checkRecordAgainstSchema(
+    parsedJson,
+    expectedFields,
+    expectedFieldTypes,
+    'response object',
+  );
+  if (topCheck.missing.length === 0) {
+    return topCheck.violations;
+  }
 
   // Check common wrapper envelopes (e.g. { data: { ... } } or { items: [{ ... }] })
-  let bestMissing = topMissing;
-  let bestLocation = 'response object';
+  let bestCheck = topCheck;
 
   for (const envKey of RESPONSE_ENVELOPE_KEYS) {
     if (expectedFields.includes(envKey)) continue;
@@ -1206,22 +1777,30 @@ function evaluateSchemaContract(
     if (Array.isArray(inner)) {
       if (inner.length === 0) return [];
       if (isPlainObject(inner[0])) {
-        const innerMissing = checkMissingFieldsOnRecord(inner[0], expectedFields);
-        if (innerMissing.length < bestMissing.length) {
-          bestMissing = innerMissing;
-          bestLocation = `response.${envKey}[0]`;
+        const innerCheck = checkRecordAgainstSchema(
+          inner[0],
+          expectedFields,
+          expectedFieldTypes,
+          `response.${envKey}[0]`,
+        );
+        if (innerCheck.missing.length < bestCheck.missing.length) {
+          bestCheck = innerCheck;
         }
       }
     } else if (isPlainObject(inner)) {
-      const innerMissing = checkMissingFieldsOnRecord(inner, expectedFields);
-      if (innerMissing.length < bestMissing.length) {
-        bestMissing = innerMissing;
-        bestLocation = `response.${envKey}`;
+      const innerCheck = checkRecordAgainstSchema(
+        inner,
+        expectedFields,
+        expectedFieldTypes,
+        `response.${envKey}`,
+      );
+      if (innerCheck.missing.length < bestCheck.missing.length) {
+        bestCheck = innerCheck;
       }
     }
   }
 
-  return bestMissing.map((f) => `Missing expected DTO field "${f}" in ${bestLocation}.`);
+  return bestCheck.violations;
 }
 
 function makeTestCaseId(
@@ -1315,7 +1894,7 @@ export async function runBackendApiVerification(
 ): Promise<BackendApiVerificationReport> {
   // Security Guard FIRST — reject public / non-local / invalid URLs before any work or network I/O
   const parsedBaseUrl = validateApiBaseUrl(opts.apiBaseUrl);
-  const normalizedBaseUrl = parsedBaseUrl.toString().replace(/\/+$/, '');
+  const safeDisplayBaseUrl = sanitizeUrlForDisplay(parsedBaseUrl);
 
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
@@ -1327,19 +1906,102 @@ export async function runBackendApiVerification(
   );
   const maxEndpoints = opts.maxEndpoints ?? DEFAULT_MAX_ENDPOINTS;
 
-  const authHeader = formatBearerHeader(opts.bearerToken);
-  const cookieHeader = sanitizeHeaderValue(opts.cookieHeader);
-  const secretsToRedact = [
-    opts.bearerToken?.trim() ?? '',
-    authHeader ?? '',
-    cookieHeader ?? '',
-  ].filter((s) => s.length >= 8);
+  const explicitBearerHeader = formatBearerHeader(opts.bearerToken);
+  const explicitCookieHeader = sanitizeHeaderValue(opts.cookieHeader);
+  const storageCookies = Array.isArray(opts.storageStateCookies) ? opts.storageStateCookies : [];
 
-  const authHeaders: Record<string, string> = {
-    Accept: 'application/json',
-    ...(authHeader ? { Authorization: authHeader } : {}),
-    ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-  };
+  // Normalize optional custom authHeaders (case-insensitive handling for Authorization & Cookie,
+  // preserving custom API-key / JWT headers while redacting EVERY value).
+  let customAuthHeaderFromMap: string | undefined;
+  let customCookieHeaderFromMap: string | undefined;
+  const extraAuthHeaders: Record<string, string> = {};
+  const seenExtraHeaderLower = new Set<string>();
+
+  if (opts.authHeaders && isPlainObject(opts.authHeaders)) {
+    for (const [rawKey, rawVal] of Object.entries(opts.authHeaders)) {
+      if (typeof rawVal !== 'string') continue;
+      const cleanName = rawKey.trim();
+      const cleanVal = sanitizeHeaderValue(rawVal);
+      if (!cleanName || !cleanVal || !VALID_HEADER_NAME_RE.test(cleanName)) continue;
+      const lowerName = cleanName.toLowerCase();
+      if (BLOCKED_CUSTOM_AUTH_HEADERS.has(lowerName)) continue;
+
+      if (lowerName === 'authorization') {
+        if (!customAuthHeaderFromMap) {
+          customAuthHeaderFromMap = cleanVal;
+        }
+      } else if (lowerName === 'cookie') {
+        if (!customCookieHeaderFromMap) {
+          customCookieHeaderFromMap = cleanVal;
+        }
+      } else if (!seenExtraHeaderLower.has(lowerName)) {
+        seenExtraHeaderLower.add(lowerName);
+        extraAuthHeaders[cleanName] = cleanVal;
+      }
+    }
+  }
+
+  const authHeader = explicitBearerHeader ?? customAuthHeaderFromMap;
+  const effectiveCookieHeader = explicitCookieHeader ?? customCookieHeaderFromMap;
+  const hasCustomExtraAuthHeaders = Object.keys(extraAuthHeaders).length > 0;
+
+  const secretMap = new Map<string, string>();
+  if (opts.bearerToken) {
+    addAuthTokenRedactions(secretMap, opts.bearerToken);
+  }
+  if (authHeader) {
+    const schemeMatch = /^(bearer|basic)\s+/i.exec(authHeader);
+    addSecretReplacement(
+      secretMap,
+      authHeader,
+      schemeMatch ? `${schemeMatch[1]} [REDACTED]` : '[REDACTED]',
+    );
+    addSecretVariants(secretMap, stripAuthSchemePrefix(authHeader), 3);
+  }
+  if (effectiveCookieHeader) {
+    addCookieHeaderRedactions(secretMap, effectiveCookieHeader);
+  }
+  if (opts.authHeaders && isPlainObject(opts.authHeaders)) {
+    for (const [rawKey, rawVal] of Object.entries(opts.authHeaders)) {
+      if (typeof rawVal !== 'string') continue;
+      const cleanName = rawKey.trim();
+      const cleanVal = sanitizeHeaderValue(rawVal);
+      if (!cleanVal) continue;
+      const lowerName = cleanName.toLowerCase();
+      if (lowerName === 'cookie') {
+        addCookieHeaderRedactions(secretMap, cleanVal);
+      } else {
+        addAuthTokenRedactions(secretMap, cleanVal);
+        if (cleanName) {
+          addSecretReplacement(secretMap, `${cleanName}: ${cleanVal}`, `${cleanName}: [REDACTED]`);
+          addSecretReplacement(secretMap, `${cleanName}=${cleanVal}`, `${cleanName}=[REDACTED]`);
+        }
+        if (cleanVal.length > 0 && cleanVal.length < 3) {
+          addSecretReplacement(secretMap, `"${cleanVal}"`, '"[REDACTED]"');
+          addSecretReplacement(secretMap, `'${cleanVal}'`, "'[REDACTED]'");
+        }
+      }
+    }
+  }
+  for (const cookie of storageCookies) {
+    if (typeof cookie.value === 'string' && cookie.value.trim().length > 0) {
+      const cleanVal = cookie.value.trim();
+      if (typeof cookie.name === 'string' && cookie.name.trim()) {
+        const cleanName = cookie.name.trim();
+        addSecretReplacement(secretMap, `${cleanName}=${cleanVal}`, `${cleanName}=[REDACTED]`);
+      }
+      addSecretVariants(secretMap, cleanVal, 3);
+    }
+  }
+  for (const [qKey, qVal] of parsedBaseUrl.searchParams.entries()) {
+    if (qVal.trim().length > 0) {
+      addSecretReplacement(secretMap, `${qKey}=${qVal}`, `${qKey}=[REDACTED]`);
+      addSecretVariants(secretMap, qVal, 3);
+    }
+  }
+  const secretsToRedact: SecretReplacement[] = Array.from(secretMap.entries()).map(
+    ([match, replacement]) => ({ match, replacement }),
+  );
 
   const unauthHeaders: Record<string, string> = {
     Accept: 'application/json',
@@ -1351,7 +2013,20 @@ export async function runBackendApiVerification(
 
   for (const ep of endpoints) {
     const targetUrl = buildSafeEndpointUrl(parsedBaseUrl, ep.materializedPath);
+    const displayTargetUrl = sanitizeUrlForDisplay(targetUrl);
     const displayEndpoint = ep.materializedPath;
+    const endpointCookieHeader =
+      effectiveCookieHeader ??
+      (storageCookies.length > 0
+        ? sanitizeHeaderValue(buildCookieHeaderForUrl(storageCookies, targetUrl))
+        : undefined);
+    const requestAuthHeaders: Record<string, string> = {
+      Accept: 'application/json',
+      ...extraAuthHeaders,
+      ...(authHeader ? { Authorization: authHeader } : {}),
+      ...(endpointCookieHeader ? { Cookie: endpointCookieHeader } : {}),
+    };
+    const hasProvidedAuth = Boolean(authHeader || endpointCookieHeader || hasCustomExtraAuthHeaders);
 
     // ----------------------------------------------------------------------
     // Mode 1 & 2: happy-path + schema-contract (for safe non-destructive GET)
@@ -1361,7 +2036,7 @@ export async function runBackendApiVerification(
       const outcome = await executeHttpRequest({
         url: targetUrl,
         method: 'GET',
-        headers: authHeaders,
+        headers: requestAuthHeaders,
         timeoutMs,
       });
 
@@ -1380,7 +2055,8 @@ export async function runBackendApiVerification(
         try {
           parsedJson = JSON.parse(outcome.bodyText);
         } catch (err) {
-          jsonParseError = err instanceof Error ? err.message : String(err);
+          const rawParseErr = err instanceof Error ? err.message : String(err);
+          jsonParseError = redactSecrets(rawParseErr, secretsToRedact);
         }
       }
 
@@ -1399,6 +2075,15 @@ export async function runBackendApiVerification(
           happyStatus = 'failed';
           happyViolations.push(`Invalid JSON body for content-type "${outcome.contentType}": ${jsonParseError}`);
           happyError = `GET ${displayEndpoint} returned content-type "${outcome.contentType}" with malformed JSON: ${jsonParseError}`;
+        } else if (
+          outcome.status !== 204 &&
+          isHtmlFallbackResponse(outcome.contentType, outcome.bodyText)
+        ) {
+          happyStatus = 'failed';
+          happyViolations.push(
+            `Expected JSON API response, got HTML (${outcome.contentType || 'text/html'}) — likely an SPA index.html fallback or unregistered API route.`,
+          );
+          happyError = `GET ${displayEndpoint} returned HTTP ${outcome.status} HTML (${outcome.contentType || 'text/html'}) instead of JSON API payload (SPA fallback detected).`;
         } else {
           happyStatus = 'passed';
         }
@@ -1408,15 +2093,18 @@ export async function runBackendApiVerification(
         happyStatus = 'failed';
         happyError =
           outcome.status === 401 || outcome.status === 403
-            ? `GET ${displayEndpoint} returned HTTP ${outcome.status} (${authHeader || cookieHeader ? 'provided credentials rejected' : 'provide bearerToken or cookieHeader to test authenticated happy-path'}).`
+            ? `GET ${displayEndpoint} returned HTTP ${outcome.status} (${hasProvidedAuth ? 'provided credentials rejected' : 'provide bearerToken, cookieHeader, or authHeaders to test authenticated happy-path'}).`
             : `GET ${displayEndpoint} returned unexpected HTTP ${outcome.status} (expected ${expectedStatuses.join('/')}).`;
       }
+
+      const redactedHappyViolations = happyViolations.map((v) => redactSecrets(v, secretsToRedact));
+      const redactedHappyError = happyError ? redactSecrets(happyError, secretsToRedact) : undefined;
 
       results.push({
         id: makeTestCaseId(++tcSeq, 'GET', displayEndpoint, 'happy-path'),
         method: 'GET',
         endpoint: displayEndpoint,
-        url: targetUrl,
+        url: displayTargetUrl,
         kind: 'happy-path',
         title: `Happy path: GET ${displayEndpoint}`,
         expectedStatus: expectedStatuses,
@@ -1424,8 +2112,8 @@ export async function runBackendApiVerification(
         status: happyStatus,
         durationMs: outcome.durationMs,
         ...(preview ? { responsePreview: preview } : {}),
-        schemaViolations: happyViolations,
-        ...(happyError ? { error: happyError } : {}),
+        schemaViolations: redactedHappyViolations,
+        ...(redactedHappyError ? { error: redactedHappyError } : {}),
         ...(ep.probableFilePath ? { probableFilePath: ep.probableFilePath } : {}),
       });
 
@@ -1465,7 +2153,11 @@ export async function runBackendApiVerification(
             );
             schemaError = `Schema contract violation on GET ${displayEndpoint}: non-JSON response.`;
           } else {
-            const fieldErrors = evaluateSchemaContract(fallbackParsed, ep.expectedFields);
+            const fieldErrors = evaluateSchemaContract(
+              fallbackParsed,
+              ep.expectedFields,
+              ep.expectedFieldTypes,
+            );
             if (fieldErrors.length > 0) {
               schemaStatus = 'failed';
               schemaViolations.push(...fieldErrors);
@@ -1473,7 +2165,11 @@ export async function runBackendApiVerification(
             }
           }
         } else {
-          const fieldErrors = evaluateSchemaContract(parsedJson, ep.expectedFields);
+          const fieldErrors = evaluateSchemaContract(
+            parsedJson,
+            ep.expectedFields,
+            ep.expectedFieldTypes,
+          );
           if (fieldErrors.length > 0) {
             schemaStatus = 'failed';
             schemaViolations.push(...fieldErrors);
@@ -1481,11 +2177,18 @@ export async function runBackendApiVerification(
           }
         }
 
+        const redactedSchemaViolations = schemaViolations.map((v) =>
+          redactSecrets(v, secretsToRedact),
+        );
+        const redactedSchemaError = schemaError
+          ? redactSecrets(schemaError, secretsToRedact)
+          : undefined;
+
         results.push({
           id: makeTestCaseId(++tcSeq, 'GET', displayEndpoint, 'schema-contract'),
           method: 'GET',
           endpoint: displayEndpoint,
-          url: targetUrl,
+          url: displayTargetUrl,
           kind: 'schema-contract',
           title: `Schema contract: GET ${displayEndpoint}${ep.expectedFields.length > 0 ? ` (${ep.expectedFields.join(', ')})` : ''}`,
           expectedStatus: [200],
@@ -1493,8 +2196,8 @@ export async function runBackendApiVerification(
           status: schemaStatus,
           durationMs: 0,
           ...(preview ? { responsePreview: preview } : {}),
-          schemaViolations,
-          ...(schemaError ? { error: schemaError } : {}),
+          schemaViolations: redactedSchemaViolations,
+          ...(redactedSchemaError ? { error: redactedSchemaError } : {}),
           ...(ep.probableFilePath ? { probableFilePath: ep.probableFilePath } : {}),
         });
       }
@@ -1537,11 +2240,13 @@ export async function runBackendApiVerification(
         authError = `Protected endpoint ${ep.method} ${displayEndpoint} returned HTTP ${outcome.status} without auth (expected 401 or 403).`;
       }
 
+      const redactedAuthError = authError ? redactSecrets(authError, secretsToRedact) : undefined;
+
       results.push({
         id: makeTestCaseId(++tcSeq, ep.method, displayEndpoint, 'missing-auth'),
         method: ep.method,
         endpoint: displayEndpoint,
-        url: targetUrl,
+        url: displayTargetUrl,
         kind: 'missing-auth',
         title: `Auth guard check (missing-auth): ${ep.method} ${displayEndpoint}`,
         expectedStatus: expectedStatuses,
@@ -1550,7 +2255,7 @@ export async function runBackendApiVerification(
         durationMs: outcome.durationMs,
         ...(preview ? { responsePreview: preview } : {}),
         schemaViolations: [],
-        ...(authError ? { error: authError } : {}),
+        ...(redactedAuthError ? { error: redactedAuthError } : {}),
         ...(ep.probableFilePath ? { probableFilePath: ep.probableFilePath } : {}),
       });
     }
@@ -1563,7 +2268,7 @@ export async function runBackendApiVerification(
         url: targetUrl,
         method: ep.method,
         headers: {
-          ...authHeaders,
+          ...requestAuthHeaders,
           'Content-Type': 'application/json',
         },
         body: '{}',
@@ -1571,7 +2276,7 @@ export async function runBackendApiVerification(
       });
 
       const preview = truncateAndRedactPreview(outcome.bodyText, secretsToRedact);
-      const expectedStatuses = [400, 422, 401, 403];
+      const expectedStatuses = [400, 422];
       let payloadStatus: BackendApiTestCaseResult['status'] = 'failed';
       let payloadError: string | undefined;
 
@@ -1583,19 +2288,34 @@ export async function runBackendApiVerification(
         payloadError = `SERVER CRASH (HTTP ${outcome.status}): ${ep.method} ${displayEndpoint} crashed on empty/invalid JSON payload '{}' instead of returning graceful validation error (400/422).`;
       } else if (expectedStatuses.includes(outcome.status)) {
         payloadStatus = 'passed';
+      } else if (outcome.status === 401 && isPublicUnauthEndpoint(ep)) {
+        // Public auth endpoints (e.g. /auth/login, /auth/refresh) may validly return 401 on empty credentials `{}`
+        payloadStatus = 'passed';
+      } else if (outcome.status === 401 || outcome.status === 403) {
+        if (!hasProvidedAuth) {
+          payloadStatus = 'skipped';
+          payloadError = `Skipped bad-payload check: ${ep.method} ${displayEndpoint} returned HTTP ${outcome.status} before reaching payload validation (provide bearerToken, cookieHeader, or authHeaders to test validation).`;
+        } else {
+          payloadStatus = 'failed';
+          payloadError = `Auth rejected (HTTP ${outcome.status}) on bad-payload test for ${ep.method} ${displayEndpoint}: request did not reach payload validation (expected 400 or 422).`;
+        }
       } else if (outcome.status >= 200 && outcome.status < 300) {
         payloadStatus = 'failed';
         payloadError = `Missing payload validation: ${ep.method} ${displayEndpoint} accepted empty '{}' payload with HTTP ${outcome.status} instead of rejecting with 400 or 422.`;
       } else {
         payloadStatus = 'failed';
-        payloadError = `Unexpected HTTP ${outcome.status} on bad-payload test for ${ep.method} ${displayEndpoint} (expected 400, 422, 401, or 403).`;
+        payloadError = `Unexpected HTTP ${outcome.status} on bad-payload test for ${ep.method} ${displayEndpoint} (expected 400 or 422).`;
       }
+
+      const redactedPayloadError = payloadError
+        ? redactSecrets(payloadError, secretsToRedact)
+        : undefined;
 
       results.push({
         id: makeTestCaseId(++tcSeq, ep.method, displayEndpoint, 'bad-payload'),
         method: ep.method,
         endpoint: displayEndpoint,
-        url: targetUrl,
+        url: displayTargetUrl,
         kind: 'bad-payload',
         title: `Bad payload resilience: ${ep.method} ${displayEndpoint}`,
         expectedStatus: expectedStatuses,
@@ -1604,7 +2324,7 @@ export async function runBackendApiVerification(
         durationMs: outcome.durationMs,
         ...(preview ? { responsePreview: preview } : {}),
         schemaViolations: [],
-        ...(payloadError ? { error: payloadError } : {}),
+        ...(redactedPayloadError ? { error: redactedPayloadError } : {}),
         ...(ep.probableFilePath ? { probableFilePath: ep.probableFilePath } : {}),
       });
     }
@@ -1622,17 +2342,18 @@ export async function runBackendApiVerification(
   const status: BackendApiVerificationReport['status'] =
     totals.failed > 0 ? 'failed' : totals.passed > 0 ? 'passed' : 'skipped';
 
-  const agentFeedbackPrompt = buildApiAgentFeedbackPrompt({
-    apiBaseUrl: normalizedBaseUrl,
+  const rawAgentFeedbackPrompt = buildApiAgentFeedbackPrompt({
+    apiBaseUrl: safeDisplayBaseUrl,
     status,
     totals,
     results,
   });
+  const agentFeedbackPrompt = redactSecrets(rawAgentFeedbackPrompt, secretsToRedact);
 
   return {
     id: reportId,
     runId: run.id,
-    apiBaseUrl: normalizedBaseUrl,
+    apiBaseUrl: safeDisplayBaseUrl,
     startedAt,
     completedAt,
     durationMs: completedMs - startedMs,

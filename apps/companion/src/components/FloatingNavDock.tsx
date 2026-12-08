@@ -176,9 +176,18 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
     triggerHaptic('selection');
   };
 
-  const bumpIconAnim = useCallback((id: FloatingNavTabId) => {
-    setAnimKeys((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+  const prefersReducedMotion = useCallback((): boolean => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }, []);
+
+  const bumpIconAnim = useCallback(
+    (id: FloatingNavTabId) => {
+      if (prefersReducedMotion()) return;
+      setAnimKeys((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+    },
+    [prefersReducedMotion]
+  );
 
   const applyVisuals = useCallback(
     (pos: number, vel: number, dragging: boolean) => {
@@ -186,30 +195,54 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
       const pillEl = pillRef.current;
       if (!dockEl || !pillEl || items.length === 0) return;
 
+      const reduced = prefersReducedMotion();
       const innerW = Math.max(0, dockEl.clientWidth - 10);
       const slotW = innerW / items.length;
-      const stretch = Math.min(0.28, Math.abs(vel) * 1.1);
-      const sx = 1 + stretch + (dragging ? 0.04 : 0);
-      const sy = 1 - stretch * 0.36 + (dragging ? 0.02 : 0);
+      const stretch = reduced ? 0 : Math.min(0.28, Math.abs(vel) * 1.1);
+      const sx = reduced ? 1 : 1 + stretch + (dragging ? 0.04 : 0);
+      const sy = reduced ? 1 : 1 - stretch * 0.36 + (dragging ? 0.02 : 0);
 
       pillEl.style.width = `${slotW}px`;
-      pillEl.style.transform = `translate3d(${(pos * slotW).toFixed(2)}px, 0, 0) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`;
+      pillEl.style.transform = reduced
+        ? `translate3d(${(pos * slotW).toFixed(2)}px, 0, 0)`
+        : `translate3d(${(pos * slotW).toFixed(2)}px, 0, 0) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`;
 
       for (let i = 0; i < items.length; i++) {
         const inner = innerRefs.current[i];
         if (!inner) continue;
+        if (reduced) {
+          inner.style.transform = '';
+          continue;
+        }
         const prox = Math.max(0, 1 - Math.abs(pos - i));
         inner.style.transform = `scale(${(1 + prox * 0.1).toFixed(3)}) translateY(${(-prox * 1.1).toFixed(2)}px)`;
       }
     },
-    [items.length]
+    [items.length, prefersReducedMotion]
   );
 
   const startLoop = useCallback(() => {
     const p = physRef.current;
+    if (prefersReducedMotion()) {
+      if (p.rafId) {
+        window.cancelAnimationFrame(p.rafId);
+        p.rafId = 0;
+      }
+      p.pos = p.target;
+      p.vel = 0;
+      applyVisuals(p.pos, 0, false);
+      return;
+    }
     if (p.rafId) return;
 
     const step = () => {
+      if (prefersReducedMotion()) {
+        p.pos = p.target;
+        p.vel = 0;
+        applyVisuals(p.pos, 0, false);
+        p.rafId = 0;
+        return;
+      }
       const k = p.dragging ? 0.34 : 0.17;
       const damp = p.dragging ? 0.62 : 0.72;
       p.vel = (p.vel + (p.target - p.pos) * k) * damp;
@@ -229,7 +262,7 @@ export const FloatingNavDock: React.FC<FloatingNavDockProps> = ({
     };
 
     p.rafId = window.requestAnimationFrame(step);
-  }, [applyVisuals]);
+  }, [applyVisuals, prefersReducedMotion]);
 
   // Sync external tab changes (e.g. clicking a PR in Inbox jumps to 60s PR)
   useEffect(() => {

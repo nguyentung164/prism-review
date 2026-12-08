@@ -26,7 +26,7 @@ Tổng hợp chốt chặn Merge (`Critical chưa xử lý`, `tsc vỡ caller ng
 ![PR Briefing & Merge Readiness Gate](docs/screenshots/pr-briefing-merge-gate.png)
 
 ### 4. Verification Studio — TestSprite E2E, Autify Self-Healing & Visual Regression Diff
-Tự sinh kịch bản E2E Playwright từ diff PR, tự chữa selector E2E bị đổi tên (Autify-style Self-Healing), chụp & kéo thanh so sánh **Visual Diff Trước ↔ Sau** bằng headless Chromium thật, và cung cấp **MCP Server (7 tools)** kết nối trực tiếp với AI Agent.
+Tự sinh kịch bản E2E Playwright từ diff PR, tự chữa selector E2E bị đổi tên (Autify-style Self-Healing), chụp & kéo thanh so sánh **Visual Diff Trước ↔ Sau** bằng headless Chromium thật, và cung cấp **MCP Server (9 tools)** kết nối trực tiếp với AI Agent.
 
 ![Verification Studio Visual Regression Diff](docs/screenshots/verification-studio-visual-diff.png)
 

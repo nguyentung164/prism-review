@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -57,8 +57,9 @@ function formatGoldenEnum(
       if (value === 'mixed') return 'Hỗn hợp';
       return value;
     case 'state':
-      if (value === 'signals') return 'Signals';
-      if (value === 'rxjs-subject') return 'RxJS Subject';
+      if (value === 'signals' || value === 'signal') return 'Signals';
+      if (value === 'rxjs-subject' || value === 'rxjs') return 'RxJS Subject';
+      if (value === 'ngrx') return 'NgRx';
       if (value === 'mixed') return 'Hỗn hợp';
       return value;
     case 'controlFlow':
@@ -77,6 +78,24 @@ function formatGoldenEnum(
   }
 }
 
+function formatRepoBaselineHint(canonicalLabel: string, repoBaseline?: string): string | null {
+  const raw = repoBaseline?.trim();
+  if (!raw) return null;
+  let cleaned = raw;
+  const canonical = canonicalLabel.trim();
+  if (canonical && cleaned.toLowerCase().startsWith(canonical.toLowerCase())) {
+    cleaned = cleaned.slice(canonical.length).trim();
+  }
+  if (!cleaned) return null;
+  if (cleaned.startsWith('(') && cleaned.endsWith(')')) {
+    return cleaned;
+  }
+  if (cleaned.includes('(') || cleaned.includes(')')) {
+    return `· ${cleaned}`;
+  }
+  return `(${cleaned})`;
+}
+
 export type InspectorTab = 'drift' | 'dna' | 'blast' | 'accepted';
 
 interface InspectorDrawerProps {
@@ -88,6 +107,7 @@ interface InspectorDrawerProps {
   onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onUnacceptFinding: (findingId: string) => void;
+  onDeleteManualFinding?: (findingId: string) => void;
   onOpenExport: (initialTab: 'github' | 'prompt') => void;
   appliedPatches?: Record<string, AppliedLocalPatchSummary>;
   applyingFindingId?: string | null;
@@ -110,6 +130,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     onJumpToFile,
     onPeekFile,
     onUnacceptFinding,
+    onDeleteManualFinding,
     onOpenExport,
     appliedPatches,
     applyingFindingId,
@@ -168,6 +189,42 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
           ),
       [blastCallers]
     );
+
+    const otherBrokenUnits = useMemo(() => {
+      const currentId = selectedUnit?.id;
+      return run.units
+        .filter((u) => u.id !== currentId && u.blastRadius.some((b) => b.compilerBroken))
+        .map((u) => ({
+          id: u.id,
+          name: u.name,
+          brokenCount: u.blastRadius.filter((b) => b.compilerBroken).length,
+          firstFilePath: u.files[0]?.path
+        }))
+        .filter((u): u is { id: string; name: string; brokenCount: number; firstFilePath: string } =>
+          Boolean(u.firstFilePath)
+        );
+    }, [run.units, selectedUnit?.id]);
+
+    const fallbackCompilerErrorTarget = useMemo(() => {
+      if (otherBrokenUnits.length > 0) return null;
+      if (!run.compilerCheck?.ran || run.compilerCheck.totalErrors <= 0) return null;
+      const compilerFinding = run.findings.find(
+        (f) =>
+          !f.shadow &&
+          f.unitId !== selectedUnit?.id &&
+          (/(?:tsc|ngc|compiler|typecheck)/i.test(f.ruleId) ||
+            /\b(?:TS|NG)\d{4}\b/.test(`${f.title} ${f.message}`))
+      );
+      if (!compilerFinding) return null;
+      const targetUnit = run.units.find((u) => u.id === compilerFinding.unitId);
+      if (!targetUnit) return null;
+      return {
+        unitName: targetUnit.name,
+        filePath: compilerFinding.filePath,
+        findingId: compilerFinding.id,
+        line: compilerFinding.line
+      };
+    }, [otherBrokenUnits.length, run.compilerCheck, run.findings, run.units, selectedUnit?.id]);
 
     const tabs: Array<{
       id: InspectorTab;
@@ -292,6 +349,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
         <div className="flex-1 overflow-y-auto p-3.5">
           {activeTab === 'drift' && (
             <DriftPanel
+              runId={run.id}
               metrics={run.consistencyMetrics}
               onJumpToFile={onJumpToFile}
             />
@@ -313,6 +371,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
               compilerCheck={run.compilerCheck}
               externalCallers={externalCallers}
               internalCallers={internalCallers}
+              otherBrokenUnits={otherBrokenUnits}
+              fallbackCompilerErrorTarget={fallbackCompilerErrorTarget}
               onJumpToFile={onJumpToFile}
               onPeekFile={onPeekFile}
               onOpenInEditor={onOpenInEditor}
@@ -324,6 +384,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
             <AcceptedQueuePanel
               accepted={acceptedFindings}
               onUnaccept={onUnacceptFinding}
+              onDeleteManualFinding={onDeleteManualFinding}
               onJumpToFile={onJumpToFile}
               onOpenExport={onOpenExport}
               appliedPatches={appliedPatches}
@@ -346,10 +407,15 @@ InspectorDrawer.displayName = 'InspectorDrawer';
 // ── 1. Consistency Drift Panel ───────────────────────────────────────────────
 
 const DriftPanel: React.FC<{
+  runId: string;
   metrics: ConsistencyMetric[];
   onJumpToFile: (filePath: string) => void;
-}> = ({ metrics, onJumpToFile }) => {
+}> = ({ runId, metrics, onJumpToFile }) => {
   const [expandedMetrics, setExpandedMetrics] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setExpandedMetrics({});
+  }, [runId]);
 
   if (metrics.length === 0) {
     return (
@@ -385,9 +451,15 @@ const DriftPanel: React.FC<{
                   <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
                     {metric.canonicalLabel}
                   </span>
-                  {metric.repoBaseline && (
-                    <span className="ml-1 opacity-80">({metric.repoBaseline})</span>
-                  )}
+                  {(() => {
+                    const baselineHint = formatRepoBaselineHint(
+                      metric.canonicalLabel,
+                      metric.repoBaseline
+                    );
+                    return baselineHint ? (
+                      <span className="ml-1 opacity-80">{baselineHint}</span>
+                    ) : null;
+                  })()}
                 </div>
               </div>
               <span
@@ -686,6 +758,18 @@ const BlastRadiusPanel: React.FC<{
   compilerCheck?: CompilerCheckSummary;
   externalCallers: AngularUnit['blastRadius'];
   internalCallers: AngularUnit['blastRadius'];
+  otherBrokenUnits: Array<{
+    id: string;
+    name: string;
+    brokenCount: number;
+    firstFilePath: string;
+  }>;
+  fallbackCompilerErrorTarget?: {
+    unitName: string;
+    filePath: string;
+    findingId?: string;
+    line?: number;
+  } | null;
   onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
@@ -695,6 +779,8 @@ const BlastRadiusPanel: React.FC<{
   compilerCheck,
   externalCallers,
   internalCallers,
+  otherBrokenUnits,
+  fallbackCompilerErrorTarget = null,
   onJumpToFile,
   onPeekFile,
   onOpenInEditor,
@@ -702,6 +788,7 @@ const BlastRadiusPanel: React.FC<{
 }) => {
   const compilerToolName =
     compilerCheck && compilerCheck.tool !== 'none' ? compilerCheck.tool : 'tsc';
+  const compilerErrorLabel = compilerCheck?.tool === 'ngc' ? 'ngc' : 'TS';
   const compilerBanner = compilerCheck ? (
     compilerCheck.ran ? (
       <div
@@ -725,7 +812,7 @@ const BlastRadiusPanel: React.FC<{
             {compilerCheck.brokenExternalCallers > 0
               ? `${compilerToolName}: ${compilerCheck.brokenExternalCallers} caller vỡ build (Toàn PR)`
               : compilerCheck.totalErrors > 0
-                ? `${compilerCheck.totalErrors} lỗi TS (0 caller ngoài PR vỡ · Toàn PR)`
+                ? `${compilerCheck.totalErrors} lỗi ${compilerErrorLabel} (0 caller ngoài PR vỡ · Toàn PR)`
                 : `✓ Build sạch · 0 caller vỡ (Toàn PR)`}
           </span>
         </span>
@@ -764,10 +851,39 @@ const BlastRadiusPanel: React.FC<{
     )
   ) : null;
 
+  const brokenExternalCount = externalCallers.filter((c) => c.compilerBroken).length;
+  const brokenUnitsJumpBox =
+    otherBrokenUnits.length > 0 && brokenExternalCount === 0 ? (
+      <div className="rounded-xl bg-rose-500/10 p-2.5">
+        <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-semibold text-rose-700 dark:text-rose-300">
+          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+          <span>Unit khác đang gây vỡ build ({otherBrokenUnits.length}):</span>
+        </div>
+        <div className="flex flex-col gap-1">
+          {otherBrokenUnits.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onJumpToFile(item.firstFilePath)}
+              className="group flex w-full items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)]/85 px-2.5 py-1.5 text-left text-[11px] transition-colors hover:bg-[var(--bg-surface)]"
+              title={`Nhảy tới ${item.name} (${item.firstFilePath})`}
+            >
+              <span className="truncate font-semibold text-[var(--text-primary)]">{item.name}</span>
+              <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] font-semibold text-rose-700 dark:text-rose-300">
+                <span>{item.brokenCount} vỡ build</span>
+                <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+    ) : null;
+
   if (!unit) {
     return (
       <div className="flex flex-col gap-3">
         {compilerBanner}
+        {brokenUnitsJumpBox}
         <EmptyInspector
           icon={<Radio className="h-6 w-6 text-[var(--text-muted)]" />}
           title="Chưa chọn Unit"
@@ -778,14 +894,61 @@ const BlastRadiusPanel: React.FC<{
   }
 
   if (externalCallers.length === 0 && internalCallers.length === 0) {
+    const hasPrCompilerWarning =
+      otherBrokenUnits.length > 0 || Boolean(compilerCheck && compilerCheck.totalErrors > 0);
     return (
       <div className="flex flex-col gap-3">
         {compilerBanner}
-        <EmptyInspector
-          icon={<Radio className="h-6 w-6 text-emerald-700 dark:text-emerald-400" />}
-          title="Unit này không có caller bị ảnh hưởng"
-          sub={`Không tìm thấy file nào bên ngoài PR đang gọi trực tiếp symbol đã thay đổi trong ${unit.name} (Unit đang chọn).`}
-        />
+        {brokenUnitsJumpBox}
+        {hasPrCompilerWarning ? (
+          <div
+            role="alert"
+            className="flex flex-col items-center justify-center rounded-xl bg-amber-500/12 px-4 py-8 text-center"
+          >
+            <AlertTriangle className="h-6 w-6 text-amber-700 dark:text-amber-300" />
+            <div className="mt-2.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
+              {otherBrokenUnits.length > 0
+                ? `Unit này không có caller trực tiếp, nhưng PR có ${otherBrokenUnits.length} unit vỡ build`
+                : `Unit này không có caller trực tiếp, nhưng PR có ${compilerCheck?.totalErrors ?? 0} lỗi ${compilerErrorLabel}`}
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+              {otherBrokenUnits.length > 0
+                ? `Không tìm thấy file nào gọi trực tiếp ${unit.name}, nhưng trình biên dịch (${compilerToolName}) báo vỡ build ở unit khác trong PR.`
+                : `Không tìm thấy file nào gọi trực tiếp ${unit.name}, tuy nhiên ${compilerToolName} vẫn ghi nhận lỗi biên dịch trong PR này.`}
+            </p>
+            {otherBrokenUnits.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => onJumpToFile(otherBrokenUnits[0].firstFilePath)}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-rose-500/16 px-3 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-200"
+              >
+                <span>Nhảy tới {otherBrokenUnits[0].name}</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            ) : fallbackCompilerErrorTarget ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onJumpToFile(
+                    fallbackCompilerErrorTarget.filePath,
+                    fallbackCompilerErrorTarget.findingId,
+                    fallbackCompilerErrorTarget.line
+                  )
+                }
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-3 py-1.5 text-[11px] font-semibold text-amber-900 transition-colors hover:bg-amber-500/30 dark:text-amber-200"
+              >
+                <span>Nhảy tới {fallbackCompilerErrorTarget.unitName}</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            ) : null}
+          </div>
+        ) : (
+          <EmptyInspector
+            icon={<Radio className="h-6 w-6 text-emerald-700 dark:text-emerald-400" />}
+            title="Unit này không có caller bị ảnh hưởng"
+            sub={`Không tìm thấy file nào bên ngoài PR đang gọi trực tiếp symbol đã thay đổi trong ${unit.name} (Unit đang chọn).`}
+          />
+        )}
       </div>
     );
   }
@@ -794,11 +957,11 @@ const BlastRadiusPanel: React.FC<{
   const allCallers = [...externalCallers, ...internalCallers];
   const uniqueSymbols = Array.from(new Set(allCallers.map((c) => c.symbol).filter(Boolean)));
   const sharedSymbol = uniqueSymbols.length === 1 ? uniqueSymbols[0] : null;
-  const brokenExternalCount = externalCallers.filter((c) => c.compilerBroken).length;
 
   return (
     <div className="flex flex-col gap-3">
       {compilerBanner}
+      {brokenUnitsJumpBox}
 
       <div className="text-[11px] leading-relaxed text-[var(--text-muted)]">
         Các vị trí đang phụ thuộc vào{' '}
@@ -949,6 +1112,7 @@ const BlastRadiusPanel: React.FC<{
 const AcceptedQueuePanel: React.FC<{
   accepted: Finding[];
   onUnaccept: (findingId: string) => void;
+  onDeleteManualFinding?: (findingId: string) => void;
   onJumpToFile: (filePath: string, findingId?: string, line?: number) => void;
   onOpenExport: (initialTab: 'github' | 'prompt') => void;
   appliedPatches?: Record<string, AppliedLocalPatchSummary>;
@@ -961,6 +1125,7 @@ const AcceptedQueuePanel: React.FC<{
 }> = ({
   accepted,
   onUnaccept,
+  onDeleteManualFinding,
   onJumpToFile,
   onOpenExport,
   appliedPatches,
@@ -1056,7 +1221,11 @@ const AcceptedQueuePanel: React.FC<{
                       className="mt-1 block w-full text-left"
                     >
                       <div className="line-clamp-2 text-xs font-medium text-[var(--text-primary)]">
-                        {parseInlineMarkdown(f.title).map((seg, i) =>
+                        {parseInlineMarkdown(
+                          f.source === 'human' && f.editedMessage?.trim()
+                            ? f.editedMessage.trim().split('\n')[0]
+                            : f.title
+                        ).map((seg, i) =>
                           seg.type === 'code' ? (
                             <code
                               key={i}
@@ -1078,8 +1247,18 @@ const AcceptedQueuePanel: React.FC<{
 
                   <button
                     type="button"
-                    onClick={() => onUnaccept(f.id)}
-                    title="Gỡ khỏi danh sách đã chốt"
+                    onClick={() => {
+                      if (f.source === 'human' && onDeleteManualFinding) {
+                        onDeleteManualFinding(f.id);
+                      } else {
+                        onUnaccept(f.id);
+                      }
+                    }}
+                    title={
+                      f.source === 'human'
+                        ? 'Xóa nhận xét thủ công này'
+                        : 'Gỡ khỏi danh sách đã chốt'
+                    }
                     className="shrink-0 rounded p-1 text-[var(--text-muted)] opacity-60 transition-colors hover:bg-rose-500/15 hover:text-rose-700 group-hover:opacity-100 dark:hover:text-rose-300"
                   >
                     <Trash2 className="h-3.5 w-3.5" />

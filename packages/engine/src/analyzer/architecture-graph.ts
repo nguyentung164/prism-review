@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import type {
@@ -82,6 +83,11 @@ export type ArchitectureGraphStatsExtended = ArchitectureGraph['stats'] & {
   circularCycleCount?: number;
 };
 
+export type ArchitectureGraphEdgeExtended = ArchitectureGraphEdge & {
+  compilerErrorCount?: number;
+  callSiteCount?: number;
+};
+
 type ExtendedCaller = BlastRadiusCaller & {
   diagnosticCode?: string;
   symbolName?: string;
@@ -124,15 +130,54 @@ interface ExternalCandidate {
   referencingUnitIds: Set<string>;
   selectedReferencingUnitIds: Set<string>;
   compilerErrorKeys: Set<string>;
+  compilerBaseKeys: Set<string>;
   bestLine?: number;
   bestLineIsBroken: boolean;
   sampleSymbol?: string;
   bestDiagnosticCode?: string;
 }
 
+interface TsconfigPathRule {
+  aliasPrefix: string;
+  aliasSuffix: string;
+  isWildcard: boolean;
+  baseDir: string;
+  targets: string[];
+}
+
+interface TsconfigResolver {
+  resolvedRoot: string;
+  rules: TsconfigPathRule[];
+  baseRelDirs: string[];
+  resolveCandidates(specifier: string): string[];
+}
+
+interface BarrelReExportEntry {
+  specifier: string;
+  originalName: string;
+  isTypeOnly: boolean;
+}
+
+interface BarrelWildcardEntry {
+  specifier: string;
+  isTypeOnly: boolean;
+  namespaceName?: string;
+}
+
+interface ParsedBarrelInfo {
+  namedReExports: Map<string, BarrelReExportEntry[]>;
+  wildcardReExports: BarrelWildcardEntry[];
+  localValueExports: Set<string>;
+  localTypeExports: Set<string>;
+}
+
 interface ExtractedImport {
   specifier: string;
   isTypeOnly: boolean;
+  /** Named imported identifiers (e.g. ['UserDTO', 'OrderType']) when no default/namespace/side-effect binding is present. */
+  namedImports?: string[];
+  /** True when the import is a pure side-effect import (`import './polyfill'`) or has default/namespace binding. */
+  hasNonNamedBinding?: boolean;
 }
 
 function normalizePath(rawPath: string): string {
@@ -173,7 +218,6 @@ function extractCompilerFindingCode(finding: Finding): string | undefined {
     ruleLower.includes('compiler') ||
     ruleLower.includes('tsc') ||
     ruleLower.includes('ngc') ||
-    ruleLower.includes('blast-radius') ||
     ruleLower.startsWith('ts-error');
 
   if (isCompilerRule) {
@@ -306,20 +350,386 @@ function shortPathHash(input: string): string {
   return crypto.createHash('sha1').update(input).digest('hex').slice(0, 8);
 }
 
-function extractImportsFromSource(source: string): ExtractedImport[] {
-  const results: ExtractedImport[] = [];
-  const seen = new Map<string, boolean>(); // specifier -> isTypeOnly (false wins over true)
+/**
+ * Loads `compilerOptions.paths` and `compilerOptions.baseUrl` from `tsconfig.base.json`,
+ * `tsconfig.json`, and `tsconfig.app.json` (recursively following `extends` chains so child
+ * configs override base configs) for accurate TypeScript path alias resolution (K5-08).
+ */
+function loadTsconfigResolver(repoPath?: string): TsconfigResolver {
+  const empty: TsconfigResolver = {
+    resolvedRoot: repoPath ? path.resolve(repoPath) : '',
+    rules: [],
+    baseRelDirs: [],
+    resolveCandidates: () => [],
+  };
+  if (!repoPath) return empty;
 
-  const record = (specifier: string, isTypeOnly: boolean): void => {
-    const trimmed = specifier.trim();
-    if (!trimmed) return;
-    const prev = seen.get(trimmed);
-    if (prev === undefined || (prev && !isTypeOnly)) {
-      seen.set(trimmed, isTypeOnly);
+  const resolvedRoot = path.resolve(repoPath);
+  const visitedConfigs = new Set<string>();
+  const collectedPaths = new Map<string, { baseDir: string; targets: string[] }>();
+  const baseUrlList: string[] = [];
+
+  const readConfigChain = (configAbsPath: string, depth: number): void => {
+    if (depth > 6) return;
+    const normCfg = path.resolve(configAbsPath);
+    if (visitedConfigs.has(normCfg) || !fs.existsSync(normCfg)) return;
+    visitedConfigs.add(normCfg);
+
+    const readRes = ts.readConfigFile(normCfg, (p) => {
+      try {
+        return fs.readFileSync(p, 'utf8');
+      } catch {
+        return undefined;
+      }
+    });
+    if (readRes.error || !readRes.config || typeof readRes.config !== 'object') return;
+    const cfg = readRes.config as {
+      extends?: string | string[];
+      compilerOptions?: {
+        baseUrl?: string;
+        paths?: Record<string, string[]>;
+      };
+    };
+
+    const configDir = path.dirname(normCfg);
+
+    // Process extended base configs FIRST so child tsconfig entries override parent entries
+    const extendsList = Array.isArray(cfg.extends)
+      ? cfg.extends
+      : typeof cfg.extends === 'string'
+        ? [cfg.extends]
+        : [];
+    for (const ext of extendsList) {
+      if (!ext.startsWith('.')) continue;
+      const candidateExts = ext.endsWith('.json')
+        ? [path.resolve(configDir, ext)]
+        : [path.resolve(configDir, `${ext}.json`), path.resolve(configDir, ext, 'tsconfig.json')];
+      for (const extPath of candidateExts) {
+        if (fs.existsSync(extPath) && fs.statSync(extPath).isFile()) {
+          readConfigChain(extPath, depth + 1);
+          break;
+        }
+      }
+    }
+
+    const opts = cfg.compilerOptions;
+    if (opts?.baseUrl && typeof opts.baseUrl === 'string') {
+      const absBase = path.resolve(configDir, opts.baseUrl);
+      const relBase = path.relative(resolvedRoot, absBase).replace(/\\/g, '/');
+      if (!relBase.startsWith('..')) {
+        const cleanBase = relBase === '.' ? '' : relBase.replace(/^\.\//, '').replace(/\/+$/, '');
+        baseUrlList.push(cleanBase);
+      }
+    }
+
+    if (opts?.paths && typeof opts.paths === 'object') {
+      const baseDir = opts.baseUrl ? path.resolve(configDir, opts.baseUrl) : configDir;
+      for (const [aliasKey, targets] of Object.entries(opts.paths)) {
+        if (Array.isArray(targets) && targets.length > 0) {
+          const validTargets = targets.filter((t): t is string => typeof t === 'string');
+          if (validTargets.length > 0) {
+            collectedPaths.set(aliasKey, { baseDir, targets: validTargets });
+          }
+        }
+      }
     }
   };
 
-  const sf = ts.createSourceFile('snippet.ts', source, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+  for (const name of ['tsconfig.base.json', 'tsconfig.json', 'tsconfig.app.json']) {
+    readConfigChain(path.join(resolvedRoot, name), 0);
+  }
+
+  const rules: TsconfigPathRule[] = [];
+  for (const [aliasKey, { baseDir, targets }] of collectedPaths.entries()) {
+    const starIdx = aliasKey.indexOf('*');
+    if (starIdx !== -1) {
+      rules.push({
+        aliasPrefix: aliasKey.slice(0, starIdx),
+        aliasSuffix: aliasKey.slice(starIdx + 1),
+        isWildcard: true,
+        baseDir,
+        targets,
+      });
+    } else {
+      rules.push({
+        aliasPrefix: aliasKey,
+        aliasSuffix: '',
+        isWildcard: false,
+        baseDir,
+        targets,
+      });
+    }
+  }
+
+  // Exact rules first, then longest aliasPrefix first for deterministic specificity
+  rules.sort(
+    (a, b) =>
+      Number(a.isWildcard) - Number(b.isWildcard) ||
+      b.aliasPrefix.length - a.aliasPrefix.length ||
+      b.aliasSuffix.length - a.aliasSuffix.length ||
+      a.aliasPrefix.localeCompare(b.aliasPrefix),
+  );
+
+  // Reverse baseUrlList so child-most baseUrl has highest priority
+  const baseRelDirs: string[] = [];
+  const seenBase = new Set<string>();
+  for (let i = baseUrlList.length - 1; i >= 0; i--) {
+    const b = baseUrlList[i];
+    if (!seenBase.has(b)) {
+      seenBase.add(b);
+      baseRelDirs.push(b);
+    }
+  }
+
+  const resolveCandidates = (rawSpec: string): string[] => {
+    const spec = rawSpec
+      .trim()
+      .replace(/^['"`]+|['"`.,;:)]+$/g, '')
+      .replace(/\\/g, '/');
+    if (
+      !spec ||
+      spec === '.' ||
+      spec === '..' ||
+      spec.startsWith('./') ||
+      spec.startsWith('../')
+    ) {
+      return [];
+    }
+
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushAbs = (absPath: string): void => {
+      const rel = path.relative(resolvedRoot, absPath).replace(/\\/g, '/');
+      if (!rel || rel.startsWith('..')) return;
+      const norm = normalizePath(rel);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    };
+
+    for (const rule of rules) {
+      if (!rule.isWildcard) {
+        if (spec === rule.aliasPrefix) {
+          for (const target of rule.targets) {
+            pushAbs(path.resolve(rule.baseDir, target));
+          }
+        }
+      } else if (
+        spec.startsWith(rule.aliasPrefix) &&
+        spec.endsWith(rule.aliasSuffix) &&
+        spec.length >= rule.aliasPrefix.length + rule.aliasSuffix.length
+      ) {
+        const middle = spec.slice(
+          rule.aliasPrefix.length,
+          rule.aliasSuffix.length > 0 ? spec.length - rule.aliasSuffix.length : spec.length,
+        );
+        for (const target of rule.targets) {
+          const expanded = target.includes('*') ? target.replace('*', middle) : target;
+          pushAbs(path.resolve(rule.baseDir, expanded));
+        }
+      }
+    }
+
+    for (const baseRel of baseRelDirs) {
+      const combined = baseRel ? `${baseRel}/${spec}` : spec;
+      const norm = normalizePath(path.posix.normalize(combined));
+      if (norm && !norm.startsWith('..') && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+
+    return out;
+  };
+
+  return { resolvedRoot, rules, baseRelDirs, resolveCandidates };
+}
+
+function parseBarrelFileExports(source: string, filePath: string): ParsedBarrelInfo {
+  const namedReExports = new Map<string, BarrelReExportEntry[]>();
+  const wildcardReExports: BarrelWildcardEntry[] = [];
+  const localValueExports = new Set<string>();
+  const localTypeExports = new Set<string>();
+
+  const hasExportMod = (node: ts.Node): boolean =>
+    ts.canHaveModifiers(node) &&
+    Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+  const hasDefaultMod = (node: ts.Node): boolean =>
+    ts.canHaveModifiers(node) &&
+    Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword));
+
+  const addNamedReExport = (exportedName: string, entry: BarrelReExportEntry): void => {
+    const list = namedReExports.get(exportedName) ?? [];
+    list.push(entry);
+    namedReExports.set(exportedName, list);
+  };
+
+  try {
+    const sf = ts.createSourceFile(
+      filePath,
+      source,
+      ts.ScriptTarget.Latest,
+      false,
+      getScriptKindForPath(filePath),
+    );
+    const localTypes = new Set<string>();
+    const localValues = new Set<string>();
+
+    for (const stmt of sf.statements) {
+      if (
+        ts.isExportDeclaration(stmt) &&
+        stmt.moduleSpecifier &&
+        ts.isStringLiteral(stmt.moduleSpecifier)
+      ) {
+        const spec = stmt.moduleSpecifier.text.trim();
+        if (!spec) continue;
+        if (!stmt.exportClause) {
+          wildcardReExports.push({ specifier: spec, isTypeOnly: Boolean(stmt.isTypeOnly) });
+        } else if (ts.isNamespaceExport(stmt.exportClause)) {
+          wildcardReExports.push({
+            specifier: spec,
+            isTypeOnly: Boolean(stmt.isTypeOnly),
+            namespaceName: stmt.exportClause.name.text,
+          });
+        } else if (ts.isNamedExports(stmt.exportClause)) {
+          for (const el of stmt.exportClause.elements) {
+            const origName = (el.propertyName ?? el.name).text;
+            const expName = el.name.text;
+            addNamedReExport(expName, {
+              specifier: spec,
+              originalName: origName,
+              isTypeOnly: Boolean(stmt.isTypeOnly || el.isTypeOnly),
+            });
+          }
+        }
+        continue;
+      }
+
+      const exported = hasExportMod(stmt);
+      if (ts.isInterfaceDeclaration(stmt)) {
+        localTypes.add(stmt.name.text);
+        if (exported) localTypeExports.add(stmt.name.text);
+      } else if (ts.isTypeAliasDeclaration(stmt)) {
+        localTypes.add(stmt.name.text);
+        if (exported) localTypeExports.add(stmt.name.text);
+      } else if (
+        (ts.isClassDeclaration(stmt) ||
+          ts.isFunctionDeclaration(stmt) ||
+          ts.isEnumDeclaration(stmt)) &&
+        stmt.name
+      ) {
+        localValues.add(stmt.name.text);
+        if (exported) localValueExports.add(stmt.name.text);
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name)) {
+            localValues.add(decl.name.text);
+            if (exported) localValueExports.add(decl.name.text);
+          }
+        }
+      } else if (
+        ts.isExportDeclaration(stmt) &&
+        !stmt.moduleSpecifier &&
+        stmt.exportClause &&
+        ts.isNamedExports(stmt.exportClause)
+      ) {
+        for (const el of stmt.exportClause.elements) {
+          const origName = (el.propertyName ?? el.name).text;
+          const expName = el.name.text;
+          if (stmt.isTypeOnly || el.isTypeOnly) {
+            localTypeExports.add(expName);
+          } else if (localValues.has(origName)) {
+            localValueExports.add(expName);
+          } else if (localTypes.has(origName)) {
+            localTypeExports.add(expName);
+          } else {
+            localValueExports.add(expName);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore unparseable barrel files
+  }
+
+  for (const val of localValueExports) {
+    localTypeExports.delete(val);
+  }
+
+  return { namedReExports, wildcardReExports, localValueExports, localTypeExports };
+}
+
+function addDistinctCompilerSiteKey(
+  siteKeys: Set<string>,
+  baseKeys: Set<string>,
+  baseKey: string,
+  symbol?: string,
+  message?: string,
+): void {
+  const discriminator =
+    symbol || message
+      ? `${(symbol ?? '').trim().toLowerCase()}|${message ? shortPathHash(message.trim()) : ''}`
+      : '';
+  const fullKey = discriminator ? `${baseKey}#${discriminator}` : baseKey;
+  siteKeys.add(fullKey);
+  baseKeys.add(baseKey);
+}
+
+function getScriptKindForPath(filePath: string): ts.ScriptKind {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (lower.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+    return ts.ScriptKind.JS;
+  }
+  return ts.ScriptKind.TS;
+}
+
+function extractImportsFromSource(source: string, filePath = 'snippet.ts'): ExtractedImport[] {
+  const results: ExtractedImport[] = [];
+  interface AggregatedImport {
+    isTypeOnly: boolean;
+    namedImports: Set<string>;
+    hasNonNamedBinding: boolean;
+  }
+  const seen = new Map<string, AggregatedImport>();
+
+  const record = (
+    specifier: string,
+    isTypeOnly: boolean,
+    namedImports?: string[],
+    hasNonNamedBinding = false,
+  ): void => {
+    const trimmed = specifier.trim();
+    if (!trimmed) return;
+    const prev = seen.get(trimmed);
+    if (!prev) {
+      seen.set(trimmed, {
+        isTypeOnly,
+        namedImports: new Set(namedImports ?? []),
+        hasNonNamedBinding,
+      });
+    } else {
+      if (prev.isTypeOnly && !isTypeOnly) {
+        prev.isTypeOnly = false;
+      }
+      if (hasNonNamedBinding) {
+        prev.hasNonNamedBinding = true;
+      }
+      if (namedImports) {
+        for (const n of namedImports) prev.namedImports.add(n);
+      }
+    }
+  };
+
+  const sf = ts.createSourceFile(
+    filePath,
+    source,
+    ts.ScriptTarget.Latest,
+    false,
+    getScriptKindForPath(filePath),
+  );
 
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
@@ -327,7 +737,7 @@ function extractImportsFromSource(source: string): ExtractedImport[] {
       const clause = stmt.importClause;
       if (!clause) {
         // Side-effect import: `import './polyfill';`
-        record(specifier, false);
+        record(specifier, false, undefined, true);
         continue;
       }
       if (clause.isTypeOnly) {
@@ -337,11 +747,20 @@ function extractImportsFromSource(source: string): ExtractedImport[] {
       if (!clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
         const elems = clause.namedBindings.elements;
         // `import {} from './x'` has 0 elements -> keep as runtime side-effect import
-        const allTypeOnly = elems.length > 0 && elems.every((el) => el.isTypeOnly);
-        record(specifier, allTypeOnly);
+        if (elems.length === 0) {
+          record(specifier, false, undefined, true);
+          continue;
+        }
+        const runtimeElems = elems.filter((el) => !el.isTypeOnly);
+        if (runtimeElems.length === 0) {
+          record(specifier, true);
+          continue;
+        }
+        const exportedNames = runtimeElems.map((el) => (el.propertyName ?? el.name).text);
+        record(specifier, false, exportedNames, false);
         continue;
       }
-      record(specifier, false);
+      record(specifier, false, undefined, true);
     } else if (
       ts.isExportDeclaration(stmt) &&
       stmt.moduleSpecifier &&
@@ -354,18 +773,165 @@ function extractImportsFromSource(source: string): ExtractedImport[] {
       }
       if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
         const elems = stmt.exportClause.elements;
-        const allTypeOnly = elems.length > 0 && elems.every((el) => el.isTypeOnly);
-        record(specifier, allTypeOnly);
+        const runtimeElems = elems.filter((el) => !el.isTypeOnly);
+        if (elems.length > 0 && runtimeElems.length === 0) {
+          record(specifier, true);
+          continue;
+        }
+        const exportedNames = runtimeElems.map((el) => (el.propertyName ?? el.name).text);
+        record(specifier, false, exportedNames, elems.length === 0);
         continue;
       }
-      record(specifier, false);
+      record(specifier, false, undefined, true);
     }
   }
 
-  for (const [specifier, isTypeOnly] of seen.entries()) {
-    results.push({ specifier, isTypeOnly });
+  for (const [specifier, info] of seen.entries()) {
+    results.push({
+      specifier,
+      isTypeOnly: info.isTypeOnly,
+      ...(info.namedImports.size > 0 ? { namedImports: Array.from(info.namedImports) } : {}),
+      ...(info.hasNonNamedBinding ? { hasNonNamedBinding: true } : {}),
+    });
   }
   return results;
+}
+
+interface UnitExportKinds {
+  typeOnlyExports: Set<string>;
+  valueExports: Set<string>;
+}
+
+/**
+ * Classifies exported symbols in each PR unit as type-only (`interface`, `type` alias) vs
+ * runtime values (`class`, `function`, `const`/`let`/`var`, `enum`, `namespace`) so implicit
+ * type-only imports (`import { SomeInterface } from './b'` without the `type` keyword) are
+ * ignored in Tarjan SCC runtime cycle detection!
+ */
+function buildUnitExportKindsMap(
+  selectedSignals: UnitSignals[],
+  nodeIdByUnitId: Map<string, string>,
+): Map<string, UnitExportKinds> {
+  const byNodeId = new Map<string, UnitExportKinds>();
+
+  const hasExportMod = (node: ts.Node): boolean =>
+    ts.canHaveModifiers(node) &&
+    Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+  const hasDefaultMod = (node: ts.Node): boolean =>
+    ts.canHaveModifiers(node) &&
+    Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword));
+
+  for (const sig of selectedSignals) {
+    const nodeId = nodeIdByUnitId.get(sig.unit.id);
+    if (!nodeId) continue;
+
+    const typeOnlyExports = new Set<string>();
+    const valueExports = new Set<string>();
+
+    for (const file of sig.unit.files) {
+      if (file.status === 'deleted' || file.isBinary) continue;
+      const norm = normalizePath(file.path);
+      if (!TS_FILE_EXT_RE.test(norm) || TEST_FILE_RE.test(norm)) continue;
+      const source = file.newContent;
+      if (!source) continue;
+
+      try {
+        const sf = ts.createSourceFile(
+          norm,
+          source,
+          ts.ScriptTarget.Latest,
+          false,
+          getScriptKindForPath(norm),
+        );
+        const localTypes = new Set<string>();
+        const localValues = new Set<string>();
+
+        for (const stmt of sf.statements) {
+          const exported = hasExportMod(stmt);
+          if (exported && hasDefaultMod(stmt)) {
+            valueExports.add('default');
+          }
+          if (ts.isExportAssignment(stmt)) {
+            valueExports.add('default');
+            continue;
+          }
+          if (ts.isInterfaceDeclaration(stmt)) {
+            localTypes.add(stmt.name.text);
+            if (exported) typeOnlyExports.add(stmt.name.text);
+          } else if (ts.isTypeAliasDeclaration(stmt)) {
+            localTypes.add(stmt.name.text);
+            if (exported) typeOnlyExports.add(stmt.name.text);
+          } else if (
+            (ts.isClassDeclaration(stmt) ||
+              ts.isFunctionDeclaration(stmt) ||
+              ts.isEnumDeclaration(stmt)) &&
+            stmt.name
+          ) {
+            localValues.add(stmt.name.text);
+            if (exported) valueExports.add(stmt.name.text);
+          } else if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+              if (ts.isIdentifier(decl.name)) {
+                localValues.add(decl.name.text);
+                if (exported) valueExports.add(decl.name.text);
+              }
+            }
+          } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+            localValues.add(stmt.name.text);
+            if (exported) valueExports.add(stmt.name.text);
+          }
+        }
+
+        // Also handle `export { Foo, Bar }` statements
+        for (const stmt of sf.statements) {
+          if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+            for (const el of stmt.exportClause.elements) {
+              const localName = (el.propertyName ?? el.name).text;
+              const exportedName = el.name.text;
+              if (stmt.isTypeOnly || el.isTypeOnly) {
+                typeOnlyExports.add(exportedName);
+              } else if (localValues.has(localName)) {
+                valueExports.add(exportedName);
+              } else if (localTypes.has(localName)) {
+                typeOnlyExports.add(exportedName);
+              } else {
+                valueExports.add(exportedName);
+              }
+            }
+          }
+        }
+      } catch {
+        // skip unparseable snippets
+      }
+    }
+
+    // If a symbol has declaration merging (both interface + value), value wins!
+    for (const val of valueExports) {
+      typeOnlyExports.delete(val);
+    }
+
+    byNodeId.set(nodeId, { typeOnlyExports, valueExports });
+  }
+
+  return byNodeId;
+}
+
+function isImplicitTypeOnlyImport(
+  imp: ExtractedImport,
+  targetNodeId: string,
+  unitExportKinds: Map<string, UnitExportKinds>,
+): boolean {
+  if (imp.isTypeOnly) return true;
+  if (imp.hasNonNamedBinding || !imp.namedImports || imp.namedImports.length === 0) {
+    return false;
+  }
+  const targetExports = unitExportKinds.get(targetNodeId);
+  if (!targetExports || targetExports.typeOnlyExports.size === 0) {
+    return false;
+  }
+  return imp.namedImports.every(
+    (sym) => targetExports.typeOnlyExports.has(sym) && !targetExports.valueExports.has(sym),
+  );
 }
 
 function extractImportsFromFileDiff(file: ParsedFileDiff): ExtractedImport[] {
@@ -373,39 +939,37 @@ function extractImportsFromFileDiff(file: ParsedFileDiff): ExtractedImport[] {
   const norm = normalizePath(file.path);
   if (!TS_FILE_EXT_RE.test(norm) || TEST_FILE_RE.test(norm)) return [];
 
-  const combined = new Map<string, boolean>();
-  const merge = (items: ExtractedImport[]): void => {
-    for (const item of items) {
-      const prev = combined.get(item.specifier);
-      if (prev === undefined || (prev && !item.isTypeOnly)) {
-        combined.set(item.specifier, item.isTypeOnly);
-      }
-    }
-  };
+  // CRITICAL (K5-P2-03): When full in-memory newContent is available, parse ONLY newContent!
+  // Never merge isolated diff hunk blocks on top of full newContent — otherwise an `import` line
+  // inside a multi-line template literal or block comment (whose opener is outside the hunk)
+  // gets parsed as a real top-level ImportDeclaration!
+  if (file.newContent && file.newContent.trim().length > 0) {
+    return extractImportsFromSource(file.newContent, norm);
+  }
 
-  // Scan added and context lines in diff hunks
+  // Fallback when newContent was stripped/unavailable: scan visible diff hunk lines
+  // while skipping obvious template/comment continuation lines.
   const hunkBlocks: string[] = [];
   for (const hunk of file.hunks) {
     const visibleLines = hunk.lines
       .filter((line) => line.type === 'add' || line.type === 'context')
       .map((line) => line.content);
-    if (visibleLines.length > 0) {
-      hunkBlocks.push(visibleLines.join('\n'));
+    if (visibleLines.length === 0) continue;
+    const joined = visibleLines.join('\n');
+    // Skip hunk fragments with unbalanced backticks (interior of multi-line template literal)
+    let backtickCount = 0;
+    for (let i = 0; i < joined.length; i++) {
+      if (joined[i] === '\\') {
+        i++;
+        continue;
+      }
+      if (joined[i] === '`') backtickCount++;
     }
+    if (backtickCount % 2 === 1) continue;
+    hunkBlocks.push(joined);
   }
-  if (hunkBlocks.length > 0) {
-    merge(extractImportsFromSource(hunkBlocks.join('\n\n')));
-  }
-
-  // Also scan full in-memory newContent if already loaded (zero I/O)
-  if (file.newContent) {
-    merge(extractImportsFromSource(file.newContent));
-  }
-
-  return Array.from(combined.entries()).map(([specifier, isTypeOnly]) => ({
-    specifier,
-    isTypeOnly,
-  }));
+  if (hunkBlocks.length === 0) return [];
+  return extractImportsFromSource(hunkBlocks.join('\n\n'), norm);
 }
 
 interface SelectedUnitIndex {
@@ -513,6 +1077,7 @@ function resolveCandidateToNodeId(
   index: SelectedUnitIndex,
   fromFilePath?: string,
   excludeNodeId?: string,
+  tsconfig?: TsconfigResolver,
 ): string | null {
   const cleanedRaw = rawTarget
     .trim()
@@ -520,8 +1085,17 @@ function resolveCandidateToNodeId(
     .replace(/\\/g, '/');
   if (!cleanedRaw) return null;
 
-  // Relative import resolution
-  if ((cleanedRaw.startsWith('./') || cleanedRaw.startsWith('../')) && fromFilePath) {
+  // Relative import resolution (including bare `.` and `..`):
+  // CRITICAL (K5-03 / K5-P2-02): A relative import points to an exact file path relative to `fromFilePath`.
+  // If that exact target is outside the PR / omitted, NEVER fall through to `byBasenameNoExt`
+  // (would fabricate false import & circular edges like `alpha/./utils` -> `beta/utils.ts`!).
+  const isRelative =
+    cleanedRaw === '.' ||
+    cleanedRaw === '..' ||
+    cleanedRaw.startsWith('./') ||
+    cleanedRaw.startsWith('../');
+  if (isRelative) {
+    if (!fromFilePath) return null;
     const fromDir = path.posix.dirname(normalizePath(fromFilePath));
     const joined = normalizePath(path.posix.normalize(path.posix.join(fromDir, cleanedRaw)));
     if (!joined.startsWith('../') && joined !== '..') {
@@ -532,6 +1106,20 @@ function resolveCandidateToNodeId(
         index.byNoExtPath.get(noExt) ??
         index.byIndexDir.get(noExt);
       if (exact && exact !== excludeNodeId) return exact;
+    }
+    return null;
+  }
+
+  // 1. Resolve via actual repo `tsconfig.json` / `tsconfig.base.json` `paths` & `baseUrl` first (K5-08)
+  if (tsconfig) {
+    for (const cand of tsconfig.resolveCandidates(cleanedRaw)) {
+      const lower = cand.toLowerCase();
+      const noExt = stripCodeExtension(lower);
+      const hit =
+        index.byExactPath.get(lower) ??
+        index.byNoExtPath.get(noExt) ??
+        index.byIndexDir.get(noExt);
+      if (hit && hit !== excludeNodeId) return hit;
     }
   }
 
@@ -591,13 +1179,12 @@ function resolveCandidateToNodeId(
   }
 
   if (baseNoExt && baseNoExt !== 'index' && baseNoExt.length >= 3) {
-    // Only use basenameNoExt fallback when the specifier clearly looks local/aliased/code-file-like.
-    // Explicitly skip bare and scoped/subpath npm packages (e.g., "rxjs", "rxjs/operators", "@angular/common/http").
-    const isRelative = cleanedRaw.startsWith('./') || cleanedRaw.startsWith('../');
+    // Only use basenameNoExt fallback when the specifier clearly looks aliased/local-root/code-file-like
+    // (NEVER for relative `./`/`../` imports, which already returned above, and never for bare npm packages).
     const isLocalAlias = LOCAL_ALIAS_PREFIX_RE.test(cleanedRaw);
     const isLocalRootPath = LOCAL_ROOT_PREFIX_RE.test(norm);
     const hasCodeFileExt = CODE_EXT_RE.test(base);
-    const looksResolvable = isRelative || isLocalAlias || isLocalRootPath || hasCodeFileExt;
+    const looksResolvable = isLocalAlias || isLocalRootPath || hasCodeFileExt;
     if (looksResolvable) {
       const baseSet = index.byBasenameNoExt.get(baseNoExt);
       if (baseSet) {
@@ -708,9 +1295,14 @@ function extractCrossFeatureTargets(finding: Finding): {
 
 function sanitizeMermaidLabel(raw: string, maxLen = 48): string {
   const cleaned = raw
-    .replace(/["`]/g, "'")
     .replace(/[\r\n\t]+/g, ' ')
-    .replace(/[<>]/g, '')
+    .replace(/&(?:#?\w+);/g, ' ')
+    .replace(/%%/g, ' ')
+    .replace(/["`\\]/g, "'")
+    .replace(/[\[\](){}<>]/g, ' ')
+    .replace(/[;|#]/g, ' ')
+    .replace(/&/g, ' and ')
+    .replace(/\s+\//g, '/')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return 'Node';
@@ -754,7 +1346,7 @@ function buildMermaidDiagram(
     const laneNodes = nodesByLane.get(lane) ?? [];
     if (laneNodes.length === 0) continue;
 
-    lines.push(`  subgraph ${LANE_SUBGRAPH_IDS[lane]}["${LANE_LABELS[lane]}"]`);
+    lines.push(`  subgraph ${LANE_SUBGRAPH_IDS[lane]}["${sanitizeMermaidLabel(LANE_LABELS[lane])}"]`);
     for (const node of laneNodes) {
       const mId = mermaidIdByNodeId.get(node.id)!;
       const label = sanitizeMermaidLabel(node.label);
@@ -952,6 +1544,7 @@ export function buildArchitectureGraph(
   const allFindings = input.findings ?? [];
   const consistencyMetrics = input.consistencyMetrics ?? [];
   const fullstackBridges: FullStackContractBridge[] = input.fullstackReport?.bridges ?? [];
+  const tsconfigResolver = loadTsconfigResolver(input.repoPath);
 
   // 1. Filter noise units unless fewer than 5 non-noise units exist
   const nonNoiseUnits = allUnits.filter((u) => !isNoiseUnit(u));
@@ -1067,6 +1660,33 @@ export function buildArchitectureGraph(
     let hasCrossFeature = false;
     let hasDrift = false;
     const compilerErrorKeys = new Set<string>();
+    const compilerBaseKeys = new Set<string>();
+
+    const callers = unit.blastRadius ?? [];
+    const externalCallers = callers.filter((c) => !c.inPr);
+    let externalBrokenCount = 0;
+    let sampleSymbol: string | undefined;
+
+    // Count distinct broken call sites first (supports multi-site errors in the same file/line — K5-P2-11)
+    for (const caller of callers) {
+      const isBroken = isCallerCompilerBroken(caller);
+      const code = isBroken ? getCallerDiagnosticCode(caller) : undefined;
+      const sym = getCallerSymbol(caller);
+      if (isBroken) {
+        const baseKey = `${normalizePath(caller.filePath).toLowerCase()}:${caller.line}:${code ?? 'BROKEN'}`;
+        addDistinctCompilerSiteKey(
+          compilerErrorKeys,
+          compilerBaseKeys,
+          baseKey,
+          sym,
+          caller.compilerMessage,
+        );
+        if (!caller.inPr) externalBrokenCount++;
+      }
+      if (!caller.inPr && !sampleSymbol) {
+        sampleSymbol = sym;
+      }
+    }
 
     for (const f of unitFindings) {
       if (f.severity === 'critical' || f.severity === 'high') {
@@ -1083,7 +1703,10 @@ export function buildArchitectureGraph(
       }
       const findingCompCode = extractCompilerFindingCode(f);
       if (findingCompCode) {
-        compilerErrorKeys.add(`${normalizePath(f.filePath)}:${f.line}:${findingCompCode}`);
+        const baseKey = `${normalizePath(f.filePath).toLowerCase()}:${f.line}:${findingCompCode}`;
+        if (!compilerBaseKeys.has(baseKey)) {
+          addDistinctCompilerSiteKey(compilerErrorKeys, compilerBaseKeys, baseKey, undefined, f.message);
+        }
       }
     }
 
@@ -1093,30 +1716,12 @@ export function buildArchitectureGraph(
         unit.files.some((f) => driftOutlierFiles.has(normalizePath(f.path)));
     }
 
-    const callers = unit.blastRadius ?? [];
-    const externalCallers = callers.filter((c) => !c.inPr);
-    let externalBrokenCount = 0;
-    let sampleSymbol: string | undefined;
-
-    for (const caller of callers) {
-      const isBroken = isCallerCompilerBroken(caller);
-      const code = isBroken ? getCallerDiagnosticCode(caller) : undefined;
-      if (isBroken) {
-        compilerErrorKeys.add(
-          `${normalizePath(caller.filePath)}:${caller.line}:${code ?? 'BROKEN'}`,
-        );
-        if (!caller.inPr) externalBrokenCount++;
-      }
-      if (!caller.inPr && !sampleSymbol) {
-        sampleSymbol = getCallerSymbol(caller);
-      }
-    }
-
     const runtimeCompilerDiags = (unit as ExtendedUnit).compilerDiagnostics ?? [];
     for (const diag of runtimeCompilerDiags) {
-      compilerErrorKeys.add(
-        `${normalizePath(diag.filePath ?? primaryFilePath)}:${diag.line ?? 0}:${diag.code ?? 'DIAG'}`,
-      );
+      const baseKey = `${normalizePath(diag.filePath ?? primaryFilePath).toLowerCase()}:${diag.line ?? 0}:${diag.code ?? 'DIAG'}`;
+      if (!compilerBaseKeys.has(baseKey)) {
+        addDistinctCompilerSiteKey(compilerErrorKeys, compilerBaseKeys, baseKey, undefined, diag.message);
+      }
     }
 
     const compilerErrorCount = compilerErrorKeys.size;
@@ -1266,6 +1871,7 @@ export function buildArchitectureGraph(
   }
 
   // 5. Extract & prioritize External Impact nodes across ALL reviewable units (cap at 14)
+  // Deduplicate by canonical lowercase path so `Billing.ts` and `billing.ts` never create duplicate nodes.
   const externalMap = new Map<string, ExternalCandidate>();
 
   for (const sig of allUnitSignals) {
@@ -1274,8 +1880,9 @@ export function buildArchitectureGraph(
       if (caller.inPr) continue;
       const normCallerPath = normalizePath(caller.filePath);
       if (!normCallerPath) continue;
+      const canonicalExtKey = normCallerPath.toLowerCase();
 
-      let candidate = externalMap.get(normCallerPath);
+      let candidate = externalMap.get(canonicalExtKey);
       if (!candidate) {
         candidate = {
           filePath: normCallerPath,
@@ -1283,9 +1890,10 @@ export function buildArchitectureGraph(
           referencingUnitIds: new Set<string>(),
           selectedReferencingUnitIds: new Set<string>(),
           compilerErrorKeys: new Set<string>(),
+          compilerBaseKeys: new Set<string>(),
           bestLineIsBroken: false,
         };
-        externalMap.set(normCallerPath, candidate);
+        externalMap.set(canonicalExtKey, candidate);
       }
 
       // Strictly read compilerBroken/compilerCode per (unit, caller) pair — never bleed across units by file path!
@@ -1305,7 +1913,14 @@ export function buildArchitectureGraph(
         candidate.selectedReferencingUnitIds.add(sig.unit.id);
       }
       if (isBroken) {
-        candidate.compilerErrorKeys.add(`${caller.line}:${diagCode ?? 'BROKEN'}`);
+        const baseKey = `${caller.line}:${diagCode ?? 'BROKEN'}`;
+        addDistinctCompilerSiteKey(
+          candidate.compilerErrorKeys,
+          candidate.compilerBaseKeys,
+          baseKey,
+          symbol,
+          caller.compilerMessage,
+        );
         if (!candidate.bestDiagnosticCode && diagCode) {
           candidate.bestDiagnosticCode = diagCode;
         }
@@ -1326,6 +1941,33 @@ export function buildArchitectureGraph(
     }
   }
 
+  // Also include multi-site compiler findings targeting external caller files (deduped against blastRadius sites — K5-P2-11)
+  for (const finding of allFindings) {
+    if (isExcludedFinding(finding)) continue;
+    const compCode = extractCompilerFindingCode(finding);
+    if (!compCode) continue;
+    const extKey = normalizePath(finding.filePath).toLowerCase();
+    const candidate = externalMap.get(extKey);
+    if (!candidate) continue;
+    const baseKey = `${finding.line}:${compCode}`;
+    if (!candidate.compilerBaseKeys.has(baseKey)) {
+      addDistinctCompilerSiteKey(
+        candidate.compilerErrorKeys,
+        candidate.compilerBaseKeys,
+        baseKey,
+        undefined,
+        finding.message,
+      );
+      if (!candidate.bestDiagnosticCode) {
+        candidate.bestDiagnosticCode = compCode;
+      }
+      if (finding.line > 0 && (candidate.bestLine === undefined || !candidate.bestLineIsBroken)) {
+        candidate.bestLine = finding.line;
+        candidate.bestLineIsBroken = true;
+      }
+    }
+  }
+
   const externalScore = (c: ExternalCandidate): number =>
     (c.compilerErrorKeys.size > 0 ? 1000 : 0) +
     (c.selectedReferencingUnitIds.size > 0 ? 500 : 0) +
@@ -1337,7 +1979,9 @@ export function buildArchitectureGraph(
   const brokenExternalCount = Array.from(externalMap.values()).filter(
     (c) => c.compilerErrorKeys.size > 0,
   ).length;
+  // Exclude external candidates whose referencing PR units were ALL omitted so we never render orphan 0-edge nodes
   const selectedExternals = Array.from(externalMap.values())
+    .filter((c) => c.selectedReferencingUnitIds.size > 0)
     .sort(
       (a, b) =>
         externalScore(b) - externalScore(a) ||
@@ -1350,9 +1994,22 @@ export function buildArchitectureGraph(
 
   const externalNodes: ArchitectureGraphNode[] = [];
   const externalNodeIdByPath = new Map<string, string>();
+  const externalNodeIdByNoExt = new Map<string, string>();
+
+  const registerExternalLookup = (extPath: string, nodeId: string): void => {
+    const lower = normalizePath(extPath).toLowerCase();
+    if (!lower) return;
+    if (!externalNodeIdByPath.has(lower)) externalNodeIdByPath.set(lower, nodeId);
+    const noExt = stripCodeExtension(lower);
+    if (noExt && !externalNodeIdByNoExt.has(noExt)) externalNodeIdByNoExt.set(noExt, nodeId);
+    if (noExt.endsWith('/index')) {
+      const dir = noExt.slice(0, -'/index'.length);
+      if (dir && !externalNodeIdByNoExt.has(dir)) externalNodeIdByNoExt.set(dir, nodeId);
+    }
+  };
 
   for (const ext of selectedExternals) {
-    const id = uniqueNodeId(`ext-${makeSlug(ext.filePath, 36)}-${shortPathHash(ext.filePath)}`);
+    const id = uniqueNodeId(`ext-${makeSlug(ext.filePath, 36)}-${shortPathHash(ext.filePath.toLowerCase())}`);
     const errCount = ext.compilerErrorKeys.size;
     const refCount = Math.max(ext.selectedReferencingUnitIds.size, ext.referencingUnitIds.size);
     const riskTier: RiskTier =
@@ -1386,16 +2043,83 @@ export function buildArchitectureGraph(
 
     externalNodes.push(node);
     nodeById.set(id, node);
-    externalNodeIdByPath.set(ext.filePath, id);
+    registerExternalLookup(ext.filePath, id);
   }
 
   // 6. Edge Extraction (blast-radius, circular, cross-feature, import)
   const unitIndex = buildSelectedUnitIndex(selectedSignals, nodeIdByUnitId);
 
-  // 6a. Blast-radius edges: selected PR unit -> selected external node
+  // Index ALL in-PR paths (including units omitted by MAX_PR_NODES=28) so an omitted in-PR unit
+  // is NEVER pushed into `lane: 'external'` (`isExternal: true`)!
+  const allInPrExactPaths = new Set<string>();
+  const allInPrNoExtPaths = new Set<string>();
+  const allInPrNoExtList: string[] = [];
+  for (const unit of allUnits) {
+    const addPrPath = (rawPath: string): void => {
+      const lower = normalizePath(rawPath).toLowerCase();
+      if (!lower) return;
+      allInPrExactPaths.add(lower);
+      const noExt = stripCodeExtension(lower);
+      if (noExt && !allInPrNoExtPaths.has(noExt)) {
+        allInPrNoExtPaths.add(noExt);
+        allInPrNoExtList.push(noExt);
+      }
+      if (noExt.endsWith('/index')) {
+        const dir = noExt.slice(0, -'/index'.length);
+        if (dir) allInPrNoExtPaths.add(dir);
+      }
+    };
+    addPrPath(unit.basePath);
+    for (const f of unit.files) {
+      addPrPath(f.path);
+      if (f.oldPath) addPrPath(f.oldPath);
+    }
+  }
+
+  const isInPrPath = (candidatePath: string): boolean => {
+    const lower = normalizePath(candidatePath).toLowerCase();
+    if (!lower) return false;
+    const noExt = stripCodeExtension(lower);
+    if (allInPrExactPaths.has(lower) || allInPrNoExtPaths.has(noExt)) return true;
+    for (const tsCand of tsconfigResolver.resolveCandidates(candidatePath)) {
+      const tsLower = tsCand.toLowerCase();
+      const tsNoExt = stripCodeExtension(tsLower);
+      if (allInPrExactPaths.has(tsLower) || allInPrNoExtPaths.has(tsNoExt)) return true;
+    }
+    // Also match path aliases like `@features/checkout/...` -> `features/checkout/...`
+    const aliasStripped = noExt
+      .replace(/^@(?:app|src|shared|core|features|modules|pages|env|libs?)\//, (prefix) => {
+        const tag = prefix.slice(1, -1);
+        if (tag === 'app' || tag === 'src') return '';
+        return `${tag}/`;
+      })
+      .replace(/^(?:~\/|@\/)/, '');
+    if (aliasStripped && aliasStripped.includes('/')) {
+      const suffixSlash = `/${aliasStripped}`;
+      const suffixIndex = `/${aliasStripped}/index`;
+      for (const prNoExt of allInPrNoExtList) {
+        if (prNoExt === aliasStripped || prNoExt.endsWith(suffixSlash) || prNoExt.endsWith(suffixIndex)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // 6a. Blast-radius edges: selected PR unit -> selected external node (preserving multi-site compiler error counts — K5-P2-11)
   const blastEdgeMap = new Map<
     string,
-    { source: string; target: string; diagnosticCode?: string; symbol?: string; broken: boolean }
+    {
+      source: string;
+      target: string;
+      targetFileLower: string;
+      diagnosticCode?: string;
+      symbol?: string;
+      broken: boolean;
+      brokenSiteKeys: Set<string>;
+      brokenBaseKeys: Set<string>;
+      callSiteKeys: Set<string>;
+    }
   >();
 
   for (const sig of selectedSignals) {
@@ -1405,37 +2129,84 @@ export function buildArchitectureGraph(
     for (const caller of sig.unit.blastRadius ?? []) {
       if (caller.inPr) continue;
       const normCallerPath = normalizePath(caller.filePath);
-      const targetNodeId = externalNodeIdByPath.get(normCallerPath);
+      const targetFileLower = normCallerPath.toLowerCase();
+      const targetNodeId = externalNodeIdByPath.get(targetFileLower);
       if (!targetNodeId) continue;
 
       const pairKey = `${sourceNodeId}->${targetNodeId}`;
       // Strictly per (unit, caller) pair — never bleed compiler diagnostic across units by file path!
       const broken = isCallerCompilerBroken(caller);
-      const diagCode = broken ? getCallerDiagnosticCode(caller) : undefined;
+      const diagCode = broken ? getCallerDiagnosticCode(caller) ?? 'TSC' : undefined;
       const symbol = getCallerSymbol(caller);
 
-      const existing = blastEdgeMap.get(pairKey);
-      if (!existing) {
-        blastEdgeMap.set(pairKey, {
+      let entry = blastEdgeMap.get(pairKey);
+      if (!entry) {
+        entry = {
           source: sourceNodeId,
           target: targetNodeId,
+          targetFileLower,
           diagnosticCode: diagCode,
           symbol,
           broken,
-        });
+          brokenSiteKeys: new Set<string>(),
+          brokenBaseKeys: new Set<string>(),
+          callSiteKeys: new Set<string>(),
+        };
+        blastEdgeMap.set(pairKey, entry);
       } else {
-        if (!existing.diagnosticCode && diagCode) existing.diagnosticCode = diagCode;
-        if (!existing.symbol && symbol) existing.symbol = symbol;
-        if (broken) existing.broken = true;
+        if (!entry.diagnosticCode && diagCode) entry.diagnosticCode = diagCode;
+        if (!entry.symbol && symbol) entry.symbol = symbol;
+        if (broken) entry.broken = true;
+      }
+
+      entry.callSiteKeys.add(`${caller.line}:${(symbol ?? '').toLowerCase()}`);
+      if (broken) {
+        addDistinctCompilerSiteKey(
+          entry.brokenSiteKeys,
+          entry.brokenBaseKeys,
+          `${caller.line}:${diagCode ?? 'BROKEN'}`,
+          symbol,
+          caller.compilerMessage,
+        );
+      }
+    }
+
+    // Also include compiler findings scoped strictly to this PR unit (`sig.findings`) that hit the same external file
+    for (const f of sig.findings) {
+      const compCode = extractCompilerFindingCode(f);
+      if (!compCode) continue;
+      const fLower = normalizePath(f.filePath).toLowerCase();
+      const targetNodeId = externalNodeIdByPath.get(fLower);
+      if (!targetNodeId) continue;
+      const pairKey = `${sourceNodeId}->${targetNodeId}`;
+      const entry = blastEdgeMap.get(pairKey);
+      if (!entry) continue;
+      const baseKey = `${f.line}:${compCode}`;
+      if (!entry.brokenBaseKeys.has(baseKey)) {
+        addDistinctCompilerSiteKey(
+          entry.brokenSiteKeys,
+          entry.brokenBaseKeys,
+          baseKey,
+          undefined,
+          f.message,
+        );
+        entry.broken = true;
+        if (!entry.diagnosticCode) entry.diagnosticCode = compCode;
       }
     }
   }
 
-  const blastRadiusEdges: ArchitectureGraphEdge[] = [];
+  const blastRadiusEdges: ArchitectureGraphEdgeExtended[] = [];
   for (const entry of Array.from(blastEdgeMap.values()).sort(
     (a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target),
   )) {
-    const label = entry.diagnosticCode ?? entry.symbol;
+    const errCount = entry.brokenSiteKeys.size;
+    const callSiteCount = Math.max(entry.callSiteKeys.size, errCount);
+    const label = entry.diagnosticCode
+      ? errCount > 1
+        ? `${entry.diagnosticCode} ×${errCount}`
+        : entry.diagnosticCode
+      : entry.symbol;
     blastRadiusEdges.push({
       id: `edge-blast-${entry.source}__${entry.target}`,
       source: entry.source,
@@ -1443,6 +2214,8 @@ export function buildArchitectureGraph(
       kind: 'blast-radius',
       ...(label ? { label } : {}),
       ...(entry.diagnosticCode ? { diagnosticCode: entry.diagnosticCode } : {}),
+      ...(errCount > 0 ? { compilerErrorCount: errCount } : {}),
+      ...(callSiteCount > 1 ? { callSiteCount } : {}),
     });
     const srcNode = nodeById.get(entry.source);
     const dstNode = nodeById.get(entry.target);
@@ -1450,7 +2223,300 @@ export function buildArchitectureGraph(
     if (dstNode) dstNode.hasBlastRadius = true;
   }
 
-  // Pre-extract static imports between selected PR nodes (used for mutual-import circular + normal import edges)
+  // Pre-extract static imports between selected PR nodes (with tsconfig path aliases + barrel `index.ts` re-exports!).
+  // Build target unit export-kind map so implicit type-only interface/type imports are ignored in Tarjan SCC!
+  const unitExportKinds = buildUnitExportKindsMap(selectedSignals, nodeIdByUnitId);
+  const prContentByLowerPath = new Map<string, string>();
+  for (const unit of allUnits) {
+    for (const f of unit.files) {
+      if (f.status !== 'deleted' && !f.isBinary && f.newContent) {
+        prContentByLowerPath.set(normalizePath(f.path).toLowerCase(), f.newContent);
+      }
+    }
+  }
+
+  const barrelCache = new Map<string, ParsedBarrelInfo | null>();
+  const resolvedRoot = input.repoPath ? path.resolve(input.repoPath) : '';
+
+  const readConcreteModuleFile = (
+    rawRelPath: string,
+  ): { normPath: string; source: string } | null => {
+    const clean = normalizePath(rawRelPath);
+    if (!clean || clean.startsWith('..')) return null;
+    const trials = CODE_EXT_RE.test(clean)
+      ? [clean]
+      : [
+          `${clean}.ts`,
+          `${clean}.tsx`,
+          `${clean}.mts`,
+          `${clean}/index.ts`,
+          `${clean}/index.tsx`,
+          `${clean}/index.mts`,
+          `${clean}.js`,
+          `${clean}/index.js`,
+        ];
+
+    for (const trial of trials) {
+      const lowerTrial = trial.toLowerCase();
+      const fromPr = prContentByLowerPath.get(lowerTrial);
+      if (fromPr !== undefined) {
+        return { normPath: trial, source: fromPr };
+      }
+      if (resolvedRoot) {
+        const abs = path.resolve(resolvedRoot, trial);
+        if (abs.startsWith(resolvedRoot + path.sep) || abs === resolvedRoot) {
+          try {
+            if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+              return { normPath: trial, source: fs.readFileSync(abs, 'utf8') };
+            }
+          } catch {
+            // ignore unreadable disk file
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  const getParsedBarrel = (normPath: string, source: string): ParsedBarrelInfo => {
+    const key = normPath.toLowerCase();
+    const cached = barrelCache.get(key);
+    if (cached) return cached;
+    const parsed = parseBarrelFileExports(source, normPath);
+    barrelCache.set(key, parsed);
+    return parsed;
+  };
+
+  const expandSpecifierToCandidatePaths = (specifier: string, fromFilePath: string): string[] => {
+    const cleaned = specifier
+      .trim()
+      .replace(/^['"`]+|['"`.,;:)]+$/g, '')
+      .replace(/\\/g, '/');
+    if (!cleaned) return [];
+    const isRel =
+      cleaned === '.' ||
+      cleaned === '..' ||
+      cleaned.startsWith('./') ||
+      cleaned.startsWith('../');
+    if (isRel) {
+      const dir = path.posix.dirname(normalizePath(fromFilePath));
+      const joined = normalizePath(path.posix.normalize(path.posix.join(dir, cleaned)));
+      return joined && !joined.startsWith('..') ? [joined] : [];
+    }
+
+    const cands: string[] = [];
+    const seen = new Set<string>();
+    const add = (p: string): void => {
+      const norm = normalizePath(p);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        cands.push(norm);
+      }
+    };
+
+    for (const tsCand of tsconfigResolver.resolveCandidates(cleaned)) {
+      add(tsCand);
+    }
+
+    // Fallback common Angular alias expansion when no tsconfig.json exists in mock/synthetic tests
+    const aliasExpanded = cleaned
+      .replace(/^@(?:app|src)\//, 'src/app/')
+      .replace(/^@(shared|core|features|modules|pages|env)\//, 'src/app/$1/')
+      .replace(/^(?:~\/|@\/)/, 'src/');
+    if (aliasExpanded !== cleaned) {
+      add(aliasExpanded);
+    }
+    if (LOCAL_ROOT_PREFIX_RE.test(cleaned)) {
+      add(cleaned);
+    }
+    return cands;
+  };
+
+  const resolveImportTargetsViaBarrel = (
+    imp: ExtractedImport,
+    fromFilePath: string,
+    excludeNodeId: string,
+  ): Array<{ targetNodeId: string; isTypeOnly: boolean }> => {
+    const directId = resolveCandidateToNodeId(
+      imp.specifier,
+      unitIndex,
+      fromFilePath,
+      excludeNodeId,
+      tsconfigResolver,
+    );
+    if (directId && directId !== excludeNodeId) {
+      return [
+        {
+          targetNodeId: directId,
+          isTypeOnly: isImplicitTypeOnlyImport(imp, directId, unitExportKinds),
+        },
+      ];
+    }
+
+    // Resolve through intermediate barrel `index.ts` / `public-api.ts` re-exports (K5-09)
+    const foundByNodeId = new Map<string, boolean>(); // nodeId -> isTypeOnly (false wins if any runtime path exists)
+    const recordFound = (nodeId: string, isTypeOnly: boolean): void => {
+      if (!nodeId || nodeId === excludeNodeId) return;
+      const prev = foundByNodeId.get(nodeId);
+      if (prev === undefined) {
+        foundByNodeId.set(nodeId, isTypeOnly);
+      } else if (prev && !isTypeOnly) {
+        foundByNodeId.set(nodeId, false);
+      }
+    };
+
+    const MAX_BARREL_DEPTH = 4;
+
+    const traverseBarrel = (
+      specifier: string,
+      currentFromPath: string,
+      wantedSymbols: string[] | null,
+      inheritedTypeOnly: boolean,
+      isWildcardHop: boolean,
+      visited: Set<string>,
+      depth: number,
+    ): void => {
+      if (depth > MAX_BARREL_DEPTH) return;
+      const candidates = expandSpecifierToCandidatePaths(specifier, currentFromPath);
+      for (const cand of candidates) {
+        // First check if this candidate directly matches a selected PR node
+        const lowerCand = cand.toLowerCase();
+        const noExtCand = stripCodeExtension(lowerCand);
+        const directNode =
+          unitIndex.byExactPath.get(lowerCand) ??
+          unitIndex.byNoExtPath.get(noExtCand) ??
+          unitIndex.byIndexDir.get(noExtCand);
+
+        if (directNode && directNode !== excludeNodeId) {
+          if (wantedSymbols && wantedSymbols.length > 0) {
+            const exportsInfo = unitExportKinds.get(directNode);
+            const hasParsedExports = Boolean(
+              exportsInfo &&
+                (exportsInfo.valueExports.size > 0 || exportsInfo.typeOnlyExports.size > 0),
+            );
+            if (exportsInfo && hasParsedExports) {
+              const matchingSyms = wantedSymbols.filter(
+                (s) => exportsInfo.valueExports.has(s) || exportsInfo.typeOnlyExports.has(s),
+              );
+              if (matchingSyms.length > 0) {
+                const allType = matchingSyms.every(
+                  (s) => exportsInfo.typeOnlyExports.has(s) && !exportsInfo.valueExports.has(s),
+                );
+                recordFound(directNode, inheritedTypeOnly || allType);
+              } else if (!isWildcardHop) {
+                // Explicit named re-export (`export { Foo } from './foo'`) directly points here
+                recordFound(directNode, inheritedTypeOnly);
+              }
+            } else if (!isWildcardHop) {
+              recordFound(directNode, inheritedTypeOnly);
+            }
+          } else {
+            recordFound(directNode, inheritedTypeOnly);
+          }
+          continue;
+        }
+
+        const modFile = readConcreteModuleFile(cand);
+        if (!modFile) continue;
+        const visitKey = `${modFile.normPath.toLowerCase()}::${wantedSymbols ? wantedSymbols.join(',') : '*'}`;
+        if (visited.has(visitKey)) continue;
+        visited.add(visitKey);
+
+        const barrel = getParsedBarrel(modFile.normPath, modFile.source);
+        if (barrel.namedReExports.size === 0 && barrel.wildcardReExports.length === 0) {
+          continue;
+        }
+
+        if (wantedSymbols && wantedSymbols.length > 0) {
+          const unresolvedSyms: string[] = [];
+          for (const sym of wantedSymbols) {
+            const namedHits = barrel.namedReExports.get(sym);
+            if (namedHits && namedHits.length > 0) {
+              for (const hit of namedHits) {
+                traverseBarrel(
+                  hit.specifier,
+                  modFile.normPath,
+                  [hit.originalName],
+                  inheritedTypeOnly || hit.isTypeOnly,
+                  false,
+                  visited,
+                  depth + 1,
+                );
+              }
+            } else if (!barrel.localValueExports.has(sym) && !barrel.localTypeExports.has(sym)) {
+              unresolvedSyms.push(sym);
+            }
+          }
+
+          if (unresolvedSyms.length > 0 && barrel.wildcardReExports.length > 0) {
+            for (const wc of barrel.wildcardReExports) {
+              if (wc.namespaceName) {
+                if (unresolvedSyms.includes(wc.namespaceName)) {
+                  traverseBarrel(
+                    wc.specifier,
+                    modFile.normPath,
+                    null,
+                    inheritedTypeOnly || wc.isTypeOnly,
+                    false,
+                    visited,
+                    depth + 1,
+                  );
+                }
+              } else {
+                traverseBarrel(
+                  wc.specifier,
+                  modFile.normPath,
+                  unresolvedSyms,
+                  inheritedTypeOnly || wc.isTypeOnly,
+                  true,
+                  visited,
+                  depth + 1,
+                );
+              }
+            }
+          }
+        } else {
+          // Namespace / default / side-effect import from barrel -> follow all re-exports
+          for (const entries of barrel.namedReExports.values()) {
+            for (const hit of entries) {
+              traverseBarrel(
+                hit.specifier,
+                modFile.normPath,
+                [hit.originalName],
+                inheritedTypeOnly || hit.isTypeOnly,
+                false,
+                visited,
+                depth + 1,
+              );
+            }
+          }
+          for (const wc of barrel.wildcardReExports) {
+            traverseBarrel(
+              wc.specifier,
+              modFile.normPath,
+              null,
+              inheritedTypeOnly || wc.isTypeOnly,
+              false,
+              visited,
+              depth + 1,
+            );
+          }
+        }
+      }
+    };
+
+    const wanted =
+      !imp.hasNonNamedBinding && imp.namedImports && imp.namedImports.length > 0
+        ? imp.namedImports
+        : null;
+    traverseBarrel(imp.specifier, fromFilePath, wanted, imp.isTypeOnly, false, new Set<string>(), 0);
+
+    return Array.from(foundByNodeId.entries()).map(([targetNodeId, isTypeOnly]) => ({
+      targetNodeId,
+      isTypeOnly,
+    }));
+  };
+
   const runtimeImportAdj = new Map<string, Set<string>>();
   const allStaticImportAdj = new Map<string, Set<string>>();
 
@@ -1465,16 +2531,13 @@ export function buildArchitectureGraph(
       const fromPath = normalizePath(file.path);
       const imports = extractImportsFromFileDiff(file);
       for (const imp of imports) {
-        const targetNodeId = resolveCandidateToNodeId(
-          imp.specifier,
-          unitIndex,
-          fromPath,
-          sourceNodeId,
-        );
-        if (!targetNodeId || targetNodeId === sourceNodeId) continue;
-        allTargets.add(targetNodeId);
-        if (!imp.isTypeOnly) {
-          runtimeTargets.add(targetNodeId);
+        const resolvedTargets = resolveImportTargetsViaBarrel(imp, fromPath, sourceNodeId);
+        for (const { targetNodeId, isTypeOnly } of resolvedTargets) {
+          if (!targetNodeId || targetNodeId === sourceNodeId) continue;
+          allTargets.add(targetNodeId);
+          if (!isTypeOnly) {
+            runtimeTargets.add(targetNodeId);
+          }
         }
       }
     }
@@ -1498,7 +2561,7 @@ export function buildArchitectureGraph(
     for (const chain of chains) {
       // Preserve null slots for unresolved/external/omitted nodes so we NEVER fabricate shortcut edges!
       const mapped = chain.map((token) =>
-        resolveCandidateToNodeId(token, unitIndex, finding.filePath),
+        resolveCandidateToNodeId(token, unitIndex, finding.filePath, undefined, tsconfigResolver),
       );
       for (let i = 0; i < mapped.length - 1; i++) {
         const fromId = mapped[i];
@@ -1619,17 +2682,160 @@ export function buildArchitectureGraph(
     const sourceNodeId = nodeIdByUnitId.get(sourceUnitId);
     if (!sourceNodeId) continue;
 
-    const { specifiers } = extractCrossFeatureTargets(finding);
+    const { specifiers, featureNames } = extractCrossFeatureTargets(finding);
     let targetNodeId: string | null = null;
 
     for (const spec of specifiers) {
-      targetNodeId = resolveCandidateToNodeId(spec, unitIndex, normFindingFile, sourceNodeId);
+      targetNodeId = resolveCandidateToNodeId(
+        spec,
+        unitIndex,
+        normFindingFile,
+        sourceNodeId,
+        tsconfigResolver,
+      );
       if (targetNodeId) break;
     }
 
-    // Do NOT fabricate a cross-feature edge to an arbitrary node in nodesByFeature if target isn't in PR
     const srcNode = nodeById.get(sourceNodeId);
     if (srcNode) srcNode.hasCrossFeature = true;
+
+    // Helper: lookup existing external node by exact lowercase path, tsconfig alias, extensionless path, or alias suffix
+    const findExistingExternalNodeId = (candidatePath: string): string | undefined => {
+      const lower = normalizePath(candidatePath).toLowerCase();
+      if (!lower) return undefined;
+      const noExt = stripCodeExtension(lower);
+      const direct =
+        externalNodeIdByPath.get(lower) ?? externalNodeIdByNoExt.get(noExt);
+      if (direct) return direct;
+
+      for (const tsCand of tsconfigResolver.resolveCandidates(candidatePath)) {
+        const tsLower = tsCand.toLowerCase();
+        const tsNoExt = stripCodeExtension(tsLower);
+        const tsHit =
+          externalNodeIdByPath.get(tsLower) ?? externalNodeIdByNoExt.get(tsNoExt);
+        if (tsHit) return tsHit;
+      }
+
+      const aliasStripped = noExt
+        .replace(/^@(?:app|src|shared|core|features|modules|pages|env|libs?)\//, (prefix) => {
+          const tag = prefix.slice(1, -1);
+          if (tag === 'app' || tag === 'src') return '';
+          return `${tag}/`;
+        })
+        .replace(/^(?:~\/|@\/)/, '');
+      if (aliasStripped && aliasStripped.includes('/')) {
+        const suffixSlash = `/${aliasStripped}`;
+        const suffixIndex = `/${aliasStripped}/index`;
+        for (const extNode of externalNodes) {
+          const extNoExt = stripCodeExtension(normalizePath(extNode.filePath).toLowerCase());
+          if (
+            extNoExt === aliasStripped ||
+            extNoExt.endsWith(suffixSlash) ||
+            extNoExt.endsWith(suffixIndex)
+          ) {
+            return extNode.id;
+          }
+        }
+      }
+      return undefined;
+    };
+
+    // Helper: canonicalize external path (preserve/resolve `.ts` extension via tsconfig paths so CodePeek succeeds instead of 404!)
+    const canonicalizeExternalFilePath = (rawPath: string): string => {
+      const norm = normalizePath(rawPath);
+      if (!norm) return norm;
+      if (CODE_EXT_RE.test(norm)) return norm;
+      const tsCandidates = tsconfigResolver.resolveCandidates(rawPath);
+      // Strip common alias prefixes into candidate repo-relative path if on disk
+      const aliasExpanded = norm
+        .replace(/^@(?:app|src)\//, 'src/app/')
+        .replace(/^@(shared|core|features|modules|pages|env)\//, 'src/app/$1/')
+        .replace(/^(?:~\/|@\/)/, 'src/');
+      const basesToTry = Array.from(new Set([...tsCandidates, norm, aliasExpanded]));
+      if (input.repoPath) {
+        for (const base of basesToTry) {
+          for (const trial of [`${base}.ts`, `${base}.tsx`, `${base}/index.ts`, `${base}.js`]) {
+            try {
+              const abs = path.resolve(input.repoPath, trial);
+              if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+                return normalizePath(trial);
+              }
+            } catch {
+              // ignore fs errors
+            }
+          }
+        }
+      }
+      const preferredBase = tsCandidates[0] ?? aliasExpanded;
+      // If it looks like a code module path (contains `/` and isn't a bare `features/<name>` fallback), append `.ts`
+      const parts = norm.split('/').filter(Boolean);
+      const looksLikeBareFeatureDir = parts.length === 2 && parts[0].toLowerCase() === 'features';
+      if (parts.length >= 2 && !looksLikeBareFeatureDir && !path.posix.extname(preferredBase)) {
+        return `${preferredBase}.ts`;
+      }
+      return preferredBase || norm;
+    };
+
+    // When the cross-feature import target is outside the PR diff, reuse or create a canonical external target node.
+    // CRITICAL (K5-02 / K5-P2-04): NEVER push an omitted IN-PR unit into `lane: 'external'` (`isExternal: true`)!
+    if (!targetNodeId) {
+      let resolvedTargetPath: string | null = null;
+      for (const spec of specifiers) {
+        const cleanSpec = spec.trim();
+        if (!cleanSpec) continue;
+        if (cleanSpec.startsWith('.')) {
+          const dir = path.posix.dirname(normFindingFile);
+          resolvedTargetPath = normalizePath(path.posix.normalize(path.posix.join(dir, cleanSpec)));
+        } else {
+          resolvedTargetPath = normalizePath(cleanSpec);
+        }
+        if (resolvedTargetPath) break;
+      }
+      if (!resolvedTargetPath && featureNames.length > 0) {
+        resolvedTargetPath = `features/${featureNames[0]}`;
+      }
+
+      if (resolvedTargetPath && !isInPrPath(resolvedTargetPath)) {
+        const existingExtId = findExistingExternalNodeId(resolvedTargetPath);
+        if (existingExtId) {
+          targetNodeId = existingExtId;
+        } else {
+          const canonicalPath = canonicalizeExternalFilePath(resolvedTargetPath);
+          const existingAfterCanon = findExistingExternalNodeId(canonicalPath);
+          if (existingAfterCanon) {
+            targetNodeId = existingAfterCanon;
+          } else if (externalNodes.length < MAX_EXTERNAL_NODES && !isInPrPath(canonicalPath)) {
+            const extId = uniqueNodeId(
+              `ext-xfeat-${makeSlug(canonicalPath, 32)}-${shortPathHash(canonicalPath.toLowerCase())}`,
+            );
+            const extNode: ArchitectureGraphNode = {
+              id: extId,
+              label: path.posix.basename(canonicalPath) || canonicalPath,
+              sublabel: buildShortSublabel(canonicalPath),
+              lane: 'external',
+              filePath: canonicalPath,
+              riskTier: 'high',
+              riskScore: 70,
+              findingCount: 0,
+              criticalCount: 0,
+              fileCount: 1,
+              isExternal: true,
+              hasCircular: false,
+              hasBlastRadius: false,
+              hasCrossFeature: true,
+              hasDrift: false,
+              compilerErrorCount: 0,
+              stackLayer: 'external',
+            };
+            externalNodes.push(extNode);
+            nodeById.set(extId, extNode);
+            registerExternalLookup(canonicalPath, extId);
+            registerExternalLookup(resolvedTargetPath, extId);
+            targetNodeId = extId;
+          }
+        }
+      }
+    }
 
     if (!targetNodeId || targetNodeId === sourceNodeId) continue;
     const pairKey = `${sourceNodeId}->${targetNodeId}`;
@@ -1727,10 +2933,10 @@ export function buildArchitectureGraph(
 
       const feNodeId =
         (feUnitId ? nodeIdByUnitId.get(feUnitId) : undefined) ??
-        resolveCandidateToNodeId(feNorm, unitIndex);
+        resolveCandidateToNodeId(feNorm, unitIndex, undefined, undefined, tsconfigResolver);
       const beNodeId =
         (beUnitId ? nodeIdByUnitId.get(beUnitId) : undefined) ??
-        resolveCandidateToNodeId(beNorm, unitIndex);
+        resolveCandidateToNodeId(beNorm, unitIndex, undefined, undefined, tsconfigResolver);
 
       if (!feNodeId || !beNodeId || feNodeId === beNodeId) continue;
 
@@ -1808,7 +3014,7 @@ export function buildArchitectureGraph(
   const stats: ArchitectureGraphStatsExtended = {
     totalNodes: nodes.length,
     prNodeCount: prNodes.length,
-    externalImpactCount: externalNodes.length,
+    externalImpactCount: externalNodes.filter((n) => n.hasBlastRadius).length,
     totalExternalImpactCount,
     omittedExternalNodes,
     brokenExternalCount,

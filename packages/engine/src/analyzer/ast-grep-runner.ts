@@ -351,28 +351,78 @@ function isEffectSignalWriteRulePattern(parts: string[]): boolean {
 }
 
 const NON_SIGNAL_RECEIVER_RE =
-  /^(?:window\.|globalThis\.)?(?:localStorage|sessionStorage|Reflect|document\.cookie)$|\b(?:Map|WeakMap|URLSearchParams|HttpHeaders|FormData|Headers)\s*\(/i;
+  /^(?:window\.|globalThis\.)?(?:localStorage|sessionStorage|Reflect|document\.cookie)$|\b(?:Map|WeakMap|Set|WeakSet|URLSearchParams|HttpHeaders|FormData|Headers|Chart|Uint8Array|Uint16Array|Uint32Array|Int8Array|Int16Array|Int32Array|Float32Array|Float64Array|Uint8ClampedArray|BigInt64Array|BigUint64Array|FormControl|FormGroup|FormArray|DataView)\s*\(/i;
 
 const NON_SIGNAL_VAR_SUFFIX_RE =
-  /(?:^|\.)(?:headers|httpHeaders|params|searchParams|queryParams|formData|localStorage|sessionStorage|weakMap|cacheMap|map)$/i;
+  /(?:^|\.)(?:headers|httpHeaders|params|searchParams|queryParams|formData|localStorage|sessionStorage|weakMap|cacheMap|map|set|weakSet|registry|chart|chartInstance|myChart|canvas|renderer|buf|buffer|typedArr|typedArray|bytes|uint8|uint8Array|uint16Array|uint32Array|int8Array|int16Array|int32Array|float32Array|float64Array|dataView|arrayBuffer|form|formGroup|formControl|control|cookie|cookies|storage|cache|editor|grid|gridApi|table|tooltip|popover|popper|viewport|scroller|controls|orbitControls|mixer|scene|camera)$/i;
 
-function isNonSignalReceiver(sigText: string): boolean {
-  const cleaned = sigText.trim();
+const NON_SIGNAL_LITERAL_ARG_KINDS = new Set([
+  'string',
+  'template_string',
+  'number',
+  'true',
+  'false',
+  'null',
+  'undefined',
+  'object',
+  'array',
+]);
+
+const NON_SIGNAL_DECL_NEW_RE =
+  /\b(?:const|let|var|private|protected|public|readonly)\s+(?:readonly\s+)?([a-zA-Z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*new\s+(?:Uint8Array|Uint16Array|Uint32Array|Int8Array|Int16Array|Int32Array|Float32Array|Float64Array|Uint8ClampedArray|BigInt64Array|BigUint64Array|Map|WeakMap|Set|WeakSet|Chart|FormControl|FormGroup|FormArray|HttpHeaders|URLSearchParams|FormData|Headers|DataView|ArrayBuffer|[A-Z]\w*Registry)\b/g;
+
+const NON_SIGNAL_DECL_TYPE_RE =
+  /\b(?:const|let|var|private|protected|public|readonly)\s+(?:readonly\s+)?([a-zA-Z_$][\w$]*)\s*:\s*(?:Uint8Array|Uint16Array|Uint32Array|Int8Array|Int16Array|Int32Array|Float32Array|Float64Array|Uint8ClampedArray|BigInt64Array|BigUint64Array|Map|WeakMap|Set|WeakSet|Chart|FormControl|FormGroup|FormArray|HttpHeaders|URLSearchParams|FormData|Headers|DataView|ArrayBuffer|[A-Z]\w*Registry)\b/g;
+
+function collectNonSignalIdentifiers(content: string): Set<string> {
+  const ids = new Set<string>();
+  for (const re of [NON_SIGNAL_DECL_NEW_RE, NON_SIGNAL_DECL_TYPE_RE]) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content)) !== null) {
+      if (m[1]) ids.add(m[1]);
+    }
+  }
+  return ids;
+}
+
+function isNonSignalReceiver(sigText: string, nonSignalIds?: Set<string>): boolean {
+  const cleaned = sigText.trim().replace(/\?$/, '').trim();
   if (!cleaned) return true;
   if (NON_SIGNAL_RECEIVER_RE.test(cleaned)) return true;
   if (NON_SIGNAL_VAR_SUFFIX_RE.test(cleaned)) return true;
+  if (nonSignalIds && nonSignalIds.size > 0) {
+    const lastSegment = cleaned.split('.').pop()?.replace(/\?$/, '').trim() ?? '';
+    if (lastSegment && nonSignalIds.has(lastSegment)) {
+      return true;
+    }
+  }
   return false;
 }
 
+function getCallMethodName(callNode: SgNode): string | null {
+  const fnNode = callNode.field('function');
+  if (!fnNode) return null;
+  const prop = fnNode.field('property');
+  if (prop) return prop.text().trim();
+  const text = fnNode.text().trim();
+  const m = text.match(/(?:\?\.|\.)([a-zA-Z_$][\w$]*)$/);
+  return m ? m[1] : null;
+}
+
 /**
- * Checks whether a matched `.set(...)` / `.update(...)` node inside an `effect(...)`
- * is a TRUE synchronous signal write (not inside `untracked(...)` or a nested callback
+ * Checks whether a matched `.set(...)` / `.update(...)` (including optional chaining `?.set` / `?.update`)
+ * node inside an `effect(...)` is a TRUE synchronous signal write (not inside `untracked(...)` or a nested callback
  * like `setTimeout(() => ...)` / `onCleanup(() => ...)` / `ResizeObserver(() => ...)`),
- * and has a single argument (excluding 2-arg `Map.set(k, v)`, `HttpHeaders.set(k, v)`, etc.).
+ * and has a single valid argument (excluding 2-arg `Map.set(k, v)`, `HttpHeaders.set(k, v)`,
+ * non-function `.update('none')` like Chart.js, and known non-signal receivers).
  */
-function isValidSyncEffectSignalWrite(writeNode: SgNode): boolean {
+function isValidSyncEffectSignalWrite(
+  writeNode: SgNode,
+  nonSignalIds?: Set<string>,
+): boolean {
   const sigMatch = writeNode.getMatch('SIG');
-  if (sigMatch && isNonSignalReceiver(sigMatch.text())) {
+  if (sigMatch && isNonSignalReceiver(sigMatch.text(), nonSignalIds)) {
     return false;
   }
 
@@ -381,6 +431,11 @@ function isValidSyncEffectSignalWrite(writeNode: SgNode): boolean {
   if (argsNode) {
     const namedArgs = argsNode.children().filter((c) => c.isNamed());
     if (namedArgs.length !== 1) return false;
+    // Angular WritableSignal.update(fn) ALWAYS takes a callback function, never a literal like chart.update('none')
+    const methodName = getCallMethodName(writeNode);
+    if (methodName === 'update' && NON_SIGNAL_LITERAL_ARG_KINDS.has(String(namedArgs[0].kind()))) {
+      return false;
+    }
   }
 
   // Walk upward to the enclosing `effect(...)` call expression:
@@ -472,15 +527,23 @@ function matchAstGrepDetailed(
     return [];
   }
 
+  const nonSignalIds = isEffectRule ? collectNonSignalIdentifiers(content) : undefined;
+  const effectWriteAnyPatterns = [
+    { pattern: '$SIG.set($VAL)' },
+    { pattern: '$SIG.update($VAL)' },
+    { pattern: '$SIG?.set($VAL)' },
+    { pattern: '$SIG?.update($VAL)' },
+  ];
+
   const results: DetailedAstGrepMatch[] = [];
   const seenSpans = new Set<string>();
-  const matchedEffectRanges: Array<{ start: number; end: number }> = [];
+  const matchedWriteSpans = new Set<string>();
 
   const recordNode = (node: SgNode, allowFix: boolean, focusLine?: number): void => {
     const range = node.range();
     const startLine = range.start.line + 1;
     const endLine = range.end.line + 1;
-    const spanKey = `${startLine}:${range.start.column}-${endLine}:${range.end.column}`;
+    const spanKey = `${startLine}:${range.start.column}-${endLine}:${range.end.column}${focusLine !== undefined ? `@${focusLine}` : ''}`;
     if (seenSpans.has(spanKey)) return;
     seenSpans.add(spanKey);
 
@@ -508,34 +571,39 @@ function matchAstGrepDetailed(
       continue;
     }
     for (const node of nodes) {
-      let focusLine: number | undefined;
       if (isEffectRule) {
-        const sigMatch = node.getMatch('SIG');
-        if (sigMatch) {
-          if (isNonSignalReceiver(sigMatch.text())) continue;
-          // Find the exact `.set()`/`.update()` call node inside this matched `effect(...)`
-          const innerWrites = node.findAll({
-            rule: {
-              any: [{ pattern: '$SIG.set($VAL)' }, { pattern: '$SIG.update($VAL)' }],
-            },
-          });
-          const validInner = innerWrites.find((w) => isValidSyncEffectSignalWrite(w));
-          if (!validInner) continue;
-          focusLine = validInner.range().start.line + 1;
+        // Find ALL valid `.set()`/`.update()`/`?.set()`/`?.update()` writes inside this `effect(...)`
+        // so adding a new `.set()` inside an existing `effect()` on a modified file is never masked!
+        const innerWrites = node.findAll({
+          rule: {
+            any: effectWriteAnyPatterns,
+          },
+        });
+        const validWrites = innerWrites.filter((w) =>
+          isValidSyncEffectSignalWrite(w, nonSignalIds),
+        );
+        if (validWrites.length === 0) continue;
+
+        for (const w of validWrites) {
+          const wr = w.range();
+          const writeKey = `${wr.start.index}-${wr.end.index}`;
+          if (matchedWriteSpans.has(writeKey)) continue;
+          matchedWriteSpans.add(writeKey);
+          recordNode(node, true, wr.start.line + 1);
         }
-        const r = node.range();
-        matchedEffectRanges.push({ start: r.start.index, end: r.end.index });
+        continue;
       }
-      recordNode(node, true, focusLine);
+      recordNode(node, true);
     }
   }
 
-  // Fallback for `ng-effect-signal-write` (nested blocks like `if (...) { sig.set(...) }` or 2-arg `effect(..., opts)`)
+  // Fallback for `ng-effect-signal-write` (nested blocks like `if (...) { sig.set(...) }`,
+  // optional chaining `this.maybeSig?.set(...)`, or 2-arg `effect(..., opts)`)
   if (isEffectRule) {
     try {
       const nestedWrites = root.findAll({
         rule: {
-          any: [{ pattern: '$SIG.set($VAL)' }, { pattern: '$SIG.update($VAL)' }],
+          any: effectWriteAnyPatterns,
           inside: {
             pattern: 'effect($$$ARGS)',
             stopBy: 'end',
@@ -543,12 +611,11 @@ function matchAstGrepDetailed(
         },
       });
       for (const writeNode of nestedWrites) {
-        if (!isValidSyncEffectSignalWrite(writeNode)) continue;
+        if (!isValidSyncEffectSignalWrite(writeNode, nonSignalIds)) continue;
         const wr = writeNode.range();
-        const alreadyCovered = matchedEffectRanges.some(
-          (er) => wr.start.index >= er.start && wr.end.index <= er.end,
-        );
-        if (!alreadyCovered) {
+        const writeKey = `${wr.start.index}-${wr.end.index}`;
+        if (!matchedWriteSpans.has(writeKey)) {
+          matchedWriteSpans.add(writeKey);
           recordNode(writeNode, false, wr.start.line + 1);
         }
       }
@@ -557,7 +624,12 @@ function matchAstGrepDetailed(
     }
   }
 
-  results.sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
+  results.sort(
+    (a, b) =>
+      (a.focusLine ?? a.startLine) - (b.focusLine ?? b.startLine) ||
+      a.startLine - b.startLine ||
+      a.startColumn - b.startColumn,
+  );
   return results;
 }
 
@@ -676,9 +748,10 @@ export async function runAstGrepRules(
       for (const match of matches) {
         if (emittedForRule >= MAX_FINDINGS_PER_RULE_PER_FILE) break;
 
-        // Anchor multiline matches strictly inside the file's diff hunks on modified files (S2-C4-NEW-08)
-        let anchorLine = match.startLine;
-        let anchorEndLine = match.endLine;
+        // Anchor multiline matches consistently on `focusLine` (both added & modified files)
+        // so `// prism-ignore-next-line` directly above `.set()`/`.update()` works identically everywhere!
+        let anchorLine = match.focusLine ?? match.startLine;
+        let anchorEndLine = match.focusLine ?? match.endLine;
 
         if (file.status !== 'added') {
           if (match.focusLine !== undefined) {
@@ -696,6 +769,26 @@ export async function runAstGrepRules(
                 anchorEndLine = firstAdded;
               }
             }
+          }
+        }
+
+        // Also respect `prism-ignore-next-line` placed above the enclosing `effect(` startLine
+        // when `anchorLine` is shifted to inner `focusLine` (while `stripInlineIgnoredFindings` checks `anchorLine` / `anchorLine - 1`).
+        if (match.focusLine !== undefined && match.startLine !== anchorLine) {
+          const checkStartIgnore = (ln: number): boolean => {
+            const lineText = contentLines[ln - 1];
+            if (!lineText || !/prism-ignore-(?:line|next-line)/i.test(lineText)) return false;
+            const after = lineText.replace(/^.*prism-ignore-(?:line|next-line)\s*/i, '');
+            const beforeReason = after.split('--')[0]?.trim() ?? '';
+            if (!beforeReason || /^all\b/i.test(beforeReason)) return true;
+            const tokens = beforeReason.split(/[\s,]+/).filter(Boolean);
+            return tokens.includes(rule.id);
+          };
+          if (
+            (match.startLine > 1 && checkStartIgnore(match.startLine - 1)) ||
+            checkStartIgnore(match.startLine)
+          ) {
+            continue;
           }
         }
 

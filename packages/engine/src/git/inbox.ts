@@ -2,12 +2,15 @@ import { execFile as execFileCb } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { InboxPrItem, InboxResponse } from '@prism/shared';
+import { parseGitHubSlugFromRemote } from './github.js';
+
+export { parseGitHubSlugFromRemote };
 
 const execFile = promisify(execFileCb);
 
 const GH_AUTH_TIMEOUT_MS = 6_000;
 const INBOX_FETCH_TIMEOUT_MS = 10_000;
-const MAX_LOCAL_REPOS = 5;
+const MAX_LOCAL_REPOS = 8;
 
 interface ExecResult {
   stdout: string;
@@ -37,18 +40,6 @@ async function safeExec(
       ok: false,
     };
   }
-}
-
-function parseGitHubSlugFromRemote(remoteUrl: string): string | undefined {
-  const trimmed = remoteUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) return undefined;
-  // Supports github.com, GHES, and SSH host aliases:
-  // git@github.com:owner/repo.git, git@github-work:owner/repo.git,
-  // ssh://git@github.company.com/owner/repo.git, https://github.com/owner/repo.git
-  const ghMatch = trimmed.match(/github\.com[:/]([^/:]+\/[^/]+?)(?:\.git)?$/i);
-  if (ghMatch?.[1]) return ghMatch[1];
-  const genericMatch = trimmed.match(/[:/]([^/:@]+\/[^/:]+?)(?:\.git)?$/);
-  return genericMatch?.[1];
 }
 
 function parseGitHubSlugFromPrUrl(url?: string): string | undefined {
@@ -142,13 +133,20 @@ function computeCiStatus(
   return 'unknown';
 }
 
-function parseJsonArray<T>(stdout: string): T[] {
-  if (!stdout.trim()) return [];
+function parseJsonArray<T>(
+  stdout: string,
+  label: string,
+): { ok: true; items: T[] } | { ok: false; error: string } {
+  const trimmed = stdout.trim();
+  if (!trimmed) return { ok: true, items: [] };
   try {
-    const parsed = JSON.parse(stdout) as unknown;
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (Array.isArray(parsed)) {
+      return { ok: true, items: parsed as T[] };
+    }
+    return { ok: false, error: `${label}: unexpected non-array JSON response` };
   } catch {
-    return [];
+    return { ok: false, error: `${label}: failed to parse JSON response` };
   }
 }
 
@@ -171,20 +169,27 @@ async function resolveLocalGitHubRepos(localRepoPaths: string[]): Promise<Matche
 
   const settled = await Promise.allSettled(
     uniquePaths.map(async (repoPath) => {
-      // Prefer `gh repo view` fallback for SSH host aliases and GHES remotes
+      // Strictly validate GitHub remotes only — skip local bare paths, GitLab, Bitbucket, Azure DevOps, etc.
       const res = await safeExec('git', ['config', '--get', 'remote.origin.url'], {
         cwd: repoPath,
         timeoutMs: 4_000,
       });
       let slug = res.ok ? parseGitHubSlugFromRemote(res.stdout) : undefined;
       if (!slug) {
-        const ghView = await safeExec(
-          'gh',
-          ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'],
-          { cwd: repoPath, timeoutMs: 4_000 },
-        );
-        if (ghView.ok && ghView.stdout.trim().includes('/')) {
-          slug = ghView.stdout.trim();
+        const remotesRes = await safeExec('git', ['remote', '-v'], {
+          cwd: repoPath,
+          timeoutMs: 4_000,
+        });
+        if (remotesRes.ok && remotesRes.stdout.trim()) {
+          for (const line of remotesRes.stdout.split(/\r?\n/)) {
+            const match = line.match(/^\S+\s+(\S+)(?:\s+\((fetch|push)\))?$/);
+            if (!match?.[1]) continue;
+            const candidate = parseGitHubSlugFromRemote(match[1]);
+            if (candidate) {
+              slug = candidate;
+              break;
+            }
+          }
         }
       }
       if (!slug) return null;
@@ -339,11 +344,18 @@ export async function fetchMultiPrInbox(localRepoPaths: string[] = []): Promise<
 
   // 1. Insert review-requested items first (highest role priority)
   if (reviewReqSettled.status === 'fulfilled' && reviewReqSettled.value.ok) {
-    const rawItems = parseJsonArray<GhSearchPrRaw>(reviewReqSettled.value.stdout);
-    for (const raw of rawItems) {
-      const item = mapSearchPrToItem(raw, 'review-requested', slugToLocalPath);
-      if (item) {
-        itemMap.set(item.id, item);
+    const parsed = parseJsonArray<GhSearchPrRaw>(
+      reviewReqSettled.value.stdout,
+      'gh search review-requested',
+    );
+    if (!parsed.ok) {
+      queryErrors.push(parsed.error);
+    } else {
+      for (const raw of parsed.items) {
+        const item = mapSearchPrToItem(raw, 'review-requested', slugToLocalPath);
+        if (item) {
+          itemMap.set(item.id, item);
+        }
       }
     }
   } else {
@@ -356,11 +368,18 @@ export async function fetchMultiPrInbox(localRepoPaths: string[] = []): Promise<
 
   // 2. Insert authored items (never downgrading review-requested)
   if (authoredSettled.status === 'fulfilled' && authoredSettled.value.ok) {
-    const rawItems = parseJsonArray<GhSearchPrRaw>(authoredSettled.value.stdout);
-    for (const raw of rawItems) {
-      const item = mapSearchPrToItem(raw, 'authored', slugToLocalPath);
-      if (item && !itemMap.has(item.id)) {
-        itemMap.set(item.id, item);
+    const parsed = parseJsonArray<GhSearchPrRaw>(
+      authoredSettled.value.stdout,
+      'gh search authored',
+    );
+    if (!parsed.ok) {
+      queryErrors.push(parsed.error);
+    } else {
+      for (const raw of parsed.items) {
+        const item = mapSearchPrToItem(raw, 'authored', slugToLocalPath);
+        if (item && !itemMap.has(item.id)) {
+          itemMap.set(item.id, item);
+        }
       }
     }
   } else {
@@ -387,8 +406,12 @@ export async function fetchMultiPrInbox(localRepoPaths: string[] = []): Promise<
       continue;
     }
     const { repo, res } = settled.value;
-    const rawItems = parseJsonArray<GhLocalPrRaw>(res.stdout);
-    for (const raw of rawItems) {
+    const parsed = parseJsonArray<GhLocalPrRaw>(res.stdout, `gh pr list (${repo.slug})`);
+    if (!parsed.ok) {
+      queryErrors.push(parsed.error);
+      continue;
+    }
+    for (const raw of parsed.items) {
       const localItem = mapLocalPrToItem(raw, repo);
       if (!localItem) continue;
 
@@ -432,9 +455,7 @@ export async function fetchMultiPrInbox(localRepoPaths: string[] = []): Promise<
 
   const uniqueErrors = Array.from(new Set(queryErrors.filter(Boolean)));
   const surfaceError =
-    uniqueErrors.length > 0 && (items.length === 0 || uniqueErrors.length >= 2)
-      ? uniqueErrors.slice(0, 2).join(' | ')
-      : undefined;
+    uniqueErrors.length > 0 ? uniqueErrors.slice(0, 3).join(' | ') : undefined;
 
   return {
     items,

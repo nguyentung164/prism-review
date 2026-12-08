@@ -53,16 +53,23 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const knownDeviceIdsRef = useRef<Set<string> | null>(null);
 
+  const handleClose = useCallback(() => {
+    setPairedBannerDevice(null);
+    onClose();
+  }, [onClose]);
+
   const applyStatusSnapshot = useCallback(
     (next: CompanionStatusResponse) => {
       const prevIds = knownDeviceIdsRef.current;
+      const nextIds = new Set(next.devices.map((d) => d.id));
       if (prevIds) {
         const newlyPaired = next.devices.find((d) => !prevIds.has(d.id));
         if (newlyPaired) {
           setPairedBannerDevice(newlyPaired);
         }
       }
-      knownDeviceIdsRef.current = new Set(next.devices.map((d) => d.id));
+      setPairedBannerDevice((cur) => (cur && !nextIds.has(cur.id) ? null : cur));
+      knownDeviceIdsRef.current = nextIds;
       setStatus(next);
       setOffer(next.activePairing ?? null);
       onStatusChange?.(next);
@@ -107,9 +114,12 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
     applyStatusSnapshot(liveStatus);
   }, [isOpen, liveStatus, applyStatusSnapshot]);
 
-  // Highlight newly paired device pushed via SSE while modal is open
+  // Highlight newly paired device pushed via SSE while modal is open (skip if already revoked)
   useEffect(() => {
     if (!isOpen || !recentlyPairedDevice) return;
+    if (knownDeviceIdsRef.current && !knownDeviceIdsRef.current.has(recentlyPairedDevice.id)) {
+      return;
+    }
     setPairedBannerDevice(recentlyPairedDevice);
   }, [isOpen, recentlyPairedDevice]);
 
@@ -134,12 +144,12 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
       if (e.defaultPrevented) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        handleClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, handleClose]);
 
   const handleToggleBridge = async () => {
     if (!status || toggling) return;
@@ -148,8 +158,11 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
     try {
       if (status.running) {
         const next = await apiClient.disableCompanion();
+        setPairedBannerDevice(null);
+        knownDeviceIdsRef.current = new Set(next.devices.map((d) => d.id));
         setStatus(next);
         setOffer(null);
+        onStatusChange?.(next);
         onNotify?.('info', 'Đã tắt Remote Companion', 'Bridge LAN/Tailscale đã đóng hoàn toàn.');
       } else {
         const next = await apiClient.enableCompanion({ permissionMode: status.permissionMode });
@@ -213,7 +226,10 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
   const handleRevokeDevice = async (deviceId: string) => {
     try {
       const res = await apiClient.revokeCompanionDevice(deviceId);
+      setPairedBannerDevice((cur) => (cur?.id === deviceId ? null : cur));
+      knownDeviceIdsRef.current = new Set(res.status.devices.map((d) => d.id));
       setStatus(res.status);
+      onStatusChange?.(res.status);
       onNotify?.('info', 'Đã thu hồi thiết bị', 'Token của thiết bị này đã bị vô hiệu hóa ngay.');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -223,8 +239,11 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
   const handleRevokeAll = async () => {
     try {
       const res = await apiClient.revokeAllCompanionDevices();
+      setPairedBannerDevice(null);
+      knownDeviceIdsRef.current = new Set(res.status.devices.map((d) => d.id));
       setStatus(res.status);
       setOffer(null);
+      onStatusChange?.(res.status);
       onNotify?.('info', 'Đã thu hồi tất cả thiết bị', `Đã ngắt quyền ${res.revokedCount} thiết bị.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -252,7 +271,7 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
     <div
       className="fixed inset-0 z-[80] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) handleClose();
       }}
     >
       <div
@@ -281,7 +300,7 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="Đóng"
             className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
@@ -371,7 +390,7 @@ export const CompanionPairingModal: React.FC<CompanionPairingModalProps> = ({
                   Toàn quyền (Full Control)
                 </div>
                 <div className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
-                  Cho phép thiết bị đã ghép đôi gọi thêm các thao tác quét PR mới (vẫn khóa trang quản trị Companion).
+                  Cảnh báo: Cho phép thiết bị đã ghép đôi chạy quét PR mới, áp dụng bản vá (local patch), mở file trong IDE và thao tác cấu hình Engine trên máy tính này (vẫn khóa trang quản trị ghép đôi Companion).
                 </div>
               </div>
             </button>

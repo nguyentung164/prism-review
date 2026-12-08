@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ASTWithSource,
+  Binary,
   BindingPipe,
   Call,
   ImplicitReceiver,
@@ -398,15 +399,108 @@ function isCustomRegexSafe(pattern: string): boolean {
   return true;
 }
 
+function stripScssCommentsPreservingStringsAndUrls(content: string): string {
+  const chars = content.split('');
+  const len = chars.length;
+  let i = 0;
+
+  const blankRange = (start: number, end: number): void => {
+    for (let k = start; k < end; k++) {
+      if (chars[k] !== '\n' && chars[k] !== '\r') {
+        chars[k] = ' ';
+      }
+    }
+  };
+
+  let quote: '"' | "'" | null = null;
+  let urlParenDepth = 0;
+
+  while (i < len) {
+    const ch = chars[i];
+    const next = chars[i + 1];
+
+    if (quote) {
+      if (ch === '\\' && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote || ch === '\n') {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+
+    if (urlParenDepth > 0) {
+      if (ch === '(') {
+        urlParenDepth++;
+      } else if (ch === ')') {
+        urlParenDepth--;
+      } else if (ch === '\n') {
+        urlParenDepth = 0;
+      }
+      i++;
+      continue;
+    }
+
+    // Detect unquoted `url(...)` so `https://...` inside `url(https://...)` is not treated as `//` comment
+    if (
+      (ch === 'u' || ch === 'U') &&
+      (chars[i + 1] === 'r' || chars[i + 1] === 'R') &&
+      (chars[i + 2] === 'l' || chars[i + 2] === 'L') &&
+      (i === 0 || !/[a-zA-Z0-9_-]/.test(chars[i - 1]))
+    ) {
+      let j = i + 3;
+      while (j < len && (chars[j] === ' ' || chars[j] === '\t')) j++;
+      if (chars[j] === '(') {
+        urlParenDepth = 1;
+        i = j + 1;
+        continue;
+      }
+    }
+
+    // Block comment /* ... */
+    if (ch === '/' && next === '*') {
+      const start = i;
+      i += 2;
+      while (i < len && !(chars[i] === '*' && chars[i + 1] === '/')) {
+        i++;
+      }
+      if (i < len) i += 2;
+      blankRange(start, i);
+      continue;
+    }
+
+    // Single-line SCSS comment // ...
+    if (ch === '/' && next === '/') {
+      const start = i;
+      i += 2;
+      while (i < len && chars[i] !== '\n' && chars[i] !== '\r') {
+        i++;
+      }
+      blankRange(start, i);
+      continue;
+    }
+
+    i++;
+  }
+
+  return chars.join('');
+}
+
 function stripNonTsComments(filePath: string, content: string): string {
   const lower = filePath.toLowerCase();
   if (lower.endsWith('.html')) {
     return content.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
   }
   if (lower.endsWith('.scss') || lower.endsWith('.css') || lower.endsWith('.sass')) {
-    return content
-      .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '))
-      .replace(/\/\/[^\r\n]*/g, (m) => ' '.repeat(m.length));
+    return stripScssCommentsPreservingStringsAndUrls(content);
   }
   return content;
 }
@@ -450,6 +544,10 @@ function snippetAt(contentLines: string[] | undefined, line: number): string | u
 
 function extractFeatureName(filePath: string): string | null {
   const norm = filePath.replace(/\\/g, '/');
+  // Exclude shared/core/common utility folders named `features/` (e.g. `@shared/features/flags/...`, `../../shared/features/...`)
+  if (/(?:^|\/|@)(?:shared|core|common)\/features\//i.test(norm)) {
+    return null;
+  }
   const match = norm.match(/(?:^|\/)features\/([^/]+)\//i);
   return match?.[1] ?? null;
 }
@@ -474,7 +572,6 @@ const SAFE_UNSUBSCRIBE_PIPE_OPERATORS = new Set([
   'first',
   'last',
   'single',
-  'takeWhile',
   'takeLast',
   'untilDestroyed',
 ]);
@@ -498,9 +595,53 @@ function getDirectCalleeName(expr: ts.Expression): string | null {
   return null;
 }
 
+function isRunInInjectionContextCall(call: ts.CallExpression): boolean {
+  return getDirectCalleeName(call.expression) === 'runInInjectionContext';
+}
+
 function isInsideInjectionContext(node: ts.Node): boolean {
   let cur: ts.Node | undefined = node.parent;
   while (cur) {
+    if (
+      ts.isArrowFunction(cur) ||
+      ts.isFunctionExpression(cur) ||
+      ts.isFunctionDeclaration(cur)
+    ) {
+      // Stop at async/nested callback boundaries (e.g. `setTimeout(() => ...)` in constructor -> NG0203),
+      // EXCEPT when this function is the direct callback of `runInInjectionContext(injector, () => ...)`.
+      const parent = cur.parent;
+      if (
+        parent &&
+        ts.isCallExpression(parent) &&
+        isRunInInjectionContextCall(parent) &&
+        parent.arguments.some((a) => unwrapTsExpression(a) === cur)
+      ) {
+        // An `async` callback inside `runInInjectionContext` loses the injection context at the first `await`!
+        const mods = ts.canHaveModifiers(cur) ? ts.getModifiers(cur) : undefined;
+        const isAsync = Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+        if (isAsync && cur.body) {
+          const nodePos = node.getStart();
+          let hasPriorAwait = false;
+          const scanAwait = (n: ts.Node): void => {
+            if (hasPriorAwait) return;
+            if (n !== cur && ts.isFunctionLike(n)) return;
+            if (ts.isAwaitExpression(n) && n.getStart() < nodePos) {
+              hasPriorAwait = true;
+              return;
+            }
+            if (ts.isForOfStatement(n) && n.awaitModifier && n.getStart() < nodePos) {
+              hasPriorAwait = true;
+              return;
+            }
+            ts.forEachChild(n, scanAwait);
+          };
+          scanAwait(cur.body);
+          if (hasPriorAwait) return false;
+        }
+        return true;
+      }
+      return false;
+    }
     if (ts.isConstructorDeclaration(cur)) return true;
     if (ts.isPropertyDeclaration(cur)) return true;
     if (
@@ -516,55 +657,378 @@ function isInsideInjectionContext(node: ts.Node): boolean {
   return false;
 }
 
-function hasSafeUnsubscribePipe(subscribeCall: ts.CallExpression): boolean {
-  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return false;
-  const receiver = subscribeCall.expression.expression;
+interface ResolvedBaseClass {
+  cls: ts.ClassDeclaration;
+  sf: ts.SourceFile;
+  filePath: string;
+}
 
-  // Walk up chained calls looking ONLY at direct top-level arguments of `.pipe(...)`
-  // (never regex over nested switchMap callbacks or comments).
-  let cur: ts.Expression = receiver;
-  while (ts.isCallExpression(cur)) {
-    if (ts.isPropertyAccessExpression(cur.expression) && cur.expression.name.text === 'pipe') {
-      for (const arg of cur.arguments) {
-        const unwrappedArg = unwrapTsExpression(arg);
-        if (!ts.isCallExpression(unwrappedArg)) continue;
-        const opName = getDirectCalleeName(unwrappedArg.expression);
-        if (!opName) continue;
+type BaseClassResolver = (
+  cls: ts.ClassDeclaration,
+  sf: ts.SourceFile,
+  currentNormPath: string,
+) => ResolvedBaseClass | null;
 
-        if (opName === 'takeUntilDestroyed') {
-          // 0-arg takeUntilDestroyed() only works in an Angular injection context (constructor / field initializer);
-          // calling it with 0 args inside ngOnInit() crashes with NG0203!
-          if (unwrappedArg.arguments.length >= 1 || isInsideInjectionContext(subscribeCall)) {
-            return true;
-          }
-          continue;
+function resolveLocalObservableInitializer(
+  expr: ts.Expression,
+  scopeNode: ts.Node | undefined,
+  enclosingCls: ts.ClassDeclaration | undefined,
+  beforePos?: number,
+): { expr: ts.Expression; writePos: number } | null {
+  const unwrapped = unwrapTsExpression(expr);
+
+  // Local variable (including latest reassignment before `beforePos`):
+  // `let stream$ = interval(1000); stream$ = stream$.pipe(takeUntilDestroyed(this.destroyRef)); stream$.subscribe()`
+  if (ts.isIdentifier(unwrapped) && scopeNode) {
+    const varName = unwrapped.text;
+    const limitPos = beforePos ?? unwrapped.pos;
+    let latest: { expr: ts.Expression; writePos: number } | null = null;
+    const visit = (n: ts.Node): void => {
+      if (n !== scopeNode && ts.isFunctionLike(n)) {
+        const shadows = n.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === varName);
+        if (shadows) return;
+      }
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === varName &&
+        n.initializer
+      ) {
+        const wPos = n.pos;
+        if (wPos < limitPos && (!latest || wPos > latest.writePos)) {
+          latest = { expr: n.initializer, writePos: wPos };
         }
+        return;
+      }
+      if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(n.left) &&
+        n.left.text === varName
+      ) {
+        const wPos = n.pos;
+        if (wPos < limitPos && (!latest || wPos > latest.writePos)) {
+          latest = { expr: n.right, writePos: wPos };
+        }
+        return;
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(scopeNode);
+    return latest;
+  }
 
-        if (SAFE_UNSUBSCRIBE_PIPE_OPERATORS.has(opName)) {
+  // Class member (supports both `this.safe$` and ES private `this.#safe$`):
+  if (
+    ts.isPropertyAccessExpression(unwrapped) &&
+    unwrapped.expression.kind === ts.SyntaxKind.ThisKeyword &&
+    enclosingCls
+  ) {
+    const propName = unwrapped.name.text;
+    for (const m of enclosingCls.members) {
+      if (
+        ts.isPropertyDeclaration(m) &&
+        (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name)) &&
+        m.name.text === propName &&
+        m.initializer
+      ) {
+        return { expr: m.initializer, writePos: m.pos };
+      }
+    }
+  }
+
+  return null;
+}
+
+function classDeclaresMember(cls: ts.ClassDeclaration, propName: string): boolean {
+  for (const m of cls.members) {
+    if (
+      ts.isPropertyDeclaration(m) &&
+      (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name)) &&
+      m.name.text === propName
+    ) {
+      return true;
+    }
+    if (ts.isConstructorDeclaration(m)) {
+      for (const p of m.parameters) {
+        const mods = ts.canHaveModifiers(p) ? ts.getModifiers(p) : undefined;
+        const isParamProp = mods?.some(
+          (mod) =>
+            mod.kind === ts.SyntaxKind.PrivateKeyword ||
+            mod.kind === ts.SyntaxKind.ProtectedKeyword ||
+            mod.kind === ts.SyntaxKind.PublicKeyword ||
+            mod.kind === ts.SyntaxKind.ReadonlyKeyword,
+        );
+        if (isParamProp && ts.isIdentifier(p.name) && p.name.text === propName) {
           return true;
-        }
-
-        if (opName === 'take' && unwrappedArg.arguments.length >= 1) {
-          const countArg = unwrapTsExpression(unwrappedArg.arguments[0]);
-          if (ts.isNumericLiteral(countArg) && Number(countArg.text) >= 1) {
-            return true;
-          }
         }
       }
     }
+  }
+  return false;
+}
+
+function classHasExtendsClause(cls: ts.ClassDeclaration): boolean {
+  return Boolean(
+    cls.heritageClauses?.some((hc) => hc.token === ts.SyntaxKind.ExtendsKeyword),
+  );
+}
+
+function isLocalSubjectConstructedInScope(
+  varName: string,
+  scopeNode: ts.Node | undefined,
+): boolean {
+  if (!scopeNode) return false;
+  let isSubject = false;
+  const visit = (n: ts.Node): void => {
+    if (isSubject) return;
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      n.name.text === varName &&
+      n.initializer
+    ) {
+      const init = unwrapTsExpression(n.initializer);
+      if (ts.isNewExpression(init)) {
+        const ctor = getDirectCalleeName(init.expression);
+        if (
+          ctor === 'Subject' ||
+          ctor === 'ReplaySubject' ||
+          ctor === 'BehaviorSubject' ||
+          ctor === 'AsyncSubject'
+        ) {
+          isSubject = true;
+          return;
+        }
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(scopeNode);
+  return isSubject;
+}
+
+function collectOrderedPipeOperators(
+  receiver: ts.Expression,
+  scopeNode: ts.Node | undefined,
+  enclosingCls: ts.ClassDeclaration | undefined,
+  depth = 0,
+  beforePos?: number,
+): ts.CallExpression[] {
+  const pipeChains: ts.CallExpression[][] = [];
+  let cur: ts.Expression = unwrapTsExpression(receiver);
+
+  while (ts.isCallExpression(cur)) {
+    if (ts.isPropertyAccessExpression(cur.expression) && cur.expression.name.text === 'pipe') {
+      const ops: ts.CallExpression[] = [];
+      for (const arg of cur.arguments) {
+        const u = unwrapTsExpression(arg);
+        if (ts.isCallExpression(u)) {
+          ops.push(u);
+        } else if (depth < 3) {
+          // Resolve local variable or class-field operator:
+          // `const untilDestroyed = takeUntilDestroyed(this.destroyRef); obs$.pipe(untilDestroyed)`
+          // `private readonly untilDestroyed = takeUntilDestroyed(); obs$.pipe(this.untilDestroyed)`
+          const resolvedOp = resolveLocalObservableInitializer(u, scopeNode, enclosingCls, u.pos);
+          if (resolvedOp) {
+            const unwrappedOp = unwrapTsExpression(resolvedOp.expr);
+            if (ts.isCallExpression(unwrappedOp)) {
+              ops.push(unwrappedOp);
+            }
+          }
+        }
+      }
+      pipeChains.push(ops);
+      cur = unwrapTsExpression(cur.expression.expression);
+      continue;
+    }
     if (ts.isPropertyAccessExpression(cur.expression)) {
-      cur = cur.expression.expression;
+      cur = unwrapTsExpression(cur.expression.expression);
     } else {
       break;
+    }
+  }
+
+  // Follow intermediate local/member variable (e.g. `const safe$ = obs$.pipe(...); safe$.subscribe()`)
+  if (depth < 3) {
+    const resolved = resolveLocalObservableInitializer(
+      cur,
+      scopeNode,
+      enclosingCls,
+      beforePos ?? cur.pos,
+    );
+    if (resolved) {
+      const upstream = collectOrderedPipeOperators(
+        resolved.expr,
+        scopeNode,
+        enclosingCls,
+        depth + 1,
+        resolved.writePos,
+      );
+      pipeChains.push(upstream);
+    }
+  }
+
+  // Reverse so operators are in exact execution order (earliest -> latest)
+  const ordered: ts.CallExpression[] = [];
+  for (let i = pipeChains.length - 1; i >= 0; i--) {
+    ordered.push(...pipeChains[i]);
+  }
+  return ordered;
+}
+
+function hasSafeUnsubscribePipe(
+  subscribeCall: ts.CallExpression,
+  sf: ts.SourceFile,
+  enclosingCls: ts.ClassDeclaration | undefined,
+  currentNormPath: string,
+  resolveBaseClass?: BaseClassResolver,
+): boolean {
+  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return false;
+  const receiver = subscribeCall.expression.expression;
+  const scopeNode = findEnclosingFunctionLike(subscribeCall);
+  const orderedOps = collectOrderedPipeOperators(receiver, scopeNode, enclosingCls);
+  if (orderedOps.length === 0) return false;
+
+  for (let i = 0; i < orderedOps.length; i++) {
+    const opCall = orderedOps[i];
+    const opName = getDirectCalleeName(opCall.expression);
+    if (!opName) continue;
+
+    let isSafeOp = false;
+
+    if (opName === 'takeUntilDestroyed') {
+      // 0-arg takeUntilDestroyed() only works synchronously in an Angular injection context
+      // (constructor, field initializer, or sync runInInjectionContext); calling inside setTimeout/ngOnInit
+      // or after `await` in an async runInInjectionContext crashes with NG0203!
+      if (opCall.arguments.length >= 1 || isInsideInjectionContext(opCall)) {
+        isSafeOp = true;
+      }
+    } else if (opName === 'takeUntil') {
+      if (opCall.arguments.length >= 1) {
+        const notifierArg = unwrapTsExpression(opCall.arguments[0]);
+        // Unwrap `this.destroy$.asObservable()` -> `this.destroy$`
+        const subjectExpr =
+          ts.isCallExpression(notifierArg) &&
+          ts.isPropertyAccessExpression(notifierArg.expression) &&
+          notifierArg.expression.name.text === 'asObservable'
+            ? unwrapTsExpression(notifierArg.expression.expression)
+            : notifierArg;
+
+        if (
+          enclosingCls &&
+          ts.isPropertyAccessExpression(subjectExpr) &&
+          subjectExpr.expression.kind === ts.SyntaxKind.ThisKeyword
+        ) {
+          const subjectProp = subjectExpr.name.text;
+          const declaredLocally = classDeclaresMember(enclosingCls, subjectProp);
+          if (declaredLocally) {
+            // Per RxJS docs, `takeUntil(notifier$)` ONLY unsubscribes when `notifier$` emits a `.next()` value!
+            // Calling ONLY `.complete()` or `.unsubscribe()` does NOT unsubscribe the outer observable.
+            const target: SubscriptionTarget = { kind: 'member', name: subjectProp };
+            isSafeOp =
+              classHasUnsubscribeForTargetInNgOnDestroy(
+                enclosingCls,
+                target,
+                sf,
+                currentNormPath,
+                resolveBaseClass,
+                /* requireSubjectNext */ true,
+              ) ||
+              isCleanedUpByDestroyRefOnDestroy(
+                subscribeCall,
+                target,
+                enclosingCls,
+                sf,
+                /* requireSubjectNext */ true,
+              ) ||
+              isCleanedUpByEffectOnCleanup(
+                subscribeCall,
+                target,
+                /* requireSubjectNext */ true,
+              );
+          } else if (classHasExtendsClause(enclosingCls)) {
+            // Inherited destroy$ from a base class
+            const base = resolveBaseClass?.(enclosingCls, sf, currentNormPath);
+            if (base) {
+              const target: SubscriptionTarget = { kind: 'member', name: subjectProp };
+              isSafeOp = classHasUnsubscribeForTargetInNgOnDestroy(
+                base.cls,
+                target,
+                base.sf,
+                base.filePath,
+                resolveBaseClass,
+                /* requireSubjectNext */ true,
+              );
+            } else {
+              isSafeOp = true;
+            }
+          } else {
+            isSafeOp = true;
+          }
+        } else if (ts.isIdentifier(subjectExpr)) {
+          // Local `const dead$ = new Subject<void>()` must actually emit `.next()` somewhere in scope!
+          const localScope = findScopeDeclaringLocal(subscribeCall, subjectExpr.text) ?? scopeNode;
+          if (isLocalSubjectConstructedInScope(subjectExpr.text, localScope)) {
+            isSafeOp = Boolean(
+              localScope &&
+                astBodyUnsubscribesTarget(
+                  localScope,
+                  new Set([subjectExpr.text]),
+                  false,
+                  /* requireSubjectNext */ true,
+                ),
+            );
+          } else {
+            isSafeOp = true;
+          }
+        } else {
+          isSafeOp = true;
+        }
+      }
+    } else if (SAFE_UNSUBSCRIBE_PIPE_OPERATORS.has(opName)) {
+      isSafeOp = true;
+    } else if (opName === 'take' && opCall.arguments.length >= 1) {
+      const countArg = unwrapTsExpression(opCall.arguments[0]);
+      if (ts.isNumericLiteral(countArg)) {
+        const count = Number(countArg.text);
+        // `take(0)` completes immediately; reject absurd counts like `take(99999)` (> 10).
+        if (Number.isFinite(count) && count >= 0 && count <= 10) {
+          isSafeOp = true;
+        }
+      }
+    }
+
+    if (!isSafeOp) continue;
+
+    // Operator ordering guard (K1-P2-09): if a higher-order/repeating operator (`switchMap`, `mergeMap`,
+    // `concatMap`, `exhaustMap`, `repeat`, `retry`, ...) comes AFTER `takeUntilDestroyed`/`takeUntil`,
+    // inner streams can still leak after destroy!
+    let hasUnsafeTrailingOp = false;
+    for (let j = i + 1; j < orderedOps.length; j++) {
+      const laterName = getDirectCalleeName(orderedOps[j].expression);
+      if (laterName && HIGHER_ORDER_OR_REPEATING_OPERATORS.has(laterName)) {
+        hasUnsafeTrailingOp = true;
+        break;
+      }
+    }
+
+    if (!hasUnsafeTrailingOp) {
+      return true;
     }
   }
 
   return false;
 }
 
-function isKnownFiniteObservable(subscribeCall: ts.CallExpression, sf: ts.SourceFile): boolean {
-  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return false;
-  let cur: ts.Expression = subscribeCall.expression.expression;
+function isKnownFiniteObservableExpr(
+  expr: ts.Expression,
+  sf: ts.SourceFile,
+  scopeNode: ts.Node | undefined,
+  enclosingCls: ts.ClassDeclaration | undefined,
+  depth = 0,
+): boolean {
+  let cur: ts.Expression = unwrapTsExpression(expr);
 
   // Unwrap chained `.pipe(...)` calls; if any pipe introduces a higher-order/repeating stream
   // (e.g. switchMap(() => interval(1000)) or repeat()), the resulting stream is NOT finite.
@@ -582,13 +1046,20 @@ function isKnownFiniteObservable(subscribeCall: ts.CallExpression, sf: ts.Source
         }
       }
     }
-    cur = cur.expression.expression;
+    cur = unwrapTsExpression(cur.expression.expression);
+  }
+
+  if (depth < 2) {
+    const resolved = resolveLocalObservableInitializer(cur, scopeNode, enclosingCls, cur.pos);
+    if (resolved) {
+      return isKnownFiniteObservableExpr(resolved.expr, sf, scopeNode, enclosingCls, depth + 1);
+    }
   }
 
   const exprText = cur.getText(sf).trim();
 
-  // Direct HttpClient calls (`this.http.*`, `this.httpClient.*`, `httpClient.*`)
-  if (/^(?:this\.)?(?:http|httpClient)\.[a-zA-Z_$]\w*\s*(?:<[\s\S]*?>)?\s*\(/.test(exprText)) {
+  // Direct HttpClient calls (`this.http.*`, `this._http.*`, `this.httpClient.*`, `this._httpClient.*`, `httpClient.*`)
+  if (/^(?:this\.)?(?:_?http|_?httpClient)\.[a-zA-Z_$]\w*\s*(?:<[\s\S]*?>)?\s*\(/.test(exprText)) {
     return true;
   }
 
@@ -630,6 +1101,20 @@ function isKnownFiniteObservable(subscribeCall: ts.CallExpression, sf: ts.Source
   return false;
 }
 
+function isKnownFiniteObservable(
+  subscribeCall: ts.CallExpression,
+  sf: ts.SourceFile,
+  enclosingCls?: ts.ClassDeclaration,
+): boolean {
+  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return false;
+  return isKnownFiniteObservableExpr(
+    subscribeCall.expression.expression,
+    sf,
+    findEnclosingFunctionLike(subscribeCall),
+    enclosingCls,
+  );
+}
+
 interface SubscriptionTarget {
   kind: 'member' | 'local';
   name: string;
@@ -654,36 +1139,133 @@ function findEnclosingFunctionLike(node: ts.Node): ts.Node | undefined {
   return undefined;
 }
 
-function findMemberBagReceivingLocalSub(
+function findScopeDeclaringLocal(node: ts.Node, localName: string): ts.Node | undefined {
+  let cur: ts.Node | undefined = findEnclosingFunctionLike(node);
+  while (cur) {
+    let declaredHere = false;
+    if (ts.isFunctionLike(cur)) {
+      if (cur.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === localName)) {
+        declaredHere = true;
+      }
+    }
+    if (!declaredHere) {
+      const body = 'body' in cur && cur.body ? (cur.body as ts.Node) : cur;
+      const scan = (n: ts.Node): void => {
+        if (declaredHere) return;
+        if (n !== cur && ts.isFunctionLike(n)) return;
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === localName) {
+          declaredHere = true;
+          return;
+        }
+        ts.forEachChild(n, scan);
+      };
+      scan(body);
+    }
+    if (declaredHere) return cur;
+    if (
+      ts.isMethodDeclaration(cur) ||
+      ts.isConstructorDeclaration(cur) ||
+      ts.isFunctionDeclaration(cur)
+    ) {
+      break;
+    }
+    cur = findEnclosingFunctionLike(cur);
+  }
+  return undefined;
+}
+
+function findBagReceivingLocalSub(
   localName: string,
   scopeNode: ts.Node | undefined,
-): string | null {
+): { kind: 'member' | 'local'; name: string } | null {
   if (!scopeNode) return null;
-  let bagName: string | null = null;
+  let bag: { kind: 'member' | 'local'; name: string } | null = null;
   const visit = (n: ts.Node): void => {
-    if (bagName) return;
+    if (bag) return;
     if (
       ts.isCallExpression(n) &&
       ts.isPropertyAccessExpression(n.expression) &&
       (n.expression.name.text === 'add' || n.expression.name.text === 'push') &&
-      ts.isPropertyAccessExpression(n.expression.expression) &&
-      n.expression.expression.expression.kind === ts.SyntaxKind.ThisKeyword &&
       n.arguments.some((a) => ts.isIdentifier(a) && a.text === localName)
     ) {
-      bagName = n.expression.expression.name.text;
-      return;
+      const container = unwrapTsExpression(n.expression.expression);
+      if (
+        ts.isPropertyAccessExpression(container) &&
+        container.expression.kind === ts.SyntaxKind.ThisKeyword
+      ) {
+        bag = { kind: 'member', name: container.name.text };
+        return;
+      }
+      if (ts.isIdentifier(container)) {
+        bag = { kind: 'local', name: container.text };
+        return;
+      }
     }
     ts.forEachChild(n, visit);
   };
   visit(scopeNode);
-  return bagName;
+  return bag;
 }
 
 function extractSubscriptionTarget(
   subscribeCall: ts.CallExpression,
 ): SubscriptionTarget | null {
-  const parent = subscribeCall.parent;
+  let parent: ts.Node | undefined = subscribeCall.parent;
+  while (
+    parent &&
+    (ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isSatisfiesExpression(parent) ||
+      ts.isNonNullExpression(parent) ||
+      ts.isTypeAssertionExpression(parent))
+  ) {
+    parent = parent.parent;
+  }
   if (!parent) return null;
+
+  // Property initializer: `private readonly fieldSub = this.stream$.subscribe(...)` or `#sub = ...`
+  if (
+    ts.isPropertyDeclaration(parent) &&
+    (ts.isIdentifier(parent.name) || ts.isPrivateIdentifier(parent.name))
+  ) {
+    return { kind: 'member', name: parent.name.text };
+  }
+
+  // Array literal initializer: `private readonly listSubs = [this.s$.subscribe(...)]`
+  if (ts.isArrayLiteralExpression(parent)) {
+    let arrParent: ts.Node | undefined = parent.parent;
+    while (
+      arrParent &&
+      (ts.isParenthesizedExpression(arrParent) ||
+        ts.isAsExpression(arrParent) ||
+        ts.isSatisfiesExpression(arrParent))
+    ) {
+      arrParent = arrParent.parent;
+    }
+    if (arrParent) {
+      if (
+        ts.isPropertyDeclaration(arrParent) &&
+        (ts.isIdentifier(arrParent.name) || ts.isPrivateIdentifier(arrParent.name))
+      ) {
+        return { kind: 'member', name: arrParent.name.text };
+      }
+      if (
+        ts.isBinaryExpression(arrParent) &&
+        arrParent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      ) {
+        const lhs = arrParent.left;
+        if (ts.isPropertyAccessExpression(lhs) && lhs.expression.kind === ts.SyntaxKind.ThisKeyword) {
+          return { kind: 'member', name: lhs.name.text };
+        }
+        if (ts.isIdentifier(lhs)) {
+          return { kind: 'local', name: lhs.text };
+        }
+      }
+      if (ts.isVariableDeclaration(arrParent) && ts.isIdentifier(arrParent.name)) {
+        return { kind: 'local', name: arrParent.name.text };
+      }
+    }
+  }
 
   // this.sub = obs$.subscribe(...) or sub = obs$.subscribe(...)
   if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
@@ -692,9 +1274,9 @@ function extractSubscriptionTarget(
       return { kind: 'member', name: lhs.name.text };
     }
     if (ts.isIdentifier(lhs)) {
-      const bag = findMemberBagReceivingLocalSub(lhs.text, findEnclosingFunctionLike(subscribeCall));
+      const bag = findBagReceivingLocalSub(lhs.text, findEnclosingFunctionLike(subscribeCall));
       return bag
-        ? { kind: 'member', name: bag, localAlias: lhs.text }
+        ? { kind: bag.kind, name: bag.name, localAlias: lhs.text }
         : { kind: 'local', name: lhs.text };
     }
     return null;
@@ -703,13 +1285,13 @@ function extractSubscriptionTarget(
   // const sub = obs$.subscribe(...)
   if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
     const localName = parent.name.text;
-    const bag = findMemberBagReceivingLocalSub(localName, findEnclosingFunctionLike(subscribeCall));
+    const bag = findBagReceivingLocalSub(localName, findEnclosingFunctionLike(subscribeCall));
     return bag
-      ? { kind: 'member', name: bag, localAlias: localName }
+      ? { kind: bag.kind, name: bag.name, localAlias: localName }
       : { kind: 'local', name: localName };
   }
 
-  // this.subs.add(obs$.subscribe(...)) or this.subscriptions.push(obs$.subscribe(...))
+  // this.subs.add(obs$.subscribe(...)) or subs.add(obs$.subscribe(...)) or this.subscriptions.push(...)
   if (
     ts.isCallExpression(parent) &&
     ts.isPropertyAccessExpression(parent.expression) &&
@@ -734,10 +1316,12 @@ function astBodyUnsubscribesTarget(
   root: ts.Node,
   targetNames: Set<string>,
   requireThisPrefix: boolean,
+  requireSubjectNext = false,
 ): boolean {
   let foundUnsub = false;
   let foundNext = false;
   let foundComplete = false;
+  const derivedElementNames = new Set<string>();
 
   const receiverMatchesTarget = (expr: ts.Expression): boolean => {
     const unwrapped = unwrapTsExpression(expr);
@@ -747,77 +1331,282 @@ function astBodyUnsubscribesTarget(
     ) {
       return targetNames.has(unwrapped.name.text);
     }
+    if (ts.isIdentifier(unwrapped) && derivedElementNames.has(unwrapped.text)) {
+      return true;
+    }
     if (!requireThisPrefix && ts.isIdentifier(unwrapped)) {
       return targetNames.has(unwrapped.text);
     }
     return false;
   };
 
-  const visit = (n: ts.Node): void => {
-    if (foundUnsub) return;
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
-      const methodName = n.expression.name.text;
-      const receiver = n.expression.expression;
+  // Direct identifier/member reference passed directly as teardown callback: `destroyRef.onDestroy(unsub)`
+  // (Only valid for subscription teardown, NEVER for `takeUntil` subject `.next()`!)
+  if (!requireSubjectNext && ts.isExpression(root) && receiverMatchesTarget(root)) {
+    return true;
+  }
 
-      if (methodName === 'unsubscribe' && receiverMatchesTarget(receiver)) {
-        foundUnsub = true;
-        return;
+  const visit = (n: ts.Node): void => {
+    if (requireSubjectNext ? foundNext : foundUnsub) return;
+
+    // Local element extracted from target array/bag inside a loop:
+    // `const s = this.subs[i]; s.unsubscribe();` or `const s = this.subs.pop(); s?.unsubscribe();`
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+      const init = unwrapTsExpression(n.initializer);
+      if (
+        (ts.isElementAccessExpression(init) && receiverMatchesTarget(init.expression)) ||
+        (ts.isCallExpression(init) &&
+          ts.isPropertyAccessExpression(init.expression) &&
+          (init.expression.name.text === 'pop' || init.expression.name.text === 'shift') &&
+          receiverMatchesTarget(init.expression.expression))
+      ) {
+        derivedElementNames.add(n.name.text);
       }
-      // this.subs.forEach(s => s.unsubscribe())
-      if (methodName === 'forEach' && receiverMatchesTarget(receiver)) {
-        let hasInnerUnsub = false;
-        const scanCb = (cbNode: ts.Node): void => {
-          if (hasInnerUnsub) return;
-          if (
-            ts.isCallExpression(cbNode) &&
-            ts.isPropertyAccessExpression(cbNode.expression) &&
-            cbNode.expression.name.text === 'unsubscribe'
-          ) {
-            hasInnerUnsub = true;
-            return;
-          }
-          ts.forEachChild(cbNode, scanCb);
-        };
-        for (const a of n.arguments) scanCb(a);
-        if (hasInnerUnsub) {
-          foundUnsub = true;
+    }
+
+    // `for (const s of this.arr) { s.unsubscribe(); }` (or `s()` teardown fn)
+    if (ts.isForOfStatement(n) && receiverMatchesTarget(n.expression)) {
+      let loopVarName: string | null = null;
+      if (ts.isVariableDeclarationList(n.initializer)) {
+        const decl = n.initializer.declarations[0];
+        if (decl && ts.isIdentifier(decl.name)) {
+          loopVarName = decl.name.text;
+        }
+      } else if (ts.isIdentifier(n.initializer)) {
+        loopVarName = n.initializer.text;
+      }
+      if (loopVarName) {
+        const loopVarSet = new Set([loopVarName]);
+        if (astBodyUnsubscribesTarget(n.statement, loopVarSet, false, requireSubjectNext)) {
+          if (requireSubjectNext) foundNext = true;
+          else foundUnsub = true;
           return;
         }
       }
-      if (methodName === 'next' && receiverMatchesTarget(receiver)) {
-        foundNext = true;
+    }
+
+    if (ts.isCallExpression(n)) {
+      const callee = unwrapTsExpression(n.expression);
+
+      // Direct teardown function call: `unsub()` or `this.unsub()` / `this.unsub?.()`
+      if (!requireSubjectNext && receiverMatchesTarget(callee)) {
+        foundUnsub = true;
+        return;
       }
-      if (methodName === 'complete' && receiverMatchesTarget(receiver)) {
-        foundComplete = true;
+
+      if (ts.isPropertyAccessExpression(callee)) {
+        const methodName = callee.name.text;
+        const receiver = unwrapTsExpression(callee.expression);
+
+        if (methodName === 'unsubscribe') {
+          if (receiverMatchesTarget(receiver)) {
+            foundUnsub = true;
+            if (!requireSubjectNext) return;
+          }
+          // `this.arr[i].unsubscribe()`
+          if (ts.isElementAccessExpression(receiver) && receiverMatchesTarget(receiver.expression)) {
+            foundUnsub = true;
+            if (!requireSubjectNext) return;
+          }
+          // `while (this.subs.length) { this.subs.pop()?.unsubscribe(); }` / `.shift()?.unsubscribe()`
+          if (
+            ts.isCallExpression(receiver) &&
+            ts.isPropertyAccessExpression(receiver.expression) &&
+            (receiver.expression.name.text === 'pop' || receiver.expression.name.text === 'shift') &&
+            receiverMatchesTarget(receiver.expression.expression)
+          ) {
+            foundUnsub = true;
+            if (!requireSubjectNext) return;
+          }
+        }
+
+        // `boundSub.unsubscribe.bind(boundSub)` / `this.sub.unsubscribe.bind(this.sub)`
+        if (
+          methodName === 'bind' &&
+          ts.isPropertyAccessExpression(receiver) &&
+          receiver.name.text === 'unsubscribe' &&
+          receiverMatchesTarget(receiver.expression)
+        ) {
+          foundUnsub = true;
+          if (!requireSubjectNext) return;
+        }
+
+        // `this.destroy$.next.bind(this.destroy$)`
+        if (
+          methodName === 'bind' &&
+          ts.isPropertyAccessExpression(receiver) &&
+          receiver.name.text === 'next' &&
+          receiverMatchesTarget(receiver.expression)
+        ) {
+          foundNext = true;
+          if (requireSubjectNext) return;
+        }
+
+        // `this.subs.forEach(s => s.unsubscribe())` or `this.subs.forEach(s => s())`
+        // (Strictly require the callback parameter `s` itself to be unsubscribed/called — never `s => logSub(s)`!)
+        if (methodName === 'forEach' && receiverMatchesTarget(receiver)) {
+          for (const a of n.arguments) {
+            const cb = unwrapTsExpression(a);
+            if (
+              (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) &&
+              cb.parameters.length >= 1 &&
+              ts.isIdentifier(cb.parameters[0].name)
+            ) {
+              const paramName = cb.parameters[0].name.text;
+              if (astBodyUnsubscribesTarget(cb.body, new Set([paramName]), false, requireSubjectNext)) {
+                if (requireSubjectNext) foundNext = true;
+                else foundUnsub = true;
+                return;
+              }
+            }
+          }
+        }
+
+        if (methodName === 'next' && receiverMatchesTarget(receiver)) {
+          foundNext = true;
+          if (requireSubjectNext) return;
+        }
+        if (methodName === 'complete' && receiverMatchesTarget(receiver)) {
+          foundComplete = true;
+        }
       }
     }
     ts.forEachChild(n, visit);
   };
 
   visit(root);
+  if (requireSubjectNext) {
+    return foundNext;
+  }
   return foundUnsub || (foundNext && foundComplete);
+}
+
+function collectTeardownAliasNames(
+  scopeNode: ts.Node,
+  targetNames: Set<string>,
+  requireSubjectNext = false,
+): Set<string> {
+  const aliases = new Set<string>();
+  const visit = (n: ts.Node): void => {
+    if (
+      (ts.isVariableDeclaration(n) || ts.isPropertyDeclaration(n)) &&
+      (ts.isIdentifier(n.name) || ts.isPrivateIdentifier(n.name)) &&
+      n.initializer
+    ) {
+      const init = unwrapTsExpression(n.initializer);
+      const isBoundOrFn =
+        ts.isArrowFunction(init) ||
+        ts.isFunctionExpression(init) ||
+        (ts.isCallExpression(init) &&
+          ts.isPropertyAccessExpression(init.expression) &&
+          init.expression.name.text === 'bind');
+      if (isBoundOrFn) {
+        const checkTarget =
+          ts.isArrowFunction(init) || ts.isFunctionExpression(init) ? init.body : init;
+        if (astBodyUnsubscribesTarget(checkTarget, targetNames, false, requireSubjectNext)) {
+          aliases.add(n.name.text);
+        }
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(scopeNode);
+  return aliases;
+}
+
+function collectClassHelperMethodBodies(
+  cls: ts.ClassDeclaration,
+  sf: ts.SourceFile,
+): Map<string, ts.Node> {
+  const map = new Map<string, ts.Node>();
+  for (const member of cls.members) {
+    if (ts.isMethodDeclaration(member) && member.body) {
+      map.set(member.name.getText(sf), member.body);
+    } else if (
+      ts.isPropertyDeclaration(member) &&
+      (ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)) &&
+      member.initializer
+    ) {
+      const init = unwrapTsExpression(member.initializer);
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+        map.set(member.name.text, init.body);
+      }
+    }
+  }
+  return map;
+}
+
+function collectThisMethodCalls(root: ts.Node): string[] {
+  const called: string[] = [];
+  const visit = (n: ts.Node): void => {
+    if (
+      ts.isCallExpression(n) &&
+      ts.isPropertyAccessExpression(n.expression) &&
+      n.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+    ) {
+      called.push(n.expression.name.text);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(root);
+  return called;
 }
 
 function classHasUnsubscribeForTargetInNgOnDestroy(
   cls: ts.ClassDeclaration,
   target: SubscriptionTarget,
   sf: ts.SourceFile,
+  currentNormPath?: string,
+  resolveBaseClass?: BaseClassResolver,
+  acceptSingleSubjectTrigger = false,
+  depth = 0,
 ): boolean {
   // Local variables cannot be referenced from ngOnDestroy()
   if (target.kind !== 'member') return false;
 
   const names = new Set<string>([target.name]);
-  for (const member of cls.members) {
-    if (
-      ts.isMethodDeclaration(member) &&
-      member.name.getText(sf) === 'ngOnDestroy' &&
-      member.body
-    ) {
-      if (astBodyUnsubscribesTarget(member.body, names, true)) {
+  const helperBodies = collectClassHelperMethodBodies(cls, sf);
+  const ngOnDestroyBody = helperBodies.get('ngOnDestroy');
+
+  if (ngOnDestroyBody) {
+    // BFS over ngOnDestroy and any helper methods called via `this.cleanup()` (up to depth 4)
+    const queue: Array<{ body: ts.Node; level: number }> = [{ body: ngOnDestroyBody, level: 0 }];
+    const visitedHelpers = new Set<string>(['ngOnDestroy']);
+
+    while (queue.length > 0) {
+      const { body, level } = queue.shift()!;
+      if (astBodyUnsubscribesTarget(body, names, true, acceptSingleSubjectTrigger)) {
         return true;
+      }
+      if (level < 4) {
+        for (const helperName of collectThisMethodCalls(body)) {
+          if (visitedHelpers.has(helperName)) continue;
+          visitedHelpers.add(helperName);
+          const helperBody = helperBodies.get(helperName);
+          if (helperBody) {
+            queue.push({ body: helperBody, level: level + 1 });
+          }
+        }
       }
     }
   }
+
+  // Follow inheritance (`extends BaseComponent`) so inherited `this.subs` cleaned up in `BaseComponent.ngOnDestroy()` is recognized
+  if (depth < 3 && resolveBaseClass && currentNormPath && classHasExtendsClause(cls)) {
+    const base = resolveBaseClass(cls, sf, currentNormPath);
+    if (base) {
+      return classHasUnsubscribeForTargetInNgOnDestroy(
+        base.cls,
+        target,
+        base.sf,
+        base.filePath,
+        resolveBaseClass,
+        acceptSingleSubjectTrigger,
+        depth + 1,
+      );
+    }
+  }
+
   return false;
 }
 
@@ -831,7 +1620,7 @@ function collectDestroyRefIdentifiers(
   const inspectDecl = (n: ts.Node): void => {
     if (
       (ts.isPropertyDeclaration(n) || ts.isVariableDeclaration(n) || ts.isParameter(n)) &&
-      ts.isIdentifier(n.name)
+      (ts.isIdentifier(n.name) || ts.isPrivateIdentifier(n.name))
     ) {
       const id = n.name.text;
       if (/destroyRef/i.test(id)) {
@@ -877,7 +1666,7 @@ function isDestroyRefOnDestroyCall(
   ) {
     return true;
   }
-  // `this._destroyRef.onDestroy(...)` / `this.dr.onDestroy(...)`
+  // `this._destroyRef.onDestroy(...)` / `this.dr.onDestroy(...)` / `this.#dr.onDestroy(...)`
   if (
     ts.isPropertyAccessExpression(recv) &&
     recv.expression.kind === ts.SyntaxKind.ThisKeyword &&
@@ -892,45 +1681,125 @@ function isDestroyRefOnDestroyCall(
   return false;
 }
 
+function isCleanedUpByEffectOnCleanup(
+  subscribeCall: ts.CallExpression,
+  target: SubscriptionTarget | null,
+  requireSubjectNext = false,
+): boolean {
+  if (!target) return false;
+
+  const baseTargetNames = new Set<string>([target.name]);
+  if (target.localAlias) baseTargetNames.add(target.localAlias);
+
+  // Walk up enclosing functions to find an Angular `effect((onCleanup) => ...)` or `afterRenderEffect((onCleanup) => ...)`
+  let cur: ts.Node | undefined = subscribeCall.parent;
+  while (cur) {
+    if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) {
+      let effectCall: ts.CallExpression | null = null;
+      const parent = cur.parent;
+      if (parent && ts.isCallExpression(parent)) {
+        const calleeName = getDirectCalleeName(parent.expression);
+        if (calleeName === 'effect' || calleeName === 'afterRenderEffect') {
+          effectCall = parent;
+        }
+      } else if (
+        parent &&
+        ts.isPropertyAssignment(parent) &&
+        parent.parent &&
+        ts.isObjectLiteralExpression(parent.parent) &&
+        parent.parent.parent &&
+        ts.isCallExpression(parent.parent.parent) &&
+        getDirectCalleeName(parent.parent.parent.expression) === 'afterRenderEffect'
+      ) {
+        effectCall = parent.parent.parent;
+      }
+
+      if (effectCall && cur.parameters.length >= 1 && ts.isIdentifier(cur.parameters[0].name)) {
+        const cleanupParamName = cur.parameters[0].name.text;
+        const targetNames = new Set<string>(baseTargetNames);
+        for (const alias of collectTeardownAliasNames(cur.body, targetNames, requireSubjectNext)) {
+          targetNames.add(alias);
+        }
+
+        let foundCleanup = false;
+        const scan = (n: ts.Node): void => {
+          if (foundCleanup) return;
+          if (ts.isCallExpression(n)) {
+            const callee = unwrapTsExpression(n.expression);
+            if (ts.isIdentifier(callee) && callee.text === cleanupParamName) {
+              for (const arg of n.arguments) {
+                if (astBodyUnsubscribesTarget(arg, targetNames, false, requireSubjectNext)) {
+                  foundCleanup = true;
+                  return;
+                }
+              }
+            }
+          }
+          ts.forEachChild(n, scan);
+        };
+        scan(cur.body);
+        if (foundCleanup) return true;
+      }
+    }
+    if (ts.isClassDeclaration(cur)) break;
+    cur = cur.parent;
+  }
+
+  return false;
+}
+
 function isCleanedUpByDestroyRefOnDestroy(
   subscribeCall: ts.CallExpression,
   target: SubscriptionTarget | null,
   enclosingCls: ts.ClassDeclaration | undefined,
   sf: ts.SourceFile,
+  requireSubjectNext = false,
 ): boolean {
   // CRITICAL (S2-C4-NEW-03): A bare `.subscribe()` whose return value is never assigned to any
   // variable/bag can NEVER be unsubscribed inside `destroyRef.onDestroy(...)`!
   if (!target) return false;
 
-  const scopeNode =
-    target.kind === 'local'
-      ? findEnclosingFunctionLike(subscribeCall)
-      : (findEnclosingFunctionLike(subscribeCall) ?? enclosingCls);
-  if (!scopeNode) return false;
+  const scopesToCheck: ts.Node[] = [];
+  if (target.kind === 'local') {
+    const immScope = findEnclosingFunctionLike(subscribeCall);
+    const declScope = findScopeDeclaringLocal(subscribeCall, target.name);
+    if (immScope) scopesToCheck.push(immScope);
+    if (declScope && declScope !== immScope) scopesToCheck.push(declScope);
+  } else {
+    const immScope = findEnclosingFunctionLike(subscribeCall);
+    if (immScope) scopesToCheck.push(immScope);
+    if (enclosingCls && enclosingCls !== immScope) scopesToCheck.push(enclosingCls);
+  }
+  if (scopesToCheck.length === 0) return false;
 
-  const destroyRefNames = collectDestroyRefIdentifiers(enclosingCls, scopeNode, sf);
-  const targetNames = new Set<string>([target.name]);
-  if (target.localAlias) targetNames.add(target.localAlias);
+  const baseTargetNames = new Set<string>([target.name]);
+  if (target.localAlias) baseTargetNames.add(target.localAlias);
 
-  let foundCleanup = false;
-  const checkScope = (n: ts.Node): void => {
-    if (foundCleanup) return;
-    if (ts.isCallExpression(n) && isDestroyRefOnDestroyCall(n, destroyRefNames, sf)) {
-      for (const arg of n.arguments) {
-        if (astBodyUnsubscribesTarget(arg, targetNames, false)) {
-          foundCleanup = true;
-          return;
+  for (const scopeNode of scopesToCheck) {
+    const destroyRefNames = collectDestroyRefIdentifiers(enclosingCls, scopeNode, sf);
+    const targetNames = new Set<string>(baseTargetNames);
+    for (const alias of collectTeardownAliasNames(scopeNode, targetNames, requireSubjectNext)) {
+      targetNames.add(alias);
+    }
+
+    let foundCleanup = false;
+    const checkScope = (n: ts.Node): void => {
+      if (foundCleanup) return;
+      if (ts.isCallExpression(n) && isDestroyRefOnDestroyCall(n, destroyRefNames, sf)) {
+        for (const arg of n.arguments) {
+          if (astBodyUnsubscribesTarget(arg, targetNames, false, requireSubjectNext)) {
+            foundCleanup = true;
+            return;
+          }
         }
       }
-    }
-    ts.forEachChild(n, checkScope);
-  };
-  checkScope(scopeNode);
-
-  if (!foundCleanup && target.kind === 'member' && enclosingCls && scopeNode !== enclosingCls) {
-    checkScope(enclosingCls);
+      ts.forEachChild(n, checkScope);
+    };
+    checkScope(scopeNode);
+    if (foundCleanup) return true;
   }
-  return foundCleanup;
+
+  return false;
 }
 
 function findEnclosingClass(node: ts.Node): ts.ClassDeclaration | undefined {
@@ -986,12 +1855,70 @@ function hasComponentDecorator(
   return decs.some((d) => isComponentDecorator(d, sf, aliases));
 }
 
+function getDirectiveDecoratorAliases(sf: ts.SourceFile): Set<string> {
+  const aliases = new Set<string>(['Directive']);
+  for (const stmt of sf.statements) {
+    if (
+      ts.isImportDeclaration(stmt) &&
+      ts.isStringLiteral(stmt.moduleSpecifier) &&
+      stmt.moduleSpecifier.text === '@angular/core' &&
+      stmt.importClause?.namedBindings &&
+      ts.isNamedImports(stmt.importClause.namedBindings)
+    ) {
+      for (const el of stmt.importClause.namedBindings.elements) {
+        const importedName = (el.propertyName ?? el.name).text;
+        if (importedName === 'Directive') {
+          aliases.add(el.name.text);
+        }
+      }
+    }
+  }
+  return aliases;
+}
+
+function isDirectiveDecorator(
+  dec: ts.Decorator,
+  directiveAliases: Set<string>,
+): boolean {
+  if (!ts.isCallExpression(dec.expression)) return false;
+  const expr = dec.expression.expression;
+  if (ts.isIdentifier(expr)) return directiveAliases.has(expr.text);
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text === 'Directive';
+  return false;
+}
+
+function hasDirectiveDecorator(
+  cls: ts.ClassDeclaration,
+  sf: ts.SourceFile,
+  directiveAliases?: Set<string>,
+): boolean {
+  if (!ts.canHaveDecorators(cls)) return false;
+  const aliases = directiveAliases ?? getDirectiveDecoratorAliases(sf);
+  const decs = ts.getDecorators(cls) ?? [];
+  return decs.some((d) => isDirectiveDecorator(d, aliases));
+}
+
+function hasInjectableDecorator(cls: ts.ClassDeclaration): boolean {
+  if (!ts.canHaveDecorators(cls)) return false;
+  const decs = ts.getDecorators(cls) ?? [];
+  return decs.some((d) => {
+    if (!ts.isCallExpression(d.expression)) return false;
+    const expr = d.expression.expression;
+    if (ts.isIdentifier(expr)) return expr.text === 'Injectable';
+    if (ts.isPropertyAccessExpression(expr)) return expr.name.text === 'Injectable';
+    return false;
+  });
+}
+
 function hasChangeDetectionStrategyImport(sf: ts.SourceFile): boolean {
   for (const stmt of sf.statements) {
     if (!ts.isImportDeclaration(stmt) || !stmt.importClause) continue;
+    // Do NOT treat `import type { ChangeDetectionStrategy }` as a runtime value import (prevents TS1361!)
+    if (stmt.importClause.isTypeOnly) continue;
     const bindings = stmt.importClause.namedBindings;
     if (bindings && ts.isNamedImports(bindings)) {
       for (const el of bindings.elements) {
+        if (el.isTypeOnly) continue;
         if (el.name.text === 'ChangeDetectionStrategy') {
           return true;
         }
@@ -1012,13 +1939,530 @@ function isOnPushExpression(expr: ts.Expression): boolean {
   return false;
 }
 
-function collectSignalNamesFromTs(
+function resolveFileLocalVarInitializer(sf: ts.SourceFile, varName: string): ts.Expression | null {
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === varName && decl.initializer) {
+          return decl.initializer;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isStaticStringTsExpr(expr: ts.Expression): boolean {
+  const u = unwrapTsExpression(expr);
+  if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) return true;
+  if (ts.isBinaryExpression(u) && u.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return isStaticStringTsExpr(u.left) && isStaticStringTsExpr(u.right);
+  }
+  return false;
+}
+
+type XssSanitizeContext = 'html' | 'style' | 'script' | 'url' | 'resource-url';
+
+function bypassMethodToXssContext(method: string): XssSanitizeContext {
+  switch (method) {
+    case 'bypassSecurityTrustScript':
+      return 'script';
+    case 'bypassSecurityTrustStyle':
+      return 'style';
+    case 'bypassSecurityTrustUrl':
+      return 'url';
+    case 'bypassSecurityTrustResourceUrl':
+      return 'resource-url';
+    default:
+      return 'html';
+  }
+}
+
+function extractAngularSecurityContext(
+  arg: ts.Expression,
+  sf: ts.SourceFile,
+): XssSanitizeContext | 'none' | null {
+  const u = unwrapTsExpression(arg);
+  if (ts.isPropertyAccessExpression(u)) {
+    const objText = u.expression.getText(sf).trim();
+    if (/(?:^|\.)SecurityContext$/.test(objText)) {
+      switch (u.name.text) {
+        case 'NONE':
+          return 'none';
+        case 'HTML':
+          return 'html';
+        case 'STYLE':
+          return 'style';
+        case 'SCRIPT':
+          return 'script';
+        case 'URL':
+          return 'url';
+        case 'RESOURCE_URL':
+          return 'resource-url';
+      }
+    }
+  }
+  if (ts.isNumericLiteral(u)) {
+    switch (Number(u.text)) {
+      case 0:
+        return 'none';
+      case 1:
+        return 'html';
+      case 2:
+        return 'style';
+      case 3:
+        return 'script';
+      case 4:
+        return 'url';
+      case 5:
+        return 'resource-url';
+    }
+  }
+  return null;
+}
+
+function isDomPurifyFactoryIdentifier(
+  varName: string,
+  scopeNode: ts.Node | undefined,
+  sf: ts.SourceFile,
+  enclosingCls?: ts.ClassDeclaration,
+): boolean {
+  const checkNode = (root: ts.Node | undefined): boolean => {
+    if (!root) return false;
+    let found = false;
+    const visit = (n: ts.Node): void => {
+      if (found) return;
+      if (
+        (ts.isVariableDeclaration(n) || ts.isPropertyDeclaration(n)) &&
+        (ts.isIdentifier(n.name) || ts.isPrivateIdentifier(n.name)) &&
+        n.name.text === varName &&
+        n.initializer
+      ) {
+        const init = unwrapTsExpression(n.initializer);
+        if (ts.isCallExpression(init)) {
+          const callee = getDirectCalleeName(init.expression);
+          if (callee && /^(?:createDOMPurify|DOMPurify|domPurify|purify)$/i.test(callee)) {
+            found = true;
+            return;
+          }
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(root);
+    return found;
+  };
+  return checkNode(scopeNode) || checkNode(enclosingCls) || checkNode(sf);
+}
+
+function isSanitizerCallTsExpr(
+  expr: ts.Expression,
+  sf: ts.SourceFile,
+  expectedContext: XssSanitizeContext = 'html',
+  scopeNode?: ts.Node,
+  enclosingCls?: ts.ClassDeclaration,
+): boolean {
+  const u = unwrapTsExpression(expr);
+  if (!ts.isCallExpression(u)) return false;
+  const callee = unwrapTsExpression(u.expression);
+  if (ts.isPropertyAccessExpression(callee)) {
+    const method = callee.name.text;
+    if (method !== 'sanitize') return false;
+    const recv = unwrapTsExpression(callee.expression);
+    const recvText = recv.getText(sf).trim();
+
+    // Angular `DomSanitizer.sanitize(SecurityContext.X, value)`
+    if (u.arguments.length >= 2) {
+      const secCtx = extractAngularSecurityContext(u.arguments[0], sf);
+      // SecurityContext.NONE performs ZERO sanitization — NEVER treat as safe!
+      if (secCtx === 'none') return false;
+      if (secCtx !== null) {
+        return secCtx === expectedContext;
+      }
+    }
+
+    // DOMPurify / HTML sanitizer receivers only sanitize HTML — NEVER URL/Script/Style!
+    const isDomPurifyRecv =
+      /(?:domPurify|DOMPurify|purify|htmlSanitizer)$/i.test(recvText) ||
+      (ts.isIdentifier(recv) && isDomPurifyFactoryIdentifier(recv.text, scopeNode, sf, enclosingCls)) ||
+      (ts.isPropertyAccessExpression(recv) &&
+        recv.expression.kind === ts.SyntaxKind.ThisKeyword &&
+        isDomPurifyFactoryIdentifier(recv.name.text, scopeNode, sf, enclosingCls));
+    if (isDomPurifyRecv) {
+      return expectedContext === 'html';
+    }
+
+    // 1-arg custom sanitizer wrapper `sanitizer.sanitize(html)` (NOT 2-arg DomSanitizer with unknown context)
+    if (
+      u.arguments.length === 1 &&
+      /(?:sanitizer|domSanitizer|_sanitizer)$/i.test(recvText)
+    ) {
+      return expectedContext === 'html';
+    }
+  }
+  if (ts.isIdentifier(callee) && /^(?:sanitizeHtml|sanitize|purifyHtml|domPurifySanitize)$/i.test(callee.text)) {
+    return expectedContext === 'html';
+  }
+  return false;
+}
+
+function isClassMemberSanitizedAndNeverTainted(
+  cls: ts.ClassDeclaration,
+  propName: string,
+  sf: ts.SourceFile,
+  depth: number,
+  expectedContext: XssSanitizeContext,
+): boolean {
+  let hasSanitizedWrite = false;
+  let hasUnsafeWrite = false;
+  let hasInputDecorator = false;
+
+  for (const member of cls.members) {
+    if (
+      ts.isPropertyDeclaration(member) &&
+      (ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)) &&
+      member.name.text === propName
+    ) {
+      if (ts.canHaveDecorators(member)) {
+        const decs = ts.getDecorators(member) ?? [];
+        if (
+          decs.some(
+            (d) => ts.isCallExpression(d.expression) && getDirectCalleeName(d.expression.expression) === 'Input',
+          )
+        ) {
+          hasInputDecorator = true;
+        }
+      }
+      if (member.initializer) {
+        if (isSanitizedTsValue(member.initializer, member, sf, depth + 1, expectedContext, cls)) {
+          hasSanitizedWrite = true;
+        } else {
+          hasUnsafeWrite = true;
+        }
+      }
+    }
+  }
+
+  if (hasInputDecorator || hasUnsafeWrite) return false;
+
+  const scanClassBody = (n: ts.Node, enclosingFn: ts.Node | undefined): void => {
+    if (hasUnsafeWrite) return;
+    const nextFn = ts.isFunctionLike(n) ? n : enclosingFn;
+    if (
+      ts.isBinaryExpression(n) &&
+      (n.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+        n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) &&
+      ts.isPropertyAccessExpression(n.left) &&
+      n.left.expression.kind === ts.SyntaxKind.ThisKeyword &&
+      n.left.name.text === propName
+    ) {
+      if (isSanitizedTsValue(n.right, nextFn, sf, depth + 1, expectedContext, cls)) {
+        hasSanitizedWrite = true;
+      } else {
+        hasUnsafeWrite = true;
+        return;
+      }
+    } else if (
+      ts.isCallExpression(n) &&
+      ts.isPropertyAccessExpression(n.expression) &&
+      ts.isPropertyAccessExpression(n.expression.expression) &&
+      n.expression.expression.expression.kind === ts.SyntaxKind.ThisKeyword &&
+      n.expression.expression.name.text === propName
+    ) {
+      const m = n.expression.name.text;
+      if (m === 'set') {
+        const arg0 = n.arguments[0];
+        if (arg0 && isSanitizedTsValue(arg0, nextFn, sf, depth + 1, expectedContext, cls)) {
+          hasSanitizedWrite = true;
+        } else {
+          hasUnsafeWrite = true;
+          return;
+        }
+      } else if (m === 'update') {
+        hasUnsafeWrite = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, (c) => scanClassBody(c, nextFn));
+  };
+  scanClassBody(cls, undefined);
+
+  return hasSanitizedWrite && !hasUnsafeWrite;
+}
+
+function isSanitizedTsValue(
+  expr: ts.Expression,
+  scopeNode: ts.Node | undefined,
+  sf: ts.SourceFile,
+  depth = 0,
+  expectedContext: XssSanitizeContext = 'html',
+  enclosingCls?: ts.ClassDeclaration,
+): boolean {
+  const u = unwrapTsExpression(expr);
+  if (isStaticStringTsExpr(u)) return true;
+  if (isSanitizerCallTsExpr(u, sf, expectedContext, scopeNode, enclosingCls)) return true;
+
+  // Nullish coalescing / fallback OR (`sanitizer.sanitize(SecurityContext.HTML, x) ?? ''`, `clean || ''`)
+  if (
+    ts.isBinaryExpression(u) &&
+    (u.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+      u.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+  ) {
+    return (
+      isSanitizedTsValue(u.left, scopeNode, sf, depth + 1, expectedContext, enclosingCls) &&
+      isSanitizedTsValue(u.right, scopeNode, sf, depth + 1, expectedContext, enclosingCls)
+    );
+  }
+
+  // Ternary expression (`cond ? sanitizedA : ''`)
+  if (ts.isConditionalExpression(u)) {
+    return (
+      isSanitizedTsValue(u.whenTrue, scopeNode, sf, depth + 1, expectedContext, enclosingCls) &&
+      isSanitizedTsValue(u.whenFalse, scopeNode, sf, depth + 1, expectedContext, enclosingCls)
+    );
+  }
+
+  // `bypassSecurityTrustHtml(DOMPurify.sanitize(x))` or `bypassSecurityTrustHtml('<svg...>')`
+  // Strictly validate the matching SecurityContext (DOMPurify is valid for HTML only, NOT Url/Script/Style!)
+  if (
+    ts.isCallExpression(u) &&
+    ts.isPropertyAccessExpression(u.expression) &&
+    /^bypassSecurityTrust(Html|Script|Style|Url|ResourceUrl)$/.test(u.expression.name.text) &&
+    u.arguments[0]
+  ) {
+    const innerCtx = bypassMethodToXssContext(u.expression.name.text);
+    return isSanitizedTsValue(u.arguments[0], scopeNode, sf, depth + 1, innerCtx, enclosingCls);
+  }
+
+  // `computed(() => DOMPurify.sanitize(...))` or `signal(DOMPurify.sanitize(...))`
+  if (ts.isCallExpression(u)) {
+    const calleeName = getDirectCalleeName(u.expression);
+    if (calleeName === 'signal' && u.arguments[0]) {
+      return isSanitizedTsValue(u.arguments[0], scopeNode, sf, depth + 1, expectedContext, enclosingCls);
+    }
+    if (calleeName === 'computed' && u.arguments[0]) {
+      const fn = unwrapTsExpression(u.arguments[0]);
+      if (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) {
+        if (ts.isBlock(fn.body)) {
+          let hasSanitizedReturn = false;
+          let hasUnsanitizedReturn = false;
+          const scanRet = (n: ts.Node): void => {
+            if (ts.isReturnStatement(n) && n.expression) {
+              if (isSanitizedTsValue(n.expression, fn, sf, depth + 1, expectedContext, enclosingCls)) {
+                hasSanitizedReturn = true;
+              } else {
+                hasUnsanitizedReturn = true;
+              }
+              return;
+            }
+            if (ts.isFunctionLike(n) && n !== fn) return;
+            ts.forEachChild(n, scanRet);
+          };
+          scanRet(fn.body);
+          return hasSanitizedReturn && !hasUnsanitizedReturn;
+        }
+        return isSanitizedTsValue(fn.body, fn, sf, depth + 1, expectedContext, enclosingCls);
+      }
+    }
+
+    // Zero-arg signal call read: `cleanSig()` or `this.cleanSig()`
+    if (depth < 4 && u.arguments.length === 0) {
+      const callee = unwrapTsExpression(u.expression);
+      if (
+        ts.isIdentifier(callee) ||
+        (ts.isPropertyAccessExpression(callee) && callee.expression.kind === ts.SyntaxKind.ThisKeyword)
+      ) {
+        return isSanitizedTsValue(callee, scopeNode, sf, depth + 1, expectedContext, enclosingCls);
+      }
+    }
+  }
+
+  // Class property read: `this.clean` (only safe if initialized/written cleanly and NEVER tainted anywhere in class!)
+  if (
+    depth < 4 &&
+    ts.isPropertyAccessExpression(u) &&
+    u.expression.kind === ts.SyntaxKind.ThisKeyword
+  ) {
+    const cls = enclosingCls ?? findEnclosingClass(u);
+    if (cls) {
+      return isClassMemberSanitizedAndNeverTainted(cls, u.name.text, sf, depth, expectedContext);
+    }
+  }
+
+  // Local variable: track ALL writes (initializer + `=` / `+=` reassignments + `.set()` / `.update()`)
+  if (depth < 4 && ts.isIdentifier(u) && scopeNode) {
+    const varName = u.text;
+    const usePos = u.pos;
+    interface LocalWrite {
+      pos: number;
+      expr: ts.Expression | null;
+      isOverwrite: boolean;
+      isTopLevel: boolean;
+    }
+    const writes: LocalWrite[] = [];
+    const scopeBody =
+      'body' in scopeNode && scopeNode.body ? (scopeNode.body as ts.Node) : scopeNode;
+
+    const collectWrites = (n: ts.Node, inBranch: boolean): void => {
+      if (n !== scopeNode && ts.isFunctionLike(n)) {
+        const shadows = n.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === varName);
+        if (shadows) return;
+        ts.forEachChild(n, (c) => collectWrites(c, true));
+        return;
+      }
+
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === varName) {
+        if (n.initializer) {
+          writes.push({
+            pos: n.pos,
+            expr: n.initializer,
+            isOverwrite: true,
+            isTopLevel: !inBranch,
+          });
+        }
+        return;
+      }
+
+      if (
+        ts.isBinaryExpression(n) &&
+        (n.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+          n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) &&
+        ts.isIdentifier(n.left) &&
+        n.left.text === varName
+      ) {
+        writes.push({
+          pos: n.pos,
+          expr: n.right,
+          isOverwrite: n.operatorToken.kind === ts.SyntaxKind.EqualsToken,
+          isTopLevel: !inBranch,
+        });
+        return;
+      }
+
+      // Local signal mutations: `htmlSig.set(raw)` / `htmlSig.update(...)`
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === varName
+      ) {
+        const m = n.expression.name.text;
+        if (m === 'set') {
+          writes.push({
+            pos: n.pos,
+            expr: n.arguments[0] ?? null,
+            isOverwrite: true,
+            isTopLevel: !inBranch,
+          });
+          return;
+        }
+        if (m === 'update') {
+          writes.push({
+            pos: n.pos,
+            expr: null,
+            isOverwrite: false,
+            isTopLevel: !inBranch,
+          });
+          return;
+        }
+      }
+
+      const branches =
+        ts.isIfStatement(n) ||
+        ts.isConditionalExpression(n) ||
+        ts.isSwitchStatement(n) ||
+        ts.isTryStatement(n) ||
+        ts.isForStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n);
+
+      ts.forEachChild(n, (c) => collectWrites(c, inBranch || branches));
+    };
+
+    collectWrites(scopeBody, false);
+
+    const relevantWrites = writes
+      .filter((w) => w.pos < usePos || usePos < scopeBody.pos || usePos > scopeBody.end)
+      .sort((a, b) => a.pos - b.pos);
+
+    if (relevantWrites.length > 0) {
+      let startIdx = 0;
+      for (let i = relevantWrites.length - 1; i >= 0; i--) {
+        if (relevantWrites[i].isOverwrite && relevantWrites[i].isTopLevel) {
+          startIdx = i;
+          break;
+        }
+      }
+      const activeWrites = relevantWrites.slice(startIdx);
+      return activeWrites.every(
+        (w) =>
+          w.expr !== null &&
+          isSanitizedTsValue(w.expr, scopeNode, sf, depth + 1, expectedContext, enclosingCls),
+      );
+    }
+  }
+
+  return false;
+}
+
+interface ComponentTsMeta {
+  signalNames: Set<string>;
+  sanitizedMemberNames: Set<string>;
+  primitiveArrayNames: Set<string>;
+}
+
+const PRIMITIVE_ARRAY_TYPE_RE =
+  /^\s*(?:readonly\s+)?(?:(?:string|number|boolean)\[\]|(?:Readonly)?Array<\s*(?:string|number|boolean)\s*>|(?:Signal|WritableSignal|InputSignal)<\s*(?:readonly\s+)?(?:(?:string|number|boolean)\[\]|(?:Readonly)?Array<\s*(?:string|number|boolean)\s*>)\s*>)\s*$/;
+
+function isTsPrimitiveLiteral(expr: ts.Expression): boolean {
+  const u = unwrapTsExpression(expr);
+  return (
+    ts.isStringLiteral(u) ||
+    ts.isNoSubstitutionTemplateLiteral(u) ||
+    ts.isNumericLiteral(u) ||
+    u.kind === ts.SyntaxKind.TrueKeyword ||
+    u.kind === ts.SyntaxKind.FalseKeyword
+  );
+}
+
+function isTsPrimitiveArrayExpr(expr: ts.Expression, sf: ts.SourceFile): boolean {
+  const u = unwrapTsExpression(expr);
+  if (ts.isArrayLiteralExpression(u) && u.elements.length > 0) {
+    return u.elements.every((el) => !ts.isSpreadElement(el) && isTsPrimitiveLiteral(el));
+  }
+  if (ts.isCallExpression(u)) {
+    const calleeName = getDirectCalleeName(u.expression);
+    if (calleeName === 'signal') {
+      if (u.typeArguments?.[0] && PRIMITIVE_ARRAY_TYPE_RE.test(u.typeArguments[0].getText(sf))) {
+        return true;
+      }
+      if (u.arguments[0]) {
+        return isTsPrimitiveArrayExpr(u.arguments[0], sf);
+      }
+    }
+    if (
+      ts.isPropertyAccessExpression(u.expression) &&
+      u.expression.expression.getText(sf) === 'Array' &&
+      u.expression.name.text === 'from'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectComponentTsMeta(
   tsInfo?: { path: string; content: string },
   sourceFileCache?: Map<string, ts.SourceFile>,
-): Set<string> {
-  const names = new Set<string>();
-  if (!tsInfo) return names;
-  const sf = getOrParseSourceFile(tsInfo.path, tsInfo.content, sourceFileCache);
+  resolveBaseClass?: BaseClassResolver,
+): ComponentTsMeta {
+  const signalNames = new Set<string>();
+  const sanitizedMemberNames = new Set<string>();
+  const taintedMemberNames = new Set<string>();
+  const primitiveArrayNames = new Set<string>();
+  if (!tsInfo) return { signalNames, sanitizedMemberNames, primitiveArrayNames };
 
   const SIGNAL_CREATORS = new Set([
     'signal',
@@ -1042,56 +2486,364 @@ function collectSignalNamesFromTs(
     'httpResource',
   ]);
 
-  const SIGNAL_TYPE_RE = /\b(Signal|WritableSignal|InputSignal|InputSignalWithTransform|ModelSignal|OutputRef|ResourceRef|HttpResourceRef)\b/;
+  const SIGNAL_TYPE_RE =
+    /\b(Signal|WritableSignal|ReadonlySignal|DeepSignal|InputSignal|InputSignalWithTransform|ModelSignal|OutputRef|ResourceRef|HttpResourceRef)\b|\btypeof\s+(?:signal|computed|input|model|linkedSignal|toSignal|viewChild|viewChildren|contentChild|contentChildren)\b/;
+  const SAFE_HTML_TYPE_RE = /\b(SafeHtml|SafeUrl|SafeResourceUrl|SafeStyle|SafeValue)\b/;
 
-  const isSignalCreatorCallee = (expr: ts.Expression): boolean => {
-    const text = expr.getText(sf);
-    if (SIGNAL_CREATORS.has(text) || text.endsWith('.asReadonly')) return true;
-    // Namespace-qualified calls like `ngCore.signal(0)`, `ngCore.input.required()`, `store.selectSignal(...)`
-    if (ts.isPropertyAccessExpression(expr)) {
-      const prop = expr.name.text;
-      if (SIGNAL_CREATORS.has(prop) || prop === 'selectSignal') return true;
-      if (prop === 'required' && ts.isPropertyAccessExpression(expr.expression)) {
-        return SIGNAL_CREATORS.has(`${expr.expression.name.text}.required`);
-      }
-    }
-    return false;
-  };
+  const visitedFiles = new Set<string>();
 
-  const visit = (node: ts.Node): void => {
-    if (ts.isPropertyDeclaration(node)) {
-      const propName = node.name.getText(sf).replace(/^['"]|['"]$/g, '');
+  const collectFromFile = (
+    filePath: string,
+    sf: ts.SourceFile,
+    targetCls: ts.ClassDeclaration | undefined,
+    depth: number,
+  ): void => {
+    const visitKey = `${filePath}#${targetCls?.name?.text ?? '*'}`;
+    if (visitedFiles.has(visitKey)) return;
+    visitedFiles.add(visitKey);
 
-      // Check explicit type annotation independently (NOT inside `else if`, and works even when assigned in constructor!)
-      if (node.type && SIGNAL_TYPE_RE.test(node.type.getText(sf))) {
-        names.add(propName);
-      }
-
-      if (node.initializer) {
-        const init = unwrapTsExpression(node.initializer);
-        if (ts.isCallExpression(init)) {
-          if (isSignalCreatorCallee(init.expression)) {
-            names.add(propName);
-          } else {
-            // Non-function PropertyDeclaration initialized by a store/service call (e.g. `this.store.selectSignal(...)`):
-            // if it's called as zero-arg in template, treat as signal/callable property rather than a component method.
-            names.add(propName);
-          }
-        } else if (ts.isPropertyAccessExpression(init)) {
-          // Forwarded Signal from injected Store/Service: `readonly user = this.authStore.user;`
-          names.add(propName);
+    const isSignalCreatorCallee = (expr: ts.Expression): boolean => {
+      const text = expr.getText(sf);
+      if (SIGNAL_CREATORS.has(text) || text.endsWith('.asReadonly')) return true;
+      if (ts.isPropertyAccessExpression(expr)) {
+        const prop = expr.name.text;
+        if (SIGNAL_CREATORS.has(prop) || prop === 'selectSignal') return true;
+        if (prop === 'required' && ts.isPropertyAccessExpression(expr.expression)) {
+          return SIGNAL_CREATORS.has(`${expr.expression.name.text}.required`);
         }
       }
-    } else if (ts.isGetAccessorDeclaration(node)) {
-      const getterName = node.name.getText(sf).replace(/^['"]|['"]$/g, '');
-      if (node.type && SIGNAL_TYPE_RE.test(node.type.getText(sf))) {
-        names.add(getterName);
+      return false;
+    };
+
+    const isBoundFunctionCall = (init: ts.CallExpression): boolean => {
+      if (
+        ts.isPropertyAccessExpression(init.expression) &&
+        init.expression.name.text === 'bind'
+      ) {
+        return true;
+      }
+      const callee = getDirectCalleeName(init.expression);
+      return callee === 'debounce' || callee === 'throttle' || callee === 'memoize';
+    };
+
+    const isLikelySignalInitializer = (init: ts.Expression, initDepth = 0): boolean => {
+      if (initDepth > 3) return false;
+      const u = unwrapTsExpression(init);
+      if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) return false;
+      if (ts.isCallExpression(u)) {
+        if (isBoundFunctionCall(u)) return false;
+        return true;
+      }
+      if (ts.isPropertyAccessExpression(u)) {
+        return true;
+      }
+      if (ts.isIdentifier(u)) {
+        const refName = u.text;
+        for (const stmt of sf.statements) {
+          if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === refName) {
+            return false;
+          }
+          if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+              if (ts.isIdentifier(decl.name) && decl.name.text === refName) {
+                if (decl.type && SIGNAL_TYPE_RE.test(decl.type.getText(sf))) return true;
+                return decl.initializer
+                  ? isLikelySignalInitializer(decl.initializer, initDepth + 1)
+                  : false;
+              }
+            }
+          }
+        }
+        return /(?:Signal|Sig)$/.test(refName);
+      }
+      if (ts.isConditionalExpression(u)) {
+        return (
+          isLikelySignalInitializer(u.whenTrue, initDepth + 1) ||
+          isLikelySignalInitializer(u.whenFalse, initDepth + 1)
+        );
+      }
+      if (
+        ts.isBinaryExpression(u) &&
+        (u.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+          u.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+      ) {
+        return (
+          isLikelySignalInitializer(u.left, initDepth + 1) ||
+          isLikelySignalInitializer(u.right, initDepth + 1)
+        );
+      }
+      return false;
+    };
+
+    const gettersToRecheck: ts.GetAccessorDeclaration[] = [];
+
+    const inspectClassOrNode = (rootNode: ts.Node): void => {
+      const scanMutationsInNode = (
+        body: ts.Node,
+        enclosingFn: ts.Node,
+        enclosingCls: ts.ClassDeclaration | undefined,
+      ): void => {
+        const scan = (mn: ts.Node): void => {
+          const curFn = ts.isFunctionLike(mn) ? mn : enclosingFn;
+          // Track `this.prop = rhs` and `this.prop += rhs`
+          if (
+            ts.isBinaryExpression(mn) &&
+            (mn.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+              mn.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) &&
+            ts.isPropertyAccessExpression(mn.left) &&
+            mn.left.expression.kind === ts.SyntaxKind.ThisKeyword
+          ) {
+            const propName = mn.left.name.text;
+            if (isSanitizedTsValue(mn.right, curFn, sf, 0, 'html', enclosingCls)) {
+              if (!taintedMemberNames.has(propName)) {
+                sanitizedMemberNames.add(propName);
+              }
+            } else {
+              taintedMemberNames.add(propName);
+              sanitizedMemberNames.delete(propName);
+            }
+          }
+          // Track WritableSignal mutations: `this.bio.set(raw)` / `this.bio.update(...)`
+          if (
+            ts.isCallExpression(mn) &&
+            ts.isPropertyAccessExpression(mn.expression) &&
+            ts.isPropertyAccessExpression(mn.expression.expression) &&
+            mn.expression.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+          ) {
+            const mName = mn.expression.name.text;
+            const propName = mn.expression.expression.name.text;
+            if (mName === 'set') {
+              const arg0 = mn.arguments[0];
+              if (arg0 && isSanitizedTsValue(arg0, curFn, sf, 0, 'html', enclosingCls)) {
+                if (!taintedMemberNames.has(propName)) {
+                  sanitizedMemberNames.add(propName);
+                }
+              } else {
+                taintedMemberNames.add(propName);
+                sanitizedMemberNames.delete(propName);
+              }
+            } else if (mName === 'update') {
+              taintedMemberNames.add(propName);
+              sanitizedMemberNames.delete(propName);
+            }
+          }
+          ts.forEachChild(mn, scan);
+        };
+        scan(body);
+      };
+
+      const visit = (node: ts.Node): void => {
+        if (ts.isPropertyDeclaration(node)) {
+          const propName = node.name.getText(sf).replace(/^['"]|['"]$/g, '');
+          const typeText = node.type?.getText(sf);
+          const ownerCls = ts.isClassDeclaration(node.parent) ? node.parent : targetCls;
+          const hasInputDec =
+            ts.canHaveDecorators(node) &&
+            (ts.getDecorators(node) ?? []).some(
+              (d) => ts.isCallExpression(d.expression) && getDirectCalleeName(d.expression.expression) === 'Input',
+            );
+
+          if (typeText && SIGNAL_TYPE_RE.test(typeText)) {
+            signalNames.add(propName);
+          }
+
+          if (typeText && PRIMITIVE_ARRAY_TYPE_RE.test(typeText)) {
+            primitiveArrayNames.add(propName);
+          }
+
+          if (node.initializer) {
+            const init = unwrapTsExpression(node.initializer);
+            if (isLikelySignalInitializer(init)) {
+              signalNames.add(propName);
+            }
+            if (isTsPrimitiveArrayExpr(init, sf)) {
+              primitiveArrayNames.add(propName);
+            }
+            if (!hasInputDec && isSanitizedTsValue(init, node, sf, 0, 'html', ownerCls)) {
+              if (!taintedMemberNames.has(propName)) {
+                sanitizedMemberNames.add(propName);
+              }
+            } else if (typeText && SAFE_HTML_TYPE_RE.test(typeText)) {
+              // SafeHtml typed property is sanitized UNLESS directly initialized with raw unsanitized bypassSecurityTrust*
+              const isRawBypass =
+                ts.isCallExpression(init) &&
+                ts.isPropertyAccessExpression(init.expression) &&
+                /^bypassSecurityTrust/.test(init.expression.name.text) &&
+                (!init.arguments[0] ||
+                  !isSanitizedTsValue(
+                    init.arguments[0],
+                    node,
+                    sf,
+                    0,
+                    bypassMethodToXssContext(init.expression.name.text),
+                    ownerCls,
+                  ));
+              if (!isRawBypass && !taintedMemberNames.has(propName)) {
+                sanitizedMemberNames.add(propName);
+              } else if (isRawBypass) {
+                taintedMemberNames.add(propName);
+                sanitizedMemberNames.delete(propName);
+              }
+            }
+            // Arrow/function property handlers can also mutate `this.doc = raw` / `this.bio.set(raw)`!
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+              scanMutationsInNode(init.body, init, ownerCls);
+            }
+          } else if (typeText && SAFE_HTML_TYPE_RE.test(typeText)) {
+            if (!taintedMemberNames.has(propName)) {
+              sanitizedMemberNames.add(propName);
+            }
+          }
+        } else if (ts.isConstructorDeclaration(node)) {
+          // Detect constructor parameter properties typed as Angular Signal / SafeHtml / primitive array
+          for (const param of node.parameters) {
+            if (!ts.isIdentifier(param.name)) continue;
+            const mods = ts.canHaveModifiers(param) ? ts.getModifiers(param) : undefined;
+            const isParamProp = Boolean(
+              mods?.some(
+                (m) =>
+                  m.kind === ts.SyntaxKind.PublicKeyword ||
+                  m.kind === ts.SyntaxKind.PrivateKeyword ||
+                  m.kind === ts.SyntaxKind.ProtectedKeyword ||
+                  m.kind === ts.SyntaxKind.ReadonlyKeyword,
+              ),
+            );
+            if (!isParamProp) continue;
+            const pName = param.name.text;
+            const pTypeText = param.type?.getText(sf);
+            if (pTypeText && SIGNAL_TYPE_RE.test(pTypeText)) {
+              signalNames.add(pName);
+            }
+            if (pTypeText && PRIMITIVE_ARRAY_TYPE_RE.test(pTypeText)) {
+              primitiveArrayNames.add(pName);
+            }
+            if (pTypeText && SAFE_HTML_TYPE_RE.test(pTypeText) && !taintedMemberNames.has(pName)) {
+              sanitizedMemberNames.add(pName);
+            }
+          }
+          if (node.body) {
+            const ownerCls = ts.isClassDeclaration(node.parent) ? node.parent : targetCls;
+            // Detect constructor-initialized Signals (`this.ctorInferredSignal = signal(...)` / `this.store.items`)
+            // and track constructor assignments/mutations to HTML fields
+            const scanCtor = (cn: ts.Node): void => {
+              if (
+                ts.isBinaryExpression(cn) &&
+                cn.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                ts.isPropertyAccessExpression(cn.left) &&
+                cn.left.expression.kind === ts.SyntaxKind.ThisKeyword
+              ) {
+                const propName = cn.left.name.text;
+                const rhs = unwrapTsExpression(cn.right);
+                if (
+                  (ts.isCallExpression(rhs) && isSignalCreatorCallee(rhs.expression)) ||
+                  isLikelySignalInitializer(rhs) ||
+                  (ts.isPropertyAccessExpression(rhs) &&
+                    ts.isPropertyAccessExpression(rhs.expression) &&
+                    rhs.expression.expression.kind === ts.SyntaxKind.ThisKeyword)
+                ) {
+                  signalNames.add(propName);
+                }
+                if (isTsPrimitiveArrayExpr(rhs, sf)) {
+                  primitiveArrayNames.add(propName);
+                }
+              }
+              ts.forEachChild(cn, scanCtor);
+            };
+            scanCtor(node.body);
+            scanMutationsInNode(node.body, node, ownerCls);
+          }
+        } else if (ts.isGetAccessorDeclaration(node)) {
+          const getterName = node.name.getText(sf).replace(/^['"]|['"]$/g, '');
+          const typeText = node.type?.getText(sf);
+          if (typeText && SIGNAL_TYPE_RE.test(typeText)) {
+            signalNames.add(getterName);
+          } else if (node.body) {
+            gettersToRecheck.push(node);
+          }
+          if (typeText && SAFE_HTML_TYPE_RE.test(typeText)) {
+            sanitizedMemberNames.add(getterName);
+          }
+        } else if ((ts.isMethodDeclaration(node) || ts.isSetAccessorDeclaration(node)) && node.body) {
+          const ownerCls = ts.isClassDeclaration(node.parent) ? node.parent : targetCls;
+          scanMutationsInNode(node.body, node, ownerCls);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(rootNode);
+    };
+
+    const classes: ts.ClassDeclaration[] = [];
+    if (targetCls) {
+      classes.push(targetCls);
+      inspectClassOrNode(targetCls);
+    } else {
+      inspectClassOrNode(sf);
+      for (const stmt of sf.statements) {
+        if (ts.isClassDeclaration(stmt)) {
+          classes.push(stmt);
+        }
       }
     }
-    ts.forEachChild(node, visit);
+
+    // Recurse into base classes FIRST so getters referencing inherited signals can resolve them
+    if (depth < 3 && resolveBaseClass) {
+      for (const cls of classes) {
+        if (!classHasExtendsClause(cls)) continue;
+        const base = resolveBaseClass(cls, sf, filePath);
+        if (base) {
+          collectFromFile(base.filePath, base.sf, base.cls, depth + 1);
+        }
+      }
+    }
+
+    // Ensure any member reassigned/mutated with unsanitized data is never treated as sanitized
+    for (const tainted of taintedMemberNames) {
+      sanitizedMemberNames.delete(tainted);
+    }
+
+    // Second pass for getters without explicit return type (`get forwardedSignal() { return this._sig; }`, `get activeOrders() { return this.store.orders; }`)
+    for (const getter of gettersToRecheck) {
+      if (!getter.body) continue;
+      const getterName = getter.name.getText(sf).replace(/^['"]|['"]$/g, '');
+      const scanRet = (rn: ts.Node): void => {
+        if (ts.isReturnStatement(rn) && rn.expression) {
+          const ret = unwrapTsExpression(rn.expression);
+          if (ts.isCallExpression(ret)) {
+            if (isSignalCreatorCallee(ret.expression)) {
+              signalNames.add(getterName);
+            }
+            if (isSanitizedTsValue(ret, getter, sf)) {
+              sanitizedMemberNames.add(getterName);
+            }
+          } else if (ts.isPropertyAccessExpression(ret)) {
+            if (ret.expression.kind === ts.SyntaxKind.ThisKeyword) {
+              const prop = ret.name.text;
+              if (signalNames.has(prop)) {
+                signalNames.add(getterName);
+              }
+              if (sanitizedMemberNames.has(prop)) {
+                sanitizedMemberNames.add(getterName);
+              }
+            } else if (
+              ts.isPropertyAccessExpression(ret.expression) &&
+              ret.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+            ) {
+              // Forwarded Signal from injected store/service: `get activeOrders() { return this.store.orders; }`
+              signalNames.add(getterName);
+            }
+          }
+          return;
+        }
+        if (ts.isFunctionLike(rn) && rn !== getter) return;
+        ts.forEachChild(rn, scanRet);
+      };
+      scanRet(getter.body);
+    }
   };
-  visit(sf);
-  return names;
+
+  const sf = getOrParseSourceFile(tsInfo.path, tsInfo.content, sourceFileCache);
+  collectFromFile(tsInfo.path, sf, undefined, 0);
+  return { signalNames, sanitizedMemberNames, primitiveArrayNames };
 }
 
 function buildLineStarts(text: string): number[] {
@@ -1134,6 +2886,30 @@ const EXPENSIVE_RECEIVER_METHODS = new Set([
   'entries',
 ]);
 
+// Methods on Array that always take arguments; when called with 0 args on a receiver (e.g. `filterStore.filter()`),
+// they are Angular 19 Signal reads rather than Array iterations.
+const NON_ZERO_ARG_ARRAY_METHODS = new Set([
+  'filter',
+  'map',
+  'reduce',
+  'flatMap',
+  'find',
+  'some',
+  'every',
+]);
+
+// Lightweight O(1) / Angular Reactive Forms lookup methods that are standard in templates
+const SAFE_RECEIVER_METHODS = new Set(['hasError', 'getError', 'has', 'get']);
+
+const STORE_LIKE_RECEIVER_RE = /(?:store|state|facade|service|vm|signals?|resource|ctx|context)$/i;
+
+function getTemplateReceiverRootName(ast: AST): string | null {
+  if (ast instanceof PropertyRead || ast instanceof SafePropertyRead) {
+    return ast.name;
+  }
+  return null;
+}
+
 class TemplateCallFinder extends RecursiveAstVisitor {
   calls: Array<{ name: string; isZeroArg: boolean; exprText: string; absStart: number }> = [];
 
@@ -1161,15 +2937,33 @@ class TemplateCallFinder extends RecursiveAstVisitor {
           absStart,
         });
       } else {
+        // Exempt standard Angular Reactive Forms & O(1) Set/Map lookups:
+        // `form.get('email')`, `form.controls.email.hasError('required')`, `selectedIds().has('1')`
+        if (SAFE_RECEIVER_METHODS.has(rec.name)) {
+          return;
+        }
         // Receiver call (e.g. `items.filter(...)` or `helper.calc(item)`):
-        // Do NOT flag zero-arg `store.orders()` / `auth.user()` since those are Angular 19 Signal reads!
-        if (ast.args.length > 0 || EXPENSIVE_RECEIVER_METHODS.has(rec.name)) {
+        // Do NOT flag zero-arg Angular 19 Signal reads on stores (`store.orders()`, `filterStore.filter()`, `tableStore.sort()`, `formStore.values()`).
+        if (ast.args.length > 0) {
           this.calls.push({
             name: rec.name,
             isZeroArg: false,
-            exprText: `${rec.name}(${ast.args.length > 0 ? '...' : ''})`,
+            exprText: `${rec.name}(...)`,
             absStart,
           });
+        } else if (
+          EXPENSIVE_RECEIVER_METHODS.has(rec.name) &&
+          !NON_ZERO_ARG_ARRAY_METHODS.has(rec.name)
+        ) {
+          const recvName = getTemplateReceiverRootName(target);
+          if (!recvName || !STORE_LIKE_RECEIVER_RE.test(recvName)) {
+            this.calls.push({
+              name: rec.name,
+              isZeroArg: false,
+              exprText: `${rec.name}()`,
+              absStart,
+            });
+          }
         }
       }
     }
@@ -1181,7 +2975,10 @@ function unwrapAst(ast: AST): AST {
   return ast;
 }
 
-const SAFE_SANITIZER_PIPE_RE = /^(safeHtml|safeUrl|safeResourceUrl|sanitize|sanitizeHtml|domSanitizer)$/i;
+const SAFE_SANITIZER_PIPE_RE =
+  /^(safeHtml|safeUrl|safeResourceUrl|sanitize|sanitizeHtml|domSanitizer|dompurify|purify|purifyHtml|cleanHtml|safe)$/i;
+
+const UNSAFE_HTML_PIPE_RE = /^(?:trustHtml|bypass|unsafe|rawHtml)/i;
 
 function expressionHasSanitizerPipe(ast: AST): boolean {
   let found = false;
@@ -1197,15 +2994,70 @@ function expressionHasSanitizerPipe(ast: AST): boolean {
   return found;
 }
 
-function isStaticPrimitiveExpression(ast: AST): boolean {
-  const inner = unwrapAst(ast);
-  return inner instanceof LiteralPrimitive;
+function expressionHasExplicitBypassOrUnsafePipe(ast: AST): boolean {
+  let found = false;
+  class DangerFinder extends RecursiveAstVisitor {
+    override visitPipe(pipe: BindingPipe, context: unknown): void {
+      if (UNSAFE_HTML_PIPE_RE.test(pipe.name)) {
+        found = true;
+      }
+      super.visitPipe(pipe, context);
+    }
+    override visitCall(call: Call, context: unknown): void {
+      const rec = call.receiver;
+      if (
+        (rec instanceof PropertyRead || rec instanceof SafePropertyRead) &&
+        /^bypassSecurityTrust/.test(rec.name)
+      ) {
+        found = true;
+      }
+      super.visitCall(call, context);
+    }
+  }
+  unwrapAst(ast).visit(new DangerFinder());
+  return found;
 }
 
-function isPrimitiveLiteralArray(ast: AST): boolean {
+function extractSimpleTemplateMemberName(ast: AST): string | null {
+  const inner = unwrapAst(ast);
+  if (inner instanceof PropertyRead || inner instanceof SafePropertyRead) {
+    if (inner.receiver instanceof ImplicitReceiver || inner.receiver instanceof ThisReceiver) {
+      return inner.name;
+    }
+  }
+  if (inner instanceof Call || inner instanceof SafeCall) {
+    if (inner.args.length === 0) {
+      const rec = inner.receiver;
+      if (
+        (rec instanceof PropertyRead || rec instanceof SafePropertyRead) &&
+        (rec.receiver instanceof ImplicitReceiver || rec.receiver instanceof ThisReceiver)
+      ) {
+        return rec.name;
+      }
+    }
+  }
+  return null;
+}
+
+function isStaticPrimitiveExpression(ast: AST): boolean {
+  const inner = unwrapAst(ast);
+  if (inner instanceof LiteralPrimitive) return true;
+  if (inner instanceof Binary && inner.operation === '+') {
+    return isStaticPrimitiveExpression(inner.left) && isStaticPrimitiveExpression(inner.right);
+  }
+  return false;
+}
+
+function isPrimitiveLiteralArray(ast: AST, primitiveArrayNames?: Set<string>): boolean {
   const inner = unwrapAst(ast);
   if (inner instanceof LiteralArray) {
     return inner.expressions.every((e) => e instanceof LiteralPrimitive);
+  }
+  if (primitiveArrayNames && primitiveArrayNames.size > 0) {
+    const memberName = extractSimpleTemplateMemberName(inner);
+    if (memberName && primitiveArrayNames.has(memberName)) {
+      return true;
+    }
   }
   return false;
 }
@@ -1215,11 +3067,48 @@ function buildOnPushGithubSuggestion(
   dec: ts.Decorator,
   arg: ts.ObjectLiteralExpression,
   contentLines: string[] | undefined,
+  cdProp?: ts.ObjectLiteralElementLike,
 ): Finding['githubSuggestion'] | undefined {
   if (!contentLines) return undefined;
-  // Only emit 1-click GitHub suggestion when ChangeDetectionStrategy is already imported in this file
-  // so committing the suggestion on GitHub won't break TS compilation with TS2304 (S1-C4-10 / S2-C3-NEW-02).
+  // Only emit 1-click GitHub suggestion when ChangeDetectionStrategy is imported as a runtime value
+  // so committing the suggestion on GitHub won't break TS compilation with TS2304 or TS1361.
   if (!hasChangeDetectionStrategyImport(sf)) return undefined;
+
+  // Case 0: `@Component` ALREADY declares `changeDetection` (e.g. `ChangeDetectionStrategy.Default` or shorthand):
+  // Replace that exact property in-place — NEVER insert a second `changeDetection` key (prevents TS1117!).
+  if (cdProp) {
+    const propStartLine = sf.getLineAndCharacterOfPosition(cdProp.getStart(sf)).line + 1;
+    const propEndLine = sf.getLineAndCharacterOfPosition(cdProp.getEnd()).line + 1;
+    if (propStartLine === propEndLine) {
+      const rawLine = contentLines[propStartLine - 1];
+      if (rawLine !== undefined) {
+        if (ts.isPropertyAssignment(cdProp)) {
+          const initText = cdProp.initializer.getText(sf);
+          const replaced = rawLine.replace(initText, 'ChangeDetectionStrategy.OnPush');
+          if (replaced !== rawLine) {
+            return {
+              startLine: propStartLine,
+              endLine: propStartLine,
+              replacement: replaced,
+            };
+          }
+        } else if (ts.isShorthandPropertyAssignment(cdProp)) {
+          const replaced = rawLine.replace(
+            /\bchangeDetection\b/,
+            'changeDetection: ChangeDetectionStrategy.OnPush',
+          );
+          if (replaced !== rawLine) {
+            return {
+              startLine: propStartLine,
+              endLine: propStartLine,
+              replacement: replaced,
+            };
+          }
+        }
+      }
+    }
+    return undefined;
+  }
 
   const startLine = sf.getLineAndCharacterOfPosition(dec.getStart(sf)).line + 1;
   const endLine = sf.getLineAndCharacterOfPosition(dec.getEnd()).line + 1;
@@ -1295,6 +3184,316 @@ function buildDeleteLineGithubSuggestion(
   return undefined;
 }
 
+interface AngularHttpImportInfo {
+  httpClientAliases: Set<string>;
+  httpNamespaces: Set<string>;
+  injectAliases: Set<string>;
+  injectDecoratorAliases: Set<string>;
+  coreNamespaces: Set<string>;
+}
+
+function collectAngularHttpImports(sf: ts.SourceFile): AngularHttpImportInfo {
+  const httpClientAliases = new Set<string>();
+  const httpNamespaces = new Set<string>();
+  const injectAliases = new Set<string>(['inject']);
+  const injectDecoratorAliases = new Set<string>(['Inject']);
+  const coreNamespaces = new Set<string>();
+
+  let hasAngularHttpClientImport = false;
+  let hasNonAngularHttpClientImportOrDecl = false;
+
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const mod = stmt.moduleSpecifier.text;
+      const clause = stmt.importClause;
+      if (!clause) continue;
+
+      if (mod === '@angular/common/http') {
+        if (clause.namedBindings) {
+          if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+              const imported = (el.propertyName ?? el.name).text;
+              if (imported === 'HttpClient') {
+                httpClientAliases.add(el.name.text);
+                hasAngularHttpClientImport = true;
+              }
+            }
+          } else if (ts.isNamespaceImport(clause.namedBindings)) {
+            httpNamespaces.add(clause.namedBindings.name.text);
+            hasAngularHttpClientImport = true;
+          }
+        }
+      } else {
+        // Detect custom/facade `HttpClient` imported from a non-Angular module (e.g. `@shared/services/http-client`)
+        if (clause.name?.text === 'HttpClient') {
+          hasNonAngularHttpClientImportOrDecl = true;
+        }
+        if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            if (el.name.text === 'HttpClient') {
+              hasNonAngularHttpClientImportOrDecl = true;
+            }
+          }
+        }
+      }
+
+      if (mod === '@angular/core' && clause.namedBindings) {
+        if (ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            const imported = (el.propertyName ?? el.name).text;
+            if (imported === 'inject') injectAliases.add(el.name.text);
+            if (imported === 'Inject') injectDecoratorAliases.add(el.name.text);
+          }
+        } else if (ts.isNamespaceImport(clause.namedBindings)) {
+          coreNamespaces.add(clause.namedBindings.name.text);
+        }
+      }
+    } else if (
+      (ts.isClassDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) &&
+      stmt.name?.text === 'HttpClient'
+    ) {
+      hasNonAngularHttpClientImportOrDecl = true;
+    }
+  }
+
+  // Fallback for synthetic minimal snippets that omit imports, as long as HttpClient is not a custom facade/class
+  if (!hasAngularHttpClientImport && !hasNonAngularHttpClientImportOrDecl) {
+    httpClientAliases.add('HttpClient');
+  }
+
+  return {
+    httpClientAliases,
+    httpNamespaces,
+    injectAliases,
+    injectDecoratorAliases,
+    coreNamespaces,
+  };
+}
+
+function isAngularHttpClientTypeNode(
+  typeNode: ts.TypeNode | undefined,
+  info: AngularHttpImportInfo,
+): boolean {
+  if (!typeNode) return false;
+  if (ts.isParenthesizedTypeNode(typeNode)) {
+    return isAngularHttpClientTypeNode(typeNode.type, info);
+  }
+  if (ts.isUnionTypeNode(typeNode) || ts.isIntersectionTypeNode(typeNode)) {
+    return typeNode.types.some((t) => isAngularHttpClientTypeNode(t, info));
+  }
+  if (ts.isTypeReferenceNode(typeNode)) {
+    if (ts.isIdentifier(typeNode.typeName)) {
+      return info.httpClientAliases.has(typeNode.typeName.text);
+    }
+    if (ts.isQualifiedName(typeNode.typeName)) {
+      return (
+        ts.isIdentifier(typeNode.typeName.left) &&
+        info.httpNamespaces.has(typeNode.typeName.left.text) &&
+        typeNode.typeName.right.text === 'HttpClient'
+      );
+    }
+  }
+  return false;
+}
+
+function isAngularHttpClientTokenExpr(
+  expr: ts.Expression | undefined,
+  info: AngularHttpImportInfo,
+): boolean {
+  if (!expr) return false;
+  const u = unwrapTsExpression(expr);
+  if (ts.isIdentifier(u)) {
+    return info.httpClientAliases.has(u.text);
+  }
+  if (ts.isPropertyAccessExpression(u)) {
+    return (
+      ts.isIdentifier(u.expression) &&
+      info.httpNamespaces.has(u.expression.text) &&
+      u.name.text === 'HttpClient'
+    );
+  }
+  return false;
+}
+
+function isAngularInjectCallExpr(expr: ts.Expression, info: AngularHttpImportInfo): boolean {
+  const u = unwrapTsExpression(expr);
+  if (ts.isIdentifier(u)) return info.injectAliases.has(u.text);
+  if (ts.isPropertyAccessExpression(u)) {
+    return (
+      ts.isIdentifier(u.expression) &&
+      info.coreNamespaces.has(u.expression.text) &&
+      u.name.text === 'inject'
+    );
+  }
+  return false;
+}
+
+function bindingNameBindsIdentifier(name: ts.BindingName, target: string): boolean {
+  if (ts.isIdentifier(name)) return name.text === target;
+  if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
+    return name.elements.some(
+      (el) => ts.isBindingElement(el) && bindingNameBindsIdentifier(el.name, target),
+    );
+  }
+  return false;
+}
+
+function isIdentifierShadowed(node: ts.Node, targetName: string): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur) {
+    if (
+      ts.isFunctionDeclaration(cur) ||
+      ts.isFunctionExpression(cur) ||
+      ts.isArrowFunction(cur) ||
+      ts.isMethodDeclaration(cur) ||
+      ts.isConstructorDeclaration(cur) ||
+      ts.isSetAccessorDeclaration(cur)
+    ) {
+      if (cur.parameters.some((p) => bindingNameBindsIdentifier(p.name, targetName))) {
+        return true;
+      }
+    }
+    if (ts.isBlock(cur) || ts.isSourceFile(cur) || ts.isCaseClause(cur) || ts.isDefaultClause(cur)) {
+      for (const stmt of cur.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (bindingNameBindsIdentifier(decl.name, targetName)) return true;
+          }
+        } else if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === targetName) {
+          return true;
+        } else if (ts.isClassDeclaration(stmt) && stmt.name?.text === targetName) {
+          return true;
+        } else if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+          if (stmt.importClause.name?.text === targetName) return true;
+          const nb = stmt.importClause.namedBindings;
+          if (nb && ts.isNamespaceImport(nb) && nb.name.text === targetName) return true;
+          if (nb && ts.isNamedImports(nb) && nb.elements.some((e) => e.name.text === targetName)) {
+            return true;
+          }
+        }
+      }
+    }
+    if (
+      (ts.isForStatement(cur) || ts.isForOfStatement(cur) || ts.isForInStatement(cur)) &&
+      cur.initializer &&
+      ts.isVariableDeclarationList(cur.initializer)
+    ) {
+      if (cur.initializer.declarations.some((d) => bindingNameBindsIdentifier(d.name, targetName))) {
+        return true;
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function extractTemplateUrlsFromTs(content: string): string[] {
+  const urls: string[] = [];
+  const re = /\btemplateUrl\s*:\s*(['"`])([^'"`\r\n]+)\1/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    if (m[2]) urls.push(m[2].trim());
+  }
+  return urls;
+}
+
+function collectScssTokenDefinitionLines(strippedLines: string[]): Set<number> {
+  const defLines = new Set<number>();
+  let inScssVarParenDepth = 0;
+  let inCssCustomProp = false;
+
+  for (let idx = 0; idx < strippedLines.length; idx++) {
+    const ln = idx + 1;
+    const line = strippedLines[idx] ?? '';
+    const trimmed = line.trim();
+
+    if (inScssVarParenDepth > 0) {
+      defLines.add(ln);
+      for (const ch of line) {
+        if (ch === '(') inScssVarParenDepth++;
+        else if (ch === ')') inScssVarParenDepth = Math.max(0, inScssVarParenDepth - 1);
+      }
+      continue;
+    }
+
+    if (inCssCustomProp) {
+      defLines.add(ln);
+      if (line.includes(';') || line.includes('}')) {
+        inCssCustomProp = false;
+      }
+      continue;
+    }
+
+    // SCSS variable / map definition: `$primary: #fff;` or `$status-colors: ( ... );`
+    if (/^\s*\$[a-zA-Z0-9_-]+\s*:/.test(line)) {
+      defLines.add(ln);
+      let openParens = 0;
+      for (const ch of line) {
+        if (ch === '(') openParens++;
+        else if (ch === ')') openParens = Math.max(0, openParens - 1);
+      }
+      if (openParens > 0) {
+        inScssVarParenDepth = openParens;
+      }
+      continue;
+    }
+
+    // CSS custom property definition: `--brand: #fff;` or multi-line `--card-shadow:\n 0 2px 8px #00000033;`
+    if (/^\s*--[a-zA-Z0-9_-]+\s*:/.test(line)) {
+      defLines.add(ln);
+      if (trimmed && !line.includes(';') && !line.includes('}')) {
+        inCssCustomProp = true;
+      }
+    }
+  }
+
+  return defLines;
+}
+
+function isScssSelectorHexContext(sanitizedLine: string, matchIndex: number): boolean {
+  const before = sanitizedLine.slice(0, matchIndex);
+  const after = sanitizedLine.slice(matchIndex);
+
+  // If there is a CSS property colon (`prop: ...`) BEFORE this `#hex` on the same line, it is a value, not an ID selector.
+  // Note: ignore pseudo-class colons like `:hover`, `:not(#ace)`, `::before`!
+  const beforeNoPseudo = before.replace(/:{1,2}[a-zA-Z-]+(?:\([^)]*\))?/g, ' ');
+  if (beforeNoPseudo.includes(':')) {
+    return false;
+  }
+
+  // Selector line with `{` (e.g. `#facade {`, `#ace, .foo {`, `div > #ace {`)
+  if (after.includes('{')) {
+    return true;
+  }
+
+  // Selector line without `{` (e.g. multi-line selector list `#facade,`)
+  if (/^\s*(?:[>+~,&.\w*\[\]="':()-]*\s+)?$/.test(before) && /,\s*$/.test(after)) {
+    return true;
+  }
+
+  // Standalone selector line like `#facade` followed by `{` on next line
+  if (/^\s*(?:[&>+~]\s*)?$/.test(before) && /^#[0-9a-fA-F]{3,8}\s*$/.test(after.trim())) {
+    return true;
+  }
+
+  return false;
+}
+
+function stripNestedCssVarAndUrl(line: string): string {
+  // Strip quoted strings first so `content: "#ace"` or `content: '#fff'` is never treated as a hex color
+  let cur = line
+    .replace(/"(?:\\.|[^"\\])*"/g, ' ')
+    .replace(/'(?:\\.|[^'\\])*'/g, ' ')
+    .replace(/url\s*\([^)]*\)/gi, ' ');
+  // Iteratively strip nested `var(--a, var(--b, #ff0000))`
+  for (let pass = 0; pass < 5; pass++) {
+    const next = cur.replace(/var\s*\([^()]*\)/gi, ' ');
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
 export function runAngularAstRules(
   files: ParsedFileDiff[],
   rules: ReviewRule[],
@@ -1355,24 +3554,131 @@ export function runAngularAstRules(
     }
   };
 
-  // Map component base path -> .component.ts (or Angular 19 sibling .ts) info so HTML rules know which members are Signals
+  // Map component base path & resolved templateUrl -> .ts info so HTML rules know Signals, SafeHtml & primitive arrays
   const tsByCompBase = new Map<string, { path: string; content: string }>();
-  const signalNamesCache = new Map<string, Set<string>>();
+  const tsByTemplatePath = new Map<string, { path: string; content: string }>();
+  const tsMetaCache = new Map<string, ComponentTsMeta>();
   for (const f of files) {
     const norm = f.path.replace(/\\/g, '/').replace(/^\.\//, '');
     filesByPath.set(norm, f);
-    if (norm.endsWith('.ts') && !norm.endsWith('.spec.ts') && f.newContent) {
+    if (norm.endsWith('.ts') && !/\.(spec|test)\.ts$/i.test(norm) && f.newContent) {
+      const tsInfo = { path: norm, content: f.newContent };
       if (f.role === 'component-ts' || /\.component\.ts$/i.test(norm)) {
         const base = norm.replace(/\.component\.ts$/i, '');
-        tsByCompBase.set(base, { path: norm, content: f.newContent });
+        tsByCompBase.set(base, tsInfo);
       }
       // Also map exact stem without `.ts` for Angular 19 style (`foo.html` <-> `foo.ts`)
       const stem = norm.replace(/\.ts$/i, '');
       if (!tsByCompBase.has(stem)) {
-        tsByCompBase.set(stem, { path: norm, content: f.newContent });
+        tsByCompBase.set(stem, tsInfo);
+      }
+      // Map explicit `@Component({ templateUrl: '...' })` even when HTML basename differs from TS basename
+      const tsDir = path.posix.dirname(norm);
+      for (const relTpl of extractTemplateUrlsFromTs(f.newContent)) {
+        const resolvedTpl = path.posix.normalize(path.posix.join(tsDir, relTpl));
+        tsByTemplatePath.set(resolvedTpl, tsInfo);
       }
     }
   }
+
+  // Base class resolver across same file, PR files, and disk (used for inherited Signals & BaseComponent.ngOnDestroy)
+  const resolveBaseClass: BaseClassResolver = (cls, sf, currentNormPath) => {
+    const extClause = cls.heritageClauses?.find(
+      (hc) => hc.token === ts.SyntaxKind.ExtendsKeyword,
+    );
+    const firstType = extClause?.types[0];
+    if (!firstType) return null;
+    const baseExpr = unwrapTsExpression(firstType.expression);
+    const baseName = ts.isIdentifier(baseExpr)
+      ? baseExpr.text
+      : ts.isPropertyAccessExpression(baseExpr)
+        ? baseExpr.name.text
+        : null;
+    if (!baseName) return null;
+
+    // 1. Check same SourceFile first
+    for (const stmt of sf.statements) {
+      if (ts.isClassDeclaration(stmt) && stmt.name?.text === baseName && stmt !== cls) {
+        return { cls: stmt, sf, filePath: currentNormPath };
+      }
+    }
+
+    // 2. Find import specifier for `baseName` in `sf`
+    let importSpec: string | null = null;
+    for (const stmt of sf.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && stmt.importClause) {
+        const nb = stmt.importClause.namedBindings;
+        if (stmt.importClause.name?.text === baseName) {
+          importSpec = stmt.moduleSpecifier.text;
+          break;
+        }
+        if (nb && ts.isNamedImports(nb)) {
+          if (nb.elements.some((el) => el.name.text === baseName)) {
+            importSpec = stmt.moduleSpecifier.text;
+            break;
+          }
+        }
+      }
+    }
+
+    const candidatePaths: string[] = [];
+    if (importSpec) {
+      const strippedSpec = importSpec.replace(/\.(?:[cm]?js|ts)$/i, '');
+      if (importSpec.startsWith('.')) {
+        const resolvedBase = path.posix.normalize(
+          path.posix.join(path.posix.dirname(currentNormPath), strippedSpec),
+        );
+        candidatePaths.push(`${resolvedBase}.ts`, `${resolvedBase}/index.ts`);
+      } else if (/^@(?:shared|core|app|features)\//i.test(strippedSpec)) {
+        const mapped = strippedSpec.replace(/^@app\//i, 'src/app/').replace(/^@(shared|core|features)\//i, 'src/app/$1/');
+        candidatePaths.push(`${mapped}.ts`, `${mapped}/index.ts`);
+      }
+    }
+
+    const tryFindClassInContent = (
+      candPath: string,
+      candContent: string,
+    ): ResolvedBaseClass | null => {
+      const baseSf = getOrParseSourceFile(candPath, candContent, sourceFileCache);
+      for (const stmt of baseSf.statements) {
+        if (ts.isClassDeclaration(stmt) && stmt.name?.text === baseName) {
+          return { cls: stmt, sf: baseSf, filePath: candPath };
+        }
+      }
+      return null;
+    };
+
+    for (const cand of candidatePaths) {
+      const fromPr = filesByPath.get(cand);
+      if (fromPr?.newContent) {
+        const hit = tryFindClassInContent(cand, fromPr.newContent);
+        if (hit) return hit;
+      }
+      if (effectiveRepoPath) {
+        const abs = path.join(effectiveRepoPath, cand);
+        try {
+          if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+            const diskContent = fs.readFileSync(abs, 'utf8');
+            const hit = tryFindClassInContent(cand, diskContent);
+            if (hit) return hit;
+          }
+        } catch {
+          // ignore unreadable base file
+        }
+      }
+    }
+
+    // 3. Fallback: check other PR `.ts` files declaring `class <baseName>`
+    for (const [fPath, fDiff] of filesByPath) {
+      if (fPath === currentNormPath || !fPath.endsWith('.ts') || !fDiff.newContent) continue;
+      if (fDiff.newContent.includes(`class ${baseName}`)) {
+        const hit = tryFindClassInContent(fPath, fDiff.newContent);
+        if (hit) return hit;
+      }
+    }
+
+    return null;
+  };
 
   const ruleApplies = (ruleId: string, normPath: string): ReviewRule | undefined => {
     const rule = enabledRules.get(ruleId);
@@ -1380,12 +3686,20 @@ export function runAngularAstRules(
     return matchesRuleGlobs(normPath, rule.globs ?? [], rule.excludeGlobs) ? rule : undefined;
   };
 
-  // Helper: check if a rule is enabled and not excluded by excludeGlobs (used for inline templates & TS XSS sinks)
+  // Helper: check if a rule is enabled and not excluded by excludeGlobs or negative globs
+  // (used for inline templates & TS XSS sinks — MUST exclude *.spec.ts / *.test.ts!)
   const ruleEnabledNotExcluded = (ruleId: string, normPath: string): ReviewRule | undefined => {
     const rule = enabledRules.get(ruleId);
     if (!rule) return undefined;
+    if (/\.(?:spec|test)\.[cm]?[jt]sx?$/i.test(normPath)) return undefined;
     if (rule.excludeGlobs && rule.excludeGlobs.length > 0) {
       if (matchesAnyPathPattern(normPath, rule.excludeGlobs)) return undefined;
+    }
+    const negGlobs = (rule.globs ?? [])
+      .filter((g) => g.startsWith('!'))
+      .map((g) => g.slice(1));
+    if (negGlobs.length > 0 && matchesAnyPathPattern(normPath, negGlobs)) {
+      return undefined;
     }
     return rule;
   };
@@ -1399,6 +3713,8 @@ export function runAngularAstRules(
     addedLines: Set<number>;
     baseLineOffset: number; // 0 for external .html, (startLine - 1) for inline TS templates
     signalNames: Set<string>;
+    sanitizedMemberNames?: Set<string>;
+    primitiveArrayNames?: Set<string>;
     tplMethodRule?: ReviewRule;
     forTrackRule?: ReviewRule;
     xssRule?: ReviewRule;
@@ -1411,6 +3727,8 @@ export function runAngularAstRules(
       addedLines,
       baseLineOffset,
       signalNames,
+      sanitizedMemberNames,
+      primitiveArrayNames,
       tplMethodRule,
       forTrackRule,
       xssRule,
@@ -1471,14 +3789,15 @@ export function runAngularAstRules(
 
       if (parsed.nodes.length > 0) {
         parsedOk = true;
+        const effectiveSignalNames = new Set<string>(signalNames);
         const inspectBindingAst = (ast: AST, fallbackLine: number): void => {
           if (!tplMethodRule) return;
           const finder = new TemplateCallFinder();
           unwrapAst(ast).visit(finder);
           for (const call of finder.calls) {
             if (call.name === '$any') continue;
-            // Exclude declared Angular Signals (e.g. `items()`, `totalPrice()`)
-            if (call.isZeroArg && signalNames.has(call.name)) continue;
+            // Exclude declared Angular Signals (e.g. `items()`, `totalPrice()`, and `@let sig = count`)
+            if (call.isZeroArg && effectiveSignalNames.has(call.name)) continue;
 
             // Compute EXACT line from AST absolute sourceSpan offset (fixes S2-C4-NEW-02!)
             const exactLine =
@@ -1529,10 +3848,33 @@ export function runAngularAstRules(
               (attrLower === 'innerhtml' || attrLower === 'outerhtml' || attrLower === 'srcdoc') &&
               addedLines.has(line)
             ) {
+              const boundMemberName = extractSimpleTemplateMemberName(attribute.value);
+              const isSanitizedTsMember =
+                boundMemberName !== null &&
+                Boolean(sanitizedMemberNames?.has(boundMemberName));
+
               if (
                 !isStaticPrimitiveExpression(attribute.value) &&
-                !expressionHasSanitizerPipe(attribute.value)
+                !expressionHasSanitizerPipe(attribute.value) &&
+                !isSanitizedTsMember
               ) {
+                // Decision Q-01 & DESK-C02b: plain Angular `[innerHTML]="expr"` is automatically sanitized
+                // by Angular's built-in DomSanitizer (`SecurityContext.HTML`) per angular.dev/guide/security,
+                // so downgrade to `'low'` and advise verifying no `bypassSecurityTrustHtml` is hidden in the
+                // bound expression/pipe. Keep `'critical'` for explicit `bypassSecurityTrust*`, unsafe bypass
+                // pipes, `[outerHTML]`, and `<iframe [srcdoc]>`.
+                const hasExplicitBypass = expressionHasExplicitBypassOrUnsafePipe(attribute.value);
+                const isPlainInnerHtml = attrLower === 'innerhtml' && !hasExplicitBypass;
+                const effectiveSeverity: Finding['severity'] = isPlainInnerHtml
+                  ? xssRule.severity === 'info'
+                    ? 'info'
+                    : 'low'
+                  : xssRule.severity;
+                const effectiveRuleName =
+                  isPlainInnerHtml && /không qua DomSanitizer/i.test(xssRule.name)
+                    ? 'Kiểm tra binding [innerHTML] / nguồn dữ liệu HTML'
+                    : xssRule.name;
+
                 pushFinding(
                   {
                     id: `ast-xss-${runId}-${normPath}-${line}`,
@@ -1542,14 +3884,19 @@ export function runAngularAstRules(
                     line,
                     side: 'RIGHT',
                     category: xssRule.category,
-                    severity: xssRule.severity,
+                    severity: effectiveSeverity,
                     source: 'ast-100',
                     ruleId: xssRule.id,
-                    ruleName: xssRule.name,
-                    title: `Binding \`[${attribute.name}]\` có nguy cơ XSS`,
-                    message: `Gán trực tiếp biểu thức động vào \`[${attribute.name}]\` mà không qua sanitizer/pipe an toàn có thể dẫn đến lỗ hổng XSS.`,
-                    suggestion:
-                      'Tránh dùng `[innerHTML]`/`[outerHTML]`/`[srcdoc]` (dùng interpolation `{{ ... }}` thay thế), hoặc làm sạch HTML qua Pure Sanitize Pipe đã kiểm duyệt.',
+                    ruleName: effectiveRuleName,
+                    title: isPlainInnerHtml
+                      ? `Kiểm tra nguồn dữ liệu cho binding \`[${attribute.name}]\``
+                      : `Binding \`[${attribute.name}]\` có nguy cơ XSS`,
+                    message: isPlainInnerHtml
+                      ? `Angular tự động sanitize giá trị gán vào \`[${attribute.name}]\` qua \`DomSanitizer\` (\`SecurityContext.HTML\`) theo mặc định (angular.dev/guide/security). Chỉ cần xác minh biểu thức hoặc pipe được bind không gọi \`bypassSecurityTrustHtml()\` với dữ liệu chưa được làm sạch.`
+                      : `Gán trực tiếp biểu thức động vào \`[${attribute.name}]\` mà không qua sanitizer/pipe an toàn có thể dẫn đến lỗ hổng XSS.`,
+                    suggestion: isPlainInnerHtml
+                      ? 'Ưu tiên dùng interpolation `{{ ... }}` nếu chỉ hiển thị văn bản thuần. Nếu cần render HTML, đảm bảo biểu thức/pipe không gọi `bypassSecurityTrustHtml()` mà chưa sanitize bằng `DOMPurify.sanitize(...)`.'
+                      : 'Tránh dùng `[outerHTML]`/`[srcdoc]` hoặc `bypassSecurityTrust*` với dữ liệu động; hãy làm sạch HTML bằng `DOMPurify.sanitize(...)` hoặc dùng template binding an toàn.',
                     codeSnippet: snippetAt(contentLines, line),
                     decision: 'pending',
                     verified: true,
@@ -1589,10 +3936,35 @@ export function runAngularAstRules(
           override visitLetDeclaration(decl: TmplAstLetDeclaration): void {
             const fallbackLine = decl.sourceSpan.start.line + 1 + baseLineOffset;
             inspectBindingAst(decl.value, fallbackLine);
+            // Track `@let mySig = count` or `@let mySig = store.count` signal aliases inside template
+            const valAst = unwrapAst(decl.value);
+            if (valAst instanceof PropertyRead || valAst instanceof SafePropertyRead) {
+              if (
+                ((valAst.receiver instanceof ImplicitReceiver ||
+                  valAst.receiver instanceof ThisReceiver) &&
+                  effectiveSignalNames.has(valAst.name)) ||
+                (valAst.receiver instanceof PropertyRead &&
+                  STORE_LIKE_RECEIVER_RE.test(valAst.receiver.name))
+              ) {
+                effectiveSignalNames.add(decl.name);
+              }
+            }
             super.visitLetDeclaration(decl);
           }
 
           override visitDeferredBlock(deferred: TmplAstDeferredBlock): void {
+            // Catch method calls inside `@defer (when shouldHydrate())`, `prefetch when ...`, `hydrate when ...`
+            const whenTriggers = [
+              deferred.triggers.when,
+              deferred.prefetchTriggers.when,
+              deferred.hydrateTriggers?.when,
+            ];
+            for (const trigger of whenTriggers) {
+              if (trigger) {
+                const fallbackLine = trigger.sourceSpan.start.line + 1 + baseLineOffset;
+                inspectBindingAst(trigger.value, fallbackLine);
+              }
+            }
             super.visitDeferredBlock(deferred);
           }
 
@@ -1602,7 +3974,11 @@ export function runAngularAstRules(
             inspectBindingAst(block.expression, blockStartLine);
 
             if (forTrackRule) {
-              const trackSource = (block.trackBy.source ?? '').trim();
+              let trackSource = (block.trackBy.source ?? '').trim();
+              // Strip outer parentheses so `track ($index)` is caught identically to `track $index`
+              while (trackSource.startsWith('(') && trackSource.endsWith(')')) {
+                trackSource = trackSource.slice(1, -1).trim();
+              }
               const trackLine =
                 typeof block.trackBy.sourceSpan?.start === 'number'
                   ? toFileLine(block.trackBy.sourceSpan.start)
@@ -1619,7 +3995,7 @@ export function runAngularAstRules(
               if (
                 trackSource === '$index' &&
                 touchedLine !== null &&
-                !isPrimitiveLiteralArray(block.expression)
+                !isPrimitiveLiteralArray(block.expression, primitiveArrayNames)
               ) {
                 pushFinding(
                   {
@@ -1660,40 +4036,55 @@ export function runAngularAstRules(
             }
 
             if (forTrackRule) {
-              const hasNgFor = template.templateAttrs.some(
-                (attr) => attr.name === 'ngFor' || attr.name === 'ngForOf',
-              );
-              if (hasNgFor) {
-                const hasTrackBy = template.templateAttrs.some(
-                  (attr) => attr.name === 'ngForTrackBy',
-                );
-                const line = template.sourceSpan.start.line + 1 + baseLineOffset;
-                if (!hasTrackBy && addedLines.has(line)) {
-                  pushFinding(
-                    {
-                      id: `ast-ngfor-track-${runId}-${normPath}-${line}`,
-                      runId,
-                      unitId,
-                      filePath: normPath,
-                      line,
-                      side: 'RIGHT',
-                      category: forTrackRule.category,
-                      severity: forTrackRule.severity,
-                      source: 'ast-100',
-                      ruleId: forTrackRule.id,
-                      ruleName: forTrackRule.name,
-                      title: 'Directive `*ngFor` thiếu hàm `trackBy`',
-                      message:
-                        'Sử dụng `*ngFor` không có `trackBy` khiến Angular hủy và tạo lại toàn bộ DOM node mỗi khi mảng dữ liệu cập nhật.',
-                      suggestion:
-                        'Chuyển sang `@for (item of items; track item.id)` hoặc thêm `trackBy: trackById` vào `*ngFor`.',
-                      codeSnippet: snippetAt(contentLines, line),
-                      decision: 'pending',
-                      verified: true,
-                      confidence: 1.0,
-                    },
-                    forTrackRule,
-                  );
+              // Support BOTH shorthand `*ngFor="let x of list"` (`templateAttrs`)
+              // AND explicit `<ng-template ngFor let-x [ngForOf]="list">` (`attributes` / `inputs`)
+              const ngForAttr =
+                template.templateAttrs.find(
+                  (attr) => attr.name === 'ngFor' || attr.name === 'ngForOf',
+                ) ??
+                template.inputs.find((inp) => inp.name === 'ngForOf') ??
+                template.attributes.find((attr) => attr.name === 'ngFor');
+
+              if (ngForAttr) {
+                const hasTrackBy =
+                  template.templateAttrs.some((attr) => attr.name === 'ngForTrackBy') ||
+                  template.inputs.some((inp) => inp.name === 'ngForTrackBy');
+
+                if (!hasTrackBy) {
+                  const attrStartLine = ngForAttr.sourceSpan.start.line + 1 + baseLineOffset;
+                  const attrEndLine = ngForAttr.sourceSpan.end.line + 1 + baseLineOffset;
+                  const tplStartLine = template.sourceSpan.start.line + 1 + baseLineOffset;
+                  const touchedLine =
+                    rangeHasAddedLine(attrStartLine, attrEndLine) ??
+                    (addedLines.has(tplStartLine) ? tplStartLine : null);
+
+                  if (touchedLine !== null) {
+                    pushFinding(
+                      {
+                        id: `ast-ngfor-track-${runId}-${normPath}-${touchedLine}`,
+                        runId,
+                        unitId,
+                        filePath: normPath,
+                        line: touchedLine,
+                        side: 'RIGHT',
+                        category: forTrackRule.category,
+                        severity: forTrackRule.severity,
+                        source: 'ast-100',
+                        ruleId: forTrackRule.id,
+                        ruleName: forTrackRule.name,
+                        title: 'Directive `*ngFor` thiếu hàm `trackBy`',
+                        message:
+                          'Sử dụng `*ngFor` không có `trackBy` khiến Angular hủy và tạo lại toàn bộ DOM node mỗi khi mảng dữ liệu cập nhật.',
+                        suggestion:
+                          'Chuyển sang `@for (item of items; track item.id)` hoặc thêm `trackBy: trackById` vào `*ngFor`.',
+                        codeSnippet: snippetAt(contentLines, touchedLine),
+                        decision: 'pending',
+                        verified: true,
+                        confidence: 1.0,
+                      },
+                      forTrackRule,
+                    );
+                  }
                 }
               }
             }
@@ -1768,7 +4159,7 @@ export function runAngularAstRules(
               },
               forTrackRule,
             );
-          } else if (/@for\s*\([^)]*;\s*track\s+\$index\s*\)/.test(text)) {
+          } else if (/@for\s*\([^)]*;\s*track\s*\(?\s*\$index\s*\)?\s*\)/.test(text)) {
             pushFinding(
               {
                 id: `ast-for-track-${runId}-${normPath}-${ln}`,
@@ -1798,11 +4189,22 @@ export function runAngularAstRules(
         if (tplMethodRule) {
           // Strip quoted string literals inside `{{ ... }}` to avoid matching `{{ 'Call (1)' }}`
           const strippedText = text.replace(/(['"])(?:\\.|(?!\1).)*\1/g, '""');
-          const interpMatches = strippedText.matchAll(/\{\{[^}]*\b([a-zA-Z_]\w*)\s*\(([^)]*)\)[^}]*\}\}/g);
+          const interpMatches = strippedText.matchAll(
+            /\{\{[^}]*(\.?)\b([a-zA-Z_$]\w*)\s*\(([^)]*)\)[^}]*\}\}/g,
+          );
           for (const m of interpMatches) {
-            const fnName = m[1];
-            const args = (m[2] ?? '').trim();
+            const isReceiverCall = m[1] === '.';
+            const fnName = m[2];
+            const args = (m[3] ?? '').trim();
             if (fnName === '$any' || (!args && signalNames.has(fnName))) continue;
+            // Match TemplateCallFinder: zero-arg receiver signal reads (e.g. `store.count()`, `res.value()`) are not flagged
+            if (
+              isReceiverCall &&
+              !args &&
+              (!EXPENSIVE_RECEIVER_METHODS.has(fnName) || NON_ZERO_ARG_ARRAY_METHODS.has(fnName))
+            ) {
+              continue;
+            }
             pushFinding(
               {
                 id: `ast-tpl-call-${runId}-${normPath}-${ln}-${fnName}`,
@@ -1838,12 +4240,14 @@ export function runAngularAstRules(
     const unitId = unitByFile.get(file.path) ?? file.path;
     const addedLines = getAddedLines(file);
     // Track new-side lines that immediately border deleted lines (to detect removing OnPush or takeUntilDestroyed)
+    const hunkNewLines = new Set<number>();
     const deletedAnchorNewLines = new Set<number>();
     for (const h of file.hunks) {
       let lastNewLn = Math.max(1, h.newStart);
       for (const l of h.lines) {
         if (l.newLineNumber !== null) {
           lastNewLn = l.newLineNumber;
+          hunkNewLines.add(l.newLineNumber);
         } else if (l.type === 'del') {
           deletedAnchorNewLines.add(lastNewLn);
           deletedAnchorNewLines.add(lastNewLn + 1);
@@ -1884,11 +4288,15 @@ export function runAngularAstRules(
           !matchesAnyPathPattern(normPath, scatteredRule.allowedPaths);
         violated = hitsDisallowed || outsideAllowed;
       } else {
-        // Check `components/` BEFORE allowing `constants?/` so `components/.../constants/` is NOT exempted (S1-C4-25)
-        const insideComponents = /(^|\/)components\//i.test(dir);
+        // Check `components` segment (including when `dir` ends with `/components`) BEFORE allowing `constants?/` (S1-C4-25 / K1-P2-101)
+        const baseName = path.posix.basename(normPath);
+        const insideComponents = /(^|\/)components(\/|$)/i.test(dir);
+        const isTopLevelSharedConstFile =
+          /(^|\/)(shared|core|common)$/i.test(dir) && /^constants?\.ts$/i.test(baseName);
         const inSharedConst =
           !insideComponents &&
-          (/(^|\/)(shared|core|common)\/constants?(\/|$)/i.test(dir) ||
+          (isTopLevelSharedConstFile ||
+            /(^|\/)(shared|core|common)\/constants?(\/|$)/i.test(dir) ||
             /(^|\/)constants?(\/|$)/i.test(dir) ||
             allowedConstDirs.some((d) => dir === d || dir.startsWith(`${d}/`)));
         violated = !inSharedConst;
@@ -1937,12 +4345,14 @@ export function runAngularAstRules(
         Boolean(modelPlacementRule.allowedPaths?.length) ||
         Boolean(modelPlacementRule.disallowedPaths?.length);
 
+      const modelDir = path.posix.dirname(normPath);
+      const alreadyInModelsOrTypes = /(^|\/)(models|types|interfaces|dtos)(\/|$)/i.test(modelDir);
       const pathViolated = hasCustomPathOverride
         ? (Boolean(modelPlacementRule.disallowedPaths?.length) &&
             matchesAnyPathPattern(normPath, modelPlacementRule.disallowedPaths)) ||
           (Boolean(modelPlacementRule.allowedPaths?.length) &&
             !matchesAnyPathPattern(normPath, modelPlacementRule.allowedPaths))
-        : /(^|\/)(components|pages)\//i.test(normPath);
+        : !alreadyInModelsOrTypes && /(^|\/)(components|pages)\//i.test(normPath);
 
       if (pathViolated) {
         let shouldFlag = file.status === 'added' || file.status === 'renamed';
@@ -1953,7 +4363,8 @@ export function runAngularAstRules(
             if (
               (ts.isInterfaceDeclaration(stmt) ||
                 ts.isTypeAliasDeclaration(stmt) ||
-                ts.isEnumDeclaration(stmt)) &&
+                ts.isEnumDeclaration(stmt) ||
+                ts.isClassDeclaration(stmt)) &&
               ts.canHaveModifiers(stmt) &&
               ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
             ) {
@@ -2004,6 +4415,8 @@ export function runAngularAstRules(
     if (normPath.endsWith('.ts') && content) {
       const sf = getOrParseSourceFile(normPath, content, sourceFileCache);
       const componentAliases = getComponentDecoratorAliases(sf);
+      const directiveAliases = getDirectiveDecoratorAliases(sf);
+      const httpImportInfo = collectAngularHttpImports(sf);
 
       const crossFeatRule = ruleApplies('struct-cross-feature-import', normPath);
       const subscribeLeakRule = ruleApplies('ng-rxjs-subscribe-leak', normPath);
@@ -2016,9 +4429,34 @@ export function runAngularAstRules(
 
       const currentFeature = extractFeatureName(normPath);
 
-      const checkCrossFeatureSpecifier = (spec: string, line: number): void => {
+      const checkCrossFeatureSpecifier = (
+        spec: string,
+        startLine: number,
+        endLine: number = startLine,
+        specLine: number = startLine,
+      ): void => {
         if (!crossFeatRule || !currentFeature) return;
-        if (file.status !== 'added' && !addedLines.has(line)) return;
+        // Skip shared/core/common alias imports (e.g. `@shared/features/flags/...`)
+        if (/^@(?:shared|core|common)\//i.test(spec)) return;
+
+        let anchorLine = startLine;
+        if (file.status !== 'added') {
+          let touchedLine: number | null = null;
+          if (addedLines.has(specLine)) {
+            touchedLine = specLine;
+          } else if (addedLines.has(startLine)) {
+            touchedLine = startLine;
+          } else {
+            for (let ln = startLine; ln <= endLine; ln++) {
+              if (addedLines.has(ln)) {
+                touchedLine = ln;
+                break;
+              }
+            }
+          }
+          if (touchedLine === null) return;
+          anchorLine = touchedLine;
+        }
 
         let targetResolved: string | null = null;
         if (spec.startsWith('.')) {
@@ -2037,11 +4475,11 @@ export function runAngularAstRules(
             if (!isPublicBarrel) {
               pushFinding(
                 {
-                  id: `ast-cross-feat-${runId}-${normPath}-${line}`,
+                  id: `ast-cross-feat-${runId}-${normPath}-${anchorLine}`,
                   runId,
                   unitId,
                   filePath: normPath,
-                  line,
+                  line: anchorLine,
                   side: 'RIGHT',
                   category: crossFeatRule.category,
                   severity: crossFeatRule.severity,
@@ -2051,7 +4489,7 @@ export function runAngularAstRules(
                   title: `Import chéo nội bộ từ feature \`${targetFeature}\` vào \`${currentFeature}\``,
                   message: `Feature \`${currentFeature}\` đang import trực tiếp file nội bộ \`${spec}\` thuộc feature \`${targetFeature}\`. Điều này gây coupling chặt giữa các feature module.`,
                   suggestion: `Chuyển symbol dùng chung sang \`shared/\` hoặc export qua public API \`features/${targetFeature}/index.ts\`.`,
-                  codeSnippet: snippetAt(contentLines, line),
+                  codeSnippet: snippetAt(contentLines, anchorLine),
                   decision: 'pending',
                   verified: true,
                   confidence: 1.0,
@@ -2063,17 +4501,23 @@ export function runAngularAstRules(
         }
       };
 
-      // 3. struct-cross-feature-import (ImportDeclaration & ExportDeclaration)
+      // 3. struct-cross-feature-import (ImportDeclaration & ExportDeclaration — supports multi-line imports on modified files)
       if (crossFeatRule && currentFeature) {
         for (const stmt of sf.statements) {
           if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            checkCrossFeatureSpecifier(stmt.moduleSpecifier.text, lineOfNode(sf, stmt));
+            const stmtStart = lineOfNode(sf, stmt);
+            const stmtEnd = sf.getLineAndCharacterOfPosition(stmt.getEnd()).line + 1;
+            const specLn = lineOfNode(sf, stmt.moduleSpecifier);
+            checkCrossFeatureSpecifier(stmt.moduleSpecifier.text, stmtStart, stmtEnd, specLn);
           } else if (
             ts.isExportDeclaration(stmt) &&
             stmt.moduleSpecifier &&
             ts.isStringLiteral(stmt.moduleSpecifier)
           ) {
-            checkCrossFeatureSpecifier(stmt.moduleSpecifier.text, lineOfNode(sf, stmt));
+            const stmtStart = lineOfNode(sf, stmt);
+            const stmtEnd = sf.getLineAndCharacterOfPosition(stmt.getEnd()).line + 1;
+            const specLn = lineOfNode(sf, stmt.moduleSpecifier);
+            checkCrossFeatureSpecifier(stmt.moduleSpecifier.text, stmtStart, stmtEnd, specLn);
           }
         }
       }
@@ -2081,11 +4525,39 @@ export function runAngularAstRules(
       // Walk full TS AST for remaining TS rules
       const subscribeStack: ts.CallExpression[] = [];
       const anyFindingsByLine = new Map<number, Finding>();
+      const tsXssReportedLines = new Set<number>();
       const inlineTemplates: Array<{ template: string; baseLineOffset: number }> = [];
 
-      const visitTs = (node: ts.Node): void => {
-        let pushedSubscribe = false;
+      const emitDirectHttpFinding = (line: number, detailMsg: string): void => {
+        if (!directHttpRule) return;
+        if (file.status !== 'added' && !addedLines.has(line)) return;
+        pushFinding(
+          {
+            id: `ast-comp-http-${runId}-${normPath}-${line}`,
+            runId,
+            unitId,
+            filePath: normPath,
+            line,
+            side: 'RIGHT',
+            category: directHttpRule.category,
+            severity: directHttpRule.severity,
+            source: 'ast-100',
+            ruleId: directHttpRule.id,
+            ruleName: directHttpRule.name,
+            title: 'Component inject trực tiếp HttpClient',
+            message: detailMsg,
+            suggestion:
+              'Tạo hoặc tái sử dụng một `@Injectable()` Service để gọi API, sau đó inject Service đó vào Component.',
+            codeSnippet: snippetAt(contentLines, line),
+            decision: 'pending',
+            verified: true,
+            confidence: 1.0,
+          },
+          directHttpRule,
+        );
+      };
 
+      const visitTs = (node: ts.Node): void => {
         // Dynamic import('...') cross-feature check (S1-C4-24)
         if (
           crossFeatRule &&
@@ -2095,7 +4567,14 @@ export function runAngularAstRules(
           node.arguments[0] &&
           ts.isStringLiteral(node.arguments[0])
         ) {
-          checkCrossFeatureSpecifier(node.arguments[0].text, lineOfNode(sf, node));
+          const callStart = lineOfNode(sf, node);
+          const callEnd = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+          checkCrossFeatureSpecifier(
+            node.arguments[0].text,
+            callStart,
+            callEnd,
+            lineOfNode(sf, node.arguments[0]),
+          );
         }
 
         // @Component checks: ng-missing-onpush, ng-component-direct-http, inline template
@@ -2133,21 +4612,61 @@ export function runAngularAstRules(
                       p.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'changeDetection') ||
                     (ts.isShorthandPropertyAssignment(p) && p.name.text === 'changeDetection'),
                 );
-                const hasOnPush =
-                  cdProp !== undefined &&
-                  (ts.isShorthandPropertyAssignment(cdProp) ||
-                    (ts.isPropertyAssignment(cdProp) && isOnPushExpression(cdProp.initializer)));
+
+                let hasOnPush = false;
+                if (cdProp) {
+                  if (ts.isPropertyAssignment(cdProp)) {
+                    hasOnPush = isOnPushExpression(cdProp.initializer);
+                  } else if (ts.isShorthandPropertyAssignment(cdProp)) {
+                    const localInit = resolveFileLocalVarInitializer(sf, 'changeDetection');
+                    hasOnPush = localInit ? isOnPushExpression(localInit) : true;
+                  }
+                } else {
+                  // Check spread metadata `@Component({ ...BASE_META })` if local object declares `OnPush`
+                  for (const prop of arg.properties) {
+                    if (ts.isSpreadAssignment(prop) && ts.isIdentifier(prop.expression)) {
+                      const spreadInit = resolveFileLocalVarInitializer(sf, prop.expression.text);
+                      if (spreadInit) {
+                        const unwrappedSpread = unwrapTsExpression(spreadInit);
+                        if (ts.isObjectLiteralExpression(unwrappedSpread)) {
+                          const spreadCd = unwrappedSpread.properties.find(
+                            (sp) =>
+                              ts.isPropertyAssignment(sp) &&
+                              sp.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'changeDetection' &&
+                              isOnPushExpression(sp.initializer),
+                          );
+                          if (spreadCd) {
+                            hasOnPush = true;
+                            break;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
 
                 if (!hasOnPush && isRangeTouchedByAddOrDel(decLine, decEndLine)) {
-                  const githubSuggestion = buildOnPushGithubSuggestion(sf, dec, arg, contentLines);
+                  const githubSuggestion = buildOnPushGithubSuggestion(
+                    sf,
+                    dec,
+                    arg,
+                    contentLines,
+                    cdProp,
+                  );
                   const needsImportNote = !hasChangeDetectionStrategyImport(sf);
+                  const cdPropLine = cdProp ? lineOfNode(sf, cdProp) : decLine;
+                  const reportLine =
+                    cdProp && (file.status === 'added' || addedLines.has(cdPropLine) || hunkNewLines.has(cdPropLine))
+                      ? cdPropLine
+                      : decLine;
+
                   pushFinding(
                     {
-                      id: `ast-onpush-${runId}-${normPath}-${decLine}`,
+                      id: `ast-onpush-${runId}-${normPath}-${reportLine}`,
                       runId,
                       unitId,
                       filePath: normPath,
-                      line: decLine,
+                      line: reportLine,
                       side: 'RIGHT',
                       category: missingOnPushRule.category,
                       severity: missingOnPushRule.severity,
@@ -2158,9 +4677,11 @@ export function runAngularAstRules(
                       message:
                         'Component không khai báo `changeDetection: ChangeDetectionStrategy.OnPush`, khiến Angular kiểm tra lại toàn bộ cây component ở mỗi sự kiện.',
                       suggestion: needsImportNote
-                        ? 'Import `ChangeDetectionStrategy` từ `@angular/core` và thêm `changeDetection: ChangeDetectionStrategy.OnPush` vào `@Component({ ... })`.'
-                        : 'Thêm `changeDetection: ChangeDetectionStrategy.OnPush` vào `@Component({ ... })`.',
-                      codeSnippet: snippetAt(contentLines, decLine),
+                        ? 'Import `ChangeDetectionStrategy` (không dùng `import type`) từ `@angular/core` và cấu hình `changeDetection: ChangeDetectionStrategy.OnPush` trong `@Component({ ... })`.'
+                        : cdProp
+                          ? 'Đổi `changeDetection` thành `ChangeDetectionStrategy.OnPush`.'
+                          : 'Thêm `changeDetection: ChangeDetectionStrategy.OnPush` vào `@Component({ ... })`.',
+                      codeSnippet: snippetAt(contentLines, reportLine),
                       ...(githubSuggestion ? { githubSuggestion } : {}),
                       decision: 'pending',
                       verified: true,
@@ -2173,40 +4694,37 @@ export function runAngularAstRules(
             }
           }
 
-          // Check direct HttpClient in constructor parameters
+          // Check direct HttpClient in constructor parameters (types, aliases, namespaces, unions, `@Inject(HttpClient)`)
           if (directHttpRule) {
             for (const member of node.members) {
               if (ts.isConstructorDeclaration(member)) {
                 for (const p of member.parameters) {
-                  if (p.type?.getText(sf) === 'HttpClient') {
-                    const line = lineOfNode(sf, p);
-                    if (file.status === 'added' || addedLines.has(line)) {
-                      pushFinding(
-                        {
-                          id: `ast-comp-http-${runId}-${normPath}-${line}`,
-                          runId,
-                          unitId,
-                          filePath: normPath,
-                          line,
-                          side: 'RIGHT',
-                          category: directHttpRule.category,
-                          severity: directHttpRule.severity,
-                          source: 'ast-100',
-                          ruleId: directHttpRule.id,
-                          ruleName: directHttpRule.name,
-                          title: 'Component inject trực tiếp HttpClient',
-                          message:
-                            'Component vi phạm phân tầng kiến trúc khi inject trực tiếp `HttpClient` thay vì gọi qua Service hoặc Facade.',
-                          suggestion:
-                            'Tạo hoặc tái sử dụng một `@Injectable()` Service để gọi API, sau đó inject Service đó vào Component.',
-                          codeSnippet: snippetAt(contentLines, line),
-                          decision: 'pending',
-                          verified: true,
-                          confidence: 1.0,
-                        },
-                        directHttpRule,
-                      );
+                  let injectsHttp = isAngularHttpClientTypeNode(p.type, httpImportInfo);
+                  if (!injectsHttp && ts.canHaveDecorators(p)) {
+                    const paramDecs = ts.getDecorators(p) ?? [];
+                    for (const pd of paramDecs) {
+                      if (!ts.isCallExpression(pd.expression)) continue;
+                      const decCallee = unwrapTsExpression(pd.expression.expression);
+                      const isInjectDec =
+                        (ts.isIdentifier(decCallee) && httpImportInfo.injectDecoratorAliases.has(decCallee.text)) ||
+                        (ts.isPropertyAccessExpression(decCallee) &&
+                          ts.isIdentifier(decCallee.expression) &&
+                          httpImportInfo.coreNamespaces.has(decCallee.expression.text) &&
+                          decCallee.name.text === 'Inject');
+                      if (
+                        isInjectDec &&
+                        isAngularHttpClientTokenExpr(pd.expression.arguments[0], httpImportInfo)
+                      ) {
+                        injectsHttp = true;
+                        break;
+                      }
                     }
+                  }
+                  if (injectsHttp) {
+                    emitDirectHttpFinding(
+                      lineOfNode(sf, p),
+                      'Component vi phạm phân tầng kiến trúc khi inject trực tiếp `HttpClient` thay vì gọi qua Service hoặc Facade.',
+                    );
                   }
                 }
               }
@@ -2214,118 +4732,285 @@ export function runAngularAstRules(
           }
         }
 
-        // Direct DOM innerHTML / outerHTML assignment in TypeScript (S1-C4-07)
+        // Direct DOM innerHTML / outerHTML assignment in TypeScript (`=`, `+=`, `el['innerHTML'] =`)
         if (
           tsXssRule &&
           ts.isBinaryExpression(node) &&
-          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-          ts.isPropertyAccessExpression(node.left) &&
-          (node.left.name.text === 'innerHTML' || node.left.name.text === 'outerHTML')
+          (node.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+            node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken)
         ) {
-          const rhs = unwrapTsExpression(node.right);
-          if (!ts.isStringLiteral(rhs) && !ts.isNoSubstitutionTemplateLiteral(rhs)) {
-            const line = lineOfNode(sf, node);
-            if (addedLines.has(line)) {
-              pushFinding(
-                {
-                  id: `ast-xss-dom-${runId}-${normPath}-${line}`,
-                  runId,
-                  unitId,
-                  filePath: normPath,
-                  line,
-                  side: 'RIGHT',
-                  category: tsXssRule.category,
-                  severity: tsXssRule.severity,
-                  source: 'ast-100',
-                  ruleId: tsXssRule.id,
-                  ruleName: tsXssRule.name,
-                  title: `Gán trực tiếp \`.${node.left.name.text} =\` có nguy cơ XSS`,
-                  message: `Gán giá trị động vào \`.${node.left.name.text}\` bỏ qua Angular template sanitizer và có thể gây lỗ hổng XSS.`,
-                  suggestion: 'Dùng `textContent` hoặc template binding an toàn thay vì gán `.innerHTML`/`.outerHTML` trực tiếp.',
-                  codeSnippet: snippetAt(contentLines, line),
-                  decision: 'pending',
-                  verified: true,
-                  confidence: 1.0,
-                },
-                tsXssRule,
-              );
-            }
-          }
-        }
-
-        // CallExpression checks: inject(HttpClient), bypassSecurityTrust*, .subscribe(), console.log()
-        if (ts.isCallExpression(node)) {
-          const calleeText = node.expression.getText(sf);
-
-          // XSS sink: DomSanitizer.bypassSecurityTrustHtml / Script / Style / Url / ResourceUrl (S1-C4-07)
+          let domSinkProp: string | null = null;
           if (
-            tsXssRule &&
-            ts.isPropertyAccessExpression(node.expression) &&
-            /^bypassSecurityTrust(Html|Script|Style|Url|ResourceUrl)$/.test(node.expression.name.text)
+            ts.isPropertyAccessExpression(node.left) &&
+            (node.left.name.text === 'innerHTML' || node.left.name.text === 'outerHTML')
           ) {
-            const line = lineOfNode(sf, node);
-            if (addedLines.has(line)) {
-              const method = node.expression.name.text;
-              pushFinding(
-                {
-                  id: `ast-xss-bypass-${runId}-${normPath}-${line}`,
-                  runId,
-                  unitId,
-                  filePath: normPath,
-                  line,
-                  side: 'RIGHT',
-                  category: tsXssRule.category,
-                  severity: tsXssRule.severity,
-                  source: 'ast-100',
-                  ruleId: tsXssRule.id,
-                  ruleName: tsXssRule.name,
-                  title: `Gọi \`${method}()\` tắt Angular XSS Sanitizer`,
-                  message: `Lời gọi \`${method}()\` vô hiệu hóa hoàn toàn cơ chế bảo vệ XSS tích hợp của Angular. Nếu đầu vào không được làm sạch chặt chẽ (vd DOMPurify), sẽ dẫn đến XSS nghiêm trọng.`,
-                  suggestion: 'Loại bỏ `bypassSecurityTrust*` hoặc chỉ truyền HTML đã được sanitize tường minh qua thư viện được kiểm duyệt.',
-                  codeSnippet: snippetAt(contentLines, line),
-                  decision: 'pending',
-                  verified: true,
-                  confidence: 1.0,
-                },
-                tsXssRule,
-              );
+            domSinkProp = node.left.name.text;
+          } else if (ts.isElementAccessExpression(node.left) && node.left.argumentExpression) {
+            const keyExpr = unwrapTsExpression(node.left.argumentExpression);
+            if (
+              (ts.isStringLiteral(keyExpr) || ts.isNoSubstitutionTemplateLiteral(keyExpr)) &&
+              (keyExpr.text === 'innerHTML' || keyExpr.text === 'outerHTML')
+            ) {
+              domSinkProp = keyExpr.text;
             }
           }
 
-          // ng-component-direct-http via inject(HttpClient)
-          if (
-            directHttpRule &&
-            calleeText === 'inject' &&
-            node.arguments[0]?.getText(sf) === 'HttpClient'
-          ) {
+          if (domSinkProp) {
+            const rhs = unwrapTsExpression(node.right);
+            const scopeNode = findEnclosingFunctionLike(node);
             const enclosingCls = findEnclosingClass(node);
-            if (enclosingCls && hasComponentDecorator(enclosingCls, sf, componentAliases)) {
+            if (!isSanitizedTsValue(rhs, scopeNode, sf, 0, 'html', enclosingCls)) {
               const line = lineOfNode(sf, node);
-              if (file.status === 'added' || addedLines.has(line)) {
+              if (addedLines.has(line)) {
+                tsXssReportedLines.add(line);
+                const opStr = node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken ? '+=' : '=';
                 pushFinding(
                   {
-                    id: `ast-comp-http-${runId}-${normPath}-${line}`,
+                    id: `ast-xss-dom-${runId}-${normPath}-${line}`,
                     runId,
                     unitId,
                     filePath: normPath,
                     line,
                     side: 'RIGHT',
-                    category: directHttpRule.category,
-                    severity: directHttpRule.severity,
+                    category: tsXssRule.category,
+                    severity: tsXssRule.severity,
                     source: 'ast-100',
-                    ruleId: directHttpRule.id,
-                    ruleName: directHttpRule.name,
-                    title: 'Component inject trực tiếp HttpClient',
-                    message:
-                      'Component đang gọi `inject(HttpClient)` trực tiếp, vi phạm phân tầng kiến trúc Angular.',
-                    suggestion:
-                      'Đưa logic gọi HTTP vào Service/Facade riêng và inject Service đó vào Component.',
+                    ruleId: tsXssRule.id,
+                    ruleName: tsXssRule.name,
+                    title: `Gán trực tiếp \`.${domSinkProp} ${opStr}\` có nguy cơ XSS`,
+                    message: `Gán giá trị động vào \`.${domSinkProp}\` bỏ qua Angular template sanitizer và có thể gây lỗ hổng XSS.`,
+                    suggestion: 'Dùng `textContent` hoặc template binding an toàn thay vì gán `.innerHTML`/`.outerHTML` trực tiếp.',
                     codeSnippet: snippetAt(contentLines, line),
                     decision: 'pending',
                     verified: true,
                     confidence: 1.0,
                   },
-                  directHttpRule,
+                  tsXssRule,
+                );
+              }
+            }
+          }
+        }
+
+        // CallExpression checks: inject(HttpClient), bypassSecurityTrust*, DOM XSS sinks, .subscribe(), console.log()
+        if (ts.isCallExpression(node)) {
+          // XSS sinks in TypeScript
+          if (tsXssRule && ts.isPropertyAccessExpression(node.expression)) {
+            const method = node.expression.name.text;
+            const scopeNode = findEnclosingFunctionLike(node);
+            const enclosingCls = findEnclosingClass(node);
+
+            // 1. DomSanitizer.bypassSecurityTrustHtml / Script / Style / Url / ResourceUrl
+            //    Exempt static string/SVG literals and values sanitized for the MATCHING SecurityContext
+            //    (DOMPurify only sanitizes HTML — NEVER Url / Script / Style / ResourceUrl!).
+            if (/^bypassSecurityTrust(Html|Script|Style|Url|ResourceUrl)$/.test(method)) {
+              const firstArg = node.arguments[0];
+              const expectedCtx = bypassMethodToXssContext(method);
+              const isSafeArg = firstArg
+                ? isSanitizedTsValue(firstArg, scopeNode, sf, 0, expectedCtx, enclosingCls)
+                : false;
+              if (!isSafeArg) {
+                const line = lineOfNode(sf, node);
+                if (addedLines.has(line)) {
+                  tsXssReportedLines.add(line);
+                  pushFinding(
+                    {
+                      id: `ast-xss-bypass-${runId}-${normPath}-${line}`,
+                      runId,
+                      unitId,
+                      filePath: normPath,
+                      line,
+                      side: 'RIGHT',
+                      category: tsXssRule.category,
+                      severity: tsXssRule.severity,
+                      source: 'ast-100',
+                      ruleId: tsXssRule.id,
+                      ruleName: tsXssRule.name,
+                      title: `Gọi \`${method}()\` tắt Angular XSS Sanitizer`,
+                      message: `Lời gọi \`${method}()\` vô hiệu hóa hoàn toàn cơ chế bảo vệ XSS tích hợp của Angular. Nếu đầu vào không được làm sạch đúng ngữ cảnh (${expectedCtx.toUpperCase()}), sẽ dẫn đến XSS nghiêm trọng.`,
+                      suggestion:
+                        expectedCtx === 'html'
+                          ? 'Loại bỏ `bypassSecurityTrustHtml` hoặc chỉ truyền HTML đã được sanitize tường minh qua `DOMPurify.sanitize(...)`.'
+                          : `Loại bỏ \`${method}()\` hoặc kiểm duyệt/whitelist chặt chẽ đầu vào đúng ngữ cảnh \`${expectedCtx}\` (lưu ý: \`DOMPurify.sanitize()\` chỉ làm sạch HTML, KHÔNG bảo vệ cho Script/URL).`,
+                      codeSnippet: snippetAt(contentLines, line),
+                      decision: 'pending',
+                      verified: true,
+                      confidence: 1.0,
+                    },
+                    tsXssRule,
+                  );
+                }
+              }
+            }
+
+            // 2. DomSanitizer.sanitize(SecurityContext.NONE, untrusted) — performs ZERO sanitization!
+            if (method === 'sanitize' && node.arguments.length >= 2) {
+              const secCtx = extractAngularSecurityContext(node.arguments[0], sf);
+              const valArg = node.arguments[1];
+              if (secCtx === 'none' && valArg && !isStaticStringTsExpr(valArg)) {
+                const line = lineOfNode(sf, node);
+                if (addedLines.has(line) && !tsXssReportedLines.has(line)) {
+                  tsXssReportedLines.add(line);
+                  pushFinding(
+                    {
+                      id: `ast-xss-secnone-${runId}-${normPath}-${line}`,
+                      runId,
+                      unitId,
+                      filePath: normPath,
+                      line,
+                      side: 'RIGHT',
+                      category: tsXssRule.category,
+                      severity: tsXssRule.severity,
+                      source: 'ast-100',
+                      ruleId: tsXssRule.id,
+                      ruleName: tsXssRule.name,
+                      title: 'Gọi `DomSanitizer.sanitize(SecurityContext.NONE, ...)` không thực hiện sanitize',
+                      message:
+                        'Theo tài liệu chính thức của Angular (`angular.dev/guide/security`), `SecurityContext.NONE` không thực hiện bất kỳ bước làm sạch XSS nào và trả về nguyên chuỗi đầu vào chưa an toàn.',
+                      suggestion:
+                        'Thay `SecurityContext.NONE` bằng ngữ cảnh bảo mật phù hợp (`SecurityContext.HTML`, `URL`, `STYLE`, `RESOURCE_URL`) hoặc sanitize bằng `DOMPurify.sanitize(...)`.',
+                      codeSnippet: snippetAt(contentLines, line),
+                      decision: 'pending',
+                      verified: true,
+                      confidence: 1.0,
+                    },
+                    tsXssRule,
+                  );
+                }
+              }
+            }
+
+            // 3. element.insertAdjacentHTML(position, html)
+            if (method === 'insertAdjacentHTML' && node.arguments.length >= 2) {
+              const htmlArg = node.arguments[1];
+              if (!isSanitizedTsValue(htmlArg, scopeNode, sf, 0, 'html', enclosingCls)) {
+                const line = lineOfNode(sf, node);
+                if (addedLines.has(line)) {
+                  tsXssReportedLines.add(line);
+                  pushFinding(
+                    {
+                      id: `ast-xss-adjacent-${runId}-${normPath}-${line}`,
+                      runId,
+                      unitId,
+                      filePath: normPath,
+                      line,
+                      side: 'RIGHT',
+                      category: tsXssRule.category,
+                      severity: tsXssRule.severity,
+                      source: 'ast-100',
+                      ruleId: tsXssRule.id,
+                      ruleName: tsXssRule.name,
+                      title: 'Gọi `insertAdjacentHTML()` với HTML động có nguy cơ XSS',
+                      message:
+                        'Chèn chuỗi HTML động qua `insertAdjacentHTML()` bỏ qua Angular sanitizer và có thể dẫn đến DOM-based XSS.',
+                      suggestion: 'Dùng `insertAdjacentText()` hoặc sanitize HTML bằng `DOMPurify.sanitize(...)` trước khi chèn.',
+                      codeSnippet: snippetAt(contentLines, line),
+                      decision: 'pending',
+                      verified: true,
+                      confidence: 1.0,
+                    },
+                    tsXssRule,
+                  );
+                }
+              }
+            }
+
+            // 4. renderer.setProperty(el, 'innerHTML' | 'outerHTML', html)
+            if (method === 'setProperty' && node.arguments.length >= 3) {
+              const propArg = unwrapTsExpression(node.arguments[1]);
+              if (
+                (ts.isStringLiteral(propArg) || ts.isNoSubstitutionTemplateLiteral(propArg)) &&
+                (propArg.text === 'innerHTML' || propArg.text === 'outerHTML')
+              ) {
+                const valArg = node.arguments[2];
+                if (!isSanitizedTsValue(valArg, scopeNode, sf, 0, 'html', enclosingCls)) {
+                  const line = lineOfNode(sf, node);
+                  if (addedLines.has(line)) {
+                    tsXssReportedLines.add(line);
+                    pushFinding(
+                      {
+                        id: `ast-xss-renderer-${runId}-${normPath}-${line}`,
+                        runId,
+                        unitId,
+                        filePath: normPath,
+                        line,
+                        side: 'RIGHT',
+                        category: tsXssRule.category,
+                        severity: tsXssRule.severity,
+                        source: 'ast-100',
+                        ruleId: tsXssRule.id,
+                        ruleName: tsXssRule.name,
+                        title: `Gọi \`setProperty(el, '${propArg.text}', ...)\` bỏ qua Angular XSS Sanitizer`,
+                        message: `Gán động \`${propArg.text}\` qua \`Renderer2.setProperty()\` bỏ qua template sanitizer và có thể gây XSS.`,
+                        suggestion: 'Dùng `textContent` hoặc làm sạch HTML bằng `DOMPurify.sanitize(...)` trước khi gán.',
+                        codeSnippet: snippetAt(contentLines, line),
+                        decision: 'pending',
+                        verified: true,
+                        confidence: 1.0,
+                      },
+                      tsXssRule,
+                    );
+                  }
+                }
+              }
+            }
+
+            // 5. document.write(...) / document.writeln(...)
+            if (
+              (method === 'write' || method === 'writeln') &&
+              /(?:^|\.)_?document$/i.test(node.expression.expression.getText(sf).trim()) &&
+              node.arguments.length >= 1
+            ) {
+              const arg0 = node.arguments[0];
+              if (!isSanitizedTsValue(arg0, scopeNode, sf, 0, 'html', enclosingCls)) {
+                const line = lineOfNode(sf, node);
+                if (addedLines.has(line)) {
+                  tsXssReportedLines.add(line);
+                  pushFinding(
+                    {
+                      id: `ast-xss-docwrite-${runId}-${normPath}-${line}`,
+                      runId,
+                      unitId,
+                      filePath: normPath,
+                      line,
+                      side: 'RIGHT',
+                      category: tsXssRule.category,
+                      severity: tsXssRule.severity,
+                      source: 'ast-100',
+                      ruleId: tsXssRule.id,
+                      ruleName: tsXssRule.name,
+                      title: `Gọi \`document.${method}()\` có nguy cơ XSS`,
+                      message: `Lời gọi \`document.${method}()\` với dữ liệu động có nguy cơ XSS nghiêm trọng và làm hỏng luồng render DOM.`,
+                      suggestion: 'Loại bỏ `document.write()` và sử dụng Angular template binding an toàn.',
+                      codeSnippet: snippetAt(contentLines, line),
+                      decision: 'pending',
+                      verified: true,
+                      confidence: 1.0,
+                    },
+                    tsXssRule,
+                  );
+                }
+              }
+            }
+          }
+
+          // ng-component-direct-http via `inject(HttpClient)`, `ngCore.inject(ngHttp.HttpClient)`, `this.injector.get(HttpClient)`
+          if (directHttpRule) {
+            const isDirectInjectCall =
+              isAngularInjectCallExpr(node.expression, httpImportInfo) &&
+              isAngularHttpClientTokenExpr(node.arguments[0], httpImportInfo);
+            const isInjectorGetCall =
+              ts.isPropertyAccessExpression(node.expression) &&
+              node.expression.name.text === 'get' &&
+              /(?:^|\.)_?injector$/i.test(node.expression.expression.getText(sf).trim()) &&
+              isAngularHttpClientTokenExpr(node.arguments[0], httpImportInfo);
+
+            if (isDirectInjectCall || isInjectorGetCall) {
+              const enclosingCls = findEnclosingClass(node);
+              if (enclosingCls && hasComponentDecorator(enclosingCls, sf, componentAliases)) {
+                emitDirectHttpFinding(
+                  lineOfNode(sf, node),
+                  'Component đang inject `HttpClient` trực tiếp, vi phạm phân tầng kiến trúc Angular.',
                 );
               }
             }
@@ -2337,8 +5022,7 @@ export function runAngularAstRules(
             node.expression.name.text === 'subscribe'
           ) {
             const subLine = lineOfNode(sf, node.expression.name);
-            const fullCallStartLine = lineOfNode(sf, node);
-            const fullCallEndLine = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+            const chainStartLine = lineOfNode(sf, node.expression);
 
             // ng-nested-subscribe
             if (nestedSubRule && subscribeStack.length > 0 && addedLines.has(subLine)) {
@@ -2369,90 +5053,178 @@ export function runAngularAstRules(
               );
             }
 
-            // ng-rxjs-subscribe-leak (check touched range across full .pipe().subscribe() chain!)
-            if (subscribeLeakRule && isRangeTouchedByAddOrDel(fullCallStartLine, fullCallEndLine)) {
-              const finiteObs = isKnownFiniteObservable(node, sf);
-              const safePipe = hasSafeUnsubscribePipe(node);
+            // ng-rxjs-subscribe-leak:
+            // 1. Only inspect inside @Component/@Directive (or *.component.ts/*.directive.ts) so Angular 19 suffix-less components are caught without FP on services!
+            // 2. On modified files, only trigger if the `.pipe(...).subscribe` header chain itself (`chainStartLine..subLine`)
+            //    is touched AND anchor strictly inside the diff hunk (never emit a line outside the diff hunk!).
+            if (subscribeLeakRule) {
               const enclosingCls = findEnclosingClass(node);
-              const subTarget = extractSubscriptionTarget(node);
-              const safeNgOnDestroy =
+              const isCompOrDirFile = /\.(component|directive)\.ts$/i.test(normPath);
+              const isCompOrDirClass =
                 enclosingCls !== undefined &&
-                subTarget !== null &&
-                classHasUnsubscribeForTargetInNgOnDestroy(enclosingCls, subTarget, sf);
-              const safeDestroyRef = isCleanedUpByDestroyRefOnDestroy(
-                node,
-                subTarget,
-                enclosingCls,
-                sf,
-              );
+                (hasComponentDecorator(enclosingCls, sf, componentAliases) ||
+                  hasDirectiveDecorator(enclosingCls, sf, directiveAliases));
+              const isInjectableOnly =
+                enclosingCls !== undefined && !isCompOrDirClass && hasInjectableDecorator(enclosingCls);
+              const inComponentOrDirectiveScope =
+                isCompOrDirClass || (isCompOrDirFile && !isInjectableOnly);
 
-              if (!finiteObs && !safePipe && !safeNgOnDestroy && !safeDestroyRef) {
+              if (inComponentOrDirectiveScope) {
+                let leakAnchorLine: number | null = null;
+                if (file.status === 'added') {
+                  leakAnchorLine = subLine;
+                } else if (
+                  addedLines.has(subLine) ||
+                  (deletedAnchorNewLines.has(subLine) && hunkNewLines.has(subLine))
+                ) {
+                  leakAnchorLine = subLine;
+                } else {
+                  for (let ln = chainStartLine; ln <= subLine; ln++) {
+                    if (addedLines.has(ln) || (deletedAnchorNewLines.has(ln) && hunkNewLines.has(ln))) {
+                      leakAnchorLine = ln;
+                      break;
+                    }
+                  }
+                }
+
+                if (leakAnchorLine !== null) {
+                  const finiteObs = isKnownFiniteObservable(node, sf, enclosingCls);
+                  const safePipe = hasSafeUnsubscribePipe(
+                    node,
+                    sf,
+                    enclosingCls,
+                    normPath,
+                    resolveBaseClass,
+                  );
+                  const subTarget = extractSubscriptionTarget(node);
+                  const safeNgOnDestroy =
+                    enclosingCls !== undefined &&
+                    subTarget !== null &&
+                    classHasUnsubscribeForTargetInNgOnDestroy(
+                      enclosingCls,
+                      subTarget,
+                      sf,
+                      normPath,
+                      resolveBaseClass,
+                    );
+                  const safeDestroyRef = isCleanedUpByDestroyRefOnDestroy(
+                    node,
+                    subTarget,
+                    enclosingCls,
+                    sf,
+                  );
+                  const safeEffectCleanup = isCleanedUpByEffectOnCleanup(node, subTarget);
+
+                  if (!finiteObs && !safePipe && !safeNgOnDestroy && !safeDestroyRef && !safeEffectCleanup) {
+                    pushFinding(
+                      {
+                        id: `ast-sub-leak-${runId}-${normPath}-${leakAnchorLine}`,
+                        runId,
+                        unitId,
+                        filePath: normPath,
+                        line: leakAnchorLine,
+                        side: 'RIGHT',
+                        category: subscribeLeakRule.category,
+                        severity: subscribeLeakRule.severity,
+                        source: 'ast-100',
+                        ruleId: subscribeLeakRule.id,
+                        ruleName: subscribeLeakRule.name,
+                        title: 'RxJS .subscribe() không có cơ chế hủy subscription (Memory Leak)',
+                        message:
+                          'Lời gọi `.subscribe()` trong Component/Directive không đi kèm `takeUntilDestroyed()`, `takeUntil()`, `first()`, `take(1)` hoặc hủy subscription trong `ngOnDestroy()`.',
+                        suggestion:
+                          'Bổ sung `.pipe(takeUntilDestroyed(this.destroyRef))` (hoặc `async` pipe / `toSignal()`) trước `.subscribe()`.',
+                        codeSnippet: snippetAt(contentLines, leakAnchorLine),
+                        decision: 'pending',
+                        verified: true,
+                        confidence: 1.0,
+                      },
+                      subscribeLeakRule,
+                    );
+                  }
+                }
+              }
+            }
+
+            // IMPORTANT (K1-P1-09 / K1-P2-09): Visit receiver (`node.expression`) BEFORE pushing
+            // onto `subscribeStack`, and ONLY keep `subscribeStack` active while visiting `node.arguments`!
+            // That prevents false positives on `new Observable(sub => source$.subscribe(sub)).subscribe()`.
+            visitTs(node.expression);
+            if (node.typeArguments) {
+              for (const ta of node.typeArguments) visitTs(ta);
+            }
+            subscribeStack.push(node);
+            for (const arg of node.arguments) {
+              visitTs(arg);
+            }
+            subscribeStack.pop();
+            return;
+          }
+
+          // ts-console-log (`console.log/debug`, `window.console.log/debug`, `globalThis.console.log/debug`, `console['log']`)
+          if (consoleRule) {
+            let consoleMethod: string | null = null;
+            let usesBareConsole = false;
+
+            if (ts.isPropertyAccessExpression(node.expression)) {
+              const mName = node.expression.name.text;
+              if (mName === 'log' || mName === 'debug') {
+                const recvText = node.expression.expression.getText(sf).trim();
+                if (recvText === 'console') {
+                  consoleMethod = mName;
+                  usesBareConsole = true;
+                } else if (recvText === 'window.console' || recvText === 'globalThis.console') {
+                  consoleMethod = mName;
+                }
+              }
+            } else if (
+              ts.isElementAccessExpression(node.expression) &&
+              node.expression.argumentExpression
+            ) {
+              const keyExpr = unwrapTsExpression(node.expression.argumentExpression);
+              if (
+                (ts.isStringLiteral(keyExpr) || ts.isNoSubstitutionTemplateLiteral(keyExpr)) &&
+                (keyExpr.text === 'log' || keyExpr.text === 'debug')
+              ) {
+                const recvText = node.expression.expression.getText(sf).trim();
+                if (recvText === 'console') {
+                  consoleMethod = keyExpr.text;
+                  usesBareConsole = true;
+                } else if (recvText === 'window.console' || recvText === 'globalThis.console') {
+                  consoleMethod = keyExpr.text;
+                }
+              }
+            }
+
+            if (consoleMethod && (!usesBareConsole || !isIdentifierShadowed(node, 'console'))) {
+              const line = lineOfNode(sf, node);
+              if (addedLines.has(line)) {
+                const githubSuggestion = buildDeleteLineGithubSuggestion(sf, node, contentLines, line);
                 pushFinding(
                   {
-                    id: `ast-sub-leak-${runId}-${normPath}-${subLine}`,
+                    id: `ast-console-${runId}-${normPath}-${line}`,
                     runId,
                     unitId,
                     filePath: normPath,
-                    line: subLine,
+                    line,
                     side: 'RIGHT',
-                    category: subscribeLeakRule.category,
-                    severity: subscribeLeakRule.severity,
+                    category: consoleRule.category,
+                    severity: consoleRule.severity,
                     source: 'ast-100',
-                    ruleId: subscribeLeakRule.id,
-                    ruleName: subscribeLeakRule.name,
-                    title: 'RxJS .subscribe() không có cơ chế hủy subscription (Memory Leak)',
-                    message:
-                      'Lời gọi `.subscribe()` trong Component/Directive không đi kèm `takeUntilDestroyed()`, `takeUntil()`, `first()`, `take(1)` hoặc hủy subscription trong `ngOnDestroy()`.',
-                    suggestion:
-                      'Bổ sung `.pipe(takeUntilDestroyed(this.destroyRef))` (hoặc `async` pipe / `toSignal()`) trước `.subscribe()`.',
-                    codeSnippet: snippetAt(contentLines, subLine),
+                    ruleId: consoleRule.id,
+                    ruleName: consoleRule.name,
+                    title: `Còn sót \`console.${consoleMethod}()\` trong code`,
+                    message: 'Câu lệnh debug `console.log` / `console.debug` cần được xóa trước khi merge PR.',
+                    suggestion: 'Xóa dòng debug này hoặc dùng LoggerService của dự án nếu cần ghi log.',
+                    codeSnippet: snippetAt(contentLines, line),
+                    ...(githubSuggestion ? { githubSuggestion } : {}),
                     decision: 'pending',
                     verified: true,
                     confidence: 1.0,
                   },
-                  subscribeLeakRule,
+                  consoleRule,
                 );
               }
-            }
-
-            subscribeStack.push(node);
-            pushedSubscribe = true;
-          }
-
-          // ts-console-log
-          if (
-            consoleRule &&
-            ts.isPropertyAccessExpression(node.expression) &&
-            node.expression.expression.getText(sf) === 'console' &&
-            (node.expression.name.text === 'log' || node.expression.name.text === 'debug')
-          ) {
-            const line = lineOfNode(sf, node);
-            if (addedLines.has(line)) {
-              const githubSuggestion = buildDeleteLineGithubSuggestion(sf, node, contentLines, line);
-              pushFinding(
-                {
-                  id: `ast-console-${runId}-${normPath}-${line}`,
-                  runId,
-                  unitId,
-                  filePath: normPath,
-                  line,
-                  side: 'RIGHT',
-                  category: consoleRule.category,
-                  severity: consoleRule.severity,
-                  source: 'ast-100',
-                  ruleId: consoleRule.id,
-                  ruleName: consoleRule.name,
-                  title: `Còn sót \`console.${node.expression.name.text}()\` trong code`,
-                  message: 'Câu lệnh debug `console.log` / `console.debug` cần được xóa trước khi merge PR.',
-                  suggestion: 'Xóa dòng debug này hoặc dùng LoggerService của dự án nếu cần ghi log.',
-                  codeSnippet: snippetAt(contentLines, line),
-                  ...(githubSuggestion ? { githubSuggestion } : {}),
-                  decision: 'pending',
-                  verified: true,
-                  confidence: 1.0,
-                },
-                consoleRule,
-              );
             }
           }
         }
@@ -2490,24 +5262,57 @@ export function runAngularAstRules(
         }
 
         // ts-explicit-any-or-ignore: AnyKeyword (catches `: any`, `as any`, `<any>`, `any[]`)
-        // Exempt `(...args: any[]) => infer R` inside conditional utility type constraints (S1-C4-28).
+        // Exempt:
+        // 1. Conditional utility type constraints (`T extends (...args: any[]) => infer R`)
+        // 2. TypeScript Mixin constructor types (`abstract new (...args: any[]) => T` / `new (...args: any[]) => T`, required by TS2545)
+        // 3. Generic function/constructor constraints (`<T extends (...args: any[]) => unknown>`)
         if (anyRule && node.kind === ts.SyntaxKind.AnyKeyword) {
-          let inConditionalConstraint = false;
+          let isExemptAny = false;
+          const nodeStart = node.getStart(sf);
+
+          // Check if `any` is inside a rest parameter `...args: any[]`
+          let isRestParamAnyArray = false;
+          if (
+            node.parent &&
+            ts.isArrayTypeNode(node.parent) &&
+            node.parent.parent &&
+            ts.isParameter(node.parent.parent) &&
+            node.parent.parent.dotDotDotToken !== undefined
+          ) {
+            isRestParamAnyArray = true;
+          }
+
           let anc: ts.Node | undefined = node.parent;
           while (anc && !ts.isSourceFile(anc)) {
             if (ts.isConditionalTypeNode(anc)) {
-              const nodeStart = node.getStart(sf);
               if (
                 nodeStart >= anc.extendsType.getStart(sf) &&
                 nodeStart <= anc.extendsType.getEnd()
               ) {
-                inConditionalConstraint = true;
+                isExemptAny = true;
                 break;
               }
             }
+            if (isRestParamAnyArray && ts.isConstructorTypeNode(anc)) {
+              isExemptAny = true;
+              break;
+            }
+            if (
+              ts.isTypeParameterDeclaration(anc) &&
+              anc.constraint &&
+              nodeStart >= anc.constraint.getStart(sf) &&
+              nodeStart <= anc.constraint.getEnd() &&
+              (isRestParamAnyArray ||
+                ts.isFunctionTypeNode(anc.constraint) ||
+                ts.isConstructorTypeNode(anc.constraint))
+            ) {
+              isExemptAny = true;
+              break;
+            }
             anc = anc.parent;
           }
-          if (!inConditionalConstraint) {
+
+          if (!isExemptAny) {
             const line = lineOfNode(sf, node);
             if (addedLines.has(line) && !anyFindingsByLine.has(line)) {
               anyFindingsByLine.set(line, {
@@ -2536,10 +5341,6 @@ export function runAngularAstRules(
         }
 
         ts.forEachChild(node, visitTs);
-
-        if (pushedSubscribe) {
-          subscribeStack.pop();
-        }
       };
 
       visitTs(sf);
@@ -2550,7 +5351,11 @@ export function runAngularAstRules(
         const inlineForRule = ruleEnabledNotExcluded('ng-for-missing-track', normPath);
         const inlineXssRule = ruleEnabledNotExcluded('ng-xss-innerhtml', normPath);
         if (inlineMethodRule || inlineForRule || inlineXssRule) {
-          const inlineSignals = collectSignalNamesFromTs({ path: normPath, content }, sourceFileCache);
+          const inlineMeta = collectComponentTsMeta(
+            { path: normPath, content },
+            sourceFileCache,
+            resolveBaseClass,
+          );
           for (const it of inlineTemplates) {
             inspectAngularTemplate({
               templateContent: it.template,
@@ -2559,7 +5364,9 @@ export function runAngularAstRules(
               contentLines,
               addedLines,
               baseLineOffset: it.baseLineOffset,
-              signalNames: inlineSignals,
+              signalNames: inlineMeta.signalNames,
+              sanitizedMemberNames: inlineMeta.sanitizedMemberNames,
+              primitiveArrayNames: inlineMeta.primitiveArrayNames,
               tplMethodRule: inlineMethodRule,
               forTrackRule: inlineForRule,
               xssRule: inlineXssRule,
@@ -2568,7 +5375,7 @@ export function runAngularAstRules(
         }
       }
 
-      // Check @ts-ignore / @ts-nocheck ONLY inside actual TS comments (never string literals — S1-C4-28)
+      // Check @ts-ignore / @ts-nocheck ONLY as real TS comment directives (proper template literal scanning!)
       if (anyRule) {
         const lines = contentLines ?? [];
         const commentScanner = ts.createScanner(
@@ -2577,6 +5384,7 @@ export function runAngularAstRules(
           ts.LanguageVariant.Standard,
           content,
         );
+        const templateBraceDepths: number[] = [];
         let prevKind: ts.SyntaxKind | null = null;
         let tok = commentScanner.scan();
         while (tok !== ts.SyntaxKind.EndOfFileToken) {
@@ -2586,14 +5394,67 @@ export function runAngularAstRules(
           ) {
             tok = commentScanner.reScanSlashToken();
           }
-          if (
+
+          if (tok === ts.SyntaxKind.TemplateHead) {
+            templateBraceDepths.push(0);
+            prevKind = tok;
+          } else if (tok === ts.SyntaxKind.OpenBraceToken) {
+            if (templateBraceDepths.length > 0) {
+              templateBraceDepths[templateBraceDepths.length - 1]++;
+            }
+            prevKind = tok;
+          } else if (tok === ts.SyntaxKind.CloseBraceToken) {
+            if (templateBraceDepths.length > 0) {
+              const top = templateBraceDepths[templateBraceDepths.length - 1];
+              if (top === 0) {
+                tok = commentScanner.reScanTemplateToken(false);
+                if (tok === ts.SyntaxKind.TemplateTail) {
+                  templateBraceDepths.pop();
+                }
+                prevKind = tok;
+                tok = commentScanner.scan();
+                continue;
+              } else {
+                templateBraceDepths[templateBraceDepths.length - 1] = top - 1;
+              }
+            }
+            prevKind = tok;
+          } else if (
             tok === ts.SyntaxKind.SingleLineCommentTrivia ||
             tok === ts.SyntaxKind.MultiLineCommentTrivia
           ) {
             const cmtText = commentScanner.getTokenText();
-            const match = /@ts-ignore\b|@ts-nocheck\b/.exec(cmtText);
-            if (match) {
-              const absOffset = commentScanner.getTokenPos() + match.index;
+            // Match ONLY actual TypeScript suppression directives (never prose/JSDoc mentioning `@ts-ignore` mid-sentence!):
+            // - Single-line: `// @ts-ignore`, `// @ts-nocheck` (preserve single-line behavior)
+            // - Multi-line: `/* @ts-ignore */`, `/*\n * @ts-ignore */`, `/**\n * note\n * @ts-ignore */`,
+            //   `/* note\n@ts-ignore */`, `/* ... @ts-expect-error */`
+            let matchedDirective: string | null = null;
+            let directiveRelOffset = -1;
+            if (tok === ts.SyntaxKind.SingleLineCommentTrivia) {
+              const m = /^\/\/+\s*(@ts-ignore|@ts-nocheck)\b/.exec(cmtText);
+              if (m) {
+                matchedDirective = m[1];
+                directiveRelOffset = cmtText.indexOf(m[1]);
+              }
+            } else {
+              const inner = cmtText.slice(2, cmtText.endsWith('*/') ? -2 : undefined);
+              let segStart = 0;
+              for (const seg of inner.split('\n')) {
+                const m =
+                  /^[\t ]*\*[\t *]*(@ts-ignore|@ts-nocheck|@ts-expect-error)\b|^[\t ]*(@ts-ignore|@ts-nocheck|@ts-expect-error)\b/.exec(
+                    seg,
+                  );
+                const dir = m?.[1] ?? m?.[2];
+                if (dir) {
+                  matchedDirective = dir;
+                  directiveRelOffset = 2 + segStart + seg.indexOf(dir);
+                  break;
+                }
+                segStart += seg.length + 1;
+              }
+            }
+            if (matchedDirective && directiveRelOffset >= 0) {
+              const absOffset = commentScanner.getTokenPos() + directiveRelOffset;
               const ln = sf.getLineAndCharacterOfPosition(absOffset).line + 1;
               if (addedLines.has(ln) && !anyFindingsByLine.has(ln)) {
                 const text = lines[ln - 1] ?? '';
@@ -2609,10 +5470,13 @@ export function runAngularAstRules(
                   source: 'ast-100',
                   ruleId: anyRule.id,
                   ruleName: anyRule.name,
-                  title: 'Sử dụng `@ts-ignore` / `@ts-nocheck` bỏ qua lỗi biên dịch',
-                  message:
-                    'Chỉ thị `@ts-ignore` che giấu lỗi type thực sự thay vì sửa đúng kiểu dữ liệu.',
-                  suggestion: 'Xóa `@ts-ignore` và sửa lại type annotation cho đúng (hoặc dùng `@ts-expect-error` kèm lý do nếu thực sự bất khả kháng).',
+                  title:
+                    matchedDirective === '@ts-expect-error'
+                      ? 'Sử dụng `@ts-expect-error` trong block comment bỏ qua lỗi biên dịch'
+                      : 'Sử dụng `@ts-ignore` / `@ts-nocheck` bỏ qua lỗi biên dịch',
+                  message: `Chỉ thị \`${matchedDirective}\` che giấu lỗi type thực sự thay vì sửa đúng kiểu dữ liệu.`,
+                  suggestion:
+                    'Xóa chỉ thị bỏ qua lỗi type và sửa lại type annotation cho đúng (hoặc dùng `// @ts-expect-error` trên dòng đơn kèm lý do rõ ràng nếu thực sự bất khả kháng).',
                   codeSnippet: text.trim(),
                   decision: 'pending',
                   verified: true,
@@ -2657,10 +5521,13 @@ export function runAngularAstRules(
         const compBase = /\.component\.html$/i.test(normPath)
           ? normPath.replace(/\.component\.html$/i, '')
           : normPath.replace(/\.html$/i, '');
-        let signalNames = signalNamesCache.get(compBase);
-        if (!signalNames) {
-          let tsInfo = tsByCompBase.get(compBase);
-          // HTML-only PR fix: load sibling .component.ts or Angular 19 .ts directly from disk
+
+        let tsMeta = tsMetaCache.get(normPath);
+        if (!tsMeta) {
+          // 1. Prefer exact `@Component({ templateUrl })` match (handles mismatched basenames like order-editor.component.ts -> order-form.component.html!)
+          let tsInfo = tsByTemplatePath.get(normPath) ?? tsByCompBase.get(compBase);
+
+          // 2. HTML-only PR fix: load sibling .component.ts, Angular 19 .ts, or scan same directory for matching `templateUrl`
           if (!tsInfo && effectiveRepoPath) {
             const candidateRels = /\.component\.html$/i.test(normPath)
               ? [normPath.replace(/\.component\.html$/i, '.component.ts')]
@@ -2678,9 +5545,42 @@ export function runAngularAstRules(
                 // ignore unreadable sibling file
               }
             }
+            // Scan same directory on disk for any `.ts` file declaring `templateUrl` pointing to this HTML file
+            if (!tsInfo) {
+              const htmlDirRel = path.posix.dirname(normPath);
+              const htmlDirAbs = path.join(effectiveRepoPath, htmlDirRel);
+              try {
+                if (fs.existsSync(htmlDirAbs) && fs.statSync(htmlDirAbs).isDirectory()) {
+                  const entries = fs.readdirSync(htmlDirAbs);
+                  for (const entry of entries) {
+                    if (!entry.endsWith('.ts') || /\.(spec|test)\.ts$/i.test(entry)) continue;
+                    const entryRel = htmlDirRel === '.' ? entry : `${htmlDirRel}/${entry}`;
+                    const entryAbs = path.join(htmlDirAbs, entry);
+                    try {
+                      const diskContent = fs.readFileSync(entryAbs, 'utf8');
+                      const tplUrls = extractTemplateUrlsFromTs(diskContent);
+                      if (
+                        tplUrls.some(
+                          (u) => path.posix.normalize(path.posix.join(htmlDirRel, u)) === normPath,
+                        )
+                      ) {
+                        tsInfo = { path: entryRel, content: diskContent };
+                        tsByTemplatePath.set(normPath, tsInfo);
+                        break;
+                      }
+                    } catch {
+                      // ignore unreadable entry
+                    }
+                  }
+                }
+              } catch {
+                // ignore unreadable dir
+              }
+            }
           }
-          signalNames = collectSignalNamesFromTs(tsInfo, sourceFileCache);
-          signalNamesCache.set(compBase, signalNames);
+
+          tsMeta = collectComponentTsMeta(tsInfo, sourceFileCache, resolveBaseClass);
+          tsMetaCache.set(normPath, tsMeta);
         }
 
         inspectAngularTemplate({
@@ -2690,7 +5590,9 @@ export function runAngularAstRules(
           contentLines,
           addedLines,
           baseLineOffset: 0,
-          signalNames,
+          signalNames: tsMeta.signalNames,
+          sanitizedMemberNames: tsMeta.sanitizedMemberNames,
+          primitiveArrayNames: tsMeta.primitiveArrayNames,
           tplMethodRule,
           forTrackRule,
           xssRule,
@@ -2704,28 +5606,42 @@ export function runAngularAstRules(
     const scssHexRule = ruleApplies('scss-hardcoded-hex', normPath);
     if (scssHexRule && content) {
       const baseLower = path.posix.basename(normPath).toLowerCase();
-      const isTokenFile = /(variables|tokens|theme|palette|colors)/i.test(baseLower);
+      const dirLower = path.posix.dirname(normPath).toLowerCase();
+      const isComponentStylesheet = /\.component\.(scss|css|sass)$/i.test(baseLower);
+      const isTokenFile =
+        !isComponentStylesheet &&
+        (/(^|[-_.])(variables|tokens|themes?|palette|colors)([-_.]|$)/i.test(baseLower) ||
+          /(^|\/)(variables|tokens|themes?|palette|design-tokens)(\/|$)/i.test(dirLower));
       if (!isTokenFile) {
         const rawLines = contentLines ?? [];
-        // Strip multi-line /* ... */ and single-line // comments while preserving line numbers (S1-C4-28)
+        // Strip /* ... */ and // comments while preserving quoted strings & `url('https://...')`
         const strippedLines = stripNonTsComments(normPath, content).split('\n');
+        const tokenDefLines = collectScssTokenDefinitionLines(strippedLines);
         const scssHexFindingsByLine = new Map<number, Finding>();
         for (const ln of addedLines) {
           if (scssHexFindingsByLine.has(ln)) continue;
+          if (tokenDefLines.has(ln)) continue;
           const rawLine = rawLines[ln - 1] ?? '';
           const strippedLine = strippedLines[ln - 1] ?? '';
           const trimmed = strippedLine.trim();
           if (!trimmed) continue;
-          // Skip CSS custom property or SCSS variable definition lines
-          if (/^\s*(--|\$)[a-zA-Z0-9_-]+\s*:/.test(strippedLine)) {
-            continue;
+
+          // Ignore hex inside quoted strings (`content: "#ace"`), `var(--token, #fallback)`, and `url(...)`
+          const sanitizedForHex = stripNestedCssVarAndUrl(strippedLine);
+
+          // Match 3, 4 (#rgba), 6, or 8 digit hex NOT followed by hex/ident/hyphen (prevents `#fab-menu`, `#add-item-btn`, `#fee-summary`)
+          const hexRe = /#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?![0-9a-fA-F_-])/g;
+          let matchedHex: string | null = null;
+          let hm: RegExpExecArray | null;
+          while ((hm = hexRe.exec(sanitizedForHex)) !== null) {
+            if (isScssSelectorHexContext(sanitizedForHex, hm.index)) {
+              continue;
+            }
+            matchedHex = hm[0];
+            break;
           }
-          // Ignore hex inside `var(--token, #fallback)` and `url('/sprite.svg#fff')` (S1-C4-28)
-          const sanitizedForHex = strippedLine
-            .replace(/var\s*\([^)]*\)/gi, ' ')
-            .replace(/url\s*\([^)]*\)/gi, ' ');
-          const hexMatch = sanitizedForHex.match(/#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/);
-          if (hexMatch) {
+
+          if (matchedHex) {
             scssHexFindingsByLine.set(ln, {
               id: `ast-scss-hex-${runId}-${normPath}-${ln}`,
               runId,
@@ -2738,8 +5654,8 @@ export function runAngularAstRules(
               source: 'ast-100',
               ruleId: scssHexRule.id,
               ruleName: scssHexRule.name,
-              title: `Hardcode mã màu \`${hexMatch[0]}\` trong SCSS`,
-              message: `Sử dụng mã màu HEX trực tiếp \`${hexMatch[0]}\` làm khó bảo trì theme và phá vỡ sự đồng nhất Design System.`,
+              title: `Hardcode mã màu \`${matchedHex}\` trong SCSS`,
+              message: `Sử dụng mã màu HEX trực tiếp \`${matchedHex}\` làm khó bảo trì theme và phá vỡ sự đồng nhất Design System.`,
               suggestion: 'Thay bằng CSS variable (`var(--color-...)`) hoặc SCSS design token của dự án.',
               codeSnippet: rawLine.trim(),
               decision: 'pending',

@@ -8,6 +8,7 @@ export {
   getHeadCommitSha,
   getChangedFilesBetween,
   fetchGitHubPrComments,
+  fetchGitHubPrCommentsWithStatus,
   isDuplicateGitHubComment,
   formatFindingForGitHubComment,
   publishGitHubReview,

@@ -40,6 +40,7 @@ interface CommandItem {
   group: string;
   label: string;
   hint?: string;
+  searchText?: string;
   snippet?: string;
   lineType?: 'add' | 'del' | 'context';
   icon: React.ReactNode;
@@ -144,15 +145,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const prevOpenRef = useRef(false);
+  const prevInitialModeRef = useRef<CommandPaletteMode>(initialMode);
 
+  // Only reset query on open/close transitions so background `run` updates never wipe typed input
   useEffect(() => {
-    if (open) {
+    const wasOpen = prevOpenRef.current;
+    const prevMode = prevInitialModeRef.current;
+    prevOpenRef.current = open;
+    prevInitialModeRef.current = initialMode;
+
+    if (open && !wasOpen) {
       setMode(run ? initialMode : 'all');
       setQuery('');
       setSelectedIdx(0);
       window.setTimeout(() => inputRef.current?.focus(), 20);
+    } else if (!open && wasOpen) {
+      setQuery('');
+      setSelectedIdx(0);
+    } else if (open) {
+      if (initialMode !== prevMode) {
+        setMode(run ? initialMode : 'all');
+      } else if (!run && mode === 'diff') {
+        setMode('all');
+      }
     }
-  }, [open, initialMode, run]);
+  }, [open, initialMode, run, mode]);
 
   const items = useMemo<CommandItem[]>(() => {
     const q = query.trim().toLowerCase();
@@ -379,7 +397,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         runActions.push({
           id: 'act-live-watch',
           group: 'Hành động nhanh',
-          label: 'Bật / Tắt Live Watch Working Tree',
+          label: 'Bật / Tắt Live Watch (Working Tree & Git Commit)',
           hint: liveWatchActive ? 'Đang bật' : 'Đang tắt',
           icon: (
             <Radio
@@ -528,6 +546,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           group: 'Nhảy tới Nhóm (Unit)',
           label: u.name,
           hint: `${u.featureCluster} · ${RISK_META[u.riskTier].label} · ${u.findingCounts.total} lỗi`,
+          searchText: [u.basePath, ...u.files.map((f) => f.path)].filter(Boolean).join(' '),
           icon: <FileCode2 className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />,
           run: () => onSelectUnit(u.id)
         }));
@@ -549,6 +568,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         (item) =>
           item.label.toLowerCase().includes(q) ||
           (item.hint?.toLowerCase().includes(q) ?? false) ||
+          (item.searchText?.toLowerCase().includes(q) ?? false) ||
           item.group.toLowerCase().includes(q)
       )
       .slice(0, 30);
@@ -597,6 +617,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     const activeBtn = itemRefs.current[selectedIdx];
     activeBtn?.scrollIntoView({ block: 'nearest' });
   }, [selectedIdx, open, items.length]);
+
+  // Global capture-phase Escape listener so Escape ALWAYS closes CommandPalette
+  // even when focus leaves the dialog or another popover listener is mounted.
+  useEffect(() => {
+    if (!open) return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true);
+  }, [open, onClose]);
 
   if (!open) return null;
 

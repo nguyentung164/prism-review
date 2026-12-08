@@ -112,7 +112,8 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
     expect(completedRun.summary.noiseFilesCollapsed).toBeGreaterThanOrEqual(40);
     const reviewableUnitCount = completedRun.units.filter((u) => u.riskTier !== 'noise').length;
     expect(completedRun.summary.logicalUnits).toBe(reviewableUnitCount);
-    expect(completedRun.summary.logicalUnits).toBe(45);
+    // 4 pure blank-line-only dashboard components collapse into noise (format-only), yielding 41 reviewable units
+    expect(completedRun.summary.logicalUnits).toBe(41);
     expect(completedRun.summary.logicalUnits).toBeLessThan(completedRun.summary.totalFiles);
     expect(completedRun.summary.healthScore).toBeGreaterThan(15);
     expect(completedRun.summary.healthScore).toBeLessThan(80);
@@ -1022,7 +1023,7 @@ export class OrderListComponent {
       const mcpConfigRes = await fetch(`${handle.url}/api/mcp/config`);
       expect(mcpConfigRes.status).toBe(200);
       const mcpConfig = (await mcpConfigRes.json()) as McpConfigResponse;
-      expect(mcpConfig.tools).toHaveLength(7);
+      expect(mcpConfig.tools).toHaveLength(9);
       expect(mcpConfig.claudeCodeJson.trim().length).toBeGreaterThan(0);
       expect(mcpConfig.cursorJson.trim().length).toBeGreaterThan(0);
       expect(mcpConfig.codexToml.trim().length).toBeGreaterThan(0);
@@ -1054,7 +1055,7 @@ export class OrderListComponent {
       };
       expect(toolsListResp.jsonrpc).toBe('2.0');
       expect(toolsListResp.id).toBe(2);
-      expect(toolsListResp.result?.tools).toHaveLength(7);
+      expect(toolsListResp.result?.tools).toHaveLength(9);
 
       // 4. Autify Self-Healing — Detect Broken Selectors in e2e/checkout.e2e.spec.ts + Atomic Patch & Safe Undo
       const selfHealRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/self-healing`);

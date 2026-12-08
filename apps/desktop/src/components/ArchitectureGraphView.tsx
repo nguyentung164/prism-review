@@ -2391,9 +2391,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
           pillText = edge.diagnosticCode;
         } else if (edge.label) {
           pillText = truncateText(edge.label, 14);
+        } else if (filterMode === 'blast-radius') {
+          pillText = 'Blast';
         }
       } else if (edge.kind === 'cross-feature' && filterMode === 'cross-feature') {
-        pillText = 'Chéo';
+        pillText = edge.label ? truncateText(edge.label, 14) : 'Chéo';
       }
 
       routedEdges.push({
@@ -2606,9 +2608,14 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         ? !isFocused
         : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
 
+      const matchesActiveEdgeFilter =
+        (filterMode === 'cross-feature' && edge.kind === 'cross-feature') ||
+        (filterMode === 'blast-radius' && edge.kind === 'blast-radius') ||
+        (filterMode === 'circular' && edge.kind === 'circular');
       const alwaysShow =
         edge.kind === 'circular' ||
         isBrokenBlast ||
+        matchesActiveEdgeFilter ||
         Boolean(edge.isApiContractBridge && edge.contractDrift);
       const showOnCleanCanvas =
         isFocused || alwaysShow || (!calmEdges && layout.routedEdges.length <= 12);
@@ -2738,7 +2745,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     }
 
     return pills;
-  }, [layout.routedEdges, layout.nodePosMap, focusedEdgeIds, searchMatchedNodeIds, svgPalette, calmEdges]);
+  }, [layout.routedEdges, layout.nodePosMap, focusedEdgeIds, searchMatchedNodeIds, svgPalette, calmEdges, filterMode]);
 
   const zoomScale = useMemo(() => {
     if (zoomMode === '70') return 0.7;
@@ -3126,10 +3133,22 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     }
   }, [activeMode, effectiveBundle, exportingHtml, run]);
 
+  // Clear stale PNG export error when switching modes or filters
+  useEffect(() => {
+    setPngExportError(null);
+  }, [activeMode, filterMode, seqFilterMode]);
+
   const handleExportPng = useCallback(async () => {
     if (!effectiveBundle || exportingPng) return;
     setExportingPng(true);
     setPngExportError(null);
+    const scheduleClearPngError = () => {
+      if (pngTimerRef.current !== null) window.clearTimeout(pngTimerRef.current);
+      pngTimerRef.current = window.setTimeout(() => {
+        pngTimerRef.current = null;
+        setPngExportError(null);
+      }, 4200);
+    };
     try {
       const isLight = document.documentElement.classList.contains('light');
       const backdropHex = isLight ? '#f8fafc' : '#0c0e14';
@@ -3139,17 +3158,38 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       let svgW: number;
       let svgH: number;
 
-      if (activeMode === 'architecture' && archSvgRef.current) {
+      if (activeMode === 'architecture') {
+        if (visibleNodes.length === 0 || layout.lanes.length === 0 || !archSvgRef.current) {
+          setPngExportError(
+            'Không có node nào hiển thị trên sơ đồ Kiến trúc để xuất PNG (hãy đổi hoặc bỏ bộ lọc).'
+          );
+          scheduleClearPngError();
+          return;
+        }
         const resolved = resolveCssVariablesInSvg(archSvgRef.current);
         svgMarkup = resolved.markup;
         svgW = resolved.width;
         svgH = resolved.height;
-      } else if (activeMode === 'sequence' && seqSvgRef.current) {
+      } else if (activeMode === 'sequence') {
+        if (sequenceData.steps.length === 0 || !seqSvgRef.current) {
+          setPngExportError(
+            'Không có bước Sequence nào hiển thị để xuất PNG (hãy đổi hoặc bỏ bộ lọc).'
+          );
+          scheduleClearPngError();
+          return;
+        }
         const resolved = resolveCssVariablesInSvg(seqSvgRef.current);
         svgMarkup = resolved.markup;
         svgW = resolved.width;
         svgH = resolved.height;
       } else {
+        if (beforeAfterItems.length === 0) {
+          setPngExportError(
+            'Không có mục thay đổi nào hiển thị để xuất PNG (hãy đổi hoặc bỏ bộ lọc).'
+          );
+          scheduleClearPngError();
+          return;
+        }
         const card = buildBeforeAfterShareSvg(effectiveBundle, beforeAfterItems, isLight);
         svgMarkup = card.markup;
         svgW = card.width;
@@ -3236,7 +3276,16 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     } finally {
       setExportingPng(false);
     }
-  }, [activeMode, beforeAfterItems, effectiveBundle, exportingPng, run]);
+  }, [
+    activeMode,
+    beforeAfterItems,
+    effectiveBundle,
+    exportingPng,
+    layout.lanes.length,
+    run,
+    sequenceData.steps.length,
+    visibleNodes.length
+  ]);
 
   const stats = effectiveGraph?.stats as ArchitectureGraphStatsMeta | undefined;
   const circularCount = stats?.circularCycleCount ?? stats?.circularEdgeCount ?? 0;
@@ -3638,6 +3687,26 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
           </button>
         </div>
       </div>
+
+      {pngExportError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-xl bg-amber-500/14 px-3 py-2 text-[11.5px] font-medium text-amber-900 dark:text-amber-200"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
+            <span className="truncate">{pngExportError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPngExportError(null)}
+            aria-label="Đóng thông báo xuất PNG"
+            className="shrink-0 rounded-md p-0.5 hover:bg-amber-500/20"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* ===================================================================== */}
       {/* MODE 1: ARCHITECTURE & BLAST RADIUS (6-SWIMLANE SVG + SEARCH + TRACER) */}
@@ -4054,8 +4123,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         ? !isFocused
                         : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
 
+                      const isFilteredHighlight =
+                        (filterMode === 'cross-feature' && edge.kind === 'cross-feature') ||
+                        (filterMode === 'blast-radius' && edge.kind === 'blast-radius') ||
+                        (filterMode === 'circular' && edge.kind === 'circular');
                       const isIdleCalm =
-                        calmEdges && !focusedEdgeIds && !searchMatchedNodeIds;
+                        calmEdges &&
+                        !focusedEdgeIds &&
+                        !searchMatchedNodeIds &&
+                        !isFilteredHighlight;
 
                       let stroke = 'currentColor';
                       let strokeWidth = 1.45;

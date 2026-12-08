@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -16,12 +16,23 @@ import {
   Sparkles,
   XCircle
 } from 'lucide-react';
-import type { ReviewRun, ScanProgressEvent } from '@prism/shared';
+import type { ReviewProvider, ReviewRun, ScanProgressEvent } from '@prism/shared';
 import { formatCompactTokens, formatUsd, PROVIDER_META } from '../utils/format';
+
+export interface PendingScanMeta {
+  repoName: string;
+  targetLabel: string;
+  provider?: ReviewProvider;
+  isResume?: boolean;
+  baselinePercent?: number;
+  completedBatches?: number;
+  totalBatches?: number;
+}
 
 interface ScanProgressOverlayProps {
   run: ReviewRun | null;
   progress: ScanProgressEvent | null;
+  pendingMeta?: PendingScanMeta | null;
   onCancel: () => void;
   onResume: () => void;
   onViewPartial: () => void;
@@ -105,6 +116,7 @@ function inferStepIndex(
 export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
   run,
   progress,
+  pendingMeta = null,
   onCancel,
   onResume,
   onViewPartial,
@@ -113,11 +125,27 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
 }) => {
   const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [resumeSubmitted, setResumeSubmitted] = useState(false);
+  const wasResumingRef = useRef(false);
+  const maxPercentRef = useRef<{ key: string; value: number }>({ key: '', value: 0 });
+
+  // Never display an older activeRun's repo/PR title or counters while starting a new scan
+  const runMatchesProgress =
+    Boolean(run) &&
+    (!progress || (progress.runId !== 'pending' && run!.id === progress.runId));
+  const activeOverlayRun = runMatchesProgress ? run : null;
 
   useEffect(() => {
     setConfirmingCancel(false);
     setResumeSubmitted(false);
-  }, [run?.id]);
+    wasResumingRef.current = false;
+  }, [activeOverlayRun?.id]);
+
+  useEffect(() => {
+    if (wasResumingRef.current && !resuming) {
+      setResumeSubmitted(false);
+    }
+    wasResumingRef.current = resuming;
+  }, [resuming]);
 
   useEffect(() => {
     if (!confirmingCancel) return;
@@ -133,11 +161,12 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
   );
   const isPaused =
     progress?.stage === 'paused-rate-limit' ||
-    (!hasActiveRunningStage && run?.status === 'paused-rate-limit');
+    (!hasActiveRunningStage && activeOverlayRun?.status === 'paused-rate-limit');
   const isError =
-    progress?.stage === 'error' || (!hasActiveRunningStage && run?.status === 'failed');
+    progress?.stage === 'error' || (!hasActiveRunningStage && activeOverlayRun?.status === 'failed');
   const isCompleted =
-    progress?.stage === 'completed' || (!hasActiveRunningStage && run?.status === 'completed');
+    progress?.stage === 'completed' ||
+    (!hasActiveRunningStage && activeOverlayRun?.status === 'completed');
 
   useEffect(() => {
     if (!isPaused) {
@@ -150,12 +179,28 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
     !isError &&
     !isCompleted &&
     (progress?.stage === 'running-ai-batches' || progress?.stage === 'verifying');
-  const currentIdx = inferStepIndex(progress?.stage, run);
-  const checkpoints = run?.checkpoints ?? [];
+  const isResumeFlow = Boolean(pendingMeta?.isResume || resumeSubmitted || resuming);
+  const inferredStepIdx = inferStepIndex(progress?.stage, activeOverlayRun);
+  const currentIdx =
+    isResumeFlow && !isError && !isCompleted ? Math.max(3, inferredStepIdx) : inferredStepIdx;
+  const checkpoints = activeOverlayRun?.checkpoints ?? [];
   const completedCheckpoints = checkpoints.filter((c) => c.status === 'completed').length;
+  const liveTotalBatches = Math.max(
+    progress?.totalBatches ?? 0,
+    pendingMeta?.totalBatches ?? 0,
+    checkpoints.length
+  );
+  const liveCompletedBatches = Math.min(
+    liveTotalBatches,
+    Math.max(
+      progress?.completedBatches ?? 0,
+      pendingMeta?.completedBatches ?? 0,
+      completedCheckpoints
+    )
+  );
   const fallbackPausedPercent =
-    checkpoints.length > 0
-      ? Math.min(95, Math.round(55 + (completedCheckpoints / checkpoints.length) * 35))
+    liveTotalBatches > 0
+      ? Math.min(95, Math.round(55 + (liveCompletedBatches / liveTotalBatches) * 35))
       : 70;
   const rawPercent = Math.max(
     0,
@@ -166,13 +211,44 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
       )
     )
   );
-  const percent = isCompleted ? 100 : Math.min(99, rawPercent);
 
-  const findingsCount = progress?.findingsSoFar ?? run?.findings.length ?? 0;
-  const totalFiles = run?.summary.totalFiles ?? 0;
-  const noiseCollapsed = run?.summary.noiseFilesCollapsed ?? 0;
-  const liveAiUsage = progress?.aiUsage ?? run?.aiUsage;
+  const trackingKey =
+    activeOverlayRun?.id ??
+    (progress?.runId && progress.runId !== 'pending'
+      ? progress.runId
+      : `pending:${pendingMeta?.repoName ?? ''}:${pendingMeta?.targetLabel ?? ''}:${pendingMeta?.isResume ? 'resume' : 'new'}`);
+  if (maxPercentRef.current.key !== trackingKey) {
+    const seeded = isResumeFlow
+      ? Math.max(
+          pendingMeta?.baselinePercent ?? 0,
+          isPaused ? fallbackPausedPercent : 0,
+          maxPercentRef.current.value
+        )
+      : 0;
+    maxPercentRef.current = { key: trackingKey, value: seeded };
+  }
+  const resumeFloor = isResumeFlow
+    ? Math.max(
+        pendingMeta?.baselinePercent ?? 0,
+        liveTotalBatches > 0 ? fallbackPausedPercent : 0
+      )
+    : 0;
+  const candidatePercent = Math.max(rawPercent, resumeFloor);
+  if (!isError && candidatePercent > maxPercentRef.current.value) {
+    maxPercentRef.current.value = candidatePercent;
+  }
+  const percent = isCompleted
+    ? 100
+    : isError
+      ? Math.min(99, rawPercent)
+      : Math.min(99, Math.max(candidatePercent, maxPercentRef.current.value));
+
+  const findingsCount = progress?.findingsSoFar ?? activeOverlayRun?.findings.length ?? 0;
+  const totalFiles = activeOverlayRun?.summary.totalFiles ?? 0;
+  const noiseCollapsed = activeOverlayRun?.summary.noiseFilesCollapsed ?? 0;
+  const liveAiUsage = progress?.aiUsage ?? activeOverlayRun?.aiUsage;
   const liveAiTokens = (liveAiUsage?.inputTokens ?? 0) + (liveAiUsage?.outputTokens ?? 0);
+  const displayProvider = activeOverlayRun?.provider ?? pendingMeta?.provider;
 
   return (
     <div className="prism-aura relative flex flex-1 items-center justify-center overflow-y-auto p-6">
@@ -206,9 +282,11 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                     : 'Đang phân tích Pull Request'}
               </h2>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                {run
-                  ? `${run.repoName} · ${run.pr.number ? `#${run.pr.number} ` : ''}${run.pr.title}`
-                  : progress?.message || 'Đang khởi tạo pipeline...'}
+                {activeOverlayRun
+                  ? `${activeOverlayRun.repoName} · ${activeOverlayRun.pr.number ? `#${activeOverlayRun.pr.number} ` : ''}${activeOverlayRun.pr.title}`
+                  : pendingMeta
+                    ? `${pendingMeta.repoName} · ${pendingMeta.targetLabel}`
+                    : progress?.message || 'Đang khởi tạo pipeline...'}
               </p>
             </div>
           </div>
@@ -217,9 +295,9 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
             <div className="font-mono text-2xl font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
               {percent}%
             </div>
-            {run && (
+            {displayProvider && (
               <div className="text-[10px] font-medium text-[var(--text-muted)]">
-                {PROVIDER_META[run.provider].shortLabel}
+                {PROVIDER_META[displayProvider].shortLabel}
               </div>
             )}
           </div>
@@ -242,7 +320,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
         {/* Live Status Message */}
         <div className="mt-2.5 flex items-center justify-between gap-2 text-xs">
           <span className="truncate font-medium text-[var(--text-primary)]">
-            {progress?.message || run?.error || 'Đang chuẩn bị dữ liệu...'}
+            {progress?.message || activeOverlayRun?.error || 'Đang chuẩn bị dữ liệu...'}
           </span>
           {progress?.detail && (
             <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)]">
@@ -346,13 +424,19 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                   </div>
                   <div className="text-[11px] text-[var(--text-muted)]">{step.sub}</div>
                 </div>
-                <span className="shrink-0 font-mono text-[10px] font-medium text-[var(--text-muted)]">
+                <span className="shrink-0 font-mono text-[10px] font-medium tabular-nums text-[var(--text-muted)]">
                   {done
-                    ? 'Xong'
+                    ? step.id === 'ai' && liveTotalBatches > 0
+                      ? `${liveCompletedBatches}/${liveTotalBatches} batch`
+                      : 'Xong'
                     : active
-                      ? 'Đang chạy'
+                      ? step.id === 'ai' && liveTotalBatches > 0
+                        ? `${liveCompletedBatches}/${liveTotalBatches} batch`
+                        : 'Đang chạy'
                       : pausedHere
-                        ? 'Tạm dừng'
+                        ? step.id === 'ai' && liveTotalBatches > 0
+                          ? `Tạm dừng (${liveCompletedBatches}/${liveTotalBatches})`
+                          : 'Tạm dừng'
                         : failedHere
                           ? 'Lỗi'
                           : 'Chờ'}
@@ -362,58 +446,74 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
           })}
         </div>
 
-        {/* Batch Checkpoints Grid */}
-        {checkpoints.length > 0 && (
+        {/* Batch Checkpoints Grid / Live Batch Counter */}
+        {(checkpoints.length > 0 || liveTotalBatches > 0) && (
           <div className="mt-4">
             <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)]">
               <span>Tiến độ AI Batch Checkpoints</span>
               <span className="font-mono tabular-nums">
-                {checkpoints.filter((c) => c.status === 'completed').length}/{checkpoints.length} batch
+                {liveCompletedBatches}/{liveTotalBatches} batch
               </span>
             </div>
-            <div className="grid max-h-32 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
-              {checkpoints.map((cp) => (
-                <div
-                  key={cp.batchId}
-                  className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/60 px-2.5 py-1.5 text-[11px]"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-[var(--text-primary)]">
-                      {cp.auditorName}
-                    </div>
-                    <div className="font-mono text-[10px] text-[var(--text-muted)]">
-                      {cp.provider === 'claude-cli' ? 'Claude' : 'Codex'} · {cp.unitIds.length} units
-                      {cp.cached
-                        ? ' · Cache (0 tok)'
-                        : cp.inputTokens || cp.outputTokens
-                          ? ` · ${formatCompactTokens((cp.inputTokens ?? 0) + (cp.outputTokens ?? 0))} · ${formatUsd(cp.costUsd ?? 0)}`
-                          : ''}
-                    </div>
-                  </div>
-                  <span
-                    className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-medium ${
-                      cp.status === 'completed'
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : cp.status === 'running'
-                          ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                          : cp.status === 'paused-rate-limit'
-                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                            : cp.status === 'failed'
-                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                              : 'bg-slate-500/15 text-slate-700 dark:text-slate-300'
-                    }`}
+            {checkpoints.length > 0 ? (
+              <div className="grid max-h-32 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
+                {checkpoints.map((cp) => (
+                  <div
+                    key={cp.batchId}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/60 px-2.5 py-1.5 text-[11px]"
                   >
-                    {cp.status === 'completed'
-                      ? `${cp.findingsCount} lỗi`
-                      : cp.status === 'running'
-                        ? 'chạy...'
-                        : cp.status === 'paused-rate-limit'
-                          ? 'rate limit'
-                          : cp.status}
-                  </span>
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-[var(--text-primary)]">
+                        {cp.auditorName}
+                      </div>
+                      <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                        {cp.provider === 'claude-cli' ? 'Claude' : 'Codex'} · {cp.unitIds.length} units
+                        {cp.cached
+                          ? ' · Cache (0 tok)'
+                          : cp.inputTokens || cp.outputTokens
+                            ? ` · ${formatCompactTokens((cp.inputTokens ?? 0) + (cp.outputTokens ?? 0))} · ${formatUsd(cp.costUsd ?? 0)}`
+                            : ''}
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                        cp.status === 'completed'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : cp.status === 'running'
+                            ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                            : cp.status === 'paused-rate-limit'
+                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                              : cp.status === 'failed'
+                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                : 'bg-slate-500/15 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {cp.status === 'completed'
+                        ? `${cp.findingsCount} lỗi`
+                        : cp.status === 'running'
+                          ? 'chạy...'
+                          : cp.status === 'paused-rate-limit'
+                            ? 'rate limit'
+                            : cp.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-xl bg-[var(--bg-canvas)]/60 px-3 py-2">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-violet-500 to-cyan-400 transition-all duration-300"
+                    style={{
+                      width: `${Math.max(
+                        liveCompletedBatches > 0 ? 6 : 2,
+                        Math.round((liveCompletedBatches / Math.max(1, liveTotalBatches)) * 100)
+                      )}%`
+                    }}
+                  />
                 </div>
-              ))}
-            </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -450,7 +550,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
           ) : isError ? (
             <>
               <span className="text-xs text-rose-700 dark:text-rose-300">
-                {run?.error || progress?.message || 'Đã xảy ra lỗi không mong muốn'}
+                {activeOverlayRun?.error || progress?.message || 'Đã xảy ra lỗi không mong muốn'}
               </span>
               <button
                 type="button"

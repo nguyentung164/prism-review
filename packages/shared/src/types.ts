@@ -574,6 +574,10 @@ export interface ReviewRun {
   changedFilesSincePrevRun?: string[];
   /** Synced existing GitHub PR review comments & threads (anti-duplicate + read replies) */
   githubComments?: GitHubReviewComment[];
+  /** Explicit flag indicating whether GitHub PR thread sync succeeded (prevents false-green "0 thread mở" on fetch failure) */
+  githubCommentsSynced?: boolean;
+  /** Error message when GitHub PR thread sync failed */
+  githubCommentsError?: string;
   /** Real tsc / ngc compiler ground-truth verification summary */
   compilerCheck?: CompilerCheckSummary;
   /** Interactive Blast Radius & Dependency Architecture Graph */
@@ -669,6 +673,8 @@ export interface GitHubPublishResult {
   reviewUrl?: string;
   postedComments: number;
   skippedComments: number;
+  skippedDuplicates?: number;
+  skippedOutOfDiff?: number;
   error?: string;
 }
 
@@ -975,6 +981,12 @@ export interface WorkingTreeWatchEvent {
   fingerprint: string;
   changedFiles: string[];
   workingTree: WorkingTreeStatus;
+  /** Current local HEAD commit SHA (`UNBORN` if repository has no commits yet) */
+  headSha?: string;
+  /** Current checked-out branch name (or `HEAD` when detached) */
+  currentBranch?: string;
+  /** True when HEAD SHA or checked-out branch changed since the previous snapshot */
+  headChanged?: boolean;
   timestamp: string;
   error?: string;
 }
@@ -1529,7 +1541,7 @@ export interface CrossExamVerdict {
   findingId: string;
   status: CrossExamStatus;
   prosecutorProvider: 'claude-cli' | 'codex-cli' | 'ast-100' | 'repo-dna' | 'human';
-  defenseProvider: 'claude-cli' | 'codex-cli';
+  defenseProvider: 'claude-cli' | 'codex-cli' | 'deterministic';
   prosecutorSummary: string;
   defenseArgument: string;
   judgeVerdict: string;
@@ -1553,7 +1565,7 @@ export interface CrossExamReport {
   runId: string;
   generatedAt: string;
   durationMs: number;
-  defenseProvider: 'claude-cli' | 'codex-cli';
+  defenseProvider: 'claude-cli' | 'codex-cli' | 'deterministic';
   mode: 'live-cli' | 'deterministic-fallback';
   summary: {
     totalExamined: number;

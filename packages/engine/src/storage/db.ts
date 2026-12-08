@@ -9,6 +9,7 @@ import type {
   BatchCheckpoint,
   BatchFindingUpdateItem,
   BatchFindingUpdateResponse,
+  CompilerCheckSummary,
   Finding,
   FindingCategory,
   FindingDecision,
@@ -78,6 +79,7 @@ interface PreparedStatements {
   getRunHeader: StatementSync;
   getRunData: StatementSync;
   updateRunSummary: StatementSync;
+  updateRunDataAndSummary: StatementSync;
   listRunsByRepo: StatementSync;
   listRunsAll: StatementSync;
   backfillDecision: StatementSync;
@@ -114,9 +116,44 @@ interface PreparedStatements {
 
 const MAX_CACHED_RUN_META = 16;
 
+function canonicalizeRepoPathBestEffort(rawPath: string): string {
+  try {
+    return fs.realpathSync(rawPath);
+  } catch {
+    if (!path.isAbsolute(rawPath)) {
+      return rawPath;
+    }
+    // Walk up to nearest existing ancestor so macOS symlink prefixes (/tmp -> /private/tmp,
+    // /var -> /private/var) still resolve consistently even if the leaf directory doesn't exist yet.
+    const tail: string[] = [];
+    let cursor = rawPath;
+    while (cursor !== path.dirname(cursor)) {
+      tail.unshift(path.basename(cursor));
+      cursor = path.dirname(cursor);
+      try {
+        const ancestorReal = fs.realpathSync(cursor);
+        return path.join(ancestorReal, ...tail);
+      } catch {
+        // continue walking up
+      }
+    }
+    return rawPath;
+  }
+}
+
 function normalizeRepoPath(repoPath: string): string {
   if (!repoPath) return repoPath;
-  return path.resolve(repoPath);
+  return canonicalizeRepoPathBestEffort(path.resolve(repoPath));
+}
+
+function safeNonNegInt(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
+}
+
+function safeNonNegUsd(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) ? Number(Math.max(0, num).toFixed(6)) : 0;
 }
 
 export function resolveDefaultDbPath(): string {
@@ -175,6 +212,7 @@ function buildRunSummaryProjection(run: ReviewRun): ReviewRun {
     ...(run.previousRunId !== undefined ? { previousRunId: run.previousRunId } : {}),
     ...(run.headCommitSha !== undefined ? { headCommitSha: run.headCommitSha } : {}),
     ...(run.deltaSummary !== undefined ? { deltaSummary: run.deltaSummary } : {}),
+    ...(run.compilerCheck !== undefined ? { compilerCheck: run.compilerCheck } : {}),
     ...(run.aiUsage !== undefined ? { aiUsage: run.aiUsage } : {}),
     ...(run.error !== undefined ? { error: run.error } : {})
   };
@@ -386,6 +424,7 @@ export class PrismDatabase {
         rule_id TEXT,
         source TEXT,
         suppression_id TEXT,
+        is_shadow INTEGER,
         PRIMARY KEY (run_id, finding_id)
       );
 
@@ -406,6 +445,7 @@ export class PrismDatabase {
         repo_path TEXT PRIMARY KEY,
         scanned_at TEXT NOT NULL,
         commit_sha TEXT,
+        base_ref TEXT,
         data_json TEXT NOT NULL
       );
 
@@ -465,6 +505,14 @@ export class PrismDatabase {
       this.db.exec(`ALTER TABLE review_runs ADD COLUMN summary_json TEXT;`);
     }
 
+    // Safe migration for pre-existing DBs created before repo_dna_cache.base_ref column was added
+    const dnaCols = this.db
+      .prepare(`PRAGMA table_info(repo_dna_cache)`)
+      .all() as Array<{ name: string }>;
+    if (!dnaCols.some((c) => c.name === 'base_ref')) {
+      this.db.exec(`ALTER TABLE repo_dna_cache ADD COLUMN base_ref TEXT;`);
+    }
+
     // Safe migration for pre-existing DBs created before rule telemetry columns were added
     const fdCols = this.db
       .prepare(`PRAGMA table_info(finding_decisions)`)
@@ -480,6 +528,9 @@ export class PrismDatabase {
     }
     if (!fdCols.some((c) => c.name === 'suppression_id')) {
       this.db.exec(`ALTER TABLE finding_decisions ADD COLUMN suppression_id TEXT;`);
+    }
+    if (!fdCols.some((c) => c.name === 'is_shadow')) {
+      this.db.exec(`ALTER TABLE finding_decisions ADD COLUMN is_shadow INTEGER;`);
     }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_finding_decisions_repo_rule
@@ -506,16 +557,17 @@ export class PrismDatabase {
       clearDecisionsForRun: this.db.prepare(`DELETE FROM finding_decisions WHERE run_id = ?`),
       upsertDecision: this.db.prepare(`
         INSERT INTO finding_decisions (
-          run_id, finding_id, decision, edited_message, updated_at, repo_path, rule_id, source
+          run_id, finding_id, decision, edited_message, updated_at, repo_path, rule_id, source, is_shadow
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id, finding_id) DO UPDATE SET
           decision = excluded.decision,
           edited_message = excluded.edited_message,
           updated_at = excluded.updated_at,
           repo_path = COALESCE(excluded.repo_path, finding_decisions.repo_path),
           rule_id = COALESCE(excluded.rule_id, finding_decisions.rule_id),
-          source = COALESCE(excluded.source, finding_decisions.source)
+          source = COALESCE(excluded.source, finding_decisions.source),
+          is_shadow = COALESCE(excluded.is_shadow, finding_decisions.is_shadow)
       `),
       updateDecisionSuppressionId: this.db.prepare(`
         UPDATE finding_decisions
@@ -544,11 +596,15 @@ export class PrismDatabase {
       `),
       getRunData: this.db.prepare(`SELECT data_json FROM review_runs WHERE id = ?`),
       updateRunSummary: this.db.prepare(`UPDATE review_runs SET summary_json = ? WHERE id = ?`),
+      updateRunDataAndSummary: this.db.prepare(
+        `UPDATE review_runs SET data_json = ?, summary_json = ? WHERE id = ?`
+      ),
       listRunsByRepo: this.db.prepare(`
         SELECT
           id,
           summary_json,
-          CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json
+          CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json,
+          json_extract(data_json, '$.compilerCheck') AS compiler_check_json
         FROM review_runs
         WHERE repo_path = ?
         ORDER BY started_at DESC
@@ -558,16 +614,17 @@ export class PrismDatabase {
         SELECT
           id,
           summary_json,
-          CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json
+          CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json,
+          json_extract(data_json, '$.compilerCheck') AS compiler_check_json
         FROM review_runs
         ORDER BY started_at DESC
         LIMIT ?
       `),
       backfillDecision: this.db.prepare(`
         INSERT OR IGNORE INTO finding_decisions (
-          run_id, finding_id, decision, edited_message, updated_at, repo_path, rule_id, source
+          run_id, finding_id, decision, edited_message, updated_at, repo_path, rule_id, source, is_shadow
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       getLegacyNullDecisionRunIds: this.db.prepare(`
         SELECT DISTINCT run_id
@@ -629,15 +686,16 @@ export class PrismDatabase {
         ORDER BY batch_id ASC
       `),
       saveRepoDNA: this.db.prepare(`
-        INSERT INTO repo_dna_cache (repo_path, scanned_at, commit_sha, data_json)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO repo_dna_cache (repo_path, scanned_at, commit_sha, base_ref, data_json)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(repo_path) DO UPDATE SET
           scanned_at = excluded.scanned_at,
           commit_sha = excluded.commit_sha,
+          base_ref = excluded.base_ref,
           data_json = excluded.data_json
       `),
       getRepoDNA: this.db.prepare(`
-        SELECT data_json FROM repo_dna_cache WHERE repo_path = ?
+        SELECT commit_sha, base_ref, data_json FROM repo_dna_cache WHERE repo_path = ?
       `),
       getAiUnitCache: this.db.prepare(`
         SELECT cache_key, repo_path, unit_name, provider, model, findings_json, input_tokens, output_tokens, cost_usd, created_at
@@ -689,7 +747,14 @@ export class PrismDatabase {
           MAX(id) AS id,
           run_id,
           CASE
-            WHEN COUNT(*) > 1 THEN 'cache (' || COUNT(*) || ' units)'
+            WHEN COUNT(*) > 1 THEN 'cache (' || COALESCE(SUM(
+              CASE
+                WHEN batch_id LIKE 'cache-summary:%u'
+                  AND CAST(SUBSTR(batch_id, 15, LENGTH(batch_id) - 15) AS INTEGER) > 0
+                THEN CAST(SUBSTR(batch_id, 15, LENGTH(batch_id) - 15) AS INTEGER)
+                ELSE 1
+              END
+            ), COUNT(*)) || ' units)'
             ELSE MAX(batch_id)
           END AS batch_id,
           MAX(repo_name) AS repo_name,
@@ -713,16 +778,25 @@ export class PrismDatabase {
         SELECT
           COALESCE(SUM(input_tokens), 0) AS input_tokens,
           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
           COALESCE(SUM(cost_usd), 0) AS cost_usd,
           COALESCE(SUM(saved_input_tokens), 0) AS saved_tokens,
           COALESCE(SUM(saved_cost_usd), 0) AS saved_cost_usd,
           COUNT(DISTINCT run_id) AS runs_count,
           COALESCE(SUM(CASE WHEN cached = 0 THEN 1 ELSE 0 END), 0) AS batches_count,
-          COALESCE(SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
+          COALESCE(SUM(
+            CASE
+              WHEN cached = 1 AND batch_id LIKE 'cache-summary:%u'
+                AND CAST(SUBSTR(batch_id, 15, LENGTH(batch_id) - 15) AS INTEGER) > 0
+              THEN CAST(SUBSTR(batch_id, 15, LENGTH(batch_id) - 15) AS INTEGER)
+              WHEN cached = 1 THEN 1
+              ELSE 0
+            END
+          ), 0) AS cache_hits,
           COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN cost_usd ELSE 0 END), 0) AS claude_cost_usd,
-          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS claude_tokens,
+          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens + cache_read_tokens ELSE 0 END), 0) AS claude_tokens,
           COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN cost_usd ELSE 0 END), 0) AS codex_cost_usd,
-          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS codex_tokens
+          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN input_tokens + output_tokens + cache_read_tokens ELSE 0 END), 0) AS codex_tokens
         FROM ai_usage_log
         WHERE created_at >= ? AND created_at < ?
       `),
@@ -1007,7 +1081,8 @@ export class PrismDatabase {
             nowIso,
             stripped.repoPath,
             f.ruleId ?? null,
-            f.source ?? null
+            f.source ?? null,
+            f.shadow === true ? 1 : 0
           );
         }
       }
@@ -1138,9 +1213,9 @@ export class PrismDatabase {
       run.checkpoints = Array.from(byBatchId.values());
     }
 
-    if (manualFindings.length > 0 || run.findings.some((f) => f.shadow === true)) {
-      recomputeUnitAndClusterCounts(run);
-    }
+    // Always recompute unit & cluster finding counts from the current active findings
+    // so deleting carried-over/manual findings or toggling shadow findings never leaves stale counts.
+    recomputeUnitAndClusterCounts(run);
 
     const reviewableUnits = countReviewableUnits(run);
     const metrics = computeFindingSummaryMetrics(run.findings, null, reviewableUnits);
@@ -1168,6 +1243,7 @@ export class PrismDatabase {
       id: string;
       summary_json: string | null;
       fallback_data_json: string | null;
+      compiler_check_json: string | null;
     }
 
     let rows: ListRow[];
@@ -1183,7 +1259,15 @@ export class PrismDatabase {
     for (const row of rows) {
       if (row.summary_json) {
         try {
-          runs.push(JSON.parse(row.summary_json) as ReviewRun);
+          const parsed = JSON.parse(row.summary_json) as ReviewRun;
+          if (parsed.compilerCheck === undefined && row.compiler_check_json) {
+            try {
+              parsed.compilerCheck = JSON.parse(row.compiler_check_json) as CompilerCheckSummary;
+            } catch {
+              // ignore malformed compilerCheck
+            }
+          }
+          runs.push(parsed);
           continue;
         } catch {
           // Fall through to fallback if summary_json was corrupted
@@ -1215,7 +1299,8 @@ export class PrismDatabase {
                 nowIso,
                 normalizeRepoPath(full.repoPath),
                 f.ruleId ?? null,
-                f.source ?? null
+                f.source ?? null,
+                f.shadow === true ? 1 : 0
               );
             }
           }
@@ -1226,36 +1311,73 @@ export class PrismDatabase {
       }
     }
 
-    // Overlay live decision counts from finding_decisions + manual_findings in aggregate queries
+    // Overlay live decision counts from finding_decisions, strictly excluding shadow findings
+    // so listRuns() matches getRun() 100%.
     if (runs.length > 0) {
       const runIds = runs.map((r) => r.id);
       const placeholders = runIds.map(() => '?').join(', ');
 
       const aggStmt = this.db.prepare(`
-        SELECT run_id, decision, COUNT(*) AS cnt
+        SELECT run_id, finding_id, decision, is_shadow
         FROM finding_decisions
         WHERE run_id IN (${placeholders})
-        GROUP BY run_id, decision
       `);
-      const aggRows = aggStmt.all(...runIds) as Array<{
+      const decRows = aggStmt.all(...runIds) as Array<{
         run_id: string;
+        finding_id: string;
         decision: string;
-        cnt: number;
+        is_shadow: number | null;
       }>;
 
+      const shadowIdsByRun = new Map<string, Set<string>>();
+      const getShadowIdsForRun = (runId: string): Set<string> => {
+        const cachedSet = shadowIdsByRun.get(runId);
+        if (cachedSet) return cachedSet;
+        const set = new Set<string>();
+        const meta = this.runMetaCache.get(runId);
+        if (meta) {
+          for (const f of meta.findings) {
+            if (f.shadow === true) set.add(f.id);
+          }
+        } else {
+          const dataRow = this.stmts.getRunData.get(runId) as { data_json: string } | undefined;
+          if (dataRow) {
+            try {
+              const full = JSON.parse(dataRow.data_json) as ReviewRun;
+              for (const f of full.findings ?? []) {
+                if (f.shadow === true) set.add(f.id);
+              }
+            } catch {
+              // ignore corrupted data_json
+            }
+          }
+        }
+        shadowIdsByRun.set(runId, set);
+        return set;
+      };
+
       const byRun = new Map<string, Partial<Record<FindingDecision, number>>>();
-      for (const ar of aggRows) {
-        let counts = byRun.get(ar.run_id);
+      const runsWithDecisionRows = new Set<string>();
+      for (const dr of decRows) {
+        runsWithDecisionRows.add(dr.run_id);
+        let isShadow = dr.is_shadow === 1;
+        if (dr.is_shadow === null || dr.is_shadow === undefined) {
+          isShadow = getShadowIdsForRun(dr.run_id).has(dr.finding_id);
+        }
+        if (isShadow) continue;
+
+        let counts = byRun.get(dr.run_id);
         if (!counts) {
           counts = {};
-          byRun.set(ar.run_id, counts);
+          byRun.set(dr.run_id, counts);
         }
-        counts[ar.decision as FindingDecision] = Number(ar.cnt);
+        const dec = dr.decision as FindingDecision;
+        counts[dec] = (counts[dec] ?? 0) + 1;
       }
 
       for (const run of runs) {
-        const live = byRun.get(run.id);
-        if (!live) continue;
+        if (!runsWithDecisionRows.has(run.id)) continue;
+        const live = byRun.get(run.id) ?? {};
         const total = totalFindingsFromSummary(run.summary);
         const accepted = live.accepted ?? 0;
         const dismissed = live.dismissed ?? 0;
@@ -1405,7 +1527,8 @@ export class PrismDatabase {
           nowIso,
           normalizeRepoPath(summaryProjection.repoPath),
           finding.ruleId ?? null,
-          finding.source ?? null
+          finding.source ?? null,
+          finding.shadow === true ? 1 : 0
         );
       }
 
@@ -1448,7 +1571,10 @@ export class PrismDatabase {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const delRes = this.stmts.deleteManualFinding.run(runId, findingId);
-      if (Number(delRes.changes ?? 0) === 0) {
+      const deletedFromTable = Number(delRes.changes ?? 0) > 0;
+      const existingFinding = meta.findingsById.get(findingId);
+      const isCarriedHumanInRun = existingFinding?.source === 'human';
+      if (!deletedFromTable && !isCarriedHumanInRun) {
         this.db.exec('ROLLBACK');
         return null;
       }
@@ -1472,7 +1598,28 @@ export class PrismDatabase {
         summary: nextSummary
       };
 
-      this.stmts.updateRunSummary.run(JSON.stringify(nextProjection), runId);
+      const dataRow = this.stmts.getRunData.get(runId) as { data_json: string } | undefined;
+      if (dataRow) {
+        try {
+          const fullRun = JSON.parse(dataRow.data_json) as ReviewRun;
+          const nextBaseFindings = fullRun.findings.filter((f) => f.id !== findingId);
+          const remainingManual = this.loadManualFindings(runId);
+          const combinedForCounts = this.mergeFindingsWithManual(nextBaseFindings, remainingManual);
+          fullRun.findings = combinedForCounts;
+          recomputeUnitAndClusterCounts(fullRun);
+          fullRun.findings = nextBaseFindings;
+          fullRun.summary = nextSummary;
+          this.stmts.updateRunDataAndSummary.run(
+            JSON.stringify(fullRun),
+            JSON.stringify(nextProjection),
+            runId
+          );
+        } catch {
+          this.stmts.updateRunSummary.run(JSON.stringify(nextProjection), runId);
+        }
+      } else {
+        this.stmts.updateRunSummary.run(JSON.stringify(nextProjection), runId);
+      }
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -1534,7 +1681,8 @@ export class PrismDatabase {
         nowIso,
         normalizeRepoPath(summaryProjection.repoPath),
         baseFinding.ruleId ?? null,
-        baseFinding.source ?? null
+        baseFinding.source ?? null,
+        baseFinding.shadow === true ? 1 : 0
       );
 
       if (patch.suppressionId !== undefined) {
@@ -1634,7 +1782,8 @@ export class PrismDatabase {
           nowIso,
           normalizeRepoPath(summaryProjection.repoPath),
           baseFinding.ruleId ?? null,
-          baseFinding.source ?? null
+          baseFinding.source ?? null,
+          baseFinding.shadow === true ? 1 : 0
         );
 
         decisionMap.set(item.findingId, {
@@ -1696,26 +1845,76 @@ export class PrismDatabase {
     return checkpoints;
   }
 
-  public saveRepoDNA(dna: RepoDNA): void {
+  public saveRepoDNA(dna: RepoDNA, options?: { baseRef?: string }): void {
     const normalizedRepoPath = normalizeRepoPath(dna.repoPath);
     const toStore: RepoDNA = {
       ...dna,
       repoPath: normalizedRepoPath
     };
+    const normalizedBaseRef =
+      options?.baseRef && options.baseRef.trim().length > 0 ? options.baseRef.trim() : null;
+    const normalizedCommitSha =
+      toStore.commitSha && toStore.commitSha.trim().length > 0 ? toStore.commitSha.trim() : null;
     this.stmts.saveRepoDNA.run(
       toStore.repoPath,
       toStore.scannedAt,
-      toStore.commitSha ?? null,
+      normalizedCommitSha,
+      normalizedBaseRef,
       JSON.stringify(toStore)
     );
   }
 
-  public getRepoDNA(repoPath: string): RepoDNA | null {
+  public getRepoDNA(
+    repoPath: string,
+    options?: { baseRef?: string; commitSha?: string }
+  ): RepoDNA | null {
     const normalized = normalizeRepoPath(repoPath);
-    const row = this.stmts.getRepoDNA.get(normalized) as { data_json: string } | undefined;
+    const candidateKeys: string[] = [normalized];
+    const resolvedOnly = repoPath ? path.resolve(repoPath) : repoPath;
+    if (resolvedOnly && !candidateKeys.includes(resolvedOnly)) {
+      candidateKeys.push(resolvedOnly);
+    }
+    // Compatibility fallback for pre-existing rows saved before macOS /tmp -> /private/tmp canonicalization
+    if (
+      process.platform === 'darwin' &&
+      (normalized.startsWith('/private/tmp/') ||
+        normalized === '/private/tmp' ||
+        normalized.startsWith('/private/var/') ||
+        normalized === '/private/var')
+    ) {
+      const unprefixed = normalized.slice('/private'.length);
+      if (unprefixed && !candidateKeys.includes(unprefixed)) {
+        candidateKeys.push(unprefixed);
+      }
+    }
+
+    let row:
+      | { commit_sha?: string | null; base_ref?: string | null; data_json: string }
+      | undefined;
+    for (const key of candidateKeys) {
+      row = this.stmts.getRepoDNA.get(key) as
+        | { commit_sha?: string | null; base_ref?: string | null; data_json: string }
+        | undefined;
+      if (row) break;
+    }
     if (!row) return null;
     try {
-      return JSON.parse(row.data_json) as RepoDNA;
+      const parsed = JSON.parse(row.data_json) as RepoDNA;
+      if (options?.baseRef !== undefined) {
+        const expectedBaseRef = options.baseRef.trim() || null;
+        const storedBaseRef = row.base_ref?.trim() || null;
+        if (expectedBaseRef !== storedBaseRef) {
+          return null;
+        }
+      }
+      if (options?.commitSha !== undefined) {
+        const expectedCommitSha = options.commitSha.trim();
+        const storedCommitSha = (row.commit_sha ?? parsed.commitSha ?? '').trim();
+        if (expectedCommitSha.length > 0 && expectedCommitSha !== storedCommitSha) {
+          return null;
+        }
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -1887,12 +2086,12 @@ export class PrismDatabase {
       entry.repoName,
       entry.provider,
       entry.model,
-      Math.max(0, Math.round(entry.inputTokens)),
-      Math.max(0, Math.round(entry.outputTokens)),
-      Math.max(0, Math.round(entry.cacheReadTokens)),
-      Math.max(0, Math.round(entry.savedInputTokens)),
-      Number(entry.costUsd.toFixed(6)),
-      Number(entry.savedCostUsd.toFixed(6)),
+      safeNonNegInt(entry.inputTokens),
+      safeNonNegInt(entry.outputTokens),
+      safeNonNegInt(entry.cacheReadTokens),
+      safeNonNegInt(entry.savedInputTokens),
+      safeNonNegUsd(entry.costUsd),
+      safeNonNegUsd(entry.savedCostUsd),
       entry.cached ? 1 : 0,
       normalizedCreatedAt
     );
@@ -1926,10 +2125,15 @@ export class PrismDatabase {
     const allSavedRow = this.stmts.getAiUsageAllSaved.get() as Record<string, number>;
     const cacheCountRow = this.stmts.countAiUnitCache.get() as { cnt: number };
 
+    const monthCacheReadTokens = Number(monthRow?.cache_read_tokens ?? 0);
     const monthUsage = {
       inputTokens: Number(monthRow?.input_tokens ?? 0),
       outputTokens: Number(monthRow?.output_tokens ?? 0),
-      totalTokens: Number(monthRow?.input_tokens ?? 0) + Number(monthRow?.output_tokens ?? 0),
+      cacheReadTokens: monthCacheReadTokens,
+      totalTokens:
+        Number(monthRow?.input_tokens ?? 0) +
+        Number(monthRow?.output_tokens ?? 0) +
+        monthCacheReadTokens,
       costUsd: Number(Number(monthRow?.cost_usd ?? 0).toFixed(4)),
       savedTokens: Number(monthRow?.saved_tokens ?? 0),
       savedCostUsd: Number(Number(monthRow?.saved_cost_usd ?? 0).toFixed(4)),
@@ -1942,10 +2146,15 @@ export class PrismDatabase {
       codexTokens: Number(monthRow?.codex_tokens ?? 0)
     };
 
+    const dayCacheReadTokens = Number(dayRow?.cache_read_tokens ?? 0);
     const todayUsage = {
       inputTokens: Number(dayRow?.input_tokens ?? 0),
       outputTokens: Number(dayRow?.output_tokens ?? 0),
-      totalTokens: Number(dayRow?.input_tokens ?? 0) + Number(dayRow?.output_tokens ?? 0),
+      cacheReadTokens: dayCacheReadTokens,
+      totalTokens:
+        Number(dayRow?.input_tokens ?? 0) +
+        Number(dayRow?.output_tokens ?? 0) +
+        dayCacheReadTokens,
       costUsd: Number(Number(dayRow?.cost_usd ?? 0).toFixed(4)),
       savedTokens: Number(dayRow?.saved_tokens ?? 0),
       savedCostUsd: Number(Number(dayRow?.saved_cost_usd ?? 0).toFixed(4)),

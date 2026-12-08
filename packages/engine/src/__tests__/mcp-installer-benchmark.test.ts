@@ -89,12 +89,13 @@ describe('1-Click MCP IDE Installer', () => {
       expect(status.error).toBeUndefined();
     }
 
-    // Verify exact file formats for each client
+    // Verify exact file formats for each client (uses absolute Node binary path on host platform so GUI IDEs don't fail on stripped PATH)
+    const expectedNodeCmd = process.execPath;
     const cursorCfg = JSON.parse(
       fs.readFileSync(path.join(homeDir, '.cursor', 'mcp.json'), 'utf8'),
     );
     expect(cursorCfg.mcpServers['prism-review']).toEqual({
-      command: 'node',
+      command: expectedNodeCmd,
       args: [fakeCliPath, 'mcp'],
     });
 
@@ -102,7 +103,7 @@ describe('1-Click MCP IDE Installer', () => {
       fs.readFileSync(path.join(homeDir, '.claude.json'), 'utf8'),
     );
     expect(claudeCfg.mcpServers['prism-review']).toEqual({
-      command: 'node',
+      command: expectedNodeCmd,
       args: [fakeCliPath, 'mcp'],
     });
 
@@ -110,7 +111,7 @@ describe('1-Click MCP IDE Installer', () => {
       fs.readFileSync(path.join(homeDir, '.codeium', 'windsurf', 'mcp_config.json'), 'utf8'),
     );
     expect(windsurfCfg.mcpServers['prism-review']).toEqual({
-      command: 'node',
+      command: expectedNodeCmd,
       args: [fakeCliPath, 'mcp'],
     });
 
@@ -122,13 +123,13 @@ describe('1-Click MCP IDE Installer', () => {
     );
     expect(vscodeCfg.servers['prism-review']).toEqual({
       type: 'stdio',
-      command: 'node',
+      command: expectedNodeCmd,
       args: [fakeCliPath, 'mcp'],
     });
 
     const codexToml = fs.readFileSync(path.join(homeDir, '.codex', 'config.toml'), 'utf8');
     expect(codexToml).toContain('[mcp_servers.prism-review]');
-    expect(codexToml).toContain('command = "node"');
+    expect(codexToml).toContain(`command = ${JSON.stringify(expectedNodeCmd)}`);
     expect(codexToml).toContain(`args = [${JSON.stringify(fakeCliPath)}, "mcp"]`);
   });
 
@@ -197,7 +198,7 @@ describe('1-Click MCP IDE Installer', () => {
     expect(afterInstall.customFlag).toBe(true);
     expect(afterInstall.mcpServers['other-server']).toEqual(originalObj.mcpServers['other-server']);
     expect(afterInstall.mcpServers['prism-review']).toEqual({
-      command: 'node',
+      command: process.execPath,
       args: [cliV1, 'mcp'],
     });
 
@@ -218,7 +219,7 @@ describe('1-Click MCP IDE Installer', () => {
     const afterUpdate = JSON.parse(fs.readFileSync(cursorConfigPath, 'utf8'));
     expect(afterUpdate.mcpServers['other-server']).toEqual(originalObj.mcpServers['other-server']);
     expect(afterUpdate.mcpServers['prism-review']).toEqual({
-      command: 'node',
+      command: process.execPath,
       args: [cliV2, 'mcp'],
     });
   });
@@ -306,7 +307,7 @@ describe('1-Click MCP IDE Installer', () => {
       '[mcp_servers.other-server]\ncommand = "npx"\nargs = ["-y", "other"]',
     );
     expect(afterMiddleUpdate).toContain(
-      `[mcp_servers.prism-review]\ncommand = "node"\nargs = [${JSON.stringify(cliV2)}, "mcp"]`,
+      `[mcp_servers.prism-review]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(cliV2)}, "mcp"]`,
     );
 
     // Idempotent again after update
@@ -373,49 +374,53 @@ describe('1-Click MCP IDE Installer', () => {
 
 describe('Local Verification Benchmark Runner', () => {
   it('runs all 4 deterministic synthetic PR verification scenarios quickly with positive improvement delta', async () => {
-    const fakeRepoPath = '/tmp/prism-benchmark-virtual-repo';
-    const startMs = Date.now();
-    const report = await runLocalVerificationBenchmark(fakeRepoPath);
-    const elapsedMs = Date.now() - startMs;
+    const fakeRepoPath = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-benchmark-virtual-repo-'));
+    try {
+      const startMs = Date.now();
+      const report = await runLocalVerificationBenchmark(fakeRepoPath);
+      const elapsedMs = Date.now() - startMs;
 
-    expect(report.repoPath).toBe(fakeRepoPath);
-    expect(typeof report.generatedAt).toBe('string');
-    expect(elapsedMs).toBeLessThan(2000);
+      expect(report.repoPath).toBe(fakeRepoPath);
+      expect(typeof report.generatedAt).toBe('string');
+      expect(elapsedMs).toBeLessThan(2000);
 
-    // Must execute all 4 representative PR scenarios
-    expect(report.cases).toHaveLength(4);
-    expect(report.cases.map((c) => c.id)).toEqual([
-      'selector-self-healing',
-      'angular-onpush-hygiene-smoke',
-      'rbac-auth-guard-coverage',
-      'fullstack-contract-drift',
-    ]);
+      // Must execute all 4 representative PR scenarios
+      expect(report.cases).toHaveLength(4);
+      expect(report.cases.map((c) => c.id)).toEqual([
+        'selector-self-healing',
+        'angular-onpush-hygiene-smoke',
+        'rbac-auth-guard-coverage',
+        'fullstack-contract-drift',
+      ]);
 
-    for (const benchCase of report.cases) {
-      expect(benchCase.passed).toBe(true);
-      expect(benchCase.baselinePassRate).toBeGreaterThanOrEqual(0);
-      expect(benchCase.baselinePassRate).toBeLessThan(100);
-      expect(benchCase.finalPassRate).toBe(100);
-      expect(benchCase.finalPassRate).toBeGreaterThan(benchCase.baselinePassRate);
-      expect(benchCase.healedCount).toBeGreaterThan(0);
-      expect(benchCase.durationMs).toBeGreaterThan(0);
+      for (const benchCase of report.cases) {
+        expect(benchCase.passed).toBe(true);
+        expect(benchCase.baselinePassRate).toBeGreaterThanOrEqual(0);
+        expect(benchCase.baselinePassRate).toBeLessThan(100);
+        expect(benchCase.finalPassRate).toBe(100);
+        expect(benchCase.finalPassRate).toBeGreaterThan(benchCase.baselinePassRate);
+        expect(benchCase.healedCount).toBeGreaterThan(0);
+        expect(benchCase.durationMs).toBeGreaterThan(0);
+      }
+
+      expect(report.avgFinalPassRate).toBeGreaterThanOrEqual(report.avgBaselinePassRate);
+      expect(report.avgFinalPassRate).toBe(100);
+      expect(report.deltaPct).toBeGreaterThan(0);
+      expect(report.deltaPct).toBe(
+        Number((report.avgFinalPassRate - report.avgBaselinePassRate).toFixed(1)),
+      );
+      expect(report.avgDurationMs).toBeGreaterThan(0);
+
+      // Verify 100% determinism across runs (rates, healed counts, and deltaPct stay identical)
+      const secondReport = await runLocalVerificationBenchmark(fakeRepoPath);
+      expect(secondReport.avgBaselinePassRate).toBe(report.avgBaselinePassRate);
+      expect(secondReport.avgFinalPassRate).toBe(report.avgFinalPassRate);
+      expect(secondReport.deltaPct).toBe(report.deltaPct);
+      expect(secondReport.cases.map((c) => c.healedCount)).toEqual(
+        report.cases.map((c) => c.healedCount),
+      );
+    } finally {
+      fs.rmSync(fakeRepoPath, { recursive: true, force: true });
     }
-
-    expect(report.avgFinalPassRate).toBeGreaterThanOrEqual(report.avgBaselinePassRate);
-    expect(report.avgFinalPassRate).toBe(100);
-    expect(report.deltaPct).toBeGreaterThan(0);
-    expect(report.deltaPct).toBe(
-      Number((report.avgFinalPassRate - report.avgBaselinePassRate).toFixed(1)),
-    );
-    expect(report.avgDurationMs).toBeGreaterThan(0);
-
-    // Verify 100% determinism across runs (rates, healed counts, and deltaPct stay identical)
-    const secondReport = await runLocalVerificationBenchmark(fakeRepoPath);
-    expect(secondReport.avgBaselinePassRate).toBe(report.avgBaselinePassRate);
-    expect(secondReport.avgFinalPassRate).toBe(report.avgFinalPassRate);
-    expect(secondReport.deltaPct).toBe(report.deltaPct);
-    expect(secondReport.cases.map((c) => c.healedCount)).toEqual(
-      report.cases.map((c) => c.healedCount),
-    );
   });
 });

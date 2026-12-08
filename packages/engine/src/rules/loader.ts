@@ -28,32 +28,68 @@ const RULES_DIR_NAME = '.review-rules';
 const RULES_FILE_NAME = 'rules.json';
 const SUPPRESSIONS_FILE_NAME = 'suppressions.json';
 
+function createLoaderValidationError(message: string): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = 400;
+  return err;
+}
+
 function assertSafeReviewRulesFileSync(repoPath: string, fileName: string): string {
-  const repoReal = fs.realpathSync(path.resolve(repoPath));
+  if (!repoPath || typeof repoPath !== 'string' || !repoPath.trim() || repoPath.includes('\0')) {
+    throw createLoaderValidationError('Invalid repository path for .review-rules access.');
+  }
+  let repoReal: string;
+  try {
+    repoReal = fs.realpathSync(path.resolve(repoPath));
+  } catch {
+    throw createLoaderValidationError(`Repository path does not exist: "${repoPath}".`);
+  }
+
   const rulesDir = path.join(repoReal, RULES_DIR_NAME);
-  if (fs.existsSync(rulesDir)) {
+  // Use lstatSync (NOT existsSync!) so dangling symlinks `.review-rules -> /nonexistent` are caught cleanly!
+  try {
     const dirStat = fs.lstatSync(rulesDir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-      throw new Error(`Refusing to use symlink or non-directory at "${rulesDir}".`);
+      throw createLoaderValidationError(
+        `Refusing to use symlink or non-directory at "${rulesDir}".`
+      );
     }
     const rulesDirReal = fs.realpathSync(rulesDir);
     const relDir = path.relative(repoReal, rulesDirReal);
     if (!relDir || relDir === '..' || relDir.startsWith(`..${path.sep}`) || path.isAbsolute(relDir)) {
-      throw new Error(`Refusing to access .review-rules outside repository root.`);
+      throw createLoaderValidationError(
+        `Refusing to access .review-rules outside repository root.`
+      );
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') {
+      throw err;
     }
   }
+
   const targetPath = path.join(rulesDir, fileName);
-  if (fs.existsSync(targetPath)) {
+  try {
     const fileStat = fs.lstatSync(targetPath);
     if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
-      throw new Error(`Refusing to use symlink or non-file at "${targetPath}".`);
+      throw createLoaderValidationError(
+        `Refusing to use symlink or non-file at "${targetPath}".`
+      );
     }
     const targetReal = fs.realpathSync(targetPath);
     const relFile = path.relative(repoReal, targetReal);
     if (!relFile || relFile === '..' || relFile.startsWith(`..${path.sep}`) || path.isAbsolute(relFile)) {
-      throw new Error(`Refusing to access "${fileName}" outside repository root.`);
+      throw createLoaderValidationError(
+        `Refusing to access "${fileName}" outside repository root.`
+      );
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') {
+      throw err;
     }
   }
+
   return targetPath;
 }
 
@@ -291,10 +327,30 @@ function snippetsMatch(a: string, b: string): boolean {
   return false;
 }
 
+function isWildcardSuppressionRuleId(ruleId: string): boolean {
+  const trimmed = ruleId.trim();
+  return (
+    trimmed === '*' ||
+    trimmed === '**' ||
+    trimmed === '*/*' ||
+    trimmed === '**/*' ||
+    /[*?[\]{}]/.test(trimmed)
+  );
+}
+
+function isCatchAllWildcardFilePattern(pat: string): boolean {
+  const p = pat.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!p) return true;
+  // Patterns composed solely of wildcard characters, slashes, and dots (e.g. `*`, `**`, `**/*`, `**/**`, `**/*.*`, `*.*`, `*/**`)
+  return /^[*?/.]+$/.test(p);
+}
+
 export function saveSuppressionsBatch(
   repoPath: string,
   inputs: SuppressionInput[]
 ): FalsePositiveSuppression[] {
+  // Validate symlink/repo safety upfront so dangling `.review-rules` symlinks fail with 400
+  const suppressionsFilePath = getSuppressionsFilePath(repoPath);
   const existing = loadSuppressions(repoPath);
   if (inputs.length === 0) return existing;
 
@@ -307,22 +363,72 @@ export function saveSuppressionsBatch(
   let changed = false;
 
   for (const input of inputs) {
+    if (!input || typeof input !== 'object') {
+      throw createLoaderValidationError('Suppression payload must be an object.');
+    }
+    if (typeof input.ruleId !== 'string' || !input.ruleId.trim()) {
+      throw createLoaderValidationError('Suppression requires a non-empty string ruleId.');
+    }
+    const trimmedRuleId = input.ruleId.trim();
     const scope = input.scope;
-    const normalizedFilePattern =
-      scope === 'repo'
-        ? '*'
-        : input.filePattern.replace(/\\/g, '/').replace(/^\.\//, '').trim() || '*';
+
+    if (input.reason !== undefined && typeof input.reason !== 'string') {
+      throw createLoaderValidationError('Suppression reason must be a string.');
+    }
+    if (input.symbolOrSnippet !== undefined && typeof input.symbolOrSnippet !== 'string') {
+      throw createLoaderValidationError('Suppression symbolOrSnippet must be a string.');
+    }
+
+    const rawFilePattern =
+      typeof input.filePattern === 'string'
+        ? input.filePattern.replace(/\\/g, '/').replace(/^\.\//, '').trim()
+        : '';
+
+    if (scope !== 'repo' && rawFilePattern.length === 0) {
+      throw createLoaderValidationError(
+        'Suppression requires a non-empty filePattern (or explicit scope="repo" for a specific ruleId).'
+      );
+    }
+
+    // Reject wildcard ruleId (`*`, `**`, `**/*`, glob characters) unconditionally
+    if (isWildcardSuppressionRuleId(trimmedRuleId)) {
+      throw createLoaderValidationError(
+        `Refusing wildcard ruleId "${trimmedRuleId}" in suppression that could silence multiple rules across the repository.`
+      );
+    }
+
+    // Reject catch-all wildcard filePattern (e.g., `*`, `**/**`, `**/*.*`, `*.*`, `*/**`) unless explicit scope="repo" for a single specific ruleId
+    if (scope !== 'repo' && isCatchAllWildcardFilePattern(rawFilePattern)) {
+      throw createLoaderValidationError(
+        `Refusing catch-all wildcard filePattern "${rawFilePattern}" in suppression; specify a concrete file/folder or use scope="repo" for a single specific ruleId.`
+      );
+    }
+
+    if (rawFilePattern.startsWith('!')) {
+      throw createLoaderValidationError(
+        `Invalid negation filePattern "${rawFilePattern}" in suppression; provide a positive file or folder pattern.`
+      );
+    }
+
+    const normalizedFilePattern = scope === 'repo' ? '*' : rawFilePattern;
     const normalizedSymbol =
       scope === 'repo' || scope === 'folder' || scope === 'file'
         ? undefined
         : input.symbolOrSnippet?.trim() || undefined;
-    const key = `${input.ruleId}\0${scope ?? ''}\0${normalizedFilePattern}\0${normalizedSymbol ? normalizeSnippetForMatch(normalizedSymbol) : ''}`;
+
+    if (scope === 'line' && !normalizedSymbol) {
+      throw createLoaderValidationError(
+        'Line-scoped suppression (scope="line") requires a non-empty symbolOrSnippet or line:<N> anchor.'
+      );
+    }
+
+    const key = `${trimmedRuleId}\0${scope ?? ''}\0${normalizedFilePattern}\0${normalizedSymbol ? normalizeSnippetForMatch(normalizedSymbol) : ''}`;
     if (seen.has(key)) continue;
 
     seen.add(key);
     existing.push({
       id: input.id ?? `sup-${crypto.randomBytes(6).toString('hex')}`,
-      ruleId: input.ruleId,
+      ruleId: trimmedRuleId,
       filePattern: normalizedFilePattern,
       ...(normalizedSymbol ? { symbolOrSnippet: normalizedSymbol } : {}),
       ...(scope ? { scope } : {}),
@@ -333,7 +439,7 @@ export function saveSuppressionsBatch(
   }
 
   if (changed) {
-    writeJsonFile(getSuppressionsFilePath(repoPath), existing);
+    writeJsonFile(suppressionsFilePath, existing);
   }
   return existing;
 }
@@ -346,9 +452,12 @@ export function saveSuppression(
 }
 
 export function deleteSuppression(repoPath: string, id: string): FalsePositiveSuppression[] {
+  const suppressionsFilePath = getSuppressionsFilePath(repoPath);
   const existing = loadSuppressions(repoPath);
   const filtered = existing.filter((s) => s.id !== id);
-  writeJsonFile(getSuppressionsFilePath(repoPath), filtered);
+  if (filtered.length !== existing.length) {
+    writeJsonFile(suppressionsFilePath, filtered);
+  }
   return filtered;
 }
 
@@ -430,11 +539,18 @@ export function isFindingSuppressed(
   const normPath = finding.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
 
   for (const sup of suppressions) {
-    const ruleMatches = sup.ruleId === '*' || sup.ruleId === finding.ruleId;
-    if (!ruleMatches) continue;
+    // Never honor wildcard ruleId entries (`*`, `**`, `**/*`, etc.) — even if committed in `.review-rules/suppressions.json`
+    if (typeof sup.ruleId !== 'string' || isWildcardSuppressionRuleId(sup.ruleId)) {
+      continue;
+    }
+    if (sup.ruleId !== finding.ruleId) continue;
 
     const scope = sup.scope;
-    const pattern = sup.filePattern.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    const pattern = (sup.filePattern ?? '').replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    if (pattern.startsWith('!')) continue;
+    if (scope !== 'repo' && isCatchAllWildcardFilePattern(pattern)) {
+      continue;
+    }
 
     // Scope: 'repo' -> suppresses matching ruleId across the entire repository
     if (scope === 'repo') {
@@ -511,17 +627,17 @@ function parseIgnoreDirectiveRules(
   lineText: string,
   directive: 'prism-ignore-file' | 'prism-ignore-next-line' | 'prism-ignore-line'
 ): { matched: boolean; all: boolean; ruleIds: Set<string> } {
-  const re = new RegExp(`\\b${directive}\\b([^\\r\\n]*)`, 'i');
+  const re = new RegExp(`(?:\\/\\/|\\/\\*|<!--|#)\\s*${directive}(?=$|[\\s:,(\\[])([^\\r\\n]*)`, 'i');
   const m = lineText.match(re);
   if (!m) {
     return { matched: false, all: false, ruleIds: new Set() };
   }
 
-  // Strip HTML/block comment closings and trailing human rationale after "--"
-  let tail = (m[1] ?? '')
+  // Strip HTML/block comment closings and trailing human rationale after " -- "
+  const tail = (m[1] ?? '')
     .replace(/-->.*$/, '')
     .replace(/\*\/.*$/, '')
-    .replace(/--.*$/, '')
+    .replace(/\s+--\s.*$/, '')
     .replace(/^\s*:/, '')
     .trim();
 
@@ -531,10 +647,13 @@ function parseIgnoreDirectiveRules(
 
   const tokens = tail
     .split(/[\s,]+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0 && /^[a-zA-Z0-9_*-]+$/.test(t));
+    .map((t) => t.trim().replace(/^[(\[]+|[)\]]+$/g, ''))
+    .filter((t) => t.length > 0);
 
-  if (tokens.length === 0 || tokens.includes('*')) {
+  if (tokens.length === 0) {
+    return { matched: true, all: false, ruleIds: new Set() };
+  }
+  if (tokens.includes('*') || tokens.some((t) => t.toLowerCase() === 'all')) {
     return { matched: true, all: true, ruleIds: new Set() };
   }
 
@@ -610,16 +729,10 @@ export function stripInlineIgnoredFindings(
       return false;
     }
 
-    // 2. Check target line for prism-ignore-line or prism-ignore-next-line
+    // 2. Check target line for prism-ignore-line ONLY
     const targetText = getLine(f.line);
-    if (targetText && /prism-ignore-(?:line|next-line)/i.test(targetText)) {
-      if (
-        directiveMatchesRule(parseIgnoreDirectiveRules(targetText, 'prism-ignore-line'), f.ruleId) ||
-        directiveMatchesRule(
-          parseIgnoreDirectiveRules(targetText, 'prism-ignore-next-line'),
-          f.ruleId
-        )
-      ) {
+    if (targetText && /prism-ignore-line\b/i.test(targetText)) {
+      if (directiveMatchesRule(parseIgnoreDirectiveRules(targetText, 'prism-ignore-line'), f.ruleId)) {
         return false;
       }
     }

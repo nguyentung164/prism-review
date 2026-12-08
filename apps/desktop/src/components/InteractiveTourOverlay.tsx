@@ -72,7 +72,7 @@ const TOUR_STEPS: TourStepDef[] = [
     description:
       'Tại Không gian làm việc, bạn có thể mở mọi Git repo để quét GitHub PR, so sánh nhánh local, quét Working Tree chưa commit — hoặc bấm “Mở PR mẫu” để trải nghiệm ngay PR 129 file.',
     highlights: [
-      'AST Only chạy cục bộ trong ~0.5 giây, chính xác 100%, không tốn token AI.',
+      'Mặc định dùng AST Only chạy cục bộ trong ~0.5 giây, chính xác 100%, không tốn token AI.',
       'Có thể đổi sang Claude Sub / Codex Sub trong menu ⚙ trên thanh tiêu đề bất kỳ lúc nào.'
     ],
     requiresActiveRun: false,
@@ -148,7 +148,7 @@ const TOUR_STEPS: TourStepDef[] = [
     badge: 'TestSprite · Autify · Visual Diff · MCP',
     title: 'Trung tâm Xác minh Runtime bằng Chromium thật',
     description:
-      'Chạy 6 kịch bản E2E song song bằng Chrome sẵn có trên máy (~2 giây), Autify tự tìm & vá selector .spec bị gãy, kéo thanh Visual Diff so sánh từng pixel và copy cấu hình MCP Server (7 tools).',
+      'Chạy 6 kịch bản E2E song song bằng Chrome sẵn có trên máy (~2 giây), Autify tự tìm & vá selector .spec bị gãy, kéo thanh Visual Diff so sánh từng pixel và copy cấu hình MCP Server (9 tools).',
     highlights: [
       'Badge số đỏ trên nút “Kiểm thử AI” cảnh báo ngay nếu PR làm gãy selector E2E.',
       'Dán config MCP vào Claude Code / Cursor / Codex để AI Agent tự hỏi PrismReview.'
@@ -485,7 +485,21 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
         className="fixed inset-0 h-full w-full"
         width={viewport.w}
         height={viewport.h}
-        onClick={() => onClose(false)}
+        onClick={(e) => {
+          if (spotlightBox) {
+            const x = e.clientX;
+            const y = e.clientY;
+            const insideSpotlight =
+              x >= spotlightBox.left &&
+              x <= spotlightBox.left + spotlightBox.width &&
+              y >= spotlightBox.top &&
+              y <= spotlightBox.top + spotlightBox.height;
+            if (insideSpotlight) {
+              return;
+            }
+          }
+          onClose(false);
+        }}
       >
         <defs>
           <mask id="prism-tour-spotlight-mask">

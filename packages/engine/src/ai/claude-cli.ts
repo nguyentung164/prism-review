@@ -230,18 +230,29 @@ export async function runClaudeStructured<T>(
   let usage: AiCallUsageMetrics | null = null;
   if (parsedEnvelope && typeof parsedEnvelope === 'object' && !Array.isArray(parsedEnvelope)) {
     const env = parsedEnvelope as ClaudeJsonEnvelope;
-    if (env.is_error === true) {
-      const msg = String(env.result ?? env.error ?? 'Unknown Claude CLI error');
+    const isErrorSubtype =
+      typeof env.subtype === 'string' &&
+      (env.subtype.startsWith('error_') || env.subtype === 'error');
+    if (env.is_error === true || isErrorSubtype) {
+      const msg = String(
+        env.result ??
+          env.error ??
+          (env.subtype ? `Claude CLI terminated with subtype=${env.subtype}` : 'Unknown Claude CLI error')
+      );
       if (isRateLimitText(msg) || isRateLimitText(stderr)) {
         throw new RateLimitError('claude-cli', `Claude Code CLI rate limit: ${msg.slice(0, 300)}`, {
           rawOutput: combined
         });
       }
-      throw new CliExecutionError('claude-cli', `Claude CLI error: ${msg.slice(0, 300)}`, {
-        exitCode,
-        stderr,
-        stdout
-      });
+      throw new CliExecutionError(
+        'claude-cli',
+        `Claude CLI error (${env.subtype ?? 'is_error'}): ${msg.slice(0, 300)}`,
+        {
+          exitCode,
+          stderr,
+          stdout
+        }
+      );
     }
 
     if (env.usage && (typeof env.usage.input_tokens === 'number' || typeof env.usage.output_tokens === 'number')) {
@@ -281,6 +292,20 @@ export async function runClaudeStructured<T>(
       }
     } else if (env.result && typeof env.result === 'object') {
       data = env.result as T;
+    } else if (env.type === 'result' || typeof env.subtype === 'string') {
+      // NEVER return a raw Claude CLI result envelope lacking structured_output/result as valid data!
+      if (isRateLimitText(combined)) {
+        throw new RateLimitError(
+          'claude-cli',
+          `Claude Code CLI rate limit (missing result payload): ${combined.trim().slice(0, 300)}`,
+          { rawOutput: combined }
+        );
+      }
+      throw new CliExecutionError(
+        'claude-cli',
+        `Claude CLI returned an incomplete envelope (${env.subtype ?? env.type ?? 'unknown'}) with no structured_output or result`,
+        { exitCode, stderr, stdout }
+      );
     } else {
       data = parsedEnvelope as T;
     }

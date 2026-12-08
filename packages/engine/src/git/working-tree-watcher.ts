@@ -14,7 +14,8 @@ const MAX_STAT_FILES = 500;
 const STAT_CONCURRENCY = 32;
 const MAX_EMITTED_CHANGED_FILES = 50;
 const DEFAULT_DEBOUNCE_MS = 450;
-const DEFAULT_POLL_WITH_WATCHER_MS = 3_000;
+const DEFAULT_POLL_WITH_WATCHER_MS = 15_000;
+const DEFAULT_POLL_WORKTREE_MS = 3_000;
 const DEFAULT_POLL_FALLBACK_MS = 1_800;
 
 const IGNORED_PATH_SEGMENTS = new Set([
@@ -31,14 +32,15 @@ const IGNORED_PATH_SEGMENTS = new Set([
   '.review-rules',
 ]);
 
-const IGNORED_GIT_PREFIXES = ['.git/objects', '.git/logs', '.git/refs'];
-
 export interface WorkingTreeWatcherHandle {
   close(): void;
 }
 
 interface InternalFingerprintSnapshot {
   fingerprint: string;
+  headSha: string;
+  currentBranch: string;
+  gitIndexSig: string;
   workingTree: WorkingTreeStatus;
   dirtyFiles: string[];
   fileStats: Map<string, string>;
@@ -60,36 +62,26 @@ function normalizeRelPath(rawPath: string): string {
   return rawPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
 }
 
-function stripGitQuotes(rawPath: string): string {
-  let cleaned = rawPath.trim();
-  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
-    cleaned = cleaned.slice(1, -1);
-  }
-  return normalizeRelPath(cleaned);
-}
-
-function normalizePorcelainPath(rawPath: string): string {
-  let cleaned = rawPath.trim();
-  const arrowIdx = cleaned.lastIndexOf(' -> ');
-  if (arrowIdx !== -1) {
-    cleaned = cleaned.slice(arrowIdx + 4).trim();
-  }
-  return stripGitQuotes(cleaned);
-}
-
 function isIgnoredWatchPath(rawPath: string): boolean {
   const normalized = normalizeRelPath(rawPath);
   if (!normalized) return false;
 
-  // Explicitly allow .git/index and .git/HEAD so git add / git commit trigger updates
-  if (normalized === '.git/index' || normalized === '.git/HEAD') {
+  // Explicitly allow .git/index, .git/HEAD, .git/packed-refs, and .git/refs/heads/*
+  // (excluding *.lock) so CLI `git add`, `git commit`, `git reset`, `git checkout`, `git rebase`
+  // trigger instant updates instead of waiting for the fallback poll.
+  if (
+    normalized === '.git/index' ||
+    normalized === '.git/HEAD' ||
+    normalized === '.git/packed-refs' ||
+    (normalized.startsWith('.git/refs/heads/') && !normalized.endsWith('.lock'))
+  ) {
     return false;
   }
 
-  for (const prefix of IGNORED_GIT_PREFIXES) {
-    if (normalized === prefix || normalized.startsWith(`${prefix}/`)) {
-      return true;
-    }
+  // Ignore all other internal .git/ files (e.g. .git/index.lock, .git/FETCH_HEAD,
+  // .git/ORIG_HEAD, .git/COMMIT_EDITMSG, .git/config, .git/objects, .git/logs)
+  if (normalized === '.git' || normalized.startsWith('.git/')) {
+    return true;
   }
 
   const segments = normalized.split('/');
@@ -111,7 +103,7 @@ async function safeGitExec(
       cwd: repoPath,
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: GIT_MAX_BUFFER,
-      env: process.env,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
       windowsHide: true,
     });
     return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
@@ -125,8 +117,62 @@ async function safeGitExec(
   }
 }
 
+function extractNthSpaceTail(record: string, spaceCount: number): string {
+  let seen = 0;
+  for (let i = 0; i < record.length; i++) {
+    if (record.charCodeAt(i) === 32) {
+      seen++;
+      if (seen === spaceCount) {
+        return record.slice(i + 1);
+      }
+    }
+  }
+  return '';
+}
+
+interface ResolvedGitLayout {
+  absGitIndexPath: string;
+  isExternalGitDir: boolean;
+}
+
+async function resolveGitLayout(resolvedRoot: string): Promise<ResolvedGitLayout> {
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+  const res = await safeGitExec(resolvedRoot, [
+    'rev-parse',
+    '--git-path',
+    'index',
+    '--git-dir',
+    '--git-common-dir',
+  ]);
+  const lines = res.ok
+    ? res.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+    : [];
+  const rawIndex = lines[0] || path.join('.git', 'index');
+  const rawGitDir = lines[1] || '.git';
+  const rawCommonDir = lines[2] || rawGitDir;
+
+  const absGitIndexPath = path.isAbsolute(rawIndex)
+    ? rawIndex
+    : path.resolve(resolvedRoot, rawIndex);
+  const absGitDir = path.isAbsolute(rawGitDir)
+    ? rawGitDir
+    : path.resolve(resolvedRoot, rawGitDir);
+  const absCommonDir = path.isAbsolute(rawCommonDir)
+    ? rawCommonDir
+    : path.resolve(resolvedRoot, rawCommonDir);
+
+  const isExternalGitDir =
+    !absGitDir.startsWith(rootPrefix) || !absCommonDir.startsWith(rootPrefix);
+
+  return { absGitIndexPath, isExternalGitDir };
+}
+
 async function computeWorkingTreeSnapshot(
   repoPath: string,
+  cachedLayout?: ResolvedGitLayout | null,
 ): Promise<InternalFingerprintSnapshot> {
   const resolvedRoot = path.resolve(repoPath);
   const rootStat = await fs.stat(resolvedRoot);
@@ -134,13 +180,30 @@ async function computeWorkingTreeSnapshot(
     throw new Error(`Repository path is not a directory: ${resolvedRoot}`);
   }
 
-  // Single `git status` call derives both WorkingTreeStatus and fingerprint data (no duplicate subprocess)
-  const [porcelainRes, headRes] = await Promise.all([
-    safeGitExec(resolvedRoot, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall']),
-    safeGitExec(resolvedRoot, ['rev-parse', 'HEAD']),
+  // Single atomic `git status --porcelain=v2 --branch -uall -z` subprocess gives
+  // HEAD SHA, current branch, and exact NUL-delimited file statuses without escaping bugs.
+  const [porcelainRes, layout] = await Promise.all([
+    safeGitExec(resolvedRoot, [
+      '-c',
+      'core.quotepath=false',
+      'status',
+      '--porcelain=v2',
+      '--branch',
+      '-uall',
+      '-z',
+    ]),
+    cachedLayout ? Promise.resolve(cachedLayout) : resolveGitLayout(resolvedRoot),
   ]);
 
-  const headSha = headRes.ok ? headRes.stdout.trim() || 'UNBORN' : 'UNBORN';
+  let headSha = 'UNBORN';
+  let currentBranch = '';
+  let gitIndexSig = 'missing';
+  try {
+    const idxStat = await fs.stat(layout.absGitIndexPath);
+    gitIndexSig = `${idxStat.size}:${idxStat.mtimeMs}`;
+  } catch {
+    gitIndexSig = 'missing';
+  }
   const porcelainLines: string[] = [];
   const dirtySet = new Set<string>();
   const porcelainByFile = new Map<string, string>();
@@ -151,13 +214,60 @@ async function computeWorkingTreeSnapshot(
   const statusSeenFiles = new Set<string>();
 
   if (porcelainRes.ok && porcelainRes.stdout) {
-    for (const line of porcelainRes.stdout.split(/\r?\n/)) {
-      if (line.length < 4) continue;
-      const x = line[0];
-      const y = line[1];
-      if (x === '!' && y === '!') continue;
+    const records = porcelainRes.stdout.split('\0');
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (!rec) continue;
 
-      const filePath = normalizePorcelainPath(line.slice(3));
+      if (rec.startsWith('# ')) {
+        if (rec.startsWith('# branch.oid ')) {
+          const oid = rec.slice('# branch.oid '.length).trim();
+          headSha = oid && oid !== '(initial)' ? oid : 'UNBORN';
+        } else if (rec.startsWith('# branch.head ')) {
+          const head = rec.slice('# branch.head '.length).trim();
+          currentBranch = head === '(detached)' ? 'HEAD' : head;
+        }
+        continue;
+      }
+
+      const tag = rec[0];
+      if (tag === '!') continue;
+
+      let x = '.';
+      let y = '.';
+      let rawFilePath = '';
+      let fingerprintLine = rec;
+
+      if (tag === '?') {
+        if (rec.length < 3 || rec[1] !== ' ') continue;
+        x = '?';
+        y = '?';
+        rawFilePath = rec.slice(2);
+      } else if (tag === '1') {
+        if (rec.length < 5 || rec[1] !== ' ') continue;
+        x = rec[2];
+        y = rec[3];
+        rawFilePath = extractNthSpaceTail(rec, 8);
+      } else if (tag === '2') {
+        if (rec.length < 5 || rec[1] !== ' ') continue;
+        x = rec[2];
+        y = rec[3];
+        rawFilePath = extractNthSpaceTail(rec, 9);
+        // Porcelain v2 `-z` emits `<origPath>` as the immediately following NUL-delimited record
+        const origPath = i + 1 < records.length ? records[++i] : '';
+        if (origPath) {
+          fingerprintLine = `${rec}\t${origPath}`;
+        }
+      } else if (tag === 'u') {
+        if (rec.length < 5 || rec[1] !== ' ') continue;
+        x = rec[2];
+        y = rec[3];
+        rawFilePath = extractNthSpaceTail(rec, 10);
+      } else {
+        continue;
+      }
+
+      const filePath = normalizeRelPath(rawFilePath);
       if (!filePath) continue;
 
       // Ignore PrismReview's own metadata (.review-rules/) and build caches so saving
@@ -167,12 +277,12 @@ async function computeWorkingTreeSnapshot(
       if (x === '?' && y === '?') {
         untrackedFiles++;
       } else {
-        if (x !== ' ' && x !== '?') stagedFiles++;
-        if (y !== ' ' && y !== '?') unstagedFiles++;
+        if (x !== '.' && x !== ' ' && x !== '?') stagedFiles++;
+        if (y !== '.' && y !== ' ' && y !== '?') unstagedFiles++;
       }
       statusSeenFiles.add(filePath);
 
-      porcelainLines.push(line);
+      porcelainLines.push(fingerprintLine);
       dirtySet.add(filePath);
       porcelainByFile.set(filePath, `${x}${y}`);
     }
@@ -218,6 +328,8 @@ async function computeWorkingTreeSnapshot(
 
   const hash = crypto.createHash('sha1');
   hash.update(`head:${headSha}\n`);
+  hash.update(`branch:${currentBranch}\n`);
+  hash.update(`git-index:${gitIndexSig}\n`);
   hash.update(
     `counts:${workingTree.stagedFiles}:${workingTree.unstagedFiles}:${workingTree.untrackedFiles}:${workingTree.totalFiles}\n`,
   );
@@ -230,6 +342,9 @@ async function computeWorkingTreeSnapshot(
 
   return {
     fingerprint: hash.digest('hex'),
+    headSha,
+    currentBranch,
+    gitIndexSig,
     workingTree,
     dirtyFiles,
     fileStats,
@@ -258,6 +373,8 @@ function collectChangedFiles(
   nextStats: Map<string, string>,
   prevPorcelain: Map<string, string>,
   nextPorcelain: Map<string, string>,
+  indexChanged: boolean,
+  headChanged: boolean,
 ): string[] {
   const result = new Set<string>();
   const gitHints: string[] = [];
@@ -288,7 +405,20 @@ function collectChangedFiles(
     }
   }
 
-  if (result.size === 0) {
+  // Always preserve `.git/index` & `.git/HEAD` markers when the index/HEAD changed (even if
+  // workspace files also changed in the same debounce window) so Desktop staged-mode refresh
+  // (`indexTouched`) triggers reliably on `git add -p` and simultaneous edit + `git add`!
+  const preservedGitPaths: string[] = [];
+  const hasIndexHint = gitHints.some((h) => h === '.git/index' || h.startsWith('.git/index'));
+  const hasHeadHint = gitHints.some((h) => h === '.git/HEAD' || h.startsWith('.git/refs/'));
+  if (indexChanged || hasIndexHint) {
+    preservedGitPaths.push('.git/index');
+  }
+  if (headChanged || hasHeadHint) {
+    preservedGitPaths.push('.git/HEAD');
+  }
+
+  if (result.size === 0 && preservedGitPaths.length === 0) {
     for (const file of nextDirty) {
       if (!isIgnoredWatchPath(file)) {
         result.add(file);
@@ -296,13 +426,29 @@ function collectChangedFiles(
       }
     }
   }
-  if (result.size === 0) {
+  if (result.size === 0 && preservedGitPaths.length === 0) {
     for (const hint of gitHints) {
-      result.add(hint);
+      preservedGitPaths.push(hint);
     }
   }
 
-  return Array.from(result).slice(0, MAX_EMITTED_CHANGED_FILES);
+  const maxWorkspaceFiles = Math.max(0, MAX_EMITTED_CHANGED_FILES - preservedGitPaths.length);
+  const combined: string[] = [];
+  const seen = new Set<string>();
+  for (const file of Array.from(result).slice(0, maxWorkspaceFiles)) {
+    if (!seen.has(file)) {
+      seen.add(file);
+      combined.push(file);
+    }
+  }
+  for (const gitPath of preservedGitPaths) {
+    if (!seen.has(gitPath) && combined.length < MAX_EMITTED_CHANGED_FILES) {
+      seen.add(gitPath);
+      combined.push(gitPath);
+    }
+  }
+
+  return combined;
 }
 
 export function startWorkingTreeWatch(
@@ -317,7 +463,12 @@ export function startWorkingTreeWatch(
   let ready = false;
   let checking = false;
   let pendingRecheck = false;
+  let cachedGitLayout: ResolvedGitLayout | null = null;
+  let adjustedWorktreePoll = false;
   let lastFingerprint: string | null = null;
+  let lastHeadSha: string | null = null;
+  let lastBranch: string | null = null;
+  let lastGitIndexSig: string | null = null;
   let lastDirtyFiles = new Set<string>();
   let lastFileStats = new Map<string, string>();
   let lastPorcelainByFile = new Map<string, string>();
@@ -350,7 +501,22 @@ export function startWorkingTreeWatch(
     pendingHintFiles.clear();
 
     try {
-      const snapshot = await computeWorkingTreeSnapshot(resolvedRepoPath);
+      if (!cachedGitLayout) {
+        cachedGitLayout = await resolveGitLayout(resolvedRepoPath);
+        if (closed) return;
+        // Worktrees store `.git/refs/heads/*` outside `resolvedRepoPath`, so keep a faster
+        // 3s safety poll for external gitdirs while normal repos stay calm at 15s.
+        if (
+          fsWatchAvailable &&
+          cachedGitLayout.isExternalGitDir &&
+          !adjustedWorktreePoll &&
+          opts?.pollIntervalMs === undefined
+        ) {
+          adjustedWorktreePoll = true;
+          startPollTimer(DEFAULT_POLL_WORKTREE_MS);
+        }
+      }
+      const snapshot = await computeWorkingTreeSnapshot(resolvedRepoPath, cachedGitLayout);
       if (closed) return;
 
       const timestamp = new Date().toISOString();
@@ -358,6 +524,9 @@ export function startWorkingTreeWatch(
       if (!ready) {
         ready = true;
         lastFingerprint = snapshot.fingerprint;
+        lastHeadSha = snapshot.headSha;
+        lastBranch = snapshot.currentBranch;
+        lastGitIndexSig = snapshot.gitIndexSig;
         lastDirtyFiles = new Set(snapshot.dirtyFiles);
         lastFileStats = snapshot.fileStats;
         lastPorcelainByFile = snapshot.porcelainByFile;
@@ -367,9 +536,17 @@ export function startWorkingTreeWatch(
           fingerprint: snapshot.fingerprint,
           changedFiles: [],
           workingTree: snapshot.workingTree,
+          headSha: snapshot.headSha,
+          ...(snapshot.currentBranch ? { currentBranch: snapshot.currentBranch } : {}),
+          headChanged: false,
           timestamp,
         });
       } else if (snapshot.fingerprint !== lastFingerprint) {
+        const indexChanged =
+          lastGitIndexSig !== null && snapshot.gitIndexSig !== lastGitIndexSig;
+        const headChanged =
+          (lastHeadSha !== null && snapshot.headSha !== lastHeadSha) ||
+          (lastBranch !== null && snapshot.currentBranch !== lastBranch);
         const changedFiles = collectChangedFiles(
           hints,
           lastDirtyFiles,
@@ -378,8 +555,13 @@ export function startWorkingTreeWatch(
           snapshot.fileStats,
           lastPorcelainByFile,
           snapshot.porcelainByFile,
+          indexChanged,
+          headChanged,
         );
         lastFingerprint = snapshot.fingerprint;
+        lastHeadSha = snapshot.headSha;
+        lastBranch = snapshot.currentBranch;
+        lastGitIndexSig = snapshot.gitIndexSig;
         lastDirtyFiles = new Set(snapshot.dirtyFiles);
         lastFileStats = snapshot.fileStats;
         lastPorcelainByFile = snapshot.porcelainByFile;
@@ -389,6 +571,9 @@ export function startWorkingTreeWatch(
           fingerprint: snapshot.fingerprint,
           changedFiles,
           workingTree: snapshot.workingTree,
+          headSha: snapshot.headSha,
+          ...(snapshot.currentBranch ? { currentBranch: snapshot.currentBranch } : {}),
+          headChanged,
           timestamp,
         });
       }

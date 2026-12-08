@@ -68,22 +68,59 @@ function resolveDefaultCliDistPath(): string {
   return path.resolve(engineRoot, 'dist/cli.js');
 }
 
-function resolveMcpServerSpec(homeDir: string, cliScriptPath?: string): McpServerSpec {
+/**
+ * Resolves an absolute `node` executable path from `process.execPath` when running under
+ * a real Node.js binary on the target platform so macOS GUI IDEs (Cursor, Windsurf, VS Code,
+ * Claude Desktop) with stripped launchd `$PATH` launch `@prism/engine` MCP reliably.
+ */
+function resolveAbsoluteNodeCommand(platform: NodeJS.Platform): string {
+  if (platform === process.platform) {
+    const execPath = process.execPath?.trim();
+    if (execPath && path.isAbsolute(execPath)) {
+      const base = path.basename(execPath).toLowerCase();
+      const isNodeBinary =
+        platform === 'win32'
+          ? base === 'node.exe' || base === 'node'
+          : base === 'node' || /^node(?:[-.]?v?\d[\d.]*)?$/.test(base);
+      if (isNodeBinary) {
+        try {
+          if (fs.statSync(execPath).isFile()) {
+            return execPath;
+          }
+        } catch {
+          // Fall back to bare 'node'
+        }
+      }
+    }
+  }
+  return 'node';
+}
+
+function resolveMcpServerSpec(
+  homeDir: string,
+  platform: NodeJS.Platform,
+  cliScriptPath?: string,
+): McpServerSpec {
+  const applyNodePath = (snippet: { command: string; args: string[] }): McpServerSpec => ({
+    command: snippet.command === 'node' ? resolveAbsoluteNodeCommand(platform) : snippet.command,
+    args: [...snippet.args],
+  });
+
   const explicit = cliScriptPath?.trim();
   if (explicit) {
     const expanded = expandHomeWithBase(explicit, homeDir);
     const snippet = getMcpConfigSnippet(expanded);
-    return { command: snippet.command, args: [...snippet.args] };
+    return applyNodePath(snippet);
   }
 
   const installedWrapper = path.join(homeDir, '.local', 'bin', 'prism');
   if (fs.existsSync(installedWrapper)) {
     const snippet = getMcpConfigSnippet(installedWrapper);
-    return { command: snippet.command, args: [...snippet.args] };
+    return applyNodePath(snippet);
   }
 
   const snippet = getMcpConfigSnippet(resolveDefaultCliDistPath());
-  return { command: snippet.command, args: [...snippet.args] };
+  return applyNodePath(snippet);
 }
 
 function resolveVscodeUserDir(homeDir: string, platform: NodeJS.Platform): string {
@@ -116,7 +153,7 @@ function getClientDescriptor(
       const claudeDir = path.join(homeDir, '.claude');
       return {
         client,
-        label: 'Claude Code',
+        label: 'Claude Code (~/.claude.json)',
         configPath: path.join(homeDir, '.claude.json'),
         detectionPaths: [claudeDir],
         format: 'json-mcp-servers',
@@ -177,20 +214,70 @@ function createTimestampedBackup(configPath: string): string {
   if (fs.existsSync(backupPath)) {
     backupPath = `${backupPath}-${crypto.randomBytes(3).toString('hex')}`;
   }
+  const origMode = fs.statSync(configPath).mode & 0o777;
   fs.copyFileSync(configPath, backupPath);
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(backupPath, origMode);
+    } catch {
+      // ignore chmod failures on restricted filesystems
+    }
+  }
   return backupPath;
 }
 
+function resolveWritableTargetPath(filePath: string): string {
+  try {
+    const lstat = fs.lstatSync(filePath);
+    if (lstat.isSymbolicLink()) {
+      try {
+        return fs.realpathSync(filePath);
+      } catch {
+        // Dangling symlink: preserve the symlink by writing to its resolved link target
+        const linkTarget = fs.readlinkSync(filePath);
+        return path.resolve(path.dirname(filePath), linkTarget);
+      }
+    }
+  } catch {
+    // Path does not exist yet
+  }
+  return filePath;
+}
+
 function writeFileAtomicSync(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
+  // Resolve symlinked dotfiles (e.g. ~/.claude.json -> ~/dotfiles/claude.json) so atomic rename
+  // updates the symlink target in-place instead of destructively replacing the symlink with a regular file.
+  const targetPath = resolveWritableTargetPath(filePath);
+  const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
+
+  // Preserve original POSIX permissions (e.g. 0o600 on ~/.claude.json containing OAuth tokens)
+  let existingMode: number | undefined;
+  try {
+    const stat = fs.statSync(targetPath);
+    if (stat.isFile()) {
+      existingMode = stat.mode & 0o777;
+    }
+  } catch {
+    existingMode = undefined;
+  }
+
   const tmpPath = path.join(
     dir,
-    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`,
+    `.${path.basename(targetPath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`,
   );
   try {
-    fs.writeFileSync(tmpPath, content, 'utf8');
-    fs.renameSync(tmpPath, filePath);
+    fs.writeFileSync(
+      tmpPath,
+      content,
+      existingMode !== undefined
+        ? { encoding: 'utf8', mode: existingMode }
+        : { encoding: 'utf8' },
+    );
+    if (existingMode !== undefined && process.platform !== 'win32') {
+      fs.chmodSync(tmpPath, existingMode);
+    }
+    fs.renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) {
@@ -395,6 +482,9 @@ function installJsonClient(
 interface ParsedCodexSection {
   headerLineIndex: number;
   endLineIndex: number; // exclusive
+  isInlineTable?: boolean;
+  inlineLineIndex?: number;
+  malformedArgs?: boolean;
   command?: string;
   commandLineIndex?: number;
   args?: string[];
@@ -667,11 +757,195 @@ function parseTomlStringArray(
   return { values, endLineInclusive };
 }
 
+interface ParsedInlineTomlEntry {
+  raw: string;
+  key: string;
+  rawValue: string;
+}
+
+interface ParsedInlineCodexTable {
+  prefix: string;
+  suffix: string;
+  entries: ParsedInlineTomlEntry[];
+  command?: string;
+  args?: string[];
+  malformedArgs?: boolean;
+}
+
+function normalizeInlineTomlKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const decoded = JSON.parse(trimmed);
+      if (typeof decoded === 'string') return decoded;
+    } catch {
+      // fallback to stripped
+    }
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function splitTopLevelInlineTomlEntries(inner: string): string[] | null {
+  const parts: string[] = [];
+  let start = 0;
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (c === "'") inSingle = false;
+      continue;
+    }
+    if (c === '"') {
+      inDouble = true;
+    } else if (c === "'") {
+      inSingle = true;
+    } else if (c === '{') {
+      braceDepth++;
+    } else if (c === '}') {
+      braceDepth--;
+      if (braceDepth < 0) return null;
+    } else if (c === '[') {
+      bracketDepth++;
+    } else if (c === ']') {
+      bracketDepth--;
+      if (bracketDepth < 0) return null;
+    } else if (c === ',' && braceDepth === 0 && bracketDepth === 0) {
+      const segment = inner.slice(start, i).trim();
+      if (segment.length > 0) parts.push(segment);
+      start = i + 1;
+    }
+  }
+
+  if (inDouble || inSingle || braceDepth !== 0 || bracketDepth !== 0) {
+    return null;
+  }
+
+  const tail = inner.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
+}
+
+function findTopLevelEqualsIndex(segment: string): number {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (c === "'") inSingle = false;
+      continue;
+    }
+    if (c === '"') inDouble = true;
+    else if (c === "'") inSingle = true;
+    else if (c === '=') return i;
+  }
+  return -1;
+}
+
+function parseInlineCodexEntry(line: string): ParsedInlineCodexTable | null {
+  const braceStart = line.indexOf('{');
+  if (braceStart === -1) return null;
+
+  // Locate the matching closing `}` outside quotes and nested inline tables (e.g. `env = { ... }`)
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let braceDepth = 0;
+  let braceEnd = -1;
+
+  for (let i = braceStart; i < line.length; i++) {
+    const c = line[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (c === "'") inSingle = false;
+      continue;
+    }
+    if (c === '"') inDouble = true;
+    else if (c === "'") inSingle = true;
+    else if (c === '{') braceDepth++;
+    else if (c === '}') {
+      braceDepth--;
+      if (braceDepth === 0) {
+        braceEnd = i;
+        break;
+      }
+    }
+  }
+
+  if (braceEnd <= braceStart) return null;
+
+  const prefix = line.slice(0, braceStart);
+  const inner = line.slice(braceStart + 1, braceEnd);
+  const suffix = line.slice(braceEnd + 1);
+
+  const rawSegments = splitTopLevelInlineTomlEntries(inner);
+  if (!rawSegments) {
+    return { prefix, suffix, entries: [], malformedArgs: true };
+  }
+
+  const entries: ParsedInlineTomlEntry[] = [];
+  let command: string | undefined;
+  let args: string[] | undefined;
+  let malformedArgs = false;
+
+  for (const rawSeg of rawSegments) {
+    const eqIdx = findTopLevelEqualsIndex(rawSeg);
+    if (eqIdx === -1) {
+      return { prefix, suffix, entries: [], malformedArgs: true };
+    }
+    const key = normalizeInlineTomlKey(rawSeg.slice(0, eqIdx));
+    const rawValue = rawSeg.slice(eqIdx + 1).trim();
+    entries.push({ raw: rawSeg, key, rawValue });
+
+    if (key === 'command') {
+      const parsedCmd = parseTomlStringValue(rawValue);
+      if (parsedCmd !== null) command = parsedCmd;
+    } else if (key === 'args') {
+      const parsedArgs = parseTomlStringArray([rawValue], 0, 1, rawValue);
+      if (parsedArgs) {
+        args = parsedArgs.values;
+      } else {
+        malformedArgs = true;
+      }
+    }
+  }
+
+  return { prefix, suffix, entries, command, args, ...(malformedArgs ? { malformedArgs: true } : {}) };
+}
+
 function findPrismCodexSection(content: string): ParsedCodexSection | null {
   const lines = content.split(/\r?\n/);
 
   let headerLineIndex = -1;
   let endLineIndex = lines.length;
+  let currentTable: string[] | null = null;
+  let inlineMatch: ParsedCodexSection | null = null;
   let inMultilineQuote: '"""' | "'''" | null = null;
   let bracketDepth = 0;
 
@@ -682,6 +956,7 @@ function findPrismCodexSection(content: string): ParsedCodexSection | null {
     if (!inMultilineQuote && bracketDepth === 0) {
       const header = parseTomlTableHeader(line);
       if (header) {
+        currentTable = header;
         if (headerLineIndex === -1) {
           if (isPrismCodexHeader(header)) {
             headerLineIndex = i;
@@ -689,6 +964,29 @@ function findPrismCodexSection(content: string): ParsedCodexSection | null {
         } else {
           endLineIndex = i;
           break;
+        }
+      } else if (
+        headerLineIndex === -1 &&
+        !inlineMatch &&
+        currentTable &&
+        currentTable.length === 1 &&
+        currentTable[0] === 'mcp_servers'
+      ) {
+        // Detect inline table: `prism-review = { command = "...", args = [...] }`
+        const inlineRe = new RegExp(
+          `^\\s*(?:${PRISM_SERVER_KEY}|["']${PRISM_SERVER_KEY}["'])\\s*=\\s*\\{`,
+        );
+        if (inlineRe.test(line)) {
+          const parsedInline = parseInlineCodexEntry(line);
+          inlineMatch = {
+            headerLineIndex: i,
+            endLineIndex: i + 1,
+            isInlineTable: true,
+            inlineLineIndex: i,
+            ...(!parsedInline || parsedInline.malformedArgs ? { malformedArgs: true } : {}),
+            ...(parsedInline?.command !== undefined ? { command: parsedInline.command } : {}),
+            ...(parsedInline?.args !== undefined ? { args: parsedInline.args } : {}),
+          };
         }
       }
     }
@@ -738,7 +1036,9 @@ function findPrismCodexSection(content: string): ParsedCodexSection | null {
     }
   }
 
-  if (headerLineIndex === -1) return null;
+  if (headerLineIndex === -1) {
+    return inlineMatch;
+  }
 
   const section: ParsedCodexSection = {
     headerLineIndex,
@@ -766,6 +1066,7 @@ function findPrismCodexSection(content: string): ParsedCodexSection | null {
         section.argsEndLineIndex = parsedArgs.endLineInclusive;
         i = parsedArgs.endLineInclusive;
       } else {
+        section.malformedArgs = true;
         section.argsStartLineIndex = i;
         section.argsEndLineIndex = i;
       }
@@ -840,6 +1141,16 @@ function installCodexClient(
   const existingSection = existingContent ? findPrismCodexSection(existingContent) : null;
 
   if (existingSection) {
+    if (existingSection.malformedArgs) {
+      return {
+        ok: false,
+        client: descriptor.client,
+        configPath: descriptor.configPath,
+        action: 'already-configured',
+        message: `Refused to modify malformed Codex TOML (unclosed or invalid args array in [mcp_servers.${PRISM_SERVER_KEY}]). Please fix ${descriptor.configPath} manually first.`,
+      };
+    }
+
     const sameCommand = existingSection.command === spec.command;
     const sameArgs = stringArraysEqual(existingSection.args, spec.args);
     if (sameCommand && sameArgs) {
@@ -849,6 +1160,62 @@ function installCodexClient(
         configPath: descriptor.configPath,
         action: 'already-configured',
         message: `PrismReview MCP server is already configured for ${descriptor.label}.`,
+      };
+    }
+
+    // Handle inline table `[mcp_servers]\nprism-review = { ... }` by updating ONLY command & args in-place,
+    // preserving all extra user keys (e.g. `env = { ... }`, `startup_timeout_sec = 45`) and trailing comments.
+    if (existingSection.isInlineTable && existingSection.inlineLineIndex !== undefined) {
+      const lines = existingContent.split(/\r?\n/);
+      const originalLine = lines[existingSection.inlineLineIndex];
+      const parsedInline = parseInlineCodexEntry(originalLine);
+      const { commandLine, argsLine } = formatCodexTomlAssignments(spec);
+
+      let inlineReplacement: string;
+      if (parsedInline && !parsedInline.malformedArgs) {
+        const updatedEntries: string[] = [];
+        let replacedCommand = false;
+        let replacedArgs = false;
+
+        for (const entry of parsedInline.entries) {
+          if (entry.key === 'command') {
+            updatedEntries.push(commandLine);
+            replacedCommand = true;
+          } else if (entry.key === 'args') {
+            updatedEntries.push(argsLine);
+            replacedArgs = true;
+          } else {
+            updatedEntries.push(entry.raw);
+          }
+        }
+
+        if (!replacedCommand) {
+          updatedEntries.unshift(commandLine);
+        }
+        if (!replacedArgs) {
+          const cmdIdx = updatedEntries.indexOf(commandLine);
+          updatedEntries.splice(cmdIdx >= 0 ? cmdIdx + 1 : 0, 0, argsLine);
+        }
+
+        inlineReplacement = `${parsedInline.prefix}{ ${updatedEntries.join(', ')} }${parsedInline.suffix}`;
+      } else {
+        inlineReplacement = `${PRISM_SERVER_KEY} = { ${commandLine}, ${argsLine} }`;
+      }
+
+      lines[existingSection.inlineLineIndex] = inlineReplacement;
+      let updatedContent = lines.join(eol);
+      if (!updatedContent.endsWith(eol)) {
+        updatedContent += eol;
+      }
+      const backupPath = createTimestampedBackup(descriptor.configPath);
+      writeFileAtomicSync(descriptor.configPath, updatedContent);
+      return {
+        ok: true,
+        client: descriptor.client,
+        configPath: descriptor.configPath,
+        action: 'updated',
+        backupPath,
+        message: `Updated inline PrismReview MCP server configuration for ${descriptor.label}.`,
       };
     }
 
@@ -993,7 +1360,7 @@ export function installMcpForClient(
   const homeDir = resolveHomeDir(opts);
   const platform = opts?.platform ?? process.platform;
   const descriptor = getClientDescriptor(client, homeDir, platform);
-  const spec = resolveMcpServerSpec(homeDir, opts?.cliScriptPath);
+  const spec = resolveMcpServerSpec(homeDir, platform, opts?.cliScriptPath);
 
   if (descriptor.format === 'codex-toml') {
     return installCodexClient(descriptor, spec);

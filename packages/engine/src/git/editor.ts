@@ -1,8 +1,9 @@
-import { spawn } from 'node:child_process';
+import { execFile as execFileCb, spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type {
   DetectedEditor,
   EditorId,
@@ -10,6 +11,8 @@ import type {
   OpenInEditorRequest,
   OpenInEditorResponse,
 } from '@prism/shared';
+
+const execFileAsync = promisify(execFileCb);
 
 interface EditorDefinition {
   id: Exclude<EditorId, 'default'>;
@@ -307,7 +310,53 @@ const DANGEROUS_DEFAULT_OPEN_EXTENSIONS = new Set([
   '.ps1',
   '.jar',
   '.out',
+  '.js',
+  '.jse',
+  '.wsf',
+  '.wsh',
+  '.hta',
+  '.lnk',
+  '.url',
+  '.reg',
+  '.scr',
+  '.pif',
+  '.terminal',
+  '.webloc',
+  '.inetloc',
+  '.desktop',
 ]);
+
+const WINDOWS_SHELL_META_RE = /[&|;<>^%!$()"\r\n]/;
+
+function expandHomeDir(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function hasGitPathSegment(targetPath: string): boolean {
+  const segments = targetPath
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((s) => s.trim().toLowerCase());
+  return segments.includes('.git');
+}
+
+async function isValidGitRepo(realRepoPath: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: realRepoPath,
+      timeout: 4_000,
+      windowsHide: true,
+    });
+    return stdout.trim() === 'true';
+  } catch {
+    return false;
+  }
+}
 
 const TEXT_SOURCE_EXTENSIONS = new Set([
   '.ts',
@@ -367,10 +416,14 @@ async function verifyTargetPathSecurity(
   if (typeof filePath !== 'string' || filePath.trim().length === 0 || filePath.includes('\0')) {
     return { ok: false, error: 'Đường dẫn file không hợp lệ.' };
   }
+  if (hasGitPathSegment(filePath)) {
+    return { ok: false, error: 'Từ chối mở tệp tin bên trong thư mục .git.' };
+  }
 
   let repoReal: string;
   try {
-    repoReal = await fs.realpath(repoPath);
+    const expandedRepo = path.resolve(expandHomeDir(repoPath));
+    repoReal = await fs.realpath(expandedRepo);
     const repoStat = await fs.stat(repoReal);
     if (!repoStat.isDirectory()) {
       return { ok: false, error: 'Đường dẫn repository không phải là thư mục.' };
@@ -382,6 +435,10 @@ async function verifyTargetPathSecurity(
     return { ok: false, error: 'Không tìm thấy thư mục repository.' };
   }
 
+  if (!(await isValidGitRepo(repoReal))) {
+    return { ok: false, error: 'Thư mục không phải là Git repository hợp lệ.' };
+  }
+
   const targetPath = path.resolve(repoReal, filePath);
   if (!isContainedInDir(repoReal, targetPath)) {
     return { ok: false, error: 'Đường dẫn file vượt ra ngoài phạm vi repository.' };
@@ -391,6 +448,10 @@ async function verifyTargetPathSecurity(
     const targetReal = await fs.realpath(targetPath);
     if (!isContainedInDir(repoReal, targetReal)) {
       return { ok: false, error: 'Symlink file vượt ra ngoài phạm vi repository.' };
+    }
+    const relAfterReal = path.relative(repoReal, targetReal);
+    if (hasGitPathSegment(relAfterReal)) {
+      return { ok: false, error: 'Từ chối mở symlink trỏ vào thư mục .git.' };
     }
     const targetStat = await fs.stat(targetReal);
     if (!targetStat.isFile()) {
@@ -512,7 +573,10 @@ function buildLaunchAttempts(
           attempts.push({ command: 'open', args: [targetPath] });
         }
       } else if (process.platform === 'win32') {
-        attempts.push({ command: 'cmd', args: ['/c', 'start', '', targetPath] });
+        if (WINDOWS_SHELL_META_RE.test(targetPath)) {
+          return [];
+        }
+        attempts.push({ command: 'explorer.exe', args: [targetPath] });
       } else {
         attempts.push({ command: 'xdg-open', args: [targetPath] });
       }
@@ -537,6 +601,20 @@ function spawnDetached(
       resolve(result);
     };
 
+    // Never pass shell: true with untrusted file paths; reject Windows shell metacharacters
+    // on batch wrappers and default-open paths to prevent command injection.
+    if (
+      process.platform === 'win32' &&
+      /\.(cmd|bat)$/i.test(command) &&
+      args.some((arg) => WINDOWS_SHELL_META_RE.test(arg))
+    ) {
+      finish({
+        ok: false,
+        error: 'Từ chối truyền đường dẫn chứa ký tự shell metacharacter tới trình bao .cmd/.bat.',
+      });
+      return;
+    }
+
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(command, args, {
@@ -544,7 +622,7 @@ function spawnDetached(
         stdio: 'ignore',
         env,
         windowsHide: true,
-        shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(command),
+        shell: false,
       });
     } catch (err: unknown) {
       finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -600,7 +678,9 @@ function spawnDetached(
   });
 }
 
-export async function openInEditor(req: OpenInEditorRequest): Promise<OpenInEditorResponse> {
+export async function openInEditor(
+  req: OpenInEditorRequest,
+): Promise<OpenInEditorResponse & { statusCode?: number }> {
   const line = Math.max(1, Math.floor(Number.isFinite(req.line) ? (req.line as number) : 1));
   const column = Math.max(
     1,
@@ -635,18 +715,44 @@ export async function openInEditor(req: OpenInEditorRequest): Promise<OpenInEdit
           installed: true,
         });
 
+  const extLower = path.extname(security.absolutePath).toLowerCase();
+  if (chosenEditor.id === 'default' && DANGEROUS_DEFAULT_OPEN_EXTENSIONS.has(extLower)) {
+    return {
+      opened: false,
+      editor: chosenEditor.id,
+      editorLabel: chosenEditor.label,
+      absolutePath: '',
+      line,
+      statusCode: 403,
+      error: `Từ chối mở tệp có phần mở rộng nguy hiểm (${extLower}) bằng trình mở mặc định của hệ thống.`,
+    };
+  }
+
+  if (chosenEditor.id === 'default' && security.isPosixExecutable) {
+    return {
+      opened: false,
+      editor: chosenEditor.id,
+      editorLabel: chosenEditor.label,
+      absolutePath: '',
+      line,
+      statusCode: 403,
+      error: 'Từ chối mở tệp có quyền thực thi (POSIX +x) bằng trình mở mặc định của hệ thống.',
+    };
+  }
+
   if (
-    chosenEditor.id === 'default' &&
-    security.isPosixExecutable &&
-    !TEXT_SOURCE_EXTENSIONS.has(path.extname(security.absolutePath).toLowerCase())
+    process.platform === 'win32' &&
+    (chosenEditor.id === 'default' || (chosenEditor.cliPath && /\.(cmd|bat)$/i.test(chosenEditor.cliPath))) &&
+    WINDOWS_SHELL_META_RE.test(security.absolutePath)
   ) {
     return {
       opened: false,
       editor: chosenEditor.id,
       editorLabel: chosenEditor.label,
-      absolutePath: security.absolutePath,
+      absolutePath: '',
       line,
-      error: 'Từ chối mở tệp có quyền thực thi (POSIX +x) bằng trình mở mặc định của hệ thống.',
+      statusCode: 403,
+      error: 'Từ chối mở tệp chứa ký tự shell metacharacter không an toàn trên Windows.',
     };
   }
 
@@ -656,7 +762,7 @@ export async function openInEditor(req: OpenInEditorRequest): Promise<OpenInEdit
       opened: false,
       editor: chosenEditor.id,
       editorLabel: chosenEditor.label,
-      absolutePath: security.absolutePath,
+      absolutePath: '',
       line,
       error: `Không tìm thấy lệnh mở editor "${chosenEditor.label}".`,
     };

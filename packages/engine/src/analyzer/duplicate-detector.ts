@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import type {
@@ -51,6 +52,7 @@ const GENERIC_HELPER_TOKENS = new Set([
   'or',
   'util',
   'helper',
+  'pipe',
   'fn',
   'func',
   'handle',
@@ -115,14 +117,101 @@ const TRIVIAL_LITERALS = new Set([
   'put',
   'patch',
   'delete',
+  'ok',
+  'id',
+  'name',
+  'status',
+  'type',
+  'label',
+  'value',
+  'title',
+  'key',
+  'text',
+  'code',
+  'na',
+  'n/a',
+  'xs',
+  'sm',
+  'md',
+  'lg',
+  'xl',
+  'xxl',
+  '2xl',
+  'foo',
+  'bar',
+  'baz',
+  'qux',
+  'test',
+  'demo',
+  'sample',
+  'temp',
+  'tmp',
+  'on',
+  'off',
+  'up',
+  'down',
+  'left',
+  'right',
+  'top',
+  'bottom',
+  'start',
+  'end',
+  'min',
+  'max',
+  'a',
+  'b',
+  'c',
+  'x',
+  'y',
+  'z',
 ]);
 
 function isDomainSpecificLiteral(raw: string): boolean {
   const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || TRIVIAL_LITERALS.has(lower) || DOMAIN_STATUS_LITERALS.has(lower)) {
+    return false;
+  }
   // Multi-word / compound tokens (snake_case, kebab-case, paths, namespaces, spaces)
   if (/[_\-/.:\s]/.test(trimmed) && trimmed.length >= 5) return true;
   // Longer non-trivial domain enum words (e.g. CANCELLED, REFUNDED, SHIPPING)
   if (!/^-?\d+(?:\.\d+)?$/.test(trimmed) && trimmed.length >= 7) return true;
+  return false;
+}
+
+function isHighEntropySingleLiteral(raw: string): boolean {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || TRIVIAL_LITERALS.has(lower) || DOMAIN_STATUS_LITERALS.has(lower)) {
+    return false;
+  }
+  // Regex literal (`/.../`), URL (`https://...`), or compound domain string >= 12 chars
+  if (trimmed.startsWith('/') && /\/[a-z]*$/.test(trimmed) && trimmed.length >= 8) return true;
+  if (/^https?:\/\/\S{6,}$/i.test(trimmed)) return true;
+  if (trimmed.length >= 12 && /[_\-/.:]/.test(trimmed) && !/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+const ANTONYM_VERB_GROUPS: ReadonlyArray<[ReadonlySet<string>, ReadonlySet<string>]> = [
+  [new Set(['parse', 'read', 'load', 'import', 'decode', 'deserialize', 'unpack']), new Set(['format', 'write', 'save', 'export', 'encode', 'serialize', 'pack', 'stringify'])],
+  [new Set(['encrypt', 'sign', 'hash']), new Set(['decrypt', 'verify'])],
+  [new Set(['compress', 'zip']), new Set(['decompress', 'unzip', 'inflate'])],
+  [new Set(['create', 'add', 'insert', 'open', 'start', 'enable', 'show', 'lock', 'mount', 'subscribe', 'login', 'allow']), new Set(['delete', 'remove', 'cancel', 'close', 'stop', 'disable', 'hide', 'unlock', 'unmount', 'unsubscribe', 'logout', 'deny', 'revoke'])],
+  [new Set(['push', 'enqueue', 'append']), new Set(['pop', 'dequeue', 'shift'])],
+];
+
+function hasAntonymVerbConflict(aTokens: Set<string>, bTokens: Set<string>): boolean {
+  for (const [left, right] of ANTONYM_VERB_GROUPS) {
+    const aLeft = Array.from(aTokens).some((t) => left.has(t));
+    const aRight = Array.from(aTokens).some((t) => right.has(t));
+    const bLeft = Array.from(bTokens).some((t) => left.has(t));
+    const bRight = Array.from(bTokens).some((t) => right.has(t));
+    if ((aLeft && !aRight && bRight && !bLeft) || (aRight && !aLeft && bLeft && !bRight)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -223,16 +312,152 @@ function meaningfulLiterals(values: string[], keepDomainStatusWords = false): Ma
   return map;
 }
 
-function computeImportPath(fromFile: string, targetFile: string): string {
-  const normTarget = normalizePath(targetFile).replace(/\.ts$/, '');
-  const sharedMatch = normTarget.match(/(?:^|\/)src\/app\/shared\/(.+)$/);
-  if (sharedMatch?.[1]) {
-    return `@shared/${sharedMatch[1]}`;
+interface TsconfigPathMapping {
+  aliasPrefix: string;
+  aliasSuffix: string;
+  targetPrefix: string;
+  targetSuffix: string;
+  isWildcard: boolean;
+}
+
+function loadTsconfigPathMappings(repoPath: string): TsconfigPathMapping[] {
+  const mappings: TsconfigPathMapping[] = [];
+  if (!repoPath) return mappings;
+  const resolvedRoot = path.resolve(repoPath);
+
+  const visitedConfigs = new Set<string>();
+  const collectedPaths = new Map<string, { baseDir: string; targets: string[] }>();
+
+  const readConfigChain = (configAbsPath: string, depth: number): void => {
+    if (depth > 5) return;
+    const normCfg = path.resolve(configAbsPath);
+    if (visitedConfigs.has(normCfg) || !fs.existsSync(normCfg)) return;
+    visitedConfigs.add(normCfg);
+
+    const readRes = ts.readConfigFile(normCfg, (p) => {
+      try {
+        return fs.readFileSync(p, 'utf8');
+      } catch {
+        return undefined;
+      }
+    });
+    if (readRes.error || !readRes.config || typeof readRes.config !== 'object') return;
+    const cfg = readRes.config as {
+      extends?: string | string[];
+      compilerOptions?: {
+        baseUrl?: string;
+        paths?: Record<string, string[]>;
+      };
+    };
+
+    const configDir = path.dirname(normCfg);
+
+    // Read base configs FIRST so child tsconfig overrides win
+    const extendsList = Array.isArray(cfg.extends)
+      ? cfg.extends
+      : typeof cfg.extends === 'string'
+        ? [cfg.extends]
+        : [];
+    for (const ext of extendsList) {
+      if (!ext.startsWith('.')) continue;
+      const extPath = ext.endsWith('.json')
+        ? path.resolve(configDir, ext)
+        : path.resolve(configDir, `${ext}.json`);
+      readConfigChain(extPath, depth + 1);
+    }
+
+    const opts = cfg.compilerOptions;
+    if (opts?.paths && typeof opts.paths === 'object') {
+      const baseDir = opts.baseUrl ? path.resolve(configDir, opts.baseUrl) : configDir;
+      for (const [aliasKey, targets] of Object.entries(opts.paths)) {
+        if (Array.isArray(targets) && targets.length > 0) {
+          collectedPaths.set(aliasKey, {
+            baseDir,
+            targets: targets.filter((t): t is string => typeof t === 'string'),
+          });
+        }
+      }
+    }
+  };
+
+  // Standard Angular / TS config order: tsconfig.base.json -> tsconfig.json -> tsconfig.app.json
+  for (const name of ['tsconfig.base.json', 'tsconfig.json', 'tsconfig.app.json']) {
+    readConfigChain(path.join(resolvedRoot, name), 0);
   }
-  const coreMatch = normTarget.match(/(?:^|\/)src\/app\/core\/(.+)$/);
-  if (coreMatch?.[1]) {
-    return `@core/${coreMatch[1]}`;
+
+  for (const [aliasKey, { baseDir, targets }] of collectedPaths.entries()) {
+    const aliasStar = aliasKey.indexOf('*');
+    for (const rawTarget of targets) {
+      const targetStar = rawTarget.indexOf('*');
+      const isWildcard = aliasStar !== -1 && targetStar !== -1;
+      if (isWildcard) {
+        const rawPrefix = rawTarget.slice(0, targetStar);
+        const targetAbsPrefix = path.resolve(baseDir, rawPrefix);
+        let relPrefix = path.relative(resolvedRoot, targetAbsPrefix).replace(/\\/g, '/');
+        if (relPrefix.startsWith('..')) continue;
+        relPrefix = relPrefix.replace(/^\.\//, '');
+        if (relPrefix && !relPrefix.endsWith('/')) relPrefix += '/';
+        const targetSuffix = rawTarget
+          .slice(targetStar + 1)
+          .replace(/\\/g, '/')
+          .replace(/\.[cm]?[jt]sx?$/, '');
+        mappings.push({
+          aliasPrefix: aliasKey.slice(0, aliasStar),
+          aliasSuffix: aliasKey.slice(aliasStar + 1),
+          targetPrefix: relPrefix,
+          targetSuffix,
+          isWildcard: true,
+        });
+      } else if (aliasStar === -1 && targetStar === -1) {
+        const targetAbs = path.resolve(baseDir, rawTarget);
+        const relTarget = path
+          .relative(resolvedRoot, targetAbs)
+          .replace(/\\/g, '/')
+          .replace(/^\.\//, '')
+          .replace(/\.[cm]?[jt]sx?$/, '');
+        if (relTarget.startsWith('..')) continue;
+        mappings.push({
+          aliasPrefix: aliasKey,
+          aliasSuffix: '',
+          targetPrefix: relTarget,
+          targetSuffix: '',
+          isWildcard: false,
+        });
+      }
+    }
   }
+
+  // Prefer more specific target prefixes first (e.g. `src/app/shared/` before `src/app/`)
+  mappings.sort((a, b) => b.targetPrefix.length - a.targetPrefix.length);
+  return mappings;
+}
+
+function computeImportPath(
+  fromFile: string,
+  targetFile: string,
+  tsconfigMappings: TsconfigPathMapping[] = [],
+): string {
+  const normTarget = normalizePath(targetFile).replace(/\.[cm]?[jt]sx?$/, '');
+
+  // Only emit path aliases that ACTUALLY exist in the repo's `tsconfig.json` `compilerOptions.paths`!
+  for (const m of tsconfigMappings) {
+    if (m.isWildcard) {
+      if (
+        normTarget.startsWith(m.targetPrefix) &&
+        (!m.targetSuffix || normTarget.endsWith(m.targetSuffix))
+      ) {
+        const middle = m.targetSuffix
+          ? normTarget.slice(m.targetPrefix.length, normTarget.length - m.targetSuffix.length)
+          : normTarget.slice(m.targetPrefix.length);
+        if (middle.length > 0) {
+          return `${m.aliasPrefix}${middle}${m.aliasSuffix}`;
+        }
+      }
+    } else if (normTarget === m.targetPrefix || `${normTarget}/index` === m.targetPrefix) {
+      return m.aliasPrefix;
+    }
+  }
+
   const fromDir = path.posix.dirname(normalizePath(fromFile));
   let rel = path.posix.relative(fromDir, normTarget);
   if (!rel.startsWith('.')) rel = `./${rel}`;
@@ -303,6 +528,33 @@ function evaluateCandidate(
 ): DuplicateMatch | null {
   if (!areKindsCompatible(newAsset.kind, existing.kind)) return null;
 
+  // 0. Exact or normalized colliding Angular `@Pipe({ name })` selector (e.g. two pipes registering `name: 'currencyVnd'` or `'currency-vnd'`)
+  if (
+    newAsset.kind === 'pipe' &&
+    existing.kind === 'pipe' &&
+    newAsset.angularSelector &&
+    existing.angularSelector
+  ) {
+    const newSelLower = newAsset.angularSelector.trim().toLowerCase();
+    const existingSelLower = existing.angularSelector.trim().toLowerCase();
+    const normNewSel = normalizeSymbolName(newAsset.angularSelector);
+    const normExistingSel = normalizeSymbolName(existing.angularSelector);
+    const isExactSel = newSelLower.length > 0 && newSelLower === existingSelLower;
+    const isNormalizedSel = normNewSel.length >= 3 && normNewSel === normExistingSel;
+    if (isExactSel || isNormalizedSel) {
+      return {
+        newSymbol: newAsset.name,
+        newKind: newAsset.kind,
+        newFilePath: newAsset.filePath,
+        newLine: newAsset.line,
+        matchType: 'exact-name',
+        similarity: isExactSel ? 0.98 : 0.94,
+        overlappingValues: [newAsset.angularSelector],
+        existingAsset: existing,
+      };
+    }
+  }
+
   // 1. Exact or normalized name match (prefer shared location, or exact match for constants/enums/helpers)
   const normNew = normalizeSymbolName(newAsset.name);
   const normExisting = normalizeSymbolName(existing.name);
@@ -313,13 +565,54 @@ function evaluateCandidate(
     normNew.length >= 3 &&
     (normNew === normExisting || (strippedNew === strippedExisting && existing.isSharedLocation))
   ) {
+    // Guard against false HIGH `exact-name` collisions on opposite-value or trivial constants/enums
+    // (e.g. `ENABLED = false` vs `FEATURE_ENABLED = true`, `COUNT = 0`, `LABEL = ''`, `STATUS = 'active'`,
+    // `DEFAULT_TIMEOUT_MS = 5000` vs `30000`, or disjoint `COLUMNS` arrays).
+    const isConstOrEnum = newAsset.kind === 'constant' || newAsset.kind === 'enum';
+    let valueCompatible = true;
+    if (isConstOrEnum && newAsset.literalValues.length > 0 && existing.literalValues.length > 0) {
+      const existingNormSet = new Set(
+        existing.literalValues.map((v) => v.trim().toLowerCase()),
+      );
+      let literalOverlap = 0;
+      for (const v of newAsset.literalValues) {
+        if (existingNormSet.has(v.trim().toLowerCase())) {
+          literalOverlap++;
+        }
+      }
+      // Disjoint/opposite values (even for single-literal constants!) are NEVER duplicates!
+      if (literalOverlap === 0) {
+        valueCompatible = false;
+      }
+    }
+
+    // Never flag trivial single-literal constants (`0`, `1`, `""`, `true`, `false`, `'id'`, `'name'`, `'status'`,
+    // `'active'`, `'inactive'`, `'pending'`, `'default'`, etc.) or all-trivial unexported/non-shared local objects!
+    if (valueCompatible && isConstOrEnum && newAsset.literalValues.length > 0) {
+      const allNewTrivial = newAsset.literalValues.every((v) =>
+        TRIVIAL_LITERALS.has(v.trim().toLowerCase()),
+      );
+      if (
+        allNewTrivial &&
+        (newAsset.literalValues.length === 1 || !existing.isSharedLocation || !newAsset.exported)
+      ) {
+        valueCompatible = false;
+      }
+    }
+
+    // Never flag an unexported local variable against a non-shared feature file unless they share actual values
+    if (!newAsset.exported && !existing.isSharedLocation && (!isConstOrEnum || newAsset.literalValues.length === 0)) {
+      valueCompatible = false;
+    }
+
     // Avoid trivial component/service collisions unless actually shared or identical
     if (
-      existing.isSharedLocation ||
-      newAsset.kind === 'constant' ||
-      newAsset.kind === 'enum' ||
-      newAsset.kind === 'helper' ||
-      newAsset.kind === 'pipe'
+      valueCompatible &&
+      (existing.isSharedLocation ||
+        newAsset.kind === 'constant' ||
+        newAsset.kind === 'enum' ||
+        newAsset.kind === 'helper' ||
+        newAsset.kind === 'pipe')
     ) {
       return {
         newSymbol: newAsset.name,
@@ -334,7 +627,32 @@ function evaluateCandidate(
     }
   }
 
-  // 2. Value overlap for constants / enums / string-union types (catches renamed duplicates!)
+  // 2a. Single high-entropy literal duplicate (e.g. identical regex, API URL, or compound domain key under a new name)
+  if (
+    newAsset.literalValues.length === 1 &&
+    existing.literalValues.length === 1 &&
+    (newAsset.kind === 'constant' || newAsset.kind === 'type')
+  ) {
+    const newLit = newAsset.literalValues[0].trim();
+    const existingLit = existing.literalValues[0].trim();
+    if (
+      newLit.toLowerCase() === existingLit.toLowerCase() &&
+      isHighEntropySingleLiteral(newLit)
+    ) {
+      return {
+        newSymbol: newAsset.name,
+        newKind: newAsset.kind,
+        newFilePath: newAsset.filePath,
+        newLine: newAsset.line,
+        matchType: 'value-overlap',
+        similarity: 0.96,
+        overlappingValues: [newLit],
+        existingAsset: existing,
+      };
+    }
+  }
+
+  // 2b. Multi-value overlap for constants / enums / string-union types (catches renamed duplicates!)
   if (
     newAsset.literalValues.length >= 2 &&
     existing.literalValues.length >= 2 &&
@@ -352,7 +670,12 @@ function evaluateCandidate(
           overlap.push(rawVal);
         }
       }
-      if (overlap.length >= 2) {
+      // Require at least one overlapping value that is NOT a generic status word (`active`, `pending`, etc.)
+      const hasNonGenericOverlap = overlap.some((v) => {
+        const l = v.trim().toLowerCase();
+        return !TRIVIAL_LITERALS.has(l) && !DOMAIN_STATUS_LITERALS.has(l);
+      });
+      if (overlap.length >= 2 && hasNonGenericOverlap) {
         const unionSize = newVals.size + existingVals.size - overlap.length;
         const jaccardRatio = unionSize > 0 ? overlap.length / unionSize : 0;
         const coverageOfNew = overlap.length / newVals.size;
@@ -371,14 +694,24 @@ function evaluateCandidate(
           (hasHttpOrStatusContext(newAsset) && hasHttpOrStatusContext(existing)) ||
           sharedKeyTokens.length >= 2;
 
-        // Guard (S2-C4-NEW-06): require symmetric Jaccard + coverageOfNew + reasonable size ratio
-        // so a 20-element array (CANVAS_DIMS) NEVER matches a 2-element array (AUTH_CODES) at 99%!
+        // Guard (S2-C4-NEW-06 & K3-P1-19/K3-P2-19): require symmetric Jaccard + coverageOfNew +
+        // reasonable size ratio + at least one non-ultra-short literal (>= 4 chars) or 3-digit HTTP status code,
+        // so short generic literal sets like `['sm','md','lg']`, `{ OK:'OK', ID:'ID', NA:'NA' }`, `{ A:'foo', B:'bar' }`
+        // NEVER trigger false HIGH duplicates!
+        const hasNonUltraShortLiteral = overlap.some((v) => v.trim().length >= 4);
+        const isHttpCodeOverlap =
+          allNumericOverlap &&
+          hasHttpOrStatusContext(newAsset) &&
+          hasHttpOrStatusContext(existing) &&
+          overlap.every((v) => /^[1-5]\d{2}$/.test(v.trim()));
+
         const hasStrongThreePlus =
           overlap.length >= 3 &&
           numericContextOk &&
           coverageOfNew >= 0.5 &&
           jaccardRatio >= 0.45 &&
-          sizeRatio <= 3.0;
+          sizeRatio <= 3.0 &&
+          (hasNonUltraShortLiteral || isHttpCodeOverlap);
         const hasDomainSpecificTwo =
           overlap.length >= 2 &&
           numericContextOk &&
@@ -386,11 +719,8 @@ function evaluateCandidate(
           jaccardRatio >= 0.4 &&
           sizeRatio <= 2.5 &&
           (overlap.some((v) => isDomainSpecificLiteral(v)) ||
-            (isStatusContext && overlap.length >= 2 && coverageOfNew >= 0.8) ||
-            (allNumericOverlap &&
-              hasHttpOrStatusContext(newAsset) &&
-              hasHttpOrStatusContext(existing) &&
-              overlap.every((v) => /^[1-5]\d{2}$/.test(v.trim()))));
+            (isStatusContext && overlap.length >= 2 && coverageOfNew >= 0.8 && hasNonUltraShortLiteral) ||
+            isHttpCodeOverlap);
 
         if (hasStrongThreePlus || hasDomainSpecificTwo) {
           const symmetricSim = Math.max(
@@ -443,6 +773,7 @@ function evaluateCandidate(
   // 4. Semantic token / trigram similarity (>= 0.65) against shared helpers, pipes, constants, enums
   if (
     existing.isSharedLocation &&
+    !newAsset.isSharedLocation &&
     (newAsset.kind === 'helper' ||
       newAsset.kind === 'pipe' ||
       newAsset.kind === 'constant' ||
@@ -450,6 +781,13 @@ function evaluateCandidate(
   ) {
     const newNameTokens = new Set(splitIdentifierTokens(newAsset.name));
     const existingNameTokens = new Set(splitIdentifierTokens(existing.name));
+    // Never flag antonym/inverse sibling helpers (`parseOrderDate` vs `formatOrderDate`, `encode` vs `decode`, `create` vs `cancel`)
+    if (
+      (newAsset.kind === 'helper' || newAsset.kind === 'pipe') &&
+      hasAntonymVerbConflict(newNameTokens, existingNameTokens)
+    ) {
+      return null;
+    }
     const nameTokenSim = jaccard(newNameTokens, existingNameTokens);
     const sharedNameTokens = Array.from(newNameTokens).filter((t) => existingNameTokens.has(t));
     // Dice coefficient on helper/pipe names catches `formatVndPrice` vs `formatCurrencyVnd` (S1-C4-13)
@@ -473,6 +811,31 @@ function evaluateCandidate(
     const bestSim = Math.max(nameTokenSim, fullTokenSim, trigramSim, helperTokenBoost);
 
     const sharedTokens = Array.from(allNewTokens).filter((t) => allExistingTokens.has(t));
+    // For constants/enums that carry literal sets, don't emit a `semantic` duplicate when their
+    // meaningful literals are empty (only trivial ubiquitous tokens like 'id'/'name'/'status'/'active') or disjoint!
+    if (
+      (newAsset.kind === 'constant' || newAsset.kind === 'enum') &&
+      newAsset.literalValues.length > 0
+    ) {
+      const allNewTrivial = newAsset.literalValues.every((v) =>
+        TRIVIAL_LITERALS.has(v.trim().toLowerCase()),
+      );
+      if (allNewTrivial && (!newAsset.exported || newAsset.literalValues.length === 1)) {
+        return null;
+      }
+      if (existing.literalValues.length > 0) {
+        const newMeaningful = meaningfulLiterals(newAsset.literalValues, true);
+        const existingMeaningful = meaningfulLiterals(existing.literalValues, true);
+        let meaningfulOverlap = 0;
+        for (const k of newMeaningful.keys()) {
+          if (existingMeaningful.has(k)) meaningfulOverlap++;
+        }
+        if (meaningfulOverlap === 0) {
+          return null;
+        }
+      }
+    }
+
     if (bestSim >= 0.65 && (sharedTokens.length >= 2 || trigramSim >= 0.7)) {
       return {
         newSymbol: newAsset.name,
@@ -495,6 +858,7 @@ function buildDuplicateFinding(
   runId: string,
   unitId: string,
   contentLines: string[],
+  tsconfigMappings: TsconfigPathMapping[],
   rule?: ReviewRule,
 ): Finding {
   const isConstOrEnum = match.newKind === 'constant' || match.newKind === 'enum';
@@ -505,13 +869,20 @@ function buildDuplicateFinding(
       ? 'Trùng file/biến Constant đã có trong repo chung'
       : 'Tự viết lại Helper / Pipe / Model đã có sẵn');
 
-  const importPath = computeImportPath(match.newFilePath, match.existingAsset.filePath);
+  const importPath = computeImportPath(
+    match.newFilePath,
+    match.existingAsset.filePath,
+    tsconfigMappings,
+  );
   const pct = Math.round(match.similarity * 100);
 
   let reasonVi: string;
   switch (match.matchType) {
     case 'exact-name':
-      reasonVi = `Trùng tên trực tiếp với \`${match.existingAsset.name}\` đã có tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`;
+      reasonVi =
+        match.newKind === 'pipe' && match.overlappingValues.length > 0
+          ? `Trùng tên Angular Pipe \`@Pipe({ name: '${match.overlappingValues[0]}' })\` với \`${match.existingAsset.name}\` đã có tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`
+          : `Trùng tên trực tiếp với \`${match.existingAsset.name}\` đã có tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`;
       break;
     case 'value-overlap':
       reasonVi = `Trùng ${pct}% giá trị literal (${match.overlappingValues.slice(0, 6).map((v) => `'${v}'`).join(', ')}) với \`${match.existingAsset.name}\` tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\` (dù đã đổi tên).`;
@@ -554,6 +925,7 @@ interface DnaAssetIndexes {
   byNormName: Map<string, number[]>;
   byStrippedName: Map<string, number[]>;
   byLiteralValue: Map<string, number[]>;
+  byPipeSelector: Map<string, number[]>;
   byToken: Map<string, number[]>;
   byTrigram: Map<string, number[]>;
 }
@@ -574,6 +946,7 @@ function buildDnaAssetIndexes(dnaAssets: RepoAsset[]): DnaAssetIndexes {
   const byNormName = new Map<string, number[]>();
   const byStrippedName = new Map<string, number[]>();
   const byLiteralValue = new Map<string, number[]>();
+  const byPipeSelector = new Map<string, number[]>();
   const byToken = new Map<string, number[]>();
   const byTrigram = new Map<string, number[]>();
 
@@ -591,6 +964,15 @@ function buildDnaAssetIndexes(dnaAssets: RepoAsset[]): DnaAssetIndexes {
       }
     }
 
+    if (asset.kind === 'pipe' && asset.angularSelector) {
+      const selLower = asset.angularSelector.trim().toLowerCase();
+      addToIndex(byPipeSelector, selLower, i);
+      const normSel = normalizeSymbolName(asset.angularSelector);
+      if (normSel.length >= 3 && normSel !== selLower) {
+        addToIndex(byPipeSelector, normSel, i);
+      }
+    }
+
     if (
       asset.literalValues.length >= 2 &&
       (asset.kind === 'constant' || asset.kind === 'enum' || asset.kind === 'type')
@@ -598,6 +980,12 @@ function buildDnaAssetIndexes(dnaAssets: RepoAsset[]): DnaAssetIndexes {
       for (const normVal of meaningfulLiterals(asset.literalValues, true).keys()) {
         addToIndex(byLiteralValue, normVal, i);
       }
+    } else if (
+      asset.literalValues.length === 1 &&
+      (asset.kind === 'constant' || asset.kind === 'type') &&
+      isHighEntropySingleLiteral(asset.literalValues[0])
+    ) {
+      addToIndex(byLiteralValue, asset.literalValues[0].trim().toLowerCase(), i);
     }
 
     if (asset.isSharedLocation) {
@@ -620,7 +1008,7 @@ function buildDnaAssetIndexes(dnaAssets: RepoAsset[]): DnaAssetIndexes {
     }
   }
 
-  return { byNormName, byStrippedName, byLiteralValue, byToken, byTrigram };
+  return { byNormName, byStrippedName, byLiteralValue, byPipeSelector, byToken, byTrigram };
 }
 
 function collectCandidateIndices(
@@ -639,6 +1027,15 @@ function collectCandidateIndices(
     addList(indexes.byStrippedName.get(stripNoisePrefix(newAsset.name)));
   }
 
+  if (newAsset.kind === 'pipe' && newAsset.angularSelector) {
+    const selLower = newAsset.angularSelector.trim().toLowerCase();
+    addList(indexes.byPipeSelector.get(selLower));
+    const normSel = normalizeSymbolName(newAsset.angularSelector);
+    if (normSel.length >= 3 && normSel !== selLower) {
+      addList(indexes.byPipeSelector.get(normSel));
+    }
+  }
+
   if (
     newAsset.literalValues.length >= 2 &&
     (newAsset.kind === 'constant' || newAsset.kind === 'enum' || newAsset.kind === 'type')
@@ -646,6 +1043,12 @@ function collectCandidateIndices(
     for (const normVal of meaningfulLiterals(newAsset.literalValues, true).keys()) {
       addList(indexes.byLiteralValue.get(normVal));
     }
+  } else if (
+    newAsset.literalValues.length === 1 &&
+    (newAsset.kind === 'constant' || newAsset.kind === 'type') &&
+    isHighEntropySingleLiteral(newAsset.literalValues[0])
+  ) {
+    addList(indexes.byLiteralValue.get(newAsset.literalValues[0].trim().toLowerCase()));
   }
 
   if (
@@ -699,21 +1102,54 @@ export function detectDuplicateAssets(
 
   // Exclude added, deleted, and renamed (both oldPath & newPath) files from RepoDNA
   // so moving/refactoring/renaming a constant NEVER self-flags as 100% duplicate (S2-C4-NEW-07).
+  // Also exclude newly added symbols inside `modified` files so two modified PR files adding the
+  // same new constant never cross-contaminate each other as "already in repo" (K3-P2-19).
   const excludedDnaPaths = new Set<string>();
+  const newlyAddedModifiedSymbols = new Set<string>();
   for (const f of files) {
+    const normP = normalizePath(f.path);
     if (f.status === 'added' || f.status === 'deleted' || f.status === 'renamed') {
-      excludedDnaPaths.add(normalizePath(f.path));
+      excludedDnaPaths.add(normP);
     }
     if (f.status === 'renamed' && f.oldPath) {
       excludedDnaPaths.add(normalizePath(f.oldPath));
     }
+    if (
+      f.status === 'modified' &&
+      !f.isNoise &&
+      !f.isBinary &&
+      normP.endsWith('.ts') &&
+      f.newContent
+    ) {
+      const addedLines = getAddedLineSet(f);
+      const deletedText = f.hunks
+        .flatMap((h) => h.lines)
+        .filter((l) => l.type === 'del')
+        .map((l) => l.content)
+        .join('\n');
+      const sf = getOrParseSourceFile(normP, f.newContent, sourceFileCache);
+      const fileAssets = extractAssetsFromSource(normP, f.newContent, sf, {
+        includeTopLevelLocals: true,
+      });
+      for (const a of fileAssets) {
+        if (addedLines.has(a.line) && !new RegExp(`\\b${a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(deletedText)) {
+          newlyAddedModifiedSymbols.add(`${normP}::${a.name}`);
+        }
+      }
+    }
   }
-  const dnaAssets = dna.assets.filter((a) => !excludedDnaPaths.has(normalizePath(a.filePath)));
+  const dnaAssets = dna.assets.filter((a) => {
+    const normA = normalizePath(a.filePath);
+    if (excludedDnaPaths.has(normA)) return false;
+    if (newlyAddedModifiedSymbols.has(`${normA}::${a.name}`)) return false;
+    return true;
+  });
   if (dnaAssets.length === 0) {
     return { matches, findings };
   }
 
   const indexes = buildDnaAssetIndexes(dnaAssets);
+  const tsconfigMappings = loadTsconfigPathMappings(dna.repoPath);
 
   for (const file of files) {
     if (file.status === 'deleted' || file.isNoise || file.isBinary) continue;
@@ -787,7 +1223,9 @@ export function detectDuplicateAssets(
           if (!matchesRuleGlobs(normFilePath, dupRule.globs ?? [], dupRule.excludeGlobs)) continue;
         }
         matches.push(bestMatch);
-        findings.push(buildDuplicateFinding(bestMatch, runId, unitId, contentLines, dupRule));
+        findings.push(
+          buildDuplicateFinding(bestMatch, runId, unitId, contentLines, tsconfigMappings, dupRule),
+        );
       }
     }
   }

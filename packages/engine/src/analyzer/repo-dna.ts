@@ -1,7 +1,17 @@
-import { execFile as execFileCb } from 'node:child_process';
+import { execFile as execFileCb, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  parseTemplate,
+  TmplAstDeferredBlock,
+  TmplAstElement,
+  TmplAstForLoopBlock,
+  TmplAstIfBlock,
+  TmplAstRecursiveVisitor,
+  TmplAstSwitchBlock,
+  TmplAstTemplate,
+} from '@angular/compiler';
 import ts from 'typescript';
 import type {
   AssetKind,
@@ -10,6 +20,13 @@ import type {
   RepoAsset,
   RepoDNA,
 } from '@prism/shared';
+
+export interface ScanRepoDNAOptions {
+  /** Optional git ref (e.g. PR baseRef like `main`) to scan baseline DNA from instead of the PR branch working tree */
+  baseRef?: string;
+  /** Optional normalized relative paths to exclude from baseline DNA */
+  excludePaths?: Iterable<string>;
+}
 
 const execFile = promisify(execFileCb);
 
@@ -26,6 +43,12 @@ const SKIP_DIRS = new Set([
   'generated',
   'tmp',
   '.cache',
+  'e2e',
+  'cypress',
+  'playwright',
+  '__tests__',
+  '__mocks__',
+  'fixtures',
 ]);
 
 export function splitIdentifierTokens(name: string): string[] {
@@ -39,9 +62,214 @@ export function splitIdentifierTokens(name: string): string[] {
 
 export function isSharedPath(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, '/').toLowerCase();
+  // Exclude E2E/test/fixture folders and feature-private folders (`features/*/models/`, `features/*/constants/`, etc.)
+  if (/(^|\/)(e2e|cypress|playwright|__tests__|__mocks__|fixtures)(\/|$)/.test(norm)) {
+    return false;
+  }
+  if (/(^|\/)(features|pages|modules)\/[^/]+\//.test(norm)) {
+    return false;
+  }
   return /(^|\/)(shared|core|common|constants|utils|helpers|models|types|pipes|directives)(\/|$)/.test(
     norm,
   );
+}
+
+const LEGACY_STRUCTURAL_ATTR_RE = /^ng(If|For|ForOf|Switch|SwitchCase|SwitchDefault)$/;
+const MODERN_CF_BLOCK_RE =
+  /(?<![\w$])@(?:if|for|switch)\s*\([^)]*\)\s*\{|(?<![\w$])@defer(?:\s*\([^)]*\))?\s*\{/g;
+const LEGACY_TAG_ATTR_RE =
+  /(?:^|\s)(?:\*ng(?:If|For|Switch|SwitchCase|SwitchDefault)|\[ngSwitch\])(?=\s|=|\/|>|$)/g;
+
+/**
+ * Quote- and tag-aware fallback scanner for malformed HTML templates where `@angular/compiler`
+ * produces parse errors / zero AST nodes. Strictly matches `*ngIf`/`*ngFor`/`*ngSwitch`/`[ngSwitch]`
+ * ONLY inside HTML opening tags (never in plain text or quoted attribute strings) and matches
+ * `@if`/`@for`/`@switch`/`@defer` ONLY as real control-flow block headers outside tags/attributes.
+ */
+function scanControlFlowFallback(rawTemplate: string): {
+  modernLines: number[];
+  legacyLines: number[];
+} {
+  const modernLines: number[] = [];
+  const legacyLines: number[] = [];
+
+  // Strip HTML comments while preserving exact newlines
+  const stripped = rawTemplate.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
+  const len = stripped.length;
+
+  // Split into outside-tag text (with tag interiors blanked to spaces) vs opening-tag unquoted segments
+  const outsideChars: string[] = [];
+  let line = 1;
+  let i = 0;
+
+  while (i < len) {
+    const ch = stripped[i];
+    if (ch === '<' && i + 1 < len && /[a-zA-Z]/.test(stripped[i + 1])) {
+      // Scan HTML opening tag `<tagName ...>` while ignoring quoted attribute values
+      const tagStartLine = line;
+      let tagUnquoted = '';
+      let hasNonBindable = false;
+      let quote: '"' | "'" | null = null;
+      outsideChars.push(' ');
+      i++;
+      while (i < len) {
+        const tc = stripped[i];
+        if (tc === '\n') {
+          line++;
+          outsideChars.push('\n');
+          if (!quote) tagUnquoted += '\n';
+          i++;
+          continue;
+        }
+        outsideChars.push(' ');
+        if (quote) {
+          if (tc === quote) {
+            quote = null;
+          }
+          i++;
+          continue;
+        }
+        if (tc === '"' || tc === "'") {
+          quote = tc;
+          tagUnquoted += ' ';
+          i++;
+          continue;
+        }
+        if (tc === '>') {
+          i++;
+          break;
+        }
+        tagUnquoted += tc;
+        i++;
+      }
+
+      if (/\bngNonBindable\b/.test(tagUnquoted)) {
+        hasNonBindable = true;
+      }
+      if (!hasNonBindable) {
+        const tagLines = tagUnquoted.split('\n');
+        for (let offset = 0; offset < tagLines.length; offset++) {
+          LEGACY_TAG_ATTR_RE.lastIndex = 0;
+          if (LEGACY_TAG_ATTR_RE.test(tagLines[offset])) {
+            legacyLines.push(tagStartLine + offset);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (ch === '\n') line++;
+    outsideChars.push(ch);
+    i++;
+  }
+
+  const outsideText = outsideChars.join('');
+  // Precompute line starts for fast offset -> 1-based line conversion
+  const lineStarts: number[] = [0];
+  for (let k = 0; k < outsideText.length; k++) {
+    if (outsideText.charCodeAt(k) === 10) lineStarts.push(k + 1);
+  }
+  const offsetToLine = (offset: number): number => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (lineStarts[mid] <= offset) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return Math.max(1, hi + 1);
+  };
+
+  MODERN_CF_BLOCK_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MODERN_CF_BLOCK_RE.exec(outsideText)) !== null) {
+    modernLines.push(offsetToLine(match.index));
+  }
+
+  return { modernLines, legacyLines };
+}
+
+/**
+ * Parses an Angular HTML template via `@angular/compiler` to find exact 1-based line numbers
+ * of real built-in control flow (`@if`/`@for`/`@switch`/`@defer`) and legacy structural directives
+ * (`*ngIf`/`*ngFor`/`*ngSwitch`), cleanly ignoring HTML comments, plain text, and attribute values.
+ */
+export function findTemplateControlFlowLines(rawTemplate: string): {
+  modernLines: number[];
+  legacyLines: number[];
+} {
+  const modernLines: number[] = [];
+  const legacyLines: number[] = [];
+  if (!rawTemplate.trim()) return { modernLines, legacyLines };
+
+  // Quick bailout if template contains neither `@` nor `ng`
+  if (!rawTemplate.includes('@') && !rawTemplate.includes('ng')) {
+    return { modernLines, legacyLines };
+  }
+
+  try {
+    const parsed = parseTemplate(rawTemplate, 'template.html', {
+      preserveWhitespaces: false,
+    });
+
+    // If `@angular/compiler` rejected the template with parse errors and produced 0 AST nodes
+    // (e.g. an unescaped `@` in plain text elsewhere in the file), fall back to the tag/quote-aware scanner.
+    if (parsed.nodes.length === 0 && parsed.errors && parsed.errors.length > 0) {
+      return scanControlFlowFallback(rawTemplate);
+    }
+
+    class ControlFlowVisitor extends TmplAstRecursiveVisitor {
+      override visitElement(element: TmplAstElement): void {
+        if (element.attributes.some((a) => a.name === 'ngNonBindable')) {
+          return;
+        }
+        const ngSwitchInput = element.inputs.find((inp) => LEGACY_STRUCTURAL_ATTR_RE.test(inp.name));
+        if (ngSwitchInput) {
+          legacyLines.push(ngSwitchInput.sourceSpan.start.line + 1);
+        }
+        super.visitElement(element);
+      }
+
+      override visitIfBlock(block: TmplAstIfBlock): void {
+        modernLines.push(block.sourceSpan.start.line + 1);
+        super.visitIfBlock(block);
+      }
+
+      override visitForLoopBlock(block: TmplAstForLoopBlock): void {
+        modernLines.push(block.sourceSpan.start.line + 1);
+        super.visitForLoopBlock(block);
+      }
+
+      override visitSwitchBlock(block: TmplAstSwitchBlock): void {
+        modernLines.push(block.sourceSpan.start.line + 1);
+        super.visitSwitchBlock(block);
+      }
+
+      override visitDeferredBlock(deferred: TmplAstDeferredBlock): void {
+        modernLines.push(deferred.sourceSpan.start.line + 1);
+        super.visitDeferredBlock(deferred);
+      }
+
+      override visitTemplate(template: TmplAstTemplate): void {
+        const matchedAttr =
+          template.templateAttrs.find((a) => LEGACY_STRUCTURAL_ATTR_RE.test(a.name)) ??
+          template.inputs.find((a) => LEGACY_STRUCTURAL_ATTR_RE.test(a.name));
+        if (matchedAttr) {
+          legacyLines.push(matchedAttr.sourceSpan.start.line + 1);
+        }
+        super.visitTemplate(template);
+      }
+    }
+
+    const visitor = new ControlFlowVisitor();
+    for (const node of parsed.nodes) {
+      node.visit(visitor);
+    }
+  } catch {
+    return scanControlFlowFallback(rawTemplate);
+  }
+
+  return { modernLines, legacyLines };
 }
 
 function hasExportModifier(node: ts.Node): boolean {
@@ -84,9 +312,17 @@ function extractLiteralsAndKeys(
 
   if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) {
     const val = unwrapped.text.trim();
-    if (val.length > 0 && val.length <= 120) {
+    if (val.length <= 120) {
       literalValues.add(val);
     }
+    return;
+  }
+
+  if (
+    unwrapped.kind === ts.SyntaxKind.TrueKeyword ||
+    unwrapped.kind === ts.SyntaxKind.FalseKeyword
+  ) {
+    literalValues.add(unwrapped.kind === ts.SyntaxKind.TrueKeyword ? 'true' : 'false');
     return;
   }
 
@@ -165,14 +401,60 @@ function extractTypeMemberNames(typeNode: ts.TypeNode, keys: Set<string>): void 
   }
 }
 
+export function resolveTopLevelVarInitNode(
+  sf: ts.SourceFile | undefined,
+  varName: string,
+): ts.Expression | undefined {
+  if (!sf) return undefined;
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === varName && decl.initializer) {
+          return decl.initializer;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Strictly checks via TypeScript AST whether an expression evaluates to `ChangeDetectionStrategy.OnPush`.
+ * Resolves local top-level `const` bindings (e.g. `const changeDetection = ChangeDetectionStrategy.OnPush`)
+ * while NEVER misclassifying unknown/imported shorthand `{ changeDetection }`, comments containing `OnPush`,
+ * or conditional expressions as `OnPush`.
+ */
+export function isOnPushExpression(
+  expr: ts.Expression,
+  sf?: ts.SourceFile,
+  depth = 0,
+): boolean {
+  if (depth > 3) return false;
+  const unwrapped = unwrapExpression(expr);
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    return unwrapped.name.text === 'OnPush';
+  }
+  if (ts.isIdentifier(unwrapped)) {
+    if (unwrapped.text === 'OnPush') return true;
+    const localInit = resolveTopLevelVarInitNode(sf, unwrapped.text);
+    if (localInit) {
+      return isOnPushExpression(localInit, sf, depth + 1);
+    }
+    return false;
+  }
+  return false;
+}
+
 function getDecoratorMeta(
   cls: ts.ClassDeclaration,
   isAngular19Plus = true,
+  sf?: ts.SourceFile,
 ): {
   kind: AssetKind | null;
   selector?: string;
   onPush: boolean;
   standalone: boolean;
+  inlineTemplate?: string;
 } {
   if (!ts.canHaveDecorators(cls)) {
     return { kind: null, onPush: false, standalone: false };
@@ -180,37 +462,93 @@ function getDecoratorMeta(
   const decorators = ts.getDecorators(cls) ?? [];
   for (const dec of decorators) {
     if (!ts.isCallExpression(dec.expression)) continue;
-    const decName = dec.expression.expression.getText();
+    const decExpr = dec.expression.expression;
+    const decName = ts.isIdentifier(decExpr)
+      ? decExpr.text
+      : ts.isPropertyAccessExpression(decExpr)
+        ? decExpr.name.text
+        : decExpr.getText(sf);
     const arg = dec.expression.arguments[0];
     const argObj = arg && ts.isObjectLiteralExpression(arg) ? arg : undefined;
+
+    const extractStringFromExpr = (expr: ts.Expression, depth = 0): string | undefined => {
+      if (depth > 3) return undefined;
+      const val = unwrapExpression(expr);
+      if (ts.isStringLiteral(val) || ts.isNoSubstitutionTemplateLiteral(val)) {
+        return val.text;
+      }
+      if (ts.isIdentifier(val)) {
+        const localInit = resolveTopLevelVarInitNode(sf, val.text);
+        if (localInit) return extractStringFromExpr(localInit, depth + 1);
+      }
+      return undefined;
+    };
 
     const getStringProp = (propName: string): string | undefined => {
       if (!argObj) return undefined;
       for (const p of argObj.properties) {
-        if (ts.isPropertyAssignment(p) && p.name.getText().replace(/^['"]|['"]$/g, '') === propName) {
-          const val = unwrapExpression(p.initializer);
-          if (ts.isStringLiteral(val) || ts.isNoSubstitutionTemplateLiteral(val)) {
-            return val.text;
-          }
+        if (
+          ts.isPropertyAssignment(p) &&
+          p.name.getText(sf).replace(/^['"]|['"]$/g, '') === propName
+        ) {
+          return extractStringFromExpr(p.initializer);
+        }
+        if (ts.isShorthandPropertyAssignment(p) && p.name.text === propName) {
+          const localInit = resolveTopLevelVarInitNode(sf, propName);
+          if (localInit) return extractStringFromExpr(localInit);
         }
       }
       return undefined;
     };
 
-    const getPropInitText = (propName: string): string | undefined => {
+    const getPropInitNode = (propName: string): ts.Expression | undefined => {
       if (!argObj) return undefined;
       for (const p of argObj.properties) {
-        if (ts.isPropertyAssignment(p) && p.name.getText().replace(/^['"]|['"]$/g, '') === propName) {
-          return p.initializer.getText();
+        if (
+          ts.isPropertyAssignment(p) &&
+          p.name.getText(sf).replace(/^['"]|['"]$/g, '') === propName
+        ) {
+          return p.initializer;
+        }
+        if (ts.isShorthandPropertyAssignment(p) && p.name.text === propName) {
+          return resolveTopLevelVarInitNode(sf, propName);
         }
       }
       return undefined;
     };
 
     if (decName === 'Component') {
-      const cd = getPropInitText('changeDetection') ?? '';
-      const standaloneText = getPropInitText('standalone');
-      const hasImports = Boolean(getPropInitText('imports'));
+      const cdInit = getPropInitNode('changeDetection');
+      let onPush = cdInit ? isOnPushExpression(cdInit, sf) : false;
+      // Also support local spread metadata `@Component({ ...BASE_CONFIG })` when changeDetection is not set directly
+      if (!cdInit && argObj) {
+        for (const p of argObj.properties) {
+          if (ts.isSpreadAssignment(p) && ts.isIdentifier(p.expression)) {
+            const spreadInit = resolveTopLevelVarInitNode(sf, p.expression.text);
+            const unwrappedSpread = spreadInit ? unwrapExpression(spreadInit) : undefined;
+            if (unwrappedSpread && ts.isObjectLiteralExpression(unwrappedSpread)) {
+              const spreadCd = unwrappedSpread.properties.find(
+                (sp) =>
+                  (ts.isPropertyAssignment(sp) &&
+                    sp.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'changeDetection') ||
+                  (ts.isShorthandPropertyAssignment(sp) && sp.name.text === 'changeDetection'),
+              );
+              if (spreadCd) {
+                const spreadCdInit = ts.isPropertyAssignment(spreadCd)
+                  ? spreadCd.initializer
+                  : resolveTopLevelVarInitNode(sf, 'changeDetection');
+                if (spreadCdInit && isOnPushExpression(spreadCdInit, sf)) {
+                  onPush = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      const standaloneInit = getPropInitNode('standalone');
+      const standaloneText = standaloneInit ? unwrapExpression(standaloneInit).getText(sf) : undefined;
+      const hasImports = Boolean(getPropInitNode('imports'));
       // In Angular 19+, every @Component without `standalone: false` is standalone by default
       // (even dumb components with no `imports` array — fixes S1-C4-12).
       const standalone = isAngular19Plus
@@ -219,8 +557,9 @@ function getDecoratorMeta(
       return {
         kind: 'component',
         selector: getStringProp('selector'),
-        onPush: cd.includes('OnPush'),
+        onPush,
         standalone,
+        inlineTemplate: getStringProp('template'),
       };
     }
     if (decName === 'Injectable') {
@@ -287,13 +626,60 @@ export function extractAssetsFromSource(
     if (!isExported) {
       // Optional top-level local const/function extraction for PR files (catches unexported duplicate constants/helpers)
       if (!opts?.includeTopLevelLocals) continue;
-      if (ts.isVariableStatement(stmt)) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+        const name = stmt.name.text;
+        const line = getLine(stmt);
+        const sig = formatParamsSignature(stmt.parameters);
+        const paramTokens = stmt.parameters.flatMap((p) => splitIdentifierTokens(p.name.getText()));
+        assets.push({
+          id: `${normPath}:${name}:${line}`,
+          name,
+          kind: 'helper',
+          filePath: normPath,
+          line,
+          exported: false,
+          isSharedLocation: shared,
+          tokens: Array.from(new Set([...splitIdentifierTokens(name), ...paramTokens])),
+          literalValues: [],
+          signature: `${name}${sig}`,
+        });
+      } else if (ts.isVariableStatement(stmt)) {
         for (const decl of stmt.declarationList.declarations) {
           if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
           const name = decl.name.text;
           const line = getLine(decl);
           const init = unwrapExpression(decl.initializer);
-          if (
+          if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+            const sig = formatParamsSignature(init.parameters);
+            const paramTokens = init.parameters.flatMap((p) => splitIdentifierTokens(p.name.getText()));
+            assets.push({
+              id: `${normPath}:${name}:${line}`,
+              name,
+              kind: 'helper',
+              filePath: normPath,
+              line,
+              exported: false,
+              isSharedLocation: shared,
+              tokens: Array.from(new Set([...splitIdentifierTokens(name), ...paramTokens])),
+              literalValues: [],
+              signature: `${name}${sig}`,
+            });
+          } else if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) {
+            const val = init.text.trim();
+            if (val.length >= 5 && val.length <= 160) {
+              assets.push({
+                id: `${normPath}:${name}:${line}`,
+                name,
+                kind: 'constant',
+                filePath: normPath,
+                line,
+                exported: false,
+                isSharedLocation: shared,
+                tokens: Array.from(new Set(splitIdentifierTokens(name))),
+                literalValues: [val],
+              });
+            }
+          } else if (
             ts.isObjectLiteralExpression(init) ||
             ts.isArrayLiteralExpression(init) ||
             ts.isRegularExpressionLiteral(init)
@@ -321,6 +707,25 @@ export function extractAssetsFromSource(
               });
             }
           }
+        }
+      } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+        const meta = getDecoratorMeta(stmt, true, sf);
+        if (meta.kind === 'pipe') {
+          const name = stmt.name.text;
+          const line = getLine(stmt);
+          const extraTokens = meta.selector ? splitIdentifierTokens(meta.selector) : [];
+          assets.push({
+            id: `${normPath}:${name}:${line}`,
+            name,
+            kind: 'pipe',
+            filePath: normPath,
+            line,
+            exported: false,
+            isSharedLocation: shared,
+            tokens: Array.from(new Set([...splitIdentifierTokens(name), ...extraTokens])),
+            literalValues: [],
+            angularSelector: meta.selector,
+          });
         }
       }
       continue;
@@ -476,7 +881,7 @@ export function extractAssetsFromSource(
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
       const name = stmt.name.text;
       const line = getLine(stmt);
-      const meta = getDecoratorMeta(stmt);
+      const meta = getDecoratorMeta(stmt, true, sf);
       if (meta.kind) {
         const extraTokens = meta.selector ? splitIdentifierTokens(meta.selector) : [];
         assets.push({
@@ -547,6 +952,9 @@ async function walkRepoFiles(
   return { tsFiles, htmlFiles };
 }
 
+const MIN_DOMINANT_SAMPLE_FILES = 5;
+const DOMINANT_RATIO_THRESHOLD = 0.75;
+
 function classifyDominant<A extends string, B extends string>(
   aCount: number,
   bCount: number,
@@ -554,9 +962,10 @@ function classifyDominant<A extends string, B extends string>(
   bLabel: B,
 ): A | B | 'mixed' {
   const total = aCount + bCount;
-  if (total === 0) return 'mixed';
-  if (aCount / total >= 0.65) return aLabel;
-  if (bCount / total >= 0.65) return bLabel;
+  // Require at least 5 valid sample files AND >= 75% dominance before asserting a repo-wide convention (Q-04)
+  if (total < MIN_DOMINANT_SAMPLE_FILES) return 'mixed';
+  if (aCount / total >= DOMINANT_RATIO_THRESHOLD) return aLabel;
+  if (bCount / total >= DOMINANT_RATIO_THRESHOLD) return bLabel;
   return 'mixed';
 }
 
@@ -618,29 +1027,385 @@ async function detectAngularMajorVersion(resolvedRoot: string): Promise<number |
   return null;
 }
 
+const EXCLUDED_SHARED_CONSTANTS_DIR_RE =
+  /(^|\/)(e2e|cypress|playwright|features|pages|modules|__tests__|__mocks__|fixtures)(\/|$)/i;
 const EXCLUDED_SHARED_UTILS_DIR_RE =
-  /(^|\/)(guards|features|interceptors|routes|services|constants?|models?|types|dtos)(\/|$)/i;
+  /(^|\/)(e2e|cypress|playwright|guards|features|pages|modules|interceptors|routes|services|constants?|models?|types|dtos|__tests__|__mocks__|fixtures)(\/|$)/i;
 const EXCLUDED_SHARED_MODELS_DIR_RE =
-  /(^|\/)(services|constants?|guards|interceptors|utils|helpers|pipes|features)(\/|$)/i;
+  /(^|\/)(e2e|cypress|playwright|services|constants?|guards|interceptors|utils|helpers|pipes|features|pages|modules|__tests__|__mocks__|fixtures)(\/|$)/i;
 
-export async function scanRepoDNA(repoPath: string): Promise<RepoDNA> {
-  const resolvedRoot = path.resolve(repoPath);
-  const [{ tsFiles, htmlFiles }, angularMajor] = await Promise.all([
-    walkRepoFiles(resolvedRoot, MAX_SCAN_FILES),
-    detectAngularMajorVersion(resolvedRoot),
-  ]);
-  const isAngular19Plus = angularMajor === null || angularMajor >= 19;
+const BASE_API_WRAPPER_NAME_RE =
+  /(^base(?:api|http|rest)|^(?:api|rest|http)(?:base|core|common|wrapper|helper|client|api)?(?:service|client|wrapper)$|^(?:core|shared|common)(?:api|http)(?:service|client|wrapper)$)/i;
 
-  let commitSha: string | undefined;
+const TRUNK_BRANCH_NAMES = new Set(['main', 'master', 'develop', 'dev', 'trunk']);
+
+function isSafeRefForGit(ref?: string): string | undefined {
+  if (!ref) return undefined;
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith('-') || trimmed.startsWith(':')) return undefined;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed) || trimmed.includes('..')) return undefined;
+  return trimmed;
+}
+
+async function gitRevParse(resolvedRoot: string, ref: string): Promise<string | undefined> {
   try {
-    const { stdout } = await execFile('git', ['rev-parse', 'HEAD'], {
+    const { stdout } = await execFile('git', ['rev-parse', '--verify', '--quiet', ref], {
       cwd: resolvedRoot,
       timeout: 5000,
     });
-    commitSha = stdout.trim() || undefined;
+    return stdout.trim() || undefined;
   } catch {
-    commitSha = undefined;
+    return undefined;
   }
+}
+
+async function resolveBaselineRefForDna(
+  resolvedRoot: string,
+  explicitBaseRef?: string,
+): Promise<{ headSha?: string; baselineRef?: string }> {
+  const headSha = await gitRevParse(resolvedRoot, 'HEAD');
+  if (!headSha) return {};
+
+  const safeBase = isSafeRefForGit(explicitBaseRef);
+  if (safeBase) {
+    const candidates = safeBase.startsWith('origin/')
+      ? [safeBase]
+      : [safeBase, `origin/${safeBase}`];
+    for (const cand of candidates) {
+      const sha = await gitRevParse(resolvedRoot, cand);
+      if (sha) {
+        return { headSha, baselineRef: sha };
+      }
+    }
+  }
+
+  // If checked out on a feature/PR branch (not main/master/develop), automatically resolve
+  // the merge-base against the repo's trunk branch so PR additions/modifications NEVER
+  // contaminate or invert the Repo DNA baseline (fixes K3-P1-05, K3-P1-21, K3-P2-03, K3-P2-12)!
+  let currentBranch: string | undefined;
+  try {
+    const { stdout } = await execFile('git', ['symbolic-ref', '--short', 'HEAD'], {
+      cwd: resolvedRoot,
+      timeout: 3000,
+    });
+    currentBranch = stdout.trim() || undefined;
+  } catch {
+    currentBranch = undefined;
+  }
+
+  if (!currentBranch || !TRUNK_BRANCH_NAMES.has(currentBranch.toLowerCase())) {
+    const trunkCandidates = ['main', 'master', 'origin/main', 'origin/master', 'develop', 'origin/develop'];
+    for (const trunk of trunkCandidates) {
+      const trunkSha = await gitRevParse(resolvedRoot, trunk);
+      if (!trunkSha) continue;
+      try {
+        const { stdout } = await execFile('git', ['merge-base', trunk, 'HEAD'], {
+          cwd: resolvedRoot,
+          timeout: 4000,
+        });
+        const mergeBase = stdout.trim();
+        if (mergeBase && mergeBase !== headSha) {
+          return { headSha, baselineRef: mergeBase };
+        }
+      } catch {
+        // try next trunk candidate
+      }
+    }
+  }
+
+  // Even when checked out directly on a trunk branch (`main`/`master`/`develop`), read committed `HEAD`
+  // via git instead of dirty working-tree files on disk so uncommitted working-tree changes NEVER
+  // contaminate or invert the Repo DNA baseline (only when `resolvedRoot` is the git repo root).
+  try {
+    const { stdout: prefix } = await execFile('git', ['rev-parse', '--show-prefix'], {
+      cwd: resolvedRoot,
+      timeout: 3000,
+    });
+    if (prefix.trim() === '') {
+      return { headSha, baselineRef: headSha };
+    }
+  } catch {
+    // fallback
+  }
+
+  return { headSha };
+}
+
+function isIncludedDnaPath(relPath: string, excludeSet?: Set<string>): 'ts' | 'html' | null {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (excludeSet?.has(norm)) return null;
+  const segments = norm.split('/');
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i];
+    if (SKIP_DIRS.has(seg) || seg.startsWith('.')) return null;
+  }
+  const lower = (segments[segments.length - 1] ?? '').toLowerCase();
+  if (
+    lower.endsWith('.spec.ts') ||
+    lower.endsWith('.test.ts') ||
+    lower.endsWith('.d.ts') ||
+    lower.endsWith('.generated.ts') ||
+    lower.endsWith('.g.ts')
+  ) {
+    return null;
+  }
+  if (lower.endsWith('.ts')) return 'ts';
+  if (lower.endsWith('.html')) return 'html';
+  return null;
+}
+
+async function readGitBlobsBatch(
+  resolvedRoot: string,
+  entries: Array<{ relPath: string; sha: string }>,
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (entries.length === 0) return result;
+
+  const stdoutBuf = await new Promise<Buffer | null>((resolve) => {
+    const child = spawn('git', ['cat-file', '--batch'], {
+      cwd: resolvedRoot,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill();
+        resolve(null);
+      }
+    }, 15_000);
+
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.on('error', () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      }
+    });
+    child.on('close', (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(code === 0 ? Buffer.concat(chunks) : null);
+      }
+    });
+
+    const input = entries.map((e) => e.sha).join('\n') + '\n';
+    child.stdin.end(input, 'utf8');
+  });
+
+  if (!stdoutBuf) return result;
+
+  let offset = 0;
+  let idx = 0;
+  while (offset < stdoutBuf.length && idx < entries.length) {
+    const nl = stdoutBuf.indexOf(0x0a, offset);
+    if (nl === -1) break;
+    const header = stdoutBuf.subarray(offset, nl).toString('utf8');
+    offset = nl + 1;
+    const entry = entries[idx++];
+
+    if (header.endsWith(' missing')) {
+      continue;
+    }
+    const parts = header.split(' ');
+    const size = Number.parseInt(parts[2] ?? '', 10);
+    if (!Number.isFinite(size) || size < 0 || offset + size > stdoutBuf.length) {
+      break;
+    }
+    const content = stdoutBuf.subarray(offset, offset + size).toString('utf8');
+    result.set(entry.relPath, content);
+    offset += size + 1; // skip trailing LF after blob payload
+  }
+
+  return result;
+}
+
+async function loadDnaFilesFromGitRef(
+  resolvedRoot: string,
+  gitRef: string,
+  maxFiles: number,
+  excludeSet?: Set<string>,
+): Promise<{
+  tsEntries: Array<{ relPath: string; content: string }>;
+  htmlEntries: Array<{ relPath: string; content: string }>;
+  packageJsonContent?: string;
+} | null> {
+  let treeRaw: string;
+  try {
+    const { stdout } = await execFile('git', ['ls-tree', '-r', '-z', gitRef], {
+      cwd: resolvedRoot,
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 10_000,
+    });
+    treeRaw = stdout;
+  } catch {
+    return null;
+  }
+
+  const tsMeta: Array<{ relPath: string; sha: string }> = [];
+  const htmlMeta: Array<{ relPath: string; sha: string }> = [];
+  let pkgMeta: { relPath: string; sha: string } | null = null;
+  let total = 0;
+
+  for (const record of treeRaw.split('\0')) {
+    if (!record) continue;
+    const tabIdx = record.indexOf('\t');
+    if (tabIdx === -1) continue;
+    const meta = record.slice(0, tabIdx).split(' ');
+    const type = meta[1];
+    const sha = meta[2];
+    const relPath = record.slice(tabIdx + 1).replace(/\\/g, '/');
+    if (type !== 'blob' || !sha) continue;
+
+    if (relPath === 'package.json') {
+      pkgMeta = { relPath, sha };
+      continue;
+    }
+    if (total >= maxFiles) continue;
+    const kind = isIncludedDnaPath(relPath, excludeSet);
+    if (kind === 'ts') {
+      tsMeta.push({ relPath, sha });
+      total++;
+    } else if (kind === 'html') {
+      htmlMeta.push({ relPath, sha });
+      total++;
+    }
+  }
+
+  const allToRead = [...tsMeta, ...htmlMeta, ...(pkgMeta ? [pkgMeta] : [])];
+  const contentMap = await readGitBlobsBatch(resolvedRoot, allToRead);
+
+  // Fallback to `git show <gitRef>:<relPath>` if batch cat-file failed
+  if (contentMap.size === 0 && allToRead.length > 0) {
+    let cursor = 0;
+    const workers = Math.min(DNA_READ_CONCURRENCY, allToRead.length);
+    await Promise.all(
+      Array.from({ length: workers }, async () => {
+        while (cursor < allToRead.length) {
+          const item = allToRead[cursor++];
+          try {
+            const { stdout } = await execFile('git', ['show', `${gitRef}:${item.relPath}`], {
+              cwd: resolvedRoot,
+              maxBuffer: 4 * 1024 * 1024,
+              timeout: 5000,
+            });
+            contentMap.set(item.relPath, stdout);
+          } catch {
+            // ignore unreadable blob
+          }
+        }
+      }),
+    );
+  }
+
+  const tsEntries: Array<{ relPath: string; content: string }> = [];
+  for (const m of tsMeta) {
+    const content = contentMap.get(m.relPath);
+    if (content !== undefined) tsEntries.push({ relPath: m.relPath, content });
+  }
+  const htmlEntries: Array<{ relPath: string; content: string }> = [];
+  for (const m of htmlMeta) {
+    const content = contentMap.get(m.relPath);
+    if (content !== undefined) htmlEntries.push({ relPath: m.relPath, content });
+  }
+
+  return {
+    tsEntries,
+    htmlEntries,
+    packageJsonContent: pkgMeta ? contentMap.get(pkgMeta.relPath) : undefined,
+  };
+}
+
+function parseAngularMajorFromPackageJson(raw?: string): number | null {
+  if (!raw) return null;
+  try {
+    const pkg = JSON.parse(raw) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const ver = pkg.dependencies?.['@angular/core'] ?? pkg.devDependencies?.['@angular/core'];
+    if (typeof ver === 'string') {
+      const m = ver.match(/(\d+)/);
+      if (m) return Number.parseInt(m[1], 10);
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function scanRepoDNA(
+  repoPath: string,
+  options?: ScanRepoDNAOptions,
+): Promise<RepoDNA> {
+  const resolvedRoot = path.resolve(repoPath);
+  const excludeSet = options?.excludePaths
+    ? new Set(
+        Array.from(options.excludePaths).map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '')),
+      )
+    : undefined;
+
+  const { headSha, baselineRef } = await resolveBaselineRefForDna(resolvedRoot, options?.baseRef);
+  const commitSha = baselineRef ?? headSha;
+
+  let tsEntries: Array<{ relPath: string; content: string }> = [];
+  let htmlEntries: Array<{ relPath: string; content: string }> = [];
+  let angularMajor: number | null = null;
+
+  const fromGit = baselineRef
+    ? await loadDnaFilesFromGitRef(resolvedRoot, baselineRef, MAX_SCAN_FILES, excludeSet)
+    : null;
+
+  if (fromGit) {
+    tsEntries = fromGit.tsEntries;
+    htmlEntries = fromGit.htmlEntries;
+    angularMajor =
+      parseAngularMajorFromPackageJson(fromGit.packageJsonContent) ??
+      (await detectAngularMajorVersion(resolvedRoot));
+  } else {
+    const [{ tsFiles, htmlFiles }, diskAngularMajor] = await Promise.all([
+      walkRepoFiles(resolvedRoot, MAX_SCAN_FILES),
+      detectAngularMajorVersion(resolvedRoot),
+    ]);
+    angularMajor = diskAngularMajor;
+
+    const readDiskEntries = async (
+      fullPaths: string[],
+    ): Promise<Array<{ relPath: string; content: string }>> => {
+      const out = new Array<{ relPath: string; content: string } | null>(fullPaths.length).fill(null);
+      if (fullPaths.length === 0) return [];
+      let cursor = 0;
+      const workers = Math.min(DNA_READ_CONCURRENCY, fullPaths.length);
+      await Promise.all(
+        Array.from({ length: workers }, async () => {
+          while (cursor < fullPaths.length) {
+            const idx = cursor++;
+            const fullPath = fullPaths[idx];
+            const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
+            if (excludeSet?.has(relPath)) continue;
+            try {
+              const content = await fs.readFile(fullPath, 'utf8');
+              out[idx] = { relPath, content };
+            } catch {
+              // ignore unreadable file
+            }
+          }
+        }),
+      );
+      return out.filter((e): e is { relPath: string; content: string } => e !== null);
+    };
+
+    [tsEntries, htmlEntries] = await Promise.all([
+      readDiskEntries(tsFiles),
+      readDiskEntries(htmlFiles),
+    ]);
+  }
+
+  const isAngular19Plus = angularMajor === null || angularMajor >= 19;
 
   const assets: RepoAsset[] = [];
   const sharedConstantsDirSet = new Set<string>();
@@ -660,223 +1425,149 @@ export async function scanRepoDNA(repoPath: string): Promise<RepoDNA> {
 
   const baseApiCandidates = new Map<string, number>();
 
-  interface TsFileScanResult {
-    assets: RepoAsset[];
-    sharedConstantsDirs: string[];
-    sharedUtilsDirs: string[];
-    sharedModelsDirs: string[];
-    sharedComponentsDirs: string[];
-    components: number;
-    onPush: number;
-    standalone: number;
-    usesInject: boolean;
-    usesCtorDi: boolean;
-    usesSignals: boolean;
-    usesBehaviorSubject: boolean;
-    baseApiCandidates: string[];
-  }
+  for (const { relPath, content } of tsEntries) {
+    const dir = path.posix.dirname(relPath);
+    // Parse TS AST ONCE per file and reuse across asset extraction + golden pattern profiling
+    const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
+    const fileAssets = extractAssetsFromSource(relPath, content, sf);
 
-  const tsResults = new Array<TsFileScanResult | null>(tsFiles.length).fill(null);
-  if (tsFiles.length > 0) {
-    let tsCursor = 0;
-    const tsWorkers = Math.min(DNA_READ_CONCURRENCY, tsFiles.length);
-    await Promise.all(
-      Array.from({ length: tsWorkers }, async () => {
-        while (tsCursor < tsFiles.length) {
-          const idx = tsCursor++;
-          const fullPath = tsFiles[idx];
-          let content: string;
-          try {
-            content = await fs.readFile(fullPath, 'utf8');
-          } catch {
-            continue;
+    assets.push(...fileAssets);
+
+    for (const a of fileAssets) {
+      if (a.isSharedLocation) {
+        if (a.kind === 'constant' || a.kind === 'enum') {
+          if (
+            !EXCLUDED_SHARED_CONSTANTS_DIR_RE.test(dir) &&
+            (/(^|\/)constants?(\/|$)/i.test(dir) || /(const|enum)\.ts$/i.test(relPath))
+          ) {
+            sharedConstantsDirSet.add(dir);
           }
-
-          const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
-          const dir = path.posix.dirname(relPath);
-          // Parse TS AST ONCE per file and reuse across asset extraction + golden pattern profiling
-          const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
-          const fileAssets = extractAssetsFromSource(relPath, content, sf);
-
-          const fileConstDirs: string[] = [];
-          const fileUtilDirs: string[] = [];
-          const fileModelDirs: string[] = [];
-          const fileCompDirs: string[] = [];
-
-          for (const a of fileAssets) {
-            if (a.isSharedLocation) {
-              if (a.kind === 'constant' || a.kind === 'enum') {
-                if (/(^|\/)constants?(\/|$)/i.test(dir) || /(const|enum)\.ts$/i.test(relPath)) {
-                  fileConstDirs.push(dir);
-                }
-              } else if (a.kind === 'helper' || a.kind === 'pipe') {
-                // Keep sharedUtilsDirs clean: exclude guards/features/services/constants/models (UI-15)
-                if (!EXCLUDED_SHARED_UTILS_DIR_RE.test(dir)) {
-                  fileUtilDirs.push(dir);
-                }
-              } else if (a.kind === 'interface' || a.kind === 'type') {
-                // Keep sharedModelsDirs clean: exclude services/constants/guards/utils/features (UI-15)
-                if (!EXCLUDED_SHARED_MODELS_DIR_RE.test(dir)) {
-                  fileModelDirs.push(dir);
-                }
-              } else if (a.kind === 'component') {
-                fileCompDirs.push(dir);
-              }
-            }
+        } else if (a.kind === 'helper' || a.kind === 'pipe') {
+          // Keep sharedUtilsDirs clean: exclude guards/features/services/constants/models/e2e (UI-15, Q-04)
+          if (!EXCLUDED_SHARED_UTILS_DIR_RE.test(dir)) {
+            sharedUtilsDirSet.add(dir);
           }
-
-          let fileComponents = 0;
-          let fileOnPush = 0;
-          let fileStandalone = 0;
-          let fileUsesInject = false;
-          let fileUsesCtorDi = false;
-          let fileUsesSignals = false;
-          let fileUsesBehaviorSubject = false;
-          const fileBaseApiCandidates: string[] = [];
-
-          const visit = (node: ts.Node): void => {
-            if (ts.isClassDeclaration(node)) {
-              const meta = getDecoratorMeta(node, isAngular19Plus);
-              const isAbstract =
-                ts.canHaveModifiers(node) &&
-                Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AbstractKeyword));
-              if (meta.kind === 'component') {
-                fileComponents++;
-                if (meta.onPush) fileOnPush++;
-                if (meta.standalone) fileStandalone++;
-              } else if ((meta.kind === 'service' || isAbstract) && node.name) {
-                const clsName = node.name.text;
-                const clsText = node.getText(sf);
-                if (
-                  /\bHttpClient\b/.test(clsText) &&
-                  /(^base.*api|^api.*(?:service|client)|^rest.*client|http.*(?:service|wrapper|client))/i.test(clsName)
-                ) {
-                  fileBaseApiCandidates.push(clsName);
-                }
-              }
-
-              // Only count constructor DI on Angular-decorated classes (not plain TS DTO/Helper/Error classes — S1-C4-19)
-              if (meta.kind !== null) {
-                for (const member of node.members) {
-                  if (ts.isConstructorDeclaration(member) && member.parameters.length > 0) {
-                    const hasDiParam = member.parameters.some(
-                      (p) =>
-                        p.type !== undefined ||
-                        (ts.canHaveModifiers(p) &&
-                          ts.getModifiers(p)?.some(
-                            (m) =>
-                              m.kind === ts.SyntaxKind.PrivateKeyword ||
-                              m.kind === ts.SyntaxKind.PublicKeyword ||
-                              m.kind === ts.SyntaxKind.ProtectedKeyword ||
-                              m.kind === ts.SyntaxKind.ReadonlyKeyword,
-                          )),
-                    );
-                    if (hasDiParam) fileUsesCtorDi = true;
-                  }
-                }
-              }
-            }
-
-            if (ts.isCallExpression(node)) {
-              const callee = node.expression.getText(sf);
-              if (callee === 'inject') {
-                fileUsesInject = true;
-              } else if (
-                callee === 'signal' ||
-                callee === 'computed' ||
-                callee === 'input' ||
-                callee === 'input.required' ||
-                callee === 'output' ||
-                callee === 'model' ||
-                callee === 'model.required' ||
-                callee === 'linkedSignal' ||
-                callee === 'toSignal' ||
-                callee === 'resource' ||
-                callee === 'rxResource' ||
-                callee === 'httpResource'
-              ) {
-                fileUsesSignals = true;
-              }
-            }
-
-            if (ts.isNewExpression(node)) {
-              const exprText = node.expression.getText(sf);
-              // Only count BehaviorSubject / ReplaySubject as stateful RxJS (not event-trigger Subject — S1-C4-19)
-              if (
-                exprText === 'BehaviorSubject' ||
-                exprText === 'ReplaySubject'
-              ) {
-                fileUsesBehaviorSubject = true;
-              }
-            }
-
-            ts.forEachChild(node, visit);
-          };
-
-          visit(sf);
-
-          tsResults[idx] = {
-            assets: fileAssets,
-            sharedConstantsDirs: fileConstDirs,
-            sharedUtilsDirs: fileUtilDirs,
-            sharedModelsDirs: fileModelDirs,
-            sharedComponentsDirs: fileCompDirs,
-            components: fileComponents,
-            onPush: fileOnPush,
-            standalone: fileStandalone,
-            usesInject: fileUsesInject,
-            usesCtorDi: fileUsesCtorDi,
-            usesSignals: fileUsesSignals,
-            usesBehaviorSubject: fileUsesBehaviorSubject,
-            baseApiCandidates: fileBaseApiCandidates,
-          };
+        } else if (a.kind === 'interface' || a.kind === 'type') {
+          // Keep sharedModelsDirs clean: exclude services/constants/guards/utils/features/e2e (UI-15, Q-04)
+          if (!EXCLUDED_SHARED_MODELS_DIR_RE.test(dir)) {
+            sharedModelsDirSet.add(dir);
+          }
+        } else if (a.kind === 'component') {
+          sharedComponentsDirSet.add(dir);
         }
-      }),
-    );
-  }
-
-  for (const r of tsResults) {
-    if (!r) continue;
-    assets.push(...r.assets);
-    for (const d of r.sharedConstantsDirs) sharedConstantsDirSet.add(d);
-    for (const d of r.sharedUtilsDirs) sharedUtilsDirSet.add(d);
-    for (const d of r.sharedModelsDirs) sharedModelsDirSet.add(d);
-    for (const d of r.sharedComponentsDirs) sharedComponentsDirSet.add(d);
-    totalComponents += r.components;
-    onPushCount += r.onPush;
-    standaloneCount += r.standalone;
-    if (r.usesInject) injectCount++;
-    if (r.usesCtorDi) constructorCount++;
-    if (r.usesSignals) signalsCount++;
-    if (r.usesBehaviorSubject) behaviorSubjectCount++;
-    for (const clsName of r.baseApiCandidates) {
-      baseApiCandidates.set(clsName, (baseApiCandidates.get(clsName) ?? 0) + 1);
+      }
     }
+
+    let fileUsesInject = false;
+    let fileUsesCtorDi = false;
+    let fileUsesSignals = false;
+    let fileUsesBehaviorSubject = false;
+    let fileInlineModernCf = false;
+    let fileInlineLegacyCf = false;
+    let fileHasAngularContext = sf.statements.some(
+      (s) =>
+        ts.isImportDeclaration(s) &&
+        ts.isStringLiteral(s.moduleSpecifier) &&
+        s.moduleSpecifier.text.startsWith('@angular/'),
+    );
+
+    const visit = (node: ts.Node): void => {
+      if (ts.isClassDeclaration(node)) {
+        const meta = getDecoratorMeta(node, isAngular19Plus, sf);
+        if (meta.kind !== null) fileHasAngularContext = true;
+        const isAbstract =
+          ts.canHaveModifiers(node) &&
+          Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AbstractKeyword));
+        if (meta.kind === 'component') {
+          totalComponents++;
+          if (meta.onPush) onPushCount++;
+          if (meta.standalone) standaloneCount++;
+          if (meta.inlineTemplate) {
+            const cfLines = findTemplateControlFlowLines(meta.inlineTemplate);
+            if (cfLines.modernLines.length > 0) fileInlineModernCf = true;
+            if (cfLines.legacyLines.length > 0) fileInlineLegacyCf = true;
+          }
+        } else if ((meta.kind === 'service' || isAbstract) && node.name) {
+          const clsName = node.name.text;
+          const clsText = node.getText(sf);
+          if (/\bHttpClient\b/.test(clsText) && BASE_API_WRAPPER_NAME_RE.test(clsName)) {
+            baseApiCandidates.set(clsName, (baseApiCandidates.get(clsName) ?? 0) + 1);
+          }
+        }
+
+        // Only count constructor DI on Angular-decorated classes (not plain TS DTO/Helper/Error classes — S1-C4-19)
+        if (meta.kind !== null) {
+          for (const member of node.members) {
+            if (ts.isConstructorDeclaration(member) && member.parameters.length > 0) {
+              const hasDiParam = member.parameters.some(
+                (p) =>
+                  p.type !== undefined ||
+                  (ts.canHaveModifiers(p) &&
+                    ts.getModifiers(p)?.some(
+                      (m) =>
+                        m.kind === ts.SyntaxKind.PrivateKeyword ||
+                        m.kind === ts.SyntaxKind.PublicKeyword ||
+                        m.kind === ts.SyntaxKind.ProtectedKeyword ||
+                        m.kind === ts.SyntaxKind.ReadonlyKeyword,
+                    )),
+              );
+              if (hasDiParam) fileUsesCtorDi = true;
+            }
+          }
+        }
+      }
+
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(sf);
+        if (callee === 'inject') {
+          if (fileHasAngularContext) {
+            fileUsesInject = true;
+          }
+        } else if (
+          fileHasAngularContext &&
+          (callee === 'signal' ||
+            callee === 'computed' ||
+            callee === 'input' ||
+            callee === 'input.required' ||
+            callee === 'output' ||
+            callee === 'model' ||
+            callee === 'model.required' ||
+            callee === 'linkedSignal' ||
+            callee === 'toSignal' ||
+            callee === 'resource' ||
+            callee === 'rxResource' ||
+            callee === 'httpResource')
+        ) {
+          fileUsesSignals = true;
+        }
+      }
+
+      if (ts.isNewExpression(node)) {
+        const exprText = node.expression.getText(sf);
+        // Only count BehaviorSubject / ReplaySubject as stateful RxJS (not event-trigger Subject — S1-C4-19)
+        if (exprText === 'BehaviorSubject' || exprText === 'ReplaySubject') {
+          fileUsesBehaviorSubject = true;
+        }
+      }
+
+      ts.forEachChild(node, visit);
+    };
+
+    visit(sf);
+
+    if (fileUsesInject) injectCount++;
+    if (fileUsesCtorDi) constructorCount++;
+    if (fileUsesSignals) signalsCount++;
+    if (fileUsesBehaviorSubject) behaviorSubjectCount++;
+    if (fileInlineModernCf) modernControlFlowCount++;
+    if (fileInlineLegacyCf) legacyControlFlowCount++;
   }
 
-  // Scan HTML templates concurrently for control flow style
-  if (htmlFiles.length > 0) {
-    let htmlCursor = 0;
-    const htmlWorkers = Math.min(DNA_READ_CONCURRENCY, htmlFiles.length);
-    await Promise.all(
-      Array.from({ length: htmlWorkers }, async () => {
-        while (htmlCursor < htmlFiles.length) {
-          const idx = htmlCursor++;
-          const fullPath = htmlFiles[idx];
-          let content: string;
-          try {
-            content = await fs.readFile(fullPath, 'utf8');
-          } catch {
-            continue;
-          }
-
-          const hasModern = /@(if|for|switch|defer)\s*\(/.test(content);
-          const hasLegacy = /\*ng(If|For|Switch)\b/.test(content);
-          if (hasModern) modernControlFlowCount++;
-          if (hasLegacy) legacyControlFlowCount++;
-        }
-      }),
-    );
+  // Scan HTML templates for control flow style via `@angular/compiler` (ignores comments, attributes, plain text!)
+  for (const { content } of htmlEntries) {
+    const cfLines = findTemplateControlFlowLines(content);
+    if (cfLines.modernLines.length > 0) modernControlFlowCount++;
+    if (cfLines.legacyLines.length > 0) legacyControlFlowCount++;
   }
 
   // Determine dominant BaseApiService if any (count references across repo files)
@@ -940,7 +1631,7 @@ export async function scanRepoDNA(repoPath: string): Promise<RepoDNA> {
     repoName: path.basename(resolvedRoot),
     scannedAt: new Date().toISOString(),
     commitSha,
-    totalFilesScanned: tsFiles.length + htmlFiles.length,
+    totalFilesScanned: tsEntries.length + htmlEntries.length,
     assets,
     folderRules: buildFolderRules(sharedConstantsDirs, sharedUtilsDirs, sharedModelsDirs),
     goldenPatterns,

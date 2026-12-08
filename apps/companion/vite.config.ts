@@ -14,9 +14,9 @@ function readCompanionVersion(): string {
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')
     ) as { version?: string };
-    return pkg.version?.trim() || '0.1.2';
+    return pkg.version?.trim() || '0.1.3';
   } catch {
-    return '0.1.2';
+    return '0.1.3';
   }
 }
 

@@ -8,7 +8,7 @@ import {
 } from '../api/client';
 
 export const GITHUB_RELEASES_URL = 'https://github.com/nguyentung164/prism-review/releases';
-export const CURRENT_APP_VERSION = '0.1.2';
+export const CURRENT_APP_VERSION = '0.1.3';
 
 export interface AppUpdateCheckResult {
   status: 'up-to-date' | 'available' | 'installed' | 'web-mode' | 'unconfigured' | 'error';

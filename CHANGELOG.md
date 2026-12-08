@@ -3,6 +3,17 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-08
+
+Mobile Companion (`@prism/companion`) bundle, sync, and 120fps scrolling performance release alongside bundled Desktop Companion PWA updates.
+
+### Mobile Companion Performance & UX Upgrades
+- **Code Splitting & Lazy QR Scanner (~89.5% smaller entry chunk)**: Configured Vite `manualChunks` (`vendor-react`, `vendor-motion`, `vendor-lucide`, `vendor-jsqr`), converted `PairingView`, `WalkthroughTab`, `FilesDiffTab`, `TriageTab`, `ArchitectureTab`, and `SettingsSheet` to prefetchable `React.lazy`, and dynamically imported `jsqr` only when opening the camera QR scanner — reducing main `index.js` from `735.99 kB` (`221.79 kB` gzip) down to `77.34 kB` (`21.56 kB` gzip) with zero chunks > 500 kB.
+- **Auto-Versioned Service Worker**: Added `stampServiceWorkerVersion()` build stamping (`prism-companion-v<version>-<hash>`) so upgrades automatically purge stale precached chunks while never caching pairing PINs or auth tokens (`code`, `pair`, `token`, `companionToken`).
+- **Instant iOS & Android Background-Resume Sync**: Added `visibilitychange`, `online`, and `pageshow` listeners to `subscribeMobileSync` to immediately re-open half-closed SSE sockets after device sleep/unlock and resync workspace state.
+- **120fps MotionValue Pull-to-Refresh & Large-Diff Pagination**: Replaced per-pixel `touchmove` React state updates with GPU-driven `useMotionValue`/`useTransform`, added `.prism-diff-hunk` `content-visibility: auto`, and paginated large file diffs at 300 lines per step (`Xem thêm 300 dòng` / `Hiện tất cả`) while preserving full deep-link line anchoring.
+- **Cross-Exam Clarity Parity**: Updated mobile `AiInsightsPanel` verdict cards to display **Khả năng là lỗi thật** (`100% → 3% · Rất có thể báo sai`) matching Desktop `CrossExamModal`.
+
 ## [0.1.2] - 2026-12-08
 
 Reliability, analyzer precision, and **Real-Time Git & CLI Commit Watch** release for **PrismReview Desktop** (alongside Mobile Companion concurrency/resync hardening).

@@ -90,7 +90,7 @@ describe('1-Click MCP IDE Installer', () => {
     }
 
     // Verify exact file formats for each client (uses absolute Node binary path on host platform so GUI IDEs don't fail on stripped PATH)
-    const expectedNodeCmd = process.execPath;
+    const expectedNodeCmd = process.platform === 'darwin' ? process.execPath : 'node';
     const cursorCfg = JSON.parse(
       fs.readFileSync(path.join(homeDir, '.cursor', 'mcp.json'), 'utf8'),
     );

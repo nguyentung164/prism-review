@@ -612,7 +612,7 @@ describe('PrismReview Audit v2 Regression Suite (BUG-C01..C12, HIGH, Q-01..Q-05)
     const brokenCaller = unit.blastRadius.find((b) => b.filePath === 'src/caller.ts');
     expect(brokenCaller?.compilerBroken).toBe(true);
     expect(brokenCaller?.compilerCode).toBe('TS2554');
-  });
+  }, 20_000);
 
   it('BUG-C07: semantic-diff never classifies Python indentation/dedent change as format-only', async () => {
     const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-c07-'));

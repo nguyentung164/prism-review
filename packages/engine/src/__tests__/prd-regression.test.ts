@@ -821,8 +821,16 @@ describe('regression memory lifecycle & auto-promotion', () => {
     const allStored = listRegressionMemory(undefined, { memoryPath });
     expect(allStored).toHaveLength(150);
 
-    // Boost 2 specific cases so they have higher timesCaught (3x and 2x)
-    const repeatResults = [fakeResults[4], fakeResults[9]];
+    // Pick 2 entries that survived the 160 -> 150 hash-ordered cap (avoid hardcoded indices whose SHA-256 hash order varies with OS path canonicalization)
+    const retainedRoutes = new Set(allStored.map((e) => e.routePath));
+    const retainedResults = fakeResults.filter(
+      (r) => typeof r.routePath === 'string' && retainedRoutes.has(r.routePath),
+    );
+    expect(retainedResults.length).toBeGreaterThanOrEqual(2);
+    const [boostTop, boostSecond] = retainedResults;
+
+    // Boost 2 retained cases so they have higher timesCaught (3x and 2x)
+    const repeatResults = [boostTop, boostSecond];
     recordVerificationRegressions(
       run,
       bulkPlan,
@@ -832,7 +840,7 @@ describe('regression memory lifecycle & auto-promotion', () => {
     recordVerificationRegressions(
       run,
       bulkPlan,
-      createVerificationRun('run-bulk-3', bulkPlan.id, [fakeResults[4]]),
+      createVerificationRun('run-bulk-3', bulkPlan.id, [boostTop]),
       { memoryPath },
     );
 

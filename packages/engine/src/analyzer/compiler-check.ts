@@ -2045,19 +2045,27 @@ function resolveGitBaseRefSync(
 
 const gitTreeFilesCache = new Map<string, string[]>();
 
-function listGitTreeFilesSync(resolvedRoot: string, ref: string): string[] {
-  const key = `${resolvedRoot}::${ref}`;
+function listGitTreeFilesSync(
+  resolvedRoot: string,
+  ref: string,
+): { ok: boolean; files: string[] } {
+  const resolvedSha = resolveGitCommitShaSync(resolvedRoot, ref) ?? ref;
+  const key = `${resolvedRoot}::${resolvedSha}`;
   const cached = gitTreeFilesCache.get(key);
-  if (cached) return cached;
+  if (cached) return { ok: true, files: cached };
   try {
-    const stdout = execFileSync('git', ['ls-tree', '-r', '--name-only', ref], {
-      cwd: resolvedRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 5000,
-      windowsHide: true,
-    });
+    const stdout = execFileSync(
+      'git',
+      ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', ref],
+      {
+        cwd: resolvedRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: 5000,
+        windowsHide: true,
+      },
+    );
     const files = stdout
       .split(/\r?\n/)
       .map((l) => l.trim().replace(/\\/g, '/').replace(/^\.\//, ''))
@@ -2066,9 +2074,9 @@ function listGitTreeFilesSync(resolvedRoot: string, ref: string): string[] {
       gitTreeFilesCache.clear();
     }
     gitTreeFilesCache.set(key, files);
-    return files;
+    return { ok: true, files };
   } catch {
-    return [];
+    return { ok: false, files: [] };
   }
 }
 
@@ -2333,17 +2341,60 @@ function createVirtualTsProgram(
   pathConfig: CompilerPathConfig;
   error?: string;
 } {
+  const fsKey = (p: string): string =>
+    ts.sys.useCaseSensitiveFileNames ? path.resolve(p) : path.resolve(p).toLowerCase();
+
+  const overrideMap = new Map<string, string>();
+  for (const [absPath, content] of overlay.overrides.entries()) {
+    overrideMap.set(fsKey(absPath), content);
+  }
+  const deletedSet = new Set<string>();
+  for (const absPath of overlay.deleted) {
+    deletedSet.add(fsKey(absPath));
+  }
+
+  // Enumerate gitRef-tracked files once so headRef-only / baseRef-only files are discovered
+  // without spawning hundreds of failing `git show` subprocesses during TS module resolution.
+  const gitTreeResult = overlay.gitRef
+    ? listGitTreeFilesSync(resolvedRoot, overlay.gitRef)
+    : { ok: false, files: [] as string[] };
+  const gitTreeLoaded = Boolean(overlay.gitRef && gitTreeResult.ok);
+  const gitTreeAbsList: string[] = [];
+  const gitTreeRelByKey = new Map<string, string>();
+  for (const rel of gitTreeResult.files) {
+    const abs = path.resolve(resolvedRoot, rel);
+    gitTreeAbsList.push(abs);
+    gitTreeRelByKey.set(fsKey(abs), rel);
+  }
+
   const readFromGitFallback = (absFile: string): string | undefined => {
     if (!overlay.gitRef) return undefined;
+    if (gitTreeLoaded) {
+      const exactRel = gitTreeRelByKey.get(fsKey(absFile));
+      if (!exactRel) return undefined;
+      const content = gitShowFileCachedSync(resolvedRoot, overlay.gitRef, exactRel, gitShowCache);
+      return content ?? undefined;
+    }
     const rel = normalizeRelativePath(resolvedRoot, absFile);
-    if (!rel || rel.startsWith('../') || rel.startsWith('node_modules/')) return undefined;
+    if (
+      !rel ||
+      rel.startsWith('../') ||
+      rel.startsWith('node_modules/') ||
+      rel.includes('/node_modules/') ||
+      rel.startsWith('.git/') ||
+      rel.includes('/.git/')
+    ) {
+      return undefined;
+    }
     const content = gitShowFileCachedSync(resolvedRoot, overlay.gitRef, rel, gitShowCache);
     return content ?? undefined;
   };
 
   const readConfigText = (fileName: string): string | undefined => {
     const abs = path.resolve(fileName);
-    const overridden = overlay.overrides.get(abs);
+    const key = fsKey(abs);
+    if (deletedSet.has(key)) return undefined;
+    const overridden = overrideMap.get(key);
     if (overridden !== undefined) return overridden;
     if (overlay.gitRef) {
       const fromGit = readFromGitFallback(abs);
@@ -2364,28 +2415,25 @@ function createVirtualTsProgram(
     };
   }
 
-  // Enumerate gitRef-tracked files once so headRef-only / baseRef-only files are discovered
-  // when the working tree on disk is checked out to another branch (e.g. `main`).
-  const gitTreeRelFiles = overlay.gitRef ? listGitTreeFilesSync(resolvedRoot, overlay.gitRef) : [];
-  const gitTreeAbsSet = new Set<string>(
-    gitTreeRelFiles.map((rel) => path.resolve(resolvedRoot, rel)),
-  );
-
   const parseConfigHost: ts.ParseConfigHost = {
     useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
     fileExists: (fileName) => {
       const abs = path.resolve(fileName);
-      if (overlay.deleted.has(abs)) return false;
-      if (overlay.overrides.has(abs)) return true;
-      if (overlay.gitRef && gitTreeAbsSet.has(abs)) return true;
+      const key = fsKey(abs);
+      if (deletedSet.has(key)) return false;
+      if (overrideMap.has(key)) return true;
+      if (gitTreeLoaded) {
+        if (gitTreeRelByKey.has(key)) return true;
+      }
       return ts.sys.fileExists(fileName);
     },
     readFile: (fileName) => {
       const abs = path.resolve(fileName);
-      if (overlay.deleted.has(abs)) return undefined;
-      const overridden = overlay.overrides.get(abs);
+      const key = fsKey(abs);
+      if (deletedSet.has(key)) return undefined;
+      const overridden = overrideMap.get(key);
       if (overridden !== undefined) return overridden;
-      if (overlay.gitRef && gitTreeAbsSet.has(abs)) {
+      if (gitTreeLoaded && gitTreeRelByKey.has(key)) {
         return readFromGitFallback(abs);
       }
       return ts.sys.readFile(fileName);
@@ -2401,7 +2449,7 @@ function createVirtualTsProgram(
       };
 
       const addIfMatched = (absPath: string): void => {
-        if (overlay.deleted.has(absPath)) return;
+        if (deletedSet.has(fsKey(absPath))) return;
         if (!hasMatchingExt(absPath)) return;
         const relToDir = path.relative(resolvedDir, absPath).replace(/\\/g, '/');
         if (!relToDir || relToDir.startsWith('../') || path.isAbsolute(relToDir)) return;
@@ -2410,15 +2458,15 @@ function createVirtualTsProgram(
         }
       };
 
-      if (overlay.gitRef && gitTreeAbsSet.size > 0) {
+      if (overlay.gitRef && gitTreeAbsList.length > 0) {
         // Use exact files from gitRef + virtual overrides (excluding stale files from another disk branch)
-        for (const absPath of gitTreeAbsSet) {
+        for (const absPath of gitTreeAbsList) {
           addIfMatched(absPath);
         }
       } else {
         for (const f of ts.sys.readDirectory(rootDir, extensions, excludes, includes, depth)) {
           const abs = path.resolve(f);
-          if (!overlay.deleted.has(abs)) {
+          if (!deletedSet.has(fsKey(abs))) {
             matched.add(abs);
           }
         }
@@ -2426,7 +2474,7 @@ function createVirtualTsProgram(
 
       // Also include newly added/modified virtual overlay files matching tsconfig include/exclude
       for (const absPath of overlay.overrides.keys()) {
-        addIfMatched(absPath);
+        addIfMatched(path.resolve(absPath));
       }
 
       return Array.from(matched);
@@ -2470,16 +2518,17 @@ function createVirtualTsProgram(
   const useVirtualShim = virtualShimContent.length > 0;
 
   const virtualShimPath = path.resolve(resolvedRoot, VIRTUAL_SHIM_BASENAME);
+  const virtualShimKey = fsKey(virtualShimPath);
   const rootSet = new Set<string>();
   for (const f of parsed.fileNames) {
     const abs = path.resolve(f);
-    if (!overlay.deleted.has(abs)) {
+    if (!deletedSet.has(fsKey(abs))) {
       rootSet.add(abs);
     }
   }
   for (const extra of overlay.extraRootFiles) {
     const abs = path.resolve(extra);
-    if (!overlay.deleted.has(abs)) {
+    if (!deletedSet.has(fsKey(abs))) {
       rootSet.add(abs);
     }
   }
@@ -2499,34 +2548,37 @@ function createVirtualTsProgram(
   const virtualDirs = new Set<string>();
   const registerAncestors = (absFile: string): void => {
     let dir = path.dirname(absFile);
-    while (dir && !virtualDirs.has(dir)) {
-      virtualDirs.add(dir);
+    while (dir) {
+      const dirKey = fsKey(dir);
+      if (virtualDirs.has(dirKey)) break;
+      virtualDirs.add(dirKey);
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
   };
   for (const absFile of overlay.overrides.keys()) {
-    registerAncestors(absFile);
+    registerAncestors(path.resolve(absFile));
   }
-  for (const absFile of gitTreeAbsSet) {
+  for (const absFile of gitTreeAbsList) {
     registerAncestors(absFile);
   }
 
   baseHost.directoryExists = (dirName) => {
-    const absDir = path.resolve(dirName);
-    if (virtualDirs.has(absDir)) return true;
+    const dirKey = fsKey(dirName);
+    if (virtualDirs.has(dirKey)) return true;
     return origDirectoryExists ? origDirectoryExists(dirName) : false;
   };
 
   if (origRealpath) {
     baseHost.realpath = (p) => {
       const abs = path.resolve(p);
+      const key = fsKey(abs);
       if (
-        overlay.overrides.has(abs) ||
-        gitTreeAbsSet.has(abs) ||
-        virtualDirs.has(abs) ||
-        (useVirtualShim && abs === virtualShimPath)
+        overrideMap.has(key) ||
+        gitTreeRelByKey.has(key) ||
+        virtualDirs.has(key) ||
+        (useVirtualShim && key === virtualShimKey)
       ) {
         return abs;
       }
@@ -2536,22 +2588,27 @@ function createVirtualTsProgram(
 
   baseHost.fileExists = (fileName) => {
     const abs = path.resolve(fileName);
-    if (overlay.deleted.has(abs)) return false;
-    if (overlay.overrides.has(abs)) return true;
-    if (useVirtualShim && abs === virtualShimPath) return true;
+    const key = fsKey(abs);
+    if (deletedSet.has(key)) return false;
+    if (overrideMap.has(key)) return true;
+    if (useVirtualShim && key === virtualShimKey) return true;
     if (overlay.gitRef) {
-      if (gitTreeAbsSet.has(abs)) return true;
-      if (readFromGitFallback(abs) !== undefined) return true;
+      if (gitTreeLoaded) {
+        if (gitTreeRelByKey.has(key)) return true;
+      } else if (readFromGitFallback(abs) !== undefined) {
+        return true;
+      }
     }
     return origFileExists(fileName);
   };
 
   baseHost.readFile = (fileName) => {
     const abs = path.resolve(fileName);
-    if (overlay.deleted.has(abs)) return undefined;
-    const overridden = overlay.overrides.get(abs);
+    const key = fsKey(abs);
+    if (deletedSet.has(key)) return undefined;
+    const overridden = overrideMap.get(key);
     if (overridden !== undefined) return overridden;
-    if (useVirtualShim && abs === virtualShimPath) return virtualShimContent;
+    if (useVirtualShim && key === virtualShimKey) return virtualShimContent;
     if (overlay.gitRef) {
       const fromGit = readFromGitFallback(abs);
       if (fromGit !== undefined) return fromGit;
@@ -2561,12 +2618,13 @@ function createVirtualTsProgram(
 
   baseHost.getSourceFile = (fileName, languageVersion, onError, shouldCreateNew) => {
     const abs = path.resolve(fileName);
-    if (overlay.deleted.has(abs)) return undefined;
-    const overridden = overlay.overrides.get(abs);
+    const key = fsKey(abs);
+    if (deletedSet.has(key)) return undefined;
+    const overridden = overrideMap.get(key);
     if (overridden !== undefined) {
       return ts.createSourceFile(fileName, overridden, languageVersion, true);
     }
-    if (useVirtualShim && abs === virtualShimPath) {
+    if (useVirtualShim && key === virtualShimKey) {
       return ts.createSourceFile(fileName, virtualShimContent, languageVersion, true);
     }
     if (overlay.gitRef) {

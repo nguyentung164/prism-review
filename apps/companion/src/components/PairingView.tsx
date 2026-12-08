@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import jsQR from 'jsqr';
 import {
   Camera,
   CheckCircle2,
@@ -167,6 +166,12 @@ export const PairingView: React.FC<PairingViewProps> = ({
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
+        }
+
+        const { default: jsQR } = await import('jsqr');
+        if (!active) {
+          stopMedia();
+          return;
         }
 
         const canvas = document.createElement('canvas');

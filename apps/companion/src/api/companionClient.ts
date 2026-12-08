@@ -452,6 +452,7 @@ export class CompanionApiClient {
     callbacks?: {
       onDisconnect?: () => void;
       onUnauthorized?: () => void;
+      onForegroundResume?: (awayMs: number) => void;
     }
   ): () => void {
     let closed = false;
@@ -459,9 +460,18 @@ export class CompanionApiClient {
     let retryTimer: number | null = null;
     let delay = 2000;
     let checkingAuth = false;
+    let hiddenAtMs: number | null = null;
+
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
 
     const scheduleReconnect = () => {
       if (closed || retryTimer !== null) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       retryTimer = window.setTimeout(() => {
         retryTimer = null;
         delay = Math.min(delay * 1.5, 12_000);
@@ -528,10 +538,7 @@ export class CompanionApiClient {
               const status = (err as { status?: number })?.status;
               if (status === 401) {
                 closed = true;
-                if (retryTimer !== null) {
-                  window.clearTimeout(retryTimer);
-                  retryTimer = null;
-                }
+                clearRetryTimer();
                 callbacks?.onUnauthorized?.();
                 return;
               }
@@ -544,12 +551,60 @@ export class CompanionApiClient {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (closed || typeof document === 'undefined') return;
+      if (document.visibilityState === 'hidden') {
+        hiddenAtMs = Date.now();
+        clearRetryTimer();
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        const awayMs = hiddenAtMs !== null ? Date.now() - hiddenAtMs : 0;
+        hiddenAtMs = null;
+        delay = 2000;
+        clearRetryTimer();
+
+        const socketDisconnected = !es || es.readyState !== EventSource.OPEN;
+        // iOS Safari / WKWebView often leaves SSE TCP sockets half-open after sleep/lock
+        if (socketDisconnected || awayMs >= 15_000) {
+          connect();
+        }
+        if (awayMs >= 3_000 || socketDisconnected) {
+          callbacks?.onForegroundResume?.(awayMs);
+        }
+      }
+    };
+
+    const handleOnlineOrPageShow = (ev?: Event) => {
+      if (closed) return;
+      if (ev?.type === 'pageshow' && !(ev as PageTransitionEvent).persisted) return;
+      delay = 2000;
+      clearRetryTimer();
+      const socketDisconnected = !es || es.readyState !== EventSource.OPEN;
+      if (socketDisconnected || ev?.type === 'pageshow') {
+        connect();
+      }
+      callbacks?.onForegroundResume?.(0);
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnlineOrPageShow);
+      window.addEventListener('pageshow', handleOnlineOrPageShow);
+    }
+
     connect();
     return () => {
       closed = true;
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-        retryTimer = null;
+      clearRetryTimer();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnlineOrPageShow);
+        window.removeEventListener('pageshow', handleOnlineOrPageShow);
       }
       es?.close();
       es = null;

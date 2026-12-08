@@ -280,6 +280,7 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
   );
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [fileSlices, setFileSlices] = useState<Record<string, FileSliceState>>({});
+  const [visibleLineLimitByFile, setVisibleLineLimitByFile] = useState<Record<string, number>>({});
 
   // Manual inline review comment sheet state
   const [commentTarget, setCommentTarget] = useState<CommentTarget | null>(null);
@@ -561,6 +562,85 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
     const unattached = activeFileFindings.filter((f) => !attachedIds.has(f.id));
     return { segmentedHunks: segmented, unattachedFindings: unattached };
   }, [activeFile, activeFileFindings]);
+
+  const INITIAL_VISIBLE_DIFF_LINES = 300;
+  const DIFF_LINES_STEP = 300;
+
+  const visibleDiffView = useMemo(() => {
+    const fileKey = activeFile?.normalizedPath ?? '';
+    const totalLines = segmentedHunks.reduce((sum, h) => sum + h.hunk.lines.length, 0);
+    if (totalLines === 0) {
+      return { visibleHunks: segmentedHunks, totalLines: 0, shownLines: 0, hiddenLines: 0 };
+    }
+
+    let effectiveLimit = visibleLineLimitByFile[fileKey] ?? INITIAL_VISIBLE_DIFF_LINES;
+
+    // Ensure deep-linked target lines are always rendered on first paint
+    let deepLinkMinLines = 0;
+    if (highlightedLine !== null) {
+      let running = 0;
+      for (const entry of segmentedHunks) {
+        const hitIdx = entry.hunk.lines.findIndex((line) =>
+          line.type === 'del'
+            ? line.newLineNumber === null && line.oldLineNumber === highlightedLine
+            : line.newLineNumber === highlightedLine
+        );
+        running += entry.hunk.lines.length;
+        if (hitIdx >= 0) {
+          deepLinkMinLines = running;
+          effectiveLimit = Math.max(effectiveLimit, deepLinkMinLines);
+          break;
+        }
+      }
+    }
+
+    const visibleHunks: typeof segmentedHunks = [];
+    let shownLines = 0;
+
+    for (const entry of segmentedHunks) {
+      const hunkLen = entry.hunk.lines.length;
+      if (shownLines + hunkLen <= effectiveLimit) {
+        visibleHunks.push(entry);
+        shownLines += hunkLen;
+        continue;
+      }
+
+      if (visibleHunks.length === 0) {
+        // First hunk itself exceeds effectiveLimit: slice cleanly unless deep-link needs more
+        const cap = Math.max(effectiveLimit, deepLinkMinLines);
+        if (hunkLen <= cap) {
+          visibleHunks.push(entry);
+          shownLines += hunkLen;
+        } else {
+          const slicedSegments: typeof entry.segments = [];
+          let remaining = cap;
+          for (const seg of entry.segments) {
+            if (remaining <= 0) break;
+            if (seg.lines.length <= remaining) {
+              slicedSegments.push(seg);
+              remaining -= seg.lines.length;
+            } else {
+              slicedSegments.push({
+                lines: seg.lines.slice(0, remaining),
+                trailingFindings: []
+              });
+              remaining = 0;
+            }
+          }
+          visibleHunks.push({ ...entry, segments: slicedSegments });
+          shownLines += cap;
+        }
+      }
+      break;
+    }
+
+    return {
+      visibleHunks,
+      totalLines,
+      shownLines,
+      hiddenLines: Math.max(0, totalLines - shownLines)
+    };
+  }, [segmentedHunks, activeFile?.normalizedPath, visibleLineLimitByFile, highlightedLine]);
 
   // Scroll smoothly to highlighted line when opening a file from an external deep-link
   useEffect(() => {
@@ -1128,12 +1208,12 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
               )}
 
               {/* Unified Diff Hunks OR Empty/Binary Slice Fallback */}
-              {segmentedHunks.length > 0 ? (
+              {visibleDiffView.visibleHunks.length > 0 ? (
                 <div className="space-y-3">
-                  {segmentedHunks.map(({ hunk, hunkIdx, isFormatOnly, segments }) => (
+                  {visibleDiffView.visibleHunks.map(({ hunk, hunkIdx, isFormatOnly, segments }) => (
                     <div
                       key={`${activeFile.normalizedPath}-hunk-${hunkIdx}`}
-                      className="overflow-hidden rounded-2xl bg-[var(--bg-code)] shadow-[var(--shadow-card)]"
+                      className="prism-diff-hunk overflow-hidden rounded-2xl bg-[var(--bg-code)] shadow-[var(--shadow-card)]"
                     >
                       {/* Hunk Header */}
                       <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-surface-2)]/90 px-3 py-2 font-mono text-[11px] text-sky-700 dark:text-sky-300">
@@ -1298,6 +1378,46 @@ export const FilesDiffTab: React.FC<FilesDiffTabProps> = ({
                       ))}
                     </div>
                   ))}
+
+                  {visibleDiffView.hiddenLines > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-[var(--shadow-card)]">
+                      <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                        Đang hiển thị {visibleDiffView.shownLines}/{visibleDiffView.totalLines} dòng diff
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('selection');
+                            const key = activeFile.normalizedPath;
+                            setVisibleLineLimitByFile((prev) => ({
+                              ...prev,
+                              [key]:
+                                (prev[key] ?? visibleDiffView.shownLines) + DIFF_LINES_STEP
+                            }));
+                          }}
+                          className="rounded-xl bg-violet-500/14 px-3 py-1.5 text-[11px] font-semibold text-violet-700 active:scale-95 dark:text-violet-300"
+                        >
+                          Xem thêm {Math.min(DIFF_LINES_STEP, visibleDiffView.hiddenLines)} dòng (
+                          {visibleDiffView.shownLines}/{visibleDiffView.totalLines})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('selection');
+                            const key = activeFile.normalizedPath;
+                            setVisibleLineLimitByFile((prev) => ({
+                              ...prev,
+                              [key]: visibleDiffView.totalLines
+                            }));
+                          }}
+                          className="rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] active:scale-95"
+                        >
+                          Hiện tất cả
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 /* No Hunks / Binary / Empty Diff Graceful Fallback */

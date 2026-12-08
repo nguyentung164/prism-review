@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, MotionConfig, motion } from 'motion/react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, MotionConfig, animate, motion, useMotionValue, useTransform } from 'motion/react';
 import {
   CheckSquare,
   FileDiff,
   Inbox,
+  Loader2,
   Moon,
   Network,
   RefreshCw,
@@ -31,14 +32,9 @@ import {
   type CompanionHostProfile,
   type ParsedPairingPayload
 } from './api/companionClient';
-import { ArchitectureTab } from './components/ArchitectureTab';
-import { FilesDiffTab } from './components/FilesDiffTab';
 import { FloatingNavDock, type FloatingNavTabId } from './components/FloatingNavDock';
 import { InboxTab } from './components/InboxTab';
-import { PairingView } from './components/PairingView';
-import { SettingsSheet } from './components/SettingsSheet';
-import { TriageTab } from './components/TriageTab';
-import { WalkthroughTab, type WalkthroughRunProgress } from './components/WalkthroughTab';
+import type { WalkthroughRunProgress } from './components/WalkthroughTab';
 import {
   EASE_OUT_EXPO,
   LiveSonarDot,
@@ -47,6 +43,70 @@ import {
   TAP_PRESS
 } from './components/motion/PrismMotion';
 import { triggerHaptic } from './utils/haptics';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function createPrefetchableLazy<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>
+) {
+  let Resolved: T | null = null;
+  let pending: Promise<{ default: T }> | null = null;
+
+  const load = () => {
+    if (!pending) {
+      pending = loader().then((mod) => {
+        Resolved = mod.default;
+        return mod;
+      });
+    }
+    return pending;
+  };
+
+  const LazyComp = React.lazy(load);
+  const Component: React.FC<React.ComponentProps<T>> = (props) => {
+    if (Resolved) {
+      const ReadyComp = Resolved;
+      return <ReadyComp {...props} />;
+    }
+    return <LazyComp {...props} />;
+  };
+
+  return { Component, preload: load };
+}
+
+const pairingViewLazy = createPrefetchableLazy(() =>
+  import('./components/PairingView').then((m) => ({ default: m.PairingView }))
+);
+const walkthroughTabLazy = createPrefetchableLazy(() =>
+  import('./components/WalkthroughTab').then((m) => ({ default: m.WalkthroughTab }))
+);
+const filesDiffTabLazy = createPrefetchableLazy(() =>
+  import('./components/FilesDiffTab').then((m) => ({ default: m.FilesDiffTab }))
+);
+const triageTabLazy = createPrefetchableLazy(() =>
+  import('./components/TriageTab').then((m) => ({ default: m.TriageTab }))
+);
+const architectureTabLazy = createPrefetchableLazy(() =>
+  import('./components/ArchitectureTab').then((m) => ({ default: m.ArchitectureTab }))
+);
+const settingsSheetLazy = createPrefetchableLazy(() =>
+  import('./components/SettingsSheet').then((m) => ({ default: m.SettingsSheet }))
+);
+
+const PairingView = pairingViewLazy.Component;
+const WalkthroughTab = walkthroughTabLazy.Component;
+const FilesDiffTab = filesDiffTabLazy.Component;
+const TriageTab = triageTabLazy.Component;
+const ArchitectureTab = architectureTabLazy.Component;
+const SettingsSheet = settingsSheetLazy.Component;
+
+const TabLoadingFallback: React.FC = () => (
+  <div className="flex min-h-[240px] items-center justify-center p-6">
+    <div className="inline-flex items-center gap-2 rounded-full bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-muted)] shadow-[var(--shadow-card)]">
+      <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-500" />
+      <span>Đang tải...</span>
+    </div>
+  </div>
+);
 
 type CompanionTab = FloatingNavTabId;
 
@@ -77,6 +137,7 @@ export const App: React.FC = () => {
 
   const [forcePairingView, setForcePairingView] = useState<boolean>(() => Boolean(pendingQrPayload));
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsMounted, setSettingsMounted] = useState(false);
   const [activeTab, setActiveTabState] = useState<CompanionTab>('inbox');
   const [tabDirection, setTabDirection] = useState<1 | -1>(1);
   const activeTabRef = useRef<CompanionTab>('inbox');
@@ -119,17 +180,25 @@ export const App: React.FC = () => {
     null
   );
 
-  // Pull-to-Refresh gesture state on <main>
+  // Pull-to-Refresh gesture state on <main> (MotionValue avoids per-pixel React re-renders)
   const mainRef = useRef<HTMLElement | null>(null);
   const pullStartYRef = useRef<number | null>(null);
   const pullThresholdHapticRef = useRef(false);
-  const [pullDistance, setPullDistance] = useState(0);
+  const pullVisibleRef = useRef(false);
+  const pullReadyRef = useRef(false);
+  const [pullVisible, setPullVisible] = useState(false);
+  const [pullReady, setPullReady] = useState(false);
+  const pullY = useMotionValue(0);
+  const pullOpacity = useTransform(pullY, [0, 8, 58], [0, 0.25, 1]);
+  const pullScale = useTransform(pullY, [0, 58], [0.92, 1.05]);
+  const pullRotate = useTransform(pullY, [0, 58], [0, 300]);
 
   // Concurrency & anti-stale-data sequence guards
   const workspaceSeqRef = useRef(0);
   const runDetailSeqRef = useRef(0);
   const mutationSeqRef = useRef(0);
   const inFlightMutationsRef = useRef(0);
+  const lastResumeSyncAtRef = useRef(0);
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = activeRunId;
   const activeProfileIdRef = useRef<string | null>(null);
@@ -417,6 +486,13 @@ export const App: React.FC = () => {
           if (activeProfileIdRef.current === subscribedHostId) {
             handleUnauthorizedProfile(subscribedHostId);
           }
+        },
+        onForegroundResume: () => {
+          if (!active) return;
+          const now = Date.now();
+          if (now - lastResumeSyncAtRef.current < 3000) return;
+          lastResumeSyncAtRef.current = now;
+          void loadWorkspace();
         }
       }
     );
@@ -675,7 +751,35 @@ export const App: React.FC = () => {
     [setActiveTab]
   );
 
-  // Touch Pull-to-Refresh handlers on <main>
+  // Touch Pull-to-Refresh handlers on <main> (zero intermediate React state churn)
+  const resetPullIndicator = useCallback((immediate = false) => {
+    pullStartYRef.current = null;
+    pullThresholdHapticRef.current = false;
+    if (pullReadyRef.current) {
+      pullReadyRef.current = false;
+      setPullReady(false);
+    }
+    if (immediate) {
+      pullY.stop();
+      pullY.set(0);
+      if (pullVisibleRef.current) {
+        pullVisibleRef.current = false;
+        setPullVisible(false);
+      }
+      return;
+    }
+    animate(pullY, 0, {
+      duration: 0.22,
+      ease: EASE_OUT_EXPO,
+      onComplete: () => {
+        if (pullStartYRef.current === null && pullVisibleRef.current) {
+          pullVisibleRef.current = false;
+          setPullVisible(false);
+        }
+      }
+    });
+  }, [pullY]);
+
   const handleTouchStart = (e: React.TouchEvent<HTMLElement>) => {
     if (activeTab === 'architecture') return;
     const el = mainRef.current;
@@ -683,6 +787,7 @@ export const App: React.FC = () => {
       pullStartYRef.current = null;
       return;
     }
+    pullY.stop();
     pullStartYRef.current = e.touches[0]?.clientY ?? null;
     pullThresholdHapticRef.current = false;
   };
@@ -691,18 +796,38 @@ export const App: React.FC = () => {
     if (pullStartYRef.current === null) return;
     const el = mainRef.current;
     if (!el || el.scrollTop > 0) {
-      pullStartYRef.current = null;
-      setPullDistance(0);
+      resetPullIndicator(true);
       return;
     }
     const dy = (e.touches[0]?.clientY ?? 0) - pullStartYRef.current;
     if (dy <= 0) {
-      setPullDistance(0);
+      pullY.set(0);
+      if (pullVisibleRef.current) {
+        pullVisibleRef.current = false;
+        setPullVisible(false);
+      }
+      if (pullReadyRef.current) {
+        pullReadyRef.current = false;
+        setPullReady(false);
+      }
       return;
     }
     const damped = Math.min(84, dy * 0.45);
-    setPullDistance(damped);
-    if (damped >= 58 && !pullThresholdHapticRef.current) {
+    pullY.set(damped);
+
+    const nextVisible = damped > 6;
+    if (nextVisible !== pullVisibleRef.current) {
+      pullVisibleRef.current = nextVisible;
+      setPullVisible(nextVisible);
+    }
+
+    const nextReady = damped >= 58;
+    if (nextReady !== pullReadyRef.current) {
+      pullReadyRef.current = nextReady;
+      setPullReady(nextReady);
+    }
+
+    if (nextReady && !pullThresholdHapticRef.current) {
       pullThresholdHapticRef.current = true;
       triggerHaptic('selection');
     }
@@ -710,9 +835,8 @@ export const App: React.FC = () => {
 
   const handleTouchEnd = () => {
     if (pullStartYRef.current === null) return;
-    const shouldRefresh = pullDistance >= 58;
-    pullStartYRef.current = null;
-    setPullDistance(0);
+    const shouldRefresh = pullY.get() >= 58;
+    resetPullIndicator(false);
     if (shouldRefresh && !loadingRuns) {
       triggerHaptic('medium');
       void loadWorkspace();
@@ -720,6 +844,35 @@ export const App: React.FC = () => {
   };
 
   const showPairing = !activeProfile || forcePairingView;
+
+  // Idle-prefetch secondary review tabs once workspace & activeRun are ready so tab switching feels instant
+  useEffect(() => {
+    if (showPairing || !activeRun?.id) return;
+    let cancelled = false;
+    const runPrefetch = () => {
+      if (cancelled) return;
+      void walkthroughTabLazy.preload();
+      void filesDiffTabLazy.preload();
+      void triageTabLazy.preload();
+      void architectureTabLazy.preload();
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const id = w.requestIdleCallback(runPrefetch, { timeout: 1500 });
+      return () => {
+        cancelled = true;
+        w.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(runPrefetch, 600);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [showPairing, activeRun?.id]);
 
   const changedFileCount = useMemo(() => {
     if (!activeRun) return undefined;
@@ -775,16 +928,18 @@ export const App: React.FC = () => {
             transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
             className="h-full w-full"
           >
-            <PairingView
-              profiles={profiles}
-              initialHostUrl={pendingQrPayload?.hostUrl}
-              initialNonce={pendingQrPayload?.nonce}
-              initialCode={pendingQrPayload?.code}
-              onConsumeInitialQr={() => setPendingQrPayload(null)}
-              onPaired={handlePaired}
-              onSelectProfile={handleSelectProfile}
-              onRemoveProfile={handleRemoveProfile}
-            />
+            <Suspense fallback={<TabLoadingFallback />}>
+              <PairingView
+                profiles={profiles}
+                initialHostUrl={pendingQrPayload?.hostUrl}
+                initialNonce={pendingQrPayload?.nonce}
+                initialCode={pendingQrPayload?.code}
+                onConsumeInitialQr={() => setPendingQrPayload(null)}
+                onPaired={handlePaired}
+                onSelectProfile={handleSelectProfile}
+                onRemoveProfile={handleRemoveProfile}
+              />
+            </Suspense>
           </motion.div>
         ) : (
           <motion.div
@@ -882,6 +1037,7 @@ export const App: React.FC = () => {
                   transition={SPRING_SNAPPY}
                   onClick={() => {
                     triggerHaptic('light');
+                    setSettingsMounted(true);
                     setSettingsOpen(true);
                   }}
                   aria-label="Cài đặt & Hạn mức AI"
@@ -951,6 +1107,7 @@ export const App: React.FC = () => {
                     transition={SPRING_SNAPPY}
                     onClick={() => {
                       triggerHaptic('light');
+                      setSettingsMounted(true);
                       setSettingsOpen(true);
                     }}
                     aria-label="Cài đặt & Hạn mức AI"
@@ -961,36 +1118,28 @@ export const App: React.FC = () => {
                 </div>
               </header>
 
-              {/* Pull-to-Refresh Elastic Indicator */}
-              <AnimatePresence>
-                {pullDistance > 6 && (
+              {/* Pull-to-Refresh Elastic Indicator (GPU-driven MotionValue) */}
+              {pullVisible && (
+                <motion.div
+                  style={{ height: pullY, opacity: pullOpacity }}
+                  className="flex shrink-0 items-center justify-center overflow-hidden"
+                >
                   <motion.div
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: Math.round(pullDistance), opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
-                    className="flex shrink-0 items-center justify-center overflow-hidden"
+                    style={{ scale: pullScale }}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-semibold text-[var(--text-secondary)] shadow-[var(--shadow-card)]"
                   >
-                    <motion.div
-                      animate={{
-                        scale: pullDistance >= 58 ? 1.05 : 0.94 + (pullDistance / 58) * 0.06
-                      }}
-                      transition={SPRING_BOUNCY}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-semibold text-[var(--text-secondary)] shadow-[var(--shadow-card)]"
+                    <motion.span
+                      className="inline-flex items-center justify-center"
+                      style={pullReady ? undefined : { rotate: pullRotate }}
                     >
                       <RefreshCw
-                        className={`h-3 w-3 text-violet-500 ${pullDistance >= 58 ? 'animate-spin' : ''}`}
-                        style={
-                          pullDistance < 58
-                            ? { transform: `rotate(${Math.round(pullDistance * 5.2)}deg)` }
-                            : undefined
-                        }
+                        className={`h-3 w-3 text-violet-500 ${pullReady ? 'animate-spin' : ''}`}
                       />
-                      <span>{pullDistance >= 58 ? 'Thả để đồng bộ' : 'Kéo xuống để làm mới'}</span>
-                    </motion.div>
+                    </motion.span>
+                    <span>{pullReady ? 'Thả để đồng bộ' : 'Kéo xuống để làm mới'}</span>
                   </motion.div>
-                )}
-              </AnimatePresence>
+                </motion.div>
+              )}
 
               {/* Scrollable Content Stage with Directional Tab Choreography */}
               <main
@@ -1028,71 +1177,79 @@ export const App: React.FC = () => {
                   )}
 
                   {activeTab === 'walkthrough' && (
-                    <WalkthroughTab
-                      run={activeRun}
-                      bundle={walkthrough}
-                      loading={loadingWalkthrough}
-                      client={client}
-                      permissionMode={activeProfile.permissionMode}
-                      progress={
-                        activeRun
-                          ? walkthroughProgressByRun[activeRun.id] ?? {
-                              subView: 'story',
-                              chapterIndex: 0,
-                              checkedQa: {}
-                            }
-                          : undefined
-                      }
-                      onProgressChange={
-                        activeRun
-                          ? (next) =>
-                              setWalkthroughProgressByRun((prev) => ({
-                                ...prev,
-                                [activeRun.id]: next
-                              }))
-                          : undefined
-                      }
-                      onJumpToTriage={() => setActiveTab('triage')}
-                      onOpenFileInDiff={handleOpenFileInDiff}
-                      onRunUpdated={handleCrossExamRunUpdated}
-                      onNotify={notify}
-                    />
+                    <Suspense fallback={<TabLoadingFallback />}>
+                      <WalkthroughTab
+                        run={activeRun}
+                        bundle={walkthrough}
+                        loading={loadingWalkthrough}
+                        client={client}
+                        permissionMode={activeProfile.permissionMode}
+                        progress={
+                          activeRun
+                            ? walkthroughProgressByRun[activeRun.id] ?? {
+                                subView: 'story',
+                                chapterIndex: 0,
+                                checkedQa: {}
+                              }
+                            : undefined
+                        }
+                        onProgressChange={
+                          activeRun
+                            ? (next) =>
+                                setWalkthroughProgressByRun((prev) => ({
+                                  ...prev,
+                                  [activeRun.id]: next
+                                }))
+                            : undefined
+                        }
+                        onJumpToTriage={() => setActiveTab('triage')}
+                        onOpenFileInDiff={handleOpenFileInDiff}
+                        onRunUpdated={handleCrossExamRunUpdated}
+                        onNotify={notify}
+                      />
+                    </Suspense>
                   )}
 
                   {activeTab === 'diff' && (
-                    <FilesDiffTab
-                      run={activeRun}
-                      client={client}
-                      initialFilePath={diffTarget?.filePath ?? null}
-                      initialLine={diffTarget?.line ?? null}
-                      onConsumeDiffTarget={() => setDiffTarget(null)}
-                      onFindingCreated={handleFindingCreated}
-                      onNotify={notify}
-                    />
+                    <Suspense fallback={<TabLoadingFallback />}>
+                      <FilesDiffTab
+                        run={activeRun}
+                        client={client}
+                        initialFilePath={diffTarget?.filePath ?? null}
+                        initialLine={diffTarget?.line ?? null}
+                        onConsumeDiffTarget={() => setDiffTarget(null)}
+                        onFindingCreated={handleFindingCreated}
+                        onNotify={notify}
+                      />
+                    </Suspense>
                   )}
 
                   {activeTab === 'triage' && (
-                    <TriageTab
-                      run={activeRun}
-                      client={client}
-                      initialModuleFilter={triageModuleFilter}
-                      onClearModuleFilter={() => setTriageModuleFilter(null)}
-                      onUpdateFinding={handleUpdateFinding}
-                      onBatchUpdated={handleBatchUpdated}
-                      onOpenInDiff={handleOpenFileInDiff}
-                      onNotify={notify}
-                    />
+                    <Suspense fallback={<TabLoadingFallback />}>
+                      <TriageTab
+                        run={activeRun}
+                        client={client}
+                        initialModuleFilter={triageModuleFilter}
+                        onClearModuleFilter={() => setTriageModuleFilter(null)}
+                        onUpdateFinding={handleUpdateFinding}
+                        onBatchUpdated={handleBatchUpdated}
+                        onOpenInDiff={handleOpenFileInDiff}
+                        onNotify={notify}
+                      />
+                    </Suspense>
                   )}
 
                   {activeTab === 'architecture' && (
-                    <ArchitectureTab
-                      run={activeRun}
-                      bundle={archify}
-                      loading={loadingArchify}
-                      onFilterTriageByNode={handleFilterTriageByNode}
-                      onOpenFileInDiff={(filePath) => handleOpenFileInDiff(filePath)}
-                      onNotify={notify}
-                    />
+                    <Suspense fallback={<TabLoadingFallback />}>
+                      <ArchitectureTab
+                        run={activeRun}
+                        bundle={archify}
+                        loading={loadingArchify}
+                        onFilterTriageByNode={handleFilterTriageByNode}
+                        onOpenFileInDiff={(filePath) => handleOpenFileInDiff(filePath)}
+                        onNotify={notify}
+                      />
+                    </Suspense>
                   )}
                 </motion.div>
               </main>
@@ -1105,23 +1262,27 @@ export const App: React.FC = () => {
               />
             </div>
 
-            {/* Settings, Live Ping & AI Budget Sheet */}
-            <SettingsSheet
-              isOpen={settingsOpen}
-              onClose={() => setSettingsOpen(false)}
-              theme={theme}
-              onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-              profile={activeProfile}
-              profiles={profiles}
-              client={client}
-              liveConnected={liveConnected}
-              onSelectProfile={handleSelectProfile}
-              onOpenPairing={() => {
-                setPendingQrPayload(null);
-                setSettingsOpen(false);
-                setForcePairingView(true);
-              }}
-            />
+            {/* Settings, Live Ping & AI Budget Sheet (lazy-mounted on first open) */}
+            {(settingsMounted || settingsOpen) && (
+              <Suspense fallback={null}>
+                <SettingsSheet
+                  isOpen={settingsOpen}
+                  onClose={() => setSettingsOpen(false)}
+                  theme={theme}
+                  onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+                  profile={activeProfile}
+                  profiles={profiles}
+                  client={client}
+                  liveConnected={liveConnected}
+                  onSelectProfile={handleSelectProfile}
+                  onOpenPairing={() => {
+                    setPendingQrPayload(null);
+                    setSettingsOpen(false);
+                    setForcePairingView(true);
+                  }}
+                />
+              </Suspense>
+            )}
 
             {/* Floating Spring Toast (above all bottom sheets) */}
             <AnimatePresence>

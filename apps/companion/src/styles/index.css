@@ -440,6 +440,12 @@ body,
   display: none;
 }
 
+/* Defer off-screen layout/paint for large diff hunks on mobile */
+.prism-diff-hunk {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
+
 /* Honor iOS / OS Reduce Motion accessibility preference */
 @media (prefers-reduced-motion: reduce) {
   .dock-anim-check .dock-check-path,

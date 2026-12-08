@@ -108,6 +108,32 @@ const BRIDGE_STATUS_META: Record<
   }
 };
 
+function getConfidenceMeta(confidence: number): {
+  textCls: string;
+  barCls: string;
+  label: string;
+} {
+  if (confidence >= 0.75) {
+    return {
+      textCls: 'text-emerald-700 dark:text-emerald-300',
+      barCls: 'bg-emerald-500',
+      label: 'Khả năng cao là lỗi thật'
+    };
+  }
+  if (confidence >= 0.4) {
+    return {
+      textCls: 'text-amber-700 dark:text-amber-300',
+      barCls: 'bg-amber-500',
+      label: 'Chưa rõ, cần xem thêm'
+    };
+  }
+  return {
+    textCls: 'text-rose-700 dark:text-rose-300',
+    barCls: 'bg-rose-500',
+    label: 'Rất có thể báo sai'
+  };
+}
+
 function getSlopScoreTone(score: number): {
   pillCls: string;
   barCls: string;
@@ -762,28 +788,31 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                       const statusMeta = getCrossExamStatusMeta(verdict.status);
                       const actionMeta = getRecommendedActionLabel(verdict.recommendedAction);
                       const isExpanded = Boolean(expandedVerdictIds[verdict.findingId]);
+                      const beforePct =
+                        typeof finding?.confidence === 'number' && Number.isFinite(finding.confidence)
+                          ? Math.round(Math.max(0, Math.min(1, finding.confidence)) * 100)
+                          : null;
+                      const afterPct = Math.round(
+                        Math.max(0, Math.min(1, verdict.confidenceAfter)) * 100
+                      );
+                      const confMeta = getConfidenceMeta(verdict.confidenceAfter);
 
                       return (
                         <div
                           key={verdict.findingId}
                           className="space-y-2 rounded-xl bg-[var(--bg-elevated)] p-3"
                         >
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span
-                                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold ${statusMeta.cls}`}
-                              >
-                                {statusMeta.icon}
-                                {statusMeta.label}
-                              </span>
-                              <span
-                                className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${actionMeta.cls}`}
-                              >
-                                {actionMeta.label}
-                              </span>
-                            </div>
-                            <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                              Độ tin cậy {Math.round(verdict.confidenceAfter * 100)}%
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold ${statusMeta.cls}`}
+                            >
+                              {statusMeta.icon}
+                              {statusMeta.label}
+                            </span>
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${actionMeta.cls}`}
+                            >
+                              {actionMeta.label}
                             </span>
                           </div>
 
@@ -801,6 +830,42 @@ export const AiInsightsPanel: React.FC<AiInsightsPanelProps> = ({
                           <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
                             {verdict.judgeVerdict}
                           </p>
+
+                          <div
+                            className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px]"
+                            title="Xác suất lỗi ban đầu của Công tố viên là lỗi thật sau khi phản biện (không phải độ chắc chắn của phán quyết). Điểm càng thấp nghĩa là khả năng báo sai càng cao."
+                          >
+                            <span className="font-medium text-[var(--text-muted)]">
+                              Khả năng là lỗi thật
+                            </span>
+                            <div
+                              className="h-1.5 w-20 overflow-hidden rounded-full bg-[var(--bg-surface-2)]"
+                              role="progressbar"
+                              aria-valuenow={afterPct}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-label={`Khả năng là lỗi thật sau phản biện: ${afterPct}%`}
+                            >
+                              <div
+                                className={`h-full rounded-full ${confMeta.barCls}`}
+                                style={{ width: `${afterPct}%` }}
+                              />
+                            </div>
+                            <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                              {beforePct !== null && beforePct !== afterPct && (
+                                <>
+                                  <span className="text-[var(--text-muted)]">{beforePct}%</span>
+                                  <span className="text-[var(--text-muted)]" aria-hidden="true">
+                                    →
+                                  </span>
+                                </>
+                              )}
+                              <span className={`font-bold ${confMeta.textCls}`}>{afterPct}%</span>
+                            </span>
+                            <span className={`font-medium ${confMeta.textCls}`}>
+                              · {confMeta.label}
+                            </span>
+                          </div>
 
                           <button
                             type="button"

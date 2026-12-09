@@ -36,6 +36,7 @@ describe('Remote Repo & Isolated PR Workspaces (Per-PR Folder + Local Runner + C
   let workspacesDir: string;
   let bareRemoteDir: string;
   let localDevRepoDir: string;
+  let db: PrismDatabase;
   let serverHandle: PrismServerHandle;
   let prevWorkspacesEnv: string | undefined;
   let prevAllowFileEnv: string | undefined;
@@ -124,13 +125,18 @@ describe('Remote Repo & Isolated PR Workspaces (Per-PR Folder + Local Runner + C
     fs.writeFileSync(path.join(localDevRepoDir, 'UNCOMMITTED_WIP.txt'), 'do not touch my wip!');
 
     // 3. Boot ephemeral Engine server
-    const db = new PrismDatabase(path.join(tmpRoot, 'prism.db'));
+    db = new PrismDatabase(path.join(tmpRoot, 'prism.db'));
     serverHandle = await startServer(0, db);
   });
 
   afterAll(async () => {
     if (serverHandle) {
       await serverHandle.close();
+    }
+    try {
+      db?.close();
+    } catch {
+      // ignore
     }
     if (prevWorkspacesEnv === undefined) {
       delete process.env.PRISM_WORKSPACES_DIR;

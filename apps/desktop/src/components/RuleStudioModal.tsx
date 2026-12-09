@@ -58,6 +58,69 @@ const EXAMPLE_PROMPTS = [
   'Mọi nút submit thanh toán hoặc xóa dữ liệu phải có trạng thái disabled khi đang loading để chống double-click'
 ];
 
+function getScopeBadgeClass(label: string): string {
+  const lower = label.trim().toLowerCase();
+  if (lower === 'fe' || lower === 'frontend' || lower === 'web') {
+    return 'bg-cyan-500/14 text-cyan-700 dark:text-cyan-300';
+  }
+  if (lower === 'be' || lower === 'backend' || lower === 'api') {
+    return 'bg-violet-500/15 text-violet-700 dark:text-violet-300';
+  }
+  if (lower === 'batch' || lower === 'worker' || lower === 'jobs') {
+    return 'bg-amber-500/15 text-amber-700 dark:text-amber-300';
+  }
+  if (lower === 'mobile' || lower === 'flutter' || lower === 'ios' || lower === 'android') {
+    return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300';
+  }
+  if (lower === 'lessons') {
+    return 'bg-rose-500/14 text-rose-700 dark:text-rose-300';
+  }
+  if (lower === 'chung') {
+    return 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300';
+  }
+  return 'bg-sky-500/14 text-sky-700 dark:text-sky-300';
+}
+
+function inferScopeLabelFromSegment(segment: string): string {
+  const lower = segment.trim().toLowerCase();
+  if (/^(?:frontend|front-end|web|webapp|client|ui)$/.test(lower)) return 'FE';
+  if (/^(?:backend|back-end|server|api|core-api)$/.test(lower)) return 'BE';
+  if (/^(?:batch|worker|workers|jobs|cron)$/.test(lower)) return 'Batch';
+  if (/^(?:mobile|mobile-app|app-mobile|flutter|ios|android|companion)$/.test(lower)) return 'Mobile';
+  if (/^(?:desktop|electron|tauri)$/.test(lower)) return 'Desktop';
+  if (/^(?:shared|common|libs?)$/.test(lower)) return 'Shared';
+  return segment;
+}
+
+function inferRuleScopeLabel(rule: ReviewRule): string {
+  const importedMatch = rule.description.match(/\(Imported from ([^)]+)\)/i);
+  if (importedMatch?.[1]) {
+    const rel = importedMatch[1].trim().replace(/\\/g, '/');
+    const lowerRel = rel.toLowerCase();
+    if (/(?:lesson|post[-_]?mortem|pitfall)/i.test(lowerRel)) return 'Lessons';
+    const lastSlash = rel.lastIndexOf('/');
+    if (lastSlash > 0) {
+      const dir = rel.slice(0, lastSlash);
+      if (dir !== 'docs' && !dir.startsWith('docs/') && !dir.startsWith('.')) {
+        const seg = dir.split('/').filter(Boolean).pop() ?? dir;
+        return inferScopeLabelFromSegment(seg);
+      }
+    }
+  }
+
+  for (const glob of rule.globs ?? []) {
+    const cleaned = glob.trim().replace(/\\/g, '/');
+    if (!cleaned || cleaned.startsWith('!') || cleaned.startsWith('*')) continue;
+    const prefix = cleaned.replace(/\/\*\*.*$/, '').replace(/\/\*.*$/, '').replace(/\/+$/, '');
+    if (prefix && !prefix.includes('*')) {
+      const seg = prefix.split('/').filter(Boolean).pop() ?? prefix;
+      return inferScopeLabelFromSegment(seg);
+    }
+  }
+
+  return 'Chung';
+}
+
 type EditableEngineKind = Extract<
   RuleEngineKind,
   'ast-grep' | 'ast-regex' | 'structure' | 'ai-scoped'
@@ -155,14 +218,21 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const [badSampleInput, setBadSampleInput] = useState('');
   const [goodSampleInput, setGoodSampleInput] = useState('');
 
-  // Auto-Import Repo Instructions (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules) — preview-first!
+  // Auto-Import Repo Instructions (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules / Lessons) — preview-first!
   const [discoveredFiles, setDiscoveredFiles] = useState<RepoInstructionFile[]>([]);
+  const [selectedDiscoveredPaths, setSelectedDiscoveredPaths] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [extraDocPathInput, setExtraDocPathInput] = useState('');
+  const [extraDocPaths, setExtraDocPaths] = useState<string[]>([]);
+  const [addingExtraDoc, setAddingExtraDoc] = useState(false);
   const [importingRepoRules, setImportingRepoRules] = useState(false);
   const [savingImportedRules, setSavingImportedRules] = useState(false);
   const [importedPreviewRules, setImportedPreviewRules] = useState<ReviewRule[]>([]);
   const [selectedImportRuleIds, setSelectedImportRuleIds] = useState<Set<string>>(
     () => new Set()
   );
+  const [previewScopeFilter, setPreviewScopeFilter] = useState<string>('all');
   const [importPreviewSourceLabel, setImportPreviewSourceLabel] = useState('');
   const [importBannerExpanded, setImportBannerExpanded] = useState(true);
   const [importResultMsg, setImportResultMsg] = useState<string | null>(null);
@@ -172,8 +242,9 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const [dryRunResult, setDryRunResult] = useState<DryRunRuleResponse | null>(null);
   const [prMatchesExpanded, setPrMatchesExpanded] = useState(false);
 
-  // Rules search
+  // Rules search & scope filter
   const [ruleSearch, setRuleSearch] = useState('');
+  const [ruleScopeFilter, setRuleScopeFilter] = useState<string>('all');
 
   const buildRuleFromEditor = useCallback(
     (base: ReviewRule): ReviewRule => {
@@ -347,19 +418,30 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   useEffect(() => {
     if (!open || !hasRepo) {
       setDiscoveredFiles([]);
+      setSelectedDiscoveredPaths(new Set());
+      setExtraDocPaths([]);
+      setExtraDocPathInput('');
       setImportResultMsg(null);
+      setPreviewScopeFilter('all');
+      setRuleScopeFilter('all');
       return;
     }
     let cancelled = false;
     setDiscoveredFiles([]);
+    setSelectedDiscoveredPaths(new Set());
+    setExtraDocPaths([]);
+    setExtraDocPathInput('');
     setImportResultMsg(null);
+    setPreviewScopeFilter('all');
     setImportBannerExpanded(true);
 
     const discover = async () => {
       try {
         const res = await apiClient.discoverRepoInstructions(normalizedRepoPath);
         if (!cancelled) {
-          setDiscoveredFiles(res.files ?? []);
+          const found = res.files ?? [];
+          setDiscoveredFiles(found);
+          setSelectedDiscoveredPaths(new Set(found.map((f) => f.relativePath)));
         }
       } catch {
         // Silently ignore if no instruction files or engine doesn't expose discovery yet
@@ -371,16 +453,48 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     };
   }, [open, hasRepo, normalizedRepoPath]);
 
+  const availableRuleScopes = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of rules) {
+      const label = inferRuleScopeLabel(r);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => {
+      if (a[0] === 'Chung') return -1;
+      if (b[0] === 'Chung') return 1;
+      return a[0].localeCompare(b[0]);
+    });
+  }, [rules]);
+
   const filteredRules = useMemo(() => {
     const q = ruleSearch.trim().toLowerCase();
-    if (!q) return rules;
-    return rules.filter(
-      (r) =>
+    return rules.filter((r) => {
+      if (ruleScopeFilter !== 'all' && inferRuleScopeLabel(r) !== ruleScopeFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         r.name.toLowerCase().includes(q) ||
         r.id.toLowerCase().includes(q) ||
-        r.description.toLowerCase().includes(q)
-    );
-  }, [rules, ruleSearch]);
+        r.description.toLowerCase().includes(q) ||
+        r.globs.some((g) => g.toLowerCase().includes(q))
+      );
+    });
+  }, [rules, ruleSearch, ruleScopeFilter]);
+
+  const previewScopes = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of importedPreviewRules) {
+      const label = inferRuleScopeLabel(r);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return Array.from(counts.entries());
+  }, [importedPreviewRules]);
+
+  const visiblePreviewRules = useMemo(() => {
+    if (previewScopeFilter === 'all') return importedPreviewRules;
+    return importedPreviewRules.filter((r) => inferRuleScopeLabel(r) === previewScopeFilter);
+  }, [importedPreviewRules, previewScopeFilter]);
 
   if (!open) return null;
 
@@ -491,28 +605,94 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     loadRuleIntoEditor(blankRule, desc, false, false);
   };
 
+  const handleAddExtraDocFile = async () => {
+    const cleaned = extraDocPathInput
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\.\//, '')
+      .replace(/^\/+/, '');
+    if (!cleaned || !hasRepo || addingExtraDoc) return;
+
+    const nextExtras = Array.from(new Set([...extraDocPaths, cleaned]));
+    setAddingExtraDoc(true);
+    try {
+      const res = await apiClient.discoverRepoInstructions(normalizedRepoPath, nextExtras);
+      const found = res.files ?? [];
+      const matched = found.find(
+        (f) => f.relativePath.toLowerCase() === cleaned.toLowerCase()
+      );
+      if (!matched) {
+        onNotify(
+          'error',
+          'Không tìm thấy file trong repo',
+          `Không đọc được "${cleaned}" bên trong thư mục dự án hiện tại.`
+        );
+        return;
+      }
+      setExtraDocPaths(nextExtras);
+      setExtraDocPathInput('');
+      setDiscoveredFiles(found);
+      setSelectedDiscoveredPaths((prev) => {
+        const next = new Set(prev);
+        next.add(matched.relativePath);
+        return next;
+      });
+      onNotify(
+        'success',
+        `Đã thêm ${matched.relativePath}`,
+        `Phát hiện ~${matched.estimatedRuleCount} rule đề xuất (${matched.scopeLabel ?? 'Custom'}).`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Không thể đọc file quy ước',
+        err instanceof Error ? err.message : String(err)
+      );
+    } finally {
+      setAddingExtraDoc(false);
+    }
+  };
+
   // Step 1: Preview-first Repo Guidelines import (never blindly auto-saves untrusted rules to disk)
   const handleImportRepoRules = async () => {
     if (importingRepoRules || !hasRepo) return;
+    const chosenPaths = discoveredFiles
+      .filter((f) => selectedDiscoveredPaths.has(f.relativePath))
+      .map((f) => f.relativePath);
+    if (discoveredFiles.length > 0 && chosenPaths.length === 0) {
+      onNotify('info', 'Chưa chọn file quy ước', 'Hãy tích ít nhất 1 file để trích xuất rule.');
+      return;
+    }
+
     setImportingRepoRules(true);
     setImportResultMsg(null);
     setImportedPreviewRules([]);
     setSelectedImportRuleIds(new Set());
+    setPreviewScopeFilter('all');
     try {
       const res = await apiClient.importRepoRules({
         repoPath: normalizedRepoPath,
+        filePaths: chosenPaths.length > 0 ? chosenPaths : undefined,
+        extraFilePaths: extraDocPaths.length > 0 ? extraDocPaths : undefined,
+        provider: compiler,
         save: false
       });
-      onAiUsageUpdated?.();
+      if (compiler !== 'heuristic') {
+        onAiUsageUpdated?.();
+      }
 
-      const fileList = (res.files.length > 0 ? res.files : discoveredFiles)
-        .map((f) => f.relativePath)
-        .slice(0, 4)
-        .join(' / ');
+      const sourceFiles = res.files.length > 0 ? res.files : discoveredFiles;
+      const fileList =
+        sourceFiles.length <= 3
+          ? sourceFiles.map((f) => f.relativePath).join(', ')
+          : `${sourceFiles.length} file (${sourceFiles
+              .slice(0, 2)
+              .map((f) => f.scopeLabel || f.relativePath)
+              .join(', ')}…)`;
       setImportPreviewSourceLabel(fileList);
 
       if (res.importedRules.length === 0) {
-        const msg = `Chưa trích xuất được rule mới từ ${fileList}`;
+        const msg = `Chưa trích xuất được rule mới từ ${fileList} (hoặc các rule đã tồn tại trong .review-rules/rules.json)`;
         setImportResultMsg(msg);
         onNotify('info', 'Đã quét file quy ước repo', msg);
         return;
@@ -524,7 +704,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       onNotify(
         'info',
         `Tìm thấy ${res.importedRules.length} rule đề xuất từ ${fileList}`,
-        'Vui lòng kiểm tra nội dung từng rule trước khi bấm Lưu để tránh nhập nhầm rule không tin cậy.'
+        'Mỗi rule đã tự động gắn phạm vi thư mục (globs). Kiểm tra kỹ rồi bấm Lưu vào .review-rules/rules.json.'
       );
     } catch (err) {
       onNotify(
@@ -842,8 +1022,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
           {tab === 'compile' && (
             <div className="flex flex-col gap-4">
-              {/* Auto-Import Repo Instructions Banner (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules) */}
-              {discoveredFiles.length > 0 && (
+              {/* Auto-Import Monorepo Instructions Banner (AGENTS.md / CLAUDE.md / REVIEW.md / docs/*lessons*.md / .cursor/rules) */}
+              {hasRepo && (
                 <div className="rounded-xl bg-indigo-500/12 p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2.5">
                     <button
@@ -853,7 +1033,9 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                     >
                       <FileText className="h-4 w-4 shrink-0 text-indigo-700 dark:text-indigo-300" />
                       <span className="text-xs font-semibold text-indigo-900 dark:text-indigo-200">
-                        Phát hiện {discoveredFiles.length} file quy ước sẵn trong repo:
+                        {discoveredFiles.length > 0
+                          ? `Phát hiện ${discoveredFiles.length} file quy tắc & bài học trong repo:`
+                          : 'Import tự động từ AGENTS.md / docs/*.md trong repo'}
                       </span>
                       {importBannerExpanded ? (
                         <ChevronDown className="h-3.5 w-3.5 shrink-0 text-indigo-700/75 dark:text-indigo-300/75" />
@@ -862,53 +1044,174 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      disabled={importingRepoRules || savingImportedRules || !hasRepo}
-                      onClick={() => void handleImportRepoRules()}
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition-colors hover:bg-indigo-500 disabled:opacity-50"
-                    >
-                      {importingRepoRules ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Eye className="h-3.5 w-3.5" />
-                      )}
-                      {importingRepoRules ? 'Đang trích xuất...' : 'Xem trước Rule từ Repo'}
-                    </button>
+                    {discoveredFiles.length > 0 && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (selectedDiscoveredPaths.size === discoveredFiles.length) {
+                              setSelectedDiscoveredPaths(new Set());
+                            } else {
+                              setSelectedDiscoveredPaths(
+                                new Set(discoveredFiles.map((f) => f.relativePath))
+                              );
+                            }
+                          }}
+                          className="rounded-lg bg-indigo-500/14 px-2 py-1 text-[10.5px] font-medium text-indigo-800 transition-colors hover:bg-indigo-500/22 dark:text-indigo-200"
+                        >
+                          {selectedDiscoveredPaths.size === discoveredFiles.length
+                            ? 'Bỏ chọn tất cả'
+                            : 'Chọn tất cả'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={
+                            importingRepoRules ||
+                            savingImportedRules ||
+                            selectedDiscoveredPaths.size === 0
+                          }
+                          onClick={() => void handleImportRepoRules()}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition-colors hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          {importingRepoRules ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                          {importingRepoRules
+                            ? 'Đang trích xuất…'
+                            : `Xem trước Rule (${selectedDiscoveredPaths.size}/${discoveredFiles.length} file)`}
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {importBannerExpanded && (
-                    <div className="mt-2.5 flex flex-col gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {discoveredFiles.map((file) => (
-                          <span
-                            key={file.relativePath}
-                            title={file.preview}
-                            className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-2.5 py-0.5 font-mono text-[10.5px] text-indigo-800 dark:text-indigo-200"
-                          >
-                            <span>{file.relativePath}</span>
-                            {file.estimatedRuleCount > 0 && (
-                              <span className="font-sans text-[10px] opacity-80">
-                                (~{file.estimatedRuleCount} rule)
-                              </span>
-                            )}
-                          </span>
-                        ))}
+                    <div className="mt-2.5 flex flex-col gap-2.5">
+                      {discoveredFiles.length > 0 && (
+                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                          {discoveredFiles.map((file) => {
+                            const selected = selectedDiscoveredPaths.has(file.relativePath);
+                            const scopeLabel = file.scopeLabel || 'Chung';
+                            const scopeGlobHint =
+                              file.scopeGlobs && file.scopeGlobs.length > 0
+                                ? file.scopeGlobs.join(', ')
+                                : '**/*';
+                            return (
+                              <label
+                                key={file.relativePath}
+                                title={`${file.relativePath} · Phạm vi tự động: ${scopeGlobHint}\n\n${file.preview}`}
+                                className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 transition-colors ${
+                                  selected
+                                    ? 'bg-[var(--bg-surface)] shadow-xs'
+                                    : 'bg-[var(--bg-surface)]/45 opacity-65 hover:opacity-90'
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={selected}
+                                    onChange={() =>
+                                      setSelectedDiscoveredPaths((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(file.relativePath)) {
+                                          next.delete(file.relativePath);
+                                        } else {
+                                          next.add(file.relativePath);
+                                        }
+                                        return next;
+                                      })
+                                    }
+                                    className="h-3.5 w-3.5 shrink-0 rounded accent-indigo-600"
+                                  />
+                                  <span
+                                    className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9.5px] font-semibold ${getScopeBadgeClass(
+                                      scopeLabel
+                                    )}`}
+                                  >
+                                    {scopeLabel}
+                                  </span>
+                                  <span className="truncate font-mono text-[10.5px] text-[var(--text-primary)]">
+                                    {file.relativePath}
+                                  </span>
+                                </span>
+                                {file.estimatedRuleCount > 0 && (
+                                  <span className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-secondary)] tabular-nums">
+                                    ~{file.estimatedRuleCount}
+                                  </span>
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Add custom repo-relative markdown file */}
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={extraDocPathInput}
+                          onChange={(e) => setExtraDocPathInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleAddExtraDocFile();
+                            }
+                          }}
+                          placeholder="Thêm file .md khác trong repo (vd: docs/project-lessons.md, services/AGENTS.md)..."
+                          className="min-w-0 flex-1 rounded-lg bg-[var(--bg-surface)]/85 px-2.5 py-1.5 font-mono text-[10.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:bg-[var(--bg-surface)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={!extraDocPathInput.trim() || addingExtraDoc}
+                          onClick={() => void handleAddExtraDocFile()}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-500/18 px-2.5 py-1.5 text-[10.5px] font-semibold text-indigo-800 transition-colors hover:bg-indigo-500/28 disabled:opacity-45 dark:text-indigo-200"
+                        >
+                          {addingExtraDoc ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Plus className="h-3 w-3" />
+                          )}
+                          <span>Thêm file</span>
+                        </button>
                       </div>
 
                       {importedPreviewRules.length > 0 && (
-                        <div className="mt-1 flex flex-col gap-2 rounded-xl bg-[var(--bg-surface)] p-3 shadow-xs">
+                        <div className="mt-0.5 flex flex-col gap-2 rounded-xl bg-[var(--bg-surface)] p-3 shadow-xs">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-[11px] font-semibold text-[var(--text-primary)]">
-                              Xem trước {importedPreviewRules.length} rule trích xuất (chưa lưu vào ổ đĩa — kiểm tra kỹ trước khi chấp nhận):
+                              Xem trước {importedPreviewRules.length} rule tự gắn phạm vi (chưa lưu — kiểm tra kỹ trước khi chấp nhận):
                             </span>
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
                                 disabled={savingImportedRules}
                                 onClick={() => {
+                                  const allVisibleSelected = visiblePreviewRules.every((r) =>
+                                    selectedImportRuleIds.has(r.id)
+                                  );
+                                  setSelectedImportRuleIds((prev) => {
+                                    const next = new Set(prev);
+                                    for (const r of visiblePreviewRules) {
+                                      if (allVisibleSelected) next.delete(r.id);
+                                      else next.add(r.id);
+                                    }
+                                    return next;
+                                  });
+                                }}
+                                className="rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              >
+                                {visiblePreviewRules.every((r) => selectedImportRuleIds.has(r.id))
+                                  ? 'Bỏ chọn nhóm'
+                                  : 'Chọn nhóm'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingImportedRules}
+                                onClick={() => {
                                   setImportedPreviewRules([]);
                                   setSelectedImportRuleIds(new Set());
+                                  setPreviewScopeFilter('all');
                                 }}
                                 className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                               >
@@ -932,9 +1235,40 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             </div>
                           </div>
 
-                          <div className="flex max-h-48 flex-col gap-1.5 overflow-y-auto pr-0.5">
-                            {importedPreviewRules.map((rule) => {
+                          {previewScopes.length > 1 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewScopeFilter('all')}
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                                  previewScopeFilter === 'all'
+                                    ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
+                                    : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                Tất cả ({importedPreviewRules.length})
+                              </button>
+                              {previewScopes.map(([label, count]) => (
+                                <button
+                                  key={label}
+                                  type="button"
+                                  onClick={() => setPreviewScopeFilter(label)}
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                                    previewScopeFilter === label
+                                      ? getScopeBadgeClass(label)
+                                      : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  {label} ({count})
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="flex max-h-56 flex-col gap-1.5 overflow-y-auto pr-0.5">
+                            {visiblePreviewRules.map((rule) => {
                               const checked = selectedImportRuleIds.has(rule.id);
+                              const scopeLabel = inferRuleScopeLabel(rule);
                               return (
                                 <label
                                   key={rule.id}
@@ -955,6 +1289,13 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                   />
                                   <div className="min-w-0 flex-1">
                                     <div className="flex flex-wrap items-center gap-1.5">
+                                      <span
+                                        className={`rounded px-1.5 py-0 text-[9.5px] font-semibold ${getScopeBadgeClass(
+                                          scopeLabel
+                                        )}`}
+                                      >
+                                        {scopeLabel}
+                                      </span>
                                       <span className="font-semibold text-[var(--text-primary)]">
                                         {rule.name}
                                       </span>
@@ -964,6 +1305,11 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                       <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-secondary)]">
                                         {rule.severity}
                                       </span>
+                                      {rule.globs.length > 0 && (
+                                        <code className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-indigo-700 dark:text-indigo-300">
+                                          {rule.globs[0]}
+                                        </code>
+                                      )}
                                     </div>
                                     <p className="mt-0.5 line-clamp-2 text-[10.5px] text-[var(--text-muted)]">
                                       {rule.promptInstruction || rule.pattern || rule.description}
@@ -1725,15 +2071,47 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
           {tab === 'rules' && (
             <div className="flex flex-col gap-3">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-                <input
-                  type="text"
-                  value={ruleSearch}
-                  onChange={(e) => setRuleSearch(e.target.value)}
-                  placeholder="Tìm rule theo tên, id hoặc mô tả..."
-                  className="w-full rounded-xl bg-[var(--bg-surface-2)]/75 py-2 pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
-                />
+              <div className="flex flex-col gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                  <input
+                    type="text"
+                    value={ruleSearch}
+                    onChange={(e) => setRuleSearch(e.target.value)}
+                    placeholder="Tìm rule theo tên, id, mô tả hoặc phạm vi thư mục..."
+                    className="w-full rounded-xl bg-[var(--bg-surface-2)]/75 py-2 pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                  />
+                </div>
+
+                {availableRuleScopes.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setRuleScopeFilter('all')}
+                      className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                        ruleScopeFilter === 'all'
+                          ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
+                          : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Tất cả ({rules.length})
+                    </button>
+                    {availableRuleScopes.map(([label, count]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        onClick={() => setRuleScopeFilter(label)}
+                        className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                          ruleScopeFilter === label
+                            ? getScopeBadgeClass(label)
+                            : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {label} ({count})
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {loading ? (
@@ -1819,11 +2197,23 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                               </span>
                             )}
 
-                            {rule.source !== 'builtin' && (
-                              <span className="rounded bg-indigo-500/14 px-1.5 py-0 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
-                                Custom
-                              </span>
-                            )}
+                            {rule.source !== 'builtin' && (() => {
+                              const scopeLbl = inferRuleScopeLabel(rule);
+                              return (
+                                <>
+                                  <span
+                                    className={`rounded px-1.5 py-0 text-[10px] font-semibold ${getScopeBadgeClass(
+                                      scopeLbl
+                                    )}`}
+                                  >
+                                    {scopeLbl}
+                                  </span>
+                                  <span className="rounded bg-indigo-500/14 px-1.5 py-0 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                                    Custom
+                                  </span>
+                                </>
+                              );
+                            })()}
                           </div>
                           <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
                             {rule.description}

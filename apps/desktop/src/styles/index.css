@@ -355,6 +355,19 @@ pre,
   animation: prismPulse 2.6s ease-in-out infinite;
 }
 
+@keyframes prismIndeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+.animate-prism-indeterminate {
+  animation: prismIndeterminate 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 /* macOS drag region helper */
 [data-tauri-drag-region] {
   -webkit-app-region: drag;

@@ -69,9 +69,17 @@ import {
   type ReviewFilterTab
 } from './utils/format';
 import {
+  AUTO_UPDATE_INITIAL_DELAY_MS,
+  AUTO_UPDATE_INTERVAL_MS,
+  CURRENT_APP_VERSION,
   checkForAppUpdate,
   copyDiagnosticsReport,
-  openGitHubReleases
+  getCurrentDesktopVersion,
+  getSkippedUpdateVersion,
+  isVersionSkipped,
+  openGitHubReleases,
+  setSkippedUpdateVersion,
+  type AppUpdateBannerState
 } from './utils/updater';
 import { TitleBar, type RepoUpdateNotice, type WorkspacePage } from './components/TitleBar';
 import { WelcomeSetup } from './components/WelcomeSetup';
@@ -176,6 +184,11 @@ const companionPairingLazy = createPrefetchableLazy(() =>
     default: m.CompanionPairingModal
   }))
 );
+const appUpdateModalLazy = createPrefetchableLazy(() =>
+  import('./components/AppUpdateModal').then((m) => ({
+    default: m.AppUpdateModal
+  }))
+);
 
 const RuleStudioModal = ruleStudioLazy.Component;
 const ExportActionModal = exportActionLazy.Component;
@@ -192,6 +205,7 @@ const AutopilotModal = autopilotLazy.Component;
 const TeamMemoryModal = teamMemoryLazy.Component;
 const PrWalkthroughModal = prWalkthroughLazy.Component;
 const CompanionPairingModal = companionPairingLazy.Component;
+const AppUpdateModal = appUpdateModalLazy.Component;
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
 const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
@@ -708,7 +722,20 @@ export const App: React.FC = () => {
     }
   });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>(CURRENT_APP_VERSION);
+  const [updateState, setUpdateState] = useState<AppUpdateBannerState>({
+    phase: 'idle',
+    update: null,
+    progress: null,
+    errorMessage: null
+  });
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const updateStateRef = useRef<AppUpdateBannerState>(updateState);
+  updateStateRef.current = updateState;
+  const updateModalOpenRef = useRef(false);
+  updateModalOpenRef.current = updateModalOpen;
+  const updateCheckInFlightRef = useRef(false);
+  const checkingUpdate = updateState.phase === 'checking';
   const [companionPairingOpen, setCompanionPairingOpen] = useState(false);
   const [companionStatus, setCompanionStatus] = useState<CompanionStatusResponse | null>(null);
   const [recentlyPairedDevice, setRecentlyPairedDevice] = useState<CompanionPairedDevice | null>(
@@ -930,73 +957,295 @@ export const App: React.FC = () => {
     };
   }, [notify]);
 
+  useEffect(() => {
+    let active = true;
+    void getCurrentDesktopVersion().then((version) => {
+      if (active && version) setAppVersion(version);
+    });
+    return () => {
+      active = false;
+      void updateStateRef.current.update?.dispose?.();
+    };
+  }, []);
+
+  const runUpdateCheck = useCallback(
+    async ({ silent }: { silent: boolean }) => {
+      if (updateCheckInFlightRef.current) return;
+      const current = updateStateRef.current;
+
+      if (
+        current.update &&
+        (current.phase === 'downloading' ||
+          current.phase === 'ready-to-restart' ||
+          current.phase === 'installing')
+      ) {
+        if (!silent) {
+          setUpdateModalOpen(true);
+        }
+        return;
+      }
+
+      updateCheckInFlightRef.current = true;
+      if (!silent) {
+        setUpdateState((prev) => ({ ...prev, phase: 'checking', errorMessage: null }));
+      }
+
+      try {
+        const result = await checkForAppUpdate();
+        if (result.currentVersion) {
+          setAppVersion(result.currentVersion);
+        }
+
+        if (result.status === 'available' && result.update) {
+          const nextUpdate = result.update;
+          const skipped = getSkippedUpdateVersion();
+
+          if (silent && isVersionSkipped(nextUpdate.version, skipped)) {
+            void nextUpdate.dispose?.();
+            return;
+          }
+
+          if (!silent && isVersionSkipped(nextUpdate.version, skipped)) {
+            setSkippedUpdateVersion(null);
+          }
+
+          const prevUpdate = updateStateRef.current.update;
+          if (prevUpdate && prevUpdate !== nextUpdate) {
+            void prevUpdate.dispose?.();
+          }
+
+          void appUpdateModalLazy.preload().catch(() => {});
+          setUpdateState({
+            phase: 'available',
+            update: nextUpdate,
+            progress: null,
+            errorMessage: null
+          });
+
+          if (!silent) {
+            setUpdateModalOpen(true);
+          }
+          return;
+        }
+
+        if (result.status === 'up-to-date') {
+          const prevUpdate = updateStateRef.current.update;
+          if (prevUpdate) {
+            void prevUpdate.dispose?.();
+          }
+          setUpdateState({
+            phase: 'idle',
+            update: null,
+            progress: null,
+            errorMessage: null
+          });
+          if (!silent) {
+            notify('success', 'Đã là phiên bản mới nhất', result.message);
+          }
+          return;
+        }
+
+        if (!silent) {
+          setUpdateState((prev) => ({
+            ...prev,
+            phase: prev.update ? 'available' : 'idle',
+            errorMessage: null
+          }));
+          if (result.status === 'unconfigured' || result.status === 'web-mode') {
+            notify('info', 'Kiểm tra cập nhật', result.message, {
+              durationMs: 7000,
+              action: {
+                label: 'Mở Releases',
+                onClick: () => {
+                  void openGitHubReleases();
+                }
+              }
+            });
+          } else {
+            notify(
+              'error',
+              'Kiểm tra cập nhật thất bại',
+              result.message,
+              result.openReleaseUrl
+                ? {
+                    durationMs: 9000,
+                    action: {
+                      label: 'Mở Releases',
+                      onClick: () => {
+                        void openExternalUrl(result.openReleaseUrl!);
+                      }
+                    }
+                  }
+                : undefined
+            );
+          }
+        }
+      } finally {
+        updateCheckInFlightRef.current = false;
+      }
+    },
+    [notify]
+  );
+
+  // Auto-Update v2: silent check 5s after startup + periodic re-check every 6 hours (Desktop Tauri only)
+  useEffect(() => {
+    if (!isTauri()) return;
+    const initialTimer = window.setTimeout(() => {
+      void runUpdateCheck({ silent: true });
+    }, AUTO_UPDATE_INITIAL_DELAY_MS);
+    const intervalTimer = window.setInterval(() => {
+      void runUpdateCheck({ silent: true });
+    }, AUTO_UPDATE_INTERVAL_MS);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalTimer);
+    };
+  }, [runUpdateCheck]);
+
   const handleCheckUpdate = useCallback(async () => {
-    if (checkingUpdate) return;
-    setCheckingUpdate(true);
+    await runUpdateCheck({ silent: false });
+  }, [runUpdateCheck]);
+
+  const handleOpenUpdateModal = useCallback(() => {
+    if (updateStateRef.current.update) {
+      void appUpdateModalLazy.preload().catch(() => {});
+      setUpdateModalOpen(true);
+    } else {
+      void runUpdateCheck({ silent: false });
+    }
+  }, [runUpdateCheck]);
+
+  const handleInstallAndRelaunchUpdate = useCallback(async () => {
+    const activeUpdate = updateStateRef.current.update;
+    if (!activeUpdate) return;
+    if (!activeUpdate.installAndRelaunch) {
+      void openExternalUrl(activeUpdate.openReleaseUrl);
+      return;
+    }
+
+    setUpdateState((prev) => ({
+      ...prev,
+      phase: 'installing',
+      errorMessage: null
+    }));
+
     try {
-      const result = await checkForAppUpdate();
-      if (result.status === 'available' && result.installAndRelaunch) {
-        const installFn = result.installAndRelaunch;
+      await activeUpdate.installAndRelaunch();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUpdateState((prev) => ({
+        ...prev,
+        phase: 'error',
+        errorMessage: `Không thể cài đặt bản cập nhật: ${msg}`
+      }));
+      notify('error', 'Cài đặt cập nhật thất bại', msg);
+    }
+  }, [notify]);
+
+  const handleStartUpdateDownload = useCallback(async () => {
+    const activeUpdate = updateStateRef.current.update;
+    if (!activeUpdate) return;
+    if (
+      updateStateRef.current.phase === 'downloading' ||
+      updateStateRef.current.phase === 'installing'
+    ) {
+      return;
+    }
+    if (!activeUpdate.canAutoInstall || !activeUpdate.download) {
+      void openExternalUrl(activeUpdate.openReleaseUrl);
+      return;
+    }
+
+    setUpdateState({
+      phase: 'downloading',
+      update: activeUpdate,
+      progress: { downloadedBytes: 0, totalBytes: null, percent: 0 },
+      errorMessage: null
+    });
+
+    try {
+      await activeUpdate.download((progress) => {
+        setUpdateState((prev) =>
+          prev.update === activeUpdate ? { ...prev, phase: 'downloading', progress } : prev
+        );
+      });
+
+      setUpdateState((prev) => {
+        if (prev.update !== activeUpdate) return prev;
+        const total = prev.progress?.totalBytes ?? prev.progress?.downloadedBytes ?? null;
+        return {
+          ...prev,
+          phase: 'ready-to-restart',
+          progress: {
+            downloadedBytes: total ?? prev.progress?.downloadedBytes ?? 0,
+            totalBytes: total,
+            percent: 100
+          },
+          errorMessage: null
+        };
+      });
+
+      if (!updateModalOpenRef.current) {
+        const cleanVer = activeUpdate.version.replace(/^v/i, '');
         notify(
-          'info',
-          `Có bản cập nhật PrismReview v${result.version ?? 'mới'}`,
-          result.message,
+          'success',
+          `PrismReview v${cleanVer} đã tải xong`,
+          'Bản cập nhật đã được xác thực chữ ký và sẵn sàng cài đặt.',
           {
-            durationMs: 12000,
+            durationMs: 10000,
             action: {
-              label: 'Cập nhật ngay',
+              label: 'Khởi động lại ngay',
               onClick: () => {
-                notify(
-                  'info',
-                  'Đang tải & cài đặt cập nhật…',
-                  'Ứng dụng sẽ tự khởi động lại sau khi hoàn tất.'
-                );
-                void installFn().catch((err: unknown) => {
-                  notify(
-                    'error',
-                    'Cài đặt cập nhật thất bại',
-                    err instanceof Error ? err.message : String(err)
-                  );
-                });
+                setUpdateModalOpen(true);
+                void handleInstallAndRelaunchUpdate();
               }
             }
           }
         );
-      } else if (result.status === 'available' && result.openReleaseUrl) {
-        const releaseUrl = result.openReleaseUrl;
-        notify(
-          'info',
-          `Có bản cập nhật PrismReview v${result.version ?? 'mới'}`,
-          result.message,
-          {
-            durationMs: 12000,
-            action: {
-              label: 'Mở Releases',
-              onClick: () => {
-                void openExternalUrl(releaseUrl);
-              }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUpdateState((prev) =>
+        prev.update === activeUpdate
+          ? {
+              ...prev,
+              phase: 'error',
+              errorMessage: `Tải gói cập nhật bị gián đoạn: ${msg}`
             }
-          }
-        );
-      } else if (result.status === 'up-to-date') {
-        notify('success', 'Đã là phiên bản mới nhất', result.message);
-      } else if (result.status === 'unconfigured' || result.status === 'web-mode') {
-        notify('info', 'Kiểm tra cập nhật', result.message, {
-          durationMs: 7000,
+          : prev
+      );
+      if (!updateModalOpenRef.current) {
+        notify('error', 'Tải bản cập nhật thất bại', msg, {
+          durationMs: 8000,
           action: {
-            label: 'Mở Releases',
-            onClick: () => {
-              void openGitHubReleases();
-            }
+            label: 'Xem chi tiết',
+            onClick: () => setUpdateModalOpen(true)
           }
         });
-      } else {
-        notify('error', 'Kiểm tra cập nhật thất bại', result.message);
       }
-    } finally {
-      setCheckingUpdate(false);
     }
-  }, [checkingUpdate, notify]);
+  }, [handleInstallAndRelaunchUpdate, notify]);
+
+  const handleSkipUpdateVersion = useCallback(() => {
+    const activeUpdate = updateStateRef.current.update;
+    if (activeUpdate) {
+      const cleanVer = activeUpdate.version.replace(/^v/i, '');
+      setSkippedUpdateVersion(cleanVer);
+      void activeUpdate.dispose?.();
+      notify(
+        'info',
+        `Đã bỏ qua bản v${cleanVer}`,
+        'PrismReview sẽ tự thông báo lại khi có phiên bản mới hơn.'
+      );
+    }
+    setUpdateModalOpen(false);
+    setUpdateState({
+      phase: 'idle',
+      update: null,
+      progress: null,
+      errorMessage: null
+    });
+  }, [notify]);
 
   const handleCopyDiagnostics = useCallback(async () => {
     const res = await copyDiagnosticsReport(envStatus);
@@ -5369,7 +5618,11 @@ export const App: React.FC = () => {
         if (e.defaultPrevented) return;
         let handled = true;
         if (tourBlocking) handleCloseTour(false);
-        else if (companionPairingOpen) {
+        else if (updateModalOpen) {
+          if (updateStateRef.current.phase !== 'installing') {
+            setUpdateModalOpen(false);
+          }
+        } else if (companionPairingOpen) {
           setCompanionPairingOpen(false);
           setRecentlyPairedDevice(null);
         } else if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
@@ -5404,6 +5657,7 @@ export const App: React.FC = () => {
 
       const hasFloatingModal =
         showScanOverlay ||
+        updateModalOpen ||
         companionPairingOpen ||
         commandState.open ||
         ruleStudioOpen ||
@@ -5578,6 +5832,7 @@ export const App: React.FC = () => {
     shortcutsHelpOpen,
     showScanOverlay,
     teamMemoryOpen,
+    updateModalOpen,
     tourOpen,
     verificationOpen,
     walkthroughOpen
@@ -5712,6 +5967,9 @@ export const App: React.FC = () => {
         autopilotUnread={autopilotUnread}
         onCheckUpdate={() => void handleCheckUpdate()}
         checkingUpdate={checkingUpdate}
+        updateState={updateState}
+        onOpenUpdateModal={handleOpenUpdateModal}
+        appVersion={appVersion}
         onCopyDiagnostics={() => void handleCopyDiagnostics()}
         onOpenCompanionPairing={() => setCompanionPairingOpen(true)}
         companionRunning={Boolean(companionStatus?.running)}
@@ -6301,6 +6559,32 @@ export const App: React.FC = () => {
             recentlyPairedDevice={recentlyPairedDevice}
             onStatusChange={setCompanionStatus}
             onNotify={notify}
+          />
+        )}
+
+        {updateModalOpen && updateState.update && (
+          <AppUpdateModal
+            isOpen={updateModalOpen}
+            phase={updateState.phase}
+            update={updateState.update}
+            progress={updateState.progress}
+            errorMessage={updateState.errorMessage}
+            onClose={() => {
+              if (updateState.phase !== 'installing') {
+                setUpdateModalOpen(false);
+              }
+            }}
+            onStartDownload={() => void handleStartUpdateDownload()}
+            onInstallAndRelaunch={() => void handleInstallAndRelaunchUpdate()}
+            onSkipVersion={handleSkipUpdateVersion}
+            onOpenReleasePage={() => {
+              const url = updateState.update?.openReleaseUrl;
+              if (url) {
+                void openExternalUrl(url);
+              } else {
+                void openGitHubReleases();
+              }
+            }}
           />
         )}
       </Suspense>

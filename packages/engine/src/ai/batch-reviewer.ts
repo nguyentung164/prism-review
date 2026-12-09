@@ -88,6 +88,8 @@ export interface RunAiBatchesOptions {
   customFocus?: string;
   /** Optional combined repository guidelines (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor/rules) */
   repoGuidelines?: string;
+  /** Optional path-aware resolver returning scoped guidelines for a batch/unit's file paths */
+  resolveGuidelinesForFiles?: (filePaths: string[]) => string;
   /** Optional already-spent USD on this run (for resume or single-unit deep dive per-run cap enforcement) */
   initialRunCostUsd?: number;
   db: PrismDatabase;
@@ -1173,6 +1175,8 @@ export function estimateUnitsAiCost(params: {
   rules?: ReviewRule[];
   dna?: RepoDNA | null;
   repoGuidelines?: string;
+  /** Optional path-aware resolver returning scoped guidelines for a batch/unit's file paths */
+  resolveGuidelinesForFiles?: (filePaths: string[]) => string;
   claudeModel?: string;
   codexModel?: string;
   smartScope?: boolean;
@@ -1220,7 +1224,18 @@ export function estimateUnitsAiCost(params: {
   const rawBatches =
     params.preBuiltBatches ?? buildReviewBatches(params.units, params.provider, params.smartScope ?? true);
   const rules = params.rules ?? [];
-  const guidelinesHash = hashShortText(params.repoGuidelines ?? '');
+  const defaultGuidelinesHash = hashShortText(params.repoGuidelines ?? '');
+  const resolveUnitGuidelinesHash = (unit: AngularUnit): string => {
+    if (!params.resolveGuidelinesForFiles) return defaultGuidelinesHash;
+    return hashShortText(params.resolveGuidelinesForFiles(unit.files.map((f) => f.path)));
+  };
+  const resolveBatchGuidelines = (batchUnits: AngularUnit[]): string | undefined => {
+    if (!params.resolveGuidelinesForFiles) return params.repoGuidelines;
+    const resolved = params.resolveGuidelinesForFiles(
+      batchUnits.flatMap((u) => u.files.map((f) => f.path))
+    );
+    return resolved || undefined;
+  };
   const suppressionsHash = buildSuppressionsSignature(params.suppressions);
   const hasCustomFocus = Boolean(params.customFocus && params.customFocus.trim().length > 0);
   const useCache = settings.optimizations.unitDiffCache && !params.disableCache && !hasCustomFocus;
@@ -1265,7 +1280,7 @@ export function estimateUnitsAiCost(params: {
           provider: batch.provider,
           model,
           ruleIds: buildRuleCacheSignatures(unitRules),
-          guidelinesHash,
+          guidelinesHash: resolveUnitGuidelinesHash(unit),
           stripSemanticNoise: stripNoise,
           auditorFocus: batch.auditorFocus,
           tieredEffort,
@@ -1307,7 +1322,7 @@ export function estimateUnitsAiCost(params: {
         [],
         params.suppressions,
         params.customFocus,
-        params.repoGuidelines,
+        resolveBatchGuidelines(uncachedUnits),
         {
           stripSemanticNoise: stripNoise,
           tieredEffort
@@ -1444,7 +1459,18 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
   const stripSemanticNoise = budgetSettings.optimizations.stripSemanticNoise;
   const leanCliFlags = budgetSettings.optimizations.leanCliFlags;
   const tieredEffort = budgetSettings.optimizations.tieredEffort;
-  const guidelinesHash = hashShortText(opts.repoGuidelines ?? '');
+  const defaultGuidelinesHash = hashShortText(opts.repoGuidelines ?? '');
+  const resolveUnitGuidelinesHash = (unit: AngularUnit): string => {
+    if (!opts.resolveGuidelinesForFiles) return defaultGuidelinesHash;
+    return hashShortText(opts.resolveGuidelinesForFiles(unit.files.map((f) => f.path)));
+  };
+  const resolveBatchGuidelines = (batchUnits: AngularUnit[]): string | undefined => {
+    if (!opts.resolveGuidelinesForFiles) return opts.repoGuidelines;
+    const resolved = opts.resolveGuidelinesForFiles(
+      batchUnits.flatMap((u) => u.files.map((f) => f.path))
+    );
+    return resolved || undefined;
+  };
   const suppressionsHash = buildSuppressionsSignature(opts.suppressions);
   const repoNameLabel =
     opts.repoName || opts.repoPath.split(/[/\\]/).filter(Boolean).pop() || 'repo';
@@ -1504,7 +1530,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
           provider: batch.provider,
           model,
           ruleIds: buildRuleCacheSignatures(unitRules),
-          guidelinesHash,
+          guidelinesHash: resolveUnitGuidelinesHash(unit),
           stripSemanticNoise,
           auditorFocus: batch.auditorFocus,
           tieredEffort,
@@ -1645,6 +1671,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
       rules: opts.rules,
       dna: opts.dna,
       repoGuidelines: opts.repoGuidelines,
+      resolveGuidelinesForFiles: opts.resolveGuidelinesForFiles,
       claudeModel: opts.claudeModel,
       codexModel: opts.codexModel,
       smartScope: false,
@@ -1785,7 +1812,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
             [...opts.existingFindings, ...collectedFindings],
             opts.suppressions,
             opts.customFocus,
-            opts.repoGuidelines,
+            resolveBatchGuidelines(batch.units),
             { stripSemanticNoise, tieredEffort }
           );
 
@@ -1930,7 +1957,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
                 provider: batch.provider,
                 model,
                 ruleIds: buildRuleCacheSignatures(unitRules),
-                guidelinesHash,
+                guidelinesHash: resolveUnitGuidelinesHash(unit),
                 stripSemanticNoise,
                 auditorFocus: batch.auditorFocus,
                 tieredEffort,

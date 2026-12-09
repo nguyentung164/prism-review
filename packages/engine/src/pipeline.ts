@@ -71,7 +71,7 @@ import {
   loadSuppressions,
   stripInlineIgnoredFindings
 } from './rules/loader.js';
-import { readCombinedRepoGuidelines } from './rules/repo-guidelines.js';
+import { loadRepoGuidelinesBundle } from './rules/repo-guidelines.js';
 import { loadTeamMemoryProfile, matchFindingsWithTeamMemory } from './rules/team-memory.js';
 import { computeHealthScore, type PrismDatabase } from './storage/db.js';
 
@@ -820,10 +820,17 @@ export class ReviewPipelineManager extends EventEmitter {
 
     this.inFlightUnitAiRuns.add(runId);
     try {
-      const [dna, repoGuidelines] = await Promise.all([
+      const [dna, guidelinesBundle] = await Promise.all([
         this.getOrScanRepoDNA(run.repoPath, run.pr?.baseRef),
-        readCombinedRepoGuidelines(run.repoPath, 3500).catch(() => '')
+        loadRepoGuidelinesBundle(run.repoPath).catch(() => null)
       ]);
+      const unitFilePaths = unit.files.map((f) => f.path);
+      const repoGuidelines = guidelinesBundle
+        ? guidelinesBundle.resolveForFiles(unitFilePaths, 3800)
+        : '';
+      const resolveGuidelinesForFiles = guidelinesBundle
+        ? (fps: string[]) => guidelinesBundle.resolveForFiles(fps, 3800)
+        : undefined;
       const rules = loadEffectiveRules(run.repoPath);
       const suppressions = loadSuppressions(run.repoPath);
 
@@ -851,6 +858,7 @@ export class ReviewPipelineManager extends EventEmitter {
         suppressions,
         customFocus: req.customFocus,
         repoGuidelines: repoGuidelines || undefined,
+        resolveGuidelinesForFiles,
         initialRunCostUsd: run.aiUsage?.costUsd ?? 0,
         db: this.db
       });
@@ -1678,7 +1686,11 @@ export class ReviewPipelineManager extends EventEmitter {
           timestamp: new Date().toISOString()
         });
 
-        const repoGuidelines = await readCombinedRepoGuidelines(repoPath, 3500).catch(() => '');
+        const guidelinesBundle = await loadRepoGuidelinesBundle(repoPath).catch(() => null);
+        const repoGuidelines = guidelinesBundle ? guidelinesBundle.resolveForFiles([], 3800) : '';
+        const resolveGuidelinesForFiles = guidelinesBundle
+          ? (fps: string[]) => guidelinesBundle.resolveForFiles(fps, 3800)
+          : undefined;
         checkCancelled();
 
         const configuredAiRules = rules.filter((r) => r.engine === 'ai-scoped');
@@ -1834,6 +1846,7 @@ export class ReviewPipelineManager extends EventEmitter {
                   rules,
                   dna,
                   repoGuidelines: repoGuidelines || undefined,
+                  resolveGuidelinesForFiles,
                   claudeModel: req.claudeModel,
                   codexModel: req.codexModel,
                   smartScope: false,
@@ -1863,6 +1876,7 @@ export class ReviewPipelineManager extends EventEmitter {
                 existingCheckpoints: [],
                 suppressions,
                 repoGuidelines: repoGuidelines || undefined,
+                resolveGuidelinesForFiles,
                 initialRunCostUsd: baseRunCostUsd + stage7Usage.costUsd,
                 db: this.db,
                 signal,

@@ -121,7 +121,7 @@ import {
 import {
   discoverRepoInstructions,
   importRepoRules,
-  readCombinedRepoGuidelines
+  loadRepoGuidelinesBundle
 } from './rules/repo-guidelines.js';
 import {
   learnTeamReviewMemory,
@@ -1644,14 +1644,21 @@ export function createPrismServer(
         return;
       }
 
-      // ── GET /api/rules/discover?repoPath=... ───────────────────────────
+      // ── GET /api/rules/discover?repoPath=...&extraFile=... ─────────────
       if (method === 'GET' && pathname === '/api/rules/discover') {
         const repoPath = url.searchParams.get('repoPath');
         if (!repoPath) {
           await replyError(400, 'Query parameter repoPath is required');
           return;
         }
-        const discovered = await discoverRepoInstructions(repoPath);
+        const extraFiles = url.searchParams
+          .getAll('extraFile')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const discovered = await discoverRepoInstructions(
+          repoPath,
+          extraFiles.length > 0 ? extraFiles : undefined
+        );
         await replyJson(200, discovered);
         return;
       }
@@ -1672,8 +1679,10 @@ export function createPrismServer(
           {
             repoPath: validated.realRepoPath,
             filePaths: body.filePaths,
+            extraFilePaths: body.extraFilePaths,
             provider: body.provider,
-            save: body.save
+            save: body.save,
+            maxRulesPerFile: body.maxRulesPerFile
           },
           db
         );
@@ -2161,9 +2170,16 @@ export function createPrismServer(
           const rules = loadEffectiveRules(run.repoPath);
           const suppressions = loadSuppressions(run.repoPath);
           const dna = db.getRepoDNA(run.repoPath);
-          const repoGuidelines = await readCombinedRepoGuidelines(run.repoPath, 3500).catch(
-            () => ''
-          );
+          const guidelinesBundle = await loadRepoGuidelinesBundle(run.repoPath).catch(() => null);
+          const repoGuidelines = guidelinesBundle
+            ? guidelinesBundle.resolveForFiles(
+                unit.files.map((f) => f.path),
+                3800
+              )
+            : '';
+          const resolveGuidelinesForFiles = guidelinesBundle
+            ? (fps: string[]) => guidelinesBundle.resolveForFiles(fps, 3800)
+            : undefined;
           const estimate = estimateUnitsAiCost({
             units: [unit],
             provider,
@@ -2174,6 +2190,7 @@ export function createPrismServer(
             repoPath: run.repoPath,
             existingFindings: run.findings,
             repoGuidelines: repoGuidelines || undefined,
+            resolveGuidelinesForFiles,
             claudeModel: body.claudeModel ?? run.claudeModel,
             codexModel: body.codexModel ?? run.codexModel,
             smartScope: false,
@@ -2192,9 +2209,13 @@ export function createPrismServer(
             const rules = loadEffectiveRules(run.repoPath);
             const suppressions = loadSuppressions(run.repoPath);
             const dna = db.getRepoDNA(run.repoPath);
-            const repoGuidelines = await readCombinedRepoGuidelines(run.repoPath, 3500).catch(
-              () => ''
-            );
+            const guidelinesBundle = await loadRepoGuidelinesBundle(run.repoPath).catch(() => null);
+            const repoGuidelines = guidelinesBundle
+              ? guidelinesBundle.resolveForFiles([], 3800)
+              : '';
+            const resolveGuidelinesForFiles = guidelinesBundle
+              ? (fps: string[]) => guidelinesBundle.resolveForFiles(fps, 3800)
+              : undefined;
             const estimate = estimateUnitsAiCost({
               units: run.units,
               provider,
@@ -2205,6 +2226,7 @@ export function createPrismServer(
               repoPath: run.repoPath,
               existingFindings: run.findings,
               repoGuidelines: repoGuidelines || undefined,
+              resolveGuidelinesForFiles,
               claudeModel: body.claudeModel ?? run.claudeModel,
               codexModel: body.codexModel ?? run.codexModel,
               smartScope: body.smartScope ?? true,
@@ -2236,9 +2258,15 @@ export function createPrismServer(
               const rules = loadEffectiveRules(demoRun.repoPath);
               const suppressions = loadSuppressions(demoRun.repoPath);
               const dna = db.getRepoDNA(demoRun.repoPath);
-              const repoGuidelines = await readCombinedRepoGuidelines(demoRun.repoPath, 3500).catch(
-                () => ''
+              const guidelinesBundle = await loadRepoGuidelinesBundle(demoRun.repoPath).catch(
+                () => null
               );
+              const repoGuidelines = guidelinesBundle
+                ? guidelinesBundle.resolveForFiles([], 3800)
+                : '';
+              const resolveGuidelinesForFiles = guidelinesBundle
+                ? (fps: string[]) => guidelinesBundle.resolveForFiles(fps, 3800)
+                : undefined;
               const estimate = estimateUnitsAiCost({
                 units: demoRun.units,
                 provider,
@@ -2249,6 +2277,7 @@ export function createPrismServer(
                 repoPath: demoRun.repoPath,
                 existingFindings: demoRun.findings,
                 repoGuidelines: repoGuidelines || undefined,
+                resolveGuidelinesForFiles,
                 claudeModel: body.claudeModel,
                 codexModel: body.codexModel,
                 smartScope: body.smartScope ?? true,

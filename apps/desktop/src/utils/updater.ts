@@ -1,4 +1,23 @@
-import type { EnvironmentStatus } from '@prism/shared';
+import {
+  AUTO_UPDATE_INITIAL_DELAY_MS,
+  AUTO_UPDATE_INTERVAL_MS,
+  GITHUB_RELEASES_URL,
+  SKIPPED_VERSION_STORAGE_KEY,
+  buildReleaseTagUrl,
+  compareSemver,
+  createDownloadProgressTracker,
+  formatBytes,
+  formatReleaseDateVi,
+  isVersionSkipped,
+  parseInlineMarkdown,
+  parseReleaseNotes,
+  type AppUpdatePhase,
+  type AppUpdateProgress,
+  type EnvironmentStatus,
+  type ReleaseNoteBlock,
+  type ReleaseNoteInlineSpan,
+  type UpdaterDownloadEventLike
+} from '@prism/shared';
 import {
   ENGINE_URL,
   getDesktopDiagnosticsReport,
@@ -7,70 +26,90 @@ import {
   openExternalUrl
 } from '../api/client';
 
-export const GITHUB_RELEASES_URL = 'https://github.com/nguyentung164/prism-review/releases';
-export const CURRENT_APP_VERSION = '0.1.4';
+export {
+  AUTO_UPDATE_INITIAL_DELAY_MS,
+  AUTO_UPDATE_INTERVAL_MS,
+  GITHUB_RELEASES_URL,
+  SKIPPED_VERSION_STORAGE_KEY,
+  buildReleaseTagUrl,
+  compareSemver,
+  createDownloadProgressTracker,
+  formatBytes,
+  formatReleaseDateVi,
+  isVersionSkipped,
+  parseInlineMarkdown,
+  parseReleaseNotes,
+  type AppUpdatePhase,
+  type AppUpdateProgress,
+  type ReleaseNoteBlock,
+  type ReleaseNoteInlineSpan,
+  type UpdaterDownloadEventLike
+};
+
+export const CURRENT_APP_VERSION = '0.1.5';
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  version: string;
+  publishedAt?: string;
+  notes?: string;
+  openReleaseUrl: string;
+  canAutoInstall: boolean;
+  download?: (onProgress: (progress: AppUpdateProgress) => void) => Promise<void>;
+  installAndRelaunch?: () => Promise<void>;
+  dispose?: () => Promise<void>;
+}
+
+export interface AppUpdateBannerState {
+  phase: AppUpdatePhase;
+  update: AppUpdateInfo | null;
+  progress: AppUpdateProgress | null;
+  errorMessage?: string | null;
+}
 
 export interface AppUpdateCheckResult {
   status: 'up-to-date' | 'available' | 'installed' | 'web-mode' | 'unconfigured' | 'error';
+  currentVersion?: string;
   version?: string;
+  publishedAt?: string;
   notes?: string;
   message: string;
   openReleaseUrl?: string;
+  update?: AppUpdateInfo;
   installAndRelaunch?: () => Promise<void>;
 }
 
-export function compareSemver(a: string, b: string): number {
-  const parse = (v: string): { core: number[]; prerelease: string[] } => {
-    const cleaned = v.trim().replace(/^v/i, '').split('+')[0] ?? '';
-    const dashIdx = cleaned.indexOf('-');
-    const coreStr = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
-    const preStr = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : '';
-    const core = coreStr
-      .split('.')
-      .map((part) => Number.parseInt(part, 10) || 0);
-    const prerelease = preStr
-      ? preStr.split('.').filter((part) => part.length > 0)
-      : [];
-    return { core, prerelease };
-  };
-
-  const pa = parse(a);
-  const pb = parse(b);
-  const len = Math.max(pa.core.length, pb.core.length, 3);
-  for (let i = 0; i < len; i += 1) {
-    const diff = (pa.core[i] ?? 0) - (pb.core[i] ?? 0);
-    if (diff !== 0) return diff;
+export function getSkippedUpdateVersion(
+  storage?: Pick<Storage, 'getItem'> | null
+): string | null {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    const raw = store?.getItem(SKIPPED_VERSION_STORAGE_KEY)?.trim();
+    return raw ? raw : null;
+  } catch {
+    return null;
   }
-
-  // SemVer 2.0.0 §11.3: a release version has higher precedence than a pre-release (0.1.1-beta.1 < 0.1.1)
-  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
-  if (pa.prerelease.length === 0) return 1;
-  if (pb.prerelease.length === 0) return -1;
-
-  const preLen = Math.max(pa.prerelease.length, pb.prerelease.length);
-  for (let i = 0; i < preLen; i += 1) {
-    const idA = pa.prerelease[i];
-    const idB = pb.prerelease[i];
-    if (idA === undefined) return -1;
-    if (idB === undefined) return 1;
-    if (idA === idB) continue;
-
-    const numA = /^\d+$/.test(idA);
-    const numB = /^\d+$/.test(idB);
-    if (numA && numB) {
-      const diff = Number.parseInt(idA, 10) - Number.parseInt(idB, 10);
-      if (diff !== 0) return diff;
-    } else if (numA !== numB) {
-      // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric
-      return numA ? -1 : 1;
-    } else {
-      return idA < idB ? -1 : 1;
-    }
-  }
-  return 0;
 }
 
-async function getCurrentDesktopVersion(): Promise<string> {
+export function setSkippedUpdateVersion(
+  version: string | null,
+  storage?: Pick<Storage, 'setItem' | 'removeItem'> | null
+): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    if (!store) return;
+    if (!version || !version.trim()) {
+      store.removeItem(SKIPPED_VERSION_STORAGE_KEY);
+    } else {
+      store.setItem(SKIPPED_VERSION_STORAGE_KEY, version.trim().replace(/^v/i, ''));
+    }
+  } catch {
+    // Ignore storage quota / privacy mode failures
+  }
+}
+
+export async function getCurrentDesktopVersion(): Promise<string> {
+  if (!isTauri()) return CURRENT_APP_VERSION;
   try {
     const { getVersion } = await import('@tauri-apps/api/app');
     return await getVersion();
@@ -84,6 +123,7 @@ export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {
   if (!isTauri()) {
     return {
       status: 'web-mode',
+      currentVersion: CURRENT_APP_VERSION,
       message: 'Tự động cập nhật chỉ hoạt động trên ứng dụng Desktop PrismReview.'
     };
   }
@@ -92,22 +132,68 @@ export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {
     const { check } = await import('@tauri-apps/plugin-updater');
     const update = await check();
     if (!update) {
+      const currentVersion = await getCurrentDesktopVersion();
       return {
         status: 'up-to-date',
-        message: 'Bạn đang dùng phiên bản mới nhất của PrismReview.'
+        currentVersion,
+        version: currentVersion,
+        message: `Bạn đang dùng phiên bản mới nhất của PrismReview (v${currentVersion}).`
       };
     }
 
+    const currentVersion = update.currentVersion || (await getCurrentDesktopVersion());
+    const releaseUrl = buildReleaseTagUrl(update.version);
+    let downloaded = false;
+    let disposed = false;
+
+    const download = async (onProgress: (progress: AppUpdateProgress) => void) => {
+      const handleEvent = createDownloadProgressTracker(onProgress);
+      await update.download((ev) => handleEvent(ev));
+      downloaded = true;
+    };
+
+    const installAndRelaunch = async () => {
+      if (downloaded) {
+        await update.install();
+      } else {
+        await update.downloadAndInstall();
+      }
+      const { relaunch } = await import('@tauri-apps/plugin-process');
+      await relaunch();
+    };
+
+    const dispose = async () => {
+      if (disposed) return;
+      disposed = true;
+      try {
+        await update.close();
+      } catch {
+        // Ignore already-closed resource errors
+      }
+    };
+
+    const updateInfo: AppUpdateInfo = {
+      currentVersion,
+      version: update.version,
+      publishedAt: update.date ?? undefined,
+      notes: update.body ?? undefined,
+      openReleaseUrl: releaseUrl,
+      canAutoInstall: true,
+      download,
+      installAndRelaunch,
+      dispose
+    };
+
     return {
       status: 'available',
+      currentVersion,
       version: update.version,
+      publishedAt: update.date ?? undefined,
       notes: update.body ?? undefined,
-      message: `Đã có phiên bản mới v${update.version}. Bấm Cài đặt & Khởi động lại để cập nhật ngay.`,
-      installAndRelaunch: async () => {
-        await update.downloadAndInstall();
-        const { relaunch } = await import('@tauri-apps/plugin-process');
-        await relaunch();
-      }
+      openReleaseUrl: releaseUrl,
+      update: updateInfo,
+      message: `Đã có phiên bản mới v${update.version}. Bấm Tải & Cập nhật ngay để nâng cấp.`,
+      installAndRelaunch
     };
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
@@ -167,16 +253,29 @@ export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {
       ]);
       if (latest?.ok && latest.version) {
         if (compareSemver(latest.version, currentVersion) > 0) {
+          const releaseUrl = latest.htmlUrl || buildReleaseTagUrl(latest.version);
+          const updateInfo: AppUpdateInfo = {
+            currentVersion,
+            version: latest.version,
+            publishedAt: latest.publishedAt,
+            notes: latest.notes,
+            openReleaseUrl: releaseUrl,
+            canAutoInstall: false
+          };
           return {
             status: 'available',
+            currentVersion,
             version: latest.version,
+            publishedAt: latest.publishedAt,
             notes: latest.notes,
-            openReleaseUrl: latest.htmlUrl || GITHUB_RELEASES_URL,
+            openReleaseUrl: releaseUrl,
+            update: updateInfo,
             message: `Đã có bản mới v${latest.version} trên GitHub Releases (repo Private — bấm "Mở Releases" để tải bản cài mới).`
           };
         }
         return {
           status: 'up-to-date',
+          currentVersion,
           version: currentVersion,
           message: `Bạn đang dùng phiên bản mới nhất của PrismReview (v${currentVersion}).`
         };

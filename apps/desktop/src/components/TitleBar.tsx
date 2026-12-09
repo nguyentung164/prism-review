@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUp,
   BookOpenCheck,
   Brain,
   Bug,
@@ -44,7 +45,7 @@ import type {
 } from '@prism/shared';
 import { isTauri } from '../api/client';
 import { formatUsd, PROVIDER_META } from '../utils/format';
-import { CURRENT_APP_VERSION } from '../utils/updater';
+import { CURRENT_APP_VERSION, type AppUpdateBannerState } from '../utils/updater';
 import type { VerificationStudioTab } from './VerificationStudioModal';
 
 export type WorkspacePage = 'review' | 'briefing' | 'verification';
@@ -112,6 +113,9 @@ interface TitleBarProps {
   autopilotUnread?: number;
   onCheckUpdate?: () => void;
   checkingUpdate?: boolean;
+  updateState?: AppUpdateBannerState;
+  onOpenUpdateModal?: () => void;
+  appVersion?: string;
   onCopyDiagnostics?: () => void;
   onOpenCompanionPairing?: () => void;
   companionRunning?: boolean;
@@ -223,6 +227,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     autopilotUnread = 0,
     onCheckUpdate,
     checkingUpdate = false,
+    updateState,
+    onOpenUpdateModal,
+    appVersion,
     onCopyDiagnostics,
     onOpenCompanionPairing,
     companionRunning = false,
@@ -390,6 +397,17 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
         .catch(() => {});
     };
 
+    const cleanAppVersion = (appVersion || CURRENT_APP_VERSION).replace(/^v/i, '');
+    const activeUpdateVersion = updateState?.update?.version?.replace(/^v/i, '') ?? null;
+    const hasActiveUpdate =
+      Boolean(updateState?.update) &&
+      (updateState?.phase === 'available' ||
+        updateState?.phase === 'downloading' ||
+        updateState?.phase === 'ready-to-restart' ||
+        updateState?.phase === 'installing' ||
+        updateState?.phase === 'error');
+    const isCheckingAppUpdate = checkingUpdate || updateState?.phase === 'checking';
+
     return (
       <header
         data-tauri-drag-region
@@ -459,27 +477,59 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               />
             </>
           )}
-          <button
-            type="button"
-            data-tour="titlebar-home"
-            onClick={onGoHome}
-            title="Về trang chủ Launchpad"
-            className="group flex h-7 shrink-0 items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
-          >
-            <PrismLogoMark
-              size={19}
-              className="transition-transform duration-200 group-hover:scale-105"
-            />
-            <span
-              className={
-                activeRun
-                  ? 'hidden text-[13px] font-semibold tracking-tight text-[var(--text-primary)] xl:inline'
-                  : 'text-[13px] font-semibold tracking-tight text-[var(--text-primary)]'
-              }
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              data-tour="titlebar-home"
+              onClick={onGoHome}
+              title="Về trang chủ Launchpad"
+              className="group flex h-7 shrink-0 items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
             >
-              PrismReview
-            </span>
-          </button>
+              <PrismLogoMark
+                size={19}
+                className="transition-transform duration-200 group-hover:scale-105"
+              />
+              <span
+                className={
+                  activeRun
+                    ? 'hidden text-[13px] font-semibold tracking-tight text-[var(--text-primary)] xl:inline'
+                    : 'text-[13px] font-semibold tracking-tight text-[var(--text-primary)]'
+                }
+              >
+                PrismReview
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (hasActiveUpdate && onOpenUpdateModal) {
+                  onOpenUpdateModal();
+                } else {
+                  onCheckUpdate?.();
+                }
+              }}
+              disabled={isCheckingAppUpdate && !hasActiveUpdate}
+              title={
+                hasActiveUpdate && activeUpdateVersion
+                  ? `Đang dùng v${cleanAppVersion} · Có bản mới v${activeUpdateVersion} — bấm để xem & cập nhật`
+                  : `PrismReview v${cleanAppVersion} — bấm để kiểm tra cập nhật`
+              }
+              className={`h-5 shrink-0 items-center gap-1 rounded-md px-1.5 font-mono text-[10px] font-medium tabular-nums transition-colors disabled:opacity-65 ${
+                activeRun ? 'hidden xl:inline-flex' : 'inline-flex'
+              } ${
+                hasActiveUpdate
+                  ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
+                  : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {isCheckingAppUpdate && !hasActiveUpdate ? (
+                <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+              ) : hasActiveUpdate ? (
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+              ) : null}
+              <span>v{cleanAppVersion}</span>
+            </button>
+          </div>
 
           {activeRun && (
             <>
@@ -996,6 +1046,89 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </>
           )}
 
+          {/* Persistent In-App Auto-Update Pill (Auto-Update v2) */}
+          {updateState?.update &&
+            onOpenUpdateModal &&
+            (updateState.phase === 'available' ||
+              updateState.phase === 'downloading' ||
+              updateState.phase === 'ready-to-restart' ||
+              updateState.phase === 'installing' ||
+              updateState.phase === 'error') && (() => {
+              const ver = updateState.update.version.replace(/^v/i, '');
+              const pct = updateState.progress?.percent;
+              const isDl = updateState.phase === 'downloading';
+              const isReady = updateState.phase === 'ready-to-restart';
+              const isInst = updateState.phase === 'installing';
+              const isErr = updateState.phase === 'error';
+
+              const pillStyle = isDl || isInst
+                ? 'bg-violet-500/16 text-violet-800 hover:bg-violet-500/24 dark:text-violet-200'
+                : isErr
+                  ? 'bg-amber-500/16 text-amber-800 hover:bg-amber-500/24 dark:text-amber-200'
+                  : 'bg-emerald-500/15 text-emerald-800 hover:bg-emerald-500/24 dark:text-emerald-200';
+
+              const titleText = isInst
+                ? `Đang cài đặt PrismReview v${ver}…`
+                : isReady
+                  ? `PrismReview v${ver} đã tải xong — bấm để khởi động lại & cài đặt`
+                  : isDl
+                    ? `Đang tải PrismReview v${ver}${pct !== null && pct !== undefined ? ` (${pct}%)` : ''} — bấm để xem chi tiết`
+                    : isErr
+                      ? `Tải PrismReview v${ver} bị gián đoạn — bấm để thử lại`
+                      : `Có bản cập nhật PrismReview v${ver} — bấm để xem Release Notes & cập nhật`;
+
+              return (
+                <button
+                  type="button"
+                  onClick={onOpenUpdateModal}
+                  className={`flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[11px] font-semibold transition-colors tabular-nums ${pillStyle}`}
+                  title={titleText}
+                >
+                  {isDl || isInst ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  ) : isReady ? (
+                    <>
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.85)]" />
+                      <RefreshCw className="h-3 w-3 shrink-0" />
+                    </>
+                  ) : (
+                    <>
+                      {!isErr && (
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.85)]" />
+                      )}
+                      <ArrowUp className="h-3 w-3 shrink-0" />
+                    </>
+                  )}
+                  <span className="whitespace-nowrap">
+                    {isInst ? (
+                      'Đang cài…'
+                    ) : isDl ? (
+                      pct !== null && pct !== undefined ? (
+                        <>
+                          <span className="hidden md:inline">Đang tải </span>
+                          {pct}%
+                        </>
+                      ) : (
+                        'Đang tải…'
+                      )
+                    ) : isReady ? (
+                      <>
+                        <span className="hidden md:inline">Khởi động lại · </span>v{ver}
+                      </>
+                    ) : isErr ? (
+                      <>
+                        <span className="hidden md:inline">Thử lại </span>v{ver}
+                      </>
+                    ) : (
+                      <>
+                        <span className="hidden md:inline">Cập nhật </span>v{ver}
+                      </>
+                    )}
+                  </span>
+                </button>
+              );
+            })()}
+
           {/* Live Remote Companion Indicator Pill (shown when Bridge is active or mobile devices paired) */}
           {onOpenCompanionPairing && (companionRunning || companionDeviceCount > 0) && (
             <button
@@ -1400,7 +1533,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                         Hệ thống &amp; Chẩn đoán
                       </span>
                       <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                        v{CURRENT_APP_VERSION}
+                        v{cleanAppVersion}
                       </span>
                     </div>
                     <div className="space-y-0.5">
@@ -1436,31 +1569,82 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                           </span>
                         </button>
                       )}
-                      {onCheckUpdate && (
-                        <button
-                          type="button"
-                          disabled={checkingUpdate}
-                          onClick={() => {
-                            onCheckUpdate();
-                            setSettingsOpen(false);
-                          }}
-                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60"
-                        >
-                          <span className="flex min-w-0 items-center gap-2">
-                            {checkingUpdate ? (
-                              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-700 dark:text-emerald-300" />
-                            ) : (
-                              <Download className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-300" />
-                            )}
-                            <span className="truncate font-medium text-[var(--text-primary)]">
-                              {checkingUpdate ? 'Đang kiểm tra cập nhật…' : 'Kiểm tra cập nhật'}
+                      {(onCheckUpdate || onOpenUpdateModal) && (() => {
+                        const activeUpdate = updateState?.update ?? null;
+                        const phase = updateState?.phase ?? 'idle';
+                        const isBusyCheck = checkingUpdate || phase === 'checking';
+                        const isDl = phase === 'downloading';
+                        const isReady = phase === 'ready-to-restart';
+                        const isInst = phase === 'installing';
+                        const hasOpenableUpdate =
+                          Boolean(activeUpdate) &&
+                          (phase === 'available' || isDl || isReady || isInst || phase === 'error');
+                        const ver = activeUpdate?.version.replace(/^v/i, '');
+                        const pct = updateState?.progress?.percent;
+
+                        const label = isInst
+                          ? `Đang cài đặt v${ver}…`
+                          : isReady
+                            ? `Sẵn sàng cài PrismReview v${ver}`
+                            : isDl
+                              ? `Đang tải PrismReview v${ver}…`
+                              : hasOpenableUpdate && ver
+                                ? `Có bản mới PrismReview v${ver}`
+                                : isBusyCheck
+                                  ? 'Đang kiểm tra cập nhật…'
+                                  : 'Kiểm tra cập nhật';
+
+                        const badgeText = isInst
+                          ? 'Cài…'
+                          : isReady
+                            ? 'Khởi động lại'
+                            : isDl
+                              ? pct !== null && pct !== undefined
+                                ? `${pct}%`
+                                : 'Tải…'
+                              : hasOpenableUpdate && ver
+                                ? `v${ver}`
+                                : 'Auto';
+
+                        const badgeClass =
+                          isReady || (hasOpenableUpdate && !isDl && !isInst)
+                            ? 'bg-emerald-500/16 font-semibold text-emerald-700 dark:text-emerald-300'
+                            : isDl || isInst
+                              ? 'bg-violet-500/16 font-semibold text-violet-700 dark:text-violet-300 tabular-nums'
+                              : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]';
+
+                        return (
+                          <button
+                            type="button"
+                            disabled={isBusyCheck && !hasOpenableUpdate}
+                            onClick={() => {
+                              if (hasOpenableUpdate && onOpenUpdateModal) {
+                                onOpenUpdateModal();
+                              } else {
+                                onCheckUpdate?.();
+                              }
+                              setSettingsOpen(false);
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60"
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              {isBusyCheck || isDl || isInst ? (
+                                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-700 dark:text-violet-300" />
+                              ) : isReady ? (
+                                <RefreshCw className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-300" />
+                              ) : (
+                                <Download className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-300" />
+                              )}
+                              <span className="truncate font-medium text-[var(--text-primary)]">
+                                {label}
+                              </span>
                             </span>
-                          </span>
-                          <span className="shrink-0 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                            Auto
-                          </span>
-                        </button>
-                      )}
+                            <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] ${badgeClass}`}>
+                              {badgeText}
+                            </span>
+                          </button>
+                        );
+                      })()}
 
                       {onCopyDiagnostics && (
                         <button

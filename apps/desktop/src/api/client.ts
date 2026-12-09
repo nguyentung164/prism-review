@@ -423,9 +423,18 @@ export const apiClient = {
     });
   },
 
-  discoverRepoInstructions(repoPath: string): Promise<DiscoverRepoInstructionsResponse> {
+  discoverRepoInstructions(
+    repoPath: string,
+    extraFilePaths?: string[]
+  ): Promise<DiscoverRepoInstructionsResponse> {
+    const params = new URLSearchParams();
+    params.set('repoPath', repoPath);
+    for (const extra of extraFilePaths ?? []) {
+      const cleaned = extra.trim();
+      if (cleaned) params.append('extraFile', cleaned);
+    }
     return request<DiscoverRepoInstructionsResponse>(
-      `${API_ROUTES.RULES_DISCOVER_REPO}${encodeQuery({ repoPath })}`
+      `${API_ROUTES.RULES_DISCOVER_REPO}?${params.toString()}`
     );
   },
 

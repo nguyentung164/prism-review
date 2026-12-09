@@ -765,15 +765,28 @@ export interface UnitAiReviewResponse {
 }
 
 // ----------------------------------------------------------------------------
-// Auto-Import Repo Guidelines (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor)
+// Auto-Import Repo Guidelines (CLAUDE.md / REVIEW.md / AGENTS.md / .cursor / Lessons)
 // ----------------------------------------------------------------------------
+
+export type RepoInstructionKind =
+  | 'claude'
+  | 'review'
+  | 'agents'
+  | 'cursor-rule'
+  | 'copilot'
+  | 'lessons'
+  | 'custom';
 
 export interface RepoInstructionFile {
   relativePath: string;
-  kind: 'claude' | 'review' | 'agents' | 'cursor-rule' | 'copilot';
+  kind: RepoInstructionKind;
   sizeBytes: number;
   preview: string;
   estimatedRuleCount: number;
+  /** Auto-derived path scope globs from nested directory or frontmatter (e.g. ['program-code/frontend/**']) */
+  scopeGlobs?: string[];
+  /** Human-friendly group label (e.g. 'Chung', 'FE', 'BE', 'Batch', 'Mobile', 'Lessons') */
+  scopeLabel?: string;
 }
 
 export interface DiscoverRepoInstructionsResponse {
@@ -784,8 +797,12 @@ export interface DiscoverRepoInstructionsResponse {
 export interface ImportRepoRulesRequest {
   repoPath: string;
   filePaths?: string[];
+  /** Optional additional repo-relative markdown paths manually added by the user */
+  extraFilePaths?: string[];
   provider?: 'heuristic' | 'claude-cli' | 'codex-cli';
   save?: boolean;
+  /** Max rules extracted per file (default 12, capped at 25) */
+  maxRulesPerFile?: number;
 }
 
 export interface ImportRepoRulesResponse {

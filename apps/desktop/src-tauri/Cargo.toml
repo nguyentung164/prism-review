@@ -1,6 +1,6 @@
 [package]
 name = "prism-review"
-version = "0.1.4"
+version = "0.1.5"
 description = "PrismReview — Zero-Miss AI Code Review Workbench (macOS, Windows & Linux)"
 authors = ["PrismReview"]
 edition = "2021"

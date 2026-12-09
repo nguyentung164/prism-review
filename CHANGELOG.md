@@ -3,6 +3,20 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-09
+
+In-App Auto-Update v2, Topbar Version & Update Pill, and Monorepo Auto-Rules & Path-Scoped Guidelines release.
+
+### Auto-Update v2 & Topbar UX
+- **In-App Auto-Update v2 (`AppUpdateModal`, `updater.ts`)**: Silent background update check 5s after startup and every 6 hours, persistent Topbar update pill (`Cập nhật vX.Y.Z` → `Đang tải 68%` → `Khởi động lại · vX.Y.Z`), borderless Release Notes modal with live download progress (`%` + `MB/MB`), minisign signature badge, background hide-while-downloading, and per-version Skip persistence.
+- **Topbar Version Chip (`TitleBar.tsx`)**: Displays dynamic current version badge (`v0.1.5`) directly beside the PrismReview brand mark on Obsidian Dark & Apple Porcelain Light with 1-click update check trigger.
+
+### Monorepo Auto-Rules & Path-Scoped Guidelines
+- **Recursive Monorepo Rule Discovery (`repo-guidelines.ts`)**: Automatically scans nested `**/AGENTS.md`, `**/CLAUDE.md`, `**/REVIEW.md`, `.cursor/rules/*`, and `docs/*lessons*.md` / guidelines up to depth 4, auto-deriving folder-scoped `globs` (e.g. `program-code/frontend/**`, `program-code/backend/**`, `program-code/batch/**`, `program-code/mobile-app/**`) and friendly scope tags (`Chung`, `FE`, `BE`, `Batch`, `Mobile`, `Lessons`).
+- **Lesson-Aware & Normative Table Extraction**: Parses `Phòng ngừa:` / `Prevention:` takeaways from project lessons logs and `Không được làm` / `Được làm` Markdown architecture tables while preserving prompt-injection defenses.
+- **Path-Aware AI Review Guidelines (`batch-reviewer.ts`, `pipeline.ts`)**: Scopes injected guidelines and unit AI cache keys per batch file path so Frontend reviews only load root + shared + Frontend + Lessons guidelines without cross-module noise from Backend/Batch/Mobile.
+- **Rule Studio Monorepo UI (`RuleStudioModal.tsx`)**: Added per-file selection checkboxes, custom repo-relative `.md` file adder, scope filter chips on both preview and active rules tabs, and scope/glob badges.
+
 ## [0.1.4] - 2026-12-08
 
 Cross-platform Windows/Linux compiler performance and CI reliability release.

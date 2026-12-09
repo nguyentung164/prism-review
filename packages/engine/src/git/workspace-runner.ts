@@ -47,7 +47,9 @@ function stripAnsi(input: string): string {
 }
 
 function isContainedPath(candidate: string, root: string): boolean {
-  const rel = path.relative(root, candidate);
+  const normRoot = process.platform === 'win32' ? root.toLowerCase() : root;
+  const normCandidate = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  const rel = path.relative(normRoot, normCandidate);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 

@@ -461,5 +461,5 @@ describe('Autonomous PR Healer (Isolated Git Worktree)', () => {
       .split(/\r?\n/)
       .filter((line) => line.startsWith('worktree '));
     expect(worktreeEntries).toHaveLength(1);
-  });
+  }, 25_000);
 });

@@ -128,10 +128,22 @@ function getRegistryPath(): string {
   return path.join(getWorkspacesRootDir(), 'registry.json');
 }
 
+function stripWindowsVerbatimPrefix(p: string): string {
+  return process.platform === 'win32' ? p.replace(/^\\\\\?\\([A-Za-z]:\\)/, '$1') : p;
+}
+
+function realpathNativeSync(target: string): string {
+  const fn =
+    typeof fsSync.realpathSync.native === 'function'
+      ? fsSync.realpathSync.native
+      : fsSync.realpathSync;
+  return stripWindowsVerbatimPrefix(fn(target));
+}
+
 function canonicalizePathBestEffort(rawPath: string): string {
-  const abs = path.resolve(rawPath);
+  const abs = stripWindowsVerbatimPrefix(path.resolve(rawPath));
   try {
-    return fsSync.realpathSync(abs);
+    return realpathNativeSync(abs);
   } catch {
     const tail: string[] = [];
     let cursor = abs;
@@ -139,7 +151,7 @@ function canonicalizePathBestEffort(rawPath: string): string {
       tail.unshift(path.basename(cursor));
       cursor = path.dirname(cursor);
       try {
-        const ancestorReal = fsSync.realpathSync(cursor);
+        const ancestorReal = realpathNativeSync(cursor);
         return path.join(ancestorReal, ...tail);
       } catch {
         // continue walking up
@@ -1071,7 +1083,7 @@ export async function prepareIsolatedPrWorkspace(
     gitOwnerDir = mirrorRecord.mirrorPath;
   } else {
     kind = 'local-pr';
-    const resolvedLocal = await fs.realpath(rawSourceLocal!);
+    const resolvedLocal = stripWindowsVerbatimPrefix(await fs.realpath(rawSourceLocal!));
     const checkGit = await execCmd('git', ['-C', resolvedLocal, 'rev-parse', '--is-inside-work-tree']);
     if (!checkGit.ok || checkGit.stdout.trim() !== 'true') {
       throw new Error(`Thư mục "${rawSourceLocal}" không phải là một Git repository hợp lệ.`);
@@ -1244,7 +1256,7 @@ export async function prepareIsolatedPrWorkspace(
       }
     }
 
-    const realWorkspacePath = await fs.realpath(workspacePath);
+    const realWorkspacePath = stripWindowsVerbatimPrefix(await fs.realpath(workspacePath));
     const now = new Date().toISOString();
     const reg = await readRegistry();
     const existingIdx = reg.workspaces.findIndex((w) => w.id === workspaceId);
@@ -1316,7 +1328,7 @@ export async function findIsolatedWorkspaceByPath(
   const reg = await readRegistry();
   let resolved: string;
   try {
-    resolved = await fs.realpath(repoPath);
+    resolved = stripWindowsVerbatimPrefix(await fs.realpath(repoPath));
   } catch {
     resolved = path.resolve(repoPath);
   }

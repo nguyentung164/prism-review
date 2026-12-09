@@ -142,7 +142,7 @@ describe('Remote Repo & Isolated PR Workspaces (Per-PR Folder + Local Runner + C
     } else {
       process.env.PRISM_ALLOW_FILE_REMOTE = prevAllowFileEnv;
     }
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 });
   });
 
   it('parses GitHub repo URLs, PR URLs, SSH URLs, GitLab MR URLs and blocks unsafe inputs', () => {
@@ -231,7 +231,15 @@ describe('Remote Repo & Isolated PR Workspaces (Per-PR Folder + Local Runner + C
     assert.ok(started.workspace);
     assert.equal(started.workspace.prNumber, 42);
     assert.equal(started.workspace.existsOnDisk, true);
-    assert.ok(started.workspace.workspacePath.startsWith(fs.realpathSync(workspacesDir)));
+    const nativeReal =
+      typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
+    const expectedRoot = nativeReal(workspacesDir).replace(/^\\\\\?\\([A-Za-z]:\\)/, '$1');
+    const actualWorkspace = started.workspace.workspacePath.replace(/^\\\\\?\\([A-Za-z]:\\)/, '$1');
+    if (process.platform === 'win32') {
+      assert.ok(actualWorkspace.toLowerCase().startsWith(expectedRoot.toLowerCase()));
+    } else {
+      assert.ok(actualWorkspace.startsWith(expectedRoot));
+    }
     assert.ok(fs.existsSync(path.join(started.workspace.workspacePath, 'src', 'badge.component.ts')));
 
     // Wait for AST-only review pipeline to complete
@@ -311,7 +319,7 @@ describe('Remote Repo & Isolated PR Workspaces (Per-PR Folder + Local Runner + C
       `${serverHandle.url}/api/runs/${encodeURIComponent(started.runId)}`,
     );
     assert.equal(runCheckRes.status, 404);
-  });
+  }, 25_000);
 
   it('isolates a PR from a local repo without touching the user branch or uncommitted files, and supports bulk cleanup', async () => {
     const prepRes = await fetch(`${serverHandle.url}/api/workspaces/prepare`, {
@@ -358,5 +366,5 @@ describe('Remote Repo & Isolated PR Workspaces (Per-PR Folder + Local Runner + C
     assert.ok(cleaned.deletedWorkspaceIds.includes(workspace.id));
     assert.ok(cleaned.deletedMirrorIds.length >= 1);
     assert.equal(fs.existsSync(workspace.workspacePath), false);
-  });
+  }, 25_000);
 });

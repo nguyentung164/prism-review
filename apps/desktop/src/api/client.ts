@@ -22,6 +22,7 @@ import {
   type BatchFindingUpdateItem,
   type BatchFindingUpdateResponse,
   type CaptureAuthProfileRequest,
+  type CleanupWorkspacesResponse,
   type CompanionPairingOffer,
   type CompanionPermissionMode,
   type CompanionRealtimeEvent,
@@ -32,6 +33,7 @@ import {
   type CreateManualFindingResponse,
   type CrossExamReport,
   type CrossExamRequest,
+  type DeleteIsolatedWorkspaceResponse,
   type DeleteManualFindingResponse,
   type DetectedDevServer,
   type DiscoverRepoInstructionsResponse,
@@ -54,7 +56,9 @@ import {
   type ImportRepoRulesRequest,
   type ImportRepoRulesResponse,
   type InboxResponse,
+  type IsolatedPrWorkspace,
   type LaunchTarget,
+  type ListIsolatedWorkspacesResponse,
   type McpClientId,
   type McpConfigResponse,
   type McpInstallResponse,
@@ -63,11 +67,14 @@ import {
   type OpenInEditorResponse,
   type PrHealerRequest,
   type PrHealerSession,
+  type PrepareIsolatedWorkspaceRequest,
+  type PrepareIsolatedWorkspaceResponse,
   type PrRuntimeVerificationRun,
   type PrSummary,
   type PrTestPlan,
   type PrWalkthroughBundle,
   type RegressionMemoryEntry,
+  type RemoteRepoInspectResponse,
   type RepoDNA,
   type ReviewProvider,
   type ReviewRule,
@@ -75,6 +82,7 @@ import {
   type ReviewRunSummary,
   type RulePrecisionStats,
   type RunPrVerificationRequest,
+  type RunWorkspaceCommandRequest,
   type ScanProgressEvent,
   type SelfHealingReport,
   type StartReviewRequest,
@@ -91,7 +99,8 @@ import {
   type VisualRegressionReport,
   type VisualRegressionRequest,
   type WorkingTreeStatus,
-  type WorkingTreeWatchEvent
+  type WorkingTreeWatchEvent,
+  type WorkspaceProcessInfo
 } from '@prism/shared';
 
 // Lightweight client-side prefetch & dedupe caches for instant modal opens
@@ -490,11 +499,16 @@ export const apiClient = {
     return request<ReviewRun[]>(`${API_ROUTES.RUNS_LIST}${encodeQuery({ repoPath })}`);
   },
 
-  startReview(payload: StartReviewRequest): Promise<{ runId: string }> {
-    return request<{ runId: string }>(API_ROUTES.RUNS_START, {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    });
+  startReview(
+    payload: StartReviewRequest
+  ): Promise<{ runId: string; repoPath?: string; workspace?: IsolatedPrWorkspace }> {
+    return request<{ runId: string; repoPath?: string; workspace?: IsolatedPrWorkspace }>(
+      API_ROUTES.RUNS_START,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
   },
 
   startDemoReview(options?: {
@@ -1122,6 +1136,103 @@ export const apiClient = {
     return subscribeWorkingTreeWatch(repoPath, onEvent, onError);
   },
 
+  inspectRemoteRepo(url: string): Promise<RemoteRepoInspectResponse> {
+    return request<RemoteRepoInspectResponse>(API_ROUTES.WORKSPACES_REMOTE_INSPECT, {
+      method: 'POST',
+      body: JSON.stringify({ url })
+    });
+  },
+
+  listIsolatedWorkspaces(includeSize = true): Promise<ListIsolatedWorkspacesResponse> {
+    return request<ListIsolatedWorkspacesResponse>(
+      `${API_ROUTES.WORKSPACES_LIST}${encodeQuery({ includeSize: includeSize ? '1' : '0' })}`
+    );
+  },
+
+  getIsolatedWorkspace(workspaceId: string): Promise<IsolatedPrWorkspace> {
+    return request<IsolatedPrWorkspace>(
+      `${API_ROUTES.WORKSPACES_LIST}/${encodeURIComponent(workspaceId)}`
+    );
+  },
+
+  prepareIsolatedWorkspace(
+    payload: PrepareIsolatedWorkspaceRequest
+  ): Promise<PrepareIsolatedWorkspaceResponse> {
+    return request<PrepareIsolatedWorkspaceResponse>(API_ROUTES.WORKSPACES_PREPARE, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
+  deleteIsolatedWorkspace(
+    workspaceId: string,
+    deleteRuns = false
+  ): Promise<DeleteIsolatedWorkspaceResponse> {
+    return request<DeleteIsolatedWorkspaceResponse>(
+      `${API_ROUTES.WORKSPACES_LIST}/${encodeURIComponent(workspaceId)}${encodeQuery({
+        deleteRuns: deleteRuns ? '1' : undefined
+      })}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  deleteWorkspaceMirror(mirrorId: string): Promise<CleanupWorkspacesResponse> {
+    return request<CleanupWorkspacesResponse>(
+      `${API_ROUTES.WORKSPACES_MIRRORS}/${encodeURIComponent(mirrorId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  cleanupIsolatedWorkspaces(includeMirrors = false): Promise<CleanupWorkspacesResponse> {
+    return request<CleanupWorkspacesResponse>(API_ROUTES.WORKSPACES_CLEANUP, {
+      method: 'POST',
+      body: JSON.stringify({ includeMirrors })
+    });
+  },
+
+  runWorkspaceCommand(
+    workspaceId: string,
+    payload: RunWorkspaceCommandRequest
+  ): Promise<WorkspaceProcessInfo> {
+    return request<WorkspaceProcessInfo>(
+      `${API_ROUTES.WORKSPACES_LIST}/${encodeURIComponent(workspaceId)}/run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
+  },
+
+  listWorkspaceProcesses(workspaceId: string): Promise<{ processes: WorkspaceProcessInfo[] }> {
+    return request<{ processes: WorkspaceProcessInfo[] }>(
+      `${API_ROUTES.WORKSPACES_LIST}/${encodeURIComponent(workspaceId)}/processes`
+    );
+  },
+
+  stopWorkspaceProcess(
+    workspaceId: string,
+    processId: string
+  ): Promise<WorkspaceProcessInfo> {
+    return request<WorkspaceProcessInfo>(
+      `${API_ROUTES.WORKSPACES_LIST}/${encodeURIComponent(workspaceId)}/processes/${encodeURIComponent(processId)}/stop`,
+      { method: 'POST' }
+    );
+  },
+
+  openWorkspaceFolder(workspaceId: string): Promise<{ ok: boolean; error?: string }> {
+    return request<{ ok: boolean; error?: string }>(
+      `${API_ROUTES.WORKSPACES_LIST}/${encodeURIComponent(workspaceId)}/open-folder`,
+      { method: 'POST' }
+    );
+  },
+
+  subscribeWorkspaceStream(
+    workspaceId: string,
+    handlers: WorkspaceStreamHandlers
+  ): () => void {
+    return subscribeWorkspaceStream(workspaceId, handlers);
+  },
+
   subscribeCompanionEvents(onEvent: (event: CompanionRealtimeEvent) => void): () => void {
     return subscribeCompanionEvents(onEvent);
   },
@@ -1690,6 +1801,123 @@ export async function takeTauriLaunchArgs(): Promise<LaunchTarget | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Detect whether a user-entered input string is a remote Git/GitHub repo or PR URL (or `owner/repo` shorthand)
+ * instead of a local filesystem path.
+ */
+export function looksLikeRemoteRepoUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/^(?:https?|ssh):\/\//i.test(trimmed)) return true;
+  if (/^git@[^:\s]+:[^\s]+$/i.test(trimmed)) return true;
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../') ||
+    trimmed.startsWith('~') ||
+    trimmed.startsWith('\\') ||
+    /^[A-Za-z]:[\\/]/.test(trimmed)
+  ) {
+    return false;
+  }
+  return /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(?:#\d+)?$/.test(trimmed);
+}
+
+export interface WorkspaceStreamHandlers {
+  onSnapshot?: (processes: WorkspaceProcessInfo[]) => void;
+  onProcessUpdate?: (process: WorkspaceProcessInfo) => void;
+  onProcessLog?: (payload: {
+    workspaceId: string;
+    processId: string;
+    line: string;
+    detectedUrls: string[];
+  }) => void;
+  onError?: () => void;
+}
+
+export function subscribeWorkspaceStream(
+  workspaceId: string,
+  handlers: WorkspaceStreamHandlers
+): () => void {
+  const baseUrl = `${ENGINE_URL}${API_ROUTES.WORKSPACES_LIST}/${encodeURIComponent(workspaceId)}/stream`;
+  let closed = false;
+  let es: EventSource | null = null;
+
+  const openStream = async () => {
+    try {
+      await assertTauriEngineTrusted();
+    } catch {
+      handlers.onError?.();
+      return;
+    }
+    const token = await getEngineAuthToken();
+    if (closed) return;
+    const authedUrl = token ? `${baseUrl}?token=${encodeURIComponent(token)}` : baseUrl;
+    try {
+      es = new EventSource(authedUrl);
+      es.addEventListener('snapshot', (ev) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse((ev as MessageEvent<string>).data) as {
+            processes?: WorkspaceProcessInfo[];
+          };
+          if (Array.isArray(parsed.processes)) {
+            handlers.onSnapshot?.(parsed.processes);
+          }
+        } catch {
+          // ignore
+        }
+      });
+      es.addEventListener('process-update', (ev) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse((ev as MessageEvent<string>).data) as {
+            process?: WorkspaceProcessInfo;
+          };
+          if (parsed.process) {
+            handlers.onProcessUpdate?.(parsed.process);
+          }
+        } catch {
+          // ignore
+        }
+      });
+      es.addEventListener('process-log', (ev) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse((ev as MessageEvent<string>).data) as {
+            workspaceId: string;
+            processId: string;
+            line: string;
+            detectedUrls: string[];
+          };
+          if (parsed && typeof parsed.processId === 'string') {
+            handlers.onProcessLog?.(parsed);
+          }
+        } catch {
+          // ignore
+        }
+      });
+      es.onerror = () => {
+        if (!closed) {
+          handlers.onError?.();
+        }
+      };
+    } catch {
+      handlers.onError?.();
+    }
+  };
+
+  void openStream();
+
+  return () => {
+    closed = true;
+    if (es) {
+      es.close();
+      es = null;
+    }
+  };
 }
 
 /**

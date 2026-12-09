@@ -664,6 +664,73 @@ export async function fetchPrDiff(
     ]);
 
     if (!diffRes.ok) {
+      // Fallback for isolated PR worktrees (e.g. non-GitHub remotes or offline PR ref refs/prism/pr-<N>)
+      const prRef = `refs/prism/pr-${opts.prNumber}`;
+      const prRefCheck = await safeExec('git', ['rev-parse', '--verify', `${prRef}^{commit}`], {
+        cwd: repoPath,
+      });
+      if (prRefCheck.ok && prRefCheck.stdout.trim()) {
+        const prHeadSha = prRefCheck.stdout.trim();
+        const candidateBases = [
+          opts.baseRef,
+          opts.baseRef ? `origin/${opts.baseRef}` : undefined,
+          'origin/main',
+          'main',
+          'origin/master',
+          'master',
+          `${prRef}~1`,
+        ].filter((b): b is string => Boolean(b));
+
+        let resolvedBase: string | undefined;
+        for (const cand of candidateBases) {
+          const bCheck = await safeExec('git', ['rev-parse', '--verify', `${cand}^{commit}`], {
+            cwd: repoPath,
+          });
+          if (bCheck.ok) {
+            resolvedBase = cand;
+            break;
+          }
+        }
+        const localFallbackDiff = resolvedBase
+          ? await safeExec(
+              'git',
+              [
+                '-c',
+                'core.quotepath=false',
+                '-c',
+                'diff.mnemonicPrefix=false',
+                'diff',
+                '--no-color',
+                '--no-ext-diff',
+                `${resolvedBase}...${prRef}`,
+                '--',
+              ],
+              { cwd: repoPath, timeoutMs: 30_000, maxBuffer: DIFF_MAX_BUFFER },
+            )
+          : { ok: false, stdout: '', stderr: '' };
+
+        if (localFallbackDiff.ok) {
+          const cleanRawDiff = stripExcludedDiffSections(localFallbackDiff.stdout);
+          const stats = countDiffStatsFromRaw(cleanRawDiff);
+          const meta = await getCommitMeta(repoPath, prRef);
+          const pr: PrSummary = {
+            id: `pr-${opts.prNumber}`,
+            source: 'github-pr',
+            number: opts.prNumber,
+            title: meta.title || `PR #${opts.prNumber}`,
+            author: meta.author || 'unknown',
+            baseRef: opts.baseRef ?? resolvedBase?.replace(/^origin\//, '') ?? 'main',
+            headRef: opts.headRef ?? `pr-${opts.prNumber}`,
+            state: 'OPEN',
+            additions: stats.additions,
+            deletions: stats.deletions,
+            changedFiles: stats.changedFiles,
+            updatedAt: meta.updatedAt || new Date().toISOString(),
+          };
+          return { pr, rawDiff: cleanRawDiff, headCommitSha: prHeadSha };
+        }
+      }
+
       throw new Error(
         `Failed to fetch diff for PR #${opts.prNumber}: ${diffRes.stderr.trim() || 'gh pr diff failed'}`,
       );
@@ -788,6 +855,17 @@ export async function fetchPrDiff(
     }
   }
 
+  // Resolve remote-tracking refs cleanly when a bare branch name doesn't exist locally (e.g. isolated worktrees)
+  const resolveDiffRef = async (ref: string): Promise<string> => {
+    const direct = await safeExec('git', ['rev-parse', '--verify', `${ref}^{commit}`], { cwd: repoPath });
+    if (direct.ok) return ref;
+    const remote = await safeExec('git', ['rev-parse', '--verify', `origin/${ref}^{commit}`], { cwd: repoPath });
+    if (remote.ok) return `origin/${ref}`;
+    return ref;
+  };
+  const resolvedBaseRef = useCommitRange ? baseRef : await resolveDiffRef(baseRef);
+  const resolvedHeadRef = await resolveDiffRef(headRef);
+
   // Try three-dot merge-base diff first for branches, fall back to two-dot diff (always with `--no-color`,
   // `--no-ext-diff`, `-c diff.mnemonicPrefix=false`, `-c core.quotepath=false`, and `--`)
   const commonDiffPrefix = [
@@ -800,19 +878,19 @@ export async function fetchPrDiff(
     '--no-ext-diff',
   ];
   let diffRes = useCommitRange
-    ? await safeExec('git', [...commonDiffPrefix, `${baseRef}..${headRef}`, '--'], {
+    ? await safeExec('git', [...commonDiffPrefix, `${resolvedBaseRef}..${resolvedHeadRef}`, '--'], {
         cwd: repoPath,
         timeoutMs: 30_000,
         maxBuffer: DIFF_MAX_BUFFER,
       })
-    : await safeExec('git', [...commonDiffPrefix, `${baseRef}...${headRef}`, '--'], {
+    : await safeExec('git', [...commonDiffPrefix, `${resolvedBaseRef}...${resolvedHeadRef}`, '--'], {
         cwd: repoPath,
         timeoutMs: 30_000,
         maxBuffer: DIFF_MAX_BUFFER,
       });
 
   if (!diffRes.ok) {
-    diffRes = await safeExec('git', [...commonDiffPrefix, baseRef, headRef, '--'], {
+    diffRes = await safeExec('git', [...commonDiffPrefix, resolvedBaseRef, resolvedHeadRef, '--'], {
       cwd: repoPath,
       timeoutMs: 30_000,
       maxBuffer: DIFF_MAX_BUFFER,
@@ -827,7 +905,7 @@ export async function fetchPrDiff(
 
   const rawDiff = stripExcludedDiffSections(diffRes.stdout);
   const stats = countDiffStatsFromRaw(rawDiff);
-  const meta = await getCommitMeta(repoPath, headRef);
+  const meta = await getCommitMeta(repoPath, resolvedHeadRef);
   const isLocalBranch = !useCommitRange && headRef !== 'HEAD' && branches.includes(headRef);
 
   const pr: PrSummary = {

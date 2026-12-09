@@ -982,7 +982,9 @@ export class ReviewPipelineManager extends EventEmitter {
     }
   }
 
-  public async startReview(req: StartReviewRequest): Promise<{ runId: string }> {
+  public async startReview(
+    req: StartReviewRequest & { isolatedWorkspace?: ReviewRun['isolatedWorkspace'] }
+  ): Promise<{ runId: string }> {
     const resolvedRepoPath = path.resolve(expandHomeDir(req.repoPath));
     let runId: string;
     let resumeCheckpoints: BatchCheckpoint[] = [];
@@ -1093,7 +1095,7 @@ export class ReviewPipelineManager extends EventEmitter {
       initialRun = {
         id: runId,
         repoPath: resolvedRepoPath,
-        repoName: path.basename(resolvedRepoPath),
+        repoName: req.isolatedWorkspace?.repoName || path.basename(resolvedRepoPath),
         pr: placeholderPr,
         provider: req.provider ?? 'ast-only',
         claudeModel: req.claudeModel,
@@ -1106,7 +1108,8 @@ export class ReviewPipelineManager extends EventEmitter {
         findings: [],
         consistencyMetrics: [],
         duplicates: [],
-        checkpoints: []
+        checkpoints: [],
+        ...(req.isolatedWorkspace ? { isolatedWorkspace: req.isolatedWorkspace } : {})
       };
     }
 
@@ -1263,7 +1266,9 @@ export class ReviewPipelineManager extends EventEmitter {
       checkCancelled();
 
       run.pr = pr;
-      if (repoName) {
+      if (run.isolatedWorkspace?.repoName) {
+        run.repoName = run.isolatedWorkspace.repoName;
+      } else if (repoName) {
         run.repoName = repoName;
       }
 

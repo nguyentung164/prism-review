@@ -179,7 +179,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
     !isError &&
     !isCompleted &&
     (progress?.stage === 'running-ai-batches' || progress?.stage === 'verifying');
-  const isResumeFlow = Boolean(pendingMeta?.isResume || resumeSubmitted || resuming);
+  const isResumeFlow = Boolean(pendingMeta?.isResume || resumeSubmitted);
   const inferredStepIdx = inferStepIndex(progress?.stage, activeOverlayRun);
   const currentIdx =
     isResumeFlow && !isError && !isCompleted ? Math.max(3, inferredStepIdx) : inferredStepIdx;

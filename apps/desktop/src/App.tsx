@@ -189,6 +189,11 @@ const appUpdateModalLazy = createPrefetchableLazy(() =>
     default: m.AppUpdateModal
   }))
 );
+const isolatedWorkspaceModalLazy = createPrefetchableLazy(() =>
+  import('./components/IsolatedWorkspaceModal').then((m) => ({
+    default: m.IsolatedWorkspaceModal
+  }))
+);
 
 const RuleStudioModal = ruleStudioLazy.Component;
 const ExportActionModal = exportActionLazy.Component;
@@ -206,6 +211,7 @@ const TeamMemoryModal = teamMemoryLazy.Component;
 const PrWalkthroughModal = prWalkthroughLazy.Component;
 const CompanionPairingModal = companionPairingLazy.Component;
 const AppUpdateModal = appUpdateModalLazy.Component;
+const IsolatedWorkspaceModal = isolatedWorkspaceModalLazy.Component;
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
 const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
@@ -572,6 +578,12 @@ export const App: React.FC = () => {
     runId: string;
     unitId: string;
   } | null>(null);
+
+  // Isolated PR Workspace Sandbox & Local Runner state
+  const [workspaceSandboxId, setWorkspaceSandboxId] = useState<string | null>(null);
+  const [isolatingActiveRun, setIsolatingActiveRun] = useState(false);
+  const [activeWorkspaceLiveUrl, setActiveWorkspaceLiveUrl] = useState<string | null>(null);
+  const [verificationInitialLiveUrl, setVerificationInitialLiveUrl] = useState<string | null>(null);
 
   const streamUnsubRef = useRef<(() => void) | null>(null);
   const restoredRunRef = useRef(false);
@@ -1360,8 +1372,10 @@ export const App: React.FC = () => {
       } catch {
         // ignore
       }
-      if (updatedRun.repoPath) {
+      if (updatedRun.repoPath && !updatedRun.isolatedWorkspace) {
         syncRepoPath(updatedRun.repoPath);
+      } else if (updatedRun.isolatedWorkspace?.sourceRepoPath) {
+        syncRepoPath(updatedRun.isolatedWorkspace.sourceRepoPath);
       }
 
       if (updatedRun.status === 'completed') {
@@ -1546,8 +1560,10 @@ export const App: React.FC = () => {
         } catch {
           // ignore
         }
-        if (initial.repoPath) {
+        if (initial.repoPath && !initial.isolatedWorkspace) {
           syncRepoPath(initial.repoPath);
+        } else if (initial.isolatedWorkspace?.sourceRepoPath) {
+          syncRepoPath(initial.isolatedWorkspace.sourceRepoPath);
         }
         if (initial.status !== 'running') {
           setScanProgress(null);
@@ -2191,6 +2207,9 @@ export const App: React.FC = () => {
   const handleStartPrReview = useCallback(
     async (opts: {
       repoPath: string;
+      remoteUrl?: string;
+      isolateWorkspace?: boolean;
+      workspaceId?: string;
       prNumber?: number;
       baseRef?: string;
       headRef?: string;
@@ -2202,20 +2221,28 @@ export const App: React.FC = () => {
       streamUnsubRef.current?.();
       streamUnsubRef.current = null;
       const trimmedRepo = opts.repoPath.trim();
+      const trimmedRemote = opts.remoteUrl?.trim() || undefined;
+      const isIsolatedRequest = Boolean(
+        trimmedRemote || opts.workspaceId || (opts.isolateWorkspace && !opts.workingTreeMode)
+      );
       setStartingRun(true);
       setDismissedRunningOverlay(false);
       setViewPartialPaused(false);
       setLiveWatchActive(
-        Boolean(opts.workingTreeMode || (!opts.prNumber && opts.baseRef && opts.headRef))
+        Boolean(opts.workingTreeMode || (!opts.prNumber && !isIsolatedRequest && opts.baseRef && opts.headRef))
       );
       setLiveWatchResolvedDelta(0);
       setRepoUpdateNotice(null);
       liveWatchBaselineFindingsRef.current = null;
-      if (trimmedRepo) {
+      if (trimmedRepo && !isIsolatedRequest) {
         syncRepoPath(trimmedRepo);
         setRecentRepos((prev) => saveRecentRepo(trimmedRepo, prev));
       }
-      const pendingRepoName = trimmedRepo ? extractRepoBasename(trimmedRepo) : 'Repository';
+      const pendingRepoName = trimmedRemote
+        ? extractRepoBasename(trimmedRemote.replace(/\.git$/i, ''))
+        : trimmedRepo
+          ? extractRepoBasename(trimmedRepo)
+          : 'Repository';
       const pendingTargetLabel = opts.prNumber
         ? `PR #${opts.prNumber}`
         : opts.workingTreeMode
@@ -2229,7 +2256,7 @@ export const App: React.FC = () => {
             : 'Pull Request';
       setPendingScanMeta({
         repoName: pendingRepoName,
-        targetLabel: pendingTargetLabel,
+        targetLabel: isIsolatedRequest ? `${pendingTargetLabel} · Cô lập` : pendingTargetLabel,
         provider: opts.provider
       });
       setScanProgress({
@@ -2238,14 +2265,19 @@ export const App: React.FC = () => {
         percent: 6,
         message:
           opts.progressMessage ??
-          (opts.workingTreeMode
-            ? 'Đang quét thay đổi Working Tree chưa commit...'
-            : 'Đang kéo diff và khởi chạy pipeline phân tích...'),
+          (isIsolatedRequest
+            ? 'Đang tạo thư mục PR cô lập & kéo diff phân tích...'
+            : opts.workingTreeMode
+              ? 'Đang quét thay đổi Working Tree chưa commit...'
+              : 'Đang kéo diff và khởi chạy pipeline phân tích...'),
         timestamp: new Date().toISOString()
       });
       try {
-        const { runId } = await apiClient.startReview({
+        const res = await apiClient.startReview({
           repoPath: trimmedRepo,
+          ...(trimmedRemote ? { remoteUrl: trimmedRemote } : {}),
+          ...(opts.isolateWorkspace ? { isolateWorkspace: true } : {}),
+          ...(opts.workspaceId ? { workspaceId: opts.workspaceId } : {}),
           prNumber: opts.prNumber,
           baseRef: opts.baseRef,
           headRef: opts.headRef,
@@ -2254,11 +2286,11 @@ export const App: React.FC = () => {
           smartScope: true
         });
         if (startSeq !== runSessionSeqRef.current) {
-          void apiClient.cancelRun(runId).catch(() => {});
+          void apiClient.cancelRun(res.runId).catch(() => {});
           return;
         }
         setActiveTab('all');
-        await attachToRun(runId);
+        await attachToRun(res.runId);
       } catch (err) {
         if (startSeq !== runSessionSeqRef.current) return;
         setScanProgress(null);
@@ -2304,16 +2336,165 @@ export const App: React.FC = () => {
         });
         return;
       }
+      if (item.repoFullName) {
+        await handleStartPrReview({
+          repoPath: '',
+          remoteUrl: `https://github.com/${item.repoFullName}.git`,
+          isolateWorkspace: true,
+          prNumber: item.number,
+          baseRef: item.baseRef || undefined,
+          headRef: item.headRef || undefined,
+          provider,
+          progressMessage: `Đang tạo thư mục cô lập cho PR #${item.number} (${item.repoFullName})...`
+        });
+        return;
+      }
       if (item.url) {
         void openExternalUrl(item.url);
       }
-      notify(
-        'info',
-        `Chưa có thư mục local cho ${item.repoFullName}`,
-        'Hãy nạp thư mục Git repo trên máy trước để review trực tiếp trong Cockpit.'
-      );
     },
-    [handleStartPrReview, notify, provider]
+    [handleStartPrReview, provider]
+  );
+
+  // Track live local dev server URL for the active run's isolated PR workspace (shown on TitleBar pill)
+  useEffect(() => {
+    const wsId = activeRun?.isolatedWorkspace?.id;
+    if (!wsId || !engineConnected) {
+      setActiveWorkspaceLiveUrl(null);
+      return;
+    }
+    const unsub = apiClient.subscribeWorkspaceStream(wsId, {
+      onSnapshot: (procs) => {
+        const live = procs.filter((p) => p.status === 'running').flatMap((p) => p.detectedUrls)[0] ?? null;
+        setActiveWorkspaceLiveUrl(live);
+      },
+      onProcessUpdate: (proc) => {
+        if (proc.status === 'running' && proc.detectedUrls[0]) {
+          setActiveWorkspaceLiveUrl(proc.detectedUrls[0]);
+        } else {
+          void apiClient
+            .listWorkspaceProcesses(wsId)
+            .then(({ processes }) => {
+              const live =
+                processes.filter((p) => p.status === 'running').flatMap((p) => p.detectedUrls)[0] ?? null;
+              setActiveWorkspaceLiveUrl(live);
+            })
+            .catch(() => {});
+        }
+      },
+      onProcessLog: ({ detectedUrls }) => {
+        if (detectedUrls[0]) {
+          setActiveWorkspaceLiveUrl(detectedUrls[0]);
+        }
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, [activeRun?.isolatedWorkspace?.id, engineConnected]);
+
+  const handleOpenActiveRunIsolatedWorkspace = useCallback(async () => {
+    if (!activeRun) return;
+    if (activeRun.isolatedWorkspace?.id) {
+      setWorkspaceSandboxId(activeRun.isolatedWorkspace.id);
+      return;
+    }
+    if (activeRun.pr.source === 'working-tree' || isolatingActiveRun) return;
+    setIsolatingActiveRun(true);
+    try {
+      const prepared = await apiClient.prepareIsolatedWorkspace({
+        sourceRepoPath: activeRun.repoPath,
+        prNumber: activeRun.pr.number,
+        prTitle: activeRun.pr.title,
+        baseRef: activeRun.pr.baseRef,
+        headRef: activeRun.pr.headRef,
+        linkRunId: activeRun.id
+      });
+      const ws = prepared.workspace;
+      setActiveRun((prev) =>
+        prev && prev.id === activeRun.id
+          ? {
+              ...prev,
+              isolatedWorkspace: {
+                id: ws.id,
+                workspacePath: ws.workspacePath,
+                kind: ws.kind,
+                repoName: ws.repoName,
+                ...(ws.remoteUrl ? { remoteUrl: ws.remoteUrl } : {}),
+                ...(ws.sourceRepoPath ? { sourceRepoPath: ws.sourceRepoPath } : {}),
+                ...(typeof ws.prNumber === 'number' ? { prNumber: ws.prNumber } : {}),
+                baseRef: ws.baseRef,
+                headRef: ws.headRef
+              }
+            }
+          : prev
+      );
+      setWorkspaceSandboxId(ws.id);
+      notify(
+        'success',
+        `Đã tạo thư mục cô lập cho ${ws.prNumber ? `PR #${ws.prNumber}` : ws.headRef}`,
+        ws.workspacePath
+      );
+    } catch (err) {
+      notify(
+        'error',
+        'Không thể tạo thư mục PR cô lập',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setIsolatingActiveRun(false);
+    }
+  }, [activeRun, isolatingActiveRun, notify]);
+
+  const handleIsolatedWorkspaceDeleted = useCallback(
+    (deletedWorkspaceId: string, deletedRunIds: string[]) => {
+      if (deletedRunIds.length > 0) {
+        setRecentRuns((prev) => prev.filter((r) => !deletedRunIds.includes(r.id)));
+      }
+      if (activeRun?.isolatedWorkspace?.id === deletedWorkspaceId) {
+        const fallbackLocal = activeRun.isolatedWorkspace.sourceRepoPath || '';
+        const deletedPath = activeRun.isolatedWorkspace.workspacePath;
+        setActiveWorkspaceLiveUrl(null);
+        setVerificationInitialLiveUrl(null);
+        if (repoPath === deletedPath) {
+          syncRepoPath(fallbackLocal);
+          setRepoInfo(null);
+        }
+        if (deletedRunIds.includes(activeRun.id)) {
+          setActiveRun(null);
+          setWorkspacePage('review');
+          try {
+            localStorage.removeItem(ACTIVE_RUN_ID_KEY);
+          } catch {
+            // ignore
+          }
+        } else {
+          setActiveRun((prev) => (prev ? { ...prev, isolatedWorkspace: undefined } : prev));
+        }
+      }
+    },
+    [activeRun, repoPath, syncRepoPath]
+  );
+
+  const handleDeleteIsolatedWorkspaceById = useCallback(
+    async (workspaceId: string) => {
+      try {
+        const res = await apiClient.deleteIsolatedWorkspace(workspaceId, false);
+        handleIsolatedWorkspaceDeleted(workspaceId, res.deletedRunIds);
+        notify(
+          'success',
+          'Đã xóa sạch thư mục PR cô lập',
+          `Đã dừng ${res.stoppedProcesses} tiến trình và dọn sạch thư mục trên đĩa.`
+        );
+      } catch (err) {
+        notify(
+          'error',
+          'Không thể xóa thư mục PR cô lập',
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    },
+    [handleIsolatedWorkspaceDeleted, notify]
   );
 
   // CLI `prism .` & Tauri Deep-Link LaunchTarget handoff (concurrent-safe)
@@ -4998,7 +5179,8 @@ export const App: React.FC = () => {
 
   const isWorkingTreeRun = Boolean(activeRun && inferWorkingTreeMode(activeRun.pr));
   const isLocalBranchRun = Boolean(activeRun && isLocalBranchReview(activeRun.pr));
-  const isLiveWatchSupported = isWorkingTreeRun || isLocalBranchRun;
+  const isLiveWatchSupported =
+    !activeRun?.isolatedWorkspace && (isWorkingTreeRun || isLocalBranchRun);
 
   // WOW #3B: Live Watch toggle (Working Tree + Local Branch CLI commit real-time auto-refresh)
   const handleToggleLiveWatch = useCallback(() => {
@@ -5981,6 +6163,9 @@ export const App: React.FC = () => {
                 .join(', ')}`
             : undefined
         }
+        onOpenIsolatedWorkspace={() => void handleOpenActiveRunIsolatedWorkspace()}
+        isolatedWorkspaceLiveUrl={activeWorkspaceLiveUrl}
+        isolatingActiveRun={isolatingActiveRun}
       />
 
       {/* Main Content Stage: Launchpad | Scan Progress | 3-Pane Cockpit */}
@@ -6022,6 +6207,10 @@ export const App: React.FC = () => {
           onStartPrReview={(opts) => void handleStartPrReview(opts)}
           onStartWorkingTreeReview={(path, mode) => void handleStartWorkingTreeReview(path, mode)}
           onStartInboxPrReview={(item) => void handleStartInboxPrReview(item)}
+          onOpenWorkspaceSandbox={(wsId) => setWorkspaceSandboxId(wsId)}
+          onWorkspaceDeleted={(wsId, deletedRunIds) =>
+            handleIsolatedWorkspaceDeleted(wsId, deletedRunIds)
+          }
           onOpenRun={(id) => void attachToRun(id)}
           onResumeRun={(run) => void handleResumeRun(run)}
           onDeleteRun={(id) => void handleDeleteRun(id)}
@@ -6289,6 +6478,7 @@ export const App: React.FC = () => {
                 run={activeRun}
                 theme={theme}
                 initialTab={verificationInitialTab}
+                initialLiveUrl={verificationInitialLiveUrl ?? activeWorkspaceLiveUrl}
                 editorLabel={editorLabel}
                 onClose={() => setWorkspacePage('review')}
                 onOpenInEditor={handleOpenInEditor}
@@ -6350,6 +6540,7 @@ export const App: React.FC = () => {
             run={activeRun}
             onClose={() => setExportModal((prev) => ({ ...prev, open: false }))}
             onNotify={notify}
+            onDeleteIsolatedWorkspace={(wsId) => handleDeleteIsolatedWorkspaceById(wsId)}
           />
         )}
 
@@ -6457,6 +6648,7 @@ export const App: React.FC = () => {
             run={activeRun}
             theme={theme}
             initialTab={verificationInitialTab}
+            initialLiveUrl={verificationInitialLiveUrl ?? activeWorkspaceLiveUrl}
             editorLabel={editorLabel}
             onClose={() => setWorkspacePage('review')}
             onOpenInEditor={handleOpenInEditor}
@@ -6558,6 +6750,27 @@ export const App: React.FC = () => {
             liveStatus={companionStatus}
             recentlyPairedDevice={recentlyPairedDevice}
             onStatusChange={setCompanionStatus}
+            onNotify={notify}
+          />
+        )}
+
+        {workspaceSandboxId && (
+          <IsolatedWorkspaceModal
+            open={Boolean(workspaceSandboxId)}
+            workspaceId={workspaceSandboxId}
+            editorLabel={editorLabel}
+            onClose={() => setWorkspaceSandboxId(null)}
+            onWorkspaceDeleted={(wsId, deletedRunIds) =>
+              handleIsolatedWorkspaceDeleted(wsId, deletedRunIds)
+            }
+            onUseLiveUrlInVerification={
+              activeRun
+                ? (liveUrl) => {
+                    setVerificationInitialLiveUrl(liveUrl);
+                    handleOpenVerificationStudio('e2e');
+                  }
+                : undefined
+            }
             onNotify={notify}
           />
         )}

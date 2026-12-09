@@ -704,3 +704,14 @@ export function formatVnd(vnd: number): string {
   }
   return `${n.toLocaleString('vi-VN')} đ`;
 }
+
+export function formatDiskBytes(bytes?: number): string {
+  const n = Math.max(0, Number.isFinite(bytes ?? 0) ? (bytes ?? 0) : 0);
+  if (n < 1024) return `${Math.round(n)} B`;
+  const kb = n / 1024;
+  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB`;
+  const gb = mb / 1024;
+  return `${gb.toFixed(2)} GB`;
+}

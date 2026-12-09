@@ -115,5 +115,15 @@ export const API_ROUTES = {
   /** GET -> CompanionVerifyResponse (Mobile device token verification) */
   COMPANION_VERIFY: '/api/companion/verify',
   /** DELETE /api/companion/devices/:id or DELETE /api/companion/devices (Desktop loopback only) */
-  COMPANION_DEVICES: '/api/companion/devices'
+  COMPANION_DEVICES: '/api/companion/devices',
+  /** POST RemoteRepoInspectRequest -> RemoteRepoInspectResponse */
+  WORKSPACES_REMOTE_INSPECT: '/api/workspaces/remote/inspect',
+  /** GET -> ListIsolatedWorkspacesResponse */
+  WORKSPACES_LIST: '/api/workspaces',
+  /** POST PrepareIsolatedWorkspaceRequest -> PrepareIsolatedWorkspaceResponse */
+  WORKSPACES_PREPARE: '/api/workspaces/prepare',
+  /** POST { includeMirrors?: boolean } -> CleanupWorkspacesResponse */
+  WORKSPACES_CLEANUP: '/api/workspaces/cleanup',
+  /** DELETE /api/workspaces/mirrors/:mirrorId -> CleanupWorkspacesResponse */
+  WORKSPACES_MIRRORS: '/api/workspaces/mirrors'
 } as const;

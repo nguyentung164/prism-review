@@ -7,10 +7,12 @@ import {
   Copy,
   ExternalLink,
   GitPullRequest,
+  Layers,
   Loader2,
   RotateCcw,
   Send,
   Sparkles,
+  Trash2,
   X
 } from 'lucide-react';
 import type {
@@ -29,6 +31,7 @@ interface ExportActionModalProps {
   run: ReviewRun | null;
   onClose: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', title: string, description?: string) => void;
+  onDeleteIsolatedWorkspace?: (workspaceId: string) => Promise<void> | void;
 }
 
 const SEVERITY_LIST: FindingSeverity[] = ['critical', 'high', 'medium', 'low'];
@@ -38,8 +41,11 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   initialTab,
   run,
   onClose,
-  onNotify
+  onNotify,
+  onDeleteIsolatedWorkspace
 }) => {
+  const [deletingWorkspace, setDeletingWorkspace] = useState(false);
+  const [confirmDeleteFooter, setConfirmDeleteFooter] = useState(false);
   const [tab, setTab] = useState<'github' | 'prompt'>(initialTab);
   const [publishMode, setPublishMode] = useState<'pending-draft' | 'comment' | 'request-changes'>(
     'pending-draft'
@@ -136,6 +142,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     const smartInitialTab: 'github' | 'prompt' = !run.pr.number ? 'prompt' : initialTab;
     setTab(smartInitialTab);
     setPublishResult(null);
+    setConfirmDeleteFooter(false);
     setCopied(false);
     setSummaryDirty(false);
     setExcludedIds(new Set());
@@ -672,43 +679,76 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                   }`}
                 >
                   {publishResult.success ? (
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-2">
-                        <CheckCircle2 className="h-4 w-4 shrink-0" />
-                        <span>
-                          Đã đẩy thành công {publishResult.postedComments} comment
-                          {(() => {
-                            const extended = publishResult as GitHubPublishResult & {
-                              skippedDuplicates?: number;
-                              skippedOutOfDiff?: number;
-                            };
-                            const parts: string[] = [];
-                            if (typeof extended.skippedDuplicates === 'number' && extended.skippedDuplicates > 0) {
-                              parts.push(`${extended.skippedDuplicates} trùng lặp`);
-                            }
-                            if (typeof extended.skippedOutOfDiff === 'number' && extended.skippedOutOfDiff > 0) {
-                              parts.push(`${extended.skippedOutOfDiff} ngoài diff`);
-                            }
-                            if (parts.length > 0) {
-                              return ` (bỏ qua ${parts.join(', ')})`;
-                            }
-                            if (publishResult.skippedComments > 0) {
-                              return ` (bỏ qua ${publishResult.skippedComments} comment trùng lặp/ngoài diff)`;
-                            }
-                            return '';
-                          })()}
-                          !
-                        </span>
+                    <div className="flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2">
+                          <CheckCircle2 className="h-4 w-4 shrink-0" />
+                          <span>
+                            Đã đẩy thành công {publishResult.postedComments} comment
+                            {(() => {
+                              const extended = publishResult as GitHubPublishResult & {
+                                skippedDuplicates?: number;
+                                skippedOutOfDiff?: number;
+                              };
+                              const parts: string[] = [];
+                              if (typeof extended.skippedDuplicates === 'number' && extended.skippedDuplicates > 0) {
+                                parts.push(`${extended.skippedDuplicates} trùng lặp`);
+                              }
+                              if (typeof extended.skippedOutOfDiff === 'number' && extended.skippedOutOfDiff > 0) {
+                                parts.push(`${extended.skippedOutOfDiff} ngoài diff`);
+                              }
+                              if (parts.length > 0) {
+                                return ` (bỏ qua ${parts.join(', ')})`;
+                              }
+                              if (publishResult.skippedComments > 0) {
+                                return ` (bỏ qua ${publishResult.skippedComments} comment trùng lặp/ngoài diff)`;
+                              }
+                              return '';
+                            })()}
+                            !
+                          </span>
+                        </div>
+                        {publishResult.reviewUrl && (
+                          <button
+                            type="button"
+                            onClick={() => void openExternalUrl(publishResult.reviewUrl!)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/30 dark:text-emerald-200"
+                          >
+                            Mở trên GitHub
+                            <ExternalLink className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
-                      {publishResult.reviewUrl && (
-                        <button
-                          type="button"
-                          onClick={() => void openExternalUrl(publishResult.reviewUrl!)}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/30 dark:text-emerald-200"
-                        >
-                          Mở trên GitHub
-                          <ExternalLink className="h-3 w-3" />
-                        </button>
+                      {run.isolatedWorkspace && onDeleteIsolatedWorkspace && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)]/80 px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Layers className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400" />
+                            <span>
+                              Review xong rồi — bạn có thể xóa thư mục PR cô lập để giải phóng ổ đĩa.
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            disabled={deletingWorkspace}
+                            onClick={async () => {
+                              setDeletingWorkspace(true);
+                              try {
+                                await onDeleteIsolatedWorkspace(run.isolatedWorkspace!.id);
+                                onClose();
+                              } finally {
+                                setDeletingWorkspace(false);
+                              }
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/16 px-2.5 py-1 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 disabled:opacity-50 dark:text-rose-300"
+                          >
+                            {deletingWorkspace ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3 w-3" />
+                            )}
+                            <span>Xóa thư mục PR</span>
+                          </button>
+                        </div>
                       )}
                     </div>
                   ) : (
@@ -932,6 +972,65 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
             </div>
           )}
         </div>
+
+        {/* Isolated PR Workspace post-review cleanup footer */}
+        {run.isolatedWorkspace && onDeleteIsolatedWorkspace && !publishResult?.success && (
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]/65 px-5 py-2.5 text-[11px]">
+            <div className="min-w-0 flex-1 truncate text-[var(--text-muted)]">
+              <span>Thư mục PR cô lập: </span>
+              <span
+                className="font-mono text-[var(--text-secondary)]"
+                title={run.isolatedWorkspace.workspacePath}
+              >
+                {run.isolatedWorkspace.workspacePath}
+              </span>
+            </div>
+            {confirmDeleteFooter ? (
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={deletingWorkspace}
+                  onClick={() => setConfirmDeleteFooter(false)}
+                  className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingWorkspace}
+                  onClick={async () => {
+                    const wsId = run.isolatedWorkspace?.id;
+                    if (!wsId) return;
+                    setDeletingWorkspace(true);
+                    try {
+                      await onDeleteIsolatedWorkspace(wsId);
+                      onClose();
+                    } finally {
+                      setDeletingWorkspace(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-rose-500 disabled:opacity-50"
+                >
+                  {deletingWorkspace ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-3 w-3" />
+                  )}
+                  <span>Xác nhận xóa thư mục PR</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteFooter(true)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/14 px-2.5 py-1 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-300"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>Xóa thư mục PR sau review</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

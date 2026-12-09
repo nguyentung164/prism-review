@@ -214,6 +214,7 @@ function buildRunSummaryProjection(run: ReviewRun): ReviewRun {
     ...(run.deltaSummary !== undefined ? { deltaSummary: run.deltaSummary } : {}),
     ...(run.compilerCheck !== undefined ? { compilerCheck: run.compilerCheck } : {}),
     ...(run.aiUsage !== undefined ? { aiUsage: run.aiUsage } : {}),
+    ...(run.isolatedWorkspace !== undefined ? { isolatedWorkspace: run.isolatedWorkspace } : {}),
     ...(run.error !== undefined ? { error: run.error } : {})
   };
 }

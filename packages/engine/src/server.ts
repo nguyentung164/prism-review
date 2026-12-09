@@ -42,11 +42,14 @@ import {
   type LaunchTarget,
   type OpenInEditorRequest,
   type PrHealerRequest,
+  type PrepareIsolatedWorkspaceRequest,
   type PrRuntimeVerificationRun,
+  type RemoteRepoInspectRequest,
   type ReviewProvider,
   type ReviewRule,
   type ReviewRun,
   type RunPrVerificationRequest,
+  type RunWorkspaceCommandRequest,
   type StartReviewRequest,
   type SuppressionScope,
   type TeamMemoryLearnRequest,
@@ -70,15 +73,26 @@ import {
 import { buildPrWalkthrough } from './analyzer/pr-walkthrough.js';
 import { AutopilotDaemon, createPipelinePreScanner } from './autopilot/autopilot-daemon.js';
 import {
+  cleanupAllIsolatedWorkspaces,
+  deleteIsolatedWorkspace,
+  deleteWorkspaceMirror,
   detectEnvironment,
   detectInstalledEditors,
   fetchGitHubPrComments,
   fetchMultiPrInbox,
+  findIsolatedWorkspaceByPath,
   getHeadCommitSha,
+  getIsolatedWorkspaceById,
   getRepoInfo,
+  inspectRemoteRepo,
+  linkRunToIsolatedWorkspace,
+  listIsolatedWorkspaces,
+  openFolderInOsExplorer,
   openInEditor,
+  prepareIsolatedPrWorkspace,
   publishGitHubReview,
   startWorkingTreeWatch,
+  WorkspaceRunnerManager,
   type WorkingTreeWatcherHandle
 } from './git/index.js';
 import { CompanionBridgeManager, isAllowedCompanionOrigin } from './companion/companion-bridge.js';
@@ -994,8 +1008,10 @@ export function createPrismServer(
   pipeline: ReviewPipelineManager;
   autopilot: AutopilotDaemon;
   companionBridge: CompanionBridgeManager;
+  workspaceRunner: WorkspaceRunnerManager;
 } {
   const pipeline = new ReviewPipelineManager(db);
+  const workspaceRunner = new WorkspaceRunnerManager();
   const isEphemeral = options.port === 0 || isTempDbPath(db.dbPath);
   const tempAutopilotConfigPath =
     !options.autopilotConfigPath && isEphemeral
@@ -1688,6 +1704,302 @@ export function createPrismServer(
         );
         await replyJson(200, imported);
         return;
+      }
+
+      // ── Remote Repo & Isolated PR Workspaces (Desktop loopback only) ───
+      if (pathname === '/api/workspaces' || pathname.startsWith('/api/workspaces/')) {
+        if (companionDevice) {
+          await replyError(
+            403,
+            'Quản lý thư mục PR cô lập và chạy lệnh local chỉ khả dụng trên ứng dụng Desktop.'
+          );
+          return;
+        }
+
+        // POST /api/workspaces/remote/inspect
+        if (method === 'POST' && pathname === '/api/workspaces/remote/inspect') {
+          const body = await readJsonBody<Partial<RemoteRepoInspectRequest>>(req);
+          if (!body.url || typeof body.url !== 'string' || !body.url.trim()) {
+            await replyError(400, 'url is required');
+            return;
+          }
+          try {
+            const inspected = await inspectRemoteRepo(body.url.trim(), workspaceRunner);
+            await replyJson(200, inspected);
+          } catch (err) {
+            await replyError(400, err instanceof Error ? err.message : String(err));
+          }
+          return;
+        }
+
+        // GET /api/workspaces
+        if (method === 'GET' && pathname === '/api/workspaces') {
+          const includeSize = url.searchParams.get('includeSize') !== '0';
+          const list = await listIsolatedWorkspaces(workspaceRunner, { includeSize });
+          await replyJson(200, list);
+          return;
+        }
+
+        // POST /api/workspaces/prepare
+        if (method === 'POST' && pathname === '/api/workspaces/prepare') {
+          const body = await readJsonBody<Partial<PrepareIsolatedWorkspaceRequest>>(req);
+          if (!body.remoteUrl && !body.sourceRepoPath) {
+            await replyError(400, 'remoteUrl or sourceRepoPath is required');
+            return;
+          }
+          let validatedLocalSource: string | undefined;
+          if (body.sourceRepoPath) {
+            const validated = await validateGitRepoPath(body.sourceRepoPath);
+            if (!validated.ok) {
+              await replyError(validated.statusCode, validated.error);
+              return;
+            }
+            validatedLocalSource = validated.realRepoPath;
+          }
+          try {
+            const prepared = await prepareIsolatedPrWorkspace(
+              {
+                remoteUrl: body.remoteUrl?.trim() || undefined,
+                sourceRepoPath: validatedLocalSource,
+                prNumber: typeof body.prNumber === 'number' ? body.prNumber : undefined,
+                prTitle: body.prTitle?.trim() || undefined,
+                baseRef: body.baseRef?.trim() || undefined,
+                headRef: body.headRef?.trim() || undefined,
+                forceRefresh: Boolean(body.forceRefresh)
+              },
+              workspaceRunner
+            );
+            const linkRunId = body.linkRunId?.trim();
+            if (linkRunId) {
+              const existingRun = db.getRun(linkRunId);
+              if (existingRun) {
+                await linkRunToIsolatedWorkspace(prepared.workspace.id, linkRunId).catch(() => {});
+                if (!prepared.workspace.runIds.includes(linkRunId)) {
+                  prepared.workspace.runIds = [linkRunId, ...prepared.workspace.runIds];
+                }
+                const ws = prepared.workspace;
+                db.saveRun({
+                  ...existingRun,
+                  isolatedWorkspace: {
+                    id: ws.id,
+                    workspacePath: ws.workspacePath,
+                    kind: ws.kind,
+                    repoName: ws.repoName,
+                    ...(ws.remoteUrl ? { remoteUrl: ws.remoteUrl } : {}),
+                    ...(ws.sourceRepoPath ? { sourceRepoPath: ws.sourceRepoPath } : {}),
+                    ...(typeof ws.prNumber === 'number' ? { prNumber: ws.prNumber } : {}),
+                    baseRef: ws.baseRef,
+                    headRef: ws.headRef
+                  }
+                });
+              }
+            }
+            await replyJson(200, prepared);
+          } catch (err) {
+            await replyError(400, err instanceof Error ? err.message : String(err));
+          }
+          return;
+        }
+
+        // POST /api/workspaces/cleanup
+        if (method === 'POST' && pathname === '/api/workspaces/cleanup') {
+          const body = await readJsonBody<{ includeMirrors?: boolean }>(req);
+          const result = await cleanupAllIsolatedWorkspaces(workspaceRunner, {
+            includeMirrors: Boolean(body.includeMirrors)
+          });
+          await replyJson(200, result);
+          return;
+        }
+
+        // DELETE /api/workspaces/mirrors/:mirrorId
+        const mirrorDeleteMatch = pathname.match(/^\/api\/workspaces\/mirrors\/([^/]+)$/);
+        if (method === 'DELETE' && mirrorDeleteMatch) {
+          const mirrorId = safeDecodeParam(mirrorDeleteMatch[1]);
+          try {
+            const result = await deleteWorkspaceMirror(mirrorId, workspaceRunner);
+            await replyJson(200, result);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            await replyError(msg.includes('not found') ? 404 : 400, msg);
+          }
+          return;
+        }
+
+        // POST /api/workspaces/:workspaceId/run
+        const wsRunMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/run$/);
+        if (method === 'POST' && wsRunMatch) {
+          const workspaceId = safeDecodeParam(wsRunMatch[1]);
+          const ws = await getIsolatedWorkspaceById(workspaceId, workspaceRunner, {
+            includeSize: false,
+            includePresets: false
+          });
+          if (!ws || !ws.existsOnDisk) {
+            await replyError(404, `Isolated workspace "${workspaceId}" not found on disk.`);
+            return;
+          }
+          const body = await readJsonBody<Partial<RunWorkspaceCommandRequest>>(req);
+          if (!body.command || typeof body.command !== 'string' || !body.command.trim()) {
+            await replyError(400, 'command is required');
+            return;
+          }
+          try {
+            const proc = await workspaceRunner.startCommand(ws.id, ws.workspacePath, {
+              presetId: body.presetId,
+              label: body.label,
+              kind: body.kind,
+              cwdRelative: body.cwdRelative,
+              command: body.command.trim()
+            });
+            await replyJson(200, proc);
+          } catch (err) {
+            await replyError(400, err instanceof Error ? err.message : String(err));
+          }
+          return;
+        }
+
+        // GET /api/workspaces/:workspaceId/processes
+        const wsProcsMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/processes$/);
+        if (method === 'GET' && wsProcsMatch) {
+          const workspaceId = safeDecodeParam(wsProcsMatch[1]);
+          const ws = await getIsolatedWorkspaceById(workspaceId, workspaceRunner, {
+            includeSize: false,
+            includePresets: false
+          });
+          if (!ws) {
+            await replyError(404, `Isolated workspace "${workspaceId}" not found.`);
+            return;
+          }
+          await replyJson(200, { processes: workspaceRunner.listProcesses(ws.id) });
+          return;
+        }
+
+        // GET /api/workspaces/:workspaceId/stream (SSE real-time logs & status)
+        const wsStreamMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/stream$/);
+        if (method === 'GET' && wsStreamMatch) {
+          const workspaceId = safeDecodeParam(wsStreamMatch[1]);
+          const ws = await getIsolatedWorkspaceById(workspaceId, workspaceRunner, {
+            includeSize: false,
+            includePresets: false
+          });
+          if (!ws) {
+            await replyError(404, `Isolated workspace "${workspaceId}" not found.`);
+            return;
+          }
+          setCorsHeaders(res, req);
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no'
+          });
+          const writeEvent = (eventName: string, payload: unknown) => {
+            if (res.writableEnded || res.destroyed) return;
+            res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+          };
+          writeEvent('snapshot', { processes: workspaceRunner.listProcesses(ws.id) });
+          const unsub = workspaceRunner.subscribe(ws.id, (ev) => {
+            writeEvent(ev.type, ev);
+          });
+          const heartbeat = setInterval(() => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.write(': keepalive\n\n');
+            }
+          }, 15_000);
+          const cleanup = () => {
+            clearInterval(heartbeat);
+            unsub();
+            activeWatchCleanups.delete(cleanup);
+          };
+          activeWatchCleanups.add(cleanup);
+          req.on('close', cleanup);
+          return;
+        }
+
+        // POST /api/workspaces/:workspaceId/processes/:processId/stop
+        const wsStopMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/processes\/([^/]+)\/stop$/);
+        if (method === 'POST' && wsStopMatch) {
+          const workspaceId = safeDecodeParam(wsStopMatch[1]);
+          const processId = safeDecodeParam(wsStopMatch[2]);
+          const proc = workspaceRunner.getProcess(processId);
+          if (!proc || proc.workspaceId !== workspaceId) {
+            await replyError(404, `Process "${processId}" not found in workspace "${workspaceId}".`);
+            return;
+          }
+          const stopped = await workspaceRunner.stopProcess(processId);
+          await replyJson(200, stopped);
+          return;
+        }
+
+        // POST /api/workspaces/:workspaceId/open-folder
+        const wsOpenFolderMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/open-folder$/);
+        if (method === 'POST' && wsOpenFolderMatch) {
+          const workspaceId = safeDecodeParam(wsOpenFolderMatch[1]);
+          const ws = await getIsolatedWorkspaceById(workspaceId, workspaceRunner, {
+            includeSize: false,
+            includePresets: false
+          });
+          if (!ws || !ws.existsOnDisk) {
+            await replyError(404, `Isolated workspace "${workspaceId}" not found on disk.`);
+            return;
+          }
+          const opened = await openFolderInOsExplorer(ws.workspacePath);
+          await replyJson(opened.ok ? 200 : 400, opened);
+          return;
+        }
+
+        // GET /api/workspaces/:workspaceId
+        const wsDetailMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
+        if (method === 'GET' && wsDetailMatch) {
+          const workspaceId = safeDecodeParam(wsDetailMatch[1]);
+          const ws = await getIsolatedWorkspaceById(workspaceId, workspaceRunner, {
+            includeSize: true,
+            includePresets: true
+          });
+          if (!ws) {
+            await replyError(404, `Isolated workspace "${workspaceId}" not found.`);
+            return;
+          }
+          await replyJson(200, ws);
+          return;
+        }
+
+        // DELETE /api/workspaces/:workspaceId?deleteRuns=1
+        if (method === 'DELETE' && wsDetailMatch) {
+          const workspaceId = safeDecodeParam(wsDetailMatch[1]);
+          const deleteRuns = url.searchParams.get('deleteRuns') === '1';
+          try {
+            const wsBeforeDelete = !deleteRuns
+              ? await getIsolatedWorkspaceById(workspaceId, workspaceRunner, {
+                  includeSize: false,
+                  includePresets: false
+                })
+              : null;
+            const result = await deleteIsolatedWorkspace(workspaceId, workspaceRunner, {
+              deleteRuns,
+              onDeleteRun: (runId) => {
+                pipeline.markRunDeleted(runId);
+                db.deleteRun(runId);
+                staleArchGraphRuns.delete(runId);
+                staleSlopRadarRuns.delete(runId);
+                latestVerificationByRun.delete(runId);
+              }
+            });
+            if (!deleteRuns && wsBeforeDelete) {
+              for (const runId of wsBeforeDelete.runIds) {
+                const run = db.getRun(runId);
+                if (run && run.isolatedWorkspace?.id === workspaceId) {
+                  const { isolatedWorkspace: _removed, ...rest } = run;
+                  db.saveRun(rest);
+                }
+              }
+            }
+            await replyJson(200, result);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            await replyError(msg.includes('not found') ? 404 : 400, msg);
+          }
+          return;
+        }
       }
 
       // ── GET /api/inbox?repoPaths=... ───────────────────────────────────
@@ -2655,8 +2967,10 @@ export function createPrismServer(
       // ── POST /api/runs/start ───────────────────────────────────────────
       if (method === 'POST' && pathname === '/api/runs/start') {
         const body = await readJsonBody<StartReviewRequest>(req);
-        if (!body.repoPath && !body.resumeRunId) {
-          await replyError(400, 'repoPath (or resumeRunId) is required');
+        const hasRemoteUrl = typeof body.remoteUrl === 'string' && body.remoteUrl.trim().length > 0;
+        const hasWorkspaceId = typeof body.workspaceId === 'string' && body.workspaceId.trim().length > 0;
+        if (!body.repoPath && !body.resumeRunId && !hasRemoteUrl && !hasWorkspaceId) {
+          await replyError(400, 'repoPath, remoteUrl, workspaceId, or resumeRunId is required');
           return;
         }
         if (
@@ -2679,7 +2993,80 @@ export function createPrismServer(
           await replyError(404, `Run ${body.resumeRunId} not found`);
           return;
         }
-        const effectiveRepoPath = body.repoPath || existingRunForResume?.repoPath;
+
+        let resolvedIsolatedWorkspace: ReviewRun['isolatedWorkspace'] | undefined;
+        let effectiveRepoPath = body.repoPath || existingRunForResume?.repoPath;
+        let effectivePrNumber = body.prNumber;
+        let effectiveBaseRef = body.baseRef;
+        let effectiveHeadRef = body.headRef;
+        let preparedWorkspaceDetail: Awaited<ReturnType<typeof getIsolatedWorkspaceById>> | undefined;
+
+        if (!body.resumeRunId && (hasRemoteUrl || hasWorkspaceId || (body.isolateWorkspace && !body.workingTreeMode))) {
+          if (companionDevice) {
+            await replyError(403, 'Creating isolated workspaces is only available on Desktop loopback');
+            return;
+          }
+          if (hasWorkspaceId) {
+            const ws = await getIsolatedWorkspaceById(body.workspaceId!.trim(), workspaceRunner, {
+              includeSize: false,
+              includePresets: true
+            });
+            if (!ws || !ws.existsOnDisk) {
+              await replyError(404, `Isolated workspace "${body.workspaceId}" not found on disk.`);
+              return;
+            }
+            preparedWorkspaceDetail = ws;
+          } else {
+            let validatedLocalSource: string | undefined;
+            if (!hasRemoteUrl && effectiveRepoPath) {
+              const vLocal = await validateGitRepoPath(effectiveRepoPath);
+              if (!vLocal.ok) {
+                await replyError(400, vLocal.error);
+                return;
+              }
+              validatedLocalSource = vLocal.realRepoPath;
+            }
+            try {
+              const prepared = await prepareIsolatedPrWorkspace(
+                {
+                  remoteUrl: hasRemoteUrl ? body.remoteUrl!.trim() : undefined,
+                  sourceRepoPath: validatedLocalSource,
+                  prNumber: typeof body.prNumber === 'number' ? body.prNumber : undefined,
+                  baseRef: body.baseRef?.trim() || undefined,
+                  headRef: body.headRef?.trim() || undefined
+                },
+                workspaceRunner
+              );
+              preparedWorkspaceDetail = prepared.workspace;
+            } catch (err) {
+              await replyError(400, err instanceof Error ? err.message : String(err));
+              return;
+            }
+          }
+
+          if (preparedWorkspaceDetail) {
+            effectiveRepoPath = preparedWorkspaceDetail.workspacePath;
+            effectivePrNumber = effectivePrNumber ?? preparedWorkspaceDetail.prNumber;
+            effectiveBaseRef = effectiveBaseRef ?? preparedWorkspaceDetail.baseRef;
+            effectiveHeadRef = effectiveHeadRef ?? preparedWorkspaceDetail.headRef;
+            resolvedIsolatedWorkspace = {
+              id: preparedWorkspaceDetail.id,
+              workspacePath: preparedWorkspaceDetail.workspacePath,
+              kind: preparedWorkspaceDetail.kind,
+              repoName: preparedWorkspaceDetail.repoName,
+              ...(preparedWorkspaceDetail.remoteUrl ? { remoteUrl: preparedWorkspaceDetail.remoteUrl } : {}),
+              ...(preparedWorkspaceDetail.sourceRepoPath
+                ? { sourceRepoPath: preparedWorkspaceDetail.sourceRepoPath }
+                : {}),
+              ...(typeof preparedWorkspaceDetail.prNumber === 'number'
+                ? { prNumber: preparedWorkspaceDetail.prNumber }
+                : {}),
+              baseRef: preparedWorkspaceDetail.baseRef,
+              headRef: preparedWorkspaceDetail.headRef
+            };
+          }
+        }
+
         if (!effectiveRepoPath) {
           await replyError(404, `Run ${body.resumeRunId} not found`);
           return;
@@ -2689,18 +3076,49 @@ export function createPrismServer(
           await replyError(400, validatedRepo.error);
           return;
         }
+
+        // Preserve isolated workspace association if re-scanning or starting on an existing isolated PR folder
+        if (!resolvedIsolatedWorkspace) {
+          const matchedWs = await findIsolatedWorkspaceByPath(validatedRepo.realRepoPath, workspaceRunner);
+          if (matchedWs) {
+            preparedWorkspaceDetail = matchedWs;
+            resolvedIsolatedWorkspace = {
+              id: matchedWs.id,
+              workspacePath: matchedWs.workspacePath,
+              kind: matchedWs.kind,
+              repoName: matchedWs.repoName,
+              ...(matchedWs.remoteUrl ? { remoteUrl: matchedWs.remoteUrl } : {}),
+              ...(matchedWs.sourceRepoPath ? { sourceRepoPath: matchedWs.sourceRepoPath } : {}),
+              ...(typeof matchedWs.prNumber === 'number' ? { prNumber: matchedWs.prNumber } : {}),
+              baseRef: matchedWs.baseRef,
+              headRef: matchedWs.headRef
+            };
+          }
+        }
+
         // Preserve existing.provider when resuming without an explicit provider override
         const effectiveProvider: ReviewProvider =
           body.provider ?? existingRunForResume?.provider ?? 'ast-only';
         const result = await pipeline.startReview({
           ...body,
           repoPath: validatedRepo.realRepoPath,
-          provider: effectiveProvider
+          prNumber: effectivePrNumber,
+          baseRef: effectiveBaseRef,
+          headRef: effectiveHeadRef,
+          provider: effectiveProvider,
+          ...(resolvedIsolatedWorkspace ? { isolatedWorkspace: resolvedIsolatedWorkspace } : {})
         });
+        if (resolvedIsolatedWorkspace) {
+          await linkRunToIsolatedWorkspace(resolvedIsolatedWorkspace.id, result.runId).catch(() => {});
+        }
         staleArchGraphRuns.delete(result.runId);
         staleSlopRadarRuns.delete(result.runId);
         trackRunLifecycleNotifications(result.runId, companionDevice);
-        await replyJson(200, result);
+        await replyJson(200, {
+          ...result,
+          repoPath: validatedRepo.realRepoPath,
+          ...(preparedWorkspaceDetail ? { workspace: preparedWorkspaceDetail } : {})
+        });
         return;
       }
 
@@ -4804,6 +5222,7 @@ export function createPrismServer(
   server.on('close', () => {
     autopilot.off('status-changed', onAutopilotStatusChanged);
     autopilot.stop();
+    void workspaceRunner.stopAll().catch(() => {});
     void companionBridge.close();
     if (tempAutopilotConfigPath) {
       void fs.unlink(tempAutopilotConfigPath).catch(() => {});
@@ -4816,7 +5235,7 @@ export function createPrismServer(
     }
   });
 
-  return { server, pipeline, autopilot, companionBridge };
+  return { server, pipeline, autopilot, companionBridge, workspaceRunner };
 }
 
 export async function startServer(
@@ -4831,7 +5250,7 @@ export async function startServer(
     );
   }
   const isEphemeral = port === 0 || isTempDbPath(db.dbPath);
-  const { server, pipeline, autopilot, companionBridge } = createPrismServer(db, {
+  const { server, pipeline, autopilot, companionBridge, workspaceRunner } = createPrismServer(db, {
     port,
     enableOsNotifications: process.platform === 'darwin' && port !== 0 && !isEphemeral,
     ...serverOptions
@@ -4878,10 +5297,10 @@ export async function startServer(
             cleanup();
           }
         }
-        void companionBridge
-          .close()
-          .catch(() => {})
-          .finally(() => {
+        void Promise.allSettled([
+          workspaceRunner.stopAll(),
+          companionBridge.close()
+        ]).finally(() => {
             server.close((err) => (err ? reject(err) : resolve()));
             // Release keep-alive & SSE sockets immediately so shutdown / Windows updates
             // never hang waiting for idle TCP connections.

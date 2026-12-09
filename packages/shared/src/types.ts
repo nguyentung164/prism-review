@@ -600,6 +600,18 @@ export interface ReviewRun {
   slopRadar?: AiSlopRadarReport;
   /** Feature #5: Historical Team Review Memory citations matched on this run */
   teamMemoryHints?: TeamMemoryMatchHint[];
+  /** Isolated PR workspace metadata when this review runs inside a dedicated PR folder */
+  isolatedWorkspace?: {
+    id: string;
+    workspacePath: string;
+    kind: 'remote-pr' | 'local-pr';
+    repoName?: string;
+    remoteUrl?: string;
+    sourceRepoPath?: string;
+    prNumber?: number;
+    baseRef: string;
+    headRef: string;
+  };
   error?: string;
 }
 
@@ -633,6 +645,12 @@ export interface ScanProgressEvent {
 
 export interface StartReviewRequest {
   repoPath: string;
+  /** Optional remote Git/GitHub repo or PR URL — automatically clones into isolated PR workspace */
+  remoteUrl?: string;
+  /** When true (or when remoteUrl is provided), creates a dedicated isolated folder for this PR */
+  isolateWorkspace?: boolean;
+  /** Optional pre-created isolated workspace id */
+  workspaceId?: string;
   prNumber?: number;
   baseRef?: string;
   headRef?: string;
@@ -2269,4 +2287,146 @@ export interface VerificationBenchmarkReport {
   avgFinalPassRate: number;
   deltaPct: number;
   avgDurationMs: number;
+}
+
+// ----------------------------------------------------------------------------
+// Remote Repo & Isolated PR Workspaces (Per-PR Folder + Local Run/Test + Cleanup)
+// ----------------------------------------------------------------------------
+
+export type WorkspaceCommandKind = 'install' | 'dev' | 'test' | 'build' | 'lint' | 'custom';
+
+export interface WorkspaceCommandPreset {
+  id: string;
+  label: string;
+  kind: WorkspaceCommandKind;
+  /** Relative folder inside the isolated workspace (e.g., '.' or 'program-code/frontend') */
+  cwdRelative: string;
+  /** Shell command to execute when triggered by the user */
+  command: string;
+  /** Ecosystem badge (pnpm, npm, yarn, bun, maven, gradle, flutter, cargo, python, make) */
+  ecosystem: string;
+  description?: string;
+}
+
+export interface WorkspaceProcessInfo {
+  id: string;
+  workspaceId: string;
+  presetId?: string;
+  label: string;
+  kind: WorkspaceCommandKind;
+  cwdRelative: string;
+  command: string;
+  status: 'running' | 'exited' | 'stopped' | 'error';
+  pid?: number;
+  exitCode?: number | null;
+  startedAt: string;
+  completedAt?: string;
+  /** Localhost / LAN preview URLs auto-detected from process stdout/stderr */
+  detectedUrls: string[];
+  /** Bounded tail of combined stdout/stderr lines */
+  logs: string[];
+  totalLogLines: number;
+}
+
+export interface IsolatedPrWorkspace {
+  id: string;
+  kind: 'remote-pr' | 'local-pr';
+  repoName: string;
+  remoteUrl?: string;
+  githubSlug?: string;
+  sourceRepoPath?: string;
+  mirrorPath?: string;
+  workspacePath: string;
+  prNumber?: number;
+  prTitle?: string;
+  baseRef: string;
+  headRef: string;
+  headCommitSha?: string;
+  createdAt: string;
+  lastUsedAt: string;
+  runIds: string[];
+  existsOnDisk: boolean;
+  sizeBytes?: number;
+  commandPresets?: WorkspaceCommandPreset[];
+  processes?: WorkspaceProcessInfo[];
+}
+
+export interface RemoteRepoInspectRequest {
+  url: string;
+}
+
+export interface RemoteRepoInspectResponse {
+  repoName: string;
+  remoteUrl: string;
+  githubSlug?: string;
+  host: string;
+  defaultBranch: string;
+  requestedPrNumber?: number;
+  prs: PrSummary[];
+  branches: string[];
+  mirrorCached: boolean;
+  mirrorPath?: string;
+  existingWorkspaces: IsolatedPrWorkspace[];
+  warning?: string;
+}
+
+export interface PrepareIsolatedWorkspaceRequest {
+  remoteUrl?: string;
+  sourceRepoPath?: string;
+  prNumber?: number;
+  prTitle?: string;
+  baseRef?: string;
+  headRef?: string;
+  forceRefresh?: boolean;
+  /** Optional existing review run ID to bind this isolated workspace to (on-demand isolation from Cockpit). */
+  linkRunId?: string;
+}
+
+export interface PrepareIsolatedWorkspaceResponse {
+  workspace: IsolatedPrWorkspace;
+  reused: boolean;
+}
+
+export interface WorkspaceMirrorSummary {
+  id: string;
+  repoName: string;
+  remoteUrl: string;
+  githubSlug?: string;
+  mirrorPath: string;
+  sizeBytes: number;
+  activeWorkspaceCount: number;
+  updatedAt: string;
+}
+
+export interface ListIsolatedWorkspacesResponse {
+  rootDir: string;
+  workspaces: IsolatedPrWorkspace[];
+  mirrors: WorkspaceMirrorSummary[];
+  totalWorkspaceBytes: number;
+  totalMirrorBytes: number;
+}
+
+export interface RunWorkspaceCommandRequest {
+  presetId?: string;
+  label?: string;
+  kind?: WorkspaceCommandKind;
+  cwdRelative?: string;
+  command: string;
+}
+
+export interface DeleteIsolatedWorkspaceResponse {
+  ok: boolean;
+  workspaceId: string;
+  workspacePath: string;
+  stoppedProcesses: number;
+  freedBytes: number;
+  deletedRunIds: string[];
+}
+
+export interface CleanupWorkspacesResponse {
+  ok: boolean;
+  deletedWorkspaceIds: string[];
+  deletedMirrorIds: string[];
+  stoppedProcesses: number;
+  freedBytes: number;
 }

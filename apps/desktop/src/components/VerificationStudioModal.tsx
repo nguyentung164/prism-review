@@ -66,6 +66,8 @@ export interface VerificationStudioModalProps {
   run: ReviewRun | null;
   theme: 'dark' | 'light';
   initialTab?: VerificationStudioTab;
+  /** Optional live local dev server URL (e.g. from Isolated PR Workspace runner) */
+  initialLiveUrl?: string | null;
   embedded?: boolean;
   editorLabel?: string;
   onClose: () => void;
@@ -316,6 +318,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   run,
   theme,
   initialTab = 'e2e',
+  initialLiveUrl = null,
   embedded = false,
   editorLabel,
   onClose,
@@ -356,7 +359,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [testPlan, setTestPlan] = useState<PrTestPlan | null>(() => initialPrefetchedPlan);
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [planError, setPlanError] = useState<string | null>(null);
-  const [devServerUrl, setDevServerUrl] = useState('');
+  const [devServerUrl, setDevServerUrl] = useState(() => initialLiveUrl?.trim() ?? '');
   const [selectedAuthProfileId, setSelectedAuthProfileId] = useState<string | null>(null);
   const [prdMarkdown, setPrdMarkdown] = useState('');
   const [includeBackendApi, setIncludeBackendApi] = useState(false);
@@ -390,7 +393,14 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [loadingVisual, setLoadingVisual] = useState(false);
   const [visualError, setVisualError] = useState<string | null>(null);
   const [visualBaseUrl, setVisualBaseUrl] = useState('');
-  const [visualHeadUrl, setVisualHeadUrl] = useState('');
+  const [visualHeadUrl, setVisualHeadUrl] = useState(() => initialLiveUrl?.trim() ?? '');
+
+  useEffect(() => {
+    const trimmed = initialLiveUrl?.trim();
+    if (!trimmed) return;
+    setDevServerUrl(trimmed);
+    setVisualHeadUrl(trimmed);
+  }, [initialLiveUrl]);
   const [showVisualUrls, setShowVisualUrls] = useState(false);
   const [visualTheme, setVisualTheme] = useState<'dark' | 'light'>(theme);
   const [selectedVisualId, setSelectedVisualId] = useState<string | null>(null);

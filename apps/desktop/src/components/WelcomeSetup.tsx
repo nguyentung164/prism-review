@@ -15,14 +15,18 @@ import {
   FolderOpen,
   GitBranch,
   GitPullRequest,
+  Globe,
+  HardDrive,
   History,
   Inbox,
+  Layers,
   Loader2,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
+  Terminal,
   Trash2,
   Wallet,
   X
@@ -33,7 +37,10 @@ import type {
   EnvironmentStatus,
   InboxPrItem,
   InboxResponse,
+  IsolatedPrWorkspace,
+  ListIsolatedWorkspacesResponse,
   PrSummary,
+  RemoteRepoInspectResponse,
   ReviewProvider,
   ReviewRun,
   WorkingTreeMode
@@ -42,6 +49,7 @@ import {
   apiClient,
   ENGINE_URL,
   isTauri,
+  looksLikeRemoteRepoUrl,
   openExternalUrl,
   pickDirectoryNative,
   type RepoInfoResponse
@@ -49,6 +57,7 @@ import {
 import {
   formatCompactDiffStat,
   formatCompactTokens,
+  formatDiskBytes,
   formatRelativeTime,
   formatUsd,
   formatVnd,
@@ -75,13 +84,19 @@ interface WelcomeSetupProps {
   onStartDemo: (provider: ReviewProvider) => void;
   onStartPrReview: (opts: {
     repoPath: string;
+    remoteUrl?: string;
+    isolateWorkspace?: boolean;
+    workspaceId?: string;
     prNumber?: number;
     baseRef?: string;
     headRef?: string;
     provider: ReviewProvider;
+    progressMessage?: string;
   }) => void;
   onStartWorkingTreeReview?: (repoPath: string, mode: WorkingTreeMode) => void;
   onStartInboxPrReview?: (item: InboxPrItem) => void;
+  onOpenWorkspaceSandbox?: (workspaceId: string) => void;
+  onWorkspaceDeleted?: (workspaceId: string, deletedRunIds: string[]) => void;
   onOpenRun: (runId: string) => void;
   onResumeRun: (run: ReviewRun) => void;
   onDeleteRun: (runId: string) => void;
@@ -207,6 +222,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   onStartPrReview,
   onStartWorkingTreeReview,
   onStartInboxPrReview,
+  onOpenWorkspaceSandbox,
+  onWorkspaceDeleted,
   onOpenRun,
   onResumeRun,
   onDeleteRun,
@@ -228,7 +245,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   const [prSearch, setPrSearch] = useState('');
   const [runSearch, setRunSearch] = useState('');
   const [runScope, setRunScope] = useState<'all' | 'repo'>('all');
-  const [rightTab, setRightTab] = useState<'recent' | 'inbox'>('recent');
+  const [rightTab, setRightTab] = useState<'recent' | 'inbox' | 'workspaces'>('recent');
   const [inboxData, setInboxData] = useState<InboxResponse | null>(null);
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [inboxError, setInboxError] = useState<string | null>(null);
@@ -240,10 +257,37 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   const [costEstimate, setCostEstimate] = useState<AiEstimateResponse | null>(null);
   const [loadingEstimate, setLoadingEstimate] = useState(false);
 
+  // Remote Repo URL & Isolated PR Workspaces state
+  const [remoteRepoInfo, setRemoteRepoInfo] = useState<RemoteRepoInspectResponse | null>(null);
+  const [loadingRemoteRepo, setLoadingRemoteRepo] = useState(false);
+  const [remoteRepoError, setRemoteRepoError] = useState<string | null>(null);
+  const [remoteSourceTab, setRemoteSourceTab] = useState<'prs' | 'branches'>('prs');
+  const [selectedRemotePr, setSelectedRemotePr] = useState<PrSummary | null>(null);
+  const [remoteBaseBranch, setRemoteBaseBranch] = useState('main');
+  const [remoteHeadBranch, setRemoteHeadBranch] = useState('');
+  const [remotePrSearch, setRemotePrSearch] = useState('');
+  const [isolateLocalPr, setIsolateLocalPr] = useState(true);
+  const [recentRemoteUrls, setRecentRemoteUrls] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('prism.recentRemoteRepos.v1');
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string').slice(0, 6) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [workspacesData, setWorkspacesData] = useState<ListIsolatedWorkspacesResponse | null>(null);
+  const [loadingWorkspaces, setLoadingWorkspaces] = useState(false);
+  const [deletingWorkspaceId, setDeletingWorkspaceId] = useState<string | null>(null);
+  const [cleaningAllWorkspaces, setCleaningAllWorkspaces] = useState(false);
+  const [confirmCleanAll, setConfirmCleanAll] = useState(false);
+
   const pathInputRef = useRef<HTMLInputElement | null>(null);
   const setupPopoverRef = useRef<HTMLDivElement | null>(null);
   const providerMenuRef = useRef<HTMLDivElement | null>(null);
   const inboxReqSeqRef = useRef(0);
+  const remoteReqSeqRef = useRef(0);
+  const workspacesReqSeqRef = useRef(0);
   const estimateSeqRef = useRef(0);
   const loadedRepoKeyRef = useRef<string | null>(null);
 
@@ -366,6 +410,37 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     }
   }, [engineOffline, recentRepos, repoPath]);
 
+  const fetchWorkspaces = useCallback(async () => {
+    if (engineOffline) return;
+    const seq = ++workspacesReqSeqRef.current;
+    setLoadingWorkspaces(true);
+    try {
+      const res = await apiClient.listIsolatedWorkspaces(true);
+      if (seq === workspacesReqSeqRef.current) {
+        setWorkspacesData(res);
+      }
+    } catch {
+      // Non-fatal: keep previous workspace list
+    } finally {
+      if (seq === workspacesReqSeqRef.current) {
+        setLoadingWorkspaces(false);
+      }
+    }
+  }, [engineOffline]);
+
+  // Fetch isolated workspaces on launchpad mount and when tab is switched
+  useEffect(() => {
+    if (!engineOffline) {
+      void fetchWorkspaces();
+    }
+  }, [engineOffline, fetchWorkspaces]);
+
+  useEffect(() => {
+    if (rightTab === 'workspaces' && !engineOffline) {
+      void fetchWorkspaces();
+    }
+  }, [rightTab, engineOffline, fetchWorkspaces]);
+
   // Auto-refresh Inbox when user is on Inbox tab and Engine comes online or local repos change (S1-C1-16, S2-C1-NEW-09)
   useEffect(() => {
     if (rightTab === 'inbox' && !engineOffline) {
@@ -373,9 +448,154 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     }
   }, [rightTab, engineOffline, fetchInbox]);
 
-  const handleSelectRightTab = (next: 'recent' | 'inbox') => {
+  const handleSelectRightTab = (next: 'recent' | 'inbox' | 'workspaces') => {
     setRightTab(next);
+    setConfirmCleanAll(false);
   };
+
+  const handleInspectRemoteUrl = useCallback(
+    async (rawUrl: string) => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed || engineOffline) return;
+      const seq = ++remoteReqSeqRef.current;
+      setLoadingRemoteRepo(true);
+      setRemoteRepoError(null);
+      setBrowseHint(null);
+      try {
+        const res = await apiClient.inspectRemoteRepo(trimmed);
+        if (seq !== remoteReqSeqRef.current) return;
+        setRemoteRepoInfo(res);
+        setRemotePrSearch('');
+        const targetPr =
+          typeof res.requestedPrNumber === 'number'
+            ? (res.prs.find((p) => p.number === res.requestedPrNumber) ?? res.prs[0] ?? null)
+            : (res.prs[0] ?? null);
+        setSelectedRemotePr(targetPr);
+        setRemoteBaseBranch(res.defaultBranch || res.branches[0] || 'main');
+        const nextHead =
+          res.branches.find((b) => b !== (res.defaultBranch || 'main')) ?? res.branches[0] ?? '';
+        setRemoteHeadBranch(nextHead);
+        setRemoteSourceTab(res.prs.length > 0 ? 'prs' : 'branches');
+
+        const displayKey = res.githubSlug || res.remoteUrl;
+        setRecentRemoteUrls((prev) => {
+          const next = [displayKey, ...prev.filter((u) => u.toLowerCase() !== displayKey.toLowerCase())].slice(0, 6);
+          try {
+            localStorage.setItem('prism.recentRemoteRepos.v1', JSON.stringify(next));
+          } catch {
+            // ignore storage errors
+          }
+          return next;
+        });
+      } catch (err) {
+        if (seq !== remoteReqSeqRef.current) return;
+        setRemoteRepoInfo(null);
+        setRemoteRepoError(
+          err instanceof Error ? err.message : 'Không thể đọc thông tin repository từ URL này.'
+        );
+      } finally {
+        if (seq === remoteReqSeqRef.current) {
+          setLoadingRemoteRepo(false);
+        }
+      }
+    },
+    [engineOffline]
+  );
+
+  const handleDeleteWorkspace = useCallback(
+    async (ws: IsolatedPrWorkspace, deleteRuns = false) => {
+      setDeletingWorkspaceId(ws.id);
+      try {
+        const res = await apiClient.deleteIsolatedWorkspace(ws.id, deleteRuns);
+        onNotify(
+          'success',
+          `Đã xóa thư mục cô lập ${ws.prNumber ? `PR #${ws.prNumber}` : ws.headRef}`,
+          `Giải phóng ${formatDiskBytes(res.freedBytes)}${res.stoppedProcesses > 0 ? ` · Đã dừng ${res.stoppedProcesses} tiến trình` : ''}.`
+        );
+        onWorkspaceDeleted?.(ws.id, res.deletedRunIds);
+        await fetchWorkspaces();
+        if (remoteRepoInfo) {
+          setRemoteRepoInfo((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  existingWorkspaces: prev.existingWorkspaces.filter((w) => w.id !== ws.id)
+                }
+              : prev
+          );
+        }
+      } catch (err) {
+        onNotify(
+          'error',
+          'Không thể xóa thư mục PR',
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setDeletingWorkspaceId(null);
+      }
+    },
+    [fetchWorkspaces, onNotify, onWorkspaceDeleted, remoteRepoInfo]
+  );
+
+  const handleDeleteMirror = useCallback(
+    async (mirrorId: string, repoName: string) => {
+      setDeletingWorkspaceId(`mirror:${mirrorId}`);
+      try {
+        const res = await apiClient.deleteWorkspaceMirror(mirrorId);
+        onNotify(
+          'success',
+          `Đã xóa cache mirror ${repoName}`,
+          `Giải phóng ${formatDiskBytes(res.freedBytes)}.`
+        );
+        await fetchWorkspaces();
+      } catch (err) {
+        onNotify(
+          'error',
+          'Không thể xóa cache mirror',
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setDeletingWorkspaceId(null);
+      }
+    },
+    [fetchWorkspaces, onNotify]
+  );
+
+  const handleCleanupAllWorkspaces = useCallback(
+    async (includeMirrors = false) => {
+      setCleaningAllWorkspaces(true);
+      try {
+        const res = await apiClient.cleanupIsolatedWorkspaces(includeMirrors);
+        setConfirmCleanAll(false);
+        onNotify(
+          'success',
+          includeMirrors ? 'Đã dọn sạch toàn bộ thư mục PR & cache mirror' : 'Đã xóa tất cả thư mục PR cô lập',
+          `Đã xóa ${res.deletedWorkspaceIds.length} thư mục · Giải phóng ${formatDiskBytes(res.freedBytes)}.`
+        );
+        await fetchWorkspaces();
+        if (remoteRepoInfo) {
+          setRemoteRepoInfo((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  mirrorCached: includeMirrors ? false : prev.mirrorCached,
+                  existingWorkspaces: []
+                }
+              : prev
+          );
+        }
+      } catch (err) {
+        onNotify(
+          'error',
+          'Không thể dọn thư mục PR',
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setCleaningAllWorkspaces(false);
+      }
+    },
+    [fetchWorkspaces, onNotify, remoteRepoInfo]
+  );
 
   const handleReviewInboxItem = (item: InboxPrItem) => {
     if (onStartInboxPrReview) {
@@ -390,6 +610,17 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
         headRef: item.headRef,
         provider
       });
+    } else if (item.repoFullName) {
+      onStartPrReview({
+        repoPath: '',
+        remoteUrl: `https://github.com/${item.repoFullName}.git`,
+        isolateWorkspace: true,
+        prNumber: item.number,
+        baseRef: item.baseRef || undefined,
+        headRef: item.headRef || undefined,
+        provider,
+        progressMessage: `Đang tạo thư mục cô lập cho PR #${item.number} (${item.repoFullName})...`
+      });
     }
   };
 
@@ -397,6 +628,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     setBrowseHint(null);
     const picked = await pickDirectoryNative();
     if (picked) {
+      setRemoteRepoInfo(null);
+      setRemoteRepoError(null);
       setPathInput(picked);
       onLoadRepo(picked);
       return;
@@ -407,16 +640,23 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     }
     pathInputRef.current?.focus();
     const hint =
-      'Trình duyệt web không hỗ trợ chọn thư mục hệ thống — hãy dán đường dẫn repo trực tiếp vào ô bên cạnh rồi bấm Nạp.';
+      'Trình duyệt web không hỗ trợ chọn thư mục hệ thống — hãy dán đường dẫn repo hoặc link GitHub/Git repo vào ô bên cạnh rồi bấm Nạp.';
     setBrowseHint(hint);
-    onNotify('info', 'Dán đường dẫn Git Repository', hint);
+    onNotify('info', 'Dán đường dẫn hoặc Link Git Repository', hint);
   };
+
+  const inputLooksRemote = useMemo(() => looksLikeRemoteRepoUrl(pathInput), [pathInput]);
 
   const handleLoadSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = pathInput.trim();
-    if (trimmed) {
-      setBrowseHint(null);
+    if (!trimmed) return;
+    setBrowseHint(null);
+    if (looksLikeRemoteRepoUrl(trimmed)) {
+      void handleInspectRemoteUrl(trimmed);
+    } else {
+      setRemoteRepoInfo(null);
+      setRemoteRepoError(null);
       onLoadRepo(trimmed);
     }
   };
@@ -444,6 +684,24 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
         (pr.number ? `#${pr.number}`.includes(q) || String(pr.number).includes(q) : false)
     );
   }, [repoInfo, prSearch]);
+
+  const filteredRemotePrs = useMemo(() => {
+    if (!remoteRepoInfo) return [];
+    const q = remotePrSearch.trim().toLowerCase();
+    if (!q) return remoteRepoInfo.prs;
+    return remoteRepoInfo.prs.filter(
+      (pr) =>
+        pr.title.toLowerCase().includes(q) ||
+        pr.author.toLowerCase().includes(q) ||
+        pr.headRef.toLowerCase().includes(q) ||
+        (pr.number ? `#${pr.number}`.includes(q) || String(pr.number).includes(q) : false)
+    );
+  }, [remoteRepoInfo, remotePrSearch]);
+
+  const activeWorkspacesCount = useMemo(
+    () => (workspacesData?.workspaces ?? []).filter((w) => w.existsOnDisk).length,
+    [workspacesData]
+  );
 
   const normalizedRepoPath = normalizeRepoPathKey(repoPath);
 
@@ -879,13 +1137,13 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             <div className="flex shrink-0 items-center justify-between gap-2">
               <div className="min-w-0">
                 <h2 className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
-                  Mở Git Repository
+                  Mở Git Repository hoặc Link Repo / PR
                 </h2>
                 <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                  Chọn thư mục project trên máy để tự động nạp GitHub PR, nhánh local hoặc thay đổi Working Tree.
+                  Chọn thư mục trên máy hoặc dán link GitHub/Git repo (hoặc link PR) — mỗi PR có thể tạo thư mục cô lập riêng để chạy &amp; test cục bộ.
                 </p>
               </div>
-              {repoInfo && (
+              {repoInfo && !remoteRepoInfo && (
                 <button
                   type="button"
                   disabled={scanningDna}
@@ -920,16 +1178,30 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 onChange={(e) => {
                   setPathInput(e.target.value);
                   if (browseHint) setBrowseHint(null);
+                  if (remoteRepoError) setRemoteRepoError(null);
                 }}
-                placeholder="/Users/you/projects/angular-app"
+                placeholder="/Users/you/projects/app  hoặc  https://github.com/org/repo(/pull/123)"
                 className="min-w-0 flex-1 rounded-xl bg-[var(--bg-surface-2)]/75 px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
               />
               <button
                 type="submit"
-                disabled={loadingRepo || !pathInput.trim() || engineOffline}
-                className="shrink-0 rounded-xl bg-[var(--bg-surface-2)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105 disabled:opacity-45"
+                disabled={loadingRepo || loadingRemoteRepo || !pathInput.trim() || engineOffline}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-45 ${
+                  inputLooksRemote
+                    ? 'bg-violet-500/18 text-violet-700 hover:bg-violet-500/26 dark:text-violet-200'
+                    : 'bg-[var(--bg-surface-2)] text-[var(--text-primary)] hover:brightness-105'
+                }`}
               >
-                {loadingRepo ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Nạp'}
+                {loadingRepo || loadingRemoteRepo ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : inputLooksRemote ? (
+                  <>
+                    <Globe className="h-3.5 w-3.5" />
+                    <span>Nạp Link</span>
+                  </>
+                ) : (
+                  'Nạp'
+                )}
               </button>
             </form>
 
@@ -939,19 +1211,47 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               </div>
             )}
 
-            {/* Recent repos chips */}
-            {recentRepos.length > 0 && (
+            {/* Recent local & remote repos chips */}
+            {(recentRepos.length > 0 || recentRemoteUrls.length > 0) && (
               <div className="mt-2.5 flex shrink-0 flex-wrap items-center gap-1.5">
                 <span className="text-[11px] text-[var(--text-muted)]">Gần đây:</span>
+                {recentRemoteUrls.slice(0, 3).map((ru) => {
+                  const active =
+                    Boolean(remoteRepoInfo) &&
+                    (remoteRepoInfo?.githubSlug?.toLowerCase() === ru.toLowerCase() ||
+                      remoteRepoInfo?.remoteUrl.toLowerCase() === ru.toLowerCase());
+                  return (
+                    <button
+                      key={`remote:${ru}`}
+                      type="button"
+                      disabled={loadingRemoteRepo || engineOffline}
+                      onClick={() => {
+                        setPathInput(ru);
+                        void handleInspectRemoteUrl(ru);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                        active
+                          ? 'bg-cyan-500/18 text-cyan-700 dark:text-cyan-300'
+                          : 'bg-cyan-500/10 text-cyan-700 hover:bg-cyan-500/18 dark:text-cyan-300'
+                      }`}
+                      title={`Remote Repo: ${ru}`}
+                    >
+                      <Globe className="h-2.5 w-2.5 shrink-0" />
+                      <span>{ru}</span>
+                    </button>
+                  );
+                })}
                 {recentRepos.slice(0, 4).map((rp) => {
                   const name = repoBasename(rp);
-                  const active = normalizeRepoPathKey(rp) === normalizedRepoPath;
+                  const active = !remoteRepoInfo && normalizeRepoPathKey(rp) === normalizedRepoPath;
                   return (
                     <button
                       key={rp}
                       type="button"
                       disabled={loadingRepo || engineOffline}
                       onClick={() => {
+                        setRemoteRepoInfo(null);
+                        setRemoteRepoError(null);
                         setPathInput(rp);
                         onLoadRepo(rp);
                       }}
@@ -969,14 +1269,314 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               </div>
             )}
 
-            {repoError && (
+            {(remoteRepoError || (!remoteRepoInfo && repoError)) && (
               <div className="mt-3 shrink-0 rounded-lg bg-rose-500/12 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-                {repoError}
+                {remoteRepoError || repoError}
               </div>
             )}
 
-            {/* Loaded Repo PRs, Branches & Working Tree */}
-            {repoInfo ? (
+            {/* Remote Repo Inspector (Paste Repo URL or PR URL -> Isolated PR Folder) */}
+            {loadingRemoteRepo ? (
+              <div className="mt-4 flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/45 px-5 py-10 text-center">
+                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+                  <Loader2 className="h-5 w-5 animate-spin text-cyan-600 dark:text-cyan-400" />
+                </div>
+                <p className="mt-3 text-xs font-semibold text-[var(--text-primary)]">
+                  Đang quét danh sách PR &amp; nhánh từ Remote Repository...
+                </p>
+                <p className="mt-1 max-w-md truncate rounded-md bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-muted)]">
+                  {pathInput.trim()}
+                </p>
+              </div>
+            ) : remoteRepoInfo ? (
+              <div className="mt-3.5 flex min-h-0 flex-initial flex-col">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-cyan-500/14 px-2.5 py-1 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300">
+                      <Globe className="h-3 w-3" />
+                      <span>{remoteRepoInfo.repoName}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRemoteSourceTab('prs')}
+                      className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                        remoteSourceTab === 'prs'
+                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      <GitPullRequest className="h-3.5 w-3.5" />
+                      Pull Requests
+                      <span className="rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
+                        {remoteRepoInfo.prs.length}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRemoteSourceTab('branches')}
+                      className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                        remoteSourceTab === 'branches'
+                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      <GitBranch className="h-3.5 w-3.5" />
+                      Nhánh Remote
+                      <span className="rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
+                        {remoteRepoInfo.branches.length}
+                      </span>
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {remoteRepoInfo.mirrorCached && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="h-3 w-3" />
+                        Mirror cache sẵn sàng
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRemoteRepoInfo(null);
+                        setRemoteRepoError(null);
+                      }}
+                      title="Đóng chế độ Remote URL"
+                      className="rounded-lg bg-[var(--bg-surface-2)] p-1 text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {remoteRepoInfo.warning && (
+                  <div className="mb-2.5 shrink-0 rounded-xl bg-amber-500/12 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                    {remoteRepoInfo.warning}
+                  </div>
+                )}
+
+                {remoteSourceTab === 'prs' ? (
+                  <div className="flex min-h-0 flex-initial flex-col gap-2">
+                    {remoteRepoInfo.prs.length > 5 && (
+                      <div className="relative shrink-0">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                        <input
+                          type="text"
+                          value={remotePrSearch}
+                          onChange={(e) => setRemotePrSearch(e.target.value)}
+                          placeholder="Tìm PR theo #số, tiêu đề, tác giả hoặc nhánh..."
+                          className="w-full rounded-lg bg-[var(--bg-surface-2)]/75 py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                        />
+                      </div>
+                    )}
+
+                    {filteredRemotePrs.length === 0 ? (
+                      <div className="rounded-xl bg-[var(--bg-surface-2)]/45 p-5 text-center text-xs text-[var(--text-muted)]">
+                        Không có Pull Request đang mở. Hãy chuyển sang tab{' '}
+                        <button
+                          type="button"
+                          onClick={() => setRemoteSourceTab('branches')}
+                          className="font-semibold text-violet-700 hover:underline dark:text-violet-300"
+                        >
+                          Nhánh Remote
+                        </button>{' '}
+                        để tạo thư mục cô lập theo nhánh.
+                      </div>
+                    ) : (
+                      <div className="flex max-h-[280px] flex-col gap-1.5 overflow-y-auto pr-1">
+                        {filteredRemotePrs.map((pr) => {
+                          const isSelected = selectedRemotePr?.id === pr.id;
+                          const existingWs = remoteRepoInfo.existingWorkspaces.find(
+                            (w) =>
+                              (typeof pr.number === 'number' && w.prNumber === pr.number) ||
+                              (!pr.number && w.headRef === pr.headRef)
+                          );
+                          return (
+                            <button
+                              key={pr.id}
+                              type="button"
+                              onClick={() => setSelectedRemotePr(pr)}
+                              className={`flex items-start justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition-colors ${
+                                isSelected
+                                  ? 'bg-violet-500/14 text-[var(--text-primary)]'
+                                  : 'bg-[var(--bg-surface-2)]/55 text-[var(--text-primary)] hover:bg-[var(--bg-surface-2)]'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {typeof pr.number === 'number' && (
+                                    <span className="rounded bg-violet-500/18 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-violet-700 dark:text-violet-300">
+                                      #{pr.number}
+                                    </span>
+                                  )}
+                                  <span className="truncate text-xs font-semibold">
+                                    {pr.title}
+                                  </span>
+                                  {existingWs && (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                      <Layers className="h-2.5 w-2.5" />
+                                      Đã có thư mục cô lập
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                                  <span className="font-mono text-[10.5px] text-[var(--text-secondary)]">
+                                    {pr.baseRef} ← {pr.headRef}
+                                  </span>
+                                  <span>· {pr.author}</span>
+                                  {pr.changedFiles > 0 && (
+                                    <span className="font-mono text-[10.5px]">
+                                      <span className="text-emerald-700 dark:text-emerald-400">
+                                        +{formatCompactDiffStat(pr.additions)}
+                                      </span>{' '}
+                                      <span className="text-rose-700 dark:text-rose-400">
+                                        -{formatCompactDiffStat(pr.deletions)}
+                                      </span>{' '}
+                                      · {pr.changedFiles}f
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              {isSelected && (
+                                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2.5 rounded-xl bg-[var(--bg-surface-2)]/45 p-3 sm:grid-cols-2">
+                    <div>
+                      <label className="text-[10.5px] font-medium text-[var(--text-muted)]">
+                        Nhánh gốc (Base)
+                      </label>
+                      <select
+                        value={remoteBaseBranch}
+                        onChange={(e) => setRemoteBaseBranch(e.target.value)}
+                        className="mt-1 w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                      >
+                        {remoteRepoInfo.branches.map((b) => (
+                          <option key={b} value={b}>
+                            {b}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[10.5px] font-medium text-[var(--text-muted)]">
+                        Nhánh PR cần review (Head)
+                      </label>
+                      <select
+                        value={remoteHeadBranch}
+                        onChange={(e) => setRemoteHeadBranch(e.target.value)}
+                        className="mt-1 w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                      >
+                        {remoteRepoInfo.branches.map((b) => (
+                          <option key={b} value={b}>
+                            {b}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {/* Isolated PR Workspace Notice + Action Bar */}
+                <div className="mt-3 flex flex-col gap-2.5 rounded-xl bg-[var(--bg-surface-2)]/50 p-3">
+                  <div className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)]">
+                    <Layers className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                    <span>
+                      Sẽ tự động tạo <strong>thư mục cô lập riêng</strong> cho PR này tại{' '}
+                      <code className="rounded bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[10px]">
+                        ~/.prism-review/workspaces/prs/
+                      </code>{' '}
+                      để cài đặt, chạy dev server &amp; test ngay trên local, và có thể xóa sạch sau khi review xong.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const order: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
+                          const available = order.filter((p) => {
+                            if (p === 'claude-cli') return !envStatus || claudeReady;
+                            if (p === 'codex-cli') return !envStatus || codexReady;
+                            if (p === 'both') return !envStatus || (claudeReady && codexReady);
+                            return true;
+                          });
+                          const idx = available.indexOf(provider);
+                          const next = available[(idx + 1) % available.length] ?? 'ast-only';
+                          onChangeProvider(next);
+                        }}
+                        title="Bấm để đổi nhanh động cơ phân tích AI"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
+                      >
+                        <span className={`h-2 w-2 rounded-full ${PROVIDER_META[provider].dotClass}`} />
+                        <span>Động cơ:</span>
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {PROVIDER_META[provider].label}
+                        </span>
+                      </button>
+                      {remoteSourceTab === 'branches' &&
+                        remoteBaseBranch &&
+                        remoteHeadBranch &&
+                        remoteBaseBranch === remoteHeadBranch && (
+                          <span className="text-[11px] text-amber-700 dark:text-amber-300">
+                            Chọn 2 nhánh khác nhau để so sánh
+                          </span>
+                        )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={
+                        starting ||
+                        engineOffline ||
+                        (remoteSourceTab === 'prs'
+                          ? !selectedRemotePr
+                          : !remoteBaseBranch ||
+                            !remoteHeadBranch ||
+                            remoteBaseBranch === remoteHeadBranch)
+                      }
+                      onClick={() => {
+                        if (remoteSourceTab === 'prs' && selectedRemotePr) {
+                          onStartPrReview({
+                            repoPath: '',
+                            remoteUrl: remoteRepoInfo.remoteUrl,
+                            isolateWorkspace: true,
+                            prNumber: selectedRemotePr.number,
+                            baseRef: selectedRemotePr.baseRef,
+                            headRef: selectedRemotePr.headRef,
+                            provider,
+                            progressMessage: `Đang tạo thư mục cô lập & nạp ${selectedRemotePr.number ? `PR #${selectedRemotePr.number}` : selectedRemotePr.headRef} (${remoteRepoInfo.repoName})...`
+                          });
+                        } else if (remoteBaseBranch && remoteHeadBranch && remoteBaseBranch !== remoteHeadBranch) {
+                          onStartPrReview({
+                            repoPath: '',
+                            remoteUrl: remoteRepoInfo.remoteUrl,
+                            isolateWorkspace: true,
+                            baseRef: remoteBaseBranch,
+                            headRef: remoteHeadBranch,
+                            provider,
+                            progressMessage: `Đang tạo thư mục cô lập cho nhánh ${remoteHeadBranch} (${remoteRepoInfo.repoName})...`
+                          });
+                        }
+                      }}
+                      className="prism-btn-glow inline-flex shrink-0 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                    >
+                      {starting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Layers className="h-3.5 w-3.5" />
+                      )}
+                      <span>Tạo thư mục cô lập &amp; Review</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : repoInfo ? (
               <div className="mt-3.5 flex min-h-0 flex-initial flex-col">
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-2">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1101,10 +1701,16 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                               setSelectedPr(pr);
                               onStartPrReview({
                                 repoPath,
+                                isolateWorkspace: isolateLocalPr,
                                 prNumber: pr.number,
                                 baseRef: pr.baseRef,
                                 headRef: pr.headRef,
-                                provider
+                                provider,
+                                ...(isolateLocalPr
+                                  ? {
+                                      progressMessage: `Đang tạo thư mục cô lập cho ${pr.number ? `PR #${pr.number}` : pr.headRef}...`
+                                    }
+                                  : {})
                               });
                             };
                             return (
@@ -1578,42 +2184,74 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
                   ) : (
-                    <button
-                      type="button"
-                      disabled={
-                        starting ||
-                        engineOffline ||
-                        (sourceTab === 'prs'
-                          ? !selectedPr
-                          : !baseBranch || !headBranch || sameBranches)
-                      }
-                      onClick={() => {
-                        if (sourceTab === 'prs' && selectedPr) {
-                          onStartPrReview({
-                            repoPath,
-                            prNumber: selectedPr.number,
-                            baseRef: selectedPr.baseRef,
-                            headRef: selectedPr.headRef,
-                            provider
-                          });
-                        } else if (!sameBranches) {
-                          onStartPrReview({
-                            repoPath,
-                            baseRef: baseBranch,
-                            headRef: headBranch,
-                            provider
-                          });
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsolateLocalPr((v) => !v)}
+                        title="Tạo thư mục Git Worktree riêng trong ~/.prism-review/workspaces/prs/ để chạy & test PR mà không đổi nhánh trên thư mục gốc"
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-2 text-[11px] font-medium transition-colors ${
+                          isolateLocalPr
+                            ? 'bg-cyan-500/16 text-cyan-700 dark:text-cyan-300'
+                            : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <Layers className="h-3.5 w-3.5" />
+                        <span>Cô lập thư mục PR</span>
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            isolateLocalPr ? 'bg-cyan-500' : 'bg-[var(--text-muted)]/45'
+                          }`}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          starting ||
+                          engineOffline ||
+                          (sourceTab === 'prs'
+                            ? !selectedPr
+                            : !baseBranch || !headBranch || sameBranches)
                         }
-                      }}
-                      className="prism-btn-glow inline-flex shrink-0 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
-                    >
-                      {starting ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Play className="h-3.5 w-3.5 fill-current" />
-                      )}
-                      Bắt đầu Review
-                    </button>
+                        onClick={() => {
+                          if (sourceTab === 'prs' && selectedPr) {
+                            onStartPrReview({
+                              repoPath,
+                              isolateWorkspace: isolateLocalPr,
+                              prNumber: selectedPr.number,
+                              baseRef: selectedPr.baseRef,
+                              headRef: selectedPr.headRef,
+                              provider,
+                              ...(isolateLocalPr
+                                ? {
+                                    progressMessage: `Đang tạo thư mục cô lập cho ${selectedPr.number ? `PR #${selectedPr.number}` : selectedPr.headRef}...`
+                                  }
+                                : {})
+                            });
+                          } else if (!sameBranches) {
+                            onStartPrReview({
+                              repoPath,
+                              isolateWorkspace: isolateLocalPr,
+                              baseRef: baseBranch,
+                              headRef: headBranch,
+                              provider,
+                              ...(isolateLocalPr
+                                ? {
+                                    progressMessage: `Đang tạo thư mục cô lập cho nhánh ${headBranch}...`
+                                  }
+                                : {})
+                            });
+                          }
+                        }}
+                        className="prism-btn-glow inline-flex shrink-0 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                      >
+                        {starting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                        )}
+                        {isolateLocalPr ? 'Cô lập & Review' : 'Bắt đầu Review'}
+                      </button>
+                    </div>
                   )}
                   </div>
                 </div>
@@ -1778,7 +2416,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   Chưa chọn thư mục repository
                 </p>
                 <p className="mt-1 max-w-xs text-xs leading-relaxed text-[var(--text-muted)]">
-                  Dán đường dẫn dự án Angular/TypeScript hoặc bấm “Chọn thư mục” để tự động phát hiện PR đang mở.
+                  Dán đường dẫn thư mục, link GitHub/Git repo (hoặc link PR) hoặc bấm “Chọn thư mục” để tự động phát hiện PR đang mở.
                 </p>
                 {costEstimate && (
                   <button
@@ -1807,43 +2445,61 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
           {/* Right Column (5/4 cols): Phiên gần đây & Inbox PR */}
           <section className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-5 lg:max-h-full xl:col-span-4">
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-              <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
+            <div className="flex shrink-0 items-center justify-between gap-1.5">
+              <div className="inline-flex min-w-0 items-center gap-0.5 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
                 <button
                   type="button"
                   onClick={() => handleSelectRightTab('recent')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
                     rightTab === 'recent'
                       ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <History className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
-                  <span>Phiên gần đây</span>
-                  <span className="rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
+                  <History className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
+                  <span>Gần đây</span>
+                  <span className="rounded-full bg-[var(--bg-surface-2)] px-1 font-mono text-[10px] tabular-nums">
                     {recentRuns.length}
                   </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSelectRightTab('inbox')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
                     rightTab === 'inbox'
                       ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <Inbox className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
-                  <span>Inbox PR</span>
+                  <Inbox className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
+                  <span>Inbox</span>
                   {inboxData !== null && (
                     <span
-                      className={`rounded-full px-1.5 font-mono text-[10px] tabular-nums ${
+                      className={`rounded-full px-1 font-mono text-[10px] tabular-nums ${
                         inboxData.items.length > 0
                           ? 'bg-violet-500/18 text-violet-700 dark:text-violet-300'
                           : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
                       }`}
                     >
                       {inboxData.items.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectRightTab('workspaces')}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                    rightTab === 'workspaces'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                  title="Quản lý các thư mục PR cô lập đã tạo trên máy để chạy test & dọn dẹp"
+                >
+                  <Layers className="h-3 w-3 shrink-0 text-emerald-700 dark:text-emerald-300" />
+                  <span>Thư mục PR</span>
+                  {activeWorkspacesCount > 0 && (
+                    <span className="rounded-full bg-emerald-500/18 px-1 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
+                      {activeWorkspacesCount}
                     </span>
                   )}
                 </button>
@@ -1876,7 +2532,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </button>
                   </div>
                 ) : null
-              ) : (
+              ) : rightTab === 'inbox' ? (
                 <button
                   type="button"
                   disabled={loadingInbox || engineOffline}
@@ -1885,6 +2541,16 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105 disabled:opacity-45"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loadingInbox ? 'animate-spin' : ''}`} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={loadingWorkspaces || engineOffline}
+                  onClick={() => void fetchWorkspaces()}
+                  title="Làm mới danh sách thư mục PR cô lập"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105 disabled:opacity-45"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingWorkspaces ? 'animate-spin' : ''}`} />
                 </button>
               )}
             </div>
@@ -2099,7 +2765,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   </div>
                 )}
               </>
-            ) : (
+            ) : rightTab === 'inbox' ? (
               <div className="mt-2.5 flex min-h-0 flex-initial flex-col">
                 {inboxData && inboxData.items.length > 0 && (
                   <div className="relative mb-2.5 shrink-0">
@@ -2282,20 +2948,258 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                 <ArrowRight className="h-3 w-3" />
                               </button>
                             ) : (
-                              <button
-                                type="button"
-                                onClick={() => void openExternalUrl(item.url)}
-                                title="Repo chưa thêm trên máy — mở trên GitHub"
-                                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
-                              >
-                                <span>Mở trên GitHub</span>
-                                <ExternalLink className="h-3 w-3" />
-                              </button>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={starting || engineOffline}
+                                  onClick={() => handleReviewInboxItem(item)}
+                                  title={`Tự tạo thư mục cô lập cho PR #${item.number} (${item.repoFullName}) để review & test cục bộ`}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/16 px-2.5 py-1 text-[11px] font-semibold text-cyan-700 transition-colors hover:bg-cyan-500/25 disabled:opacity-45 dark:text-cyan-300"
+                                >
+                                  <Layers className="h-3 w-3" />
+                                  <span>Review cô lập</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void openExternalUrl(item.url)}
+                                  title="Mở PR trên GitHub"
+                                  className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                </button>
+                              </div>
                             )}
                           </div>
                         </div>
                       );
                     })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              /* Tab 3: Thư mục PR cô lập (Isolated PR Workspaces & Cleanup) */
+              <div className="mt-3 flex min-h-0 flex-1 flex-col gap-2.5">
+                {workspacesData && (
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface-2)]/55 px-3 py-2 text-[11px]">
+                    <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                      <HardDrive className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />
+                      <span>
+                        PR:{' '}
+                        <strong className="font-mono text-[var(--text-primary)]">
+                          {formatDiskBytes(workspacesData.totalWorkspaceBytes)}
+                        </strong>
+                      </span>
+                      {workspacesData.totalMirrorBytes > 0 && (
+                        <>
+                          <span>·</span>
+                          <span>
+                            Mirror:{' '}
+                            <strong className="font-mono text-[var(--text-primary)]">
+                              {formatDiskBytes(workspacesData.totalMirrorBytes)}
+                            </strong>
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {activeWorkspacesCount > 0 &&
+                      (confirmCleanAll ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={cleaningAllWorkspaces}
+                            onClick={() => void handleCleanupAllWorkspaces(false)}
+                            className="inline-flex items-center gap-1 rounded-md bg-rose-500/18 px-2 py-0.5 text-[10.5px] font-semibold text-rose-700 hover:bg-rose-500/26 dark:text-rose-300"
+                          >
+                            {cleaningAllWorkspaces && <Loader2 className="h-3 w-3 animate-spin" />}
+                            Xác nhận xóa hết
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmCleanAll(false)}
+                            className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          >
+                            Hủy
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCleanAll(true)}
+                          className="inline-flex items-center gap-1 rounded-md bg-rose-500/12 px-2 py-0.5 text-[10.5px] font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>Xóa hết PR</span>
+                        </button>
+                      ))}
+                  </div>
+                )}
+
+                {loadingWorkspaces && !workspacesData ? (
+                  <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 p-6 text-center">
+                    <Loader2 className="h-5 w-5 animate-spin text-emerald-600 dark:text-emerald-400" />
+                    <p className="mt-2 text-xs text-[var(--text-secondary)]">
+                      Đang quét các thư mục PR cô lập...
+                    </p>
+                  </div>
+                ) : activeWorkspacesCount === 0 ? (
+                  <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 p-6 text-center">
+                    <Layers className="h-6 w-6 text-[var(--text-muted)]/60" />
+                    <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
+                      Chưa có thư mục PR cô lập nào trên đĩa
+                    </p>
+                    <p className="mt-1 max-w-xs text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      Dán link GitHub/Git repo bên trái hoặc bật “Cô lập thư mục PR” khi review — mỗi PR sẽ có thư mục riêng để chạy test và xóa gọn sau khi xong.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
+                    {(workspacesData?.workspaces ?? [])
+                      .filter((w) => w.existsOnDisk)
+                      .map((ws) => {
+                        const runningProcs = (ws.processes ?? []).filter((p) => p.status === 'running');
+                        const liveUrl = runningProcs.flatMap((p) => p.detectedUrls)[0];
+                        const latestRunId = ws.runIds.find((rid) => recentRuns.some((r) => r.id === rid));
+                        const isDeleting = deletingWorkspaceId === ws.id;
+                        return (
+                          <div
+                            key={ws.id}
+                            className="flex flex-col gap-2 rounded-xl bg-[var(--bg-surface-2)]/55 p-3 transition-colors hover:bg-[var(--bg-surface-2)]/85"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="rounded bg-cyan-500/16 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                    {ws.prNumber ? `PR #${ws.prNumber}` : ws.headRef}
+                                  </span>
+                                  <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                    {ws.repoName}
+                                  </span>
+                                </div>
+                                {ws.prTitle && (
+                                  <p className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
+                                    {ws.prTitle}
+                                  </p>
+                                )}
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]">
+                                  <span>{formatDiskBytes(ws.sizeBytes)}</span>
+                                  <span>·</span>
+                                  <span>{formatRelativeTime(ws.lastUsedAt)}</span>
+                                  {runningProcs.length > 0 && (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/16 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                                      {liveUrl ? liveUrl.replace(/^https?:\/\//, '') : `${runningProcs.length} đang chạy`}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {latestRunId ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenRun(latestRunId)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-violet-500/16 px-2 py-1 text-[10.5px] font-semibold text-violet-700 hover:bg-violet-500/24 dark:text-violet-300"
+                                >
+                                  <ArrowRight className="h-3 w-3" />
+                                  <span>Mở Review</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={starting || engineOffline}
+                                  onClick={() =>
+                                    onStartPrReview({
+                                      repoPath: ws.workspacePath,
+                                      workspaceId: ws.id,
+                                      prNumber: ws.prNumber,
+                                      baseRef: ws.baseRef,
+                                      headRef: ws.headRef,
+                                      provider
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg bg-violet-500/16 px-2 py-1 text-[10.5px] font-semibold text-violet-700 hover:bg-violet-500/24 disabled:opacity-45 dark:text-violet-300"
+                                >
+                                  <Play className="h-3 w-3" />
+                                  <span>Review</span>
+                                </button>
+                              )}
+                              {onOpenWorkspaceSandbox && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenWorkspaceSandbox(ws.id)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/14 px-2 py-1 text-[10.5px] font-semibold text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300"
+                                >
+                                  <Terminal className="h-3 w-3" />
+                                  <span>Chạy &amp; Test</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void apiClient.openWorkspaceFolder(ws.id)}
+                                title={ws.workspacePath}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              >
+                                <FolderOpen className="h-3 w-3" />
+                                <span>Mở</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => void handleDeleteWorkspace(ws, false)}
+                                title="Dừng tiến trình & xóa sạch thư mục PR này khỏi máy"
+                                className="ml-auto inline-flex items-center gap-1 rounded-lg bg-rose-500/12 px-2 py-1 text-[10.5px] font-semibold text-rose-700 hover:bg-rose-500/22 disabled:opacity-45 dark:text-rose-300"
+                              >
+                                {isDeleting ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Trash2 className="h-3 w-3" />
+                                )}
+                                <span>Xóa</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+
+                {/* Mirror Caches Strip (reclaim space when done with a remote repo) */}
+                {(workspacesData?.mirrors ?? []).length > 0 && (
+                  <div className="mt-auto shrink-0 rounded-xl bg-[var(--bg-surface-2)]/40 p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                      <span className="font-semibold text-[var(--text-secondary)]">
+                        Cache Git Mirror ({workspacesData!.mirrors.length})
+                      </span>
+                      <span>Tăng tốc tạo thư mục PR lần sau</span>
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      {workspacesData!.mirrors.slice(0, 4).map((m) => (
+                        <div
+                          key={m.id}
+                          className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-2 py-1 text-[10.5px]"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <Globe className="h-3 w-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                            <span className="truncate font-mono text-[var(--text-primary)]">
+                              {m.repoName}
+                            </span>
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                              {formatDiskBytes(m.sizeBytes)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={deletingWorkspaceId === `mirror:${m.id}`}
+                            onClick={() => void handleDeleteMirror(m.id, m.repoName)}
+                            title="Xóa cache mirror (và các thư mục PR gắn với repo này)"
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-500/14 dark:text-rose-300"
+                          >
+                            Xóa cache
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>

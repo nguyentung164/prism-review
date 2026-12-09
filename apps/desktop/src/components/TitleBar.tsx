@@ -13,6 +13,7 @@ import {
   FlaskConical,
   GitPullRequest,
   HelpCircle,
+  Layers,
   Loader2,
   Maximize2,
   Minimize2,
@@ -121,6 +122,9 @@ interface TitleBarProps {
   companionRunning?: boolean;
   companionDeviceCount?: number;
   companionDeviceSummary?: string;
+  onOpenIsolatedWorkspace?: () => void;
+  isolatedWorkspaceLiveUrl?: string | null;
+  isolatingActiveRun?: boolean;
 }
 
 const PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
@@ -234,7 +238,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenCompanionPairing,
     companionRunning = false,
     companionDeviceCount = 0,
-    companionDeviceSummary
+    companionDeviceSummary,
+    onOpenIsolatedWorkspace,
+    isolatedWorkspaceLiveUrl = null,
+    isolatingActiveRun = false
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [aiStudioOpen, setAiStudioOpen] = useState(false);
@@ -544,7 +551,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
 
               {/* Clean PR Breadcrumb Pill with generous truncation */}
               <div
-                className="flex h-7 min-w-0 max-w-[230px] items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs shadow-xs lg:max-w-[300px] xl:max-w-[380px] 2xl:max-w-[480px]"
+                className="flex h-7 min-w-0 max-w-[175px] items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs shadow-xs lg:max-w-[230px] xl:max-w-[340px] 2xl:max-w-[460px]"
                 title={
                   activeRun.pr.number
                     ? `#${activeRun.pr.number} ${activeRun.pr.title}`
@@ -950,6 +957,50 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       <RefreshCw className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin' : ''}`} />
                     </button>
                   ))}
+
+                {onOpenIsolatedWorkspace &&
+                  (activeRun.isolatedWorkspace ? (
+                    <button
+                      type="button"
+                      onClick={onOpenIsolatedWorkspace}
+                      title={
+                        isolatedWorkspaceLiveUrl
+                          ? `Thư mục PR cô lập đang chạy tại ${isolatedWorkspaceLiveUrl} — Bấm để xem log, test hoặc xóa thư mục`
+                          : `Thư mục PR cô lập: ${activeRun.isolatedWorkspace.workspacePath} — Bấm để cài đặt, chạy dev server, test hoặc xóa sau khi review xong`
+                      }
+                      className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-semibold transition-colors ${
+                        isolatedWorkspaceLiveUrl
+                          ? 'bg-emerald-500/16 text-emerald-800 hover:bg-emerald-500/24 dark:text-emerald-200'
+                          : 'bg-cyan-500/14 text-cyan-800 hover:bg-cyan-500/22 dark:text-cyan-200'
+                      }`}
+                    >
+                      {isolatedWorkspaceLiveUrl ? (
+                        <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
+                      ) : (
+                        <Layers className="h-3 w-3 shrink-0" />
+                      )}
+                      <span className="whitespace-nowrap">
+                        {isolatedWorkspaceLiveUrl
+                          ? `PR · ${isolatedWorkspaceLiveUrl.replace(/^https?:\/\/(localhost|127\.0\.0\.1)/, '')}`
+                          : 'Thư mục PR'}
+                      </span>
+                    </button>
+                  ) : activeRun.pr.source !== 'working-tree' ? (
+                    <button
+                      type="button"
+                      disabled={isolatingActiveRun}
+                      onClick={onOpenIsolatedWorkspace}
+                      title="Tạo thư mục cô lập riêng cho PR này để chạy dev server & test trên local không ảnh hưởng nhánh hiện tại"
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      {isolatingActiveRun ? (
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      ) : (
+                        <Layers className="h-3 w-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                      )}
+                      <span className="hidden whitespace-nowrap xl:inline">Chạy PR cô lập</span>
+                    </button>
+                  ) : null)}
 
                 {backgroundScanning && (
                   <button

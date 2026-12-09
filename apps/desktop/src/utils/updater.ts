@@ -46,7 +46,7 @@ export {
   type UpdaterDownloadEventLike
 };
 
-export const CURRENT_APP_VERSION = '0.1.5';
+export const CURRENT_APP_VERSION = '0.1.6';
 
 export interface AppUpdateInfo {
   currentVersion: string;
@@ -153,11 +153,32 @@ export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {
     };
 
     const installAndRelaunch = async () => {
-      if (downloaded) {
-        await update.install();
-      } else {
-        await update.downloadAndInstall();
+      if (!downloaded) {
+        await update.download(() => {});
+        downloaded = true;
       }
+
+      // Stop the bundled Node.js sidecar before replacing files so Windows NSIS
+      // never hits "Can't write: ...\engine\bin\node.exe".
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('prepare_for_update');
+      } catch {
+        // Ignore if running in an older shell that does not expose prepare_for_update
+      }
+
+      try {
+        await update.install();
+      } catch (installErr) {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          await invoke('resume_engine_after_update_cancel');
+        } catch {
+          // Best-effort recovery if the user cancelled or the installer failed
+        }
+        throw installErr;
+      }
+
       const { relaunch } = await import('@tauri-apps/plugin-process');
       await relaunch();
     };

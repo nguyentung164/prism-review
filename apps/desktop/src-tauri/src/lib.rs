@@ -31,8 +31,88 @@ const TRAY_POLL_INTERVAL_SECS: u64 = 30;
 const HTTP_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
 const ENGINE_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
+#[cfg(target_os = "windows")]
+struct WindowsEngineJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsEngineJob {
+    fn attach_child(child: &Child) -> Option<Self> {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle == 0 || handle == INVALID_HANDLE_VALUE {
+                append_engine_log_line("Windows CreateJobObjectW failed");
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if set_ok == 0 {
+                append_engine_log_line("Windows SetInformationJobObject(KILL_ON_JOB_CLOSE) failed");
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            let assign_ok = AssignProcessToJobObject(handle, child.as_raw_handle() as HANDLE);
+            if assign_ok == 0 {
+                append_engine_log_line(
+                    "Windows AssignProcessToJobObject failed (process may already be in a restricted job)",
+                );
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            append_engine_log_line(&format!(
+                "Bound engine PID={} to Windows Job Object (KILL_ON_JOB_CLOSE)",
+                child.id()
+            ));
+            Some(Self { handle })
+        }
+    }
+
+    fn terminate_and_close(mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if self.handle != 0 && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 0);
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsEngineJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        if self.handle != 0 && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
 struct EngineProcessState {
     child: Mutex<Option<Child>>,
+    #[cfg(target_os = "windows")]
+    job: Mutex<Option<WindowsEngineJob>>,
 }
 
 struct EngineAuthState {
@@ -285,6 +365,51 @@ fn take_launch_args(state: tauri::State<'_, LaunchArgsState>) -> Option<serde_js
 #[tauri::command]
 fn update_tray_badge(app: tauri::AppHandle, summary: String, badge: u32) -> Result<(), String> {
     apply_tray_badge(&app, &summary, badge)
+}
+
+#[tauri::command]
+fn prepare_for_update(app: tauri::AppHandle) -> Result<(), String> {
+    append_engine_log_line("Preparing for app update: shutting down bundled engine...");
+    shutdown_engine_child(&app);
+
+    if is_engine_reachable() {
+        let existing = probe_existing_engine();
+        if matches!(
+            existing,
+            ExistingEngineState::StaleTokenLocked | ExistingEngineState::UnauthenticatedRejected
+        ) {
+            evict_stale_orphan_engine();
+        }
+    }
+
+    for _ in 0..30 {
+        if !is_engine_reachable() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn resume_engine_after_update_cancel(app: tauri::AppHandle) -> Result<(), String> {
+    if is_engine_reachable() {
+        return Ok(());
+    }
+    let auth_state = app.state::<EngineAuthState>();
+    let existing_token = auth_state
+        .token
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_else(generate_engine_token);
+
+    if let Some((child, source_label)) = spawn_engine_server(&app, &existing_token) {
+        store_spawned_engine(&app, child, source_label, existing_token);
+        append_engine_log_line("Recovered bundled engine after cancelled/failed update install");
+    }
+    Ok(())
 }
 
 fn apply_tray_badge(app: &tauri::AppHandle, summary: &str, badge: u32) -> Result<(), String> {
@@ -1535,8 +1660,12 @@ fn try_spawn_workspace_pnpm_engine(
     }
 }
 
-fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, String)> {
-    let resource_dir = app.path().resource_dir().ok().map(normalize_local_path);
+fn spawn_engine_server(app_handle: &tauri::AppHandle, auth_token: &str) -> Option<(Child, String)> {
+    let resource_dir = app_handle
+        .path()
+        .resource_dir()
+        .ok()
+        .map(normalize_local_path);
     let enriched_path = build_enriched_path();
     let demo_repo_dir = normalize_local_path(
         user_home_dir()
@@ -1568,8 +1697,44 @@ fn spawn_engine_server(app: &tauri::App, auth_token: &str) -> Option<(Child, Str
     None
 }
 
+fn store_spawned_engine(
+    app_handle: &tauri::AppHandle,
+    child: Child,
+    source_label: String,
+    session_token: String,
+) {
+    write_engine_pid(child.id());
+
+    #[cfg(target_os = "windows")]
+    let job_guard = WindowsEngineJob::attach_child(&child);
+
+    let auth_state = app_handle.state::<EngineAuthState>();
+    if let Ok(mut tok_guard) = auth_state.token.lock() {
+        *tok_guard = Some(session_token);
+    }
+    if let Ok(mut src_guard) = auth_state.source.lock() {
+        *src_guard = source_label;
+    }
+
+    let proc_state = app_handle.state::<EngineProcessState>();
+    #[cfg(target_os = "windows")]
+    if let Ok(mut guard) = proc_state.job.lock() {
+        *guard = job_guard;
+    }
+    if let Ok(mut guard) = proc_state.child.lock() {
+        *guard = Some(child);
+    };
+}
+
 fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<EngineProcessState>() {
+        #[cfg(target_os = "windows")]
+        if let Ok(mut job_guard) = state.job.lock() {
+            if let Some(job) = job_guard.take() {
+                job.terminate_and_close();
+            }
+        }
+
         if let Ok(mut guard) = state.child.lock() {
             if let Some(mut child) = guard.take() {
                 #[cfg(unix)]
@@ -1594,13 +1759,25 @@ fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
                 }
                 #[cfg(not(unix))]
                 {
+                    let pid = child.id();
                     let _ = child.kill();
+                    terminate_pid(pid);
                     let _ = child.wait();
                 }
             }
         }
     }
     clear_engine_pid();
+
+    #[cfg(target_os = "windows")]
+    {
+        for _ in 0..30 {
+            if !is_engine_reachable() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 /// Enforce true frameless zero-border window styling across Windows 10/11 and Linux.
@@ -1682,6 +1859,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(EngineProcessState {
             child: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            job: Mutex::new(None),
         })
         .manage(EngineAuthState {
             token: Mutex::new(None),
@@ -1700,7 +1879,9 @@ pub fn run() {
             get_engine_status,
             get_diagnostics_report,
             take_launch_args,
-            update_tray_badge
+            update_tray_badge,
+            prepare_for_update,
+            resume_engine_after_update_cancel
         ])
         .setup(|app| {
             apply_borderless_window_style(app);
@@ -1726,18 +1907,8 @@ pub fn run() {
                 }
             } else if existing != ExistingEngineState::OpenUnauthenticated {
                 let session_token = generate_engine_token();
-                if let Some((child, source_label)) = spawn_engine_server(app, &session_token) {
-                    write_engine_pid(child.id());
-                    if let Ok(mut tok_guard) = auth_state.token.lock() {
-                        *tok_guard = Some(session_token);
-                    }
-                    if let Ok(mut src_guard) = auth_state.source.lock() {
-                        *src_guard = source_label;
-                    }
-                    let state = app.state::<EngineProcessState>();
-                    if let Ok(mut guard) = state.child.lock() {
-                        *guard = Some(child);
-                    };
+                if let Some((child, source_label)) = spawn_engine_server(app.handle(), &session_token) {
+                    store_spawned_engine(app.handle(), child, source_label, session_token);
                 } else if let Ok(mut src_guard) = auth_state.source.lock() {
                     *src_guard = "spawn-failed".to_string();
                 }

@@ -3,6 +3,16 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-12-09
+
+Windows installer & auto-update reliability hotfix preventing `Can't write: ...\engine\bin\node.exe` file-lock errors during upgrades.
+
+### Windows Installer & Engine Lifecycle Hardening
+- **NSIS Pre-Install & Pre-Uninstall Hooks (`nsis/hooks.nsh`)**: Uses Windows Restart Manager (`RmShutdown`) scoped strictly to `$INSTDIR\engine\bin\node.exe` plus a path-scoped PowerShell fallback (`$INSTDIR\engine\`) and write-lock release probe before overwriting or uninstalling files — fixing upgrades even when coming from older versions (`v0.1.4` / `v0.1.5`) without Job Objects.
+- **Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)**: Binds the spawned Node.js engine process tree to a Win32 Job Object in `apps/desktop/src-tauri/src/lib.rs` so the OS kernel atomically terminates `engine\bin\node.exe` and any descendant workers whenever `PrismReview.exe` exits or is terminated.
+- **Pre-Update Engine Shutdown & Cancel Recovery (`prepare_for_update`, `updater.ts`)**: Synchronously shuts down the bundled engine after update download completes and before `update.install()` runs, with automatic recovery (`resume_engine_after_update_cancel`) if installation is cancelled or fails.
+- **Instant Engine HTTP/SSE Shutdown (`server.ts`)**: Calls `server.closeAllConnections()` during graceful shutdown to immediately release keep-alive/SSE sockets instead of stalling up to 3s, and tightens `PRISM_PARENT_PID` watchdog polling from 1500ms to 750ms.
+
 ## [0.1.5] - 2026-12-09
 
 In-App Auto-Update v2, Topbar Version & Update Pill, and Monorepo Auto-Rules & Path-Scoped Guidelines release.

@@ -4883,6 +4883,11 @@ export async function startServer(
           .catch(() => {})
           .finally(() => {
             server.close((err) => (err ? reject(err) : resolve()));
+            // Release keep-alive & SSE sockets immediately so shutdown / Windows updates
+            // never hang waiting for idle TCP connections.
+            if (typeof server.closeAllConnections === 'function') {
+              server.closeAllConnections();
+            }
           });
       })
   };
@@ -4980,7 +4985,7 @@ if (isDirectExecution) {
               gracefulShutdown(`PARENT_EXIT(${parentPid})`);
             }
           }
-        }, 1_500);
+        }, 750);
         parentWatchdog.unref();
       }
     })

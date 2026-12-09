@@ -3,6 +3,17 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-12-09
+
+Remote Repo / PR URL Inspection, Isolated PR Workspaces (`git worktree` + bare mirror cache), Local Dev/Test Runner, and Post-Review Cleanup release.
+
+### Remote Repo / PR URL & Isolated PR Workspaces
+- **Direct Remote Repo & PR Link Support (`workspace-manager.ts`, `WelcomeSetup.tsx`)**: Paste any GitHub/GitLab/SSH repo URL or direct Pull Request URL (`https://github.com/org/repo/pull/123`) into Launchpad to inspect open PRs and remote branches (including private GitHub repos via `gh` credential helper & API fallback), and review directly in an isolated PR folder without cloning manually or touching your working tree.
+- **Blobless Bare Mirror Cache & Isolated PR Worktrees (`workspace-manager.ts`)**: Uses `--filter=blob:none` bare mirror caching (`~/.prism-review/workspaces/_mirrors/`) with isolated `git worktree` checkouts per PR (`~/.prism-review/workspaces/prs/`), process-group timeout cleanup, symlink-safe path boundaries, and on-demand isolation from the Cockpit (`Chạy PR cô lập`) with SQLite run persistence.
+- **Local PR Runner & Live E2E Verification Handoff (`workspace-runner.ts`, `IsolatedWorkspaceModal.tsx`, `VerificationStudioModal.tsx`, `TitleBar.tsx`)**: Auto-detects install/dev/test/build/lint presets across monorepos (Node/pnpm/npm/yarn/bun, Maven, Gradle, Flutter, Cargo, Go, Python), supports custom commands per subfolder, streams live terminal output over SSE, detects active `localhost` dev server URLs onto a pulsing TitleBar pill (`● PR · :<port>`), and pre-fills Verification Studio to run real Chromium E2E checks directly against the isolated PR server.
+- **Post-Review Cleanup Everywhere (`WelcomeSetup.tsx`, `IsolatedWorkspaceModal.tsx`, `ExportActionModal.tsx`)**: Supports 1-click folder cleanup after review from `IsolatedWorkspaceModal` (with optional linked review run deletion), from the `ExportActionModal` footer, and in bulk on Launchpad's `Thư mục PR` tab (`Xóa hết PR` + independent `Xóa cache` for Git mirrors), cleanly stopping all running child processes before deleting files.
+- **Scan Progress Accuracy (`ScanProgressOverlay.tsx`)**: Fixed `isResumeFlow` detection so fresh PR scans accurately show step 1 as in-progress instead of prematurely marking initial stages done.
+
 ## [0.1.6] - 2026-12-09
 
 Windows installer & auto-update reliability hotfix preventing `Can't write: ...\engine\bin\node.exe` file-lock errors during upgrades.

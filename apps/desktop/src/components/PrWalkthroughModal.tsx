@@ -35,7 +35,7 @@ import type {
   PrWalkthroughChapter,
   ReviewRun,
 } from '@prism/shared';
-import { fileBasename } from '../utils/format';
+import { fileBasename, parseInlineMarkdown } from '../utils/format';
 
 export interface PrWalkthroughModalProps {
   isOpen: boolean;
@@ -186,6 +186,33 @@ function metricToneClass(tone: PrWalkthroughChapter['metrics'][number]['tone']):
     default:
       return 'text-[var(--text-primary)]';
   }
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode {
+  const segments = parseInlineMarkdown(text);
+  if (segments.length === 1 && segments[0].type === 'text') {
+    return text;
+  }
+  return segments.map((seg, idx) => {
+    if (seg.type === 'code') {
+      return (
+        <code
+          key={idx}
+          className="mx-0.5 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[0.92em] font-medium text-[var(--text-primary)]"
+        >
+          {seg.value}
+        </code>
+      );
+    }
+    if (seg.type === 'bold') {
+      return (
+        <strong key={idx} className="font-semibold text-[var(--text-primary)]">
+          {seg.value}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{seg.value}</React.Fragment>;
+  });
 }
 
 export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
@@ -457,7 +484,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
       <div
         className={
           embedded
-            ? 'flex flex-wrap items-center justify-between gap-2 pb-3'
+            ? 'flex flex-wrap items-center justify-between gap-2 px-4 pb-3 pt-3.5 sm:px-6'
             : 'flex flex-col gap-3 bg-[var(--bg-elevated)]/70 px-5 py-4'
         }
       >
@@ -653,7 +680,11 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
 
         {/* Error Banner */}
         {error && (
-          <div className="mx-5 mt-3 flex items-center justify-between gap-3 rounded-xl bg-rose-500/12 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+          <div
+            className={`${
+              embedded ? 'mx-4 mb-3 sm:mx-6' : 'mx-5 mt-3'
+            } flex items-center justify-between gap-3 rounded-xl bg-rose-500/12 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300`}
+          >
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0" />
               <span>{error}</span>
@@ -669,7 +700,13 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
         )}
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4">
+        <div
+          className={
+            embedded
+              ? 'flex-1 overflow-y-auto px-4 pb-6 pt-1 sm:px-6'
+              : 'flex-1 overflow-y-auto px-5 py-4'
+          }
+        >
           {loading && !bundle && !effectiveSlop ? (
             <div className="flex flex-col items-center justify-center gap-3 py-20 text-center">
               <Loader2 className="h-7 w-7 animate-spin text-violet-600 dark:text-violet-400" />
@@ -780,9 +817,9 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                           key={ch.id}
                           type="button"
                           onClick={() => handleJumpChapter(idx)}
-                          className={`flex flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-all ${
+                          className={`prism-hover-card flex flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-all ${
                             active
-                              ? 'bg-violet-500/16 text-[var(--text-primary)] ring-1 ring-violet-500/45'
+                              ? 'bg-violet-500/20 text-[var(--text-primary)] shadow-xs'
                               : passed
                                 ? 'bg-[var(--bg-canvas)]/75 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
                                 : 'bg-[var(--bg-canvas)]/45 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -803,7 +840,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                             <span>{ch.durationSeconds}s</span>
                           </div>
                           <span className="line-clamp-1 text-[11px] font-semibold">
-                            {ch.title}
+                            {renderInlineMarkdown(ch.title)}
                           </span>
                         </button>
                       );
@@ -820,14 +857,16 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                         {activeChapter.durationSeconds} giây
                       </div>
                       <h3 className="mt-0.5 text-base font-bold text-[var(--text-primary)]">
-                        {activeChapter.title}
+                        {renderInlineMarkdown(activeChapter.title)}
                       </h3>
-                      <p className="text-xs text-[var(--text-muted)]">{activeChapter.subtitle}</p>
+                      <p className="text-xs text-[var(--text-muted)]">
+                        {renderInlineMarkdown(activeChapter.subtitle)}
+                      </p>
                     </div>
                   </div>
 
                   <div className="rounded-xl bg-[var(--bg-canvas)]/65 px-3.5 py-3 text-[13px] leading-relaxed text-[var(--text-primary)]">
-                    {activeChapter.narration}
+                    {renderInlineMarkdown(activeChapter.narration)}
                   </div>
 
                   {/* Metric KPI Tiles */}
@@ -858,7 +897,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                         return (
                           <div
                             key={`${activeChapter.id}-hl-${idx}`}
-                            className="flex flex-col justify-between gap-2 rounded-xl bg-[var(--bg-canvas)]/55 px-3 py-2.5 sm:flex-row sm:items-center"
+                            className="prism-hover-card flex flex-col justify-between gap-2 rounded-xl bg-[var(--bg-canvas)]/55 px-3 py-2.5 hover:bg-[var(--bg-hover)]/80 sm:flex-row sm:items-center"
                           >
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -868,11 +907,11 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                                   </span>
                                 )}
                                 <span className="text-xs font-semibold text-[var(--text-primary)]">
-                                  {h.title}
+                                  {renderInlineMarkdown(h.title)}
                                 </span>
                               </div>
                               <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                                {h.detail}
+                                {renderInlineMarkdown(h.detail)}
                               </p>
                               {h.filePath && (
                                 <div className="mt-1 font-mono text-[10.5px] text-cyan-700 dark:text-cyan-300">
@@ -931,7 +970,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                       return (
                         <div
                           key={item.id}
-                          className="flex items-start justify-between gap-2 rounded-xl bg-[var(--bg-canvas)]/55 px-3 py-2"
+                          className="prism-hover-card flex items-start justify-between gap-2 rounded-xl bg-[var(--bg-canvas)]/55 px-3 py-2 hover:bg-[var(--bg-hover)]/80"
                         >
                           <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5">
                             <input
@@ -963,7 +1002,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                                       : 'text-[var(--text-primary)]'
                                   }`}
                                 >
-                                  {item.label}
+                                  {renderInlineMarkdown(item.label)}
                                 </span>
                               </div>
                               {(item.routePath || item.filePath) && (
@@ -1060,7 +1099,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                       </span>
                     </div>
                     <p className="mt-2 text-xs leading-relaxed text-[var(--text-primary)]">
-                      {effectiveSlop.summary}
+                      {renderInlineMarkdown(effectiveSlop.summary)}
                     </p>
                   </div>
                 </section>
@@ -1128,6 +1167,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                   })().map((card) => {
                     const Icon = card.icon;
                     const active = selectedSlopKind === card.kind;
+                    const isZero = card.value === 0;
                     return (
                       <button
                         key={card.kind}
@@ -1135,19 +1175,25 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                         onClick={() =>
                           setSelectedSlopKind((prev) => (prev === card.kind ? 'all' : card.kind))
                         }
-                        className={`prism-card flex flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:bg-[var(--bg-surface-2)]/70 ${
-                          active ? 'ring-1 ring-violet-500/60' : ''
+                        className={`prism-card prism-hover-card flex flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:bg-[var(--bg-surface-2)]/70 ${
+                          active
+                            ? 'bg-violet-500/16 shadow-sm'
+                            : isZero
+                              ? 'opacity-65 hover:opacity-100'
+                              : ''
                         }`}
                       >
                         <div className="flex items-center justify-between gap-1">
                           <Icon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                           <span
                             className={`font-mono text-lg font-bold tabular-nums ${
-                              card.tone === 'danger'
-                                ? 'text-rose-700 dark:text-rose-300'
-                                : card.tone === 'warn'
-                                  ? 'text-amber-700 dark:text-amber-300'
-                                  : 'text-emerald-700 dark:text-emerald-300'
+                              isZero
+                                ? 'text-[var(--text-muted)]/60'
+                                : card.tone === 'danger'
+                                  ? 'text-rose-700 dark:text-rose-300'
+                                  : card.tone === 'warn'
+                                    ? 'text-amber-700 dark:text-amber-300'
+                                    : 'text-[var(--text-muted)]/60'
                             }`}
                           >
                             {card.value}
@@ -1162,9 +1208,9 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                 </section>
 
                 {/* Two-Column Split: Unit Heatmap + Signal List */}
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
+                <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-5">
                   {/* Ranked Unit Heatmap */}
-                  <section className="prism-card flex flex-col gap-2 rounded-xl p-3.5 lg:col-span-2">
+                  <section className="prism-card flex flex-col gap-2.5 rounded-xl p-4 lg:col-span-2">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold text-[var(--text-primary)]">
                         Bản đồ nhiệt theo Nhóm (Unit)
@@ -1179,7 +1225,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                         Không có nhóm code nào để chấm điểm.
                       </p>
                     ) : (
-                      <div className="flex max-h-80 flex-col gap-1.5 overflow-y-auto pr-0.5">
+                      <div className="flex max-h-[420px] flex-col gap-2 overflow-y-auto pb-1 pr-0.5">
                         {effectiveSlop.unitScores.map((u) => {
                           const vis = getSlopScoreVisual(u.slopScore);
                           return (
@@ -1187,7 +1233,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                               key={u.unitId}
                               type="button"
                               onClick={() => handleJumpUnitAndClose(u.unitId)}
-                              className="flex flex-col gap-1 rounded-xl bg-[var(--bg-canvas)]/55 px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                              className="prism-hover-card flex flex-col gap-1 rounded-xl bg-[var(--bg-canvas)]/55 px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
@@ -1208,10 +1254,12 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                               </div>
 
                               <div className="flex items-center justify-between gap-2 text-[10.5px] text-[var(--text-muted)]">
-                                <span className="truncate">{u.topReason}</span>
+                                <span className="truncate">
+                                  {renderInlineMarkdown(u.topReason)}
+                                </span>
                                 <span className="shrink-0 font-mono tabular-nums">
                                   {u.signalsCount} dấu hiệu
-                                  {u.commitTouchCount > 0 ? ` · ${u.commitTouchCount}c` : ''}
+                                  {u.commitTouchCount > 1 ? ` · ${u.commitTouchCount} commit` : ''}
                                 </span>
                               </div>
                             </button>
@@ -1222,7 +1270,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                   </section>
 
                   {/* Detailed Signal List */}
-                  <section className="prism-card flex flex-col gap-2.5 rounded-xl p-3.5 lg:col-span-3">
+                  <section className="prism-card flex flex-col gap-2.5 rounded-xl p-4 lg:col-span-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-[var(--text-primary)]">
                         Chi tiết tín hiệu AI Slop
@@ -1249,7 +1297,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                     </div>
 
                     {filteredSignals.length === 0 ? (
-                      <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl bg-[var(--bg-canvas)]/45 py-10 text-center">
+                      <div className="flex flex-1 flex-col items-center justify-center gap-1.5 rounded-xl bg-[var(--bg-canvas)]/45 py-10 text-center">
                         <CheckCircle2 className="h-6 w-6 text-emerald-600 dark:text-emerald-400" />
                         <p className="text-xs font-semibold text-[var(--text-primary)]">
                           Không có tín hiệu AI Slop nào trong bộ lọc này
@@ -1259,7 +1307,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                         </p>
                       </div>
                     ) : (
-                      <div className="flex max-h-80 flex-col gap-2 overflow-y-auto pr-0.5">
+                      <div className="flex max-h-[420px] flex-col gap-2 overflow-y-auto pb-2 pr-0.5">
                         {filteredSignals.map((sig) => {
                           const kindMeta = SLOP_KIND_META[sig.kind];
                           return (
@@ -1320,10 +1368,10 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                               </div>
 
                               <div className="text-xs font-semibold text-[var(--text-primary)]">
-                                {sig.title}
+                                {renderInlineMarkdown(sig.title)}
                               </div>
                               <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                                {sig.detail}
+                                {renderInlineMarkdown(sig.detail)}
                               </p>
                             </div>
                           );

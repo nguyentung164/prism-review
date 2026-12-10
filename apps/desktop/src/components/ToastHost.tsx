@@ -1,4 +1,5 @@
 import React from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -9,6 +10,35 @@ import {
   RotateCcw,
   X
 } from 'lucide-react';
+import { SPRING_TOAST } from './motion/PrismMotion';
+import { parseInlineMarkdown } from '../utils/format';
+
+function renderToastInlineText(text: string): React.ReactNode {
+  const segments = parseInlineMarkdown(text);
+  if (segments.length === 1 && segments[0].type === 'text') {
+    return text;
+  }
+  return segments.map((seg, idx) => {
+    if (seg.type === 'code') {
+      return (
+        <code
+          key={idx}
+          className="mx-0.5 rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[0.92em] font-medium text-[var(--text-primary)]"
+        >
+          {seg.value}
+        </code>
+      );
+    }
+    if (seg.type === 'bold') {
+      return (
+        <strong key={idx} className="font-semibold text-[var(--text-primary)]">
+          {seg.value}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{seg.value}</React.Fragment>;
+  });
+}
 
 function renderToastActionIcon(label: string): React.ReactNode {
   if (/hoàn tác|undo/i.test(label)) {
@@ -42,7 +72,7 @@ interface ToastHostProps {
 }
 
 export const ToastHost: React.FC<ToastHostProps> = React.memo(({ toasts, onDismiss }) => {
-  if (toasts.length === 0) return null;
+  const visibleToasts = toasts.slice(-2);
 
   return (
     <div
@@ -50,57 +80,78 @@ export const ToastHost: React.FC<ToastHostProps> = React.memo(({ toasts, onDismi
       aria-label="Thông báo"
       aria-live="polite"
       aria-atomic="false"
-      className="pointer-events-none fixed bottom-14 right-4 z-[90] flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-2"
+      className="pointer-events-none fixed bottom-4 left-1/2 z-[90] flex w-[min(92vw,460px)] max-w-[460px] -translate-x-1/2 flex-col gap-1.5"
     >
-      {toasts.map((toast) => (
-        <div
-          key={toast.id}
-          role={toast.kind === 'error' ? 'alert' : 'status'}
-          className="prism-modal animate-fade-slide-up pointer-events-auto flex items-start gap-2.5 rounded-xl px-3.5 py-2.5"
-        >
-          {toast.kind === 'success' && (
-            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400" />
-          )}
-          {toast.kind === 'error' && (
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700 dark:text-rose-400" />
-          )}
-          {toast.kind === 'info' && (
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-700 dark:text-sky-400" />
-          )}
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-semibold text-[var(--text-primary)]">{toast.title}</div>
-            {toast.description && (
-              <div className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
-                {toast.description}
+      <AnimatePresence initial={false} mode="popLayout">
+        {visibleToasts.map((toast) => {
+          const fullText = toast.description
+            ? `${toast.title} — ${toast.description}`
+            : toast.title;
+
+          return (
+            <motion.div
+              key={toast.id}
+              layout
+              initial={{ opacity: 0, y: 14, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 10, scale: 0.96, transition: { duration: 0.16, ease: 'easeIn' } }}
+              transition={SPRING_TOAST}
+              role={toast.kind === 'error' ? 'alert' : 'status'}
+              className="prism-modal pointer-events-auto flex items-center gap-2.5 rounded-xl px-3 py-2 will-change-transform"
+            >
+              {toast.kind === 'success' && (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400" />
+              )}
+              {toast.kind === 'error' && (
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-700 dark:text-rose-400" />
+              )}
+              {toast.kind === 'info' && (
+                <Info className="h-4 w-4 shrink-0 text-sky-700 dark:text-sky-400" />
+              )}
+              <div
+                className="min-w-0 flex-1 truncate text-xs leading-5"
+                title={fullText}
+              >
+                <span className="font-semibold text-[var(--text-primary)]">
+                  {renderToastInlineText(toast.title)}
+                </span>
+                {toast.description && (
+                  <>
+                    <span className="mx-1.5 text-[var(--text-muted)]" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-[11px] font-normal text-[var(--text-secondary)]">
+                      {renderToastInlineText(toast.description)}
+                    </span>
+                  </>
+                )}
               </div>
-            )}
-            {toast.action && (
-              <div className="mt-2">
+              {toast.action && (
                 <button
                   type="button"
                   onClick={() => {
                     toast.action?.onClick();
                     onDismiss(toast.id);
                   }}
-                  className="inline-flex items-center gap-1 rounded-md bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
+                  className="prism-pressable inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-violet-500/15 px-2 py-1 text-[11px] font-semibold leading-none text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
                 >
                   {renderToastActionIcon(toast.action.label)}
                   {toast.action.label}
                 </button>
-              </div>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => onDismiss(toast.id)}
-            aria-label="Đóng thông báo"
-            title="Đóng thông báo"
-            className="rounded p-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      ))}
+              )}
+              <button
+                type="button"
+                onClick={() => onDismiss(toast.id)}
+                aria-label="Đóng thông báo"
+                title="Đóng thông báo"
+                className="shrink-0 rounded-md p-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </motion.div>
+          );
+        })}
+      </AnimatePresence>
     </div>
   );
 });

@@ -143,7 +143,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
   onVerificationUpdated,
   onNotify
 }) => {
-  const [deckCollapsed, setDeckCollapsed] = useState(false);
+  const [deckCollapsed, setDeckCollapsed] = useState(true);
   const [openDrawer, setOpenDrawer] = useState<OpenDrawer>(null);
 
   // 1. Auto-Detect Local Dev Servers
@@ -894,16 +894,16 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
             }}
             title={deckCollapsed ? 'Mở rộng bảng điều khiển Engine v2' : 'Thu gọn bảng điều khiển'}
             aria-label={deckCollapsed ? 'Mở rộng bảng điều khiển' : 'Thu gọn bảng điều khiển'}
-            className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--bg-surface-2)]/85 px-2 text-[10.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--bg-surface-2)]/85 px-2.5 text-[10.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {deckCollapsed ? (
               <>
-                <span>Mở</span>
+                <span>Mở rộng</span>
                 <ChevronDown className="h-3 w-3" />
               </>
             ) : (
               <>
-                <span>Gọn</span>
+                <span>Thu gọn</span>
                 <ChevronUp className="h-3 w-3" />
               </>
             )}
@@ -972,7 +972,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
                 type="button"
                 disabled={runningHealLoop}
                 onClick={() => void handleRunHealLoop()}
-                className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-violet-500/16 px-3 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 disabled:opacity-55 dark:text-violet-200"
               >
                 {runningHealLoop ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />

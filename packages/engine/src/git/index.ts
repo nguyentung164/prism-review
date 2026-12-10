@@ -2,6 +2,8 @@ export {
   detectEnvironment,
   getRepoName,
   getRepoInfo,
+  inspectLocalBranchSafety,
+  deleteLocalBranch,
   getWorkingTreeStatus,
   fetchPrDiff,
   fetchWorkingTreeDiff,
@@ -11,6 +13,8 @@ export {
   fetchGitHubPrCommentsWithStatus,
   isDuplicateGitHubComment,
   formatFindingForGitHubComment,
+  getExistingPendingGitHubReview,
+  deletePendingGitHubReview,
   publishGitHubReview,
 } from './github.js';
 

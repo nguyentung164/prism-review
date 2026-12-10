@@ -121,6 +121,13 @@ html.theme-switching *::after {
   transition: none !important;
 }
 
+/* Lock all inner layout transitions 1:1 to OS window bounds during live drag-resize & maximize/revert */
+html.window-resizing *,
+html.window-resizing *::before,
+html.window-resizing *::after {
+  transition: none !important;
+}
+
 html,
 body,
 #root {
@@ -366,6 +373,164 @@ pre,
 
 .animate-prism-indeterminate {
   animation: prismIndeterminate 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes prismBarSheen {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.prism-bar-sheen {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.36) 50%,
+    transparent 100%
+  );
+  animation: prismBarSheen 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes prismSonarRing {
+  0% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  75%,
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+.prism-sonar-ring {
+  animation: prismSonarRing 1.9s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes prismShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.prism-shimmer {
+  background: linear-gradient(
+    110deg,
+    var(--bg-surface-2) 25%,
+    var(--bg-elevated) 48%,
+    var(--bg-surface-2) 72%
+  );
+  background-size: 220% 100%;
+  animation: prismShimmer 1.6s ease-in-out infinite;
+}
+
+.prism-pressable {
+  transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease, color 150ms ease, box-shadow 180ms ease;
+}
+
+.prism-pressable:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+/* Archify Graph & Card Hover Motion System */
+@keyframes prismEdgeFlow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes prismHaloPulse {
+  0%,
+  100% {
+    stroke-opacity: 0.14;
+  }
+  50% {
+    stroke-opacity: 0.34;
+  }
+}
+
+.prism-graph-edge {
+  transition:
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    stroke-opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    stroke-width 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    stroke 180ms ease;
+}
+
+.prism-graph-edge-flow {
+  animation: prismEdgeFlow 1.05s linear infinite;
+}
+
+.prism-graph-halo-pulse {
+  animation: prismHaloPulse 1.7s ease-in-out infinite;
+}
+
+.prism-graph-node {
+  transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.prism-graph-node-inner {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition:
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 200ms ease;
+}
+
+.prism-graph-node:hover .prism-graph-node-inner,
+.prism-graph-node[data-active='true'] .prism-graph-node-inner {
+  transform: translateY(-2.5px) scale(1.018);
+}
+
+.prism-graph-node-card {
+  transition:
+    stroke 180ms ease,
+    stroke-opacity 180ms ease,
+    stroke-width 180ms ease,
+    fill 180ms ease;
+}
+
+.prism-graph-pill {
+  transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.prism-hover-card {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 160ms ease,
+    box-shadow 200ms ease;
+}
+
+.prism-hover-card:hover {
+  transform: translateY(-1.5px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-slide-up,
+  .animate-prism-pulse,
+  .animate-prism-indeterminate,
+  .prism-bar-sheen,
+  .prism-sonar-ring,
+  .prism-shimmer,
+  .prism-graph-edge-flow,
+  .prism-graph-halo-pulse {
+    animation: none !important;
+  }
+  .prism-pressable:active:not(:disabled),
+  .prism-graph-node:hover .prism-graph-node-inner,
+  .prism-graph-node[data-active='true'] .prism-graph-node-inner,
+  .prism-hover-card:hover {
+    transform: none !important;
+  }
 }
 
 /* macOS drag region helper */

@@ -5,10 +5,16 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
   CliToolStatus,
+  DeleteLocalBranchResponse,
   EnvironmentStatus,
   Finding,
+  GitHubDeletePendingReviewResult,
+  GitHubPendingReviewStatus,
+  GitHubPublishMode,
   GitHubPublishResult,
   GitHubReviewComment,
+  LocalBranchRemoteState,
+  LocalBranchSafetyStatus,
   ParsedFileDiff,
   PrSummary,
   WorkingTreeMode,
@@ -45,29 +51,96 @@ interface ExecResult {
   stdout: string;
   stderr: string;
   ok: boolean;
+  code?: string | number;
+  killed?: boolean;
+  signal?: string | null;
 }
+
+function isMaxBufferError(res: ExecResult): boolean {
+  return res.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || /maxBuffer/i.test(res.stderr);
+}
+
+function isTimeoutError(res: ExecResult): boolean {
+  return Boolean(res.killed) && !isMaxBufferError(res);
+}
+
+const LARGE_DIFF_BLOAT_EXCLUDES = [
+  ':(exclude,glob)docs/**',
+  ':(exclude,glob)**/docs/**',
+  ':(exclude,glob)*.md',
+  ':(exclude,glob)**/*.md',
+  ':(exclude,glob)*.mdx',
+  ':(exclude,glob)**/*.mdx',
+  ':(exclude,glob)*.lock',
+  ':(exclude,glob)**/*.lock',
+  ':(exclude,glob)package-lock.json',
+  ':(exclude,glob)**/package-lock.json',
+  ':(exclude,glob)pnpm-lock.yaml',
+  ':(exclude,glob)**/pnpm-lock.yaml',
+  ':(exclude,glob)yarn.lock',
+  ':(exclude,glob)**/yarn.lock',
+  ':(exclude,glob)*.min.js',
+  ':(exclude,glob)**/*.min.js',
+  ':(exclude,glob)*.min.css',
+  ':(exclude,glob)**/*.min.css',
+  ':(exclude,glob)*.map',
+  ':(exclude,glob)**/*.map',
+  ':(exclude,glob)*.snap',
+  ':(exclude,glob)**/*.snap',
+  ':(exclude,glob)*.svg',
+  ':(exclude,glob)**/*.svg',
+  ':(exclude,glob)dist/**',
+  ':(exclude,glob)**/dist/**',
+  ':(exclude,glob)build/**',
+  ':(exclude,glob)**/build/**',
+];
 
 async function safeExec(
   cmd: string,
   args: string[],
-  opts: { cwd?: string; timeoutMs?: number; maxBuffer?: number; shell?: boolean } = {},
+  opts: {
+    cwd?: string;
+    timeoutMs?: number;
+    maxBuffer?: number;
+    shell?: boolean;
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ): Promise<ExecResult> {
+  const effectiveArgs =
+    cmd === 'git' && args[0] !== '--version' && !args.includes('core.longpaths=true')
+      ? ['-c', 'core.longpaths=true', ...args]
+      : args;
   try {
-    const { stdout, stderr } = await execFile(cmd, args, {
+    const { stdout, stderr } = await execFile(cmd, effectiveArgs, {
       cwd: opts.cwd,
       timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       maxBuffer: opts.maxBuffer ?? 10 * 1024 * 1024,
-      env: process.env,
+      env: opts.env ? { ...process.env, ...opts.env } : process.env,
       windowsHide: true,
       ...(opts.shell ? { shell: true } : {}),
     });
     return { stdout: stdout ?? '', stderr: stderr ?? '', ok: true };
   } catch (err: unknown) {
-    const e = err as { stdout?: string; stderr?: string };
+    const e = err as {
+      stdout?: string;
+      stderr?: string;
+      code?: string | number;
+      killed?: boolean;
+      signal?: string | null;
+      message?: string;
+    };
+    const stderrStr = typeof e?.stderr === 'string' ? e.stderr : '';
+    const fallbackMsg =
+      !stderrStr.trim() && typeof e?.message === 'string' && e.message.trim()
+        ? e.message.trim()
+        : '';
     return {
       stdout: typeof e?.stdout === 'string' ? e.stdout : '',
-      stderr: typeof e?.stderr === 'string' ? e.stderr : '',
+      stderr: stderrStr || fallbackMsg,
       ok: false,
+      code: e?.code,
+      killed: Boolean(e?.killed),
+      signal: e?.signal ?? null,
     };
   }
 }
@@ -618,6 +691,531 @@ export async function getRepoInfo(
   };
 }
 
+/**
+ * Inspects whether a local Git branch's commits are safely backed up on remote
+ * (live via `git ls-remote` with graceful fallback to local remote-tracking refs)
+ * or already merged into the repository's default branch.
+ */
+export async function inspectLocalBranchSafety(
+  repoPath: string,
+  rawBranch: string,
+): Promise<{ statusCode: number; result?: LocalBranchSafetyStatus; error?: string }> {
+  let branch: string;
+  try {
+    branch = assertSafeGitRef(rawBranch, 'branch');
+  } catch (err) {
+    return {
+      statusCode: 400,
+      error: err instanceof Error ? err.message : 'Tên nhánh Git không hợp lệ.',
+    };
+  }
+
+  const [localShaRes, branchesRes, currentRes, originUrlRes, upstreamRes] = await Promise.all([
+    safeExec('git', ['rev-parse', '--verify', `refs/heads/${branch}`], { cwd: repoPath }),
+    safeExec('git', ['branch', '--format=%(refname:short)'], { cwd: repoPath }),
+    safeExec('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: repoPath }),
+    safeExec('git', ['config', '--get', 'remote.origin.url'], { cwd: repoPath }),
+    safeExec('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', `${branch}@{upstream}`], {
+      cwd: repoPath,
+    }),
+  ]);
+
+  if (!localShaRes.ok || !localShaRes.stdout.trim()) {
+    return {
+      statusCode: 404,
+      error: `Nhánh local "${branch}" không tồn tại trong repo.`,
+    };
+  }
+
+  const localSha = localShaRes.stdout.trim();
+  const branches = branchesRes.ok
+    ? branchesRes.stdout
+        .split(/\r?\n/)
+        .map((b) => b.trim())
+        .filter(Boolean)
+    : [];
+  const defaultBranch = await detectDefaultBaseBranch(repoPath, branches);
+  const currentBranch = currentRes.ok ? currentRes.stdout.trim() : '';
+  const hasRemoteOrigin = originUrlRes.ok && originUrlRes.stdout.trim().length > 0;
+
+  // Resolve configured upstream remote/branch if present; otherwise probe origin/<branch>
+  const upstreamFull = upstreamRes.ok ? upstreamRes.stdout.trim() : '';
+  let remoteName = hasRemoteOrigin ? 'origin' : '';
+  let remoteBranch = branch;
+  if (upstreamFull && upstreamFull.includes('/')) {
+    const slashIdx = upstreamFull.indexOf('/');
+    remoteName = upstreamFull.slice(0, slashIdx);
+    remoteBranch = upstreamFull.slice(slashIdx + 1);
+  }
+
+  // Check whether branch is merged into local defaultBranch or origin/defaultBranch
+  const [mergedLocalDefaultRes, mergedOriginDefaultRes, aheadDefaultRes] = await Promise.all([
+    safeExec(
+      'git',
+      ['merge-base', '--is-ancestor', `refs/heads/${branch}`, `refs/heads/${defaultBranch}`],
+      { cwd: repoPath },
+    ),
+    remoteName
+      ? safeExec(
+          'git',
+          [
+            'merge-base',
+            '--is-ancestor',
+            `refs/heads/${branch}`,
+            `refs/remotes/${remoteName}/${defaultBranch}`,
+          ],
+          { cwd: repoPath },
+        )
+      : Promise.resolve({ ok: false, stdout: '', stderr: '' }),
+    safeExec('git', ['rev-list', '--count', `${defaultBranch}..refs/heads/${branch}`], {
+      cwd: repoPath,
+    }),
+  ]);
+
+  const mergedIntoDefault = mergedLocalDefaultRes.ok || mergedOriginDefaultRes.ok;
+  const commitsAheadOfDefault = aheadDefaultRes.ok
+    ? Math.max(0, Number.parseInt(aheadDefaultRes.stdout.trim(), 10) || 0)
+    : 0;
+
+  let existsOnRemote = false;
+  let remoteRef: string | undefined;
+  let remoteCheckSource: LocalBranchSafetyStatus['remoteCheckSource'] = remoteName
+    ? 'local-tracking-ref'
+    : 'no-remote';
+  let unpushedCommits = 0;
+
+  if (remoteName) {
+    const trackingRef = `refs/remotes/${remoteName}/${remoteBranch}`;
+    const [lsRemoteRes, trackingShaRes] = await Promise.all([
+      safeExec('git', ['ls-remote', '--heads', remoteName, `refs/heads/${remoteBranch}`], {
+        cwd: repoPath,
+        timeoutMs: 3500,
+        env: {
+          GIT_TERMINAL_PROMPT: '0',
+          ...(process.env.GIT_SSH_COMMAND ? {} : { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' }),
+        },
+      }),
+      safeExec('git', ['rev-parse', '--verify', trackingRef], { cwd: repoPath }),
+    ]);
+
+    const trackingSha = trackingShaRes.ok ? trackingShaRes.stdout.trim() : '';
+
+    if (lsRemoteRes.ok) {
+      remoteCheckSource = 'live-remote';
+      const match = lsRemoteRes.stdout.match(/^([0-9a-f]{40})\trefs\/heads\//m);
+      if (match?.[1]) {
+        const liveSha = match[1];
+        existsOnRemote = true;
+        remoteRef = `${remoteName}/${remoteBranch}`;
+        if (liveSha === localSha) {
+          unpushedCommits = 0;
+        } else {
+          const liveKnownRes = await safeExec('git', ['cat-file', '-e', `${liveSha}^{commit}`], {
+            cwd: repoPath,
+          });
+          if (liveKnownRes.ok) {
+            const countRes = await safeExec('git', ['rev-list', '--count', `${liveSha}..${localSha}`], {
+              cwd: repoPath,
+            });
+            unpushedCommits = countRes.ok
+              ? Math.max(0, Number.parseInt(countRes.stdout.trim(), 10) || 0)
+              : 1;
+          } else if (trackingSha) {
+            const countRes = await safeExec(
+              'git',
+              ['rev-list', '--count', `${trackingSha}..${localSha}`],
+              { cwd: repoPath },
+            );
+            unpushedCommits = countRes.ok
+              ? Math.max(0, Number.parseInt(countRes.stdout.trim(), 10) || 0)
+              : Math.max(1, commitsAheadOfDefault);
+          } else {
+            unpushedCommits = Math.max(1, commitsAheadOfDefault);
+          }
+        }
+      } else {
+        // Confirmed live: remote branch does not exist on server
+        existsOnRemote = false;
+      }
+    } else if (trackingSha) {
+      // Offline / non-interactive fallback to local remote-tracking ref
+      remoteCheckSource = 'local-tracking-ref';
+      existsOnRemote = true;
+      remoteRef = `${remoteName}/${remoteBranch}`;
+      if (trackingSha === localSha) {
+        unpushedCommits = 0;
+      } else {
+        const countRes = await safeExec(
+          'git',
+          ['rev-list', '--count', `${trackingSha}..${localSha}`],
+          { cwd: repoPath },
+        );
+        unpushedCommits = countRes.ok
+          ? Math.max(0, Number.parseInt(countRes.stdout.trim(), 10) || 0)
+          : Math.max(1, commitsAheadOfDefault);
+      }
+    }
+  }
+
+  if (!existsOnRemote) {
+    if (mergedIntoDefault) {
+      unpushedCommits = 0;
+    } else if (remoteName) {
+      // Count commits reachable from this branch that exist on NO remote tracking ref at all
+      const unbackedRes = await safeExec(
+        'git',
+        ['rev-list', '--count', `refs/heads/${branch}`, '--not', '--remotes'],
+        { cwd: repoPath },
+      );
+      unpushedCommits = unbackedRes.ok
+        ? Math.max(0, Number.parseInt(unbackedRes.stdout.trim(), 10) || 0)
+        : commitsAheadOfDefault;
+    } else {
+      unpushedCommits = commitsAheadOfDefault;
+    }
+  }
+
+  let remoteState: LocalBranchRemoteState;
+  let riskOfDataLoss: boolean;
+  let summary: string;
+
+  if (existsOnRemote && unpushedCommits === 0) {
+    remoteState = 'synced-remote';
+    riskOfDataLoss = false;
+    summary = `Nhánh đã có trên remote (${remoteRef}) và đồng bộ 100% (0 commit chưa push). Xóa ở local không làm mất source code.`;
+  } else if (existsOnRemote && unpushedCommits > 0) {
+    remoteState = 'ahead-of-remote';
+    riskOfDataLoss = !mergedIntoDefault;
+    summary = `Nhánh có trên remote (${remoteRef}) nhưng còn ${unpushedCommits} commit ở local chưa push. Nếu xóa bắt buộc (-D) sẽ mất ${unpushedCommits} commit chưa push này.`;
+  } else if (mergedIntoDefault) {
+    remoteState = 'local-only-merged';
+    riskOfDataLoss = false;
+    summary = `Không có nhánh tương ứng trên remote, nhưng toàn bộ commit đã được merge vào ${defaultBranch}. An toàn để xóa ở local.`;
+  } else if (unpushedCommits === 0 && commitsAheadOfDefault > 0 && remoteName) {
+    remoteState = 'synced-remote';
+    riskOfDataLoss = false;
+    summary = `Nhánh này không còn ref riêng trên remote, nhưng toàn bộ commit đã tồn tại trên remote khác (0 commit chỉ ở local).`;
+  } else {
+    remoteState = 'local-only-unmerged';
+    riskOfDataLoss = true;
+    const count = unpushedCommits || commitsAheadOfDefault;
+    summary =
+      count > 0
+        ? `CHƯA có trên remote và chưa merge vào ${defaultBranch} (còn ${count} commit chỉ nằm trên máy local). Hãy git push nếu cần giữ lại source code!`
+        : `CHƯA có trên remote và chưa merge vào ${defaultBranch}. Hãy kiểm tra kỹ trước khi xóa.`;
+  }
+
+  return {
+    statusCode: 200,
+    result: {
+      branch,
+      defaultBranch,
+      isCurrentBranch: currentBranch === branch,
+      hasRemoteOrigin: Boolean(remoteName),
+      existsOnRemote,
+      ...(remoteRef ? { remoteRef } : {}),
+      remoteCheckSource,
+      unpushedCommits,
+      mergedIntoDefault,
+      commitsAheadOfDefault,
+      remoteState,
+      riskOfDataLoss,
+      summary,
+    },
+  };
+}
+
+/**
+ * Safely deletes a local Git branch from `repoPath`.
+ * - Never deletes protected/default branches (`main`, `master`, `dev`, `develop`, `HEAD`, or detected default branch).
+ * - Uses `git branch -d` by default and returns `{ deleted: false, unmerged: true, code: 'BRANCH_NOT_MERGED' }`
+ *   if the branch has unmerged commits, allowing the caller to confirm `force: true` (`git branch -D`).
+ * - If the branch is currently checked out, either returns `CHECKED_OUT` or safely switches to `checkoutBase`
+ *   when the working tree has zero uncommitted tracked changes.
+ */
+export async function deleteLocalBranch(
+  repoPath: string,
+  rawBranch: string,
+  options: { force?: boolean; checkoutBase?: string } = {},
+): Promise<{ statusCode: number; result: DeleteLocalBranchResponse }> {
+  let branch: string;
+  try {
+    branch = assertSafeGitRef(rawBranch, 'branch');
+  } catch (err) {
+    return {
+      statusCode: 400,
+      result: {
+        deleted: false,
+        branch: rawBranch.trim(),
+        forced: false,
+        code: 'INVALID_BRANCH',
+        error: err instanceof Error ? err.message : 'Tên nhánh Git không hợp lệ.',
+      },
+    };
+  }
+
+  const refFormatRes = await safeExec('git', ['check-ref-format', '--branch', branch], {
+    cwd: repoPath,
+  });
+  if (!refFormatRes.ok) {
+    return {
+      statusCode: 400,
+      result: {
+        deleted: false,
+        branch,
+        forced: false,
+        code: 'INVALID_BRANCH',
+        error: `Tên nhánh "${branch}" không hợp lệ theo chuẩn Git.`,
+      },
+    };
+  }
+
+  const [branchesRes, currentRes, existsRes] = await Promise.all([
+    safeExec('git', ['branch', '--format=%(refname:short)'], { cwd: repoPath }),
+    safeExec('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: repoPath }),
+    safeExec('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], {
+      cwd: repoPath,
+    }),
+  ]);
+
+  const branches = branchesRes.ok
+    ? branchesRes.stdout
+        .split(/\r?\n/)
+        .map((b) => b.trim())
+        .filter(Boolean)
+    : [];
+  const defaultBranch = await detectDefaultBaseBranch(repoPath, branches);
+  const protectedDefaults = new Set([defaultBranch, 'main', 'master', 'dev', 'develop', 'HEAD']);
+
+  if (protectedDefaults.has(branch)) {
+    return {
+      statusCode: 400,
+      result: {
+        deleted: false,
+        branch,
+        forced: false,
+        code: 'PROTECTED_BRANCH',
+        error: `Không cho phép xóa nhánh chính/mặc định "${branch}".`,
+      },
+    };
+  }
+
+  if (!existsRes.ok) {
+    return {
+      statusCode: 404,
+      result: {
+        deleted: false,
+        branch,
+        forced: false,
+        code: 'NOT_FOUND',
+        error: `Nhánh local "${branch}" không còn tồn tại trong repo.`,
+      },
+    };
+  }
+
+  const currentBranch = currentRes.ok ? currentRes.stdout.trim() : '';
+  let switchedToBranch: string | undefined;
+
+  if (currentBranch === branch) {
+    const requestedBase = options.checkoutBase?.trim();
+    if (!requestedBase) {
+      return {
+        statusCode: 409,
+        result: {
+          deleted: false,
+          branch,
+          forced: false,
+          code: 'CHECKED_OUT',
+          error: `Bạn đang checkout nhánh "${branch}". Hãy chuyển sang nhánh khác (ví dụ: ${defaultBranch}) trước khi xóa.`,
+        },
+      };
+    }
+
+    let safeBase: string;
+    try {
+      safeBase = assertSafeGitRef(requestedBase, 'base branch');
+    } catch {
+      return {
+        statusCode: 400,
+        result: {
+          deleted: false,
+          branch,
+          forced: false,
+          code: 'INVALID_BRANCH',
+          error: `Nhánh đích "${requestedBase}" không hợp lệ.`,
+        },
+      };
+    }
+
+    if (safeBase === branch) {
+      return {
+        statusCode: 400,
+        result: {
+          deleted: false,
+          branch,
+          forced: false,
+          code: 'CHECKED_OUT',
+          error: `Không thể chuyển sang chính nhánh "${branch}" đang cần xóa.`,
+        },
+      };
+    }
+
+    const baseExistsRes = await safeExec(
+      'git',
+      ['show-ref', '--verify', '--quiet', `refs/heads/${safeBase}`],
+      { cwd: repoPath },
+    );
+    if (!baseExistsRes.ok) {
+      return {
+        statusCode: 400,
+        result: {
+          deleted: false,
+          branch,
+          forced: false,
+          code: 'NOT_FOUND',
+          error: `Nhánh đích "${safeBase}" chưa tồn tại ở local.`,
+        },
+      };
+    }
+
+    const dirtyRes = await safeExec('git', ['status', '--porcelain', '--untracked-files=no'], {
+      cwd: repoPath,
+    });
+    if (!dirtyRes.ok || dirtyRes.stdout.trim().length > 0) {
+      return {
+        statusCode: 409,
+        result: {
+          deleted: false,
+          branch,
+          forced: false,
+          code: 'DIRTY_WORKING_TREE',
+          error: `Working Tree đang có thay đổi chưa commit trên nhánh "${branch}". Hãy commit hoặc stash trước khi chuyển sang "${safeBase}" và xóa nhánh.`,
+        },
+      };
+    }
+
+    const switchRes = await safeExec('git', ['checkout', safeBase], { cwd: repoPath });
+    if (!switchRes.ok) {
+      return {
+        statusCode: 409,
+        result: {
+          deleted: false,
+          branch,
+          forced: false,
+          code: 'GIT_ERROR',
+          error:
+            extractFirstLine(switchRes.stderr) ||
+            `Không thể chuyển từ "${branch}" sang "${safeBase}".`,
+        },
+      };
+    }
+    switchedToBranch = safeBase;
+  }
+
+  const flag = options.force ? '-D' : '-d';
+  const delRes = await safeExec('git', ['branch', flag, '--', branch], { cwd: repoPath });
+  if (delRes.ok) {
+    return {
+      statusCode: 200,
+      result: {
+        deleted: true,
+        branch,
+        forced: Boolean(options.force),
+        ...(switchedToBranch ? { switchedToBranch } : {}),
+      },
+    };
+  }
+
+  const rawErr = delRes.stderr.trim() || delRes.stdout.trim();
+  if (!options.force && /not fully merged/i.test(rawErr)) {
+    return {
+      statusCode: 409,
+      result: {
+        deleted: false,
+        branch,
+        forced: false,
+        unmerged: true,
+        code: 'BRANCH_NOT_MERGED',
+        ...(switchedToBranch ? { switchedToBranch } : {}),
+        error: `Nhánh "${branch}" còn commit chưa được merge vào nhánh hiện tại (hoặc PR đã squash-merge trên GitHub). Bạn có thể chọn "Xóa bắt buộc (git branch -D)" nếu chắc chắn muốn xóa.`,
+      },
+    };
+  }
+
+  if (/used by worktree/i.test(rawErr)) {
+    return {
+      statusCode: 409,
+      result: {
+        deleted: false,
+        branch,
+        forced: false,
+        code: 'WORKTREE_IN_USE',
+        ...(switchedToBranch ? { switchedToBranch } : {}),
+        error: `Nhánh "${branch}" đang được mở trong một Git worktree/thư mục PR cô lập. Hãy xóa thư mục cô lập trước khi xóa nhánh.`,
+      },
+    };
+  }
+
+  // Handle concurrent delete race (e.g. double-click or external `git branch -d` between show-ref & delete)
+  if (/\bnot found\b|no such ref/i.test(rawErr)) {
+    return {
+      statusCode: 404,
+      result: {
+        deleted: false,
+        branch,
+        forced: Boolean(options.force),
+        code: 'NOT_FOUND',
+        ...(switchedToBranch ? { switchedToBranch } : {}),
+        error: `Nhánh local "${branch}" không còn tồn tại trong repo.`,
+      },
+    };
+  }
+
+  if (/cannot lock ref|unable to lock|file exists|reference already exists/i.test(rawErr)) {
+    const stillExists = await safeExec(
+      'git',
+      ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`],
+      { cwd: repoPath },
+    );
+    if (!stillExists.ok) {
+      return {
+        statusCode: 404,
+        result: {
+          deleted: false,
+          branch,
+          forced: Boolean(options.force),
+          code: 'NOT_FOUND',
+          ...(switchedToBranch ? { switchedToBranch } : {}),
+          error: `Nhánh local "${branch}" đã được xóa bởi một thao tác khác.`,
+        },
+      };
+    }
+    return {
+      statusCode: 409,
+      result: {
+        deleted: false,
+        branch,
+        forced: Boolean(options.force),
+        code: 'GIT_ERROR',
+        ...(switchedToBranch ? { switchedToBranch } : {}),
+        error: `Git đang khóa ref cho nhánh "${branch}" do có thao tác song song. Vui lòng thử lại.`,
+      },
+    };
+  }
+
+  return {
+    statusCode: 500,
+    result: {
+      deleted: false,
+      branch,
+      forced: Boolean(options.force),
+      code: 'GIT_ERROR',
+      ...(switchedToBranch ? { switchedToBranch } : {}),
+      error: extractFirstLine(rawErr) || `Không thể xóa nhánh local "${branch}".`,
+    },
+  };
+}
+
 function countDiffStatsFromRaw(rawDiff: string): {
   additions: number;
   deletions: number;
@@ -637,6 +1235,84 @@ function countDiffStatsFromRaw(rawDiff: string): {
     }
   }
   return { additions, deletions, changedFiles };
+}
+
+export async function computeGitDiffWithLargeDiffFallback(
+  repoPath: string,
+  resolvedBaseRef: string,
+  resolvedHeadRef: string,
+  options: {
+    useCommitRange: boolean;
+    displayRange: string;
+    maxBuffer?: number;
+    timeoutMs?: number;
+  },
+): Promise<{ stdout: string; filteredLargeDiff: boolean }> {
+  const maxBuffer = options.maxBuffer ?? DIFF_MAX_BUFFER;
+  const timeoutMs = options.timeoutMs ?? 45_000;
+  const commonDiffPrefix = [
+    '-c',
+    'core.quotepath=false',
+    '-c',
+    'diff.mnemonicPrefix=false',
+    'diff',
+    '--no-color',
+    '--no-ext-diff',
+  ];
+  const rangeExpr = options.useCommitRange
+    ? `${resolvedBaseRef}..${resolvedHeadRef}`
+    : `${resolvedBaseRef}...${resolvedHeadRef}`;
+
+  let diffRes = await safeExec('git', [...commonDiffPrefix, rangeExpr, '--'], {
+    cwd: repoPath,
+    timeoutMs,
+    maxBuffer,
+  });
+
+  // Only fall back to 2-dot diff for ref/merge-base issues (not buffer overflow or timeout)
+  if (!diffRes.ok && !isMaxBufferError(diffRes) && !isTimeoutError(diffRes)) {
+    diffRes = await safeExec('git', [...commonDiffPrefix, resolvedBaseRef, resolvedHeadRef, '--'], {
+      cwd: repoPath,
+      timeoutMs,
+      maxBuffer,
+    });
+  }
+
+  if (diffRes.ok) {
+    return { stdout: diffRes.stdout, filteredLargeDiff: false };
+  }
+
+  if (isMaxBufferError(diffRes)) {
+    const statRes = await safeExec('git', ['diff', '--shortstat', rangeExpr, '--'], {
+      cwd: repoPath,
+      timeoutMs: 15_000,
+    });
+    const shortStat = statRes.ok ? statRes.stdout.trim() : '';
+
+    const filteredRes = await safeExec(
+      'git',
+      [...commonDiffPrefix, rangeExpr, '--', ...LARGE_DIFF_BLOAT_EXCLUDES],
+      { cwd: repoPath, timeoutMs, maxBuffer },
+    );
+    if (filteredRes.ok) {
+      return { stdout: filteredRes.stdout, filteredLargeDiff: true };
+    }
+
+    const limitMb = Math.max(1, Math.round(maxBuffer / (1024 * 1024)));
+    throw new Error(
+      `Diff giữa ${options.displayRange} quá lớn${shortStat ? ` (${shortStat})` : ''} — vượt giới hạn bộ nhớ ${limitMb} MB ngay cả khi đã lọc bỏ docs/lockfile/build. Hãy so sánh một PR nhỏ hơn hoặc thu hẹp khoảng commit.`,
+    );
+  }
+
+  if (isTimeoutError(diffRes)) {
+    throw new Error(
+      `Quá thời gian tính git diff (${options.displayRange}) sau ${Math.round(timeoutMs / 1000)}s. Khoảng thay đổi quá lớn — hãy chọn PR/nhánh nhỏ hơn hoặc thu hẹp khoảng commit.`,
+    );
+  }
+
+  throw new Error(
+    `Failed to compute git diff (${options.displayRange}): ${diffRes.stderr.trim() || 'git diff failed'}`,
+  );
 }
 
 export async function fetchPrDiff(
@@ -691,26 +1367,26 @@ export async function fetchPrDiff(
             break;
           }
         }
-        const localFallbackDiff = resolvedBase
-          ? await safeExec(
-              'git',
-              [
-                '-c',
-                'core.quotepath=false',
-                '-c',
-                'diff.mnemonicPrefix=false',
-                'diff',
-                '--no-color',
-                '--no-ext-diff',
-                `${resolvedBase}...${prRef}`,
-                '--',
-              ],
-              { cwd: repoPath, timeoutMs: 30_000, maxBuffer: DIFF_MAX_BUFFER },
-            )
-          : { ok: false, stdout: '', stderr: '' };
+        let localFallbackStdout: string | null = null;
+        if (resolvedBase) {
+          try {
+            const fallback = await computeGitDiffWithLargeDiffFallback(
+              repoPath,
+              resolvedBase,
+              prRef,
+              {
+                useCommitRange: false,
+                displayRange: `${opts.baseRef ?? resolvedBase}..PR#${opts.prNumber}`,
+              },
+            );
+            localFallbackStdout = fallback.stdout;
+          } catch {
+            localFallbackStdout = null;
+          }
+        }
 
-        if (localFallbackDiff.ok) {
-          const cleanRawDiff = stripExcludedDiffSections(localFallbackDiff.stdout);
+        if (localFallbackStdout !== null) {
+          const cleanRawDiff = stripExcludedDiffSections(localFallbackStdout);
           const stats = countDiffStatsFromRaw(cleanRawDiff);
           const meta = await getCommitMeta(repoPath, prRef);
           const pr: PrSummary = {
@@ -866,44 +1542,17 @@ export async function fetchPrDiff(
   const resolvedBaseRef = useCommitRange ? baseRef : await resolveDiffRef(baseRef);
   const resolvedHeadRef = await resolveDiffRef(headRef);
 
-  // Try three-dot merge-base diff first for branches, fall back to two-dot diff (always with `--no-color`,
-  // `--no-ext-diff`, `-c diff.mnemonicPrefix=false`, `-c core.quotepath=false`, and `--`)
-  const commonDiffPrefix = [
-    '-c',
-    'core.quotepath=false',
-    '-c',
-    'diff.mnemonicPrefix=false',
-    'diff',
-    '--no-color',
-    '--no-ext-diff',
-  ];
-  let diffRes = useCommitRange
-    ? await safeExec('git', [...commonDiffPrefix, `${resolvedBaseRef}..${resolvedHeadRef}`, '--'], {
-        cwd: repoPath,
-        timeoutMs: 30_000,
-        maxBuffer: DIFF_MAX_BUFFER,
-      })
-    : await safeExec('git', [...commonDiffPrefix, `${resolvedBaseRef}...${resolvedHeadRef}`, '--'], {
-        cwd: repoPath,
-        timeoutMs: 30_000,
-        maxBuffer: DIFF_MAX_BUFFER,
-      });
+  const computedDiff = await computeGitDiffWithLargeDiffFallback(
+    repoPath,
+    resolvedBaseRef,
+    resolvedHeadRef,
+    {
+      useCommitRange,
+      displayRange: `${baseRef}..${headRef}`,
+    },
+  );
 
-  if (!diffRes.ok) {
-    diffRes = await safeExec('git', [...commonDiffPrefix, resolvedBaseRef, resolvedHeadRef, '--'], {
-      cwd: repoPath,
-      timeoutMs: 30_000,
-      maxBuffer: DIFF_MAX_BUFFER,
-    });
-  }
-
-  if (!diffRes.ok) {
-    throw new Error(
-      `Failed to compute git diff (${baseRef}..${headRef}): ${diffRes.stderr.trim() || 'git diff failed'}`,
-    );
-  }
-
-  const rawDiff = stripExcludedDiffSections(diffRes.stdout);
+  const rawDiff = stripExcludedDiffSections(computedDiff.stdout);
   const stats = countDiffStatsFromRaw(rawDiff);
   const meta = await getCommitMeta(repoPath, resolvedHeadRef);
   const isLocalBranch = !useCommitRange && headRef !== 'HEAD' && branches.includes(headRef);
@@ -920,7 +1569,10 @@ export async function fetchPrDiff(
     deletions: stats.deletions,
     changedFiles: stats.changedFiles,
     updatedAt: meta.updatedAt,
-    labels: [isLocalBranch ? 'local-branch' : 'commit-range'],
+    labels: [
+      isLocalBranch ? 'local-branch' : 'commit-range',
+      ...(computedDiff.filteredLargeDiff ? ['large-diff-code-only'] : []),
+    ],
   };
 
   return { pr, rawDiff };
@@ -1553,7 +2205,11 @@ export async function fetchGitHubPrCommentsWithStatus(
 
     const gqlRes = await safeExec('gh', args, { cwd: repoPath, timeoutMs: 12_000 });
     if (!gqlRes.ok || !gqlRes.stdout.trim()) {
-      gqlError = gqlRes.stderr.trim() || gqlRes.stdout.trim() || 'gh api graphql failed';
+      gqlError = extractGhApiErrorDetails(
+        gqlRes.stdout,
+        gqlRes.stderr,
+        'gh api graphql failed',
+      ).summary;
       gqlSucceeded = false;
       break;
     }
@@ -1631,7 +2287,11 @@ export async function fetchGitHubPrCommentsWithStatus(
   );
 
   if (!restRes.ok || !restRes.stdout.trim()) {
-    const restErr = restRes.stderr.trim() || restRes.stdout.trim() || 'gh api REST comments failed';
+    const restErr = extractGhApiErrorDetails(
+      restRes.stdout,
+      restRes.stderr,
+      'gh api REST comments failed',
+    ).summary;
     return {
       comments: [],
       synced: false,
@@ -2016,11 +2676,293 @@ export function convertSuggestionFencesToCodeBlocks(body: string, filePath = '')
   return out;
 }
 
+export interface GhApiErrorDetails {
+  summary: string;
+  details: string[];
+  rawCombined: string;
+}
+
+/**
+ * `gh api` writes the generic HTTP status to stderr (e.g. `gh: Unprocessable Entity (HTTP 422)`)
+ * while writing GitHub's structured JSON error body (`{ message, errors }`) to stdout.
+ * Reading only `stderr || stdout` discards the real reason in `stdout`.
+ */
+export function extractGhApiErrorDetails(
+  stdout: string,
+  stderr: string,
+  fallback = 'GitHub API request failed',
+): GhApiErrorDetails {
+  const stdoutTrim = (stdout || '').trim();
+  // Strip noisy CLI hints (e.g. `hint: ...`) if gh appends them to stderr
+  const stderrLines = (stderr || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('hint:'));
+  const stderrClean = stderrLines.join(' ').trim();
+
+  const details: string[] = [];
+  let topMessage = '';
+
+  if (stdoutTrim) {
+    try {
+      const parsed = JSON.parse(stdoutTrim) as {
+        message?: unknown;
+        errors?: unknown;
+      };
+      if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+        topMessage = parsed.message.trim();
+      }
+      if (Array.isArray(parsed?.errors)) {
+        for (const item of parsed.errors) {
+          if (typeof item === 'string' && item.trim()) {
+            details.push(item.trim());
+          } else if (item && typeof item === 'object') {
+            const obj = item as {
+              message?: unknown;
+              field?: unknown;
+              resource?: unknown;
+              code?: unknown;
+            };
+            const msg = typeof obj.message === 'string' ? obj.message.trim() : '';
+            const field = typeof obj.field === 'string' ? obj.field.trim() : '';
+            const code = typeof obj.code === 'string' ? obj.code.trim() : '';
+            const resource = typeof obj.resource === 'string' ? obj.resource.trim() : '';
+            if (msg) {
+              if (field && !msg.toLowerCase().includes(field.toLowerCase())) {
+                details.push(`${field}: ${msg}`);
+              } else {
+                details.push(msg);
+              }
+            } else if (field || code || resource) {
+              details.push(
+                [resource, field, code ? `(${code})` : ''].filter(Boolean).join(' ').trim(),
+              );
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-JSON stdout (e.g. plain text error from proxy/CLI)
+      if (!stderrClean || !stderrClean.includes(stdoutTrim)) {
+        details.push(stdoutTrim);
+      }
+    }
+  }
+
+  const rawCombined = [stderrClean, topMessage, ...details, stdoutTrim]
+    .filter(Boolean)
+    .join('\n');
+
+  let summary: string;
+  if (details.length > 0) {
+    const joinedDetails = details.join('; ');
+    if (stderrClean && !stderrClean.toLowerCase().includes(joinedDetails.toLowerCase())) {
+      summary = `${stderrClean} — ${joinedDetails}`;
+    } else {
+      summary = joinedDetails;
+    }
+  } else if (topMessage) {
+    if (stderrClean && !stderrClean.toLowerCase().includes(topMessage.toLowerCase())) {
+      summary = `${stderrClean} — ${topMessage}`;
+    } else {
+      summary = stderrClean || topMessage;
+    }
+  } else {
+    summary = stderrClean || stdoutTrim || fallback;
+  }
+
+  return { summary, details, rawCombined };
+}
+
+export function formatGitHubReviewPublishError(
+  res: { stdout: string; stderr: string },
+  prNumber: number,
+): string {
+  const { summary, details, rawCombined } = extractGhApiErrorDetails(
+    res.stdout,
+    res.stderr,
+    'GitHub API review submission failed',
+  );
+
+  if (/only have one pending review/i.test(rawCombined)) {
+    return `PR #${prNumber} đã có sẵn một Pending Draft Review trên GitHub. Hãy mở PR trên GitHub để hoàn tất hoặc xóa bản nháp đó, hoặc chuyển sang chế độ Comment Review / Request Changes.`;
+  }
+
+  if (/can\s*not request changes on your own pull request/i.test(rawCombined)) {
+    return `GitHub không cho phép dùng chế độ Request Changes trên PR do chính bạn tạo. Hãy chuyển sang chế độ Comment Review hoặc Pending Draft Review.`;
+  }
+
+  if (/can\s*not approve your own pull request/i.test(rawCombined)) {
+    return `GitHub không cho phép Approve PR do chính bạn tạo. Hãy chuyển sang chế độ Comment Review hoặc nhờ thành viên khác phê duyệt.`;
+  }
+
+  if (/commit_id.*not part of the pull request/i.test(rawCombined)) {
+    return `Commit của phiên review này đã cũ hoặc không còn thuộc PR #${prNumber} trên GitHub. Hãy cập nhật/quét lại PR rồi thử đẩy lại.`;
+  }
+
+  if (
+    /must be part of the diff|line could not be resolved|path is invalid/i.test(rawCombined)
+  ) {
+    const detailText = details.length > 0 ? ` (${details.join('; ')})` : '';
+    return `Một số dòng comment không còn khớp với diff mới nhất của PR #${prNumber} trên GitHub${detailText}. Hãy cập nhật/quét lại PR rồi thử đẩy lại.`;
+  }
+
+  return summary;
+}
+
+async function findExistingPendingReview(
+  repoPath: string,
+  ownerRepo: string,
+  prNumber: number,
+  options?: { includeCommentCount?: boolean },
+): Promise<{
+  id?: number;
+  htmlUrl?: string;
+  filesUrl: string;
+  commitId?: string;
+  commentCount?: number;
+}> {
+  const filesUrl = `https://github.com/${ownerRepo}/pull/${prNumber}/files`;
+  try {
+    const res = await safeExec(
+      'gh',
+      ['api', `repos/${ownerRepo}/pulls/${prNumber}/reviews?per_page=100`],
+      { cwd: repoPath, timeoutMs: 6_000 },
+    );
+    if (!res.ok || !res.stdout.trim()) {
+      return { filesUrl };
+    }
+    const parsed = JSON.parse(res.stdout) as Array<{
+      id?: number;
+      state?: string;
+      html_url?: string;
+      commit_id?: string;
+    }>;
+    if (!Array.isArray(parsed)) {
+      return { filesUrl };
+    }
+    // GitHub REST API only exposes PENDING reviews belonging to the authenticated user.
+    const pending = parsed.find((r) => r && r.state === 'PENDING');
+    if (!pending) {
+      return { filesUrl };
+    }
+    const htmlUrl =
+      typeof pending.html_url === 'string' && pending.html_url.trim()
+        ? pending.html_url.trim()
+        : typeof pending.id === 'number'
+          ? `https://github.com/${ownerRepo}/pull/${prNumber}#pullrequestreview-${pending.id}`
+          : undefined;
+
+    let commentCount: number | undefined;
+    if (options?.includeCommentCount && typeof pending.id === 'number') {
+      const commentsRes = await safeExec(
+        'gh',
+        ['api', `repos/${ownerRepo}/pulls/${prNumber}/reviews/${pending.id}/comments?per_page=100`],
+        { cwd: repoPath, timeoutMs: 5_000 },
+      );
+      if (commentsRes.ok && commentsRes.stdout.trim()) {
+        try {
+          const parsedComments = JSON.parse(commentsRes.stdout) as unknown;
+          if (Array.isArray(parsedComments)) {
+            commentCount = parsedComments.length;
+          }
+        } catch {
+          // ignore non-critical comment count parse error
+        }
+      }
+    }
+
+    return {
+      ...(typeof pending.id === 'number' ? { id: pending.id } : {}),
+      ...(htmlUrl ? { htmlUrl } : {}),
+      ...(typeof pending.commit_id === 'string' && pending.commit_id.trim()
+        ? { commitId: pending.commit_id.trim() }
+        : {}),
+      ...(commentCount !== undefined ? { commentCount } : {}),
+      filesUrl,
+    };
+  } catch {
+    return { filesUrl };
+  }
+}
+
+export async function getExistingPendingGitHubReview(
+  repoPath: string,
+  prNumber: number,
+): Promise<GitHubPendingReviewStatus> {
+  try {
+    const ownerRepo = await resolveOwnerRepo(repoPath);
+    const info = await findExistingPendingReview(repoPath, ownerRepo, prNumber, {
+      includeCommentCount: true,
+    });
+    if (typeof info.id === 'number' && info.htmlUrl) {
+      return {
+        hasPending: true,
+        review: {
+          id: info.id,
+          htmlUrl: info.htmlUrl,
+          filesUrl: info.filesUrl,
+          ...(info.commitId ? { commitId: info.commitId } : {}),
+          ...(info.commentCount !== undefined ? { commentCount: info.commentCount } : {}),
+        },
+      };
+    }
+    return { hasPending: false };
+  } catch (err: unknown) {
+    return {
+      hasPending: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function deletePendingGitHubReview(
+  repoPath: string,
+  prNumber: number,
+  reviewId: number,
+): Promise<GitHubDeletePendingReviewResult> {
+  if (!Number.isInteger(reviewId) || reviewId <= 0) {
+    return { deleted: false, error: 'Invalid GitHub review ID' };
+  }
+  try {
+    const ownerRepo = await resolveOwnerRepo(repoPath);
+    const res = await safeExec(
+      'gh',
+      [
+        'api',
+        `repos/${ownerRepo}/pulls/${prNumber}/reviews/${reviewId}`,
+        '--method',
+        'DELETE',
+      ],
+      { cwd: repoPath, timeoutMs: 12_000 },
+    );
+    if (!res.ok) {
+      const details = extractGhApiErrorDetails(
+        res.stdout,
+        res.stderr,
+        'Không thể xóa Pending Review trên GitHub',
+      );
+      return {
+        deleted: false,
+        reviewId,
+        error: details.summary,
+      };
+    }
+    return { deleted: true, reviewId };
+  } catch (err: unknown) {
+    return {
+      deleted: false,
+      reviewId,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function publishGitHubReview(
   repoPath: string,
   prNumber: number,
   req: {
-    mode: 'pending-draft' | 'comment' | 'request-changes';
+    mode: GitHubPublishMode;
     summaryBody: string;
     comments?: GitHubReviewCommentPayload[];
   },
@@ -2129,20 +3071,30 @@ export async function publishGitHubReview(
       payload.event = 'COMMENT';
     } else if (req.mode === 'request-changes') {
       payload.event = 'REQUEST_CHANGES';
+    } else if (req.mode === 'approve') {
+      payload.event = 'APPROVE';
     }
 
     const res = await runGhApiWithStdin(repoPath, endpoint, JSON.stringify(payload));
     if (!res.ok) {
-      const rawErr = res.stderr.trim() || res.stdout.trim() || 'GitHub API review submission failed';
-      const friendlyErr = /only have one pending review/i.test(rawErr)
-        ? `PR #${prNumber} đã có sẵn một Pending Draft Review trên GitHub. Hãy mở PR trên GitHub để hoàn tất/xóa bản nháp đó, hoặc chuyển sang chế độ Comment / Request Changes.`
-        : rawErr;
+      const errorDetails = extractGhApiErrorDetails(
+        res.stdout,
+        res.stderr,
+        'GitHub API review submission failed',
+      );
+      const friendlyErr = formatGitHubReviewPublishError(res, prNumber);
+      const pendingInfo = /only have one pending review/i.test(errorDetails.rawCombined)
+        ? await findExistingPendingReview(repoPath, ownerRepo, prNumber)
+        : undefined;
       return {
         success: false,
         postedComments: 0,
         skippedComments: skippedDuplicates + outOfDiffNotes.length + commentsToPost.length,
         skippedDuplicates,
         skippedOutOfDiff: outOfDiffNotes.length,
+        ...(pendingInfo?.htmlUrl ? { existingPendingReviewUrl: pendingInfo.htmlUrl } : {}),
+        ...(pendingInfo?.filesUrl ? { existingPendingReviewFilesUrl: pendingInfo.filesUrl } : {}),
+        ...(pendingInfo?.id !== undefined ? { existingPendingReviewId: pendingInfo.id } : {}),
         error: friendlyErr,
       };
     }

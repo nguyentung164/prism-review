@@ -27,6 +27,7 @@ import {
   type CreateManualFindingRequest,
   type CreateManualFindingResponse,
   type CrossExamRequest,
+  type DeleteLocalBranchRequest,
   type DeleteManualFindingResponse,
   type DryRunRuleRequest,
   type EnvironmentStatus,
@@ -75,15 +76,19 @@ import { AutopilotDaemon, createPipelinePreScanner } from './autopilot/autopilot
 import {
   cleanupAllIsolatedWorkspaces,
   deleteIsolatedWorkspace,
+  deleteLocalBranch,
   deleteWorkspaceMirror,
   detectEnvironment,
   detectInstalledEditors,
   fetchGitHubPrComments,
   fetchMultiPrInbox,
+  deletePendingGitHubReview,
   findIsolatedWorkspaceByPath,
+  getExistingPendingGitHubReview,
   getHeadCommitSha,
   getIsolatedWorkspaceById,
   getRepoInfo,
+  inspectLocalBranchSafety,
   inspectRemoteRepo,
   linkRunToIsolatedWorkspace,
   listIsolatedWorkspaces,
@@ -1385,6 +1390,52 @@ export function createPrismServer(
         return;
       }
 
+      // ── GET /api/repo/branch-safety?repoPath=...&branch=... ────────────
+      if (method === 'GET' && pathname === '/api/repo/branch-safety') {
+        const repoPath = url.searchParams.get('repoPath');
+        const branch = url.searchParams.get('branch');
+        if (!repoPath || !branch) {
+          await replyError(400, 'Query parameters repoPath and branch are required');
+          return;
+        }
+        const validated = await validateGitRepoPath(repoPath);
+        if (!validated.ok) {
+          await replyError(validated.statusCode, validated.error);
+          return;
+        }
+        const check = await inspectLocalBranchSafety(validated.realRepoPath, branch);
+        if (!check.result) {
+          await replyError(check.statusCode, check.error || 'Không thể kiểm tra trạng thái nhánh');
+          return;
+        }
+        await replyJson(200, check.result);
+        return;
+      }
+
+      // ── POST /api/repo/delete-branch { repoPath, branch, force?, checkoutBase? } ──
+      if (method === 'POST' && pathname === '/api/repo/delete-branch') {
+        const body = await readJsonBody<DeleteLocalBranchRequest>(req);
+        if (!body?.repoPath || !body?.branch) {
+          await replyError(400, 'Thiếu repoPath hoặc branch');
+          return;
+        }
+        const validated = await validateGitRepoPath(body.repoPath);
+        if (!validated.ok) {
+          await replyError(validated.statusCode, validated.error);
+          return;
+        }
+        const { statusCode, result } = await deleteLocalBranch(
+          validated.realRepoPath,
+          body.branch,
+          {
+            force: Boolean(body.force),
+            checkoutBase: body.checkoutBase
+          }
+        );
+        await replyJson(statusCode, result);
+        return;
+      }
+
       // ── GET /api/repo/file-slice?repoPath=...&filePath=...&line=...&radius=15&headRef=... ──
       if (method === 'GET' && pathname === '/api/repo/file-slice') {
         const repoPath = url.searchParams.get('repoPath');
@@ -1691,18 +1742,39 @@ export function createPrismServer(
           await replyError(validated.statusCode, validated.error);
           return;
         }
-        const imported = await importRepoRules(
-          {
-            repoPath: validated.realRepoPath,
-            filePaths: body.filePaths,
-            extraFilePaths: body.extraFilePaths,
-            provider: body.provider,
-            save: body.save,
-            maxRulesPerFile: body.maxRulesPerFile
-          },
-          db
-        );
-        await replyJson(200, imported);
+        const importAbort = new AbortController();
+        const onClientClose = () => {
+          if (!res.writableEnded) {
+            importAbort.abort();
+          }
+        };
+        res.once('close', onClientClose);
+        try {
+          const imported = await importRepoRules(
+            {
+              repoPath: validated.realRepoPath,
+              filePaths: body.filePaths,
+              extraFilePaths: body.extraFilePaths,
+              provider: body.provider,
+              save: body.save,
+              maxRulesPerFile: body.maxRulesPerFile
+            },
+            db,
+            { signal: importAbort.signal }
+          );
+          if (!res.writableEnded && !importAbort.signal.aborted) {
+            await replyJson(200, imported);
+          }
+        } catch (err) {
+          if (!res.writableEnded && !importAbort.signal.aborted) {
+            await replyError(
+              extractErrorStatusCode(err, 500),
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+        } finally {
+          res.off('close', onClientClose);
+        }
         return;
       }
 
@@ -2183,6 +2255,13 @@ export function createPrismServer(
           await replyError(400, 'naturalLanguage is required');
           return;
         }
+        const compileAbort = new AbortController();
+        const onCompileClose = () => {
+          if (!res.writableEnded) {
+            compileAbort.abort();
+          }
+        };
+        res.once('close', onCompileClose);
         try {
           const compiled = await compileNaturalLanguageRule(
             {
@@ -2191,16 +2270,23 @@ export function createPrismServer(
               sampleCode: body.sampleCode,
               provider: body.provider ?? 'heuristic'
             },
-            db
+            db,
+            { signal: compileAbort.signal }
           );
-          await replyJson(200, compiled);
+          if (!res.writableEnded && !compileAbort.signal.aborted) {
+            await replyJson(200, compiled);
+          }
         } catch (err) {
-          const fallbackStatus =
-            err instanceof Error && err.name === 'RuleCompilerBudgetBlockedError' ? 402 : 500;
-          await replyError(
-            extractErrorStatusCode(err, fallbackStatus),
-            err instanceof Error ? err.message : String(err)
-          );
+          if (!res.writableEnded && !compileAbort.signal.aborted) {
+            const fallbackStatus =
+              err instanceof Error && err.name === 'RuleCompilerBudgetBlockedError' ? 402 : 500;
+            await replyError(
+              extractErrorStatusCode(err, fallbackStatus),
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+        } finally {
+          res.off('close', onCompileClose);
         }
         return;
       }
@@ -3772,6 +3858,55 @@ export function createPrismServer(
           summary: updatedPair.summary,
           ...(createdSuppressionId ? { suppressionId: createdSuppressionId } : {})
         });
+        return;
+      }
+
+      // ── GET /api/runs/:runId/github-pending-review ─────────────────────
+      const pendingReviewMatch = pathname.match(/^\/api\/runs\/([^/]+)\/github-pending-review$/);
+      if (method === 'GET' && pendingReviewMatch) {
+        const runId = safeDecodeParam(pendingReviewMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        if (!run.pr.number) {
+          await replyJson(200, { hasPending: false });
+          return;
+        }
+        const status = await getExistingPendingGitHubReview(run.repoPath, run.pr.number);
+        await replyJson(200, status);
+        return;
+      }
+
+      // ── DELETE /api/runs/:runId/github-pending-review/:reviewId ────────
+      const deletePendingReviewMatch = pathname.match(
+        /^\/api\/runs\/([^/]+)\/github-pending-review\/(\d+)$/
+      );
+      if (method === 'DELETE' && deletePendingReviewMatch) {
+        if (
+          companionDevice &&
+          companionBridge.getEffectivePermissionMode(companionDevice) === 'triage-only'
+        ) {
+          await replyError(403, 'Companion device in triage-only mode cannot delete GitHub reviews.');
+          return;
+        }
+        const runId = safeDecodeParam(deletePendingReviewMatch[1]);
+        const reviewId = Number(deletePendingReviewMatch[2]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        if (!run.pr.number) {
+          await replyJson(200, {
+            deleted: false,
+            error: 'This review run is not linked to a GitHub PR number.'
+          });
+          return;
+        }
+        const result = await deletePendingGitHubReview(run.repoPath, run.pr.number, reviewId);
+        await replyJson(200, result);
         return;
       }
 

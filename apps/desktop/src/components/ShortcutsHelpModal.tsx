@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   BookOpen,
@@ -19,7 +19,6 @@ import {
   Plug,
   Radio,
   Search,
-  Send,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -122,7 +121,7 @@ const SHORTCUTS: Array<{ keys: string[]; label: string; group: 'nav' | 'triage' 
     group: 'studio'
   },
   {
-    keys: ['O'],
+    keys: ['Phím O'],
     label: 'Mở lỗi / file hiện tại trực tiếp trong Editor (Cursor / VS Code / Zed)',
     group: 'studio'
   },
@@ -153,7 +152,7 @@ const GLOSSARY: Array<{ term: string; badge: string; explanation: string }> = [
   },
   {
     term: 'Trùng lặp (Repo DNA)',
-    badge: 'Chống đẻ thừa',
+    badge: 'Chống trùng lặp',
     explanation:
       'Đối chiếu constant, enum, interface, pipe, validator mới tạo trong PR với toàn bộ tài sản dùng chung sẵn có trong repo để chống AI viết lại cái đã có.'
   },
@@ -453,6 +452,18 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
   const [selectedStepId, setSelectedStepId] = useState<string>('step-1');
   const [featureCat, setFeatureCat] = useState<FeatureCategory>('all');
   const [shortcutQuery, setShortcutQuery] = useState('');
+  const [canScrollGlossaryDown, setCanScrollGlossaryDown] = useState(false);
+  const glossaryListRef = useRef<HTMLDivElement | null>(null);
+
+  const syncGlossaryScrollFade = useCallback(() => {
+    const el = glossaryListRef.current;
+    if (!el) {
+      setCanScrollGlossaryDown(false);
+      return;
+    }
+    const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setCanScrollGlossaryDown(remaining > 6);
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -485,6 +496,26 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
         g.badge.toLowerCase().includes(q)
     );
   }, [shortcutQuery]);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'shortcuts') {
+      setCanScrollGlossaryDown(false);
+      return;
+    }
+    const raf = window.requestAnimationFrame(syncGlossaryScrollFade);
+    const el = glossaryListRef.current;
+    let ro: ResizeObserver | null = null;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncGlossaryScrollFade);
+      ro.observe(el);
+    }
+    window.addEventListener('resize', syncGlossaryScrollFade);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener('resize', syncGlossaryScrollFade);
+    };
+  }, [open, activeTab, filteredGlossary.length, syncGlossaryScrollFade]);
 
   if (!open) return null;
 
@@ -693,7 +724,13 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
         </div>
 
         {/* Body Content */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-3.5">
+        <div
+          className={`min-h-0 flex-1 px-5 py-3.5 ${
+            activeTab === 'shortcuts'
+              ? 'flex flex-col overflow-y-auto md:overflow-hidden'
+              : 'overflow-y-auto'
+          }`}
+        >
           {/* TAB 1: 5-Minute Newcomer Workflow */}
           {activeTab === 'quickstart' && (
             <div className="flex flex-col gap-3">
@@ -963,9 +1000,9 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
 
           {/* TAB 3: Keyboard Shortcuts & Glossary */}
           {activeTab === 'shortcuts' && (
-            <div className="flex flex-col gap-4">
+            <div className="flex min-h-0 flex-1 flex-col gap-4">
               {/* Quick Search Filter */}
-              <div className="flex items-center gap-2 rounded-xl bg-[var(--bg-canvas)]/70 px-3 py-2">
+              <div className="flex shrink-0 items-center gap-2 rounded-xl bg-[var(--bg-canvas)]/70 px-3 py-2">
                 <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                 <input
                   type="text"
@@ -985,10 +1022,10 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+              <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 md:grid-cols-2">
                 {/* Left Column: Keyboard Shortcuts */}
-                <section className="flex flex-col gap-2.5">
-                  <div className="flex items-center justify-between">
+                <section className="flex min-h-0 flex-col gap-2.5">
+                  <div className="flex shrink-0 items-center justify-between">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                       <Keyboard className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
                       <span>Phím tắt tăng tốc ({filteredShortcuts.length})</span>
@@ -997,37 +1034,46 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
                       Hỗ trợ toàn Cockpit
                     </span>
                   </div>
-                  <div className="flex flex-col gap-0.5 rounded-2xl bg-[var(--bg-canvas)]/60 p-1.5">
-                    {filteredShortcuts.length === 0 ? (
-                      <div className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">
-                        Không có phím tắt nào khớp “{shortcutQuery}”
-                      </div>
-                    ) : (
-                      filteredShortcuts.map((sc, idx) => (
-                        <div
-                          key={idx}
-                          className="flex items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-xs transition-colors hover:bg-[var(--bg-hover)]"
-                        >
-                          <span className="text-[var(--text-secondary)]">{sc.label}</span>
-                          <div className="flex shrink-0 items-center gap-1">
-                            {sc.keys.map((k, kIdx) => (
-                              <kbd
-                                key={kIdx}
-                                className="rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)]"
-                              >
-                                {k}
-                              </kbd>
-                            ))}
-                          </div>
+                  <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+                    <div className="flex flex-col gap-0.5 rounded-2xl bg-[var(--bg-canvas)]/60 p-1.5">
+                      {filteredShortcuts.length === 0 ? (
+                        <div className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">
+                          Không có phím tắt nào khớp “{shortcutQuery}”
                         </div>
-                      ))
-                    )}
+                      ) : (
+                        filteredShortcuts.map((sc, idx) => (
+                          <div
+                            key={idx}
+                            className="flex items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-xs transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <span className="text-[var(--text-secondary)]">{sc.label}</span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {sc.keys.map((k, kIdx) => {
+                                const isProportionalPill = k === 'Phím O';
+                                return (
+                                  <kbd
+                                    key={kIdx}
+                                    className={`rounded-md bg-[var(--bg-surface-2)] py-0.5 text-[10.5px] font-semibold text-[var(--text-primary)] ${
+                                      isProportionalPill
+                                        ? 'px-2 font-sans tracking-tight'
+                                        : 'px-1.5 font-mono'
+                                    }`}
+                                  >
+                                    {k}
+                                  </kbd>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
                   </div>
                 </section>
 
                 {/* Right Column: Plain-Vietnamese Glossary */}
-                <section className="flex flex-col gap-2.5">
-                  <div className="flex items-center justify-between">
+                <section className="flex min-h-0 flex-col gap-2.5">
+                  <div className="flex shrink-0 items-center justify-between">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                       <BookOpen className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
                       <span>Thuật ngữ PrismReview ({filteredGlossary.length})</span>
@@ -1036,31 +1082,47 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
                       Giải thích dễ hiểu
                     </span>
                   </div>
-                  <div className="flex flex-col gap-2">
-                    {filteredGlossary.length === 0 ? (
-                      <div className="rounded-2xl bg-[var(--bg-canvas)]/60 px-3 py-6 text-center text-xs text-[var(--text-muted)]">
-                        Không có thuật ngữ nào khớp “{shortcutQuery}”
-                      </div>
-                    ) : (
-                      filteredGlossary.map((item) => (
-                        <div
-                          key={item.term}
-                          className="rounded-2xl bg-[var(--bg-canvas)]/60 px-3.5 py-2.5"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-[var(--text-primary)]">
-                              {item.term}
-                            </span>
-                            <span className="rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[9.5px] font-medium text-[var(--text-muted)]">
-                              {item.badge}
-                            </span>
-                          </div>
-                          <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                            {item.explanation}
-                          </p>
+                  <div className="relative min-h-0 flex-1">
+                    <div
+                      ref={glossaryListRef}
+                      onScroll={syncGlossaryScrollFade}
+                      className="flex h-full max-h-[460px] flex-col gap-2 overflow-y-auto pb-7 pr-0.5 md:max-h-none"
+                    >
+                      {filteredGlossary.length === 0 ? (
+                        <div className="rounded-2xl bg-[var(--bg-canvas)]/60 px-3 py-6 text-center text-xs text-[var(--text-muted)]">
+                          Không có thuật ngữ nào khớp “{shortcutQuery}”
                         </div>
-                      ))
-                    )}
+                      ) : (
+                        filteredGlossary.map((item) => (
+                          <div
+                            key={item.term}
+                            className="rounded-2xl bg-[var(--bg-canvas)]/60 px-3.5 py-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                                {item.term}
+                              </span>
+                              <span className="rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[9.5px] font-medium text-[var(--text-muted)]">
+                                {item.badge}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                              {item.explanation}
+                            </p>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                    <div
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute inset-x-0 bottom-0 h-10 transition-opacity duration-150 ${
+                        canScrollGlossaryDown ? 'opacity-100' : 'opacity-0'
+                      }`}
+                      style={{
+                        background:
+                          'linear-gradient(to top, var(--bg-glass-strong) 20%, transparent 100%)'
+                      }}
+                    />
                   </div>
                 </section>
               </div>
@@ -1085,19 +1147,6 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
               <CheckCircle2 className="h-3.5 w-3.5" />
               Sẵn sàng review
             </span>
-            {hasActiveRun && onOpenExportModal && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenExportModal();
-                }}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-2)]"
-              >
-                <Send className="h-3 w-3 text-violet-700 dark:text-violet-300" />
-                Xuất Review
-              </button>
-            )}
             {!hasActiveRun && onStartDemo && (
               <button
                 type="button"
@@ -1111,6 +1160,13 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
                 Thử PR mẫu 129 file
               </button>
             )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center rounded-lg bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-2)]"
+            >
+              Đã hiểu
+            </button>
           </div>
         </div>
       </div>

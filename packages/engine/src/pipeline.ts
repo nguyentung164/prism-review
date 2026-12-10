@@ -1177,7 +1177,14 @@ export class ReviewPipelineManager extends EventEmitter {
     });
   }
 
-  private async getOrScanRepoDNA(repoPath: string, baseRef?: string): Promise<RepoDNA> {
+  private async getOrScanRepoDNA(
+    repoPath: string,
+    baseRef?: string,
+    signal?: AbortSignal
+  ): Promise<RepoDNA> {
+    if (signal?.aborted) {
+      throw new Error('Run cancelled by user');
+    }
     const normalizedBaseRef =
       baseRef && baseRef.trim().length > 0 ? baseRef.trim() : undefined;
     let expectedCommitSha: string | undefined;
@@ -1202,10 +1209,13 @@ export class ReviewPipelineManager extends EventEmitter {
         return cached;
       }
     }
-    const fresh = await scanRepoDNA(
-      repoPath,
-      normalizedBaseRef ? { baseRef: normalizedBaseRef } : undefined
-    );
+    const fresh = await scanRepoDNA(repoPath, {
+      ...(normalizedBaseRef ? { baseRef: normalizedBaseRef } : {}),
+      ...(signal ? { signal } : {})
+    });
+    if (signal?.aborted) {
+      throw new Error('Run cancelled by user');
+    }
     this.db.saveRepoDNA(fresh, { baseRef: normalizedBaseRef });
     return fresh;
   }
@@ -1277,7 +1287,7 @@ export class ReviewPipelineManager extends EventEmitter {
         runId,
         stage: 'parsing-diff',
         percent: 15,
-        message: 'Parsing unified diff, detecting moved code blocks & collapsing noise files...',
+        message: 'Đang tách diff, phát hiện khối code di chuyển & thu gọn file nhiễu...',
         timestamp: new Date().toISOString()
       });
 
@@ -1306,12 +1316,12 @@ export class ReviewPipelineManager extends EventEmitter {
         runId,
         stage: 'scanning-dna',
         percent: 25,
-        message: 'Loading Repo DNA (shared assets, folder blueprint & Golden Patterns)...',
+        message: 'Đang nạp Repo DNA (tài sản dùng chung, cấu trúc thư mục & Golden Patterns)...',
         timestamp: new Date().toISOString()
       });
 
       const [dna, localHeadCommitSha] = await Promise.all([
-        this.getOrScanRepoDNA(repoPath, pr.baseRef),
+        this.getOrScanRepoDNA(repoPath, pr.baseRef, signal),
         getHeadCommitSha(repoPath, pr.source === 'working-tree' ? 'HEAD' : pr.headRef).catch(
           () => undefined
         )
@@ -1429,7 +1439,7 @@ export class ReviewPipelineManager extends EventEmitter {
         runId,
         stage: 'running-ast',
         percent: 42,
-        message: `Running Angular AST, native ast-grep & code hygiene checks on ${reviewableUnitCount} reviewable units...`,
+        message: `Đang kiểm tra AST, ast-grep & code hygiene trên ${reviewableUnitCount} nhóm logic...`,
         timestamp: new Date().toISOString()
       });
 
@@ -1453,7 +1463,7 @@ export class ReviewPipelineManager extends EventEmitter {
         runId,
         stage: 'checking-duplicates',
         percent: 52,
-        message: `Checking PR symbols against ${dna.assets.length} Repo DNA assets...`,
+        message: `Đang đối chiếu symbol PR với ${dna.assets.length} tài sản Repo DNA...`,
         findingsSoFar: countVisibleFindings([
           ...astFindings,
           ...astGrepFindings,
@@ -1478,7 +1488,7 @@ export class ReviewPipelineManager extends EventEmitter {
         runId,
         stage: 'checking-consistency',
         percent: 62,
-        message: 'Analyzing Intra-PR & Repo Golden Pattern consistency drift...',
+        message: 'Đang phân tích lệch chuẩn phong cách & Golden Patterns...',
         findingsSoFar: countVisibleFindings([
           ...astFindings,
           ...astGrepFindings,
@@ -2020,7 +2030,7 @@ export class ReviewPipelineManager extends EventEmitter {
           runId,
           stage: 'verifying',
           percent: 93,
-          message: 'Verifying AI findings, filtering suppressions & computing health score...',
+          message: 'Đang xác thực kết quả AI, lọc báo sai & tính điểm sức khỏe PR...',
           findingsSoFar: countVisibleFindings(mergedAllRaw),
           aiUsage: run.aiUsage,
           timestamp: new Date().toISOString()
@@ -2128,7 +2138,7 @@ export class ReviewPipelineManager extends EventEmitter {
         runId,
         stage: 'completed',
         percent: 100,
-        message: `Review complete — Health Score ${run.summary.healthScore}/100 (${visibleFinalCount} findings across ${run.summary.logicalUnits} reviewable units)`,
+        message: `Hoàn tất phân tích — Điểm ${run.summary.healthScore}/100 (${visibleFinalCount} vấn đề trên ${run.summary.logicalUnits} nhóm)`,
         findingsSoFar: visibleFinalCount,
         aiUsage: run.aiUsage,
         timestamp: new Date().toISOString()

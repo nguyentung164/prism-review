@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -13,13 +13,15 @@ import {
   Map as MapIcon,
   Maximize2,
   Minimize2,
+  PanelLeft,
+  PanelRight,
   Radar,
   RotateCw,
-  Scale,
   Sparkles,
   Unplug,
   Wand2,
-  X
+  X,
+  XCircle
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
 import {
@@ -32,6 +34,11 @@ import {
   type ReviewFilterTab
 } from '../utils/format';
 import type { VerificationStudioTab } from './VerificationStudioModal';
+import {
+  AnimatedNumber,
+  MotionAccordion,
+  SlidingTabIndicator
+} from './motion/PrismMotion';
 
 const PRIORITY_STRIP_COLLAPSED_KEY = 'prism-priority-strip-collapsed';
 
@@ -62,9 +69,16 @@ interface ReviewSummaryBarProps {
   onOpenBriefing: () => void;
   onAcceptAllAstHigh: () => void;
   onAcceptTabPending: (tab: ReviewFilterTab) => void;
+  onDismissTabPending: (tab: ReviewFilterTab) => void;
   batchBusy: boolean;
   zenMode?: boolean;
   onToggleZenMode?: () => void;
+  showSidebar?: boolean;
+  onToggleSidebar?: () => void;
+  showInspector?: boolean;
+  onToggleInspector?: () => void;
+  inspectorAlertCount?: number;
+  acceptedCount?: number;
   onOpenArchitectureGraph?: () => void;
   onOpenVerificationStudio?: (tab?: VerificationStudioTab) => void;
   externalBlastCount?: number;
@@ -77,33 +91,57 @@ interface ReviewSummaryBarProps {
   onOpenPrHealer?: () => void;
 }
 
+const SHORT_TAB_LABELS: Record<ReviewFilterTab, string> = {
+  all: 'Tất cả',
+  duplicate: 'Trùng',
+  'structure-drift': 'Lệch',
+  ast: 'AST',
+  'ai-security': 'AI'
+};
+
+function quantizeSummaryBarWidth(w: number): number {
+  if (w <= 0) return 1440;
+  if (w < 820) return 760;
+  if (w < 960) return 890;
+  if (w < 1140) return 1050;
+  if (w < 1260) return 1200;
+  if (w < 1380) return 1320;
+  if (w < 1520) return 1440;
+  return 1600;
+}
+
 const TAB_VISUALS: Record<
   ReviewFilterTab,
-  { icon: React.ReactNode; activeClass: string; badgeClass: string }
+  { icon: React.ReactNode; activeTextClass: string; pillBgClass: string; badgeClass: string }
 > = {
   all: {
-    icon: <Layers className="h-3.5 w-3.5" />,
-    activeClass: 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm',
+    icon: <Layers className="relative z-10 h-3.5 w-3.5" />,
+    activeTextClass: 'text-[var(--text-primary)]',
+    pillBgClass: 'rounded-lg bg-[var(--bg-surface)] shadow-sm',
     badgeClass: 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
   },
   duplicate: {
-    icon: <Copy className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />,
-    activeClass: 'bg-amber-500/16 text-amber-700 dark:text-amber-300',
+    icon: <Copy className="relative z-10 h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />,
+    activeTextClass: 'text-amber-700 dark:text-amber-300',
+    pillBgClass: 'rounded-lg bg-amber-500/16',
     badgeClass: 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
   },
   'structure-drift': {
-    icon: <GitFork className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
-    activeClass: 'bg-violet-500/16 text-violet-700 dark:text-violet-300',
+    icon: <GitFork className="relative z-10 h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
+    activeTextClass: 'text-violet-700 dark:text-violet-300',
+    pillBgClass: 'rounded-lg bg-violet-500/16',
     badgeClass: 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
   },
   ast: {
-    icon: <Cpu className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
-    activeClass: 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300',
+    icon: <Cpu className="relative z-10 h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
+    activeTextClass: 'text-emerald-700 dark:text-emerald-300',
+    pillBgClass: 'rounded-lg bg-emerald-500/16',
     badgeClass: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
   },
   'ai-security': {
-    icon: <Sparkles className="h-3.5 w-3.5 text-orange-700 dark:text-orange-300" />,
-    activeClass: 'bg-orange-500/16 text-orange-700 dark:text-orange-300',
+    icon: <Sparkles className="relative z-10 h-3.5 w-3.5 text-orange-700 dark:text-orange-300" />,
+    activeTextClass: 'text-orange-700 dark:text-orange-300',
+    pillBgClass: 'rounded-lg bg-orange-500/16',
     badgeClass: 'bg-orange-500/20 text-orange-700 dark:text-orange-300'
   }
 };
@@ -124,9 +162,16 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     onOpenBriefing,
     onAcceptAllAstHigh,
     onAcceptTabPending,
+    onDismissTabPending,
     batchBusy,
     zenMode = false,
     onToggleZenMode,
+    showSidebar = true,
+    onToggleSidebar,
+    showInspector = true,
+    onToggleInspector,
+    inspectorAlertCount = 0,
+    acceptedCount = 0,
     onOpenArchitectureGraph,
     onOpenVerificationStudio,
     externalBlastCount = 0,
@@ -135,12 +180,43 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     usdToVndRate = 25_500,
     onOpenAiBudget,
     onOpenWalkthrough,
-    onOpenCrossExam,
     onOpenPrHealer
   }) => {
     const [priorityCollapsed, setPriorityCollapsed] = useState<boolean>(() =>
       loadPriorityStripCollapsed()
     );
+    const barRef = useRef<HTMLDivElement | null>(null);
+    const [barWidth, setBarWidth] = useState<number>(() =>
+      quantizeSummaryBarWidth(typeof window !== 'undefined' ? window.innerWidth : 1440)
+    );
+
+    useEffect(() => {
+      const el = barRef.current;
+      if (!el || typeof ResizeObserver === 'undefined') return;
+      const sync = (w: number) => {
+        const tier = quantizeSummaryBarWidth(w);
+        setBarWidth((prev) => (prev === tier ? prev : tier));
+      };
+      sync(el.clientWidth || window.innerWidth);
+      const ro = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect?.width;
+        if (typeof w === 'number' && w > 0) sync(w);
+      });
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, []);
+
+    const showFullTabLabels = barWidth >= 1260;
+    const showShortTabLabels = barWidth >= 960;
+    const showBriefingPill = barWidth >= 820;
+    const showBriefingUnitWord = barWidth >= 1200;
+    const showProgressPill = barWidth >= 1300;
+    const showAiCostPill = barWidth >= 1380;
+    const showDeltaPill = barWidth >= 1400;
+    const showPriorityWord = barWidth >= 1260;
+    const showScoreDetail = barWidth >= 1520;
+    const showBulkFullLabel = barWidth >= 1320;
+    const showBulkCompactLabel = barWidth >= 820;
 
     const handleSetPriorityCollapsed = (next: boolean) => {
       setPriorityCollapsed(next);
@@ -154,19 +230,25 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     const { summary, deltaSummary } = run;
     const score = Math.max(0, Math.min(100, Math.round(summary.healthScore)));
     const scoreStyle = healthScoreColor(score);
-    const r = 13.5;
+    const r = 12;
     const circumference = 2 * Math.PI * r;
     const dashOffset = circumference * (1 - score / 100);
 
-    const triagePercent =
-      totalFindingsCount === 0 || resolvedFindingsCount >= totalFindingsCount
-        ? 100
-        : resolvedFindingsCount <= 0
-          ? 0
-          : Math.max(
-              1,
-              Math.min(99, Math.floor((resolvedFindingsCount / totalFindingsCount) * 100))
-            );
+    const reviewPercent =
+      totalReviewableUnits <= 0
+        ? 0
+        : reviewedCount >= totalReviewableUnits
+          ? 100
+          : reviewedCount <= 0
+            ? 0
+            : Math.max(
+                1,
+                Math.min(99, Math.round((reviewedCount / totalReviewableUnits) * 100))
+              );
+    const findingTriageText =
+      totalFindingsCount > 0
+        ? ` · Đã xử lý ${resolvedFindingsCount}/${totalFindingsCount} lỗi`
+        : ' · 0 lỗi cần xử lý';
 
     const activeTabMeta = REVIEW_TABS.find((t) => t.id === activeTab);
     const activeTabPending = activeTabBulkCount ?? (pendingTabCounts[activeTab] ?? 0);
@@ -223,17 +305,37 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
 
     return (
       <div className="flex shrink-0 flex-col">
-        {/* Main 48px Executive Triage Summary Bar */}
-        <div className="flex h-12 shrink-0 flex-nowrap items-center justify-between gap-1.5 overflow-x-auto bg-[var(--bg-elevated)] px-2.5 2xl:gap-2 2xl:px-3">
-          {/* Left: 34px Health Score Gauge + Compact Briefing Pill + Compact Progress + AI Spend + Delta */}
-          <div className="flex shrink-0 items-center gap-1.5 2xl:gap-2">
-            {/* 34px Health Score Gauge */}
+        {/* Main 40px Responsive Executive Triage Summary Bar (zero horizontal clipping down to 720px) */}
+        <div
+          ref={barRef}
+          className="flex h-10 shrink-0 flex-nowrap items-center justify-between gap-1.5 overflow-hidden bg-[var(--bg-elevated)] px-2.5 2xl:gap-2 2xl:px-3"
+        >
+          {/* Left: Sidebar Toggle + Health Score Gauge + Compact Briefing Pill + Progress + AI Spend + Delta */}
+          <div className="flex min-w-0 shrink-0 items-center gap-1.5 2xl:gap-2">
+            {onToggleSidebar && (
+              <button
+                type="button"
+                onClick={onToggleSidebar}
+                aria-pressed={showSidebar}
+                aria-label={showSidebar ? 'Ẩn Sidebar danh sách nhóm' : 'Mở Sidebar danh sách nhóm'}
+                title={showSidebar ? 'Ẩn Sidebar trái (Phím [)' : 'Mở Sidebar trái (Phím [)'}
+                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                  showSidebar
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
+                    : 'bg-[var(--bg-surface)]/55 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <PanelLeft className="h-3.5 w-3.5" />
+              </button>
+            )}
+
+            {/* 30px Health Score Gauge */}
             <div className="flex items-center gap-2" title={healthTooltip}>
-              <div className="relative flex h-[34px] w-[34px] shrink-0 items-center justify-center">
-                <svg className="h-[34px] w-[34px] -rotate-90" viewBox="0 0 34 34">
+              <div className="relative flex h-[30px] w-[30px] shrink-0 items-center justify-center">
+                <svg className="h-[30px] w-[30px] -rotate-90" viewBox="0 0 30 30">
                   <circle
-                    cx="17"
-                    cy="17"
+                    cx="15"
+                    cy="15"
                     r={r}
                     fill="none"
                     stroke="currentColor"
@@ -241,8 +343,8 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                     className="text-[var(--bg-surface-2)]"
                   />
                   <circle
-                    cx="17"
-                    cy="17"
+                    cx="15"
+                    cy="15"
                     r={r}
                     fill="none"
                     stroke={scoreStyle.stroke}
@@ -253,69 +355,83 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                     className="transition-all duration-700 ease-out"
                   />
                 </svg>
-                <span className="absolute font-mono text-[11px] font-bold tabular-nums text-[var(--text-primary)]">
-                  {score}
+                <span className="absolute font-mono text-[10.5px] font-bold tabular-nums text-[var(--text-primary)]">
+                  <AnimatedNumber value={score} durationMs={420} />
                 </span>
               </div>
-              <div className="hidden leading-tight 2xl:block">
-                <div className={`text-[10px] font-semibold ${scoreStyle.text}`}>
-                  {scoreStyle.label}
+              {showScoreDetail && (
+                <div className="leading-tight">
+                  <div className={`text-[10px] font-semibold ${scoreStyle.text}`}>
+                    {scoreStyle.label}
+                  </div>
+                  <div className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      +{formatCompactDiffStat(summary.totalAdditions)}
+                    </span>{' '}
+                    <span className="text-rose-700 dark:text-rose-400">
+                      -{formatCompactDiffStat(summary.totalDeletions)}
+                    </span>
+                  </div>
                 </div>
-                <div className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-                  <span className="text-emerald-700 dark:text-emerald-400">
-                    +{formatCompactDiffStat(summary.totalAdditions)}
-                  </span>{' '}
-                  <span className="text-rose-700 dark:text-rose-400">
-                    -{formatCompactDiffStat(summary.totalDeletions)}
-                  </span>
-                </div>
-              </div>
+              )}
             </div>
 
             {/* Compact Clickable Briefing Pill -> Opens Bản đồ PR (PrBriefingModal) */}
-            <button
-              type="button"
-              onClick={onOpenBriefing}
-              className="hidden shrink-0 items-center gap-1 rounded-full bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] transition-colors hover:bg-[var(--bg-surface-2)] sm:flex 2xl:px-2.5"
-              title={briefingTooltip}
-            >
-              <MapIcon className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
-              <span className="whitespace-nowrap font-mono font-semibold text-[var(--text-primary)] tabular-nums">
-                {summary.totalFiles}
-              </span>
-              <span className="text-[var(--text-muted)]">→</span>
-              <span className="whitespace-nowrap font-mono font-semibold text-violet-700 tabular-nums dark:text-violet-300">
-                {totalReviewableUnits}
-              </span>
-              <span className="whitespace-nowrap font-sans text-[11px] font-medium text-violet-700/90 dark:text-violet-300/90">
-                nhóm
-              </span>
-            </button>
+            {showBriefingPill && (
+              <button
+                type="button"
+                onClick={onOpenBriefing}
+                className="flex shrink-0 items-center gap-1 rounded-full bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] transition-colors hover:bg-[var(--bg-surface-2)] 2xl:px-2.5"
+                title={briefingTooltip}
+              >
+                <MapIcon className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
+                <span className="whitespace-nowrap font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                  {summary.totalFiles}
+                </span>
+                <span className="text-[var(--text-muted)]">→</span>
+                <span className="whitespace-nowrap font-mono font-semibold text-violet-700 tabular-nums dark:text-violet-300">
+                  {totalReviewableUnits}
+                </span>
+                {showBriefingUnitWord && (
+                  <span className="whitespace-nowrap font-sans text-[11px] font-medium text-violet-700/90 dark:text-violet-300/90">
+                    nhóm
+                  </span>
+                )}
+              </button>
+            )}
 
             {/* Compact Live Review Progress Pill */}
-            <div
-              className="hidden shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] md:flex 2xl:px-2.5"
-              title={`Đã đánh dấu xem ${reviewedCount}/${totalReviewableUnits} nhóm · Đã xử lý ${resolvedFindingsCount}/${totalFindingsCount} lỗi (${triagePercent}%)`}
-            >
-              <span className="whitespace-nowrap font-mono font-medium text-[var(--text-secondary)] tabular-nums">
-                {reviewedCount}/{totalReviewableUnits}
-              </span>
-              <span className="text-[var(--text-muted)]">·</span>
-              <div className="flex items-center gap-1.5">
-                <div className="h-1.5 w-8 overflow-hidden rounded-full bg-[var(--bg-surface-2)] 2xl:w-10">
-                  <div
-                    className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-                    style={{ width: `${triagePercent}%` }}
-                  />
-                </div>
-                <span className="whitespace-nowrap font-mono font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
-                  {triagePercent}%
+            {showProgressPill && (
+              <div
+                className="flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] 2xl:px-2.5"
+                title={`Đã đánh dấu xem ${reviewedCount}/${totalReviewableUnits} nhóm (${reviewPercent}%)${findingTriageText}`}
+              >
+                <span className="whitespace-nowrap font-mono font-medium text-[var(--text-secondary)] tabular-nums">
+                  {reviewedCount}/{totalReviewableUnits}
                 </span>
+                <span className="text-[var(--text-muted)]">·</span>
+                <div className="flex items-center gap-1.5">
+                  <div className="h-1.5 w-8 overflow-hidden rounded-full bg-[var(--bg-surface-2)] 2xl:w-10">
+                    <div
+                      className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                      style={{ width: `${reviewPercent}%` }}
+                    />
+                  </div>
+                  <span
+                    className={`whitespace-nowrap font-mono font-semibold tabular-nums ${
+                      reviewPercent > 0
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {reviewPercent}%
+                  </span>
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Compact Clickable AI Token & Cost Pill -> Opens Quản lý Hạn mức AI */}
-            {onOpenAiBudget && (hasAiActivity || run.provider === 'ast-only') && (
+            {onOpenAiBudget && hasAiActivity && showAiCostPill && (
               <button
                 type="button"
                 onClick={onOpenAiBudget}
@@ -328,7 +444,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                       }${aiUsage.budgetNotice ? ` · ${aiUsage.budgetNotice}` : ''} — Bấm để mở Quản lý Hạn mức AI`
                     : 'Chạy AST Only cục bộ — 0 token, $0.00. Bấm để mở Quản lý Hạn mức AI'
                 }
-                className={`hidden shrink-0 items-center gap-1 rounded-full px-2 py-1 font-mono text-[10.5px] font-medium tabular-nums transition-colors lg:flex 2xl:px-2.5 ${
+                className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-1 font-mono text-[10.5px] font-medium tabular-nums transition-colors 2xl:px-2.5 ${
                   aiUsage?.budgetNotice
                     ? 'bg-amber-500/16 text-amber-800 hover:bg-amber-500/24 dark:text-amber-300'
                     : hasAiActivity
@@ -371,7 +487,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 }`}
               >
                 <AlertTriangle className="h-3 w-3 shrink-0" />
-                <span className="whitespace-nowrap">Ưu tiên</span>
+                {showPriorityWord && <span className="whitespace-nowrap">Ưu tiên</span>}
                 <span className="font-mono text-[10px] tabular-nums">({priorityItemCount})</span>
                 <ChevronDown
                   className={`h-3 w-3 shrink-0 transition-transform ${
@@ -381,23 +497,10 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
               </button>
             )}
 
-            {/* Contextual AI Studio Quick-Action when Critical pending findings exist */}
-            {!zenMode && pendingCriticalCount > 0 && onOpenCrossExam && (
-              <button
-                type="button"
-                onClick={onOpenCrossExam}
-                title={`Có ${pendingCriticalCount} lỗi Nghiêm trọng đang chờ — mở Thẩm phán AI để thẩm định chéo Claude × Codex`}
-                className="hidden shrink-0 items-center gap-1 rounded-full bg-rose-500/12 px-2 py-1 text-[10.5px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/20 dark:bg-rose-500/16 dark:text-rose-300 xl:inline-flex"
-              >
-                <Scale className="h-3 w-3 shrink-0" />
-                <span className="whitespace-nowrap">Thẩm phán AI</span>
-              </button>
-            )}
-
-            {/* Incremental Re-Review Delta Pill (visible from xl / 1280px including MacBook 14") */}
-            {deltaSummary && (
+            {/* Incremental Re-Review Delta Pill */}
+            {deltaSummary && showDeltaPill && (
               <div
-                className="hidden shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-1 font-mono text-[10px] font-medium tabular-nums xl:flex 2xl:px-2.5"
+                className="flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-1 font-mono text-[10px] font-medium tabular-nums 2xl:px-2.5"
                 title={`So sánh với phiên trước: Đã sửa ${deltaSummary.fixed}, Còn lại ${deltaSummary.persisted}, Mới thêm ${deltaSummary.added}${
                   deltaSummary.carriedOverDismissed > 0
                     ? `, Tự giữ ${deltaSummary.carriedOverDismissed} mục đã bỏ qua`
@@ -419,7 +522,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
             )}
           </div>
 
-          {/* Right: 5 Crisp Filter Tabs + Unified Bulk Accept + Subtle Zen Toggle */}
+          {/* Right: 5 Responsive Filter Tabs + Unified Bulk Accept + Zen + Inspector Toggle */}
           <div
             data-tour="summary-tabs"
             className="flex shrink-0 flex-nowrap items-center gap-0.5 2xl:gap-1"
@@ -430,6 +533,11 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
               const total = totalTabCounts[tab.id];
               const pending = pendingTabCounts[tab.id];
               const drained = total > 0 && pending === 0;
+              const tabText = showFullTabLabels
+                ? tab.label
+                : showShortTabLabels || isActive
+                  ? SHORT_TAB_LABELS[tab.id]
+                  : null;
 
               return (
                 <button
@@ -437,21 +545,27 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                   type="button"
                   onClick={() => onChangeTab(tab.id)}
                   title={`${tab.label} (Phím ${tab.hotkey}) — ${tab.tooltip} · ${pending} chờ / ${total} tổng`}
-                  className={`group flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium transition-all 2xl:gap-1.5 2xl:px-2 2xl:text-[11.5px] ${
+                  className={`group relative flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium transition-colors 2xl:gap-1.5 2xl:px-2 2xl:text-[11.5px] ${
                     isActive
-                      ? visuals.activeClass
+                      ? visuals.activeTextClass
                       : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                   }`}
                 >
+                  {isActive && (
+                    <SlidingTabIndicator
+                      layoutId="cockpit-filter-tab"
+                      className={visuals.pillBgClass}
+                    />
+                  )}
                   {visuals.icon}
-                  <span className="whitespace-nowrap">{tab.label}</span>
+                  {tabText && <span className="relative z-10 whitespace-nowrap">{tabText}</span>}
                   {drained ? (
-                    <span className="inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                    <span className="relative z-10 inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
                       <Check className="h-2.5 w-2.5 stroke-[3]" />
                     </span>
                   ) : (
                     <span
-                      className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums ${
+                      className={`relative z-10 rounded-full px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums ${
                         pending === 0
                           ? 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
                           : isActive
@@ -474,25 +588,56 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 title={`Chốt nhanh toàn bộ ${pendingAstCritHighCount} lỗi cứng AST 100% mức Nghiêm trọng/Cao`}
                 className="ml-0.5 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300 2xl:ml-1 2xl:px-2.5"
               >
-                <CheckCheck className="h-3.5 w-3.5" />
+                <CheckCheck className="h-3.5 w-3.5 shrink-0" />
                 <span className="whitespace-nowrap">
-                  Chốt AST<span className="hidden 2xl:inline"> Crit/High</span> (
-                  {pendingAstCritHighCount})
+                  {showBulkFullLabel ? (
+                    <>
+                      Chốt AST{showScoreDetail ? ' Crit/High' : ''} ({pendingAstCritHighCount})
+                    </>
+                  ) : showBulkCompactLabel ? (
+                    <>AST ({pendingAstCritHighCount})</>
+                  ) : (
+                    <>({pendingAstCritHighCount})</>
+                  )}
                 </span>
               </button>
             )}
 
             {activeTab !== 'all' && activeTabPending > 0 && activeTabMeta && (
-              <button
-                type="button"
-                disabled={batchBusy}
-                onClick={() => onAcceptTabPending(activeTab)}
-                title={`Chốt nhanh toàn bộ ${activeTabPending} lỗi đang chờ trong tab ${activeTabMeta.shortBulkLabel}`}
-                className="ml-0.5 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300 2xl:ml-1 2xl:px-2.5"
-              >
-                <CheckCheck className="h-3.5 w-3.5" />
-                <span className="whitespace-nowrap">Chốt hết tab ({activeTabPending})</span>
-              </button>
+              <div className="ml-0.5 inline-flex shrink-0 items-center gap-0.5 2xl:ml-1 2xl:gap-1">
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={() => onAcceptTabPending(activeTab)}
+                  aria-label={`Chốt toàn bộ ${activeTabPending} lỗi trong tab ${activeTabMeta.shortBulkLabel}`}
+                  title={`Chốt nhanh toàn bộ ${activeTabPending} lỗi đang chờ trong tab ${activeTabMeta.shortBulkLabel}`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300 2xl:px-2.5"
+                >
+                  <CheckCheck className="h-3.5 w-3.5 shrink-0" />
+                  <span className="whitespace-nowrap">
+                    {showBulkFullLabel
+                      ? `Chốt hết (${activeTabPending})`
+                      : showBulkCompactLabel
+                        ? `Chốt (${activeTabPending})`
+                        : `(${activeTabPending})`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={() => onDismissTabPending(activeTab)}
+                  aria-label={`Bỏ qua toàn bộ ${activeTabPending} lỗi trong tab ${activeTabMeta.shortBulkLabel}`}
+                  title={`Bỏ qua toàn bộ ${activeTabPending} lỗi đang chờ trong tab ${activeTabMeta.shortBulkLabel} (có thể Hoàn tác)`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-rose-500/14 hover:text-rose-700 disabled:opacity-50 dark:hover:text-rose-300 2xl:px-2.5"
+                >
+                  <XCircle className="h-3.5 w-3.5 shrink-0" />
+                  {showBulkFullLabel ? (
+                    <span className="whitespace-nowrap">Bỏ qua hết</span>
+                  ) : showBulkCompactLabel ? (
+                    <span className="whitespace-nowrap">Bỏ qua</span>
+                  ) : null}
+                </button>
+              </div>
             )}
 
             {onToggleZenMode && (
@@ -519,11 +664,48 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 )}
               </button>
             )}
+
+            {onToggleInspector && (
+              <button
+                type="button"
+                onClick={onToggleInspector}
+                aria-pressed={showInspector}
+                aria-label={showInspector ? 'Ẩn Inspector chi tiết' : 'Mở Inspector chi tiết'}
+                title={
+                  showInspector
+                    ? 'Ẩn Inspector phải (Phím ])'
+                    : inspectorAlertCount > 0
+                      ? `Mở Inspector phải (${inspectorAlertCount} cảnh báo Critical/vỡ build · Phím ])`
+                      : acceptedCount > 0
+                        ? `Mở Inspector phải (${acceptedCount} nhận xét đã chốt · Phím ])`
+                        : 'Mở Inspector phải (Phím ])'
+                }
+                className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                  showInspector
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
+                    : 'bg-[var(--bg-surface)]/55 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <PanelRight className="h-3.5 w-3.5" />
+                {!showInspector && inspectorAlertCount > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-rose-500 ring-2 ring-[var(--bg-elevated)]"
+                  />
+                )}
+                {!showInspector && inspectorAlertCount === 0 && acceptedCount > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-500 ring-2 ring-[var(--bg-elevated)]"
+                  />
+                )}
+              </button>
+            )}
           </div>
         </div>
 
         {/* Smart 1-Line Guided Priority Strip (Hidden in Zen Mode or once dismissed for this run) */}
-        {showPriorityStrip && (
+        <MotionAccordion isOpen={showPriorityStrip}>
           <div className="flex h-8 shrink-0 items-center justify-between gap-2 bg-[var(--bg-surface)]/75 px-3.5">
             <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
               <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)]">
@@ -648,7 +830,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
               <X className="h-3 w-3" />
             </button>
           </div>
-        )}
+        </MotionAccordion>
       </div>
     );
   }

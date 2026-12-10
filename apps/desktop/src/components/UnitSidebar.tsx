@@ -89,7 +89,7 @@ export type SidebarGroupMode = 'risk' | 'cluster' | 'chapters';
 
 interface UnitSidebarProps {
   runId?: string;
-  width: number;
+  width: number | string;
   units: AngularUnit[];
   orderedUnits: AngularUnit[];
   clusters: FeatureCluster[];
@@ -114,6 +114,8 @@ interface UnitSidebarProps {
   reviewedUnitIds: Set<string>;
   onSelectUnit: (unitId: string, filePath?: string) => void;
   onResetFilters?: () => void;
+  isOverlay?: boolean;
+  onCloseOverlay?: () => void;
 }
 
 export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
@@ -143,7 +145,9 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     onToggleOnlyChangedSincePrevRun,
     reviewedUnitIds,
     onSelectUnit,
-    onResetFilters
+    onResetFilters,
+    isOverlay = false,
+    onCloseOverlay
   }) => {
     const [noiseOpen, setNoiseOpen] = useState(false);
     const [collapsedChapters, setCollapsedChapters] = useState<Record<string, boolean>>({});
@@ -352,6 +356,9 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       const risk = RISK_META[unit.riskTier];
       const hasCritical = pendingFindings.some((f) => f.severity === 'critical');
       const hasDuplicate = pendingFindings.some((f) => f.category === 'duplicate');
+      const brokenExternalCount = (unit.blastRadius ?? []).filter(
+        (c) => !c.inPr && c.compilerBroken
+      ).length;
       const filterByChanged =
         onlyChangedSincePrevRun && Boolean(changedFilesSet && changedFilesSet.size > 0);
       const displayedFiles = filterByChanged
@@ -372,10 +379,10 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
           type="button"
           onClick={() => onSelectUnit(unit.id)}
           title={unit.basePath || unit.files[0]?.path || unit.name}
-          className={`group relative flex w-full flex-col gap-1.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+          className={`group relative flex w-full flex-col gap-1.5 rounded-lg px-2.5 py-2 text-left transition-all duration-150 ${
             isSelected
               ? 'bg-[var(--bg-active)] before:absolute before:inset-y-1.5 before:left-0 before:w-[3px] before:rounded-r-full before:bg-violet-500'
-              : 'hover:bg-[var(--bg-hover)]'
+              : 'hover:translate-x-[1.5px] hover:bg-[var(--bg-hover)]'
           } ${isReviewed && !isSelected ? 'opacity-70 hover:opacity-100' : ''}`}
         >
           <div className="flex items-center justify-between gap-2">
@@ -427,7 +434,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
 
           {/* Calm Neutral Mini Role Pills + Diff Stats */}
           <div className="flex items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
               {roleFiles.slice(0, 4).map((f) => (
                 <span
                   key={f.path}
@@ -439,6 +446,15 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               {roleFiles.length > 4 && (
                 <span className="font-mono text-[9px] text-[var(--text-muted)]">
                   +{roleFiles.length - 4}
+                </span>
+              )}
+              {brokenExternalCount > 0 && (
+                <span
+                  className="inline-flex items-center gap-0.5 whitespace-nowrap rounded bg-rose-500/16 px-1.5 py-0 font-mono text-[9px] font-semibold tabular-nums text-rose-700 dark:text-rose-300"
+                  title={`${brokenExternalCount} caller ngoài PR bị vỡ build do thay đổi trong unit này`}
+                >
+                  <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                  {brokenExternalCount} vỡ
                 </span>
               )}
             </div>
@@ -456,8 +472,26 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       <aside
         data-tour="cockpit-sidebar"
         style={{ width }}
-        className="flex shrink-0 flex-col bg-[var(--bg-elevated)]"
+        className={`flex shrink-0 flex-col bg-[var(--bg-elevated)] ${
+          isOverlay ? 'h-full shadow-2xl' : ''
+        }`}
       >
+        {isOverlay && onCloseOverlay && (
+          <div className="flex shrink-0 items-center justify-between px-3 pt-2.5 pb-0.5">
+            <span className="text-[11px] font-semibold tracking-tight text-[var(--text-secondary)]">
+              Danh sách nhóm ({activeUnitsCount})
+            </span>
+            <button
+              type="button"
+              onClick={onCloseOverlay}
+              aria-label="Đóng Sidebar"
+              title="Đóng Sidebar (Esc)"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         {/* Top Controls */}
         <div className="flex flex-col gap-2 p-2.5">
           {/* View Mode Segmented Control */}

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { motion } from 'motion/react';
 import {
   ArrowUp,
   BookOpenCheck,
@@ -22,7 +23,6 @@ import {
   Network,
   PanelLeft,
   PanelRight,
-  Play,
   Radio,
   RefreshCw,
   Scale,
@@ -48,6 +48,12 @@ import { isTauri } from '../api/client';
 import { formatUsd, PROVIDER_META } from '../utils/format';
 import { CURRENT_APP_VERSION, type AppUpdateBannerState } from '../utils/updater';
 import type { VerificationStudioTab } from './VerificationStudioModal';
+import {
+  MotionPopover,
+  PrismTooltip,
+  SPRING_BADGE,
+  SlidingTabIndicator
+} from './motion/PrismMotion';
 
 export type WorkspacePage = 'review' | 'briefing' | 'verification';
 
@@ -125,9 +131,35 @@ interface TitleBarProps {
   onOpenIsolatedWorkspace?: () => void;
   isolatedWorkspaceLiveUrl?: string | null;
   isolatingActiveRun?: boolean;
+  windowMaximized?: boolean;
+  onBeforeWindowResize?: () => void;
 }
 
 const PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
+
+/**
+ * Quantize effective TitleBar width (after subtracting macOS traffic-light space)
+ * into discrete responsive breakpoint buckets down to 720px so dragging window width
+ * or double-clicking to maximize/restore only triggers a React re-render when an
+ * actual toolbar threshold is crossed.
+ */
+function quantizeTitleBarWidth(w: number): number {
+  if (w <= 0) return 1440;
+  if (w < 760) return 720;
+  if (w < 840) return 800;
+  if (w < 920) return 880;
+  if (w < 1020) return 960;
+  if (w < 1120) return 1060;
+  if (w < 1200) return 1160;
+  if (w < 1300) return 1250;
+  if (w < 1360) return 1330;
+  if (w < 1420) return 1390;
+  if (w < 1440) return 1430;
+  if (w < 1520) return 1480;
+  if (w < 1560) return 1540;
+  if (w < 1620) return 1590;
+  return 1680;
+}
 
 export const PrismLogoMark: React.FC<{ size?: number; className?: string }> = ({
   size = 22,
@@ -223,8 +255,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     crossExamConsensusCount = 0,
     crossExamMode = null,
     onOpenPrHealer,
-    onOpenWalkthrough,
-    slopScore = null,
     onOpenTeamMemory,
     onOpenAutopilot,
     autopilotEnabled = false,
@@ -241,19 +271,47 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     companionDeviceSummary,
     onOpenIsolatedWorkspace,
     isolatedWorkspaceLiveUrl = null,
-    isolatingActiveRun = false
+    isolatingActiveRun = false,
+    windowMaximized: controlledWindowMaximized,
+    onBeforeWindowResize
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [aiStudioOpen, setAiStudioOpen] = useState(false);
     const [windowFocused, setWindowFocused] = useState(true);
-    const [windowMaximized, setWindowMaximized] = useState(false);
-    const settingsRef = useRef<HTMLDivElement | null>(null);
-    const aiStudioRef = useRef<HTMLDivElement | null>(null);
+    const [localWindowMaximized, setLocalWindowMaximized] = useState(false);
+    const windowMaximized = controlledWindowMaximized ?? localWindowMaximized;
     const inTauri = isTauri();
     const isMacDesktop =
       inTauri &&
       typeof navigator !== 'undefined' &&
       /mac/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`);
+    const macTrafficLightOffset = isMacDesktop ? 76 : 0;
+    const [headerWidth, setHeaderWidth] = useState<number>(() =>
+      quantizeTitleBarWidth(
+        (typeof window !== 'undefined' ? window.innerWidth : 1440) - macTrafficLightOffset
+      )
+    );
+    const headerRef = useRef<HTMLElement | null>(null);
+    const settingsRef = useRef<HTMLDivElement | null>(null);
+    const aiStudioRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+      const el = headerRef.current;
+      if (!el || typeof ResizeObserver === 'undefined') return;
+      const syncTier = (rawWidth: number) => {
+        const tier = quantizeTitleBarWidth(Math.max(320, rawWidth - macTrafficLightOffset));
+        setHeaderWidth((prev) => (prev === tier ? prev : tier));
+      };
+      syncTier(el.clientWidth || window.innerWidth);
+      const ro = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect?.width;
+        if (typeof w === 'number' && w > 0) {
+          syncTier(w);
+        }
+      });
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, [macTrafficLightOffset]);
 
     useEffect(() => {
       if (!inTauri) return;
@@ -262,21 +320,35 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
       window.addEventListener('focus', onFocus);
       window.addEventListener('blur', onBlur);
 
+      // If App.tsx already manages windowMaximized via a single debounced Tauri listener,
+      // skip attaching a duplicate win.onResized IPC listener here.
+      if (controlledWindowMaximized !== undefined) {
+        return () => {
+          window.removeEventListener('focus', onFocus);
+          window.removeEventListener('blur', onBlur);
+        };
+      }
+
       let unlisten: (() => void) | undefined;
+      let syncTimer: number | null = null;
       void import('@tauri-apps/api/window')
         .then(async ({ getCurrentWindow }) => {
           const win = getCurrentWindow();
           const syncMax = async () => {
             try {
               const [max, full] = await Promise.all([win.isMaximized(), win.isFullscreen()]);
-              setWindowMaximized(max || full);
+              setLocalWindowMaximized(max || full);
             } catch {
               // ignore
             }
           };
           await syncMax();
           unlisten = await win.onResized(() => {
-            void syncMax();
+            if (syncTimer !== null) window.clearTimeout(syncTimer);
+            syncTimer = window.setTimeout(() => {
+              syncTimer = null;
+              void syncMax();
+            }, 140);
           });
         })
         .catch(() => {});
@@ -284,9 +356,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
       return () => {
         window.removeEventListener('focus', onFocus);
         window.removeEventListener('blur', onBlur);
+        if (syncTimer !== null) window.clearTimeout(syncTimer);
         if (unlisten) unlisten();
       };
-    }, [inTauri]);
+    }, [inTauri, controlledWindowMaximized]);
 
     const handleWindowAction = async (action: 'close' | 'minimize' | 'toggle-maximize') => {
       if (!inTauri) return;
@@ -298,6 +371,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
         } else if (action === 'minimize') {
           await win.minimize();
         } else {
+          onBeforeWindowResize?.();
           await win.toggleMaximize();
         }
       } catch {
@@ -333,7 +407,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     }, [settingsOpen, aiStudioOpen]);
 
     const hasAiStudioMenu = Boolean(
-      onOpenCrossExam || onOpenPrHealer || onOpenWalkthrough || onOpenTeamMemory || onOpenAutopilot
+      onOpenCrossExam || onOpenPrHealer || onOpenTeamMemory || onOpenAutopilot
     );
 
     const installedEditors = editors ? editors.filter((e) => e.installed) : [];
@@ -393,17 +467,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 }
       : null;
 
-    const handleWindowMouseDown = (e: React.MouseEvent<HTMLElement>) => {
-      if (!inTauri || e.button !== 0 || e.detail >= 2) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('button, a, input, select, textarea, [role="button"], [role="menuitem"], [role="tab"]')) {
-        return;
-      }
-      void import('@tauri-apps/api/window')
-        .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
-        .catch(() => {});
-    };
-
     const cleanAppVersion = (appVersion || CURRENT_APP_VERSION).replace(/^v/i, '');
     const activeUpdateVersion = updateState?.update?.version?.replace(/^v/i, '') ?? null;
     const hasActiveUpdate =
@@ -415,23 +478,50 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
         updateState?.phase === 'error');
     const isCheckingAppUpdate = checkingUpdate || updateState?.phase === 'checking';
 
+    // Progressive width-aware icon collapsing (measured after macOS traffic lights)
+    // so Launchpad and PR breadcrumbs stay clean and never clip from 720px to 2560px.
+    const showBrandWordmark = !activeRun ? headerWidth >= 760 : headerWidth >= 1560;
+    const showVersionPill = !activeRun ? headerWidth >= 880 : headerWidth >= 1620;
+    const showLaunchpadShortcutLabels = headerWidth >= 960;
+    const showLaunchpadProviderLabel = headerWidth >= 840;
+    const showRepoBreadcrumb = headerWidth >= 1120;
+    const showAllTabLabels = headerWidth >= 1340;
+    const showActiveTabLabel = headerWidth >= 1120;
+    const showAiStudioLabel = headerWidth >= 1420;
+    const showIsolatedCreateLabel = headerWidth >= 1520;
+    const showIsolatedActiveLabel = headerWidth >= 1300;
+    const showLiveWatchLabel = liveWatchActive ? headerWidth >= 1440 : headerWidth >= 1560;
+    const showSecondaryRunActions = headerWidth >= 860;
+    const showHelpShortcut = !activeRun || headerWidth >= 900;
+    const showCommandKeycap = !activeRun || headerWidth >= 820;
+    const showExportLabel = headerWidth >= 1060;
+    const prBreadcrumbMaxWidthClass =
+      headerWidth < 820
+        ? 'max-w-[140px]'
+        : headerWidth < 960
+          ? 'max-w-[185px]'
+          : headerWidth < 1120
+            ? 'max-w-[230px]'
+            : headerWidth < 1300
+              ? 'max-w-[270px]'
+              : 'max-w-[340px] xl:max-w-[420px] 2xl:max-w-[500px]';
+
     return (
       <header
-        data-tauri-drag-region
-        onMouseDown={handleWindowMouseDown}
-        onDoubleClick={(e) => {
-          if (!inTauri) return;
-          const target = e.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="button"]')) return;
-          void handleWindowAction('toggle-maximize');
+        ref={headerRef}
+        data-tauri-drag-region="deep"
+        onMouseDown={(e) => {
+          if (
+            e.detail === 2 &&
+            !(e.target as HTMLElement | null)?.closest('button,input,select,a,[data-no-drag]')
+          ) {
+            onBeforeWindowResize?.();
+          }
         }}
-        className="prism-glass relative z-50 flex h-10 shrink-0 items-center justify-between gap-2 px-3.5 select-none"
+        className="relative z-50 flex h-10 shrink-0 items-center justify-between gap-2 bg-[var(--bg-elevated)] px-3.5 shadow-[var(--shadow-glass)] select-none"
       >
         {/* Left & Center-Left: Borderless macOS Traffic Lights, Brand, Clean PR Breadcrumb & Active Studio Pills */}
-        <div
-          data-tauri-drag-region
-          className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2"
-        >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
           {isMacDesktop && (
             <>
               <div
@@ -485,89 +575,113 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </>
           )}
           <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              data-tour="titlebar-home"
-              onClick={onGoHome}
-              title="Về trang chủ Launchpad"
-              className="group flex h-7 shrink-0 items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+            <PrismTooltip
+              label={`PrismReview v${cleanAppVersion}`}
+              description="Về trang chủ Launchpad"
             >
-              <PrismLogoMark
-                size={19}
-                className="transition-transform duration-200 group-hover:scale-105"
-              />
-              <span
-                className={
-                  activeRun
-                    ? 'hidden text-[13px] font-semibold tracking-tight text-[var(--text-primary)] xl:inline'
-                    : 'text-[13px] font-semibold tracking-tight text-[var(--text-primary)]'
+              <button
+                type="button"
+                data-tour="titlebar-home"
+                onClick={onGoHome}
+                aria-label="PrismReview — Về trang chủ Launchpad"
+                className="group flex h-7 shrink-0 items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+              >
+                <PrismLogoMark
+                  size={19}
+                  className="transition-transform duration-200 group-hover:scale-105"
+                />
+                {showBrandWordmark && (
+                  <span className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
+                    PrismReview
+                  </span>
+                )}
+              </button>
+            </PrismTooltip>
+            {showVersionPill && (
+              <PrismTooltip
+                label={`Phiên bản v${cleanAppVersion}`}
+                description={
+                  hasActiveUpdate && activeUpdateVersion
+                    ? `Có bản mới v${activeUpdateVersion} — bấm để xem & cập nhật`
+                    : 'Bấm để kiểm tra bản cập nhật mới'
                 }
               >
-                PrismReview
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (hasActiveUpdate && onOpenUpdateModal) {
-                  onOpenUpdateModal();
-                } else {
-                  onCheckUpdate?.();
-                }
-              }}
-              disabled={isCheckingAppUpdate && !hasActiveUpdate}
-              title={
-                hasActiveUpdate && activeUpdateVersion
-                  ? `Đang dùng v${cleanAppVersion} · Có bản mới v${activeUpdateVersion} — bấm để xem & cập nhật`
-                  : `PrismReview v${cleanAppVersion} — bấm để kiểm tra cập nhật`
-              }
-              className={`h-5 shrink-0 items-center gap-1 rounded-md px-1.5 font-mono text-[10px] font-medium tabular-nums transition-colors disabled:opacity-65 ${
-                activeRun ? 'hidden xl:inline-flex' : 'inline-flex'
-              } ${
-                hasActiveUpdate
-                  ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
-                  : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {isCheckingAppUpdate && !hasActiveUpdate ? (
-                <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
-              ) : hasActiveUpdate ? (
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-              ) : null}
-              <span>v{cleanAppVersion}</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (hasActiveUpdate && onOpenUpdateModal) {
+                      onOpenUpdateModal();
+                    } else {
+                      onCheckUpdate?.();
+                    }
+                  }}
+                  disabled={isCheckingAppUpdate && !hasActiveUpdate}
+                  className={`inline-flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 font-mono text-[10px] font-medium tabular-nums transition-colors disabled:opacity-65 ${
+                    hasActiveUpdate
+                      ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {isCheckingAppUpdate && !hasActiveUpdate ? (
+                    <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+                  ) : hasActiveUpdate ? (
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                  ) : null}
+                  <span>v{cleanAppVersion}</span>
+                </button>
+              </PrismTooltip>
+            )}
           </div>
 
           {activeRun && (
             <>
-              <span className="shrink-0 text-[var(--text-muted)]/55">/</span>
-              <span
-                className="max-w-[115px] shrink-0 truncate text-xs font-medium text-[var(--text-secondary)] lg:max-w-[140px] xl:max-w-[165px]"
-                title={activeRun.repoPath || activeRun.repoName}
-              >
-                {activeRun.repoName}
-              </span>
+              {showRepoBreadcrumb && (
+                <>
+                  <span className="shrink-0 text-[var(--text-muted)]/55">/</span>
+                  <PrismTooltip
+                    label={activeRun.repoName}
+                    description={activeRun.repoPath || undefined}
+                    className="inline-flex min-w-0 max-w-[145px] shrink lg:max-w-[185px] xl:max-w-[225px]"
+                  >
+                    <span className="block w-full truncate text-xs font-medium text-[var(--text-secondary)]">
+                      {activeRun.repoName}
+                    </span>
+                  </PrismTooltip>
+                </>
+              )}
               <span className="shrink-0 text-[var(--text-muted)]/55">/</span>
 
               {/* Clean PR Breadcrumb Pill with generous truncation */}
-              <div
-                className="flex h-7 min-w-0 max-w-[175px] items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs shadow-xs lg:max-w-[230px] xl:max-w-[340px] 2xl:max-w-[460px]"
-                title={
+              <PrismTooltip
+                label={
                   activeRun.pr.number
                     ? `#${activeRun.pr.number} ${activeRun.pr.title}`
                     : activeRun.pr.title
                 }
+                description={
+                  [
+                    !showRepoBreadcrumb ? activeRun.repoName : null,
+                    activeRun.pr.headRef && activeRun.pr.baseRef
+                      ? `${activeRun.pr.headRef} → ${activeRun.pr.baseRef}`
+                      : null
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || undefined
+                }
+                className={`inline-flex min-w-0 shrink ${prBreadcrumbMaxWidthClass}`}
               >
-                <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
-                {activeRun.pr.number ? (
-                  <span className="shrink-0 font-mono text-[11px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
-                    #{activeRun.pr.number}
+                <div className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs shadow-xs">
+                  <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                  {activeRun.pr.number ? (
+                    <span className="shrink-0 font-mono text-[11px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
+                      #{activeRun.pr.number}
+                    </span>
+                  ) : null}
+                  <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
+                    {activeRun.pr.title}
                   </span>
-                ) : null}
-                <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
-                  {activeRun.pr.title}
-                </span>
-              </div>
+                </div>
+              </PrismTooltip>
 
               {/* Center-Left Active-Run Workspace Page Switcher + AI Studio */}
               <div className="ml-0.5 flex shrink-0 items-center gap-1.5">
@@ -576,115 +690,173 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   aria-label="Trang làm việc PR"
                   className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-lg bg-[var(--bg-surface)] p-0.5 shadow-xs"
                 >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeWorkspacePage === 'review'}
-                    onClick={() => onSelectWorkspacePage?.('review')}
-                    title="Trang Code Diff & Triage 3 cột"
-                    className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all ${
-                      activeWorkspacePage === 'review'
-                        ? 'bg-[var(--bg-active)] font-semibold text-[var(--text-primary)] shadow-xs'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                    }`}
+                  <PrismTooltip
+                    label="Code Diff"
+                    description="Trang Code Diff & Triage 3 cột"
                   >
-                    <FileDiff className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-300" />
-                    <span className="hidden whitespace-nowrap lg:inline">Code Diff</span>
-                  </button>
-
-                  {onOpenArchitectureGraph && (
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={activeWorkspacePage === 'briefing'}
-                      data-tour="btn-archify"
-                      onClick={onOpenArchitectureGraph}
-                      title="Trang Sơ đồ Kiến trúc & Blast Radius (phím G)"
-                      className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all ${
-                        activeWorkspacePage === 'briefing'
-                          ? 'bg-violet-500/18 font-semibold text-violet-800 shadow-xs dark:bg-violet-500/24 dark:text-violet-100'
+                      aria-selected={activeWorkspacePage === 'review'}
+                      aria-label="Code Diff"
+                      onClick={() => onSelectWorkspacePage?.('review')}
+                      className={`relative inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-colors ${
+                        activeWorkspacePage === 'review'
+                          ? 'font-semibold text-[var(--text-primary)]'
                           : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      <Network className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
-                      <span className="hidden whitespace-nowrap md:inline">Sơ đồ</span>
-                      {graphAlertCount > 0 && (
-                        <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
-                          {graphAlertCount}
-                        </span>
+                      {activeWorkspacePage === 'review' && (
+                        <SlidingTabIndicator
+                          layoutId="titlebar-workspace-tab"
+                          className="rounded-md bg-[var(--bg-active)] shadow-xs"
+                        />
+                      )}
+                      <FileDiff className="relative z-10 h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-300" />
+                      {(showAllTabLabels ||
+                        (showActiveTabLabel && activeWorkspacePage === 'review')) && (
+                        <span className="relative z-10 whitespace-nowrap">Code Diff</span>
                       )}
                     </button>
+                  </PrismTooltip>
+
+                  {onOpenArchitectureGraph && (
+                    <PrismTooltip
+                      label="Tổng quan PR & Sơ đồ Kiến trúc"
+                      description="Bản đồ PR, Sơ đồ Archify, Trình chiếu 60s & AI Slop"
+                      shortcut="G"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeWorkspacePage === 'briefing'}
+                        aria-label="Tổng quan PR & Sơ đồ Kiến trúc"
+                        data-tour="btn-archify"
+                        onClick={onOpenArchitectureGraph}
+                        className={`relative inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-colors ${
+                          activeWorkspacePage === 'briefing'
+                            ? 'font-semibold text-violet-800 dark:text-violet-100'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {activeWorkspacePage === 'briefing' && (
+                          <SlidingTabIndicator
+                            layoutId="titlebar-workspace-tab"
+                            className="rounded-md bg-violet-500/18 shadow-xs dark:bg-violet-500/24"
+                          />
+                        )}
+                        <Network className="relative z-10 h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                        {(showAllTabLabels ||
+                          (showActiveTabLabel && activeWorkspacePage === 'briefing')) && (
+                          <span className="relative z-10 whitespace-nowrap">Tổng quan</span>
+                        )}
+                        {graphAlertCount > 0 && (
+                          <span className="relative z-10 rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300">
+                            {graphAlertCount}
+                          </span>
+                        )}
+                      </button>
+                    </PrismTooltip>
                   )}
 
                   {onOpenVerificationStudio && (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeWorkspacePage === 'verification'}
-                      data-tour="btn-verification"
-                      onClick={() => onOpenVerificationStudio('e2e')}
-                      title="Trang Kiểm thử AI: E2E Runtime, Tự chữa Selector, Visual Diff & MCP (phím T)"
-                      className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all ${
-                        activeWorkspacePage === 'verification'
-                          ? 'bg-cyan-500/20 font-semibold text-cyan-900 shadow-xs dark:bg-cyan-500/25 dark:text-cyan-100'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                      }`}
+                    <PrismTooltip
+                      label="Kiểm thử AI"
+                      description="E2E Runtime, Tự chữa Selector, Visual Diff & MCP"
+                      shortcut="T"
                     >
-                      <FlaskConical className="h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" />
-                      <span className="hidden whitespace-nowrap md:inline">
-                        Kiểm thử<span className="hidden xl:inline"> AI</span>
-                      </span>
-                      {brokenSelectorCount > 0 && (
-                        <span
-                          className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:bg-amber-500/22 dark:text-amber-300"
-                          aria-label={`${brokenSelectorCount} selector E2E bị gãy`}
-                          title={`${brokenSelectorCount} selector E2E bị gãy`}
-                        >
-                          {brokenSelectorCount}
-                        </span>
-                      )}
-                    </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeWorkspacePage === 'verification'}
+                        aria-label="Kiểm thử AI"
+                        data-tour="btn-verification"
+                        onClick={() => onOpenVerificationStudio('e2e')}
+                        className={`relative inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-colors ${
+                          activeWorkspacePage === 'verification'
+                            ? 'font-semibold text-cyan-900 dark:text-cyan-100'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {activeWorkspacePage === 'verification' && (
+                          <SlidingTabIndicator
+                            layoutId="titlebar-workspace-tab"
+                            className="rounded-md bg-cyan-500/20 shadow-xs dark:bg-cyan-500/25"
+                          />
+                        )}
+                        <FlaskConical className="relative z-10 h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" />
+                        {(showAllTabLabels ||
+                          (showActiveTabLabel && activeWorkspacePage === 'verification')) && (
+                          <span className="relative z-10 whitespace-nowrap">
+                            Kiểm thử<span className="hidden 2xl:inline"> AI</span>
+                          </span>
+                        )}
+                        {brokenSelectorCount > 0 && (
+                          <span
+                            className="relative z-10 rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-rose-700 dark:bg-amber-500/22 dark:text-amber-300"
+                            aria-label={`${brokenSelectorCount} selector E2E bị gãy`}
+                          >
+                            {brokenSelectorCount}
+                          </span>
+                        )}
+                      </button>
+                    </PrismTooltip>
                   )}
                 </div>
 
                 {hasAiStudioMenu && (
-                  <div className="relative" ref={aiStudioRef} data-no-drag>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSettingsOpen(false);
-                        setAiStudioOpen((v) => !v);
-                      }}
-                      aria-expanded={aiStudioOpen}
-                      aria-haspopup="menu"
-                      title="AI Studio — Thẩm phán AI, Tự chữa PR, Trình chiếu 60s, Team Memory & Autopilot"
-                      className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium transition-colors ${
-                        aiStudioOpen
-                          ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
-                          : 'bg-violet-500/12 text-violet-800 hover:bg-violet-500/20 dark:bg-violet-500/15 dark:text-violet-200 dark:hover:bg-violet-500/24'
-                      }`}
+                  <div
+                    className="relative"
+                    ref={aiStudioRef}
+                    data-no-drag
+                    data-tauri-drag-region="false"
+                  >
+                    <PrismTooltip
+                      label="AI Studio"
+                      description="Thẩm phán AI, Tự chữa PR, Team Memory & Autopilot"
+                      disabled={aiStudioOpen}
                     >
-                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
-                      <span className="hidden whitespace-nowrap md:inline">AI Studio</span>
-                      {autopilotUnread > 0 && (
-                        <span
-                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500"
-                          aria-label={`${autopilotUnread} thông báo Autopilot mới`}
-                        />
-                      )}
-                      <ChevronDown
-                        className={`h-3 w-3 shrink-0 opacity-75 transition-transform duration-150 ${
-                          aiStudioOpen ? 'rotate-180' : ''
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettingsOpen(false);
+                          setAiStudioOpen((v) => !v);
+                        }}
+                        aria-expanded={aiStudioOpen}
+                        aria-haspopup="menu"
+                        aria-label="AI Studio"
+                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg text-[11.5px] font-medium transition-colors ${
+                          showAiStudioLabel ? 'px-2.5' : 'px-2'
+                        } ${
+                          aiStudioOpen
+                            ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
+                            : 'bg-violet-500/12 text-violet-800 hover:bg-violet-500/20 dark:bg-violet-500/15 dark:text-violet-200 dark:hover:bg-violet-500/24'
                         }`}
-                      />
-                    </button>
-
-                    {aiStudioOpen && (
-                      <div
-                        data-prism-popover="true"
-                        role="menu"
-                        className="prism-modal animate-fade-slide-up absolute left-0 top-9 z-50 flex w-80 flex-col gap-1 rounded-2xl p-1.5 shadow-xl"
                       >
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                        {showAiStudioLabel && (
+                          <span className="whitespace-nowrap">AI Studio</span>
+                        )}
+                        {autopilotUnread > 0 && (
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500"
+                            aria-label={`${autopilotUnread} thông báo Autopilot mới`}
+                          />
+                        )}
+                        <ChevronDown
+                          className={`h-3 w-3 shrink-0 opacity-75 transition-transform duration-150 ${
+                            aiStudioOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+                    </PrismTooltip>
+
+                    <MotionPopover
+                      open={aiStudioOpen}
+                      align="left"
+                      role="menu"
+                      className="prism-modal absolute left-0 top-9 z-50 flex w-80 flex-col gap-1 rounded-2xl p-1.5 shadow-xl"
+                    >
                         <div className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                           Công cụ AI &amp; Tự động hóa
                         </div>
@@ -755,43 +927,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                           </button>
                         )}
 
-                        {onOpenWalkthrough && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setAiStudioOpen(false);
-                              onOpenWalkthrough();
-                            }}
-                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
-                          >
-                            <span className="flex min-w-0 items-center gap-2.5">
-                              <Play className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
-                              <span className="min-w-0">
-                                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
-                                  Trình chiếu PR 60s &amp; AI Slop Radar
-                                </span>
-                                <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
-                                  Tóm tắt 5 chương &amp; đo điểm AI Slop
-                                </span>
-                              </span>
-                            </span>
-                            {typeof slopScore === 'number' && (
-                              <span
-                                className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
-                                  slopScore >= 55
-                                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                                    : slopScore >= 25
-                                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                }`}
-                              >
-                                {slopScore}/100
-                              </span>
-                            )}
-                          </button>
-                        )}
-
                         {onOpenTeamMemory && (
                           <button
                             type="button"
@@ -854,175 +989,219 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                             ) : null}
                           </button>
                         )}
-                      </div>
-                    )}
+                    </MotionPopover>
                   </div>
                 )}
 
-                {liveWatchAvailable && onToggleLiveWatch && (
-                  <button
-                    type="button"
-                    disabled={!canToggleLiveWatch}
-                    onClick={() => {
-                      if (!canToggleLiveWatch) return;
-                      onToggleLiveWatch();
-                    }}
-                    title={
+                {liveWatchAvailable &&
+                  onToggleLiveWatch &&
+                  (showSecondaryRunActions || liveWatchActive) && (
+                  <PrismTooltip
+                    label={liveWatchActive ? 'Tắt Live Watch' : 'Bật Live Watch'}
+                    description={
                       !canToggleLiveWatch
-                        ? 'Live Watch khả dụng cho phiên Working Tree hoặc nhánh local'
+                        ? 'Khả dụng cho phiên Working Tree hoặc nhánh local'
                         : liveWatchActive
                           ? isWorkingTreeRun
-                            ? 'Live Watch đang bật — tự động quét lại khi lưu file, git add hoặc git commit (bấm để tắt)'
-                            : 'Live Watch đang bật — tự động quét lại khi có commit mới qua CLI trên nhánh này (bấm để tắt)'
+                            ? 'Đang tự động quét lại khi lưu file, git add hoặc commit — bấm để tắt'
+                            : 'Đang tự động quét lại khi có commit mới trên nhánh này — bấm để tắt'
                           : isWorkingTreeRun
-                            ? 'Bật Live Watch — tự động quét lại Working Tree theo thời gian thực khi lưu file hoặc commit'
-                            : 'Bật Live Watch — tự động quét lại khi có commit mới qua CLI trên nhánh này'
+                            ? 'Tự động quét lại Working Tree theo thời gian thực khi lưu file hoặc commit'
+                            : 'Tự động quét lại khi có commit mới qua CLI trên nhánh này'
                     }
-                    className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                      liveWatchActive
-                        ? 'bg-emerald-500/15 px-2.5 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
-                        : 'bg-[var(--bg-surface)] px-2 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] xl:px-2.5'
-                    }`}
                   >
-                    {liveWatchActive && liveWatchRefreshing ? (
-                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                    ) : liveWatchActive ? (
-                      <span className="relative flex h-2 w-2 shrink-0">
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                        <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
-                      </span>
-                    ) : (
-                      <span className="flex shrink-0 items-center gap-1">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]/60" />
-                        <Radio className="h-3 w-3" />
-                      </span>
-                    )}
-                    <span
-                      className={
+                    <button
+                      type="button"
+                      disabled={!canToggleLiveWatch}
+                      onClick={() => {
+                        if (!canToggleLiveWatch) return;
+                        onToggleLiveWatch();
+                      }}
+                      aria-label={liveWatchActive ? 'Tắt Live Watch' : 'Bật Live Watch'}
+                      className={`inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-full text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                        showLiveWatchLabel || (liveWatchActive && liveWatchResolvedDelta > 0)
+                          ? 'px-2.5'
+                          : 'w-7'
+                      } ${
                         liveWatchActive
-                          ? 'whitespace-nowrap'
-                          : 'hidden whitespace-nowrap xl:inline'
-                      }
+                          ? 'bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                      }`}
                     >
-                      Live Watch
-                    </span>
-                    {liveWatchActive && liveWatchResolvedDelta > 0 && (
-                      <span className="rounded-full bg-emerald-500/22 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-emerald-800 dark:text-emerald-200">
-                        -{liveWatchResolvedDelta} lỗi
-                      </span>
-                    )}
-                  </button>
+                      {liveWatchActive && liveWatchRefreshing ? (
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      ) : liveWatchActive ? (
+                        <span className="relative flex h-2 w-2 shrink-0">
+                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                          <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                        </span>
+                      ) : (
+                        <Radio className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      {showLiveWatchLabel && (
+                        <span className="whitespace-nowrap">Live Watch</span>
+                      )}
+                      {liveWatchActive && liveWatchResolvedDelta > 0 && (
+                        <span className="rounded-full bg-emerald-500/22 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-emerald-800 dark:text-emerald-200">
+                          -{liveWatchResolvedDelta} lỗi
+                        </span>
+                      )}
+                    </button>
+                  </PrismTooltip>
                 )}
 
                 {activeRun.status === 'paused-rate-limit' && onResumeRun && !backgroundScanning && (
-                  <button
-                    type="button"
-                    onClick={onResumeRun}
-                    title="Tiếp tục chạy các batch AI còn lại từ Checkpoint"
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-amber-500/16 px-2.5 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-300"
+                  <PrismTooltip
+                    label="Tiếp tục chạy AI từ Checkpoint"
+                    description="Chạy tiếp các batch AI còn lại mà không mất tiến độ đã lưu"
                   >
-                    <RefreshCw className="h-3 w-3" />
-                    <span className="whitespace-nowrap">Tiếp tục AI</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={onResumeRun}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-amber-500/16 px-2.5 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-300"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span className="whitespace-nowrap">Tiếp tục AI</span>
+                    </button>
+                  </PrismTooltip>
                 )}
 
                 {canRescan &&
                   (repoUpdateMeta ? (
-                    <button
-                      type="button"
-                      disabled={rescanning}
-                      onClick={onRescanRun}
-                      title={repoUpdateMeta.title}
-                      aria-label={repoUpdateMeta.label}
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-amber-500/18 px-2.5 text-[11px] font-semibold text-amber-800 ring-1 ring-inset ring-amber-500/35 transition-colors hover:bg-amber-500/26 disabled:opacity-50 dark:text-amber-200"
+                    <PrismTooltip
+                      label={repoUpdateMeta.label}
+                      description={repoUpdateMeta.title}
                     >
-                      <span className="relative flex h-2 w-2 shrink-0">
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
-                        <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
-                      </span>
-                      <span className="whitespace-nowrap">{repoUpdateMeta.label}</span>
-                      <RefreshCw
-                        className={`h-3 w-3 shrink-0 ${rescanning ? 'animate-spin' : ''}`}
-                      />
-                    </button>
+                      <button
+                        type="button"
+                        disabled={rescanning}
+                        onClick={onRescanRun}
+                        aria-label={repoUpdateMeta.label}
+                        className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-amber-500/20 px-2.5 text-[11px] font-semibold text-amber-800 shadow-xs transition-colors hover:bg-amber-500/28 disabled:opacity-50 dark:text-amber-200"
+                      >
+                        <span className="relative flex h-2 w-2 shrink-0">
+                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
+                          <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
+                        </span>
+                        <span className="whitespace-nowrap">{repoUpdateMeta.label}</span>
+                        <RefreshCw
+                          className={`h-3 w-3 shrink-0 ${rescanning ? 'animate-spin' : ''}`}
+                        />
+                      </button>
+                    </PrismTooltip>
                   ) : (
-                    <button
-                      type="button"
-                      disabled={rescanning}
-                      onClick={onRescanRun}
-                      title="Quét lại PR (Incremental Re-Review)"
-                      aria-label="Quét lại PR (Incremental Re-Review)"
-                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                    <PrismTooltip
+                      label="Quét lại PR (Incremental Re-Review)"
+                      description="Kéo diff mới nhất & đối chiếu Delta với phiên trước"
                     >
-                      <RefreshCw className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin' : ''}`} />
-                    </button>
+                      <button
+                        type="button"
+                        disabled={rescanning}
+                        onClick={onRescanRun}
+                        aria-label="Quét lại PR (Incremental Re-Review)"
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin' : ''}`} />
+                      </button>
+                    </PrismTooltip>
                   ))}
 
                 {onOpenIsolatedWorkspace &&
                   (activeRun.isolatedWorkspace ? (
-                    <button
-                      type="button"
-                      onClick={onOpenIsolatedWorkspace}
-                      title={
+                    <PrismTooltip
+                      label={
                         isolatedWorkspaceLiveUrl
-                          ? `Thư mục PR cô lập đang chạy tại ${isolatedWorkspaceLiveUrl} — Bấm để xem log, test hoặc xóa thư mục`
-                          : `Thư mục PR cô lập: ${activeRun.isolatedWorkspace.workspacePath} — Bấm để cài đặt, chạy dev server, test hoặc xóa sau khi review xong`
+                          ? `Thư mục PR cô lập · ${isolatedWorkspaceLiveUrl}`
+                          : 'Thư mục PR cô lập'
                       }
-                      className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-semibold transition-colors ${
+                      description={
                         isolatedWorkspaceLiveUrl
-                          ? 'bg-emerald-500/16 text-emerald-800 hover:bg-emerald-500/24 dark:text-emerald-200'
-                          : 'bg-cyan-500/14 text-cyan-800 hover:bg-cyan-500/22 dark:text-cyan-200'
-                      }`}
+                          ? 'Bấm để mở terminal/log, test trên trình duyệt hoặc xóa thư mục'
+                          : `${activeRun.isolatedWorkspace.workspacePath} — Bấm để chạy dev server, test hoặc xóa`
+                      }
                     >
-                      {isolatedWorkspaceLiveUrl ? (
-                        <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
-                      ) : (
-                        <Layers className="h-3 w-3 shrink-0" />
-                      )}
-                      <span className="whitespace-nowrap">
-                        {isolatedWorkspaceLiveUrl
-                          ? `PR · ${isolatedWorkspaceLiveUrl.replace(/^https?:\/\/(localhost|127\.0\.0\.1)/, '')}`
-                          : 'Thư mục PR'}
-                      </span>
-                    </button>
-                  ) : activeRun.pr.source !== 'working-tree' ? (
-                    <button
-                      type="button"
-                      disabled={isolatingActiveRun}
-                      onClick={onOpenIsolatedWorkspace}
-                      title="Tạo thư mục cô lập riêng cho PR này để chạy dev server & test trên local không ảnh hưởng nhánh hiện tại"
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      <button
+                        type="button"
+                        onClick={onOpenIsolatedWorkspace}
+                        aria-label="Mở quản lý thư mục PR cô lập"
+                        className={`inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-full text-[11px] font-semibold transition-colors ${
+                          showIsolatedActiveLabel || (isolatedWorkspaceLiveUrl && headerWidth >= 940)
+                            ? 'px-2.5'
+                            : 'w-7'
+                        } ${
+                          isolatedWorkspaceLiveUrl
+                            ? 'bg-emerald-500/16 text-emerald-800 hover:bg-emerald-500/24 dark:text-emerald-200'
+                            : 'bg-cyan-500/14 text-cyan-800 hover:bg-cyan-500/22 dark:text-cyan-200'
+                        }`}
+                      >
+                        {isolatedWorkspaceLiveUrl ? (
+                          <span className="relative inline-flex h-2 w-2 shrink-0 items-center justify-center">
+                            <span className="prism-sonar-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                            <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                          </span>
+                        ) : (
+                          <Layers className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        {(showIsolatedActiveLabel || (isolatedWorkspaceLiveUrl && headerWidth >= 940)) && (
+                          <span className="whitespace-nowrap">
+                            {isolatedWorkspaceLiveUrl
+                              ? `PR · ${isolatedWorkspaceLiveUrl.replace(/^https?:\/\/(localhost|127\.0\.0\.1)/, '')}`
+                              : 'Thư mục PR'}
+                          </span>
+                        )}
+                      </button>
+                    </PrismTooltip>
+                  ) : showSecondaryRunActions && activeRun.pr.source !== 'working-tree' ? (
+                    <PrismTooltip
+                      label="Chạy PR cô lập"
+                      description="Tạo thư mục riêng cho PR này để chạy dev server & test local không ảnh hưởng nhánh hiện tại"
                     >
-                      {isolatingActiveRun ? (
-                        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                      ) : (
-                        <Layers className="h-3 w-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
-                      )}
-                      <span className="hidden whitespace-nowrap xl:inline">Chạy PR cô lập</span>
-                    </button>
+                      <button
+                        type="button"
+                        disabled={isolatingActiveRun}
+                        onClick={onOpenIsolatedWorkspace}
+                        aria-label="Chạy PR cô lập"
+                        className={`inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50 ${
+                          showIsolatedCreateLabel ? 'px-2.5' : 'w-7'
+                        }`}
+                      >
+                        {isolatingActiveRun ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        ) : (
+                          <Layers className="h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                        )}
+                        {showIsolatedCreateLabel && (
+                          <span className="whitespace-nowrap">Chạy PR cô lập</span>
+                        )}
+                      </button>
+                    </PrismTooltip>
                   ) : null)}
 
                 {backgroundScanning && (
-                  <button
-                    type="button"
-                    onClick={onShowScanProgress}
-                    title="AI đang tiếp tục chạy nền và tự động đổ thêm kết quả vào Cockpit"
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 text-[11px] font-medium text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
+                  <PrismTooltip
+                    label="AI đang chạy nền"
+                    description="Bấm để xem chi tiết tiến độ; kết quả tự động đổ vào Cockpit"
                   >
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    <span className="whitespace-nowrap font-mono tabular-nums">
-                      AI đang quét...{' '}
-                      {typeof backgroundProgressPercent === 'number'
-                        ? `${Math.round(backgroundProgressPercent)}%`
-                        : ''}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={onShowScanProgress}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 text-[11px] font-medium text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
+                    >
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span className="whitespace-nowrap font-mono tabular-nums">
+                        {headerWidth >= 1340 ? 'AI đang quét... ' : ''}
+                        {typeof backgroundProgressPercent === 'number'
+                          ? `${Math.round(backgroundProgressPercent)}%`
+                          : ''}
+                      </span>
+                    </button>
+                  </PrismTooltip>
                 )}
               </div>
             </>
           )}
           {/* Draggable spacer region */}
-          <div data-tauri-drag-region className="h-full min-w-2 flex-1" />
+          <div className="h-full min-w-2 flex-1" />
         </div>
 
         {/* Right: Ultra-Clean Control Cluster */}
@@ -1031,69 +1210,100 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           {!activeRun && (
             <>
               {onOpenAutopilot && (
-                <button
-                  type="button"
-                  onClick={onOpenAutopilot}
-                  className={`flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors ${
-                    autopilotEnabled
-                      ? 'bg-emerald-500/12 text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-200'
-                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                  }`}
-                  title="macOS Menu Bar Autopilot — Quét sẵn 0đ AST-only cho PR mới & commit local"
+                <PrismTooltip
+                  label="Menu Bar Autopilot"
+                  description="Quét sẵn 0đ AST-only cho PR mới & commit local trên Menu Bar"
                 >
-                  <span
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      autopilotEnabled ? 'bg-emerald-500' : 'bg-[var(--text-muted)]/60'
+                  <button
+                    type="button"
+                    onClick={onOpenAutopilot}
+                    aria-label="Menu Bar Autopilot"
+                    className={`flex h-7 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors ${
+                      showLaunchpadShortcutLabels || autopilotUnread > 0 ? 'px-2.5' : 'w-7'
+                    } ${
+                      autopilotEnabled
+                        ? 'bg-emerald-500/12 text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-200'
+                        : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
                     }`}
-                  />
-                  <span className="hidden sm:inline">Autopilot</span>
-                  {autopilotUnread > 0 && (
-                    <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums text-rose-700 dark:text-rose-300">
-                      {autopilotUnread}
-                    </span>
-                  )}
-                </button>
+                  >
+                    {showLaunchpadShortcutLabels ? (
+                      <>
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            autopilotEnabled ? 'bg-emerald-500' : 'bg-[var(--text-muted)]/60'
+                          }`}
+                        />
+                        <span>Autopilot</span>
+                      </>
+                    ) : (
+                      <Radio
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          autopilotEnabled ? 'text-emerald-600 dark:text-emerald-400' : ''
+                        }`}
+                      />
+                    )}
+                    {autopilotUnread > 0 && (
+                      <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums text-rose-700 dark:text-rose-300">
+                        {autopilotUnread}
+                      </span>
+                    )}
+                  </button>
+                </PrismTooltip>
               )}
 
               {onOpenTeamMemory && (
-                <button
-                  type="button"
-                  onClick={onOpenTeamMemory}
-                  className="flex h-7 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-                  title="Team Review Memory — Học quy tắc & biên giới kiến trúc từ lịch sử PR"
+                <PrismTooltip
+                  label="Team Review Memory"
+                  description="Học quy tắc & biên giới kiến trúc từ lịch sử PR cũ"
                 >
-                  <Brain className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
-                  <span className="hidden md:inline">Team Memory</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={onOpenTeamMemory}
+                    aria-label="Team Review Memory"
+                    className={`flex h-7 items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] ${
+                      showLaunchpadShortcutLabels ? 'px-2.5' : 'w-7'
+                    }`}
+                  >
+                    <Brain className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                    {showLaunchpadShortcutLabels && <span>Team Memory</span>}
+                  </button>
+                </PrismTooltip>
               )}
 
-              <button
-                type="button"
-                onClick={onOpenRuleStudio}
-                className="flex h-7 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-                title="Quản lý & biên dịch Rule từ tiếng Việt"
+              <PrismTooltip
+                label="Rule Studio"
+                description="Quản lý & biên dịch Rule từ tiếng Việt sang CLAUDE.md / ast-grep"
               >
-                <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
-                <span className="hidden sm:inline">Rule Studio</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={onOpenRuleStudio}
+                  aria-label="Rule Studio"
+                  className={`flex h-7 items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] ${
+                    showLaunchpadShortcutLabels ? 'px-2.5' : 'w-7'
+                  }`}
+                >
+                  <BookOpenCheck className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                  {showLaunchpadShortcutLabels && <span>Rule Studio</span>}
+                </button>
+              </PrismTooltip>
 
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-                title={
-                  theme === 'dark'
-                    ? 'Chuyển sang Apple Daylight Light'
-                    : 'Chuyển sang Obsidian Dark'
-                }
-                aria-label="Đổi giao diện sáng/tối"
+              <PrismTooltip
+                label={theme === 'dark' ? 'Chuyển sang Giao diện Sáng' : 'Chuyển sang Giao diện Tối'}
+                description={theme === 'dark' ? 'Apple Daylight Light' : 'Obsidian Dark'}
               >
-                {theme === 'dark' ? (
-                  <Sun className="h-3.5 w-3.5" />
-                ) : (
-                  <Moon className="h-3.5 w-3.5" />
-                )}
-              </button>
+                <button
+                  type="button"
+                  onClick={onToggleTheme}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+                  aria-label="Đổi giao diện sáng/tối"
+                >
+                  {theme === 'dark' ? (
+                    <Sun className="h-3.5 w-3.5" />
+                  ) : (
+                    <Moon className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </PrismTooltip>
             </>
           )}
 
@@ -1182,102 +1392,133 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
 
           {/* Live Remote Companion Indicator Pill (shown when Bridge is active or mobile devices paired) */}
           {onOpenCompanionPairing && (companionRunning || companionDeviceCount > 0) && (
-            <button
-              type="button"
-              onClick={onOpenCompanionPairing}
-              className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium transition-colors ${
-                companionDeviceCount > 0
-                  ? 'bg-emerald-500/14 text-emerald-800 hover:bg-emerald-500/22 dark:text-emerald-200'
-                  : 'bg-violet-500/14 text-violet-800 hover:bg-violet-500/22 dark:text-violet-200'
-              }`}
-              title={
+            <PrismTooltip
+              label="Mobile Companion"
+              description={
                 companionDeviceSummary ||
                 (companionDeviceCount > 0
                   ? `${companionDeviceCount} thiết bị di động đã ghép đôi với PrismReview`
                   : 'Remote Companion Bridge đang bật — bấm để xem mã QR ghép đôi')
               }
             >
-              <span
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+              <button
+                type="button"
+                onClick={onOpenCompanionPairing}
+                aria-label="Mobile Companion"
+                className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium transition-colors ${
                   companionDeviceCount > 0
-                    ? 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.85)]'
-                    : 'bg-violet-500'
+                    ? 'bg-emerald-500/14 text-emerald-800 hover:bg-emerald-500/22 dark:text-emerald-200'
+                    : 'bg-violet-500/14 text-violet-800 hover:bg-violet-500/22 dark:text-violet-200'
                 }`}
-              />
-              <Smartphone className="h-3.5 w-3.5 shrink-0" />
-              {companionDeviceCount > 0 && (
-                <span className="font-mono text-[10.5px] font-bold tabular-nums">
-                  {companionDeviceCount}
-                </span>
-              )}
-            </button>
+              >
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    companionDeviceCount > 0
+                      ? 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.85)]'
+                      : 'bg-violet-500'
+                  }`}
+                />
+                <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                {companionDeviceCount > 0 && (
+                  <span className="font-mono text-[10.5px] font-bold tabular-nums">
+                    {companionDeviceCount}
+                  </span>
+                )}
+              </button>
+            </PrismTooltip>
           )}
 
           {/* 1. Compact Command Palette & Direct Guide Hub Triggers */}
-          <button
-            type="button"
-            onClick={onOpenCommandPalette}
-            className="flex h-7 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-            title="Mở bảng lệnh nhanh (⌘K) hoặc tìm trong Code Diff (⌘⇧F)"
+          <PrismTooltip
+            label="Bảng lệnh nhanh"
+            description="Tìm nhanh lệnh, chuyển trang hoặc tìm trong Code Diff (⌘⇧F)"
+            shortcut="⌘K"
           >
-            <Command className="h-3 w-3" />
-            <span className="font-mono">K</span>
-          </button>
-
-          <button
-            type="button"
-            data-tour="btn-guide"
-            onClick={onOpenShortcutsHelp}
-            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-violet-700 dark:hover:text-violet-300"
-            title="Trung tâm Hướng dẫn, Lộ trình 5 phút & Phím tắt (?)"
-            aria-label="Mở Trung tâm Hướng dẫn và Phím tắt"
-          >
-            <HelpCircle className="h-3.5 w-3.5" />
-          </button>
-
-          {/* 2. Unified Environment & Settings Popover */}
-          <div className="relative" ref={settingsRef} data-no-drag>
             <button
               type="button"
-              onClick={() => setSettingsOpen((v) => !v)}
-              aria-expanded={settingsOpen}
-              aria-haspopup="menu"
-              title="Cài đặt AI, Editor, Rule Studio & Giao diện"
-              className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors ${
-                settingsOpen
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+              onClick={onOpenCommandPalette}
+              aria-label="Mở bảng lệnh nhanh"
+              className={`flex h-7 items-center justify-center gap-1 rounded-lg bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] ${
+                showCommandKeycap ? 'px-2' : 'w-7'
               }`}
             >
-              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
-              <span
-                className={`h-2 w-2 shrink-0 rounded-full ${
-                  hasExceededBudget
-                    ? 'bg-rose-500'
-                    : hasWarningBudget
-                      ? 'bg-amber-500'
-                      : isProviderReady(provider)
-                        ? currentProviderMeta.dotClass
-                        : 'bg-amber-500'
-                }`}
-              />
-              {!activeRun && (
-                <span className="hidden whitespace-nowrap text-[11px] font-medium text-[var(--text-primary)] sm:inline">
-                  {currentProviderMeta.shortLabel}
-                </span>
-              )}
-              <ChevronDown
-                className={`h-3 w-3 shrink-0 text-[var(--text-muted)] transition-transform duration-150 ${
-                  settingsOpen ? 'rotate-180' : ''
-                }`}
-              />
+              <Command className="h-3 w-3 shrink-0" />
+              {showCommandKeycap && <span className="font-mono">K</span>}
             </button>
+          </PrismTooltip>
 
-            {settingsOpen && (
-              <div
-                data-prism-popover="true"
-                className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-50 flex max-h-[calc(100vh-4rem)] w-80 flex-col gap-2 overflow-y-auto rounded-2xl p-2 shadow-xl"
+          {showHelpShortcut && (
+            <PrismTooltip
+              label="Trung tâm Hướng dẫn & Phím tắt"
+              description="Lộ trình 5 phút, phím tắt & hướng dẫn sử dụng"
+              shortcut="?"
+            >
+              <button
+                type="button"
+                data-tour="btn-guide"
+                onClick={onOpenShortcutsHelp}
+                className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-violet-700 dark:hover:text-violet-300"
+                aria-label="Mở Trung tâm Hướng dẫn và Phím tắt"
               >
+                <HelpCircle className="h-3.5 w-3.5" />
+              </button>
+            </PrismTooltip>
+          )}
+
+          {/* 2. Unified Environment & Settings Popover */}
+          <div
+            className="relative"
+            ref={settingsRef}
+            data-no-drag
+            data-tauri-drag-region="false"
+          >
+            <PrismTooltip
+              label="Cài đặt & Môi trường"
+              description={`Động cơ: ${currentProviderMeta.shortLabel} · Editor, Rule Studio & Giao diện`}
+              disabled={settingsOpen}
+            >
+              <button
+                type="button"
+                onClick={() => setSettingsOpen((v) => !v)}
+                aria-expanded={settingsOpen}
+                aria-haspopup="menu"
+                aria-label="Cài đặt & Môi trường"
+                className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors ${
+                  settingsOpen
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    hasExceededBudget
+                      ? 'bg-rose-500'
+                      : hasWarningBudget
+                        ? 'bg-amber-500'
+                        : isProviderReady(provider)
+                          ? currentProviderMeta.dotClass
+                          : 'bg-amber-500'
+                  }`}
+                />
+                {!activeRun && showLaunchpadProviderLabel && (
+                  <span className="whitespace-nowrap text-[11px] font-medium text-[var(--text-primary)]">
+                    {currentProviderMeta.shortLabel}
+                  </span>
+                )}
+                <ChevronDown
+                  className={`h-3 w-3 shrink-0 text-[var(--text-muted)] transition-transform duration-150 ${
+                    settingsOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+            </PrismTooltip>
+
+            <MotionPopover
+              open={settingsOpen}
+              align="right"
+              className="prism-modal absolute right-0 top-9 z-50 flex max-h-[calc(100vh-4rem)] w-80 flex-col gap-2 overflow-y-auto rounded-2xl p-2 shadow-xl"
+            >
                 {/* Section 1: Động cơ AI mặc định */}
                 <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
                   <div className="flex items-center justify-between px-1.5 pb-1.5 pt-0.5">
@@ -1352,9 +1593,12 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                         <Code2 className="h-3 w-3 text-cyan-700 dark:text-cyan-300" />
                         Editor mặc định
                       </span>
-                      <kbd className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-                        O
-                      </kbd>
+                      <span
+                        className="text-[10px] text-[var(--text-muted)]"
+                        title="Nhấn phím O khi xem diff để mở file trong editor mặc định"
+                      >
+                        Phím O
+                      </span>
                     </div>
                     <div className="flex flex-wrap gap-1">
                       {installedEditors.map((ed) => {
@@ -1720,26 +1964,43 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     </div>
                   </div>
                 )}
-              </div>
-            )}
+            </MotionPopover>
           </div>
 
           {/* 3. Primary Export Review CTA (Single glowing CTA per Apple HIG) */}
           {activeRun && (
-            <button
-              type="button"
-              data-tour="btn-export"
-              onClick={onOpenExportModal}
-              className="prism-btn-glow ml-0.5 flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold"
+            <PrismTooltip
+              label="Xuất Review"
+              description={
+                acceptedCount > 0
+                  ? `Xuất ${acceptedCount} góp ý đã chọn lên GitHub / Markdown / Prompt`
+                  : 'Gửi nhận xét lên GitHub, copy Markdown hoặc tạo Prompt sửa lỗi'
+              }
             >
-              <Send className="h-3 w-3" />
-              <span>Xuất Review</span>
-              {acceptedCount > 0 && (
-                <span className="rounded-full bg-white/22 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums">
-                  {acceptedCount}
-                </span>
-              )}
-            </button>
+              <button
+                type="button"
+                data-tour="btn-export"
+                onClick={onOpenExportModal}
+                aria-label="Xuất Review"
+                className={`prism-btn-glow prism-pressable ml-0.5 flex h-7 items-center justify-center gap-1.5 rounded-lg text-xs font-semibold ${
+                  showExportLabel ? 'px-3' : 'px-2'
+                }`}
+              >
+                <Send className="h-3 w-3 shrink-0" />
+                {showExportLabel && <span className="whitespace-nowrap">Xuất Review</span>}
+                {acceptedCount > 0 && (
+                  <motion.span
+                    key={acceptedCount}
+                    initial={{ scale: 1.28 }}
+                    animate={{ scale: 1 }}
+                    transition={SPRING_BADGE}
+                    className="rounded-full bg-white/22 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums"
+                  >
+                    {acceptedCount}
+                  </motion.span>
+                )}
+              </button>
+            </PrismTooltip>
           )}
 
           {/* 4. Borderless Windows & Linux Window Controls */}

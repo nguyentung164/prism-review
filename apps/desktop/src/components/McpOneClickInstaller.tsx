@@ -453,7 +453,11 @@ export const McpOneClickInstaller: React.FC<McpOneClickInstallerProps> = ({ onNo
                       type="button"
                       disabled={Boolean(installingClient)}
                       onClick={() => void handleInstall(target)}
-                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-violet-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-xs transition-all hover:bg-violet-500 active:scale-[0.99] disabled:opacity-55 dark:bg-violet-500 dark:hover:bg-violet-400"
+                      className={`inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold transition-all active:scale-[0.99] disabled:opacity-55 ${
+                        target.detected
+                          ? 'bg-violet-600 text-white shadow-xs hover:bg-violet-500 dark:bg-violet-500 dark:hover:bg-violet-400'
+                          : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
                     >
                       {isInstalling ? (
                         <>

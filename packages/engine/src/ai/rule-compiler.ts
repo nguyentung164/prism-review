@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   COMPILE_RULE_SCHEMA,
   DEFAULT_REVIEW_RULES,
@@ -821,10 +824,15 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
 
 export async function compileNaturalLanguageRule(
   req: CompileRuleRequest,
-  db?: PrismDatabase
+  db?: PrismDatabase,
+  options?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<CompileRuleResponse> {
   if (!req.naturalLanguage || !req.naturalLanguage.trim()) {
     throw new Error('naturalLanguage rule text is required');
+  }
+
+  if (options?.signal?.aborted) {
+    throw new Error('Rule compilation aborted');
   }
 
   if (req.provider === 'heuristic') {
@@ -898,7 +906,8 @@ export async function compileNaturalLanguageRule(
       schema: COMPILE_RULE_SCHEMA as unknown as Record<string, unknown>,
       effort: 'low' as const,
       leanCliFlags,
-      timeoutMs: 90_000
+      timeoutMs: options?.timeoutMs ?? 90_000,
+      signal: options?.signal
     };
 
     const res =
@@ -1072,11 +1081,307 @@ export async function compileNaturalLanguageRule(
     if (err instanceof RuleCompilerBudgetBlockedError) {
       throw err;
     }
+    if (options?.signal?.aborted) {
+      throw err instanceof Error ? err : new Error('Rule compilation aborted');
+    }
     const fallback = compileRuleHeuristically(req);
     const reason = err instanceof Error ? err.message : String(err);
     return {
       rule: fallback.rule,
       explanation: `${fallback.explanation} (Fallback from ${req.provider}: ${reason.slice(0, 140)})`
     };
+  }
+}
+
+export interface BatchRuleDirectiveInput {
+  index: number;
+  naturalLanguage: string;
+  scopeHint?: string;
+  filePath?: string;
+}
+
+export interface BatchRuleCompileOutcome {
+  results: Map<number, CompileRuleResponse>;
+  aiFailed: boolean;
+  failureReason?: string;
+}
+
+interface BatchCompiledRuleItem {
+  index: number;
+  name: string;
+  engine: 'ast-regex' | 'ast-grep' | 'ai-scoped';
+  category: FindingCategory;
+  severity: 'critical' | 'high' | 'medium' | 'low';
+  pattern?: string;
+  astGrepLanguage?: 'typescript' | 'tsx' | 'html' | 'css';
+  triggers?: string[];
+  promptInstruction?: string;
+}
+
+export const BATCH_COMPILE_RULES_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['rules'],
+  properties: {
+    rules: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['index', 'name', 'engine', 'category', 'severity', 'triggers'],
+        properties: {
+          index: { type: 'integer' },
+          name: { type: 'string' },
+          engine: {
+            type: 'string',
+            enum: ['ast-regex', 'ast-grep', 'ai-scoped']
+          },
+          category: {
+            type: 'string',
+            enum: ['duplicate', 'structure', 'consistency', 'ast', 'ai-logic', 'security']
+          },
+          severity: {
+            type: 'string',
+            enum: ['critical', 'high', 'medium', 'low']
+          },
+          pattern: { type: 'string' },
+          astGrepLanguage: {
+            type: 'string',
+            enum: ['typescript', 'tsx', 'html', 'css']
+          },
+          triggers: { type: 'array', items: { type: 'string' } },
+          promptInstruction: { type: 'string' }
+        }
+      }
+    }
+  }
+} as const;
+
+function sanitizeBatchCompiledItem(
+  item: BatchCompiledRuleItem,
+  naturalLanguage: string,
+  provider: 'claude-cli' | 'codex-cli'
+): CompileRuleResponse | null {
+  if (!item?.name?.trim()) return null;
+
+  let engine: RuleEngineKind = item.engine;
+  let pattern = item.pattern?.trim() || undefined;
+  let astGrepLanguage: ReviewRule['astGrepLanguage'] = item.astGrepLanguage;
+
+  if (engine === 'ast-grep') {
+    if (!pattern) {
+      engine = 'ai-scoped';
+      astGrepLanguage = undefined;
+    } else {
+      astGrepLanguage = astGrepLanguage ?? 'typescript';
+      const validation = validateAstGrepPattern(pattern, astGrepLanguage);
+      if (!validation.valid) {
+        pattern = undefined;
+        astGrepLanguage = undefined;
+        engine = 'ai-scoped';
+      }
+    }
+  } else {
+    astGrepLanguage = undefined;
+    if (pattern) {
+      const safety = checkRegexSafety(pattern);
+      if (!safety.safe || !isValidRegex(pattern)) {
+        pattern = undefined;
+        if (engine === 'ast-regex') {
+          engine = 'ai-scoped';
+        }
+      }
+    } else if (engine === 'ast-regex') {
+      engine = 'ai-scoped';
+    }
+  }
+
+  const triggers =
+    Array.isArray(item.triggers) && item.triggers.length > 0
+      ? item.triggers.filter((t) => typeof t === 'string' && t.trim().length > 0).slice(0, 6)
+      : extractCleanTriggers(naturalLanguage);
+
+  const rule: ReviewRule = {
+    id: slugifyRuleId(naturalLanguage),
+    name: item.name.trim().slice(0, 96),
+    description: naturalLanguage.trim(),
+    enabled: true,
+    engine,
+    category: item.category,
+    severity: item.severity,
+    globs: ['**/*'],
+    ...(pattern ? { pattern } : {}),
+    ...(astGrepLanguage ? { astGrepLanguage } : {}),
+    ...(triggers.length > 0 ? { triggers } : {}),
+    ...(item.promptInstruction
+      ? { promptInstruction: item.promptInstruction.trim() }
+      : engine === 'ai-scoped'
+        ? { promptInstruction: `Enforce this team standard strictly: ${naturalLanguage.trim()}.` }
+        : {}),
+    source: 'project',
+    createdAt: new Date().toISOString()
+  };
+
+  return {
+    rule,
+    explanation: `Compiled with ${provider} batch compiler into an ${rule.engine} rule.`
+  };
+}
+
+/**
+ * Compile a batch of repo-guideline directives in a SINGLE structured AI CLI call
+ * instead of spawning N sequential CLI subprocesses. Never throws on CLI/quota errors
+ * (returns `aiFailed: true` so the caller can trip its circuit breaker and fall back
+ * immediately to heuristic rules); rethrows only on explicit AbortSignal cancellation.
+ */
+export async function compileNaturalLanguageRulesBatch(
+  items: BatchRuleDirectiveInput[],
+  provider: 'claude-cli' | 'codex-cli',
+  repoPath: string,
+  db?: PrismDatabase,
+  options?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<BatchRuleCompileOutcome> {
+  const results = new Map<number, CompileRuleResponse>();
+  if (items.length === 0) {
+    return { results, aiFailed: false };
+  }
+  if (options?.signal?.aborted) {
+    throw new Error('Batch rule compilation aborted');
+  }
+
+  const systemPrompt = [
+    'You are PrismReview Bulk Rule Compiler.',
+    'Convert EACH numbered directive into a minimal JSON entry preserving its exact `index`.',
+    'Rules:',
+    '- Return ONE entry per input `index` inside `rules`.',
+    '- `name`: ultra-concise (<= 60 chars) in the same language as the directive.',
+    '- `engine`: "ast-grep" ONLY for TS/TSX/HTML/CSS AST patterns with `$VAR`/`$$$ARGS`; "ast-regex" ONLY for short ReDoS-safe token bans; otherwise "ai-scoped".',
+    '- `triggers`: 1-4 concise ASCII technical keywords.',
+    '- `promptInstruction`: 1 crisp sentence (<= 140 chars) for "ai-scoped" rules, or null for AST/regex rules.',
+    '- Do NOT inspect files or run commands.'
+  ].join('\n');
+
+  const userPrompt = items
+    .map((it) => {
+      const ctx = [it.scopeHint, it.filePath].filter(Boolean).join(' · ');
+      return `[${it.index}]${ctx ? ` (${ctx})` : ''} ${it.naturalLanguage.trim()}`;
+    })
+    .join('\n');
+
+  let scratchCwd: string | null = null;
+  try {
+    const budgetStatus = db?.getAiBudgetStatus();
+    const budgetSettings = budgetStatus?.settings;
+    const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
+
+    if (budgetStatus && budgetSettings) {
+      const harnessTok =
+        provider === 'claude-cli'
+          ? BASE_CLI_HARNESS_TOKENS_CLAUDE
+          : BASE_CLI_HARNESS_TOKENS_CODEX;
+      const estIn = estimateTokensFromText(systemPrompt) + estimateTokensFromText(userPrompt) + harnessTok;
+      const estOut = Math.min(2500, items.length * 80);
+      const estCost = calculateCostUsd(provider, undefined, estIn, estOut, 0, budgetSettings);
+      const guard = evaluateBudgetGuard(budgetStatus, estCost, estIn + estOut, provider);
+      if (guard.wouldBlock) {
+        return {
+          results,
+          aiFailed: true,
+          failureReason: guard.warningMessage ?? 'Đã chạm hạn mức ngân sách AI.'
+        };
+      }
+    }
+
+    // Run pure text-to-JSON batch compilation inside an empty temp dir so Codex/Claude CLIs
+    // don't auto-load giant repo AGENTS.md/CLAUDE.md files (saves ~10s and ~10k input tokens).
+    scratchCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-rule-batch-'));
+
+    const callOpts = {
+      repoPath: scratchCwd,
+      systemPrompt,
+      userPrompt,
+      schema: BATCH_COMPILE_RULES_SCHEMA as unknown as Record<string, unknown>,
+      effort: 'low' as const,
+      leanCliFlags,
+      timeoutMs: options?.timeoutMs ?? 45_000,
+      signal: options?.signal
+    };
+
+    const res =
+      provider === 'claude-cli'
+        ? await runClaudeStructured<{ rules?: BatchCompiledRuleItem[] }>(callOpts)
+        : await runCodexStructured<{ rules?: BatchCompiledRuleItem[] }>(callOpts);
+
+    if (db && budgetSettings) {
+      const rates = resolveModelRates(provider, res.usage.model, budgetSettings);
+      const callCacheWrite = res.usage.cacheWriteTokens ?? 0;
+      const usedCustomRate = rates.usedCustomAccountRate === true;
+      const costUsd =
+        !usedCustomRate &&
+        typeof res.usage.costUsd === 'number' &&
+        Number.isFinite(res.usage.costUsd)
+          ? Number(res.usage.costUsd.toFixed(6))
+          : calculateCostUsd(
+              provider,
+              res.usage.model,
+              res.usage.inputTokens,
+              res.usage.outputTokens,
+              res.usage.cacheReadTokens,
+              budgetSettings,
+              callCacheWrite
+            );
+      const savedTok = leanCliFlags
+        ? provider === 'claude-cli'
+          ? LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE
+          : LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX
+        : 0;
+      const savedCostUsd = calculateCostUsd(provider, rates.modelLabel, savedTok, 0, 0, budgetSettings);
+      db.recordAiUsage({
+        id: `usage-rule-batch-${crypto.randomBytes(6).toString('hex')}`,
+        runId: 'rule-studio',
+        batchId: 'import-repo-rules',
+        repoName: repoPath.split(/[/\\]/).filter(Boolean).pop() || 'repo',
+        provider,
+        model: rates.modelLabel,
+        inputTokens: res.usage.inputTokens + callCacheWrite,
+        outputTokens: res.usage.outputTokens,
+        cacheReadTokens: res.usage.cacheReadTokens,
+        savedInputTokens: savedTok,
+        costUsd,
+        savedCostUsd,
+        cached: false,
+        createdAt: new Date().toISOString()
+      });
+    }
+
+    const inputByIndex = new Map(items.map((it) => [it.index, it]));
+    const rawRules = Array.isArray(res.data?.rules) ? res.data.rules : [];
+    for (const rawItem of rawRules) {
+      const src = inputByIndex.get(rawItem?.index);
+      if (!src) continue;
+      const sanitized = sanitizeBatchCompiledItem(rawItem, src.naturalLanguage, provider);
+      if (sanitized) {
+        results.set(src.index, sanitized);
+      }
+    }
+
+    return { results, aiFailed: false };
+  } catch (err) {
+    if (options?.signal?.aborted) {
+      throw err instanceof Error ? err : new Error('Batch rule compilation aborted');
+    }
+    return {
+      results,
+      aiFailed: true,
+      failureReason: err instanceof Error ? err.message : String(err)
+    };
+  } finally {
+    if (scratchCwd) {
+      try {
+        fs.rmSync(scratchCwd, { recursive: true, force: true });
+      } catch {
+        // ignore scratch cleanup errors
+      }
+    }
   }
 }

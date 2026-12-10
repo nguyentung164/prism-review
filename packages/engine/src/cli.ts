@@ -73,7 +73,7 @@ function readCliVersion(): string {
   } catch {
     // ignore and use fallback version
   }
-  return '0.1.7';
+  return '0.1.8';
 }
 
 function printHelp(): void {

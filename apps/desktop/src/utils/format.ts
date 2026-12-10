@@ -385,9 +385,9 @@ export function formatRelativeTime(iso?: string): string {
   if (!iso) return '';
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 45) return 'vừa xong';
-  const diffMin = Math.floor(diffSec / 60);
+  const diffMs = Math.max(0, Date.now() - ts);
+  if (diffMs < 60_000) return 'vừa xong';
+  const diffMin = Math.floor(diffMs / 60_000);
   if (diffMin < 60) return `${diffMin} phút trước`;
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return `${diffHr} giờ trước`;

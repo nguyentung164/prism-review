@@ -124,6 +124,23 @@ function getPrFoldersDir(): string {
   return path.join(getWorkspacesRootDir(), 'prs');
 }
 
+function getShortPrFoldersFallbackDir(): string {
+  const override = process.env.PRISM_WORKSPACES_DIR?.trim();
+  if (override) {
+    return path.join(path.resolve(override), 'p');
+  }
+  // Compact PrismReview-owned fallback root (~21 chars shorter than ~/.prism-review/workspaces/prs)
+  // used automatically if a repo hits OS path-length limits during worktree checkout.
+  return path.join(os.homedir(), '.prism-prs');
+}
+
+function isAllowedPrWorkspacePath(candidatePath: string): boolean {
+  return (
+    isStrictlyInside(candidatePath, getPrFoldersDir()) ||
+    isStrictlyInside(candidatePath, getShortPrFoldersFallbackDir())
+  );
+}
+
 function getRegistryPath(): string {
   return path.join(getWorkspacesRootDir(), 'registry.json');
 }
@@ -202,13 +219,19 @@ async function execCmd(
   args: string[],
   opts: { cwd?: string; timeoutMs?: number; maxBuffer?: number } = {},
 ): Promise<ExecResult> {
+  // Always enable Git longpaths support so Windows/deep enterprise repos (>260 char paths)
+  // never fail with "Filename too long" during worktree checkout, status, diff, or removal.
+  const effectiveArgs =
+    cmd === 'git' && args[0] !== '--version' && !args.includes('core.longpaths=true')
+      ? ['-c', 'core.longpaths=true', ...args]
+      : args;
   const timeoutMs = opts.timeoutMs ?? GIT_DEFAULT_TIMEOUT_MS;
   const maxBuffer = opts.maxBuffer ?? 20 * 1024 * 1024;
   // Use process-group-isolated spawn for long git/gh network commands so a timeout kills
   // git-remote-https / index-pack grandchildren cleanly instead of leaving orphans.
   if (timeoutMs >= 60_000) {
     return new Promise<ExecResult>((resolve) => {
-      const child = spawn(cmd, args, {
+      const child = spawn(cmd, effectiveArgs, {
         cwd: opts.cwd,
         detached: process.platform !== 'win32',
         windowsHide: true,
@@ -281,7 +304,7 @@ async function execCmd(
   }
 
   try {
-    const { stdout, stderr } = await execFile(cmd, args, {
+    const { stdout, stderr } = await execFile(cmd, effectiveArgs, {
       cwd: opts.cwd,
       timeout: timeoutMs,
       maxBuffer,
@@ -642,19 +665,72 @@ function makeMirrorId(parsed: ParsedRemoteRepoInput): string {
   return sanitizeSlug(key, 80);
 }
 
-function makeWorkspaceId(opts: {
+export function makeWorkspaceId(opts: {
   repoName: string;
   prNumber?: number;
   headRef?: string;
   scopeKey: string;
 }): string {
-  const repoSlug = sanitizeSlug(opts.repoName.replace(/\//g, '--'), 44);
+  // Keep folder names compact so deeply nested enterprise repos (e.g. Java/Doma2/Maven)
+  // retain maximum path-length headroom on Windows (MAX_PATH=260) and macOS/Linux alike.
+  const shortRepo = opts.repoName.split('/').filter(Boolean).pop() ?? opts.repoName;
+  const repoSlug = sanitizeSlug(shortRepo, 20);
   const targetSlug =
     typeof opts.prNumber === 'number'
       ? `pr-${opts.prNumber}`
-      : `branch-${sanitizeSlug(opts.headRef || 'head', 28)}`;
-  const hash = crypto.createHash('sha1').update(`${opts.scopeKey}::${targetSlug}`).digest('hex').slice(0, 6);
+      : `br-${sanitizeSlug(opts.headRef || 'head', 14)}`;
+  const stableTargetKey =
+    typeof opts.prNumber === 'number' ? `pr-${opts.prNumber}` : `branch-${opts.headRef || 'head'}`;
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${opts.scopeKey}::${stableTargetKey}`)
+    .digest('hex')
+    .slice(0, 6);
   return `${repoSlug}--${targetSlug}-${hash}`;
+}
+
+export function isFilenameTooLongError(stderr: string): boolean {
+  return /filename too long|file name too long|enametoolong|path too long/i.test(stderr);
+}
+
+export function formatGitWorktreeError(rawStderr: string): string {
+  const normalized = rawStderr
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^(?:Updating|Checking out|Filtering|Resolving|Receiving|Counting|Compressing)\s+(?:files|content|deltas|objects):/i.test(
+          line,
+        ) &&
+        !/^Preparing worktree\b/i.test(line),
+    );
+
+  if (isFilenameTooLongError(rawStderr)) {
+    const pathMatches = Array.from(
+      rawStderr.matchAll(/(?:unable to create file|cannot create directory at)\s+'?([^':\r\n]+)'?/gi),
+    ).map((m) => m[1]?.trim()).filter(Boolean) as string[];
+    const countLabel =
+      pathMatches.length > 1 ? `${pathMatches.length} file/thư mục` : 'một số file';
+    const samplePart = pathMatches[0] ? ` (vd: ${pathMatches[0]})` : '';
+    return `Đường dẫn file trong repo quá dài (${countLabel} vượt giới hạn hệ điều hành — Filename too long${samplePart}). Hãy bật Git longpaths ("git config --global core.longpaths true") hoặc cấu hình thư mục PR ngắn hơn qua biến môi trường PRISM_WORKSPACES_DIR.`;
+  }
+
+  const important = normalized.filter((line) => /^(?:fatal|error):/i.test(line));
+  const picked = (important.length > 0 ? important : normalized).slice(0, 4).join(' · ');
+  const summary = picked || rawStderr.trim() || 'git worktree add failed';
+  return summary.length > 520 ? `${summary.slice(0, 517)}...` : summary;
+}
+
+async function cleanupFailedWorktree(gitOwnerDir: string, candidatePath: string): Promise<void> {
+  await execCmd('git', ['-C', gitOwnerDir, 'worktree', 'remove', '--force', candidatePath], {
+    timeoutMs: 20_000,
+  }).catch(() => {});
+  if (await pathExists(candidatePath)) {
+    await fs.rm(candidatePath, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 }).catch(() => {});
+  }
+  await execCmd('git', ['-C', gitOwnerDir, 'worktree', 'prune'], { timeoutMs: 15_000 }).catch(() => {});
 }
 
 async function hydrateWorkspace(
@@ -942,7 +1018,8 @@ async function ensureBareMirror(parsed: ParsedRemoteRepoInput): Promise<StoredMi
         }
       }
 
-      // Ensure origin remote URL, fetch refspec, and scoped gh credential helper (for promisor blob fetches on private GitHub repos)
+      // Ensure origin remote URL, fetch refspec, longpaths, and scoped gh credential helper (for promisor blob fetches on private GitHub repos)
+      await execCmd('git', ['-C', mirrorPath, 'config', 'core.longpaths', 'true']);
       await execCmd('git', ['-C', mirrorPath, 'config', 'remote.origin.url', parsed.remoteUrl]);
       await execCmd('git', [
         '-C',
@@ -1207,9 +1284,15 @@ export async function prepareIsolatedPrWorkspace(
   return withKeyLock(inFlightWorkspaceLocks, workspaceId, async () => {
     const prsDir = getPrFoldersDir();
     await fs.mkdir(prsDir, { recursive: true });
-    const workspacePath = path.join(prsDir, workspaceId);
+    const regBefore = await readRegistry();
+    const prevRec = regBefore.workspaces.find((w) => w.id === workspaceId) ?? null;
 
-    if (!isStrictlyInside(workspacePath, prsDir)) {
+    let workspacePath =
+      prevRec?.workspacePath && isAllowedPrWorkspacePath(prevRec.workspacePath)
+        ? prevRec.workspacePath
+        : path.join(prsDir, workspaceId);
+
+    if (!isAllowedPrWorkspacePath(workspacePath)) {
       throw new Error('Workspace path validation failed.');
     }
 
@@ -1233,8 +1316,7 @@ export async function prepareIsolatedPrWorkspace(
           if (checkoutRes.ok) {
             reused = true;
           } else {
-            await execCmd('git', ['-C', gitOwnerDir, 'worktree', 'remove', '--force', workspacePath]);
-            await fs.rm(workspacePath, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 });
+            await cleanupFailedWorktree(gitOwnerDir, workspacePath);
           }
         }
       } else {
@@ -1244,17 +1326,51 @@ export async function prepareIsolatedPrWorkspace(
 
     if (!reused) {
       await execCmd('git', ['-C', gitOwnerDir, 'worktree', 'prune']);
-      const addRes = await execCmd(
+      let addRes = await execCmd(
         'git',
         ['-C', gitOwnerDir, 'worktree', 'add', '--force', '--detach', workspacePath, headSha],
         { timeoutMs: GIT_CLONE_TIMEOUT_MS },
       );
+
       if (!addRes.ok) {
-        throw new Error(
-          `Không thể tạo thư mục cô lập cho PR: ${addRes.stderr.trim() || 'git worktree add failed'}`,
-        );
+        await cleanupFailedWorktree(gitOwnerDir, workspacePath);
+
+        // Automatic ultra-short path fallback when repo contains deeply nested files that still hit OS path limits
+        if (isFilenameTooLongError(addRes.stderr)) {
+          const shortDir = getShortPrFoldersFallbackDir();
+          await fs.mkdir(shortDir, { recursive: true });
+          const shortId = crypto.createHash('sha1').update(workspaceId).digest('hex').slice(0, 8);
+          const fallbackPath = path.join(shortDir, shortId);
+          if (isAllowedPrWorkspacePath(fallbackPath)) {
+            if (await pathExists(fallbackPath)) {
+              await cleanupFailedWorktree(gitOwnerDir, fallbackPath);
+            }
+            const retryRes = await execCmd(
+              'git',
+              ['-C', gitOwnerDir, 'worktree', 'add', '--force', '--detach', fallbackPath, headSha],
+              { timeoutMs: GIT_CLONE_TIMEOUT_MS },
+            );
+            if (retryRes.ok) {
+              workspacePath = fallbackPath;
+              addRes = retryRes;
+            } else {
+              await cleanupFailedWorktree(gitOwnerDir, fallbackPath);
+              addRes = retryRes;
+            }
+          }
+        }
+
+        if (!addRes.ok) {
+          throw new Error(
+            `Không thể tạo thư mục cô lập cho PR: ${formatGitWorktreeError(addRes.stderr)}`,
+          );
+        }
       }
     }
+
+    // Best-effort enable worktree-local longpaths config so subsequent IDE / manual git commands inside
+    // the isolated folder also handle deep enterprise paths smoothly without mutating user's source repo.
+    await execCmd('git', ['-C', workspacePath, 'config', '--worktree', 'core.longpaths', 'true']).catch(() => {});
 
     const realWorkspacePath = stripWindowsVerbatimPrefix(await fs.realpath(workspacePath));
     const now = new Date().toISOString();
@@ -1406,9 +1522,8 @@ export async function deleteIsolatedWorkspace(
     throw new Error(`Isolated workspace "${workspaceId}" not found.`);
   }
   const rec = reg.workspaces[idx];
-  const prsDir = getPrFoldersDir();
 
-  if (!isStrictlyInside(rec.workspacePath, prsDir)) {
+  if (!isAllowedPrWorkspacePath(rec.workspacePath)) {
     throw new Error('Refused to delete path outside PrismReview isolated workspaces directory.');
   }
 
@@ -1543,15 +1658,16 @@ export async function cleanupAllIsolatedWorkspaces(
     }
   }
 
-  // Also sweep any orphaned folders inside prsDir
-  const prsDir = getPrFoldersDir();
-  if (await pathExists(prsDir)) {
-    const entries = await fs.readdir(prsDir, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      const full = path.join(prsDir, entry.name);
-      if (!isStrictlyInside(full, prsDir)) continue;
-      freedBytes += await computeDirectorySizeBytes(full);
-      await fs.rm(full, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 }).catch(() => {});
+  // Also sweep any orphaned folders inside prsDir and the short-path fallback dir
+  for (const managedDir of [getPrFoldersDir(), getShortPrFoldersFallbackDir()]) {
+    if (await pathExists(managedDir)) {
+      const entries = await fs.readdir(managedDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        const full = path.join(managedDir, entry.name);
+        if (!isStrictlyInside(full, managedDir)) continue;
+        freedBytes += await computeDirectorySizeBytes(full);
+        await fs.rm(full, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 }).catch(() => {});
+      }
     }
   }
 

@@ -39,6 +39,7 @@ import type {
   InboxResponse,
   IsolatedPrWorkspace,
   ListIsolatedWorkspacesResponse,
+  LocalBranchSafetyStatus,
   PrSummary,
   RemoteRepoInspectResponse,
   ReviewProvider,
@@ -65,6 +66,8 @@ import {
   PROVIDER_META
 } from '../utils/format';
 import { PrismLogoMark } from './TitleBar';
+import { ActionConfirmModal } from './ActionConfirmModal';
+import { PrismTooltip, SlidingTabIndicator } from './motion/PrismMotion';
 
 interface WelcomeSetupProps {
   envStatus: EnvironmentStatus | null;
@@ -97,6 +100,7 @@ interface WelcomeSetupProps {
   onStartInboxPrReview?: (item: InboxPrItem) => void;
   onOpenWorkspaceSandbox?: (workspaceId: string) => void;
   onWorkspaceDeleted?: (workspaceId: string, deletedRunIds: string[]) => void;
+  onLocalBranchDeleted?: (branch: string, switchedToBranch?: string) => void;
   onOpenRun: (runId: string) => void;
   onResumeRun: (run: ReviewRun) => void;
   onDeleteRun: (runId: string) => void;
@@ -224,6 +228,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   onStartInboxPrReview,
   onOpenWorkspaceSandbox,
   onWorkspaceDeleted,
+  onLocalBranchDeleted,
   onOpenRun,
   onResumeRun,
   onDeleteRun,
@@ -243,6 +248,52 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   const [baseBranch, setBaseBranch] = useState('main');
   const [headBranch, setHeadBranch] = useState('');
   const [prSearch, setPrSearch] = useState('');
+  const [branchDeleteModal, setBranchDeleteModal] = useState<{
+    pr: PrSummary;
+    forceStage: boolean;
+    errorNote?: string;
+    switchedToBranch?: string;
+  } | null>(null);
+  const [branchSafety, setBranchSafety] = useState<LocalBranchSafetyStatus | null>(null);
+  const [branchSafetyFailed, setBranchSafetyFailed] = useState(false);
+  const [checkingBranchSafety, setCheckingBranchSafety] = useState(false);
+  const [deletingBranch, setDeletingBranch] = useState(false);
+
+  const deleteTargetBranch = branchDeleteModal?.pr.headRef ?? null;
+  useEffect(() => {
+    if (!deleteTargetBranch) {
+      setBranchSafety(null);
+      setBranchSafetyFailed(false);
+      setCheckingBranchSafety(false);
+      return;
+    }
+    const targetRepo = (repoInfo?.repoPath || repoPath).trim();
+    if (!targetRepo) return;
+    let cancelled = false;
+    setBranchSafety(null);
+    setBranchSafetyFailed(false);
+    setCheckingBranchSafety(true);
+    void apiClient
+      .getLocalBranchSafety(targetRepo, deleteTargetBranch)
+      .then((status) => {
+        if (!cancelled) {
+          setBranchSafety(status);
+          setBranchSafetyFailed(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBranchSafety(null);
+          setBranchSafetyFailed(true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingBranchSafety(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [deleteTargetBranch, repoInfo?.repoPath, repoPath]);
   const [runSearch, setRunSearch] = useState('');
   const [runScope, setRunScope] = useState<'all' | 'repo'>('all');
   const [rightTab, setRightTab] = useState<'recent' | 'inbox' | 'workspaces'>('recent');
@@ -597,6 +648,82 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     [fetchWorkspaces, onNotify, remoteRepoInfo]
   );
 
+  const handleConfirmDeleteLocalBranch = useCallback(async () => {
+    if (!branchDeleteModal || deletingBranch || !repoPath.trim()) return;
+    const { pr, forceStage } = branchDeleteModal;
+    const branch = pr.headRef;
+    const isCheckedOut =
+      repoInfo?.currentBranch === branch && !branchDeleteModal.switchedToBranch;
+    const targetCheckoutBase =
+      isCheckedOut && pr.baseRef && pr.baseRef !== branch ? pr.baseRef : undefined;
+
+    setDeletingBranch(true);
+    try {
+      const res = await apiClient.deleteLocalBranch({
+        repoPath: repoInfo?.repoPath || repoPath.trim(),
+        branch,
+        force: forceStage,
+        ...(targetCheckoutBase ? { checkoutBase: targetCheckoutBase } : {})
+      });
+      if (res.deleted) {
+        if (selectedPr?.id === pr.id) {
+          setSelectedPr(null);
+        }
+        setBranchDeleteModal(null);
+        onLocalBranchDeleted?.(branch, res.switchedToBranch);
+        onNotify(
+          'success',
+          `Đã xóa nhánh local "${branch}"`,
+          res.switchedToBranch
+            ? `Đã chuyển sang nhánh ${res.switchedToBranch} và xóa ${branch}${res.forced ? ' (force -D)' : ''}.`
+            : res.forced
+              ? 'Đã xóa bằng git branch -D (chỉ xóa ở local, không ảnh hưởng remote).'
+              : 'Đã xóa an toàn bằng git branch -d (chỉ xóa ở local, không ảnh hưởng remote).'
+        );
+        return;
+      }
+
+      if (res.unmerged || res.code === 'BRANCH_NOT_MERGED') {
+        if (res.switchedToBranch) {
+          onLocalBranchDeleted?.('', res.switchedToBranch);
+        }
+        setBranchDeleteModal({
+          pr,
+          forceStage: true,
+          switchedToBranch: res.switchedToBranch ?? branchDeleteModal.switchedToBranch,
+          errorNote: res.error
+        });
+        return;
+      }
+
+      setBranchDeleteModal((cur) =>
+        cur
+          ? {
+              ...cur,
+              switchedToBranch: res.switchedToBranch ?? cur.switchedToBranch,
+              errorNote: res.error || `Không thể xóa nhánh local "${branch}".`
+            }
+          : null
+      );
+      onNotify('error', `Chưa thể xóa nhánh "${branch}"`, res.error);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi không xác định khi xóa nhánh local.';
+      setBranchDeleteModal((cur) => (cur ? { ...cur, errorNote: msg } : null));
+      onNotify('error', `Không thể xóa nhánh "${branch}"`, msg);
+    } finally {
+      setDeletingBranch(false);
+    }
+  }, [
+    branchDeleteModal,
+    deletingBranch,
+    onLocalBranchDeleted,
+    onNotify,
+    repoInfo?.currentBranch,
+    repoInfo?.repoPath,
+    repoPath,
+    selectedPr?.id
+  ]);
+
   const handleReviewInboxItem = (item: InboxPrItem) => {
     if (onStartInboxPrReview) {
       onStartInboxPrReview(item);
@@ -882,8 +1009,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     repoInfo && repoInfo.prs.length > 0 && !hasRealGitHubPrs ? 'Nhánh PR Local' : 'GitHub PRs';
 
   return (
-    <div className="prism-aura relative flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4 sm:px-6 lg:overflow-hidden">
-      <div className="flex min-h-0 w-full flex-1 flex-col gap-4">
+    <div className="prism-aura relative flex min-h-0 flex-1 flex-col overflow-y-auto px-3.5 py-3 sm:px-5 sm:py-4 lg:overflow-hidden">
+      <div className="flex w-full flex-col gap-3 sm:gap-4 lg:min-h-0 lg:flex-1">
         {/* Offline Engine Warning */}
         {engineOffline && (
           <div className="flex shrink-0 items-center justify-between gap-4 rounded-xl bg-amber-500/12 px-4 py-2.5">
@@ -931,41 +1058,48 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             className="relative flex flex-wrap items-center justify-end gap-1.5"
             ref={setupPopoverRef}
           >
-            <EnvPill
-              label="gh"
-              ready={ghReady}
-              active={setupPopover === 'gh'}
-              title={`gh CLI — ${
-                envStatus?.gh.authenticated
-                  ? 'Đã đăng nhập (bấm xem lệnh)'
-                  : envStatus?.gh.installed
-                    ? 'Chưa đăng nhập (bấm xem lệnh)'
-                    : 'Chưa cài đặt (bấm xem lệnh)'
-              }`}
-              onClick={() => setSetupPopover((v) => (v === 'gh' ? null : 'gh'))}
-            />
-            <EnvPill
-              label="Claude"
-              ready={claudeReady}
-              active={setupPopover === 'claude'}
-              title={`Claude Code CLI — ${
-                claudeReady ? 'Sẵn sàng (bấm xem lệnh)' : 'Chưa cài đặt (bấm xem lệnh)'
-              }`}
-              onClick={() => setSetupPopover((v) => (v === 'claude' ? null : 'claude'))}
-            />
-            <EnvPill
-              label="Codex"
-              ready={codexReady}
-              active={setupPopover === 'codex'}
-              title={`OpenAI Codex CLI — ${
-                codexReady ? 'Sẵn sàng (bấm xem lệnh)' : 'Chưa cài đặt (bấm xem lệnh)'
-              }`}
-              onClick={() => setSetupPopover((v) => (v === 'codex' ? null : 'codex'))}
+            <CliStatusGroupPill
+              items={[
+                {
+                  key: 'gh',
+                  label: 'gh',
+                  ready: ghReady,
+                  active: setupPopover === 'gh',
+                  title: `gh CLI — ${
+                    envStatus?.gh.authenticated
+                      ? 'Đã đăng nhập (bấm xem lệnh)'
+                      : envStatus?.gh.installed
+                        ? 'Chưa đăng nhập (bấm xem lệnh)'
+                        : 'Chưa cài đặt (bấm xem lệnh)'
+                  }`,
+                  onClick: () => setSetupPopover((v) => (v === 'gh' ? null : 'gh'))
+                },
+                {
+                  key: 'claude',
+                  label: 'Claude',
+                  ready: claudeReady,
+                  active: setupPopover === 'claude',
+                  title: `Claude Code CLI — ${
+                    claudeReady ? 'Sẵn sàng (bấm xem lệnh)' : 'Chưa cài đặt (bấm xem lệnh)'
+                  }`,
+                  onClick: () => setSetupPopover((v) => (v === 'claude' ? null : 'claude'))
+                },
+                {
+                  key: 'codex',
+                  label: 'Codex',
+                  ready: codexReady,
+                  active: setupPopover === 'codex',
+                  title: `OpenAI Codex CLI — ${
+                    codexReady ? 'Sẵn sàng (bấm xem lệnh)' : 'Chưa cài đặt (bấm xem lệnh)'
+                  }`,
+                  onClick: () => setSetupPopover((v) => (v === 'codex' ? null : 'codex'))
+                }
+              ]}
             />
             {hardwareLabel && (
               <div
                 title={hardwareTooltip}
-                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-card)]"
+                className="hidden h-7 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-card)] xl:inline-flex"
               >
                 <Cpu className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                 <span className="whitespace-nowrap">{hardwareLabel}</span>
@@ -975,7 +1109,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               type="button"
               onClick={() => setSetupPopover((v) => (v === 'prism-cli' ? null : 'prism-cli'))}
               title="Cài đặt Terminal CLI (prism .) & Skill Claude Code /prism-review"
-              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 font-mono text-[11px] font-medium transition-colors ${
+              className={`hidden h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 font-mono text-[11px] font-medium transition-colors lg:inline-flex ${
                 setupPopover === 'prism-cli'
                   ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
                   : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
@@ -1080,12 +1214,12 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
         {/* Subtle First-Run Onboarding Strip (dismissible, ~42px tall, zero modal takeover) */}
         {showOnboardingBanner && onStartTour && (
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-surface)] px-4 py-2.5 shadow-[var(--shadow-card)]">
-            <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex shrink-0 items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-surface)] px-3.5 py-2 shadow-[var(--shadow-card)] sm:px-4 sm:py-2.5">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/20 via-indigo-500/18 to-cyan-500/20 text-violet-700 dark:text-violet-300">
                 <Sparkles className="h-3.5 w-3.5" />
               </div>
-              <div className="min-w-0 text-xs">
+              <div className="min-w-0 truncate text-xs">
                 <span className="font-semibold text-[var(--text-primary)]">
                   Mới dùng PrismReview?
                 </span>{' '}
@@ -1101,15 +1235,15 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 className="inline-flex h-7 items-center gap-1.5 rounded-full bg-violet-500/16 px-3 text-[11.5px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-200"
               >
                 <Play className="h-3 w-3 fill-current" />
-                <span>Bắt đầu Tour 6 bước</span>
+                <span className="whitespace-nowrap">Bắt đầu Tour 6 bước</span>
               </button>
               {onOpenGuideHub && (
                 <button
                   type="button"
                   onClick={onOpenGuideHub}
-                  className="inline-flex h-7 items-center gap-1 rounded-full bg-[var(--bg-surface-2)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="hidden h-7 items-center gap-1 rounded-full bg-[var(--bg-surface-2)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:inline-flex"
                 >
-                  <span>Xem Cẩm nang</span>
+                  <span className="whitespace-nowrap">Xem Cẩm nang</span>
                 </button>
               )}
               {onDismissOnboarding && (
@@ -1127,12 +1261,13 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           </div>
         )}
 
-        {/* Primary 2-Column Full-Width Workspace */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 items-start gap-4 lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)]">
-          {/* Left Column (7/8 cols): Mở Git Repository */}
+        {/* Primary 2-Column Fluid Workspace (fills full viewport height at >=lg, stacks cleanly without overlap below lg) */}
+        <div className="flex flex-col lg:min-h-0 lg:flex-1">
+        <div className="grid w-full grid-cols-1 items-start gap-3 sm:gap-4 lg:h-full lg:min-h-0 lg:max-h-full lg:flex-1 lg:grid-cols-[minmax(0,1fr)_clamp(320px,31%,450px)] lg:grid-rows-[minmax(0,1fr)] lg:items-stretch">
+          {/* Left Column: Mở Git Repository */}
           <section
             data-tour="launchpad-repo"
-            className="prism-card flex min-h-0 flex-col overflow-y-auto rounded-2xl p-4 lg:col-span-7 lg:max-h-full xl:col-span-8"
+            className="prism-card flex flex-col rounded-2xl p-3.5 sm:p-4 lg:h-full lg:min-h-0 lg:max-h-full lg:overflow-y-auto"
           >
             <div className="flex shrink-0 items-center justify-between gap-2">
               <div className="min-w-0">
@@ -1289,7 +1424,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 </p>
               </div>
             ) : remoteRepoInfo ? (
-              <div className="mt-3.5 flex min-h-0 flex-initial flex-col">
+              <div className="mt-3.5 flex min-h-0 flex-1 flex-col">
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="inline-flex items-center gap-1 rounded-full bg-cyan-500/14 px-2.5 py-1 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300">
@@ -1299,30 +1434,42 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     <button
                       type="button"
                       onClick={() => setRemoteSourceTab('prs')}
-                      className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`relative flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                         remoteSourceTab === 'prs'
-                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          ? 'text-[var(--text-primary)]'
                           : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                       }`}
                     >
-                      <GitPullRequest className="h-3.5 w-3.5" />
-                      Pull Requests
-                      <span className="rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
+                      {remoteSourceTab === 'prs' && (
+                        <SlidingTabIndicator
+                          layoutId="launchpad-remote-tab"
+                          className="rounded-lg bg-[var(--bg-active)]"
+                        />
+                      )}
+                      <GitPullRequest className="relative z-10 h-3.5 w-3.5" />
+                      <span className="relative z-10">Pull Requests</span>
+                      <span className="relative z-10 rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
                         {remoteRepoInfo.prs.length}
                       </span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setRemoteSourceTab('branches')}
-                      className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`relative flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                         remoteSourceTab === 'branches'
-                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          ? 'text-[var(--text-primary)]'
                           : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                       }`}
                     >
-                      <GitBranch className="h-3.5 w-3.5" />
-                      Nhánh Remote
-                      <span className="rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
+                      {remoteSourceTab === 'branches' && (
+                        <SlidingTabIndicator
+                          layoutId="launchpad-remote-tab"
+                          className="rounded-lg bg-[var(--bg-active)]"
+                        />
+                      )}
+                      <GitBranch className="relative z-10 h-3.5 w-3.5" />
+                      <span className="relative z-10">Nhánh Remote</span>
+                      <span className="relative z-10 rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
                         {remoteRepoInfo.branches.length}
                       </span>
                     </button>
@@ -1355,7 +1502,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
 
                 {remoteSourceTab === 'prs' ? (
-                  <div className="flex min-h-0 flex-initial flex-col gap-2">
+                  <div className="flex min-h-0 flex-1 flex-col gap-2">
                     {remoteRepoInfo.prs.length > 5 && (
                       <div className="relative shrink-0">
                         <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -1382,7 +1529,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         để tạo thư mục cô lập theo nhánh.
                       </div>
                     ) : (
-                      <div className="flex max-h-[280px] flex-col gap-1.5 overflow-y-auto pr-1">
+                      <div className="flex max-h-[280px] min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-1 lg:max-h-none">
                         {filteredRemotePrs.map((pr) => {
                           const isSelected = selectedRemotePr?.id === pr.id;
                           const existingWs = remoteRepoInfo.existingWorkspaces.find(
@@ -1483,7 +1630,8 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
 
                 {/* Isolated PR Workspace Notice + Action Bar */}
-                <div className="mt-3 flex flex-col gap-2.5 rounded-xl bg-[var(--bg-surface-2)]/50 p-3">
+                <div className="mt-auto shrink-0 pt-3">
+                  <div className="flex flex-col gap-2.5 rounded-xl bg-[var(--bg-surface-2)]/50 p-3">
                   <div className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)]">
                     <Layers className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400" />
                     <span>
@@ -1575,51 +1723,70 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </button>
                   </div>
                 </div>
+                </div>
               </div>
             ) : repoInfo ? (
-              <div className="mt-3.5 flex min-h-0 flex-initial flex-col">
+              <div className="mt-3.5 flex min-h-0 flex-1 flex-col">
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => setSourceTab('prs')}
-                      className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`relative flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                         sourceTab === 'prs'
-                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          ? 'text-[var(--text-primary)]'
                           : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                       }`}
                     >
-                      <GitPullRequest className="h-3.5 w-3.5" />
-                      {prTabLabel}
-                      <span className="rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
+                      {sourceTab === 'prs' && (
+                        <SlidingTabIndicator
+                          layoutId="launchpad-local-tab"
+                          className="rounded-lg bg-[var(--bg-active)]"
+                        />
+                      )}
+                      <GitPullRequest className="relative z-10 h-3.5 w-3.5" />
+                      <span className="relative z-10">{prTabLabel}</span>
+                      <span className="relative z-10 rounded-full bg-[var(--bg-surface-2)] px-1.5 font-mono text-[10px] tabular-nums">
                         {repoInfo.prs.length}
                       </span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setSourceTab('branches')}
-                      className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`relative flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                         sourceTab === 'branches'
-                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          ? 'text-[var(--text-primary)]'
                           : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                       }`}
                     >
-                      <GitBranch className="h-3.5 w-3.5" />
-                      So sánh nhánh Local
+                      {sourceTab === 'branches' && (
+                        <SlidingTabIndicator
+                          layoutId="launchpad-local-tab"
+                          className="rounded-lg bg-[var(--bg-active)]"
+                        />
+                      )}
+                      <GitBranch className="relative z-10 h-3.5 w-3.5" />
+                      <span className="relative z-10">So sánh nhánh Local</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setSourceTab('working-tree')}
-                      className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`relative flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                         sourceTab === 'working-tree'
-                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          ? 'text-[var(--text-primary)]'
                           : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                       }`}
                     >
-                      <FileDiff className="h-3.5 w-3.5" />
-                      Chưa commit
+                      {sourceTab === 'working-tree' && (
+                        <SlidingTabIndicator
+                          layoutId="launchpad-local-tab"
+                          className="rounded-lg bg-[var(--bg-active)]"
+                        />
+                      )}
+                      <FileDiff className="relative z-10 h-3.5 w-3.5" />
+                      <span className="relative z-10">Chưa commit</span>
                       <span
-                        className={`rounded-full px-1.5 font-mono text-[10px] tabular-nums ${
+                        className={`relative z-10 rounded-full px-1.5 font-mono text-[10px] tabular-nums ${
                           workingTreeTotal > 0
                             ? 'bg-amber-500/18 font-semibold text-amber-700 dark:text-amber-300'
                             : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
@@ -1661,7 +1828,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
                 {sourceTab === 'prs' ? (
                   repoInfo.prs.length > 0 ? (
-                    <div className="mt-1 flex min-h-0 flex-initial flex-col gap-2">
+                    <div className="mt-1 flex min-h-0 flex-1 flex-col gap-2">
                       {/* PR Search Input */}
                       {repoInfo.prs.length > 1 && (
                         <div className="relative shrink-0">
@@ -1685,7 +1852,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         </div>
                       )}
 
-                      <div className="flex max-h-[340px] min-h-0 flex-initial flex-col gap-1.5 overflow-y-auto pr-1 lg:max-h-none">
+                      <div className="flex max-h-[340px] min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-1 lg:max-h-none">
                         {filteredPrs.length === 0 ? (
                           <div className="py-6 text-center text-xs text-[var(--text-muted)]">
                             Không có PR nào khớp “{prSearch}”.
@@ -1694,6 +1861,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                           filteredPrs.map((pr) => {
                             const isSelected = selectedPr?.id === pr.id;
                             const isLocalBranchPr = pr.source !== 'github-pr';
+                            const canDeleteLocalBranch =
+                              pr.source === 'local-branch' &&
+                              Boolean(pr.headRef) &&
+                              !['main', 'master', 'dev', 'develop', 'HEAD'].includes(pr.headRef);
                             const totalDiffLines = pr.additions + pr.deletions;
                             const isHugeDiff = totalDiffLines >= 50_000;
                             const triggerDirectReview = () => {
@@ -1729,7 +1900,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                     setSelectedPr(pr);
                                   }
                                 }}
-                                title="Bấm để chọn · Nhấn đúp để bắt đầu Review ngay"
+                                title={
+                                  isolateLocalPr
+                                    ? 'Bấm để chọn · Nhấn đúp để tạo thư mục cô lập & Review ngay'
+                                    : 'Bấm để chọn · Nhấn đúp để bắt đầu Review trực tiếp'
+                                }
                                 className={`group flex cursor-pointer items-center justify-between gap-3 rounded-xl p-3 text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/50 ${
                                   isSelected
                                     ? 'bg-[var(--bg-active)]'
@@ -1778,7 +1953,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                     title={`+${pr.additions.toLocaleString('en-US')} / -${pr.deletions.toLocaleString('en-US')} dòng · ${pr.changedFiles} file`}
                                   >
                                     <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                                      {pr.changedFiles} files
+                                      {pr.changedFiles} file
                                     </span>
                                     <div>
                                       <span className="text-emerald-700 dark:text-emerald-400">
@@ -1790,23 +1965,55 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                     </div>
                                   </div>
 
-                                  <button
-                                    type="button"
-                                    disabled={starting || engineOffline}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      triggerDirectReview();
-                                    }}
-                                    title="Mở Review ngay cho PR/nhánh này"
-                                    className={`inline-flex shrink-0 items-center gap-1 rounded-lg bg-violet-500/16 px-2.5 py-1.5 text-[11px] font-semibold text-violet-700 transition-all hover:bg-violet-500/26 disabled:opacity-45 dark:text-violet-300 ${
-                                      isSelected
-                                        ? 'opacity-100'
-                                        : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
-                                    }`}
-                                  >
-                                    <span>Review</span>
-                                    <ArrowRight className="h-3 w-3" />
-                                  </button>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    {canDeleteLocalBranch && (
+                                      <PrismTooltip
+                                        label="Xóa nhánh local"
+                                        description={`Xóa nhánh "${pr.headRef}" khỏi Git local (có hộp thoại xác nhận)`}
+                                      >
+                                        <button
+                                          type="button"
+                                          disabled={starting || engineOffline || deletingBranch}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setBranchDeleteModal({ pr, forceStage: false });
+                                          }}
+                                          onDoubleClick={(e) => e.stopPropagation()}
+                                          aria-label={`Xóa nhánh local ${pr.headRef}`}
+                                          className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-rose-500/10 text-rose-600 transition-all hover:bg-rose-500/20 hover:text-rose-700 disabled:opacity-45 dark:text-rose-300 dark:hover:text-rose-200 ${
+                                            isSelected
+                                              ? 'opacity-100'
+                                              : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                          }`}
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" />
+                                        </button>
+                                      </PrismTooltip>
+                                    )}
+
+                                    <button
+                                      type="button"
+                                      disabled={starting || engineOffline}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        triggerDirectReview();
+                                      }}
+                                      onDoubleClick={(e) => e.stopPropagation()}
+                                      title={
+                                        isolateLocalPr
+                                          ? 'Tạo thư mục cô lập & Review ngay (nhấn đúp)'
+                                          : 'Bắt đầu Review trực tiếp (nhấn đúp)'
+                                      }
+                                      className={`inline-flex shrink-0 items-center gap-1 rounded-lg bg-violet-500/16 px-2.5 py-1.5 text-[11px] font-semibold text-violet-700 transition-all hover:bg-violet-500/26 disabled:opacity-45 dark:text-violet-300 ${
+                                        isSelected
+                                          ? 'opacity-100'
+                                          : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                      }`}
+                                    >
+                                      <span>Review</span>
+                                      <ArrowRight className="h-3 w-3" />
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             );
@@ -1898,42 +2105,76 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </p>
                   </div>
                 ) : (
-                  <div className="mt-1 flex min-h-0 flex-initial flex-col gap-3">
-                    {/* Breakdown chips */}
+                  <div className="mt-1 flex min-h-0 flex-1 flex-col gap-2.5">
+                    {/* Unified interactive Working Tree filter strip + quiet Untracked & branch indicator */}
                     <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div
+                        role="group"
+                        aria-label="Lọc phạm vi thay đổi chưa commit"
+                        className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/80 p-1"
+                      >
+                        {(
+                          [
+                            ['all', 'Tất cả', workingTree.totalFiles, 'Toàn bộ thay đổi chưa commit'],
+                            ['staged', 'Staged', workingTree.stagedFiles, 'Chỉ review các thay đổi đã git add (Staged)'],
+                            [
+                              'unstaged',
+                              'Unstaged',
+                              workingTree.unstagedFiles + workingTree.untrackedFiles,
+                              workingTree.untrackedFiles > 0
+                                ? `Bao gồm ${workingTree.unstagedFiles} file sửa đổi và ${workingTree.untrackedFiles} file mới (Untracked)`
+                                : 'Chỉ review các thay đổi chưa stage'
+                            ]
+                          ] as const
+                        ).map(([mode, label, count, tooltip]) => {
+                          const active = workingTreeMode === mode;
+                          return (
+                            <button
+                              key={mode}
+                              type="button"
+                              title={tooltip}
+                              aria-pressed={active}
+                              onClick={() => setWorkingTreeMode(mode)}
+                              className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                active
+                                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              <span>{label}</span>
+                              <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                                ({count})
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex min-w-0 items-center gap-2">
                         <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums ${
-                            workingTree.stagedFiles > 0
-                              ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-muted)]'
-                          }`}
-                        >
-                          Staged ({workingTree.stagedFiles})
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums ${
-                            workingTree.unstagedFiles > 0
-                              ? 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
-                              : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-muted)]'
-                          }`}
-                        >
-                          Unstaged ({workingTree.unstagedFiles})
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums ${
+                          title="Số file mới chưa được git track (được gộp trong phạm vi Tất cả & Unstaged)"
+                          className={`inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums ${
                             workingTree.untrackedFiles > 0
-                              ? 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
-                              : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-muted)]'
+                              ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                              : 'bg-[var(--bg-surface-2)]/65 text-[var(--text-muted)]'
                           }`}
                         >
                           Untracked ({workingTree.untrackedFiles})
                         </span>
+                        <span
+                          className="max-w-[260px] truncate font-mono text-[10.5px] text-[var(--text-muted)]"
+                          title={repoInfo.currentBranch}
+                        >
+                          {repoInfo.currentBranch}
+                        </span>
                       </div>
-                      <span className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                        {repoInfo.currentBranch}
-                      </span>
                     </div>
+
+                    {workingTreeModeCount === 0 && (
+                      <p className="shrink-0 text-[11px] text-amber-700 dark:text-amber-300">
+                        Không có thay đổi nào ở phạm vi này — hãy chọn “Tất cả” hoặc stage file trước.
+                      </p>
+                    )}
 
                     {/* Sample changed files list */}
                     {workingTree.sampleFiles.length > 0 && (
@@ -1957,47 +2198,6 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         </div>
                       </div>
                     )}
-
-                    {/* Segmented Working Tree Mode Picker */}
-                    <div className="flex shrink-0 flex-col gap-1.5">
-                      <div className="inline-flex flex-wrap items-center gap-1 self-start rounded-xl bg-[var(--bg-surface-2)]/80 p-1">
-                        {(
-                          [
-                            ['all', 'Tất cả chưa commit', workingTree.totalFiles],
-                            ['staged', 'Chỉ Staged', workingTree.stagedFiles],
-                            [
-                              'unstaged',
-                              'Chỉ Unstaged',
-                              workingTree.unstagedFiles + workingTree.untrackedFiles
-                            ]
-                          ] as const
-                        ).map(([mode, label, count]) => {
-                          const active = workingTreeMode === mode;
-                          return (
-                            <button
-                              key={mode}
-                              type="button"
-                              onClick={() => setWorkingTreeMode(mode)}
-                              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                                active
-                                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                              }`}
-                            >
-                              <span>{label}</span>
-                              <span className="font-mono text-[10px] opacity-75 tabular-nums">
-                                ({count})
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                      {workingTreeModeCount === 0 && (
-                        <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                          Không có thay đổi nào ở phạm vi này — hãy chọn “Tất cả chưa commit” hoặc stage file trước.
-                        </p>
-                      )}
-                    </div>
                   </div>
                 )}
 
@@ -2075,7 +2275,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </button>
                   )}
 
-                  <div className="flex items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     {/* Inline Clickable AI Engine Switcher */}
                     <div className="relative min-w-0" ref={providerMenuRef}>
                       <button
@@ -2187,21 +2387,27 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        aria-pressed={isolateLocalPr}
                         onClick={() => setIsolateLocalPr((v) => !v)}
                         title="Tạo thư mục Git Worktree riêng trong ~/.prism-review/workspaces/prs/ để chạy & test PR mà không đổi nhánh trên thư mục gốc"
-                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-2 text-[11px] font-medium transition-colors ${
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/45 ${
                           isolateLocalPr
-                            ? 'bg-cyan-500/16 text-cyan-700 dark:text-cyan-300'
-                            : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                            ? 'bg-cyan-500/16 text-cyan-700 hover:bg-cyan-500/22 dark:text-cyan-300 dark:hover:bg-cyan-500/24'
+                            : 'bg-[var(--bg-surface-2)]/75 text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
                         }`}
                       >
-                        <Layers className="h-3.5 w-3.5" />
-                        <span>Cô lập thư mục PR</span>
                         <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            isolateLocalPr ? 'bg-cyan-500' : 'bg-[var(--text-muted)]/45'
+                          aria-hidden="true"
+                          className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] transition-colors ${
+                            isolateLocalPr
+                              ? 'bg-cyan-600 text-white dark:bg-cyan-400 dark:text-slate-950'
+                              : 'bg-[var(--text-muted)]/25'
                           }`}
-                        />
+                        >
+                          {isolateLocalPr && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                        </span>
+                        <Layers className="h-3.5 w-3.5 shrink-0" />
+                        <span>Cô lập thư mục PR</span>
                       </button>
                       <button
                         type="button"
@@ -2305,7 +2511,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 </button>
               </div>
             ) : recentRepos.length > 0 ? (
-              <div className="mt-4 flex min-h-0 flex-initial flex-col gap-3 overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/35 p-4">
+              <div className="mt-4 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto rounded-xl bg-[var(--bg-surface-2)]/35 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                     <FolderGit2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
@@ -2443,39 +2649,51 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             )}
           </section>
 
-          {/* Right Column (5/4 cols): Phiên gần đây & Inbox PR */}
-          <section className="prism-card flex min-h-0 flex-col rounded-2xl p-4 lg:col-span-5 lg:max-h-full xl:col-span-4">
-            <div className="flex shrink-0 items-center justify-between gap-1.5">
+          {/* Right Column: Phiên gần đây & Inbox PR */}
+          <section className="prism-card flex flex-col rounded-2xl p-3.5 sm:p-4 lg:h-full lg:min-h-0 lg:max-h-full">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
               <div className="inline-flex min-w-0 items-center gap-0.5 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
                 <button
                   type="button"
                   onClick={() => handleSelectRightTab('recent')}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  className={`relative inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors xl:px-2 ${
                     rightTab === 'recent'
-                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      ? 'text-[var(--text-primary)]'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <History className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
-                  <span>Gần đây</span>
-                  <span className="rounded-full bg-[var(--bg-surface-2)] px-1 font-mono text-[10px] tabular-nums">
+                  {rightTab === 'recent' && (
+                    <SlidingTabIndicator
+                      layoutId="launchpad-right-tab"
+                      className="rounded-lg bg-[var(--bg-surface)] shadow-sm"
+                    />
+                  )}
+                  <History className="relative z-10 h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
+                  <span className="relative z-10">Gần đây</span>
+                  <span className="relative z-10 rounded-full bg-[var(--bg-surface-2)] px-1 font-mono text-[10px] tabular-nums">
                     {recentRuns.length}
                   </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSelectRightTab('inbox')}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  className={`relative inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors xl:px-2 ${
                     rightTab === 'inbox'
-                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      ? 'text-[var(--text-primary)]'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <Inbox className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
-                  <span>Inbox</span>
+                  {rightTab === 'inbox' && (
+                    <SlidingTabIndicator
+                      layoutId="launchpad-right-tab"
+                      className="rounded-lg bg-[var(--bg-surface)] shadow-sm"
+                    />
+                  )}
+                  <Inbox className="relative z-10 h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
+                  <span className="relative z-10">Inbox</span>
                   {inboxData !== null && (
                     <span
-                      className={`rounded-full px-1 font-mono text-[10px] tabular-nums ${
+                      className={`relative z-10 rounded-full px-1 font-mono text-[10px] tabular-nums ${
                         inboxData.items.length > 0
                           ? 'bg-violet-500/18 text-violet-700 dark:text-violet-300'
                           : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
@@ -2488,17 +2706,23 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 <button
                   type="button"
                   onClick={() => handleSelectRightTab('workspaces')}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  className={`relative inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors xl:px-2 ${
                     rightTab === 'workspaces'
-                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      ? 'text-[var(--text-primary)]'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                   title="Quản lý các thư mục PR cô lập đã tạo trên máy để chạy test & dọn dẹp"
                 >
-                  <Layers className="h-3 w-3 shrink-0 text-emerald-700 dark:text-emerald-300" />
-                  <span>Thư mục PR</span>
+                  {rightTab === 'workspaces' && (
+                    <SlidingTabIndicator
+                      layoutId="launchpad-right-tab"
+                      className="rounded-lg bg-[var(--bg-surface)] shadow-sm"
+                    />
+                  )}
+                  <Layers className="relative z-10 h-3 w-3 shrink-0 text-emerald-700 dark:text-emerald-300" />
+                  <span className="relative z-10">Thư mục PR</span>
                   {activeWorkspacesCount > 0 && (
-                    <span className="rounded-full bg-emerald-500/18 px-1 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
+                    <span className="relative z-10 rounded-full bg-emerald-500/18 px-1 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
                       {activeWorkspacesCount}
                     </span>
                   )}
@@ -2507,7 +2731,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
               {rightTab === 'recent' ? (
                 repoPath ? (
-                  <div className="inline-flex rounded-lg bg-[var(--bg-surface-2)] p-0.5 text-[10.5px]">
+                  <div className="ml-auto inline-flex shrink-0 rounded-lg bg-[var(--bg-surface-2)] p-0.5 text-[10.5px]">
                     <button
                       type="button"
                       onClick={() => setRunScope('all')}
@@ -2605,7 +2829,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     )}
                   </div>
                 ) : (
-                  <div className="mt-3 flex max-h-[420px] min-h-0 flex-initial flex-col gap-2 overflow-y-auto pr-1 lg:max-h-none">
+                  <div className="mt-3 flex max-h-[420px] min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-none">
                     {filteredRuns.map((run) => {
                       const hasValidScore =
                         run.status === 'completed' || run.status === 'paused-rate-limit';
@@ -2766,7 +2990,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
               </>
             ) : rightTab === 'inbox' ? (
-              <div className="mt-2.5 flex min-h-0 flex-initial flex-col">
+              <div className="mt-2.5 flex min-h-0 flex-1 flex-col">
                 {inboxData && inboxData.items.length > 0 && (
                   <div className="relative mb-2.5 shrink-0">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -2839,7 +3063,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </p>
                   </div>
                 ) : (
-                  <div className="flex max-h-[420px] min-h-0 flex-initial flex-col gap-2 overflow-y-auto pr-1 lg:max-h-none">
+                  <div className="flex max-h-[420px] min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-none">
                     {filteredInboxItems.map((item) => {
                       const ciMeta =
                         item.ciStatus === 'passing'
@@ -3206,37 +3430,222 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             )}
           </section>
         </div>
+        </div>
       </div>
+
+      {/* Confirmation Dialog for Deleting a Local Git Branch */}
+      {(() => {
+        const targetPr = branchDeleteModal?.pr ?? null;
+        const isForce = Boolean(branchDeleteModal?.forceStage);
+        const isCheckedOut = Boolean(
+          targetPr &&
+            repoInfo?.currentBranch === targetPr.headRef &&
+            !branchDeleteModal?.switchedToBranch
+        );
+        const dirtyFiles = repoInfo?.workingTree?.totalFiles ?? 0;
+        const baseRef = branchSafety?.defaultBranch || targetPr?.baseRef || 'main';
+        const branchName = targetPr?.headRef || '';
+        const hasDataLossRisk = Boolean(branchSafety?.riskOfDataLoss);
+        const modalTone = isForce || hasDataLossRisk ? 'rose' : 'amber';
+
+        const remoteBanner = targetPr ? (
+          checkingBranchSafety ? (
+            <div className="flex items-center gap-2.5 rounded-xl bg-[var(--bg-surface)]/80 px-3 py-2.5 text-xs text-[var(--text-secondary)]">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-violet-500" />
+              <span>Đang kiểm tra nhánh trên remote &amp; đối chiếu số commit chưa push...</span>
+            </div>
+          ) : branchSafety ? (
+            <div
+              className={`flex flex-col gap-1.5 rounded-xl px-3 py-2.5 text-xs ${
+                branchSafety.riskOfDataLoss
+                  ? 'bg-rose-500/12 text-rose-800 dark:text-rose-200'
+                  : 'bg-emerald-500/12 text-emerald-800 dark:text-emerald-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  {branchSafety.riskOfDataLoss ? (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  <span>
+                    {branchSafety.remoteState === 'synced-remote'
+                      ? 'Đã có trên remote (đồng bộ 100%)'
+                      : branchSafety.remoteState === 'ahead-of-remote'
+                        ? `Có trên remote · còn ${branchSafety.unpushedCommits} commit chưa push`
+                        : branchSafety.remoteState === 'local-only-merged'
+                          ? `Không còn trên remote · đã merge vào ${branchSafety.defaultBranch}`
+                          : `CHƯA có trên remote · còn ${branchSafety.unpushedCommits || branchSafety.commitsAheadOfDefault} commit chỉ ở local`}
+                  </span>
+                </div>
+                <span className="rounded-md bg-black/10 px-1.5 py-0.5 font-mono text-[10px] font-medium dark:bg-white/10">
+                  {branchSafety.remoteCheckSource === 'live-remote'
+                    ? 'Live remote'
+                    : branchSafety.remoteCheckSource === 'local-tracking-ref'
+                      ? 'Local tracking'
+                      : 'Chưa gắn remote'}
+                </span>
+              </div>
+              <p className="text-[11.5px] leading-relaxed opacity-90">{branchSafety.summary}</p>
+            </div>
+          ) : branchSafetyFailed ? (
+            <div className="flex items-start gap-2 rounded-xl bg-amber-500/14 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="leading-relaxed">
+                Không thể kiểm tra trạng thái nhánh trên remote lúc này — hãy đảm bảo source code cần giữ đã được <code className="font-mono">git push</code> trước khi xóa.
+              </span>
+            </div>
+          ) : null
+        ) : null;
+
+        return (
+          <ActionConfirmModal
+            open={Boolean(targetPr)}
+            tone={modalTone}
+            icon={
+              isForce || hasDataLossRisk ? (
+                <AlertTriangle className="h-5 w-5" />
+              ) : (
+                <Trash2 className="h-5 w-5" />
+              )
+            }
+            title={
+              isForce
+                ? `Xóa bắt buộc nhánh "${branchName}"?`
+                : `Xóa nhánh local "${branchName}"?`
+            }
+            subtitle={
+              targetPr
+                ? `${repoInfo?.repoName ?? 'Local repo'} · ${branchName} → ${baseRef} (${targetPr.changedFiles} file)`
+                : undefined
+            }
+            summary={
+              isForce
+                ? `Git từ chối xóa an toàn (git branch -d) vì nhánh "${branchName}" còn commit chưa được merge vào ${baseRef} (hoặc PR đã squash-merge trên GitHub).`
+                : isCheckedOut
+                  ? `Bạn đang checkout nhánh "${branchName}". PrismReview sẽ tự chuyển sang nhánh "${baseRef}" (chỉ khi Working Tree sạch) rồi xóa nhánh "${branchName}" trên máy local.`
+                  : `Nhánh Git local "${branchName}" sẽ được xóa khỏi máy của bạn bằng lệnh an toàn git branch -d và biến mất khỏi danh sách này.`
+            }
+            banner={remoteBanner}
+            bullets={
+              isForce
+                ? [
+                    {
+                      label: 'Lệnh thực thi',
+                      detail: `Chạy git branch -D "${branchName}" — xóa ngay cả khi còn commit chưa merge tại local.`
+                    },
+                    {
+                      label: 'Remote GitHub an toàn',
+                      detail: 'Chỉ xóa nhánh trên máy local, không động tới nhánh hoặc PR trên GitHub.'
+                    },
+                    {
+                      label: 'Lưu ý nguồn code',
+                      detail: hasDataLossRisk
+                        ? 'Nhánh còn code chưa có trên remote — nếu cần giữ lại hãy chạy git push trước khi xóa bắt buộc.'
+                        : 'Source code đã được lưu trên remote hoặc đã merge nên có thể xóa local an toàn.'
+                    }
+                  ]
+                : [
+                    {
+                      label: 'Chế độ an toàn (git branch -d)',
+                      detail:
+                        'Nếu nhánh còn commit chưa merge, Git sẽ dừng lại để hỏi bạn có muốn xóa bắt buộc (-D) không.'
+                    },
+                    ...(isCheckedOut
+                      ? [
+                          {
+                            label: `Tự chuyển sang ${baseRef}`,
+                            detail:
+                              dirtyFiles > 0
+                                ? `Working Tree đang có ${dirtyFiles} file chưa commit — cần commit hoặc stash trước khi chuyển nhánh.`
+                                : `Working Tree đang sạch, an toàn để chuyển sang "${baseRef}" trước khi xóa.`
+                          }
+                        ]
+                      : []),
+                    {
+                      label: 'Không ảnh hưởng GitHub',
+                      detail: 'Chỉ xóa nhánh ở máy local, toàn bộ commit/nhánh đã push lên remote vẫn giữ nguyên.'
+                    }
+                  ]
+            }
+            note={
+              branchDeleteModal?.errorNote ??
+              (isCheckedOut && dirtyFiles > 0
+                ? `Phát hiện ${dirtyFiles} file đang sửa dở trong Working Tree — hệ thống sẽ chặn chuyển nhánh để bảo vệ code của bạn.`
+                : undefined)
+            }
+            confirmLabel={
+              isForce
+                ? 'Xóa bắt buộc (git branch -D)'
+                : isCheckedOut
+                  ? `Chuyển sang ${baseRef} & xóa`
+                  : 'Xóa nhánh local'
+            }
+            busy={deletingBranch}
+            confirmDisabled={checkingBranchSafety}
+            onConfirm={() => void handleConfirmDeleteLocalBranch()}
+            onCancel={() => {
+              if (!deletingBranch) setBranchDeleteModal(null);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };
 
-const EnvPill: React.FC<{
+interface CliStatusItem {
+  key: 'gh' | 'claude' | 'codex';
   label: string;
   ready: boolean;
-  active?: boolean;
-  title?: string;
+  active: boolean;
+  title: string;
   onClick: () => void;
-}> = ({ label, ready, active = false, title, onClick }) => (
-  <button
-    type="button"
-    onClick={onClick}
-    title={title ?? 'Bấm để xem hướng dẫn cài đặt CLI'}
-    className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
-      active
-        ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
-        : ready
-          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)]'
-          : 'bg-[var(--bg-surface)]/80 text-[var(--text-muted)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-secondary)]'
-    }`}
+}
+
+const CliStatusGroupPill: React.FC<{ items: CliStatusItem[] }> = ({ items }) => (
+  <div
+    role="group"
+    aria-label="Trạng thái công cụ CLI"
+    className="inline-flex h-7 items-center gap-0.5 rounded-full bg-[var(--bg-surface)] px-1 text-[11px] font-medium shadow-[var(--shadow-card)]"
   >
-    <span className="whitespace-nowrap">{label}</span>
-    <span
-      className={`text-[10.5px] font-semibold ${
-        ready ? 'text-emerald-600 dark:text-emerald-400' : 'text-[var(--text-muted)]'
-      }`}
-    >
-      {ready ? '✓' : '·'}
-    </span>
-  </button>
+    {items.map((item, idx) => (
+      <React.Fragment key={item.key}>
+        {idx > 0 && (
+          <span
+            aria-hidden="true"
+            className="select-none text-[10px] text-[var(--text-muted)]/40"
+          >
+            ·
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={item.onClick}
+          title={item.title}
+          aria-pressed={item.active}
+          className={`inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full px-2 transition-colors ${
+            item.active
+              ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
+              : item.ready
+                ? 'text-[var(--text-primary)] hover:bg-[var(--bg-surface-2)]'
+                : 'text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-secondary)]'
+          }`}
+        >
+          <span className="whitespace-nowrap">{item.label}</span>
+          {item.ready ? (
+            <span className="text-[10.5px] font-semibold text-emerald-600 dark:text-emerald-400">
+              ✓
+            </span>
+          ) : (
+            <span
+              aria-hidden="true"
+              className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]/45"
+            />
+          )}
+        </button>
+      </React.Fragment>
+    ))}
+  </div>
 );

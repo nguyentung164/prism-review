@@ -576,31 +576,33 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
                           : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      {count} PRs
+                      {count} PR
                     </button>
                   );
                 })}
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={handleLearnClick}
-              disabled={!hasRepo || learning}
-              className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
-            >
-              {learning ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>Đang quét &amp; phân tích lịch sử PR...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>Quét &amp; Học từ Lịch sử PR</span>
-                </>
-              )}
-            </button>
+            {profile && (
+              <button
+                type="button"
+                onClick={handleLearnClick}
+                disabled={!hasRepo || learning}
+                className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
+              >
+                {learning ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Đang quét &amp; phân tích lịch sử PR...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>Quét &amp; Học từ Lịch sử PR</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
           {/* Metrics Strip + Top Reviewers when profile exists */}
@@ -615,7 +617,7 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
                 </div>
                 <div className="prism-card rounded-xl px-3.5 py-2.5">
                   <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                    Review comments phân tích
+                    Bình luận review phân tích
                   </div>
                   <div className="mt-0.5 font-mono text-lg font-bold text-sky-700 tabular-nums dark:text-sky-300">
                     {profile.totalCommentsAnalyzed}
@@ -643,7 +645,7 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]">
                     <Users className="h-3.5 w-3.5" />
-                    Top Reviewers:
+                    Top Reviewer:
                   </span>
                   {topReviewers.map((rev) => (
                     <span
@@ -775,7 +777,7 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
             <div className="prism-card flex flex-col items-center justify-center rounded-2xl px-6 py-14 text-center">
               <Loader2 className="h-7 w-7 animate-spin text-violet-600 dark:text-violet-400" />
               <div className="mt-3 text-sm font-semibold text-[var(--text-primary)]">
-                Đang thu thập PR review comments &amp; gom nhóm mẫu lỗi...
+                Đang thu thập bình luận review PR &amp; gom nhóm mẫu lỗi...
               </div>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
                 Chạy hoàn toàn deterministic trên máy, không tốn token AI.
@@ -789,7 +791,7 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
               {patterns.length === 0 ? (
                 <div className="prism-card rounded-xl px-5 py-10 text-center text-xs text-[var(--text-secondary)]">
                   Chưa phát hiện mẫu review lặp lại nào đủ ngưỡng trong tập dữ liệu đã quét. Thử
-                  tăng phạm vi lên <span className="font-mono font-semibold">100 PRs</span> và quét
+                  tăng phạm vi lên <span className="font-mono font-semibold">100 PR</span> và quét
                   lại.
                 </div>
               ) : (
@@ -930,28 +932,30 @@ export const TeamMemoryModal: React.FC<TeamMemoryModalProps> = ({
               Đóng
             </button>
 
-            <button
-              type="button"
-              onClick={handleSaveClick}
-              disabled={!profile || saving || learning}
-              className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
-            >
-              {saving ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>Đang lưu vào .review-rules/...</span>
-                </>
-              ) : (
-                <>
-                  <Save className="h-3.5 w-3.5" />
-                  <span>
-                    {selectedCount === 0
-                      ? 'Lưu (Gỡ toàn bộ Rule & Biên giới đã chọn)'
-                      : 'Lưu các Rule & Biên giới đã chọn vào .review-rules/'}
-                  </span>
-                </>
-              )}
-            </button>
+            {profile && (
+              <button
+                type="button"
+                onClick={handleSaveClick}
+                disabled={saving || learning}
+                className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
+              >
+                {saving ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Đang lưu vào .review-rules/...</span>
+                  </>
+                ) : (
+                  <>
+                    <Save className="h-3.5 w-3.5" />
+                    <span>
+                      {selectedCount === 0
+                        ? 'Lưu (Gỡ toàn bộ Rule & Biên giới đã chọn)'
+                        : 'Lưu các Rule & Biên giới đã chọn vào .review-rules/'}
+                    </span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
       </div>

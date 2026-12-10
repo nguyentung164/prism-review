@@ -29,10 +29,12 @@ import {
   Sun,
   Wallet,
   Wand2,
-  Wrench
+  Wrench,
+  XCircle
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
-import { fileBasename, RISK_META, type ReviewFilterTab } from '../utils/format';
+import { fileBasename, REVIEW_TABS, RISK_META, type ReviewFilterTab } from '../utils/format';
+import { MotionModal, SlidingTabIndicator } from './motion/PrismMotion';
 import type { VerificationStudioTab } from './VerificationStudioModal';
 
 interface CommandItem {
@@ -59,6 +61,9 @@ interface CommandPaletteProps {
   onJumpToDiffLine: (unitId: string, filePath: string, line: number, side?: 'LEFT' | 'RIGHT') => void;
   onSelectTab: (tab: ReviewFilterTab) => void;
   onAcceptAllAstHigh: () => void;
+  activeTab?: ReviewFilterTab;
+  activeTabPendingCount?: number;
+  onDismissTabPending?: (tab: ReviewFilterTab) => void;
   onOpenBriefing: () => void;
   onOpenShortcutsHelp: () => void;
   onStartTour?: () => void;
@@ -114,6 +119,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onJumpToDiffLine,
   onSelectTab,
   onAcceptAllAstHigh,
+  activeTab = 'all',
+  activeTabPendingCount = 0,
+  onDismissTabPending,
   onOpenBriefing,
   onOpenShortcutsHelp,
   onStartTour,
@@ -143,10 +151,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [mode, setMode] = useState<CommandPaletteMode>(initialMode);
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [canScrollDown, setCanScrollDown] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const resultsListRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const prevOpenRef = useRef(false);
   const prevInitialModeRef = useRef<CommandPaletteMode>(initialMode);
+
+  const syncResultsScrollFade = () => {
+    const el = resultsListRef.current;
+    if (!el) {
+      setCanScrollDown(false);
+      return;
+    }
+    const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setCanScrollDown(remaining > 6);
+  };
 
   // Only reset query on open/close transitions so background `run` updates never wipe typed input
   useEffect(() => {
@@ -327,7 +347,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         runActions.push({
           id: 'act-pr-healer',
           group: 'Hành động nhanh',
-          label: 'Autonomous PR Healer (Tự sửa trong Git Worktree)',
+          label: 'Tự chữa lành PR (Worktree Healer)',
           hint: 'Worktree',
           icon: <Wrench className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
           run: onOpenPrHealer
@@ -349,7 +369,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         runActions.push({
           id: 'act-architecture-graph',
           group: 'Hành động nhanh',
-          label: 'Mở Sơ đồ Kiến trúc & Blast Radius (G)',
+          label: 'Mở Tổng quan PR & Sơ đồ Kiến trúc (G)',
           hint: 'Phím G',
           icon: <Network className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
           run: onOpenArchitectureGraph
@@ -420,6 +440,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           hint: 'Phím O',
           icon: <ExternalLink className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
           run: onOpenCurrentInEditor
+        });
+      }
+
+      if (activeTab !== 'all' && activeTabPendingCount > 0 && onDismissTabPending) {
+        const activeTabMeta = REVIEW_TABS.find((t) => t.id === activeTab);
+        runActions.push({
+          id: 'act-dismiss-tab-pending',
+          group: 'Hành động nhanh',
+          label: `Bỏ qua toàn bộ ${activeTabPendingCount} lỗi đang chờ trong tab ${activeTabMeta?.shortBulkLabel ?? activeTab}`,
+          hint: 'Bulk',
+          searchText: 'dismiss ignore bo qua tat ca category tab',
+          icon: <XCircle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />,
+          run: () => onDismissTabPending(activeTab)
         });
       }
 
@@ -581,6 +614,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onJumpToDiffLine,
     onSelectTab,
     onAcceptAllAstHigh,
+    activeTab,
+    activeTabPendingCount,
+    onDismissTabPending,
     onOpenBriefing,
     onOpenShortcutsHelp,
     onStartTour,
@@ -616,7 +652,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     if (!open) return;
     const activeBtn = itemRefs.current[selectedIdx];
     activeBtn?.scrollIntoView({ block: 'nearest' });
-  }, [selectedIdx, open, items.length]);
+    const raf = window.requestAnimationFrame(syncResultsScrollFade);
+    return () => window.cancelAnimationFrame(raf);
+  }, [selectedIdx, open, items.length, mode]);
 
   // Global capture-phase Escape listener so Escape ALWAYS closes CommandPalette
   // even when focus leaves the dialog or another popover listener is mounted.
@@ -633,8 +671,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     window.addEventListener('keydown', onWindowKeyDown, true);
     return () => window.removeEventListener('keydown', onWindowKeyDown, true);
   }, [open, onClose]);
-
-  if (!open) return null;
 
   const switchMode = (nextMode: CommandPaletteMode) => {
     setMode(nextMode);
@@ -663,18 +699,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-[60] flex items-start justify-center bg-black/55 pt-[11vh] backdrop-blur-sm"
-      onClick={onClose}
+    <MotionModal
+      open={open}
+      onClose={onClose}
+      zIndexClass="z-[60]"
+      alignClassName="items-start justify-center pt-[11vh]"
+      overlayClassName="bg-black/55 px-4 backdrop-blur-sm"
+      ariaLabel={mode === 'diff' ? 'Tìm trong Code Diff' : 'Command Palette'}
+      panelClassName="prism-modal w-full max-w-2xl overflow-hidden rounded-2xl"
+      onPanelKeyDown={handleKeyDown}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={mode === 'diff' ? 'Tìm trong Code Diff' : 'Command Palette'}
-        className="prism-modal animate-fade-slide-up w-full max-w-2xl overflow-hidden rounded-2xl"
-        onClick={(e) => e.stopPropagation()}
-        onKeyDown={handleKeyDown}
-      >
         {/* Mode Switcher + Search Input */}
         <div className="flex flex-col bg-[var(--bg-elevated)]/55">
           {run && (
@@ -683,25 +717,27 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 <button
                   type="button"
                   onClick={() => switchMode('all')}
-                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                  className={`relative rounded-md px-2.5 py-0.5 font-medium transition-colors ${
                     mode === 'all'
-                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      ? 'text-[var(--text-primary)]'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                   }`}
                 >
-                  Tất cả
+                  {mode === 'all' && <SlidingTabIndicator layoutId="cmd-palette-mode" />}
+                  <span className="relative z-10">Tất cả</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => switchMode('diff')}
-                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                  className={`relative inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-medium transition-colors ${
                     mode === 'diff'
-                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      ? 'text-[var(--text-primary)]'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                   }`}
                 >
-                  <Code2 className="h-3 w-3 text-cyan-700 dark:text-cyan-300" />
-                  Tìm trong Code Diff
+                  {mode === 'diff' && <SlidingTabIndicator layoutId="cmd-palette-mode" />}
+                  <Code2 className="relative z-10 h-3 w-3 text-cyan-700 dark:text-cyan-300" />
+                  <span className="relative z-10">Tìm trong Code Diff</span>
                 </button>
               </div>
               <span className="font-mono text-[10px] text-[var(--text-muted)]">
@@ -731,8 +767,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         </div>
 
         {/* Results */}
-        <div className="max-h-[400px] overflow-y-auto p-2">
-          {mode === 'diff' && query.trim().length < 2 ? (
+        <div className="relative">
+          <div
+            ref={resultsListRef}
+            onScroll={syncResultsScrollFade}
+            className="max-h-[400px] scroll-pb-7 overflow-y-auto px-2 pb-5 pt-2"
+          >
+            {mode === 'diff' && query.trim().length < 2 ? (
             <div className="py-10 text-center text-xs text-[var(--text-muted)]">
               <p>Nhập ít nhất 2 ký tự để tìm tức thì trên toàn bộ các dòng code diff trong PR này.</p>
               <p className="mt-1 text-[11px] opacity-80">
@@ -803,13 +844,23 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               );
             })
           )}
+          </div>
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-x-0 bottom-0 h-8 transition-opacity duration-150 ${
+              canScrollDown ? 'opacity-100' : 'opacity-0'
+            }`}
+            style={{
+              background:
+                'linear-gradient(to top, var(--bg-glass-strong) 18%, transparent 100%)'
+            }}
+          />
         </div>
 
         <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-4 py-2 text-[10px] text-[var(--text-muted)]">
           <span>↑↓ di chuyển · Enter để nhảy tới · Tab đổi chế độ</span>
           <span className="font-mono">PrismReview {mode === 'diff' ? '⌘⇧F' : '⌘K'}</span>
         </div>
-      </div>
-    </div>
+    </MotionModal>
   );
 };

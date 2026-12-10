@@ -679,16 +679,42 @@ export interface CompileRuleResponse {
   explanation: string;
 }
 
+export type GitHubPublishMode = 'pending-draft' | 'comment' | 'request-changes' | 'approve';
+
 export interface GitHubPublishRequest {
   runId: string;
-  mode: 'pending-draft' | 'comment' | 'request-changes';
+  mode: GitHubPublishMode;
   summaryBody?: string;
   findingIds?: string[]; // if omitted, publishes all 'accepted' findings
+}
+
+export interface GitHubPendingReviewInfo {
+  id: number;
+  htmlUrl: string;
+  filesUrl: string;
+  commitId?: string;
+  commentCount?: number;
+}
+
+export interface GitHubPendingReviewStatus {
+  hasPending: boolean;
+  review?: GitHubPendingReviewInfo;
+  error?: string;
+}
+
+export interface GitHubDeletePendingReviewResult {
+  deleted: boolean;
+  reviewId?: number;
+  error?: string;
 }
 
 export interface GitHubPublishResult {
   success: boolean;
   reviewUrl?: string;
+  /** Populated when GitHub rejects a new Pending Draft Review because one already exists on this PR. */
+  existingPendingReviewUrl?: string;
+  existingPendingReviewFilesUrl?: string;
+  existingPendingReviewId?: number;
   postedComments: number;
   skippedComments: number;
   skippedDuplicates?: number;
@@ -2429,4 +2455,68 @@ export interface CleanupWorkspacesResponse {
   deletedMirrorIds: string[];
   stoppedProcesses: number;
   freedBytes: number;
+}
+
+export type DeleteLocalBranchErrorCode =
+  | 'INVALID_BRANCH'
+  | 'PROTECTED_BRANCH'
+  | 'NOT_FOUND'
+  | 'CHECKED_OUT'
+  | 'DIRTY_WORKING_TREE'
+  | 'WORKTREE_IN_USE'
+  | 'BRANCH_NOT_MERGED'
+  | 'GIT_ERROR';
+
+export interface DeleteLocalBranchRequest {
+  repoPath: string;
+  branch: string;
+  /** When true, runs `git branch -D` instead of safe `git branch -d`. */
+  force?: boolean;
+  /**
+   * Optional target base branch to switch to first when `branch` is currently
+   * checked out. Only succeeds if the working tree has zero uncommitted edits.
+   */
+  checkoutBase?: string;
+}
+
+export interface DeleteLocalBranchResponse {
+  deleted: boolean;
+  branch: string;
+  forced: boolean;
+  switchedToBranch?: string;
+  unmerged?: boolean;
+  code?: DeleteLocalBranchErrorCode;
+  error?: string;
+}
+
+export type LocalBranchRemoteState =
+  | 'synced-remote'
+  | 'ahead-of-remote'
+  | 'local-only-merged'
+  | 'local-only-unmerged'
+  | 'unknown';
+
+export interface LocalBranchSafetyStatus {
+  branch: string;
+  defaultBranch: string;
+  isCurrentBranch: boolean;
+  hasRemoteOrigin: boolean;
+  /** Whether a matching branch ref currently exists on remote (`origin` or upstream). */
+  existsOnRemote: boolean;
+  /** Remote ref label if matched (e.g. `origin/feature/ai-agent`). */
+  remoteRef?: string;
+  /** Whether existence was confirmed live against the remote server (`git ls-remote`) vs local tracking refs. */
+  remoteCheckSource: 'live-remote' | 'local-tracking-ref' | 'no-remote';
+  /** Number of local commits on `branch` not present on the remote branch (or vs `defaultBranch` if no remote branch). */
+  unpushedCommits: number;
+  /** True when `branch` tip is an ancestor of `defaultBranch` (`git merge-base --is-ancestor`). */
+  mergedIntoDefault: boolean;
+  /** Number of commits ahead of `defaultBranch`. */
+  commitsAheadOfDefault: number;
+  /** Summary classification for UI badges & warnings. */
+  remoteState: LocalBranchRemoteState;
+  /** True when deleting with `-D` risks losing commits that exist neither on remote nor in `defaultBranch`. */
+  riskOfDataLoss: boolean;
+  /** Human-readable Vietnamese summary explaining whether source code is backed up on remote. */
+  summary: string;
 }

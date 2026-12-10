@@ -29,7 +29,7 @@ import type {
   PrHealerSession,
   ReviewRun,
 } from '@prism/shared';
-import { fileBasename, SEVERITY_META } from '../utils/format';
+import { fileBasename, parseInlineMarkdown, SEVERITY_META } from '../utils/format';
 
 export interface PrHealerModalProps {
   isOpen: boolean;
@@ -130,6 +130,30 @@ const PROVIDER_OPTIONS: Array<{ value: ProviderOption; label: string; hint: stri
     hint: 'Deterministic + OpenAI Codex CLI trong worktree',
   },
 ];
+
+function renderInlineTitle(text: string): React.ReactNode {
+  const segments = parseInlineMarkdown(text);
+  return segments.map((seg, idx) => {
+    if (seg.type === 'code') {
+      return (
+        <code
+          key={idx}
+          className="rounded bg-[var(--bg-surface-2)] px-1 py-px font-mono text-[10px] font-medium text-[var(--text-primary)]"
+        >
+          {seg.value}
+        </code>
+      );
+    }
+    if (seg.type === 'bold') {
+      return (
+        <strong key={idx} className="font-semibold text-[var(--text-primary)]">
+          {seg.value}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{seg.value}</React.Fragment>;
+  });
+}
 
 function isAutoFixableFinding(f: Finding): boolean {
   if (f.githubSuggestion !== undefined) return true;
@@ -439,7 +463,7 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
                   id="pr-healer-modal-title"
                   className="truncate text-sm font-semibold text-[var(--text-primary)]"
                 >
-                  Autonomous PR Healer
+                  Tự chữa lành PR (Worktree Healer)
                 </h2>
                 {statusBadge && (
                   <span
@@ -477,7 +501,7 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
             onClick={onClose}
             className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             title="Đóng (ESC)"
-            aria-label="Đóng Autonomous PR Healer"
+            aria-label="Đóng Tự chữa lành PR (Worktree Healer)"
           >
             <X className="h-4 w-4" />
           </button>
@@ -582,8 +606,8 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
                             </span>
                           )}
                         </div>
-                        <div className="mt-1 line-clamp-2 text-[11px] font-medium text-[var(--text-primary)]">
-                          {finding.title}
+                        <div className="mt-1 line-clamp-2 text-[11px] font-medium leading-snug text-[var(--text-primary)]">
+                          {renderInlineTitle(finding.title)}
                         </div>
                         <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
                           {fileBasename(finding.filePath)}:{finding.line} · {finding.ruleId}
@@ -683,17 +707,18 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
                   applying ||
                   (selectedIds.size === 0 && !includeBrokenExternalCallers)
                 }
-                className="prism-btn-glow flex w-full items-center justify-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-semibold"
+                title="Tự Sửa & Kiểm Chứng trong Worktree cô lập"
+                className="prism-btn-glow flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2.5 text-xs font-semibold"
               >
                 {running ? (
                   <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Đang chữa lành & xác minh trong Worktree...
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    Đang sửa &amp; kiểm chứng...
                   </>
                 ) : (
                   <>
-                    <Play className="h-3.5 w-3.5" />
-                    Tự Sửa & Kiểm Chứng trong Worktree cô lập
+                    <Play className="h-3.5 w-3.5 shrink-0" />
+                    Tự Sửa &amp; Kiểm Chứng
                   </>
                 )}
               </button>
@@ -968,7 +993,7 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
                   <p className="max-w-md text-[11px] leading-relaxed text-[var(--text-muted)]">
                     {running
                       ? 'Mọi thay đổi chỉ diễn ra trong worktree tạm tại thư mục hệ thống. Working tree hiện tại của bạn được bảo vệ tuyệt đối.'
-                      : 'Chọn các vấn đề bên trái rồi bấm "Tự Sửa & Kiểm Chứng trong Worktree cô lập". Bạn sẽ xem được toàn bộ diff và kết quả tsc trước khi quyết định áp dụng.'}
+                      : 'Chọn các vấn đề bên trái rồi bấm "Tự Sửa & Kiểm Chứng". Bạn sẽ xem được toàn bộ diff và kết quả tsc trước khi quyết định áp dụng.'}
                   </p>
                 </div>
               )}

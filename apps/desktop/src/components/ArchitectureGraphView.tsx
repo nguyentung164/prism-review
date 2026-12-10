@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import { EASE_OUT_EXPO } from './motion/PrismMotion';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -6,6 +8,7 @@ import {
   ArrowUpRight,
   Check,
   CheckCircle2,
+  ChevronDown,
   Code2,
   Copy,
   Download,
@@ -315,9 +318,9 @@ const SEQ_PAD_Y = 22;
 const SEQ_COL_W = 166;
 const SEQ_COL_GAP = 36;
 const SEQ_HEADER_H = 62;
-const SEQ_FIRST_STEP_Y = SEQ_PAD_Y + SEQ_HEADER_H + 46;
-const SEQ_STEP_H = 62;
-const SEQ_BOTTOM_PAD = 42;
+const SEQ_FIRST_STEP_Y = SEQ_PAD_Y + SEQ_HEADER_H + 54;
+const SEQ_STEP_H = 66;
+const SEQ_BOTTOM_PAD = 70;
 
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -1670,11 +1673,19 @@ function buildBeforeAfterShareSvg(
   const textSecondary = isLight ? '#475569' : '#a1a8be';
   const textMuted = isLight ? '#64748b' : '#8690a8';
 
+  const circularItemCount = items.filter((i) => i.status === 'circular').length;
   const kpis = [
     { label: `+${bundle.beforeAfter.summary.added} Thêm mới`, color: palette.emerald, bg: 'rgba(16,185,129,0.14)' },
-    { label: `~${bundle.beforeAfter.summary.modified} Thay đổi`, color: palette.purple, bg: 'rgba(139,92,246,0.14)' },
+    { label: `~${bundle.beforeAfter.summary.modified} Sửa đổi`, color: palette.purple, bg: 'rgba(139,92,246,0.14)' },
     { label: `⚠ ${bundle.beforeAfter.summary.brokenExternal} Vỡ ngoài PR`, color: palette.rose, bg: 'rgba(244,63,94,0.16)' },
-    { label: `↻ ${bundle.beforeAfter.summary.circularPairs} Circular`, color: palette.rose, bg: 'rgba(244,63,94,0.14)' }
+    {
+      label:
+        circularItemCount > 0
+          ? `↻ ${bundle.beforeAfter.summary.circularPairs} Vòng lặp (${circularItemCount} file)`
+          : `↻ ${bundle.beforeAfter.summary.circularPairs} Vòng lặp`,
+      color: palette.rose,
+      bg: 'rgba(244,63,94,0.14)'
+    }
   ];
 
   const kpiSvg = kpis
@@ -1886,6 +1897,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const [filterMode, setFilterMode] = useState<GraphFilterMode>('all');
   const [zoomMode, setZoomMode] = useState<ZoomMode>('fit');
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [pathTracerEnabled, setPathTracerEnabled] = useState(false);
@@ -1895,14 +1907,16 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const [seqFilterMode, setSeqFilterMode] = useState<SequenceFilterMode>('all');
   const [seqZoomMode, setSeqZoomMode] = useState<ZoomMode>('fit');
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
+  const [hoveredParticipantId, setHoveredParticipantId] = useState<string | null>(null);
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [selectedParticipantId, setSelectedParticipantId] = useState<string | null>(null);
 
   // Before ↔ After mode states
   const [beforeAfterFilter, setBeforeAfterFilter] = useState<BeforeAfterFilterMode>('all');
 
-  // Validation popover + Export feedback states
+  // Validation & Export popovers + Export feedback states
   const [validationOpen, setValidationOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [copiedMermaid, setCopiedMermaid] = useState(false);
   const [exportingHtml, setExportingHtml] = useState(false);
   const [exportedHtml, setExportedHtml] = useState(false);
@@ -1924,6 +1938,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const archSvgRef = useRef<SVGSVGElement | null>(null);
   const seqSvgRef = useRef<SVGSVGElement | null>(null);
   const validationPopoverRef = useRef<HTMLDivElement | null>(null);
+  const exportPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const copyTimerRef = useRef<number | null>(null);
   const htmlTimerRef = useRef<number | null>(null);
@@ -1983,11 +1998,14 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     setSeqZoomMode('fit');
     setSelectedNodeId(null);
     setHoveredNodeId(null);
+    setHoveredEdgeId(null);
     setSelectedStepId(null);
     setSelectedParticipantId(null);
     setHoveredStepId(null);
+    setHoveredParticipantId(null);
     setSearchQuery('');
     setValidationOpen(false);
+    setExportMenuOpen(false);
     setPngExportError(null);
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollLeft = 0;
@@ -2019,23 +2037,73 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [validationOpen]);
 
-  // Track viewport width for "Fit" zoom mode across architecture & sequence canvases
+  // Close export popover on outside click or Escape
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (exportPopoverRef.current && !exportPopoverRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [exportMenuOpen]);
+
+  // Track viewport width for "Fit" zoom mode across architecture & sequence canvases.
+  // Coalesce rapid ResizeObserver ticks with rAF + trailing exact settle so live window
+  // drag-resize and titlebar maximize/restore stay silky smooth without heavy SVG thrashing.
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const measure = () => {
-      if (el.clientWidth > 0) {
-        setViewportWidth(el.clientWidth);
-      }
+    let rafId: number | null = null;
+    let settleTimer: number | null = null;
+    let lastCommitted = el.clientWidth;
+
+    const commit = (exact: boolean) => {
+      const w = el.clientWidth;
+      if (w <= 0) return;
+      if (!exact && Math.abs(w - lastCommitted) < 6) return;
+      lastCommitted = w;
+      setViewportWidth((prev) => (prev === w ? prev : w));
     };
-    measure();
+
+    const scheduleMeasure = () => {
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          commit(false);
+        });
+      }
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        commit(true);
+      }, 90);
+    };
+
+    commit(true);
     if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(measure);
+      const ro = new ResizeObserver(scheduleMeasure);
       ro.observe(el);
-      return () => ro.disconnect();
+      return () => {
+        ro.disconnect();
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        if (settleTimer !== null) window.clearTimeout(settleTimer);
+      };
     }
-    window.addEventListener('resize', measure);
-    return () => window.removeEventListener('resize', measure);
+    window.addEventListener('resize', scheduleMeasure);
+    return () => {
+      window.removeEventListener('resize', scheduleMeasure);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+    };
   }, [filterMode, seqFilterMode, activeMode, effectiveGraph]);
 
   // ---------------------------------------------------------------------------
@@ -2418,10 +2486,22 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     };
   }, [visibleNodes, visibleEdges, filterMode, effectiveGraph?.stats.externalImpactCount]);
 
-  // Spotlight 1-hop OR Full End-to-End BFS Path Tracer
+  // Spotlight 1-hop, Direct Edge Hover OR Full End-to-End BFS Path Tracer
   const focusNodeId = hoveredNodeId ?? selectedNodeId;
 
   const { focusedNodeIds, focusedEdgeIds, tracedUpstreamCount, tracedDownstreamCount } = useMemo(() => {
+    if (hoveredEdgeId) {
+      const targetEdge = layout.routedEdges.find((r) => r.edge.id === hoveredEdgeId)?.edge;
+      if (targetEdge) {
+        return {
+          focusedNodeIds: new Set<string>([targetEdge.source, targetEdge.target]),
+          focusedEdgeIds: new Set<string>([targetEdge.id]),
+          tracedUpstreamCount: 1,
+          tracedDownstreamCount: 1
+        };
+      }
+    }
+
     if (!focusNodeId) {
       return {
         focusedNodeIds: null as Set<string> | null,
@@ -2513,7 +2593,30 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       tracedUpstreamCount: Math.max(0, visitedUp.size - 1),
       tracedDownstreamCount: Math.max(0, visitedDown.size - 1)
     };
-  }, [focusNodeId, layout.routedEdges, pathTracerEnabled]);
+  }, [focusNodeId, hoveredEdgeId, layout.routedEdges, pathTracerEnabled]);
+
+  const hoveredHudInfo = useMemo(() => {
+    if (!effectiveGraph) return null;
+    if (hoveredNodeId) {
+      const node = effectiveGraph.nodes.find((n) => n.id === hoveredNodeId);
+      if (!node) return null;
+      let inCount = 0;
+      let outCount = 0;
+      for (const e of layout.routedEdges) {
+        if (e.edge.target === node.id) inCount++;
+        if (e.edge.source === node.id) outCount++;
+      }
+      return { kind: 'node' as const, node, inCount, outCount };
+    }
+    if (hoveredEdgeId) {
+      const edge = layout.routedEdges.find((r) => r.edge.id === hoveredEdgeId)?.edge;
+      if (!edge) return null;
+      const src = effectiveGraph.nodes.find((n) => n.id === edge.source);
+      const tgt = effectiveGraph.nodes.find((n) => n.id === edge.target);
+      return { kind: 'edge' as const, edge, src, tgt };
+    }
+    return null;
+  }, [effectiveGraph, hoveredNodeId, hoveredEdgeId, layout.routedEdges]);
 
   const selectedNodeDetails = useMemo(() => {
     if (!selectedNodeId || !effectiveGraph) return null;
@@ -2589,6 +2692,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
     const pills: RenderedEdgePill[] = [];
     const pillH = 18;
+    const hasFocus = Boolean(focusedEdgeIds);
     const focusedGutterBuckets = new Map<string, GutterBucket>();
     const unfocusedGutterBuckets = new Map<string, GutterBucket>();
 
@@ -2601,12 +2705,13 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       isGutterPlaced
     } of layout.routedEdges) {
       const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
+      // When a node or edge is actively hovered/focused, completely omit unrelated edge
+      // labels so non-connected pills never ghost behind highlighted labels.
+      if (hasFocus && !isFocused) continue;
       const touchesSearchMatch = searchMatchedNodeIds
         ? searchMatchedNodeIds.has(edge.source) || searchMatchedNodeIds.has(edge.target)
         : false;
-      const isDimmed = focusedEdgeIds
-        ? !isFocused
-        : Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
+      const isDimmed = !hasFocus && Boolean(searchMatchedNodeIds) && !touchesSearchMatch;
 
       const matchesActiveEdgeFilter =
         (filterMode === 'cross-feature' && edge.kind === 'cross-feature') ||
@@ -2692,12 +2797,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       mergedGutterByTarget.set(bucket.targetId, list);
     };
 
-    for (const [key, bucket] of unfocusedGutterBuckets.entries()) {
-      if (focusedEdgeIds && focusedGutterBuckets.has(key)) continue;
-      const isDimmed = focusedEdgeIds
-        ? true
-        : Boolean(searchMatchedNodeIds) && !bucket.anySearchMatch;
-      pushBucket(bucket, isDimmed);
+    if (!hasFocus) {
+      for (const bucket of unfocusedGutterBuckets.values()) {
+        const isDimmed = Boolean(searchMatchedNodeIds) && !bucket.anySearchMatch;
+        pushBucket(bucket, isDimmed);
+      }
     }
 
     for (const bucket of focusedGutterBuckets.values()) {
@@ -3410,11 +3514,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     brokenExternal: 0,
     circularPairs: 0
   };
+  const baCircularFileCount = (effectiveBundle?.beforeAfter.items ?? []).filter(
+    (i) => i.status === 'circular'
+  ).length;
+  const isExportBusy = exportingHtml || exportingPng;
 
   return (
-    <div className="flex flex-col gap-2">
-      {/* Row 1 (Studio Header): 3-Mode Diagram Switcher + Quality Badge + Export Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--bg-elevated)]/80 px-2 py-1.5">
+    <div className="flex flex-col gap-1.5">
+      {/* Row 1 (Studio Header): 3-Mode Diagram Switcher + Quality Badge + Compact Export Menu */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-[var(--bg-elevated)]/80 px-2 py-1.5">
         {/* 3-Mode Segmented Pills */}
         <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-0.5">
           {modeButtons.map((m) => {
@@ -3460,7 +3568,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               <div ref={validationPopoverRef} className="relative">
                 <button
                   type="button"
-                  onClick={() => setValidationOpen((v) => !v)}
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    setValidationOpen((v) => !v);
+                  }}
                   className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 font-mono text-[11px] font-bold transition-all tabular-nums ${
                     validation.score >= 80
                       ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
@@ -3473,7 +3584,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                 </button>
 
                 {validationOpen && (
-                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-full z-30 mt-2 w-[340px] rounded-2xl p-3.5">
+                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-full z-30 mt-2 w-[min(340px,calc(100vw-2rem))] rounded-2xl p-3.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
@@ -3611,80 +3722,147 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             );
           })()}
 
-          {/* Export HTML */}
-          <button
-            type="button"
-            onClick={() => void handleExportHtml()}
-            disabled={!effectiveBundle || exportingHtml}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
-              exportedHtml
-                ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
-                : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
-            }`}
-            title="Xuất báo cáo Archify tương tác dạng file .html độc lập"
-          >
-            {exportingHtml ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600 dark:text-violet-300" />
-            ) : exportedHtml ? (
-              <Check className="h-3.5 w-3.5" />
-            ) : (
-              <Download className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-            )}
-            <span>{exportedHtml ? '✓ Đã tải HTML' : 'Xuất HTML'}</span>
-          </button>
-
-          {/* Export PNG */}
-          <button
-            type="button"
-            onClick={() => void handleExportPng()}
-            disabled={!effectiveBundle || exportingPng}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
-              pngExportError
-                ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
-                : exportedPng
-                  ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
-            }`}
-            title={pngExportError ?? 'Tải ảnh PNG độ phân giải 2x Retina của chế độ hiện tại'}
-          >
-            {exportingPng ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600 dark:text-violet-300" />
-            ) : pngExportError ? (
-              <AlertTriangle className="h-3.5 w-3.5" />
-            ) : exportedPng ? (
-              <Check className="h-3.5 w-3.5" />
-            ) : (
-              <ImageDown className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-            )}
-            <span>
-              {pngExportError ? 'Lỗi xuất PNG' : exportedPng ? '✓ Đã tải PNG' : 'Tải PNG'}
-            </span>
-          </button>
-
-          {/* Copy Mermaid (for current mode) */}
-          <button
-            type="button"
-            onClick={() => void handleCopyMermaid()}
-            disabled={!activeMermaid}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
-              copiedMermaid
-                ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
-                : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
-            }`}
-            title="Copy mã Mermaid của chế độ sơ đồ đang mở"
-          >
-            {copiedMermaid ? (
-              <>
+          {/* Unified Export Popover Menu (HTML · PNG · Mermaid) */}
+          <div ref={exportPopoverRef} className="relative">
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
+              onClick={() => {
+                setValidationOpen(false);
+                setExportMenuOpen((v) => !v);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
+                pngExportError
+                  ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
+                  : exportedHtml || exportedPng || copiedMermaid
+                    ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
+              }`}
+              title="Xuất sơ đồ (HTML độc lập, ảnh PNG 2x, hoặc copy mã Mermaid)"
+            >
+              {isExportBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600 dark:text-violet-300" />
+              ) : pngExportError ? (
+                <AlertTriangle className="h-3.5 w-3.5" />
+              ) : exportedHtml || exportedPng || copiedMermaid ? (
                 <Check className="h-3.5 w-3.5" />
-                <span>✓ Đã copy Mermaid</span>
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                <span>Copy Mermaid</span>
-              </>
+              ) : (
+                <Download className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+              )}
+              <span>
+                {isExportBusy
+                  ? 'Đang xuất...'
+                  : pngExportError
+                    ? 'Lỗi xuất PNG'
+                    : exportedHtml
+                      ? 'Đã tải HTML'
+                      : exportedPng
+                        ? 'Đã tải PNG'
+                        : copiedMermaid
+                          ? 'Đã copy Mermaid'
+                          : 'Xuất'}
+              </span>
+              <ChevronDown
+                className={`h-3 w-3 opacity-75 transition-transform ${
+                  exportMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {exportMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Tùy chọn xuất sơ đồ Archify"
+                className="prism-modal animate-fade-slide-up absolute right-0 top-full z-30 mt-1.5 flex w-60 flex-col gap-0.5 rounded-2xl p-1.5"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!effectiveBundle || exportingHtml}
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    void handleExportHtml();
+                  }}
+                  className="flex items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                >
+                  <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/14 text-sky-600 dark:text-sky-400">
+                    {exportingHtml ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : exportedHtml ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      {exportedHtml ? 'Đã tải HTML' : 'Xuất HTML'}
+                    </span>
+                    <span className="block text-[10px] text-[var(--text-muted)]">
+                      Báo cáo tương tác .html độc lập
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!effectiveBundle || exportingPng}
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    void handleExportPng();
+                  }}
+                  className="flex items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                >
+                  <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-emerald-500/14 text-emerald-600 dark:text-emerald-400">
+                    {exportingPng ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : exportedPng ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <ImageDown className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      {exportedPng ? 'Đã tải PNG' : 'Tải PNG'}
+                    </span>
+                    <span className="block text-[10px] text-[var(--text-muted)]">
+                      Ảnh 2x Retina của chế độ hiện tại
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeMermaid}
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    void handleCopyMermaid();
+                  }}
+                  className="flex items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                >
+                  <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-violet-500/14 text-violet-600 dark:text-violet-300">
+                    {copiedMermaid ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      {copiedMermaid ? 'Đã copy Mermaid' : 'Copy Mermaid'}
+                    </span>
+                    <span className="block text-[10px] text-[var(--text-muted)]">
+                      Mã Mermaid của chế độ đang mở
+                    </span>
+                  </span>
+                </button>
+              </div>
             )}
-          </button>
+          </div>
         </div>
       </div>
 
@@ -3876,6 +4054,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               )}
             </div>
           ) : (
+            <div className="relative">
             <div
               ref={scrollContainerRef}
               onMouseDown={handleCanvasMouseDown}
@@ -3889,7 +4068,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   setSelectedNodeId(null);
                 }
               }}
-              className={`relative max-h-[72vh] min-h-[460px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
+              className={`relative max-h-[72vh] min-h-[min(460px,54vh)] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
                 isPanning ? 'cursor-grabbing' : 'cursor-grab'
               }`}
             >
@@ -3936,7 +4115,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       markerHeight="6.5"
                       orient="auto-start-reverse"
                     >
-                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="currentColor" fillOpacity="0.45" />
+                      <path
+                        d="M 1 1.5 L 9 5 L 1 8.5 z"
+                        fill={isLight ? '#64748b' : 'currentColor'}
+                        fillOpacity={isLight ? '0.28' : '0.45'}
+                      />
                     </marker>
 
                     <marker
@@ -4113,7 +4296,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
                   {/* Layer 2: Cubic Bézier Dependency & Blast Radius Edges */}
                   <g>
-                    {layout.routedEdges.map(({ edge, path, isBrokenBlast }) => {
+                    {layout.routedEdges.map(({ edge, path, isBrokenBlast }, edgeIdx) => {
                       const isFocused = focusedEdgeIds ? focusedEdgeIds.has(edge.id) : false;
                       const touchesSearchMatch = searchMatchedNodeIds
                         ? searchMatchedNodeIds.has(edge.source) ||
@@ -4145,13 +4328,17 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         stroke = edge.contractDrift ? '#f43f5e' : '#06b6d4';
                         strokeWidth = isFocused ? 2.6 : edge.contractDrift ? 2.2 : 1.85;
                         strokeOpacity = isDimmed
-                          ? 0.12
+                          ? isLight
+                            ? 0.08
+                            : 0.12
                           : isFocused
                             ? 0.98
                             : edge.contractDrift
                               ? 0.96
                               : isIdleCalm
-                                ? 0.26
+                                ? isLight
+                                  ? 0.24
+                                  : 0.26
                                 : 0.92;
                         dashArray = '6 3';
                         markerEnd = edge.contractDrift
@@ -4172,13 +4359,17 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         stroke = isBrokenBlast ? '#f43f5e' : '#f59e0b';
                         strokeWidth = isFocused ? 2.5 : isBrokenBlast ? 2.15 : isIdleCalm ? 1.55 : 1.9;
                         strokeOpacity = isDimmed
-                          ? 0.1
+                          ? isLight
+                            ? 0.08
+                            : 0.1
                           : isFocused
                             ? 0.98
                             : isBrokenBlast
                               ? 0.96
                               : isIdleCalm
-                                ? 0.24
+                                ? isLight
+                                  ? 0.22
+                                  : 0.24
                                 : 0.92;
                         dashArray = '5 4';
                         markerEnd = isBrokenBlast
@@ -4193,65 +4384,116 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           : isFocused
                             ? 0.94
                             : isIdleCalm
-                              ? 0.22
-                              : 0.86;
+                              ? isLight
+                                ? 0.2
+                                : 0.22
+                              : isLight
+                                ? 0.78
+                                : 0.86;
                         dashArray = '3 3';
                         markerEnd = 'url(#arrow-cross)';
                       } else {
-                        stroke = isFocused ? '#8b5cf6' : 'currentColor';
+                        stroke = isFocused ? '#8b5cf6' : isLight ? '#64748b' : 'currentColor';
                         strokeWidth = isFocused ? 2.15 : 1.35;
                         strokeOpacity = isFocused
-                          ? 0.92
+                          ? 0.94
                           : isDimmed
-                            ? 0.06
+                            ? isLight
+                              ? 0.05
+                              : 0.06
                             : isIdleCalm
-                              ? 0.15
-                              : 0.24;
+                              ? isLight
+                                ? 0.24
+                                : 0.15
+                              : isLight
+                                ? 0.28
+                                : 0.24;
                         markerEnd = isFocused
                           ? 'url(#arrow-import-active)'
                           : 'url(#arrow-import)';
                       }
 
-                      if (showHalo) {
-                        return (
-                          <g key={edge.id}>
-                            <path
-                              d={path}
-                              fill="none"
-                              stroke={stroke}
-                              strokeWidth={strokeWidth + 4.4}
-                              strokeOpacity={0.18}
-                              strokeLinecap="round"
-                              pointerEvents="none"
-                            />
-                            <path
-                              d={path}
-                              fill="none"
-                              stroke={stroke}
-                              strokeWidth={strokeWidth}
-                              strokeOpacity={strokeOpacity}
-                              strokeDasharray={dashArray}
-                              strokeLinecap="round"
-                              markerEnd={markerEnd}
-                              markerStart={markerStart}
-                            />
-                          </g>
-                        );
-                      }
+                      const isDirectEdgeHover = hoveredEdgeId === edge.id;
+                      const showFlowMotion =
+                        (isFocused || isDirectEdgeHover) && !isDimmed;
+                      const shouldShowHalo = showHalo || showFlowMotion;
+                      const activeDashArray = showFlowMotion
+                        ? (dashArray ?? '7 5')
+                        : dashArray;
+                      const animatePulseDot =
+                        showFlowMotion && (focusedEdgeIds?.size ?? 1) <= 28;
+                      const pulseBegin = `${((edgeIdx % 6) * 0.18).toFixed(2)}s`;
 
                       return (
-                        <path
+                        <g
                           key={edge.id}
-                          d={path}
-                          fill="none"
-                          stroke={stroke}
-                          strokeWidth={strokeWidth}
-                          strokeOpacity={strokeOpacity}
-                          strokeDasharray={dashArray}
-                          strokeLinecap="round"
-                          markerEnd={markerEnd}
-                          markerStart={markerStart}
-                        />
+                          style={{ cursor: isPanning ? 'grabbing' : 'pointer' }}
+                          onMouseEnter={() => {
+                            if (!isPanning) setHoveredEdgeId(edge.id);
+                          }}
+                          onMouseLeave={() =>
+                            setHoveredEdgeId((cur) => (cur === edge.id ? null : cur))
+                          }
+                          onClick={(e) => {
+                            if (panStateRef.current.moved) return;
+                            e.stopPropagation();
+                            setSelectedNodeId(edge.target);
+                          }}
+                        >
+                          {/* Subtle hover target (does not block canvas drag-to-pan) */}
+                          <path
+                            d={path}
+                            fill="none"
+                            stroke="transparent"
+                            strokeWidth={7}
+                            pointerEvents="stroke"
+                          />
+                          {shouldShowHalo && (
+                            <path
+                              d={path}
+                              fill="none"
+                              stroke={stroke}
+                              strokeWidth={strokeWidth + (isDirectEdgeHover ? 6 : 4.8)}
+                              strokeOpacity={isDirectEdgeHover ? 0.28 : 0.18}
+                              strokeLinecap="round"
+                              pointerEvents="none"
+                              className="prism-graph-edge prism-graph-halo-pulse"
+                            />
+                          )}
+                          <path
+                            d={path}
+                            fill="none"
+                            stroke={stroke}
+                            strokeWidth={isDirectEdgeHover ? strokeWidth + 0.65 : strokeWidth}
+                            strokeOpacity={strokeOpacity}
+                            strokeDasharray={activeDashArray}
+                            strokeLinecap="round"
+                            markerEnd={markerEnd}
+                            markerStart={markerStart}
+                            pointerEvents="none"
+                            className={`prism-graph-edge ${showFlowMotion ? 'prism-graph-edge-flow' : ''}`}
+                          />
+                          {animatePulseDot && (
+                            <g pointerEvents="none">
+                              <circle r="6" fill={stroke} fillOpacity="0.24">
+                                <animateMotion
+                                  dur={isDirectEdgeHover ? '1.1s' : '1.45s'}
+                                  begin={pulseBegin}
+                                  repeatCount="indefinite"
+                                  path={path}
+                                />
+                              </circle>
+                              <circle r="2.8" fill={stroke}>
+                                <animateMotion
+                                  dur={isDirectEdgeHover ? '1.1s' : '1.45s'}
+                                  begin={pulseBegin}
+                                  repeatCount="indefinite"
+                                  path={path}
+                                />
+                              </circle>
+                            </g>
+                          )}
+                        </g>
                       );
                     })}
                   </g>
@@ -4301,13 +4543,18 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           <g
                             key={node.id}
                             data-graph-node="true"
+                            data-active={isHovered || isSelected ? 'true' : undefined}
                             role="button"
                             tabIndex={0}
                             aria-label={`${node.label}, ${node.filePath}, rủi ro ${node.riskScore}`}
                             transform={`translate(${x}, ${y})`}
                             opacity={isDimmed ? 0.16 : 1}
+                            className="prism-graph-node"
                             style={{ cursor: 'pointer', outline: 'none' }}
-                            onMouseEnter={() => setHoveredNodeId(node.id)}
+                            onMouseEnter={() => {
+                              setHoveredEdgeId(null);
+                              setHoveredNodeId(node.id);
+                            }}
                             onMouseLeave={() =>
                               setHoveredNodeId((cur) => (cur === node.id ? null : cur))
                             }
@@ -4335,19 +4582,25 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                               handleNodeDoubleClick(node);
                             }}
                           >
-                            <title>
-                              {`${node.label}\n${node.filePath}${node.line ? `:${node.line}` : ''}\nRisk: ${node.riskScore}/100 · ${node.findingCount} lỗi`}
-                            </title>
-
+                            {/* Immovable hit anchor so upward hover lift never oscillates on bottom edge */}
+                            <rect
+                              x="0"
+                              y="0"
+                              width={NODE_W}
+                              height={NODE_H}
+                              rx="12"
+                              fill="transparent"
+                            />
+                            <g className="prism-graph-node-inner">
                             {isActive && (
                               <rect
                                 x="0"
-                                y="3"
+                                y="4"
                                 width={NODE_W}
                                 height={NODE_H}
                                 rx="12"
                                 fill="#000000"
-                                fillOpacity="0.16"
+                                fillOpacity={isHovered ? '0.24' : '0.16'}
                                 pointerEvents="none"
                               />
                             )}
@@ -4362,6 +4615,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                               stroke={cardStroke}
                               strokeOpacity={cardStrokeOpacity}
                               strokeWidth={cardStrokeWidth}
+                              className="prism-graph-node-card"
                             />
 
                             {/* Cyan search match wash */}
@@ -4474,6 +4728,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                                 );
                               });
                             })()}
+                            </g>
                           </g>
                         );
                       })
@@ -4483,7 +4738,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   {/* Layer 4: Floating Edge Pills (Memoized — Circular, Deduplicated Gutter TS Error Pills, Blast Labels) */}
                   <g pointerEvents="none">
                     {renderedEdgePills.map((p) => (
-                      <g key={p.key} opacity={p.isDimmed ? 0.14 : 1}>
+                      <g
+                        key={p.key}
+                        opacity={p.isDimmed ? (focusedEdgeIds ? 0 : 0.14) : 1}
+                        className="prism-graph-pill"
+                      >
                         <rect
                           x={p.labelX - p.pillW / 2}
                           y={p.labelY - p.pillH / 2}
@@ -4518,10 +4777,99 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                 </svg>
               </div>
             </div>
+
+            {/* Animated Floating Hover HUD Card (replaces raw native SVG tooltip) */}
+            <AnimatePresence>
+              {hoveredHudInfo && (
+                <motion.div
+                  key={
+                    hoveredHudInfo.kind === 'node'
+                      ? `hud-node-${hoveredHudInfo.node.id}`
+                      : `hud-edge-${hoveredHudInfo.edge.id}`
+                  }
+                  initial={{ opacity: 0, y: 6, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                  transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                  className="prism-modal pointer-events-none absolute bottom-3 left-3 z-30 max-w-[340px] rounded-xl px-3 py-2.5 shadow-xl"
+                >
+                  {hoveredHudInfo.kind === 'node' ? (
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          {hoveredHudInfo.node.label}
+                        </span>
+                        <span
+                          className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums"
+                          style={{
+                            backgroundColor: `${RISK_HEX[hoveredHudInfo.node.riskTier]}24`,
+                            color: getRiskTextColor(hoveredHudInfo.node.riskTier, svgPalette)
+                          }}
+                        >
+                          Risk {hoveredHudInfo.node.riskScore}/100
+                        </span>
+                      </div>
+                      <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        {hoveredHudInfo.node.filePath}
+                        {hoveredHudInfo.node.line ? `:${hoveredHudInfo.node.line}` : ''}
+                      </span>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-secondary)]">
+                        <span>{hoveredHudInfo.node.findingCount} phát hiện</span>
+                        <span>·</span>
+                        <span>
+                          {hoveredHudInfo.inCount} đầu vào · {hoveredHudInfo.outCount} đầu ra
+                        </span>
+                        {hoveredHudInfo.node.isExternal && (
+                          <>
+                            <span>·</span>
+                            <span className="font-semibold text-amber-700 dark:text-amber-300">
+                              Ngoài PR (Blast)
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                        <span className="truncate">
+                          {hoveredHudInfo.src?.label ?? hoveredHudInfo.edge.source}
+                        </span>
+                        <ArrowRight className="h-3 w-3 shrink-0 text-violet-500" />
+                        <span className="truncate">
+                          {hoveredHudInfo.tgt?.label ?? hoveredHudInfo.edge.target}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--text-secondary)]">
+                        <span className="rounded-md bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                          {hoveredHudInfo.edge.isApiContractBridge
+                            ? hoveredHudInfo.edge.contractDrift
+                              ? 'Lệch hợp đồng FE↔BE'
+                              : 'Cầu nối API FE↔BE'
+                            : hoveredHudInfo.edge.kind === 'blast-radius'
+                              ? 'Blast Radius ngoài PR'
+                              : hoveredHudInfo.edge.kind === 'circular'
+                                ? 'Phụ thuộc vòng tròn'
+                                : hoveredHudInfo.edge.kind === 'cross-feature'
+                                  ? 'Cross-Feature Import'
+                                  : 'Import phụ thuộc'}
+                        </span>
+                        {hoveredHudInfo.edge.label && (
+                          <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                            {hoveredHudInfo.edge.label}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
+            </div>
           )}
 
           {/* Sleek Compact Footer Bar: Summary Chips + Edge Legend (+ Interactive Hint when idle) */}
-          <div className="flex flex-col gap-1.5 rounded-xl bg-[var(--bg-surface)]/75 px-3 py-2 text-[11px]">
+          <div className="flex flex-col gap-1.5 rounded-xl bg-[var(--bg-surface)]/75 px-3 py-1.5 text-[11px]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)] tabular-nums">
@@ -4573,8 +4921,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       y1="4"
                       x2="17"
                       y2="4"
-                      stroke="currentColor"
-                      strokeOpacity="0.45"
+                      stroke={isLight ? '#64748b' : 'currentColor'}
+                      strokeOpacity={isLight ? '0.42' : '0.45'}
                       strokeWidth="1.6"
                     />
                   </svg>
@@ -4939,8 +5287,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       {activeMode === 'sequence' && (
         <>
           {/* Sequence Filter + Zoom Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/75 px-2 py-1.5">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-canvas)]/60 p-0.5">
               {(
                 [
                   { id: 'all', label: 'Tất cả bước', count: sequenceData.allStepCount },
@@ -4979,7 +5327,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     key={tab.id}
                     type="button"
                     onClick={() => setSeqFilterMode(tab.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-all ${
                       active
                         ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -5002,8 +5350,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               })}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex items-center gap-0.5 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--bg-canvas)]/65 p-0.5">
                 {zoomButtons.map((zb) => {
                   const active = seqZoomMode === zb.id;
                   return (
@@ -5011,7 +5359,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       key={zb.id}
                       type="button"
                       onClick={() => setSeqZoomMode(zb.id)}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[10.5px] font-semibold transition-all tabular-nums ${
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold transition-all tabular-nums ${
                         active
                           ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                           : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -5027,7 +5375,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
           </div>
 
           {/* Sequence Role Legend */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/75 px-3 py-2 text-[10.5px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/75 px-2.5 py-1.5 text-[10.5px]">
             <div className="flex flex-wrap items-center gap-1.5">
               {(Object.keys(SEQUENCE_ROLE_META) as ArchifySequenceParticipant['role'][]).map(
                 (role) => (
@@ -5213,14 +5561,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#fb7185" />
                     </marker>
 
-                    {/* Red -x cross marker for broken TS2554 sequence steps */}
+                    {/* Red -x cross marker for broken TS2554 sequence steps (fixed px size so pill never collides) */}
                     <marker
                       id="seq-broken-x"
                       viewBox="0 0 12 12"
                       refX="6"
                       refY="6"
-                      markerWidth="9.5"
-                      markerHeight="9.5"
+                      markerWidth="14"
+                      markerHeight="14"
+                      markerUnits="userSpaceOnUse"
                       orient="auto"
                     >
                       <path
@@ -5247,12 +5596,13 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     const activeStep = sequenceData.steps.find(
                       (s) => s.id === (hoveredStepId ?? selectedStepId)
                     );
+                    const activeParticipantId = hoveredParticipantId ?? selectedParticipantId;
                     const isParticipantHighlighted =
-                      selectedParticipantId === p.id ||
+                      activeParticipantId === p.id ||
                       activeStep?.fromId === p.id ||
                       activeStep?.toId === p.id;
                     const lifelineTop = SEQ_PAD_Y + SEQ_HEADER_H + 6;
-                    const lifelineBottom = sequenceData.totalHeight - 18;
+                    const lifelineBottom = sequenceData.totalHeight - 30;
 
                     return (
                       <g key={`life-${p.id}`}>
@@ -5261,10 +5611,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           x={pos.x}
                           y={SEQ_PAD_Y}
                           width={SEQ_COL_W}
-                          height={sequenceData.totalHeight - SEQ_PAD_Y - 12}
+                          height={sequenceData.totalHeight - SEQ_PAD_Y - 22}
                           rx="16"
                           fill={roleMeta.accentHex}
-                          fillOpacity={isParticipantHighlighted ? 0.065 : 0.025}
+                          fillOpacity={isParticipantHighlighted ? 0.075 : 0.025}
+                          className="prism-graph-edge"
                         />
                         {/* Vertical dashed lifeline */}
                         <line
@@ -5274,8 +5625,9 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           y2={lifelineBottom}
                           stroke={roleMeta.accentHex}
                           strokeWidth={isParticipantHighlighted ? 2.2 : 1.5}
-                          strokeOpacity={isParticipantHighlighted ? 0.65 : 0.28}
+                          strokeOpacity={isParticipantHighlighted ? 0.72 : isLight ? 0.22 : 0.28}
                           strokeDasharray="5 5"
+                          className={`prism-graph-edge ${isParticipantHighlighted ? 'prism-graph-edge-flow' : ''}`}
                         />
                       </g>
                     );
@@ -5286,20 +5638,28 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     const pos = sequenceData.colPositions.get(p.id)!;
                     const roleMeta = SEQUENCE_ROLE_META[p.role];
                     const isSelected = selectedParticipantId === p.id;
+                    const isHoveredP = hoveredParticipantId === p.id;
                     const riskHex = RISK_HEX[p.riskTier];
 
                     return (
                       <g
                         key={`hdr-${p.id}`}
                         data-graph-node="true"
+                        data-active={isHoveredP || isSelected ? 'true' : undefined}
                         transform={`translate(${pos.x}, ${SEQ_PAD_Y})`}
+                        className="prism-graph-node"
                         style={{ cursor: 'pointer' }}
+                        onMouseEnter={() => setHoveredParticipantId(p.id)}
+                        onMouseLeave={() =>
+                          setHoveredParticipantId((cur) => (cur === p.id ? null : cur))
+                        }
                         onClick={(e) => {
                           e.stopPropagation();
                           setSelectedStepId(null);
                           setSelectedParticipantId(p.id);
                         }}
                       >
+                        <g className="prism-graph-node-inner">
                         <title>{`${p.label}\n${p.filePath ?? p.sublabel}`}</title>
                         <rect
                           x="0"
@@ -5308,7 +5668,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           height={SEQ_HEADER_H}
                           rx="13"
                           fill="#000000"
-                          fillOpacity="0.12"
+                          fillOpacity={isHoveredP || isSelected ? '0.2' : '0.12'}
                           pointerEvents="none"
                         />
                         <rect
@@ -5318,9 +5678,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           height={SEQ_HEADER_H}
                           rx="13"
                           fill="var(--bg-surface)"
-                          stroke={isSelected ? roleMeta.accentHex : 'currentColor'}
-                          strokeOpacity={isSelected ? 0.9 : 0.08}
-                          strokeWidth={isSelected ? 2 : 1}
+                          stroke={isSelected || isHoveredP ? roleMeta.accentHex : 'currentColor'}
+                          strokeOpacity={isSelected ? 0.92 : isHoveredP ? 0.7 : 0.08}
+                          strokeWidth={isSelected ? 2 : isHoveredP ? 1.6 : 1}
+                          className="prism-graph-node-card"
                         />
                         {/* Top role tint wash */}
                         <rect
@@ -5366,6 +5727,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         >
                           {truncateText(p.sublabel || fileBasename(p.filePath ?? ''), 22)}
                         </text>
+                        </g>
                       </g>
                     );
                   })}
@@ -5378,14 +5740,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
                     const isSelected = selectedStepId === step.id;
                     const isHovered = hoveredStepId === step.id;
+                    const activeParticipantFocus = hoveredParticipantId ?? selectedParticipantId;
                     const isFocusedParticipant =
-                      selectedParticipantId !== null &&
-                      (step.fromId === selectedParticipantId ||
-                        step.toId === selectedParticipantId);
+                      activeParticipantFocus !== null &&
+                      (step.fromId === activeParticipantFocus ||
+                        step.toId === activeParticipantFocus);
                     const hasFocus =
                       selectedStepId !== null ||
                       hoveredStepId !== null ||
-                      selectedParticipantId !== null;
+                      activeParticipantFocus !== null;
                     const isHighlighted = isSelected || isHovered || isFocusedParticipant;
                     const isDimmed = hasFocus && !isHighlighted;
 
@@ -5414,15 +5777,27 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           ? '4 3'
                           : undefined;
 
-                    const maxSpanPx = isSelfCall
-                      ? 176
-                      : Math.min(260, Math.max(150, Math.abs(toPos.cx - fromPos.cx) - 24));
-                    const maxLabelChars = Math.max(16, Math.min(30, Math.floor((maxSpanPx - 20) / 5.9)));
+                    const dir = toPos.cx > fromPos.cx ? 1 : -1;
+                    const startPad = 12;
+                    // Reserve extra clearance before the red `×` marker so short broken-step pills never overlap it
+                    const endPad = isBroken ? 34 : 18;
+                    const safeLeft = dir > 0 ? fromPos.cx + startPad : toPos.cx + endPad;
+                    const safeRight = dir > 0 ? toPos.cx - endPad : fromPos.cx - startPad;
+                    const safeWidth = Math.max(76, safeRight - safeLeft);
+
+                    const maxSpanPx = isSelfCall ? 176 : Math.min(260, safeWidth);
+                    const maxLabelChars = Math.max(
+                      10,
+                      Math.min(30, Math.floor((maxSpanPx - 18) / 6.2))
+                    );
                     const rawLabel = step.diagnosticCode
                       ? truncateText(`${step.diagnosticCode} · ${step.label}`, maxLabelChars)
                       : truncateText(step.label, maxLabelChars);
-                    const pillW = Math.min(maxSpanPx, Math.max(76, rawLabel.length * 5.9 + 20));
-                    const pillH = 21;
+                    const pillW = Math.min(
+                      maxSpanPx,
+                      Math.max(72, Math.ceil(rawLabel.length * 6.2 + 18))
+                    );
+                    const pillH = 20;
 
                     if (isSelfCall) {
                       const loopW = 54;
@@ -5461,9 +5836,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             fill="none"
                             stroke={strokeColor}
                             strokeWidth={isHighlighted ? 2.6 : 2}
-                            strokeDasharray={dashArray}
+                            strokeDasharray={isHighlighted ? (dashArray ?? '6 4') : dashArray}
                             markerEnd={markerEnd}
+                            className={`prism-graph-edge ${isHighlighted ? 'prism-graph-edge-flow' : ''}`}
                           />
+                          {isHighlighted && (
+                            <circle r="2.8" fill={strokeColor} pointerEvents="none">
+                              <animateMotion dur="1.15s" repeatCount="indefinite" path={pathD} />
+                            </circle>
+                          )}
                           <circle cx={fromPos.cx} cy={y - 6} r="10" fill={strokeColor} />
                           <text
                             x={fromPos.cx}
@@ -5508,10 +5889,9 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       );
                     }
 
-                    const dir = toPos.cx > fromPos.cx ? 1 : -1;
                     const startX = fromPos.cx + dir * 6;
-                    const endX = toPos.cx - dir * (isBroken ? 11 : 8);
-                    const midX = (startX + endX) / 2;
+                    const endX = toPos.cx - dir * (isBroken ? 12 : 8);
+                    const pillCenterX = (safeLeft + safeRight) / 2;
                     const badgeCircleX = startX + dir * 16;
                     const hitMinX = Math.min(fromPos.cx, toPos.cx) - 8;
                     const hitWidth = Math.abs(toPos.cx - fromPos.cx) + 16;
@@ -5537,9 +5917,9 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         {/* Generous invisible click target */}
                         <rect
                           x={hitMinX}
-                          y={y - 30}
+                          y={y - 38}
                           width={hitWidth}
-                          height={44}
+                          height={52}
                           rx="10"
                           fill={strokeColor}
                           fillOpacity={isSelected ? 0.07 : isHovered ? 0.045 : 0}
@@ -5566,7 +5946,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                         />
 
                         {/* Horizontal Sequence Arrow */}
-                        {(isBroken || isCircular) && !isDimmed && (
+                        {(isBroken || isCircular || isHighlighted) && !isDimmed && (
                           <line
                             x1={startX}
                             y1={y}
@@ -5574,9 +5954,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                             y2={y}
                             stroke={strokeColor}
                             strokeWidth={6.5}
-                            strokeOpacity={0.18}
+                            strokeOpacity={0.2}
                             strokeLinecap="round"
                             pointerEvents="none"
+                            className="prism-graph-edge prism-graph-halo-pulse"
                           />
                         )}
                         <line
@@ -5586,10 +5967,29 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           y2={y}
                           stroke={strokeColor}
                           strokeWidth={isHighlighted ? 2.6 : isBroken || isCircular ? 2.2 : 1.85}
-                          strokeDasharray={dashArray}
+                          strokeDasharray={isHighlighted ? (dashArray ?? '7 5') : dashArray}
                           strokeLinecap="round"
                           markerEnd={markerEnd}
+                          className={`prism-graph-edge ${isHighlighted ? 'prism-graph-edge-flow' : ''}`}
                         />
+                        {isHighlighted && (
+                          <g pointerEvents="none">
+                            <circle r="5.5" fill={strokeColor} fillOpacity="0.24">
+                              <animateMotion
+                                dur="1.15s"
+                                repeatCount="indefinite"
+                                path={`M ${startX} ${y} L ${endX} ${y}`}
+                              />
+                            </circle>
+                            <circle r="2.6" fill={strokeColor}>
+                              <animateMotion
+                                dur="1.15s"
+                                repeatCount="indefinite"
+                                path={`M ${startX} ${y} L ${endX} ${y}`}
+                              />
+                            </circle>
+                          </g>
+                        )}
 
                         {/* Numbered step circle */}
                         {isSelected && (
@@ -5615,27 +6015,27 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                           {step.order}
                         </text>
 
-                        {/* Crisp Method/API Pill Label centered above the arrow */}
+                        {/* Crisp Method/API Pill Label positioned safely above the step circle (6px vertical clearance) */}
                         <rect
-                          x={midX - pillW / 2}
-                          y={y - 26}
+                          x={pillCenterX - pillW / 2}
+                          y={y - 36}
                           width={pillW}
                           height={pillH}
-                          rx="10.5"
+                          rx="10"
                           fill="var(--bg-surface)"
                         />
                         <rect
-                          x={midX - pillW / 2}
-                          y={y - 26}
+                          x={pillCenterX - pillW / 2}
+                          y={y - 36}
                           width={pillW}
                           height={pillH}
-                          rx="10.5"
+                          rx="10"
                           fill={strokeColor}
                           fillOpacity={isBroken || isCircular ? 0.92 : 0.16}
                         />
                         <text
-                          x={midX}
-                          y={y - 12}
+                          x={pillCenterX}
+                          y={y - 22.5}
                           textAnchor="middle"
                           fontSize="9.8"
                           fontWeight="700"
@@ -5919,15 +6319,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       {/* MODE 3: BEFORE ↔ AFTER PR SIDE-BY-SIDE COMPARISON STUDIO              */}
       {/* ===================================================================== */}
       {activeMode === 'before-after' && (
-        <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-2">
           {/* Summary KPI Strip */}
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <button
               type="button"
               onClick={() =>
                 setBeforeAfterFilter((cur) => (cur === 'added' ? 'all' : 'added'))
               }
-              className={`flex flex-col items-start gap-1 rounded-2xl p-3 text-left transition-all ${
+              className={`flex flex-col items-start gap-0.5 rounded-2xl px-3 py-2 text-left transition-all ${
                 beforeAfterFilter === 'added'
                   ? 'bg-emerald-500/22 shadow-xs'
                   : 'bg-emerald-500/12 hover:bg-emerald-500/18'
@@ -5946,7 +6346,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               onClick={() =>
                 setBeforeAfterFilter((cur) => (cur === 'modified' ? 'all' : 'modified'))
               }
-              className={`flex flex-col items-start gap-1 rounded-2xl p-3 text-left transition-all ${
+              className={`flex flex-col items-start gap-0.5 rounded-2xl px-3 py-2 text-left transition-all ${
                 beforeAfterFilter === 'modified'
                   ? 'bg-violet-500/22 shadow-xs'
                   : 'bg-violet-500/12 hover:bg-violet-500/18'
@@ -5963,7 +6363,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                 )}
               </div>
               <span className="text-[11px] font-semibold text-violet-800 dark:text-violet-200">
-                Thay đổi
+                Sửa đổi
               </span>
             </button>
 
@@ -5974,7 +6374,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   cur === 'broken-external' ? 'all' : 'broken-external'
                 )
               }
-              className={`flex flex-col items-start gap-1 rounded-2xl p-3 text-left transition-all ${
+              className={`flex flex-col items-start gap-0.5 rounded-2xl px-3 py-2 text-left transition-all ${
                 beforeAfterFilter === 'broken-external'
                   ? 'bg-rose-500/24 shadow-xs'
                   : 'bg-rose-500/12 hover:bg-rose-500/18'
@@ -5993,15 +6393,27 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               onClick={() =>
                 setBeforeAfterFilter((cur) => (cur === 'circular' ? 'all' : 'circular'))
               }
-              className={`flex flex-col items-start gap-1 rounded-2xl p-3 text-left transition-all ${
+              title={
+                baCircularFileCount > 0
+                  ? `${baSummary.circularPairs} vòng lặp phụ thuộc liên quan đến ${baCircularFileCount} file/module`
+                  : 'Không có vòng lặp phụ thuộc'
+              }
+              className={`flex flex-col items-start gap-0.5 rounded-2xl px-3 py-2 text-left transition-all ${
                 beforeAfterFilter === 'circular'
                   ? 'bg-amber-500/24 shadow-xs'
                   : 'bg-amber-500/12 hover:bg-amber-500/18'
               }`}
             >
-              <span className="font-mono text-base font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                ↻ {baSummary.circularPairs}
-              </span>
+              <div className="flex items-baseline gap-2">
+                <span className="font-mono text-base font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                  ↻ {baSummary.circularPairs}
+                </span>
+                {baCircularFileCount > 0 && (
+                  <span className="font-mono text-[10.5px] font-semibold text-amber-700/80 tabular-nums dark:text-amber-300/80">
+                    ({baCircularFileCount} file)
+                  </span>
+                )}
+              </div>
               <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-200">
                 Vòng lặp Circular
               </span>
@@ -6009,8 +6421,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
           </div>
 
           {/* Filter Pills + Quick Search */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-elevated)]/85 p-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/75 px-2 py-1.5">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-canvas)]/60 p-0.5">
               {(
                 [
                   {
@@ -6029,12 +6441,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   },
                   {
                     id: 'circular' as const,
-                    label: 'Circular',
-                    count: (effectiveBundle?.beforeAfter.items ?? []).filter(
-                      (i) => i.status === 'circular'
-                    ).length,
+                    label: 'File Circular',
+                    count: baCircularFileCount,
+                    title: `${baSummary.circularPairs} vòng lặp liên quan đến ${baCircularFileCount} file/module`,
                     accent:
-                      baSummary.circularPairs > 0
+                      baCircularFileCount > 0 || baSummary.circularPairs > 0
                         ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
                         : undefined
                   },
@@ -6066,6 +6477,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   label: string;
                   count: number;
                   accent?: string;
+                  title?: string;
                 }>
               ).map((pill) => {
                 const active = beforeAfterFilter === pill.id;
@@ -6073,8 +6485,9 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   <button
                     key={pill.id}
                     type="button"
+                    title={pill.title}
                     onClick={() => setBeforeAfterFilter(pill.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-all ${
                       active
                         ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -6096,7 +6509,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               })}
             </div>
 
-            <div className="flex items-center gap-1.5 rounded-xl bg-[var(--bg-elevated)]/90 px-2.5 py-1.5 focus-within:bg-[var(--bg-surface)] focus-within:shadow-xs">
+            <div className="flex items-center gap-1.5 rounded-lg bg-[var(--bg-canvas)]/65 px-2 py-1 focus-within:bg-[var(--bg-surface)] focus-within:shadow-xs">
               <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
               <input
                 type="text"

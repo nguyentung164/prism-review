@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
+  Eye,
   ExternalLink,
   GitPullRequest,
   Layers,
   Loader2,
+  Pencil,
   RotateCcw,
   Send,
   Sparkles,
@@ -18,12 +21,20 @@ import {
 import type {
   FindingSeverity,
   FixPromptResult,
+  GitHubPendingReviewInfo,
+  GitHubPublishMode,
   GitHubPublishResult,
   ReviewRun
 } from '@prism/shared';
 import { apiClient, openExternalUrl } from '../api/client';
 import { computeMergeReadiness, fileBasename, SEVERITY_META } from '../utils/format';
+import {
+  analyzeFindingsForGitHubPublish,
+  buildDefaultGitHubSummary,
+  buildGitHubCommentPreview
+} from '../utils/githubExport';
 import { MergeReadinessStrip } from './MergeReadinessStrip';
+import { MotionModal, SlidingTabIndicator } from './motion/PrismMotion';
 
 interface ExportActionModalProps {
   open: boolean;
@@ -32,6 +43,7 @@ interface ExportActionModalProps {
   onClose: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', title: string, description?: string) => void;
   onDeleteIsolatedWorkspace?: (workspaceId: string) => Promise<void> | void;
+  onEditFindingMessage?: (findingId: string, editedMessage: string) => Promise<void> | void;
 }
 
 const SEVERITY_LIST: FindingSeverity[] = ['critical', 'high', 'medium', 'low'];
@@ -42,19 +54,29 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   run,
   onClose,
   onNotify,
-  onDeleteIsolatedWorkspace
+  onDeleteIsolatedWorkspace,
+  onEditFindingMessage
 }) => {
   const [deletingWorkspace, setDeletingWorkspace] = useState(false);
   const [confirmDeleteFooter, setConfirmDeleteFooter] = useState(false);
   const [tab, setTab] = useState<'github' | 'prompt'>(initialTab);
-  const [publishMode, setPublishMode] = useState<'pending-draft' | 'comment' | 'request-changes'>(
-    'pending-draft'
-  );
+  const [publishMode, setPublishMode] = useState<GitHubPublishMode>('pending-draft');
   const [selectedSeverities, setSelectedSeverities] = useState<Set<FindingSeverity>>(
     () => new Set<FindingSeverity>(['critical', 'high', 'medium', 'low', 'info'])
   );
   const [excludedIds, setExcludedIds] = useState<Set<string>>(() => new Set());
   const [previewCommentsOpen, setPreviewCommentsOpen] = useState(false);
+  const [expandedPreviewIds, setExpandedPreviewIds] = useState<Set<string>>(() => new Set());
+  const [localEditedMessages, setLocalEditedMessages] = useState<Record<string, string>>({});
+  const [editingFindingId, setEditingFindingId] = useState<string | null>(null);
+  const [editingDraftText, setEditingDraftText] = useState('');
+  const [savingFindingEdit, setSavingFindingEdit] = useState(false);
+
+  const [existingPendingReview, setExistingPendingReview] =
+    useState<GitHubPendingReviewInfo | null>(null);
+  const [deletingPendingReview, setDeletingPendingReview] = useState(false);
+  const [confirmDeletePending, setConfirmDeletePending] = useState(false);
+
   const [summaryBody, setSummaryBody] = useState('');
   const [summaryDirty, setSummaryDirty] = useState(false);
   const [publishing, setPublishing] = useState(false);
@@ -76,7 +98,21 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   const lastResetKeyRef = useRef<string | null>(null);
 
   const acceptedFindings = useMemo(
-    () => (run ? run.findings.filter((f) => f.decision === 'accepted' && !f.shadow) : []),
+    () =>
+      run
+        ? run.findings
+            .filter((f) => f.decision === 'accepted' && !f.shadow)
+            .map((f) =>
+              localEditedMessages[f.id] !== undefined
+                ? { ...f, editedMessage: localEditedMessages[f.id] }
+                : f
+            )
+        : [],
+    [run, localEditedMessages]
+  );
+
+  const allPrFiles = useMemo(
+    () => (run ? run.units.flatMap((u) => u.files) : []),
     [run]
   );
 
@@ -122,8 +158,24 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   const excludedVisibleCount = Math.max(0, severityFilteredFindings.length - githubFindings.length);
 
   const suggestionCount = useMemo(
-    () => githubFindings.filter((f) => Boolean(f.githubSuggestion)).length,
+    () => githubFindings.filter((f) => Boolean(f.githubSuggestion) && f.side === 'RIGHT').length,
     [githubFindings]
+  );
+
+  const visiblePreflight = useMemo(
+    () =>
+      analyzeFindingsForGitHubPublish(
+        severityFilteredFindings,
+        allPrFiles,
+        run?.githubComments ?? []
+      ),
+    [severityFilteredFindings, allPrFiles, run?.githubComments]
+  );
+
+  const selectedPreflight = useMemo(
+    () =>
+      analyzeFindingsForGitHubPublish(githubFindings, allPrFiles, run?.githubComments ?? []),
+    [githubFindings, allPrFiles, run?.githubComments]
   );
 
   // Reset modal state ONLY when freshly opened or when switching to a different run.id
@@ -147,6 +199,12 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     setSummaryDirty(false);
     setExcludedIds(new Set());
     setPreviewCommentsOpen(false);
+    setExpandedPreviewIds(new Set());
+    setLocalEditedMessages({});
+    setEditingFindingId(null);
+    setEditingDraftText('');
+    setExistingPendingReview(null);
+    setConfirmDeletePending(false);
     setUsePendingFallback(false);
     setPromptResult(null);
     setEditablePrompt('');
@@ -166,11 +224,27 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialTab, run?.id]);
 
+  // Proactively check whether the user already has a Pending Draft Review on this GitHub PR
+  useEffect(() => {
+    if (!open || !run?.pr.number || tab !== 'github') return;
+    let cancelled = false;
+    apiClient
+      .getGitHubPendingReview(run.id)
+      .then((res) => {
+        if (cancelled) return;
+        setExistingPendingReview(res.hasPending && res.review ? res.review : null);
+      })
+      .catch(() => {
+        // Non-blocking pre-flight check
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, run?.id, run?.pr.number, tab]);
+
   const defaultSummary = useMemo(() => {
     if (!run) return '';
-    const dupCount = githubFindings.filter((f) => f.category === 'duplicate').length;
-    const astCount = githubFindings.filter((f) => f.source === 'ast-100').length;
-    return `### PrismReview Summary (Điểm PR: ${run.summary.healthScore}/100)\n\n- Đã rà soát **${run.summary.totalFiles} files** (gom thành ${run.summary.logicalUnits} nhóm, lọc ${run.summary.noiseFilesCollapsed} file nhiễu).\n- Chốt **${githubFindings.length} nhận xét** cần xử lý (${dupCount} trùng lặp tài sản chung, ${astCount} lỗi cứng AST).`;
+    return buildDefaultGitHubSummary(run, githubFindings);
   }, [run, githubFindings]);
 
   // Keep summary body synced ONLY while the user hasn't manually edited it!
@@ -240,7 +314,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     onNotify
   ]);
 
-  if (!open || !run) return null;
+  if (!run) return null;
 
   const toggleSeverity = (sev: FindingSeverity) => {
     setSelectedSeverities((prev) => {
@@ -260,6 +334,69 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
     });
   };
 
+  const toggleCommentPreviewExpanded = (findingId: string) => {
+    setExpandedPreviewIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(findingId)) next.delete(findingId);
+      else next.add(findingId);
+      return next;
+    });
+  };
+
+  const handleSaveFindingEdit = async (findingId: string) => {
+    const trimmed = editingDraftText.trim();
+    if (!trimmed) {
+      onNotify('error', 'Nội dung comment không được để trống');
+      return;
+    }
+    setSavingFindingEdit(true);
+    try {
+      if (onEditFindingMessage) {
+        await onEditFindingMessage(findingId, trimmed);
+      } else {
+        await apiClient.updateFinding(run.id, findingId, { editedMessage: trimmed });
+      }
+      setLocalEditedMessages((prev) => ({ ...prev, [findingId]: trimmed }));
+      setEditingFindingId(null);
+      setEditingDraftText('');
+      onNotify('success', 'Đã lưu chỉnh sửa comment');
+    } catch (err) {
+      onNotify(
+        'error',
+        'Không thể lưu chỉnh sửa comment',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setSavingFindingEdit(false);
+    }
+  };
+
+  const handleDeletePendingReview = async (reviewId: number, retryPublishAfter = false) => {
+    setDeletingPendingReview(true);
+    try {
+      const res = await apiClient.deleteGitHubPendingReview(run.id, reviewId);
+      if (!res.deleted) {
+        onNotify('error', 'Không thể xóa Pending Review cũ', res.error);
+        return;
+      }
+      setExistingPendingReview(null);
+      setConfirmDeletePending(false);
+      setPublishResult(null);
+      onNotify('success', `Đã xóa Pending Draft Review #${reviewId} trên GitHub`);
+      if (retryPublishAfter) {
+        await handlePublish();
+      }
+    } catch (err) {
+      onNotify(
+        'error',
+        'Không thể xóa Pending Review cũ',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setDeletingPendingReview(false);
+    }
+  };
+
   const handlePublish = async () => {
     setPublishing(true);
     setPublishResult(null);
@@ -271,12 +408,36 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
       });
       setPublishResult(res);
       if (res.success) {
+        if (publishMode === 'pending-draft') {
+          // Refresh pending status so banner reflects the new draft if user stays in modal
+          void apiClient
+            .getGitHubPendingReview(run.id)
+            .then((status) => {
+              setExistingPendingReview(status.hasPending && status.review ? status.review : null);
+            })
+            .catch(() => {});
+        }
+        const successDesc =
+          publishMode === 'approve' && res.postedComments === 0
+            ? 'Đã phê duyệt PR trên GitHub.'
+            : res.postedComments === 0
+              ? 'Đã gửi phần tóm tắt PR Review lên GitHub.'
+              : `Đã gửi ${res.postedComments} comment inline (gom trong 1 PR Review).`;
         onNotify(
           'success',
-          'Đã đẩy review lên GitHub PR!',
-          `Đã gửi ${res.postedComments} comment inline.`
+          publishMode === 'approve' ? 'Đã Approve PR trên GitHub!' : 'Đã đẩy review lên GitHub PR!',
+          successDesc
         );
       } else {
+        if (res.existingPendingReviewId && res.existingPendingReviewUrl) {
+          setExistingPendingReview({
+            id: res.existingPendingReviewId,
+            htmlUrl: res.existingPendingReviewUrl,
+            filesUrl:
+              res.existingPendingReviewFilesUrl ||
+              (run.pr.url ? `${run.pr.url.replace(/\/+$/, '')}/files` : res.existingPendingReviewUrl)
+          });
+        }
         onNotify('error', 'Đẩy lên GitHub thất bại', res.error);
       }
     } catch (err) {
@@ -337,17 +498,13 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-      onClick={onClose}
+    <MotionModal
+      open={open}
+      onClose={onClose}
+      ariaLabel="Xuất kết quả Review"
+      overlayClassName="bg-black/60 p-4 backdrop-blur-sm"
+      panelClassName="prism-modal flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Xuất kết quả Review"
-        className="prism-modal animate-fade-slide-up flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
         {/* Header */}
         <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
@@ -379,26 +536,38 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
           <button
             type="button"
             onClick={() => setTab('github')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+            className={`relative inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
               tab === 'github'
-                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                ? 'text-[var(--text-primary)]'
                 : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
             }`}
           >
-            <GitPullRequest className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
-            Đẩy lên GitHub PR
+            {tab === 'github' && (
+              <SlidingTabIndicator
+                layoutId="export-modal-tab"
+                className="rounded-lg bg-[var(--bg-surface)] shadow-sm"
+              />
+            )}
+            <GitPullRequest className="relative z-10 h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+            <span className="relative z-10">Đẩy lên GitHub PR</span>
           </button>
           <button
             type="button"
             onClick={() => setTab('prompt')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+            className={`relative inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
               tab === 'prompt'
-                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                ? 'text-[var(--text-primary)]'
                 : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
             }`}
           >
-            <Sparkles className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
-            Copy “Fix Prompt” cho Member
+            {tab === 'prompt' && (
+              <SlidingTabIndicator
+                layoutId="export-modal-tab"
+                className="rounded-lg bg-[var(--bg-surface)] shadow-sm"
+              />
+            )}
+            <Sparkles className="relative z-10 h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
+            <span className="relative z-10">Copy “Fix Prompt” cho Member</span>
           </button>
         </div>
 
@@ -408,6 +577,79 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
             <div className="flex flex-col gap-4">
               {/* Merge Readiness Gate */}
               {mergeGate && <MergeReadinessStrip gate={mergeGate} compact />}
+
+              {/* Proactive Existing Pending Draft Review Banner */}
+              {existingPendingReview &&
+                publishMode === 'pending-draft' &&
+                !publishResult?.success && (
+                  <div className="flex flex-col gap-2 rounded-xl bg-amber-500/12 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span className="leading-relaxed">
+                        PR #{run.pr.number} đang có sẵn một <strong>Pending Draft Review</strong> (
+                        <span className="font-mono">#{existingPendingReview.id}</span>
+                        {typeof existingPendingReview.commentCount === 'number'
+                          ? ` · ${existingPendingReview.commentCount} comment nháp`
+                          : ''}
+                        ). GitHub chỉ cho phép 1 bản nháp mỗi người — hãy xóa bản nháp cũ hoặc đổi sang chế độ Comment / Request Changes / Approve.
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pl-5">
+                      {confirmDeletePending ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={deletingPendingReview}
+                            onClick={() =>
+                              void handleDeletePendingReview(existingPendingReview.id, false)
+                            }
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/22 px-2.5 py-1 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/32 disabled:opacity-50 dark:text-rose-200"
+                          >
+                            {deletingPendingReview ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3 w-3" />
+                            )}
+                            <span>Xác nhận xóa bản nháp #{existingPendingReview.id}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingPendingReview}
+                            onClick={() => setConfirmDeletePending(false)}
+                            className="rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            Hủy
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeletePending(true)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/30 dark:text-amber-100"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>Xóa bản nháp cũ</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void openExternalUrl(existingPendingReview.htmlUrl)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/14 px-2.5 py-1 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-200"
+                      >
+                        <span>Mở trên GitHub</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void openExternalUrl(existingPendingReview.filesUrl)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/20 dark:text-amber-200"
+                      >
+                        <span>Tab Files changed</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                )}
 
               {/* Smart Severity Filter Chips (Styled Buttons — Zero Native Checkboxes) */}
               {acceptedFindings.length > 0 && (
@@ -487,71 +729,223 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                   {/* Collapsible Per-Comment Preview & Uncheck List */}
                   {severityFilteredFindings.length > 0 && (
                     <div className="mt-3 pt-2">
-                      <button
-                        type="button"
-                        onClick={() => setPreviewCommentsOpen((v) => !v)}
-                        className="flex w-full items-center justify-between text-left text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      >
-                        <span className="inline-flex items-center gap-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewCommentsOpen((v) => !v)}
+                          className="inline-flex items-center gap-1 text-left text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
                           {previewCommentsOpen ? (
                             <ChevronDown className="h-3.5 w-3.5" />
                           ) : (
                             <ChevronRight className="h-3.5 w-3.5" />
                           )}
-                          Xem trước {githubFindings.length} comment sẽ đẩy lên GitHub
-                        </span>
-                        {excludedVisibleCount > 0 && (
-                          <span className="font-mono text-[10px] text-amber-700 dark:text-amber-300">
-                            Đã bỏ chọn {excludedVisibleCount}
+                          <span>
+                            Xem trước {githubFindings.length} comment sẽ đẩy lên GitHub
                           </span>
-                        )}
-                      </button>
+                          <span className="text-[10px] font-normal text-[var(--text-muted)]">
+                            (gom trong 1 PR Review)
+                          </span>
+                        </button>
+                        <div className="flex items-center gap-2">
+                          {previewCommentsOpen && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const allExpanded = severityFilteredFindings.every((f) =>
+                                  expandedPreviewIds.has(f.id)
+                                );
+                                setExpandedPreviewIds(
+                                  allExpanded
+                                    ? new Set()
+                                    : new Set(severityFilteredFindings.map((f) => f.id))
+                                );
+                              }}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-violet-700 transition-colors hover:bg-violet-500/12 dark:text-violet-300"
+                            >
+                              <Eye className="h-3 w-3" />
+                              {severityFilteredFindings.every((f) => expandedPreviewIds.has(f.id))
+                                ? 'Thu gọn nội dung'
+                                : 'Xem đầy đủ tất cả'}
+                            </button>
+                          )}
+                          {excludedVisibleCount > 0 && (
+                            <span className="font-mono text-[10px] text-amber-700 dark:text-amber-300">
+                              Đã bỏ chọn {excludedVisibleCount}
+                            </span>
+                          )}
+                        </div>
+                      </div>
 
                       {previewCommentsOpen && (
-                        <div className="mt-2 flex max-h-44 flex-col gap-1 overflow-y-auto pr-1">
+                        <div
+                          className={`mt-2 flex flex-col gap-1.5 overflow-y-auto pr-1 ${
+                            expandedPreviewIds.size > 0 ? 'max-h-72' : 'max-h-44'
+                          }`}
+                        >
                           {severityFilteredFindings.map((f) => {
                             const included = !excludedIds.has(f.id);
+                            const expanded = expandedPreviewIds.has(f.id);
                             const sev = SEVERITY_META[f.severity];
+                            const preflightStatus = visiblePreflight.statusById.get(f.id) ?? 'inline';
+                            const isEditingThis = editingFindingId === f.id;
+                            const preview = expanded ? buildGitHubCommentPreview(f) : null;
                             return (
-                              <button
+                              <div
                                 key={f.id}
-                                type="button"
-                                role="checkbox"
-                                aria-checked={included}
-                                onClick={() => toggleCommentIncluded(f.id)}
-                                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                                className={`rounded-lg transition-colors ${
                                   included
                                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
                                     : 'bg-[var(--bg-canvas)]/45 text-[var(--text-muted)] opacity-60'
                                 }`}
                               >
-                                <span
-                                  className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded ${
-                                    included
-                                      ? 'bg-violet-500 text-white'
-                                      : 'bg-[var(--bg-surface-2)]'
-                                  }`}
-                                >
-                                  {included && <Check className="h-2.5 w-2.5 stroke-[3]" />}
-                                </span>
-                                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${sev.dotClass}`} />
-                                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                                  {fileBasename(f.filePath)}:{f.line}
-                                </span>
-                                <span className="min-w-0 flex-1 truncate font-medium">
-                                  {f.title}
-                                </span>
-                                {f.source === 'human' && (
-                                  <span className="shrink-0 rounded-full bg-sky-500/14 px-1.5 py-0 text-[9.5px] font-semibold text-sky-700 dark:text-sky-300">
-                                    Thủ công
-                                  </span>
+                                <div className="flex w-full items-center gap-2 px-2.5 py-1.5 text-[11px]">
+                                  <button
+                                    type="button"
+                                    role="checkbox"
+                                    aria-checked={included}
+                                    aria-label={`Chọn gửi comment ${fileBasename(f.filePath)}:${f.line}`}
+                                    onClick={() => toggleCommentIncluded(f.id)}
+                                    className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded transition-colors ${
+                                      included
+                                        ? 'bg-violet-500 text-white'
+                                        : 'bg-[var(--bg-surface-2)]'
+                                    }`}
+                                  >
+                                    {included && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleCommentPreviewExpanded(f.id)}
+                                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                  >
+                                    <span
+                                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${sev.dotClass}`}
+                                    />
+                                    <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                                      {fileBasename(f.filePath)}:{f.line}
+                                    </span>
+                                    <span className="min-w-0 flex-1 truncate font-medium">
+                                      {f.title}
+                                    </span>
+                                    {preflightStatus === 'duplicate' && (
+                                      <span
+                                        title="Nhận xét tương tự đã có trên GitHub PR — sẽ tự động bỏ qua khi đẩy"
+                                        className="shrink-0 rounded-full bg-amber-500/16 px-1.5 py-0 text-[9.5px] font-semibold text-amber-700 dark:text-amber-300"
+                                      >
+                                        Đã có trên GitHub
+                                      </span>
+                                    )}
+                                    {preflightStatus === 'out-of-diff' && (
+                                      <span
+                                        title="Dòng này nằm ngoài diff hunk của PR — sẽ tự động gộp vào nội dung tóm tắt PR Review"
+                                        className="shrink-0 rounded-full bg-cyan-500/16 px-1.5 py-0 text-[9.5px] font-semibold text-cyan-700 dark:text-cyan-300"
+                                      >
+                                        Gộp vào Summary
+                                      </span>
+                                    )}
+                                    {f.source === 'human' && (
+                                      <span className="shrink-0 rounded-full bg-sky-500/14 px-1.5 py-0 text-[9.5px] font-semibold text-sky-700 dark:text-sky-300">
+                                        Thủ công
+                                      </span>
+                                    )}
+                                    {f.githubSuggestion && f.side === 'RIGHT' && (
+                                      <span className="shrink-0 rounded-full bg-emerald-500/14 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                        1-click
+                                      </span>
+                                    )}
+                                    <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                                      {expanded ? 'Ẩn' : 'Chi tiết'}
+                                      {expanded ? (
+                                        <ChevronDown className="h-3 w-3" />
+                                      ) : (
+                                        <ChevronRight className="h-3 w-3" />
+                                      )}
+                                    </span>
+                                  </button>
+                                </div>
+
+                                {expanded && preview && (
+                                  <div className="border-t border-[var(--border-subtle)]/70 px-2.5 py-2">
+                                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[var(--text-muted)]">
+                                      <span className="min-w-0 flex-1 truncate">{f.filePath}</span>
+                                      <div className="flex shrink-0 items-center gap-1.5">
+                                        <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5">
+                                          {preview.lineLabel} · {f.side}
+                                        </span>
+                                        {!isEditingThis && (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setEditingFindingId(f.id);
+                                              setEditingDraftText(
+                                                f.editedMessage?.trim() || f.message
+                                              );
+                                            }}
+                                            className="inline-flex items-center gap-1 rounded bg-violet-500/14 px-1.5 py-0.5 font-sans text-[10px] font-medium text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-300"
+                                          >
+                                            <Pencil className="h-2.5 w-2.5" />
+                                            Sửa nội dung
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                    {isEditingThis ? (
+                                      <div className="flex flex-col gap-2">
+                                        <textarea
+                                          rows={4}
+                                          value={editingDraftText}
+                                          onChange={(e) => setEditingDraftText(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                              e.preventDefault();
+                                              void handleSaveFindingEdit(f.id);
+                                            } else if (e.key === 'Escape') {
+                                              e.preventDefault();
+                                              setEditingFindingId(null);
+                                              setEditingDraftText('');
+                                            }
+                                          }}
+                                          className="w-full rounded-lg bg-[var(--bg-code)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)] focus:outline-none focus:ring-1 focus:ring-violet-500/60"
+                                        />
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="text-[10px] text-[var(--text-muted)]">
+                                            ⌘/Ctrl+Enter để lưu · Esc để hủy
+                                          </span>
+                                          <div className="flex items-center gap-1.5">
+                                            <button
+                                              type="button"
+                                              disabled={savingFindingEdit}
+                                              onClick={() => {
+                                                setEditingFindingId(null);
+                                                setEditingDraftText('');
+                                              }}
+                                              className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                            >
+                                              Hủy
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={savingFindingEdit || !editingDraftText.trim()}
+                                              onClick={() => void handleSaveFindingEdit(f.id)}
+                                              className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-2.5 py-1 text-[10.5px] font-semibold text-white transition-colors hover:bg-violet-500 disabled:opacity-50"
+                                            >
+                                              {savingFindingEdit && (
+                                                <Loader2 className="h-3 w-3 animate-spin" />
+                                              )}
+                                              Lưu
+                                            </button>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <pre className="max-h-44 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[var(--bg-code)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
+                                        {preview.body}
+                                      </pre>
+                                    )}
+                                  </div>
                                 )}
-                                {f.githubSuggestion && (
-                                  <span className="shrink-0 rounded-full bg-emerald-500/14 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
-                                    1-click
-                                  </span>
-                                )}
-                              </button>
+                              </div>
                             );
                           })}
                         </div>
@@ -566,7 +960,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 <label className="block text-xs font-semibold text-[var(--text-primary)]">
                   Chế độ gửi Review lên GitHub
                 </label>
-                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {(
                     [
                       [
@@ -583,21 +977,34 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                         'request-changes',
                         'Request Changes',
                         'Yêu cầu tác giả chỉnh sửa trước khi merge PR'
+                      ],
+                      [
+                        'approve',
+                        'Approve PR',
+                        'Phê duyệt PR sẵn sàng merge (kèm tóm tắt hoặc góp ý nhẹ)'
                       ]
                     ] as const
                   ).map(([id, label, desc]) => (
                     <button
                       key={id}
                       type="button"
-                      onClick={() => setPublishMode(id)}
+                      onClick={() => {
+                        setPublishMode(id);
+                        setPublishResult((prev) => (prev?.success ? prev : null));
+                      }}
                       className={`rounded-xl p-3 text-left transition-all ${
                         publishMode === id
-                          ? 'bg-[var(--bg-active)] shadow-[0_4px_16px_-6px_rgba(139,92,246,0.3)]'
+                          ? id === 'approve'
+                            ? 'bg-emerald-500/16 shadow-[0_4px_16px_-6px_rgba(16,185,129,0.3)]'
+                            : 'bg-[var(--bg-active)] shadow-[0_4px_16px_-6px_rgba(139,92,246,0.3)]'
                           : 'bg-[var(--bg-surface-2)]/65 hover:bg-[var(--bg-surface-2)]'
                       }`}
                     >
-                      <div className="text-xs font-semibold text-[var(--text-primary)]">
-                        {label}
+                      <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                        <span>{label}</span>
+                        {id === 'approve' && (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                        )}
                       </div>
                       <p className="mt-1 text-[10px] leading-snug text-[var(--text-muted)]">
                         {desc}
@@ -605,6 +1012,14 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                     </button>
                   ))}
                 </div>
+                {publishMode === 'approve' && mergeGate && !mergeGate.ready && (
+                  <p className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Merge Gate hiện đang có chốt chặn chưa xử lý — hãy chắc chắn trước khi Approve PR này.
+                    </span>
+                  </p>
+                )}
               </div>
 
               {/* Editable Summary Header (Preserves manual edits via summaryDirty) */}
@@ -636,7 +1051,22 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                       </span>
                     )}
                     <span className="font-mono text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
-                      {githubFindings.length} / {acceptedFindings.length} inline comments sẽ đẩy
+                      {githubFindings.length === 0
+                        ? 'Chỉ gửi tóm tắt (0 inline comment)'
+                        : selectedPreflight.duplicateCount > 0 ||
+                            selectedPreflight.outOfDiffCount > 0
+                          ? [
+                              `${selectedPreflight.inlineCount} inline`,
+                              selectedPreflight.outOfDiffCount > 0
+                                ? `${selectedPreflight.outOfDiffCount} gộp summary`
+                                : '',
+                              selectedPreflight.duplicateCount > 0
+                                ? `${selectedPreflight.duplicateCount} trùng`
+                                : ''
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')
+                          : `${githubFindings.length} / ${acceptedFindings.length} inline comments sẽ đẩy`}
                     </span>
                   </div>
                 </div>
@@ -684,7 +1114,11 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                         <div className="flex items-center gap-2">
                           <CheckCircle2 className="h-4 w-4 shrink-0" />
                           <span>
-                            Đã đẩy thành công {publishResult.postedComments} comment
+                            {publishResult.postedComments === 0
+                              ? publishMode === 'approve'
+                                ? 'Đã Approve PR trên GitHub thành công'
+                                : 'Đã gửi Review tóm tắt lên GitHub thành công'
+                              : `Đã đẩy thành công ${publishResult.postedComments} comment`}
                             {(() => {
                               const extended = publishResult as GitHubPublishResult & {
                                 skippedDuplicates?: number;
@@ -752,7 +1186,124 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                       )}
                     </div>
                   ) : (
-                    <span>{publishResult.error || 'Không thể gửi review lên GitHub'}</span>
+                    (() => {
+                      const isPendingConflict =
+                        Boolean(
+                          publishResult.existingPendingReviewUrl ||
+                            publishResult.existingPendingReviewFilesUrl
+                        ) ||
+                        /Pending Draft Review|only have one pending review/i.test(
+                          publishResult.error || ''
+                        );
+                      const fallbackFilesUrl = run.pr.url
+                        ? `${run.pr.url.replace(/\/+$/, '')}/files`
+                        : undefined;
+                      const pendingReviewUrl =
+                        publishResult.existingPendingReviewUrl || fallbackFilesUrl;
+                      const pendingFilesUrl =
+                        publishResult.existingPendingReviewFilesUrl || fallbackFilesUrl;
+
+                      const pendingReviewId =
+                        publishResult.existingPendingReviewId ?? existingPendingReview?.id;
+
+                      return (
+                        <div className="flex flex-col gap-2.5">
+                          <span className="leading-relaxed">
+                            {publishResult.error || 'Không thể gửi review lên GitHub'}
+                          </span>
+                          {(isPendingConflict || run.pr.url) && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              {isPendingConflict && pendingReviewId !== undefined && (
+                                confirmDeletePending ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={deletingPendingReview || publishing}
+                                      onClick={() =>
+                                        void handleDeletePendingReview(pendingReviewId, true)
+                                      }
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-rose-500 disabled:opacity-50"
+                                    >
+                                      {deletingPendingReview ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="h-3 w-3" />
+                                      )}
+                                      <span>Xác nhận xóa #{pendingReviewId} &amp; Đẩy lại</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={deletingPendingReview || publishing}
+                                      onClick={() => setConfirmDeletePending(false)}
+                                      className="rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                    >
+                                      Hủy
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={deletingPendingReview || publishing}
+                                    onClick={() => setConfirmDeletePending(true)}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/24 px-2.5 py-1 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/34 disabled:opacity-50 dark:text-rose-100"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    <span>Xóa nháp cũ (#{pendingReviewId}) &amp; Đẩy lại</span>
+                                  </button>
+                                )
+                              )}
+                              {isPendingConflict && pendingReviewUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => void openExternalUrl(pendingReviewUrl)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/28 dark:text-rose-100"
+                                >
+                                  <span>
+                                    Mở Pending Review
+                                    {pendingReviewId ? ` (#${pendingReviewId})` : ''}
+                                  </span>
+                                  <ExternalLink className="h-3 w-3" />
+                                </button>
+                              )}
+                              {isPendingConflict &&
+                                pendingFilesUrl &&
+                                pendingFilesUrl !== pendingReviewUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void openExternalUrl(pendingFilesUrl)}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/14 px-2.5 py-1 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-200"
+                                  >
+                                    <span>Mở tab Files changed</span>
+                                    <ExternalLink className="h-3 w-3" />
+                                  </button>
+                                )}
+                              {isPendingConflict && publishMode === 'pending-draft' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPublishMode('comment');
+                                    setPublishResult(null);
+                                  }}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/14 px-2.5 py-1 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-200"
+                                >
+                                  Chuyển sang Comment Review
+                                </button>
+                              )}
+                              {!isPendingConflict && run.pr.url && (
+                                <button
+                                  type="button"
+                                  onClick={() => void openExternalUrl(run.pr.url!)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/14 px-2.5 py-1 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-200"
+                                >
+                                  Mở PR trên GitHub
+                                  <ExternalLink className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()
                   )}
                 </div>
               )}
@@ -767,16 +1318,30 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={publishing || githubFindings.length === 0 || !run.pr.number}
+                  disabled={
+                    publishing ||
+                    !run.pr.number ||
+                    (githubFindings.length === 0 &&
+                      summaryBody.trim().length === 0 &&
+                      publishMode !== 'approve')
+                  }
                   onClick={() => void handlePublish()}
                   className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
                 >
                   {publishing ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : publishMode === 'approve' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
                   ) : (
                     <Send className="h-3.5 w-3.5" />
                   )}
-                  Đẩy {githubFindings.length} comment lên GitHub
+                  {publishMode === 'approve'
+                    ? githubFindings.length > 0
+                      ? `Approve PR & đẩy ${githubFindings.length} comment`
+                      : 'Approve PR trên GitHub'
+                    : githubFindings.length > 0
+                      ? `Đẩy ${githubFindings.length} comment lên GitHub`
+                      : 'Gửi Review tóm tắt lên GitHub'}
                 </button>
               </div>
             </div>
@@ -892,7 +1457,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                           </strong>{' '}
                           trên{' '}
                           <strong className="font-mono text-[var(--text-primary)] tabular-nums">
-                            {promptResult.fileCount} files
+                            {promptResult.fileCount} file
                           </strong>
                         </span>
                       )}
@@ -1031,7 +1596,6 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
             )}
           </div>
         )}
-      </div>
-    </div>
+    </MotionModal>
   );
 };

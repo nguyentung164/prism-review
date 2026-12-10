@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   Coins,
   Database,
   Gauge,
@@ -140,7 +141,19 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
   const [clearingCache, setClearingCache] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [hasMoreBelow, setHasMoreBelow] = useState(false);
   const draftTouchedRef = useRef(false);
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const syncScrollAffordance = useCallback(() => {
+    const el = bodyScrollRef.current;
+    if (!el) {
+      setHasMoreBelow(false);
+      return;
+    }
+    const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setHasMoreBelow(remaining > 12);
+  }, []);
 
   const refreshStatus = useCallback(
     async (opts?: { forceSyncDraft?: boolean }) => {
@@ -182,6 +195,16 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
     const t = window.setTimeout(() => setConfirmReset(false), 4500);
     return () => window.clearTimeout(t);
   }, [confirmReset]);
+
+  useEffect(() => {
+    if (!open) return;
+    const raf = window.requestAnimationFrame(syncScrollAffordance);
+    window.addEventListener('resize', syncScrollAffordance);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', syncScrollAffordance);
+    };
+  }, [open, status, draft, syncScrollAffordance]);
 
   const isDirty = useMemo(() => {
     if (!status || !draft) return false;
@@ -356,8 +379,13 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4">
-          {!settings || !status ? (
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <div
+            ref={bodyScrollRef}
+            onScroll={syncScrollAffordance}
+            className="min-h-0 flex-1 overflow-y-auto px-5 pb-14 pt-4"
+          >
+            {!settings || !status ? (
             <div className="flex flex-col items-center justify-center py-16 text-xs text-[var(--text-muted)]">
               <Loader2 className="h-5 w-5 animate-spin text-violet-600 dark:text-violet-400" />
               <span className="mt-2.5">Đang nạp thống kê token &amp; hạn mức từ SQLite...</span>
@@ -917,6 +945,32 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
               </div>
             </div>
           )}
+          </div>
+          <div
+            aria-hidden={!hasMoreBelow}
+            className={`pointer-events-none absolute inset-x-0 bottom-0 h-16 transition-opacity duration-200 ${
+              hasMoreBelow ? 'opacity-100' : 'opacity-0'
+            }`}
+            style={{
+              background:
+                'linear-gradient(to top, var(--bg-surface) 0%, var(--bg-glass-strong) 48%, transparent 100%)'
+            }}
+          >
+            {hasMoreBelow && (
+              <div className="absolute inset-x-0 bottom-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    bodyScrollRef.current?.scrollBy({ top: 240, behavior: 'smooth' });
+                  }}
+                  className="pointer-events-auto inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface-2)] px-3 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-card)] transition-all hover:text-[var(--text-primary)] hover:brightness-95 dark:hover:brightness-110"
+                >
+                  <span>Xem thêm bên dưới</span>
+                  <ChevronDown className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Sticky Footer */}

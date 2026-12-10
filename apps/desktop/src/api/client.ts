@@ -34,6 +34,8 @@ import {
   type CrossExamReport,
   type CrossExamRequest,
   type DeleteIsolatedWorkspaceResponse,
+  type DeleteLocalBranchRequest,
+  type DeleteLocalBranchResponse,
   type DeleteManualFindingResponse,
   type DetectedDevServer,
   type DiscoverRepoInstructionsResponse,
@@ -51,6 +53,8 @@ import {
   type FixPromptResult,
   type FullStackMonorepoReport,
   type GenerateIntentTestPlanRequest,
+  type GitHubDeletePendingReviewResult,
+  type GitHubPendingReviewStatus,
   type GitHubPublishRequest,
   type GitHubPublishResult,
   type ImportRepoRulesRequest,
@@ -59,6 +63,7 @@ import {
   type IsolatedPrWorkspace,
   type LaunchTarget,
   type ListIsolatedWorkspacesResponse,
+  type LocalBranchSafetyStatus,
   type McpClientId,
   type McpConfigResponse,
   type McpInstallResponse,
@@ -273,13 +278,30 @@ export interface RulesListResponse {
 export class ApiError extends Error {
   readonly status: number;
   readonly isNetworkError: boolean;
+  readonly code?: string;
+  readonly payload?: Record<string, unknown>;
 
-  constructor(message: string, status = 0, isNetworkError = false) {
+  constructor(
+    message: string,
+    status = 0,
+    isNetworkError = false,
+    code?: string,
+    payload?: Record<string, unknown>
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.isNetworkError = isNetworkError;
+    this.code = code;
+    this.payload = payload;
   }
+}
+
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -296,6 +318,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       }
     });
   } catch (err) {
+    if (isAbortError(err) || init?.signal?.aborted) {
+      const abortErr = new Error('Request aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     throw new ApiError(
       err instanceof Error
         ? `Không thể kết nối tới PrismReview Engine (${ENGINE_URL}): ${err.message}`
@@ -307,10 +334,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     let errorMsg = `Engine trả về lỗi HTTP ${response.status}`;
+    let errorCode: string | undefined;
+    let errorPayload: Record<string, unknown> | undefined;
     try {
-      const data = (await response.json()) as { error?: string; message?: string };
-      if (data.error || data.message) {
-        errorMsg = data.error ?? data.message ?? errorMsg;
+      const data = (await response.json()) as Record<string, unknown>;
+      errorPayload = data;
+      if (typeof data.code === 'string') {
+        errorCode = data.code;
+      }
+      if (typeof data.error === 'string' || typeof data.message === 'string') {
+        errorMsg =
+          (typeof data.error === 'string' ? data.error : undefined) ??
+          (typeof data.message === 'string' ? data.message : undefined) ??
+          errorMsg;
       }
     } catch {
       try {
@@ -320,7 +356,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         // ignore
       }
     }
-    throw new ApiError(errorMsg, response.status, false);
+    throw new ApiError(errorMsg, response.status, false, errorCode, errorPayload);
   }
 
   if (response.status === 204) {
@@ -357,6 +393,26 @@ export const apiClient = {
         repoPath,
         localOnly: opts?.localOnly ? '1' : undefined
       })}`
+    );
+  },
+
+  async deleteLocalBranch(body: DeleteLocalBranchRequest): Promise<DeleteLocalBranchResponse> {
+    try {
+      return await request<DeleteLocalBranchResponse>(API_ROUTES.REPO_DELETE_BRANCH, {
+        method: 'POST',
+        body: JSON.stringify(body)
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.payload && typeof err.payload.deleted === 'boolean') {
+        return err.payload as unknown as DeleteLocalBranchResponse;
+      }
+      throw err;
+    }
+  },
+
+  getLocalBranchSafety(repoPath: string, branch: string): Promise<LocalBranchSafetyStatus> {
+    return request<LocalBranchSafetyStatus>(
+      `${API_ROUTES.REPO_BRANCH_SAFETY}${encodeQuery({ repoPath, branch })}`
     );
   },
 
@@ -425,10 +481,11 @@ export const apiClient = {
     );
   },
 
-  compileRule(payload: CompileRuleRequest): Promise<CompileRuleResponse> {
+  compileRule(payload: CompileRuleRequest, signal?: AbortSignal): Promise<CompileRuleResponse> {
     return request<CompileRuleResponse>(API_ROUTES.RULES_COMPILE, {
       method: 'POST',
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal
     });
   },
 
@@ -447,10 +504,14 @@ export const apiClient = {
     );
   },
 
-  importRepoRules(req: ImportRepoRulesRequest): Promise<ImportRepoRulesResponse> {
+  importRepoRules(
+    req: ImportRepoRulesRequest,
+    signal?: AbortSignal
+  ): Promise<ImportRepoRulesResponse> {
     return request<ImportRepoRulesResponse>(API_ROUTES.RULES_IMPORT_REPO, {
       method: 'POST',
-      body: JSON.stringify(req)
+      body: JSON.stringify(req),
+      signal
     });
   },
 
@@ -624,6 +685,23 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify({ ...payload, runId })
       }
+    );
+  },
+
+  getGitHubPendingReview(runId: string): Promise<GitHubPendingReviewStatus> {
+    return request<GitHubPendingReviewStatus>(
+      `${API_ROUTES.GITHUB_PENDING_REVIEW}/${encodeURIComponent(runId)}/github-pending-review`,
+      { method: 'GET' }
+    );
+  },
+
+  deleteGitHubPendingReview(
+    runId: string,
+    reviewId: number
+  ): Promise<GitHubDeletePendingReviewResult> {
+    return request<GitHubDeletePendingReviewResult>(
+      `${API_ROUTES.GITHUB_PENDING_REVIEW}/${encodeURIComponent(runId)}/github-pending-review/${encodeURIComponent(String(reviewId))}`,
+      { method: 'DELETE' }
     );
   },
 

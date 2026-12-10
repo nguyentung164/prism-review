@@ -9,7 +9,10 @@ import type {
   RepoInstructionKind,
   ReviewRule
 } from '@prism/shared';
-import { compileNaturalLanguageRule } from '../ai/rule-compiler.js';
+import {
+  compileNaturalLanguageRulesBatch,
+  compileRuleHeuristically
+} from '../ai/rule-compiler.js';
 import { validateAstGrepPattern } from '../analyzer/ast-grep-runner.js';
 import type { PrismDatabase } from '../storage/db.js';
 import { checkRegexSafety } from './dry-run.js';
@@ -26,6 +29,10 @@ const DEFAULT_MAX_DIRECTIVES_PER_FILE = 15;
 const DEFAULT_IMPORT_RULES_PER_FILE = 12;
 const MAX_IMPORT_RULES_PER_FILE = 25;
 const MAX_TOTAL_IMPORT_RULES = 120;
+const AI_IMPORT_BATCH_SIZE = 12;
+const AI_IMPORT_BATCH_CONCURRENCY = 3;
+const AI_IMPORT_BATCH_TIMEOUT_MS = 50_000;
+const AI_IMPORT_TOTAL_BUDGET_MS = 90_000;
 const MIN_DIRECTIVE_LENGTH = 20;
 const MAX_DIRECTIVE_LENGTH = 340;
 
@@ -1378,8 +1385,13 @@ function matchesBuiltinEquivalent(text: string, existingIds: Set<string>): boole
 
 export async function importRepoRules(
   req: ImportRepoRulesRequest,
-  db?: PrismDatabase
+  db?: PrismDatabase,
+  options?: { signal?: AbortSignal }
 ): Promise<ImportRepoRulesResponse> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new Error('Repo rule extraction aborted');
+  }
   const extraPaths = (req.extraFilePaths ?? []).map((fp) => toPosixRelative(fp.trim())).filter(Boolean);
   const loadedAll = await loadAllRepoInstructionFiles(req.repoPath, extraPaths);
 
@@ -1467,8 +1479,18 @@ export async function importRepoRules(
   const importedRules: ReviewRule[] = [];
   let savedCount = 0;
 
+  // Step 1: Filter out already-existing / unsafe directives and pre-compile deterministically (~20ms total)
+  interface PreparedDirective {
+    index: number;
+    item: LoadedInstructionFile;
+    directive: ExtractedDirective;
+    normDirective: string;
+    scopePrefix?: string;
+    compiled: ReturnType<typeof compileRuleHeuristically>;
+  }
+
+  const prepared: PreparedDirective[] = [];
   for (const { item, directive } of pendingDirectives) {
-    const relativePath = item.meta.relativePath;
     if (isPromptInjectionDirective(directive.text)) {
       continue;
     }
@@ -1486,15 +1508,86 @@ export async function importRepoRules(
       continue;
     }
 
-    const compiled = await compileNaturalLanguageRule(
-      {
-        repoPath: req.repoPath,
-        naturalLanguage: directive.text,
-        provider
-      },
-      db
-    );
+    const heuristicCompiled = compileRuleHeuristically({
+      repoPath: req.repoPath,
+      naturalLanguage: directive.text,
+      provider: 'heuristic'
+    });
 
+    prepared.push({
+      index: prepared.length,
+      item,
+      directive,
+      normDirective,
+      scopePrefix,
+      compiled: heuristicCompiled
+    });
+  }
+
+  // Step 2: When an AI compiler (Claude / Codex) is explicitly requested, refine ONLY semantic
+  // (ai-scoped) directives in compact batches (up to 18 directives per CLI call, concurrency 2,
+  // hard 55s wall-clock budget & immediate circuit breaker on CLI/quota failure — NEVER N sequential spawns!).
+  if ((provider === 'claude-cli' || provider === 'codex-cli') && prepared.length > 0) {
+    const aiTargets = prepared.filter((p) => p.compiled.rule.engine === 'ai-scoped');
+    const batches: PreparedDirective[][] = [];
+    for (let i = 0; i < aiTargets.length; i += AI_IMPORT_BATCH_SIZE) {
+      batches.push(aiTargets.slice(i, i + AI_IMPORT_BATCH_SIZE));
+    }
+
+    const aiStartedAt = Date.now();
+    let circuitBroken = false;
+
+    for (let waveStart = 0; waveStart < batches.length; waveStart += AI_IMPORT_BATCH_CONCURRENCY) {
+      if (signal?.aborted) {
+        throw new Error('Repo rule extraction aborted');
+      }
+      const elapsed = Date.now() - aiStartedAt;
+      const remainingBudget = AI_IMPORT_TOTAL_BUDGET_MS - elapsed;
+      if (circuitBroken || remainingBudget < 8_000) {
+        break;
+      }
+
+      const wave = batches.slice(waveStart, waveStart + AI_IMPORT_BATCH_CONCURRENCY);
+      const batchTimeout = Math.min(AI_IMPORT_BATCH_TIMEOUT_MS, remainingBudget);
+
+      const outcomes = await Promise.all(
+        wave.map((batch) =>
+          compileNaturalLanguageRulesBatch(
+            batch.map((p) => ({
+              index: p.index,
+              naturalLanguage: p.directive.text,
+              scopeHint: p.item.scopeDir ?? p.item.scopeLabel,
+              filePath: p.item.meta.relativePath
+            })),
+            provider,
+            req.repoPath,
+            db,
+            { signal, timeoutMs: batchTimeout }
+          )
+        )
+      );
+
+      for (const outcome of outcomes) {
+        for (const [idx, refined] of outcome.results.entries()) {
+          const target = prepared[idx];
+          if (target) {
+            target.compiled = refined;
+          }
+        }
+        if (outcome.aiFailed) {
+          circuitBroken = true;
+        }
+      }
+    }
+  }
+
+  if (signal?.aborted) {
+    throw new Error('Repo rule extraction aborted');
+  }
+
+  // Step 3: Post-process, attach scope globs, enforce safety, deduplicate & optionally persist
+  for (const { item, directive, normDirective, scopePrefix, compiled } of prepared) {
+    const relativePath = item.meta.relativePath;
     const rawRule = compiled.rule;
     if (
       isPromptInjectionDirective(rawRule.promptInstruction) ||

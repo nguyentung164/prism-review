@@ -165,6 +165,149 @@ function safeUnlink(filePath: string): void {
   }
 }
 
+function makeSchemaNodeNullable(node: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...node };
+  if (typeof out.type === 'string') {
+    if (out.type !== 'null') {
+      out.type = [out.type, 'null'];
+    }
+  } else if (Array.isArray(out.type)) {
+    if (!out.type.includes('null')) {
+      out.type = [...out.type, 'null'];
+    }
+  } else if (Array.isArray(out.anyOf)) {
+    const hasNull = out.anyOf.some(
+      (item) => typeof item === 'object' && item !== null && (item as Record<string, unknown>).type === 'null'
+    );
+    if (!hasNull) {
+      out.anyOf = [...out.anyOf, { type: 'null' }];
+    }
+  }
+  if (Array.isArray(out.enum) && !out.enum.includes(null)) {
+    out.enum = [...out.enum, null];
+  }
+  return out;
+}
+
+/**
+ * OpenAI Responses API strict structured output (`codex exec --output-schema`)
+ * requires every object schema to set `additionalProperties: false` and include
+ * EVERY key from `properties` in `required`. Optional properties must be made
+ * nullable so Codex can return `null` instead of omitting them.
+ */
+export function normalizeSchemaForCodexStrict(schema: unknown): unknown {
+  if (Array.isArray(schema)) {
+    return schema.map((item) => normalizeSchemaForCodexStrict(item));
+  }
+  if (!schema || typeof schema !== 'object') {
+    return schema;
+  }
+
+  const record = schema as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (k === 'properties' || k === 'items' || k === 'anyOf' || k === 'oneOf' || k === 'allOf') {
+      continue;
+    }
+    out[k] = v;
+  }
+
+  if (record.items !== undefined) {
+    out.items = normalizeSchemaForCodexStrict(record.items);
+  }
+  if (Array.isArray(record.anyOf)) {
+    out.anyOf = record.anyOf.map((item) => normalizeSchemaForCodexStrict(item));
+  }
+  if (Array.isArray(record.oneOf)) {
+    out.oneOf = record.oneOf.map((item) => normalizeSchemaForCodexStrict(item));
+  }
+  if (Array.isArray(record.allOf)) {
+    out.allOf = record.allOf.map((item) => normalizeSchemaForCodexStrict(item));
+  }
+
+  const rawProps = record.properties;
+  const isObjectSchema =
+    record.type === 'object' ||
+    (Array.isArray(record.type) && record.type.includes('object')) ||
+    (rawProps !== undefined && typeof rawProps === 'object' && rawProps !== null && !Array.isArray(rawProps));
+
+  if (isObjectSchema && rawProps && typeof rawProps === 'object' && !Array.isArray(rawProps)) {
+    const origRequired = new Set(
+      Array.isArray(record.required)
+        ? record.required.filter((item): item is string => typeof item === 'string')
+        : []
+    );
+    const propEntries = Object.entries(rawProps as Record<string, unknown>);
+    const normalizedProps: Record<string, unknown> = {};
+    for (const [propKey, propSchema] of propEntries) {
+      const normalizedChild = normalizeSchemaForCodexStrict(propSchema);
+      if (
+        !origRequired.has(propKey) &&
+        normalizedChild &&
+        typeof normalizedChild === 'object' &&
+        !Array.isArray(normalizedChild)
+      ) {
+        normalizedProps[propKey] = makeSchemaNodeNullable(normalizedChild as Record<string, unknown>);
+      } else {
+        normalizedProps[propKey] = normalizedChild;
+      }
+    }
+    out.properties = normalizedProps;
+    out.required = propEntries.map(([propKey]) => propKey);
+    out.additionalProperties = false;
+  }
+
+  return out;
+}
+
+function schemaOriginallyAllowsNull(schema: unknown): boolean {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
+  const rec = schema as Record<string, unknown>;
+  if (rec.type === 'null') return true;
+  if (Array.isArray(rec.type) && rec.type.includes('null')) return true;
+  if (Array.isArray(rec.enum) && rec.enum.includes(null)) return true;
+  if (Array.isArray(rec.anyOf) && rec.anyOf.some((s) => schemaOriginallyAllowsNull(s))) return true;
+  return false;
+}
+
+/**
+ * Strip `null` values on object fields that were only made nullable for OpenAI
+ * strict JSON schema compatibility so callers receive `undefined` just like Claude CLI.
+ */
+export function stripInjectedNulls(value: unknown, originalSchema: unknown): unknown {
+  if (!originalSchema || typeof originalSchema !== 'object' || Array.isArray(originalSchema)) {
+    return value;
+  }
+  const rec = originalSchema as Record<string, unknown>;
+  if (Array.isArray(value)) {
+    const itemSchema = rec.items;
+    return value.map((item) => stripInjectedNulls(item, itemSchema));
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  const props =
+    rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties)
+      ? (rec.properties as Record<string, unknown>)
+      : null;
+  if (!props) return value;
+
+  const origRequired = new Set(
+    Array.isArray(rec.required)
+      ? rec.required.filter((item): item is string => typeof item === 'string')
+      : []
+  );
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const propSchema = props[k];
+    if (v === null && !origRequired.has(k) && !schemaOriginallyAllowsNull(propSchema)) {
+      continue;
+    }
+    cleaned[k] = stripInjectedNulls(v, propSchema);
+  }
+  return cleaned;
+}
+
 export async function runCodexStructured<T>(
   opts: AiStructuredCallOptions
 ): Promise<AiStructuredCallResult<T>> {
@@ -179,7 +322,8 @@ export async function runCodexStructured<T>(
   const schemaPath = path.join(os.tmpdir(), `prism-codex-schema-${runToken}.json`);
   const outputPath = path.join(os.tmpdir(), `prism-codex-output-${runToken}.json`);
 
-  fs.writeFileSync(schemaPath, JSON.stringify(opts.schema, null, 2), 'utf8');
+  const strictSchema = normalizeSchemaForCodexStrict(opts.schema);
+  fs.writeFileSync(schemaPath, JSON.stringify(strictSchema, null, 2), 'utf8');
 
   const cwd = fs.existsSync(opts.repoPath) ? opts.repoPath : process.cwd();
   const lean = opts.leanCliFlags !== false;
@@ -188,6 +332,8 @@ export async function runCodexStructured<T>(
     '--ephemeral',
     '--sandbox',
     'read-only',
+    '-c',
+    'approval_policy="never"',
     ...(lean ? ['--ignore-user-config', '--ignore-rules'] : []),
     ...(opts.effort ? ['-c', `model_reasoning_effort="${opts.effort}"`] : []),
     '-C',
@@ -392,7 +538,7 @@ export async function runCodexStructured<T>(
 
     let data: T;
     try {
-      data = extractJsonFromText(rawText) as T;
+      data = stripInjectedNulls(extractJsonFromText(rawText), opts.schema) as T;
     } catch (err) {
       if (isRateLimitText(combined) || isRateLimitText(rawText)) {
         throw new RateLimitError(

@@ -30,6 +30,7 @@ import type {
 } from '@prism/shared';
 import { apiClient, openExternalUrl } from '../api/client';
 import { formatDiskBytes, formatRelativeTime } from '../utils/format';
+import { MotionModal } from './motion/PrismMotion';
 
 export interface IsolatedWorkspaceModalProps {
   open: boolean;
@@ -375,21 +376,17 @@ export const IsolatedWorkspaceModal: React.FC<IsolatedWorkspaceModalProps> = ({
     }
   };
 
-  if (!open || !workspaceId) return null;
+  if (!workspaceId) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !deleting) onClose();
-      }}
+    <MotionModal
+      open={open}
+      onClose={onClose}
+      disableDismiss={deleting}
+      ariaLabel="Thư mục PR cô lập — Chạy & Test trên Local"
+      overlayClassName="bg-black/55 p-4 backdrop-blur-sm"
+      panelClassName="prism-modal flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl shadow-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Thư mục PR cô lập — Chạy & Test trên Local"
-        className="prism-modal animate-fade-slide-up flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl shadow-2xl"
-      >
         {/* Header */}
         <div className="flex shrink-0 items-start justify-between gap-3 bg-[var(--bg-surface-2)]/55 px-5 py-4">
           <div className="min-w-0">
@@ -407,7 +404,10 @@ export const IsolatedWorkspaceModal: React.FC<IsolatedWorkspaceModalProps> = ({
               )}
               {runningCount > 0 && (
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                  <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+                  <span className="relative inline-flex h-2 w-2 items-center justify-center">
+                    <span className="prism-sonar-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                  </span>
                   {runningCount} tiến trình đang chạy
                 </span>
               )}
@@ -517,7 +517,10 @@ export const IsolatedWorkspaceModal: React.FC<IsolatedWorkspaceModalProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-emerald-500/12 px-3.5 py-2.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200">
-                      <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+                      <span className="relative inline-flex h-2 w-2 items-center justify-center">
+                    <span className="prism-sonar-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                  </span>
                       Dev Server đang chạy trên Local:
                     </span>
                     {liveUrls.map((url) => (
@@ -682,7 +685,10 @@ export const IsolatedWorkspaceModal: React.FC<IsolatedWorkspaceModalProps> = ({
                             }`}
                           >
                             {proc.status === 'running' ? (
-                              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+                              <span className="relative inline-flex h-2 w-2 items-center justify-center">
+                    <span className="prism-sonar-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                  </span>
                             ) : proc.status === 'exited' ? (
                               <CheckCircle2 className="h-3 w-3 text-emerald-500" />
                             ) : proc.status === 'stopped' ? (
@@ -823,7 +829,6 @@ export const IsolatedWorkspaceModal: React.FC<IsolatedWorkspaceModalProps> = ({
             )}
           </div>
         )}
-      </div>
-    </div>
+    </MotionModal>
   );
 };

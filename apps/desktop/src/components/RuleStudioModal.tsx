@@ -34,12 +34,13 @@ import {
   type RuleEngineKind,
   type RulePrecisionStats
 } from '@prism/shared';
-import { apiClient } from '../api/client';
+import { apiClient, isAbortError } from '../api/client';
 import {
   CATEGORY_LABEL,
   SEVERITY_META,
   SUPPRESSION_SCOPE_META
 } from '../utils/format';
+import { MotionModal, SlidingTabIndicator } from './motion/PrismMotion';
 
 interface RuleStudioModalProps {
   open: boolean;
@@ -52,10 +53,19 @@ interface RuleStudioModalProps {
   onAiUsageUpdated?: () => void;
 }
 
-const EXAMPLE_PROMPTS = [
-  'Mọi service gọi API phải kế thừa BaseApiService và không gọi HttpClient trực tiếp',
-  'Không được đặt file *.const.ts bên trong thư mục components/, phải gom vào shared/constants/',
-  'Mọi nút submit thanh toán hoặc xóa dữ liệu phải có trạng thái disabled khi đang loading để chống double-click'
+const EXAMPLE_PROMPTS: Array<{ label: string; prompt: string }> = [
+  {
+    label: 'Cấm inject HttpClient trực tiếp',
+    prompt: 'Mọi service gọi API phải kế thừa BaseApiService và không gọi HttpClient trực tiếp'
+  },
+  {
+    label: 'Cấm *.const.ts trong components/',
+    prompt: 'Không được đặt file *.const.ts bên trong thư mục components/, phải gom vào shared/constants/'
+  },
+  {
+    label: 'Nút submit cần trạng thái loading',
+    prompt: 'Mọi nút submit thanh toán hoặc xóa dữ liệu phải có trạng thái disabled khi đang loading để chống double-click'
+  }
 ];
 
 function getScopeBadgeClass(label: string): string {
@@ -202,10 +212,15 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const [sampleCode, setSampleCode] = useState(initialSampleCode ?? '');
   const [compiler, setCompiler] = useState<'heuristic' | 'claude-cli' | 'codex-cli'>('heuristic');
   const [compiling, setCompiling] = useState(false);
+  const [compileElapsedSec, setCompileElapsedSec] = useState(0);
   const [draftRule, setDraftRule] = useState<ReviewRule | null>(null);
   const [draftExplanation, setDraftExplanation] = useState<string>('');
   const [isEditingExisting, setIsEditingExisting] = useState(false);
   const [savingRule, setSavingRule] = useState(false);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const compileAbortRef = useRef<AbortController | null>(null);
+  const importAbortRef = useRef<AbortController | null>(null);
 
   // Editable text fields for Rule Testbench
   const [globsInput, setGlobsInput] = useState('');
@@ -226,7 +241,11 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const [extraDocPathInput, setExtraDocPathInput] = useState('');
   const [extraDocPaths, setExtraDocPaths] = useState<string[]>([]);
   const [addingExtraDoc, setAddingExtraDoc] = useState(false);
+  const [importCompiler, setImportCompiler] = useState<'heuristic' | 'claude-cli' | 'codex-cli'>(
+    'heuristic'
+  );
   const [importingRepoRules, setImportingRepoRules] = useState(false);
+  const [importElapsedSec, setImportElapsedSec] = useState(0);
   const [savingImportedRules, setSavingImportedRules] = useState(false);
   const [importedPreviewRules, setImportedPreviewRules] = useState<ReviewRule[]>([]);
   const [selectedImportRuleIds, setSelectedImportRuleIds] = useState<Set<string>>(
@@ -496,30 +515,93 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     return importedPreviewRules.filter((r) => inferRuleScopeLabel(r) === previewScopeFilter);
   }, [importedPreviewRules, previewScopeFilter]);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (!importingRepoRules) {
+      setImportElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setImportElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [importingRepoRules]);
+
+  useEffect(() => {
+    if (!compiling) {
+      setCompileElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setCompileElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [compiling]);
+
+  // Abort any in-flight rule extraction / compilation immediately when modal closes or unmounts
+  useEffect(() => {
+    if (!open) {
+      importAbortRef.current?.abort();
+      importAbortRef.current = null;
+      compileAbortRef.current?.abort();
+      compileAbortRef.current = null;
+      setImportingRepoRules(false);
+      setCompiling(false);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      importAbortRef.current?.abort();
+      importAbortRef.current = null;
+      compileAbortRef.current?.abort();
+      compileAbortRef.current = null;
+    };
+  }, []);
+
+  const handleCancelCompile = () => {
+    compileAbortRef.current?.abort();
+    compileAbortRef.current = null;
+    setCompiling(false);
+    onNotify('info', 'Đã hủy biên dịch Rule');
+  };
 
   const handleCompile = async () => {
     if (!naturalText.trim()) return;
+    compileAbortRef.current?.abort();
+    const controller = new AbortController();
+    compileAbortRef.current = controller;
     setCompiling(true);
     try {
-      const res = await apiClient.compileRule({
-        repoPath: hasRepo ? normalizedRepoPath : '',
-        naturalLanguage: naturalText.trim(),
-        sampleCode: sampleCode.trim() || undefined,
-        provider: compiler
-      });
+      const res = await apiClient.compileRule(
+        {
+          repoPath: hasRepo ? normalizedRepoPath : '',
+          naturalLanguage: naturalText.trim(),
+          sampleCode: sampleCode.trim() || undefined,
+          provider: compiler
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted || !openRef.current) return;
       if (compiler !== 'heuristic') {
         onAiUsageUpdated?.();
       }
       loadRuleIntoEditor(res.rule, res.explanation || res.rule.description, false, true);
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        return;
+      }
       onNotify(
         'error',
         'Không thể biên dịch Rule',
         err instanceof Error ? err.message : 'Vui lòng kiểm tra Engine server'
       );
     } finally {
-      setCompiling(false);
+      if (compileAbortRef.current === controller) {
+        compileAbortRef.current = null;
+        setCompiling(false);
+      }
     }
   };
 
@@ -653,6 +735,18 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     }
   };
 
+  const handleCancelImportRepoRules = () => {
+    if (!importAbortRef.current) return;
+    importAbortRef.current.abort();
+    importAbortRef.current = null;
+    setImportingRepoRules(false);
+    onNotify(
+      'info',
+      'Đã hủy trích xuất Rule',
+      'Tiến trình trích xuất trên Engine đã được dừng ngay lập tức.'
+    );
+  };
+
   // Step 1: Preview-first Repo Guidelines import (never blindly auto-saves untrusted rules to disk)
   const handleImportRepoRules = async () => {
     if (importingRepoRules || !hasRepo) return;
@@ -664,20 +758,28 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       return;
     }
 
+    importAbortRef.current?.abort();
+    const controller = new AbortController();
+    importAbortRef.current = controller;
+
     setImportingRepoRules(true);
     setImportResultMsg(null);
     setImportedPreviewRules([]);
     setSelectedImportRuleIds(new Set());
     setPreviewScopeFilter('all');
     try {
-      const res = await apiClient.importRepoRules({
-        repoPath: normalizedRepoPath,
-        filePaths: chosenPaths.length > 0 ? chosenPaths : undefined,
-        extraFilePaths: extraDocPaths.length > 0 ? extraDocPaths : undefined,
-        provider: compiler,
-        save: false
-      });
-      if (compiler !== 'heuristic') {
+      const res = await apiClient.importRepoRules(
+        {
+          repoPath: normalizedRepoPath,
+          filePaths: chosenPaths.length > 0 ? chosenPaths : undefined,
+          extraFilePaths: extraDocPaths.length > 0 ? extraDocPaths : undefined,
+          provider: importCompiler,
+          save: false
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted || !openRef.current) return;
+      if (importCompiler !== 'heuristic') {
         onAiUsageUpdated?.();
       }
 
@@ -707,13 +809,19 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
         'Mỗi rule đã tự động gắn phạm vi thư mục (globs). Kiểm tra kỹ rồi bấm Lưu vào .review-rules/rules.json.'
       );
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        return;
+      }
       onNotify(
         'error',
         'Trích xuất Rule từ Repo Guidelines thất bại',
         err instanceof Error ? err.message : 'Vui lòng kiểm tra Engine server'
       );
     } finally {
-      setImportingRepoRules(false);
+      if (importAbortRef.current === controller) {
+        importAbortRef.current = null;
+        setImportingRepoRules(false);
+      }
     }
   };
 
@@ -923,17 +1031,13 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   );
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-      onClick={onClose}
+    <MotionModal
+      open={open}
+      onClose={onClose}
+      ariaLabel="Rule Studio"
+      overlayClassName="bg-black/60 p-4 backdrop-blur-sm"
+      panelClassName="prism-modal flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Rule Studio"
-        className="prism-modal animate-fade-slide-up flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
         {/* Modal Header */}
         <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -1045,9 +1149,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                     </button>
 
                     {discoveredFiles.length > 0 && (
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={importingRepoRules}
                           onClick={() => {
                             if (selectedDiscoveredPaths.size === discoveredFiles.length) {
                               setSelectedDiscoveredPaths(new Set());
@@ -1057,7 +1162,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                               );
                             }
                           }}
-                          className="rounded-lg bg-indigo-500/14 px-2 py-1 text-[10.5px] font-medium text-indigo-800 transition-colors hover:bg-indigo-500/22 dark:text-indigo-200"
+                          className="rounded-lg bg-indigo-500/14 px-2 py-1 text-[10.5px] font-medium text-indigo-800 transition-colors hover:bg-indigo-500/22 disabled:opacity-50 dark:text-indigo-200"
                         >
                           {selectedDiscoveredPaths.size === discoveredFiles.length
                             ? 'Bỏ chọn tất cả'
@@ -1071,7 +1176,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             selectedDiscoveredPaths.size === 0
                           }
                           onClick={() => void handleImportRepoRules()}
-                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition-colors hover:bg-indigo-500 disabled:opacity-50"
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-violet-500/18 px-3 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/26 disabled:opacity-50 dark:text-violet-200"
                         >
                           {importingRepoRules ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1079,15 +1184,74 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             <Eye className="h-3.5 w-3.5" />
                           )}
                           {importingRepoRules
-                            ? 'Đang trích xuất…'
+                            ? `Đang trích xuất${importElapsedSec > 0 ? ` (${importElapsedSec}s)` : ''}…`
                             : `Xem trước Rule (${selectedDiscoveredPaths.size}/${discoveredFiles.length} file)`}
                         </button>
+                        {importingRepoRules && (
+                          <button
+                            type="button"
+                            onClick={handleCancelImportRepoRules}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/16 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 dark:text-rose-300"
+                          >
+                            <XCircle className="h-3.5 w-3.5" />
+                            <span>Hủy</span>
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
 
                   {importBannerExpanded && (
                     <div className="mt-2.5 flex flex-col gap-2.5">
+                      {discoveredFiles.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)]/55 px-2.5 py-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
+                              Chế độ trích xuất:
+                            </span>
+                            {(
+                              [
+                                [
+                                  'heuristic',
+                                  'Nhanh (<1s)',
+                                  'Phân tích trực tiếp bằng Heuristic/AST, tức thì và không tốn token AI (Khuyên dùng).'
+                                ],
+                                [
+                                  'claude-cli',
+                                  'Claude AI',
+                                  'Dùng Claude Sub tinh chỉnh theo batch (tự fallback về Heuristic nếu quá hạn mức hoặc lỗi).'
+                                ],
+                                [
+                                  'codex-cli',
+                                  'Codex AI',
+                                  'Dùng Codex Sub tinh chỉnh theo batch (tự fallback về Heuristic nếu quá hạn mức hoặc lỗi).'
+                                ]
+                              ] as const
+                            ).map(([id, label, tip]) => (
+                              <button
+                                key={id}
+                                type="button"
+                                title={tip}
+                                disabled={importingRepoRules}
+                                onClick={() => setImportCompiler(id)}
+                                className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
+                                  importCompiler === id
+                                    ? 'bg-violet-500/20 text-violet-800 dark:text-violet-200'
+                                    : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                          {importingRepoRules && importCompiler !== 'heuristic' && (
+                            <span className="text-[10.5px] text-indigo-700 dark:text-indigo-300">
+                              Đang xử lý song song theo nhóm bằng{' '}
+                              {importCompiler === 'codex-cli' ? 'Codex Sub' : 'Claude Sub'} · bấm Hủy bất cứ lúc nào.
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {discoveredFiles.length > 0 && (
                         <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                           {discoveredFiles.map((file) => {
@@ -1430,7 +1594,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           rows={3}
                           value={naturalText}
                           onChange={(e) => setNaturalText(e.target.value)}
-                          placeholder='Ví dụ: "Mọi service gọi API phải kế thừa BaseApiService và không inject HttpClient trực tiếp"'
+                          placeholder='Ví dụ: "Mọi component Angular mới phải bật ChangeDetectionStrategy.OnPush và dùng signal()"'
                           className="mt-2 w-full rounded-xl bg-[var(--bg-surface-2)]/75 p-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
                         />
 
@@ -1439,12 +1603,13 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           <span className="text-[10px] text-[var(--text-muted)]">Gợi ý nhanh:</span>
                           {EXAMPLE_PROMPTS.map((ex) => (
                             <button
-                              key={ex}
+                              key={ex.label}
                               type="button"
-                              onClick={() => setNaturalText(ex)}
-                              className="max-w-xs truncate rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
+                              title={ex.prompt}
+                              onClick={() => setNaturalText(ex.prompt)}
+                              className="whitespace-nowrap rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
                             >
-                              {ex}
+                              {ex.label}
                             </button>
                           ))}
                         </div>
@@ -1489,16 +1654,17 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           ))}
                         </div>
 
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={handleStartManualAstGrep}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500/14 px-3 py-2 text-xs font-semibold text-cyan-700 transition-colors hover:bg-cyan-500/22 dark:text-cyan-300"
-                            title="Mở nhanh trình soạn thảo AST Structural Pattern (ast-grep) + Auto-Fix"
-                          >
-                            <Cpu className="h-3.5 w-3.5" />
-                            Soạn ast-grep
-                          </button>
+                        <div className="flex items-center gap-1.5">
+                          {compiling && (
+                            <button
+                              type="button"
+                              onClick={handleCancelCompile}
+                              className="inline-flex items-center gap-1 rounded-xl bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-500/25 dark:text-rose-300"
+                            >
+                              <XCircle className="h-3.5 w-3.5" />
+                              Hủy
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={compiling || !naturalText.trim()}
@@ -1510,7 +1676,9 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             ) : (
                               <Sparkles className="h-3.5 w-3.5" />
                             )}
-                            Biên dịch Rule
+                            {compiling
+                              ? `Đang biên dịch${compileElapsedSec > 0 ? ` (${compileElapsedSec}s)` : ''}…`
+                              : 'Biên dịch Rule'}
                           </button>
                         </div>
                       </div>
@@ -2358,8 +2526,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </MotionModal>
   );
 };
 
@@ -2373,16 +2540,22 @@ const TabBtn: React.FC<{
   <button
     type="button"
     onClick={onClick}
-    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+    className={`relative inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
       active
-        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+        ? 'text-[var(--text-primary)]'
         : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
     }`}
   >
-    {icon}
-    <span>{label}</span>
+    {active && (
+      <SlidingTabIndicator
+        layoutId="rule-studio-tab"
+        className="rounded-lg bg-[var(--bg-surface)] shadow-sm"
+      />
+    )}
+    <span className="relative z-10 inline-flex items-center">{icon}</span>
+    <span className="relative z-10">{label}</span>
     {typeof count === 'number' && (
-      <span className="rounded-full bg-[var(--bg-canvas)] px-1.5 py-0 font-mono text-[10px] tabular-nums text-[var(--text-secondary)]">
+      <span className="relative z-10 rounded-full bg-[var(--bg-canvas)] px-1.5 py-0 font-mono text-[10px] tabular-nums text-[var(--text-secondary)]">
         {count}
       </span>
     )}

@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { motion } from 'motion/react';
+import { SPRING_BADGE } from './motion/PrismMotion';
 import {
   AlertOctagon,
   AlertTriangle,
@@ -24,8 +26,10 @@ import {
   Eye,
   EyeOff,
   FileCode,
+  FilePlus2,
   Filter,
   Flag,
+  FoldVertical,
   FolderGit2,
   GitPullRequest,
   Loader2,
@@ -40,6 +44,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  UnfoldVertical,
   User,
   Wallet,
   Wand2,
@@ -89,16 +94,49 @@ import {
 // ============================================================================
 
 const EDITOR_PREF_KEY = 'prism-preferred-editor';
+const FOCUS_EXPAND_PREF_KEY = 'prism-focus-expand-cards';
 const LARGE_FILE_THRESHOLD = 300;
 const INITIAL_LINE_CAP = 350;
 const MANUAL_SEVERITIES: FindingSeverity[] = ['critical', 'high', 'medium', 'low'];
 const FP_SCOPES: SuppressionScope[] = ['line', 'file', 'folder', 'repo'];
+
+const STICKY_VIEWPORT_STYLE: React.CSSProperties = {
+  width: 'var(--diff-viewport-w, 100%)'
+};
+
+/**
+ * Quantize scroll-container width into discrete responsive tiers so live window
+ * drag-resize and titlebar maximize/restore do NOT trigger per-pixel React
+ * re-renders of DiffWorkspace. Sticky headers/cards bind directly to the
+ * `--diff-viewport-w` CSS custom property for 0-frame compositor sync.
+ */
+function quantizeDiffViewportWidth(w: number): number {
+  if (w <= 0) return 0;
+  if (w < 430) return 400;
+  if (w < 520) return 480;
+  if (w < 600) return 560;
+  if (w < 640) return 620;
+  if (w < 680) return 660;
+  if (w < 720) return 700;
+  if (w < 740) return 730;
+  if (w < 840) return 800;
+  return 900;
+}
 
 function loadPreferredEditor(): 'vscode' | 'cursor' {
   try {
     return localStorage.getItem(EDITOR_PREF_KEY) === 'cursor' ? 'cursor' : 'vscode';
   } catch {
     return 'vscode';
+  }
+}
+
+function loadFocusExpandMode(): boolean {
+  try {
+    const raw = localStorage.getItem(FOCUS_EXPAND_PREF_KEY);
+    return raw === null ? true : raw === 'true';
+  } catch {
+    return true;
   }
 }
 
@@ -367,6 +405,7 @@ export interface DiffWorkspaceProps {
   onDeleteManualFinding: (findingId: string) => Promise<void>;
   onBatchUpdateRule: (ruleId: string, decision: FindingDecision) => void;
   onAcceptFilePending: (filePath: string) => void;
+  onDismissFilePending: (filePath: string) => void;
   onCreateRuleFromFinding: (finding: Finding) => void;
   onCopySuccess: (label: string) => void;
   batchBusy: boolean;
@@ -380,6 +419,11 @@ export interface DiffWorkspaceProps {
   onOpenAiBudget?: () => void;
   onOpenCrossExam?: () => void;
   onOpenPrHealer?: () => void;
+  onOpenExport?: (tab?: 'github' | 'prompt') => void;
+  totalRunFindingsCount?: number;
+  allUnitsReviewed?: boolean;
+  acceptedFindingsCount?: number;
+  healthScore?: number;
 }
 
 export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
@@ -422,6 +466,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     onDeleteManualFinding,
     onBatchUpdateRule,
     onAcceptFilePending,
+    onDismissFilePending,
     onCreateRuleFromFinding,
     onCopySuccess,
     batchBusy,
@@ -434,7 +479,12 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     editorLabel,
     onOpenAiBudget,
     onOpenCrossExam,
-    onOpenPrHealer
+    onOpenPrHealer,
+    onOpenExport,
+    totalRunFindingsCount,
+    allUnitsReviewed,
+    acceptedFindingsCount,
+    healthScore
   }) => {
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const aiPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -447,6 +497,18 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     const [preferredEditor, setPreferredEditor] = useState<'vscode' | 'cursor'>(() =>
       loadPreferredEditor()
     );
+    const [focusExpandMode, setFocusExpandMode] = useState<boolean>(() => loadFocusExpandMode());
+    const handleToggleFocusExpandMode = useCallback(() => {
+      setFocusExpandMode((prev) => {
+        const next = !prev;
+        try {
+          localStorage.setItem(FOCUS_EXPAND_PREF_KEY, String(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    }, []);
     const [editorMenuOpen, setEditorMenuOpen] = useState(false);
     const [aiPopoverOpen, setAiPopoverOpen] = useState(false);
     const [aiCustomFocus, setAiCustomFocus] = useState('');
@@ -539,14 +601,18 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
 
     const hasActiveUnit = Boolean(unit && unit.files.length > 0);
 
-    // Track scroll viewport width so sticky inline finding cards stay pinned cleanly on wide lines.
-    // Re-attach ONLY when the scroll container mounts/unmounts (not on every j/k unit switch!).
+    // Sync `--diff-viewport-w` directly on the scroll DOM element (0ms CSS sync, zero React lag)
+    // and only update React state when crossing a discrete responsive layout tier.
     useEffect(() => {
       const el = scrollContainerRef.current;
       if (!el) return;
       const update = () => {
         const w = el.clientWidth;
-        setViewportWidth((prev) => (prev === w ? prev : w));
+        if (w > 0) {
+          el.style.setProperty('--diff-viewport-w', `${w}px`);
+        }
+        const tier = quantizeDiffViewportWidth(w);
+        setViewportWidth((prev) => (prev === tier ? prev : tier));
       };
       update();
       const ro = new ResizeObserver(update);
@@ -615,13 +681,29 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return computed;
     }, [activeFile]);
 
-    // Lazy Split Compute: ONLY compute splitHunks when diffViewMode === 'split'
+    const isTooNarrowForSplit = viewportWidth > 0 && viewportWidth < 680;
+    const effectiveDiffViewMode: 'unified' | 'split' =
+      diffViewMode === 'split' && isTooNarrowForSplit ? 'unified' : diffViewMode;
+
+    // Lazy Split Compute: ONLY compute splitHunks when rendering split diff
     const splitHunks = useMemo<SplitRow[][]>(() => {
-      if (!activeFile || diffViewMode !== 'split') return [];
+      if (!activeFile || effectiveDiffViewMode !== 'split') return [];
       return activeFile.hunks.map((hunk, hIdx) =>
         buildSplitRows(hunk.lines, tokenizedHunks[hIdx] ?? [])
       );
-    }, [activeFile, tokenizedHunks, diffViewMode]);
+    }, [activeFile, tokenizedHunks, effectiveDiffViewMode]);
+
+    // Pure newly added file in Split Diff mode (left side has no old/deleted lines at all)
+    const isPureAddedSplitFile = useMemo(() => {
+      if (!activeFile || effectiveDiffViewMode !== 'split' || activeFile.status !== 'added') {
+        return false;
+      }
+      return (
+        splitHunks.length > 0 &&
+        splitHunks.some((rows) => rows.length > 0) &&
+        splitHunks.every((rows) => rows.every((r) => r.left === null))
+      );
+    }, [activeFile, effectiveDiffViewMode, splitHunks]);
 
     // Total diff line count for chunked large-file rendering
     const totalFileLines = useMemo(() => {
@@ -677,6 +759,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     const focusedIndex = useMemo(() => {
       if (!focusedFindingId || fileFindings.length === 0) return -1;
       return fileFindings.findIndex((f) => f.id === focusedFindingId);
+    }, [fileFindings, focusedFindingId]);
+
+    const activeExpandedFindingId = useMemo<string | null>(() => {
+      if (fileFindings.length === 0) return null;
+      if (focusedFindingId && fileFindings.some((f) => f.id === focusedFindingId)) {
+        return focusedFindingId;
+      }
+      return fileFindings.find((f) => f.decision === 'pending')?.id ?? null;
     }, [fileFindings, focusedFindingId]);
 
     // Map findings to their exact diff line key (`R:<line>` or `L:<line>`), collecting unmatched ones at top
@@ -938,8 +1028,25 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     const externalCallerCount = externalCallers.length;
     const brokenExternalCallerCount = externalCallers.filter((c) => c.compilerBroken).length;
     const isAiReviewingThisUnit = aiReviewingUnitId === unit.id;
-    const stickyStyle: React.CSSProperties =
-      viewportWidth > 0 ? { width: `${viewportWidth}px` } : { width: '100%' };
+    const stickyStyle = STICKY_VIEWPORT_STYLE;
+    const isVeryNarrowDiffPane = viewportWidth > 0 && viewportWidth < 430;
+    const isUltraCompactToolbar = viewportWidth > 0 && viewportWidth < 520;
+    const isNarrowDiffPane = viewportWidth > 0 && viewportWidth < 600;
+    const isCompactMovedBanner = viewportWidth > 0 && viewportWidth < 640;
+    const isCompactDiffToolbar = viewportWidth > 0 && viewportWidth < 760;
+    const displayFilePath = (() => {
+      if (!activeFile) return '';
+      const raw = activeFile.path;
+      if (viewportWidth <= 0 || viewportWidth >= 900 || raw.length <= 42) return raw;
+      const parts = raw.replace(/\\/g, '/').split('/').filter(Boolean);
+      const base = parts[parts.length - 1] ?? raw;
+      if (viewportWidth < 740 || parts.length <= 2) return base;
+      const parent = parts[parts.length - 2];
+      return parts.length > 2 ? `…/${parent}/${base}` : raw;
+    })();
+    const showHeaderClusterPill =
+      viewportWidth > 0 && viewportWidth >= (externalCallerCount > 0 ? 840 : 720);
+    const isCompactBlastBadge = viewportWidth > 0 && viewportWidth < 740;
     const isLargeFile = totalFileLines > LARGE_FILE_THRESHOLD;
     const effectiveLineCap = focusMode ? Number.MAX_SAFE_INTEGER : visibleLineCap;
 
@@ -1134,6 +1241,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   key={finding.id}
                   finding={finding}
                   focused={isFocused}
+                  compactPending={
+                    focusExpandMode && !allExpanded && finding.id !== activeExpandedFindingId
+                  }
                   isAnchored={true}
                   manualExpanded={Boolean(expandedResolvedIds[finding.id])}
                   onToggleExpand={handleToggleResolvedExpanded}
@@ -1191,104 +1301,145 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     let cumulativeLinesRendered = 0;
     let rawLinesConsumed = 0;
     let hasTruncatedLines = false;
+    let renderedSplitAddedNotice = false;
+
+    const showZeroFindingBanner = Boolean(onOpenExport && totalRunFindingsCount === 0);
+    const showAllReviewedBanner = Boolean(
+      onOpenExport &&
+        !showZeroFindingBanner &&
+        allUnitsReviewed === true &&
+        (totalRunFindingsCount ?? 0) > 0
+    );
+    const showCompletionBanner = showZeroFindingBanner || showAllReviewedBanner;
 
     return (
       <main
         data-tour="diff-workspace"
         className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]"
       >
-        {/* Unit Header + Dedicated Triplet File Tabs Sub-row (never crushes tabs at 1280/1440px) */}
-        <div className="shrink-0 bg-[var(--bg-elevated)] px-3.5 py-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        {/* Unit Header + Dedicated Multi-File Tabs Sub-row (never crushes title or tabs at 1100/1280/1440px) */}
+        <div
+          className={`shrink-0 bg-[var(--bg-elevated)] py-1.5 ${
+            isNarrowDiffPane ? 'px-2.5' : 'px-3.5'
+          }`}
+        >
+          <div
+            className={`flex items-center justify-between ${
+              isNarrowDiffPane ? 'gap-1.5' : 'gap-2'
+            }`}
+          >
+            <div
+              className={`flex min-w-0 flex-1 items-center ${
+                isNarrowDiffPane ? 'gap-1' : 'gap-1.5'
+              }`}
+            >
               <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
               <h2
-                className="min-w-0 truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]"
+                className={`${
+                  isNarrowDiffPane ? 'min-w-[100px]' : 'min-w-[100px] sm:min-w-[120px]'
+                } truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]`}
                 title={unit.name}
               >
                 {unit.name}
               </h2>
-              <span className="hidden shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] xl:inline-flex">
-                <FolderGit2 className="h-2.5 w-2.5 text-violet-700 dark:text-violet-300" />
-                {unit.featureCluster}
-              </span>
+              {showHeaderClusterPill && (
+                <span
+                  className="inline-flex max-w-[130px] shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]"
+                  title={unit.featureCluster}
+                >
+                  <FolderGit2 className="h-2.5 w-2.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                  <span className="truncate">{unit.featureCluster}</span>
+                </span>
+              )}
 
               {/* Risk Badge with Popover for riskReasons */}
-              <div className="relative shrink-0" ref={riskPopoverRef}>
-                <button
-                  type="button"
-                  aria-expanded={riskPopoverOpen}
-                  aria-haspopup="dialog"
-                  onClick={() => setRiskPopoverOpen((v) => !v)}
-                  onMouseEnter={() => {
-                    if (unit.riskReasons.length > 0) setRiskPopoverOpen(true);
-                  }}
-                  onMouseLeave={() => setRiskPopoverOpen(false)}
-                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
-                  title={
-                    unit.riskReasons.length > 0
-                      ? unit.riskReasons.join(' • ')
-                      : `Điểm rủi ro: ${unit.riskScore}/100`
-                  }
-                >
-                  {risk.label} · {unit.riskScore}
-                </button>
-
-                {riskPopoverOpen && unit.riskReasons.length > 0 && (
-                  <div
-                    data-prism-popover="true"
-                    onMouseEnter={() => setRiskPopoverOpen(true)}
+              {!isVeryNarrowDiffPane && (
+                <div className="relative shrink-0" ref={riskPopoverRef}>
+                  <button
+                    type="button"
+                    aria-expanded={riskPopoverOpen}
+                    aria-haspopup="dialog"
+                    onClick={() => setRiskPopoverOpen((v) => !v)}
+                    onMouseEnter={() => {
+                      if (unit.riskReasons.length > 0) setRiskPopoverOpen(true);
+                    }}
                     onMouseLeave={() => setRiskPopoverOpen(false)}
-                    className="prism-modal animate-fade-slide-up absolute left-0 top-7 z-40 w-72 rounded-xl p-2.5 text-left"
+                    className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
+                    title={
+                      unit.riskReasons.length > 0
+                        ? `${risk.label} · ${unit.riskScore}/100 — ${unit.riskReasons.join(' • ')}`
+                        : `${risk.label} · Điểm rủi ro: ${unit.riskScore}/100`
+                    }
                   >
-                    <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      Lý do đánh giá rủi ro ({unit.riskReasons.length})
+                    {isNarrowDiffPane ? unit.riskScore : `${risk.label} · ${unit.riskScore}`}
+                  </button>
+
+                  {riskPopoverOpen && unit.riskReasons.length > 0 && (
+                    <div
+                      data-prism-popover="true"
+                      onMouseEnter={() => setRiskPopoverOpen(true)}
+                      onMouseLeave={() => setRiskPopoverOpen(false)}
+                      className="prism-modal animate-fade-slide-up absolute left-0 top-7 z-40 w-72 rounded-xl p-2.5 text-left"
+                    >
+                      <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        Lý do đánh giá rủi ro ({unit.riskReasons.length})
+                      </div>
+                      <ul className="flex flex-col gap-1">
+                        {unit.riskReasons.map((reason, idx) => (
+                          <li
+                            key={`${reason}-${idx}`}
+                            className="flex items-start gap-1.5 text-[11px] leading-snug text-[var(--text-secondary)]"
+                          >
+                            <span
+                              className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${risk.dotClass}`}
+                            />
+                            <span>{reason}</span>
+                          </li>
+                        ))}
+                      </ul>
                     </div>
-                    <ul className="flex flex-col gap-1">
-                      {unit.riskReasons.map((reason, idx) => (
-                        <li
-                          key={`${reason}-${idx}`}
-                          className="flex items-start gap-1.5 text-[11px] leading-snug text-[var(--text-secondary)]"
-                        >
-                          <span
-                            className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${risk.dotClass}`}
-                          />
-                          <span>{reason}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
 
               {/* Clickable External Blast Radius Warning Badge */}
               {externalCallerCount > 0 && (
                 <button
                   type="button"
                   onClick={onOpenBlastRadius}
-                  className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                  className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                    isCompactBlastBadge ? 'gap-0.5' : 'gap-1'
+                  } ${
                     brokenExternalCallerCount > 0
                       ? 'bg-rose-500/20 text-rose-700 hover:bg-rose-500/28 dark:text-rose-200'
                       : 'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:text-rose-300'
                   }`}
                   title={
                     brokenExternalCallerCount > 0
-                      ? `Compiler xác nhận ${brokenExternalCallerCount} caller ngoài PR vỡ build! Bấm để mở tab Ảnh hưởng.`
-                      : 'Bấm để mở tab Ảnh hưởng (Blast Radius) xem các caller ngoài PR'
+                      ? `Compiler xác nhận ${brokenExternalCallerCount} caller ngoài PR vỡ build (${externalCallerCount} caller ngoài PR)! Bấm để mở tab Ảnh hưởng.`
+                      : `${externalCallerCount} caller ngoài PR — Bấm để mở tab Ảnh hưởng (Blast Radius)`
                   }
                 >
-                  <AlertTriangle className="h-3 w-3" />
-                  <span className="whitespace-nowrap">
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span className="whitespace-nowrap tabular-nums">
                     {brokenExternalCallerCount > 0
-                      ? `${brokenExternalCallerCount} vỡ build · ${externalCallerCount} ngoài PR`
-                      : `${externalCallerCount} ngoài PR`}
+                      ? isCompactBlastBadge
+                        ? `${brokenExternalCallerCount} vỡ`
+                        : `${brokenExternalCallerCount} vỡ build · ${externalCallerCount} ngoài PR`
+                      : isCompactBlastBadge
+                        ? `${externalCallerCount} ngoài`
+                        : `${externalCallerCount} ngoài PR`}
                   </span>
                 </button>
               )}
             </div>
 
             {/* Mouse-First Unit Flow: Prev/Next Unit + On-Demand Soi AI + Split Reviewed & Next */}
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div
+              className={`flex shrink-0 items-center ${
+                isNarrowDiffPane ? 'gap-1' : 'gap-1.5'
+              }`}
+            >
               {/* Subtle Prev/Next Unit Buttons */}
               <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface)] p-0.5">
                 <button
@@ -1297,7 +1448,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   onClick={() => onStepUnit(-1)}
                   aria-label="Nhóm trước"
                   title="Nhóm trước (Phím k)"
-                  className="rounded-md px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                  className={`rounded-md py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 ${
+                    isNarrowDiffPane ? 'px-1' : 'px-1.5'
+                  }`}
                 >
                   <ChevronUp className="h-3.5 w-3.5" />
                 </button>
@@ -1307,7 +1460,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   onClick={() => onStepUnit(1)}
                   aria-label="Nhóm tiếp theo"
                   title="Nhóm tiếp theo (Phím j)"
-                  className="rounded-md px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                  className={`rounded-md py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 ${
+                    isNarrowDiffPane ? 'px-1' : 'px-1.5'
+                  }`}
                 >
                   <ChevronDown className="h-3.5 w-3.5" />
                 </button>
@@ -1322,7 +1477,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   aria-haspopup="dialog"
                   onClick={handleAiDeepDiveClick}
                   title="Chạy AI soi sâu logic nghiệp vụ, race condition & bảo mật riêng cho nhóm này"
-                  className="inline-flex items-center gap-1 rounded-lg bg-violet-500/14 px-2.5 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 disabled:opacity-55 dark:text-violet-300"
+                  className={`inline-flex items-center gap-1 rounded-lg bg-violet-500/14 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 disabled:opacity-55 dark:text-violet-300 ${
+                    isNarrowDiffPane ? 'px-2' : 'px-2.5'
+                  }`}
                 >
                   {isAiReviewingThisUnit ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
@@ -1330,7 +1487,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     <Sparkles className="h-3 w-3" />
                   )}
                   <span className="whitespace-nowrap">
-                    {isAiReviewingThisUnit ? 'Đang soi...' : 'Soi AI'}
+                    {isAiReviewingThisUnit ? (isNarrowDiffPane ? '...' : 'Đang soi...') : isNarrowDiffPane ? 'AI' : 'Soi AI'}
                   </span>
                 </button>
 
@@ -1513,16 +1670,20 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       type="button"
                       onClick={() => onToggleUnitReviewed(unit.id)}
                       title="Bỏ đánh dấu Đã xem (Phím v)"
-                      className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 dark:text-emerald-300"
+                      className={`inline-flex items-center gap-1 rounded-md bg-emerald-500/15 py-0.5 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 dark:text-emerald-300 ${
+                        isNarrowDiffPane ? 'px-1.5' : 'px-2'
+                      }`}
                     >
                       <CheckCircle2 className="h-3 w-3" />
-                      <span>Đã xem</span>
+                      <span className="whitespace-nowrap">Đã xem</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => onMarkReviewedAndNext(unit.id)}
                       title="Chuyển tới nhóm chưa xem tiếp theo"
-                      className="rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-500/22 dark:text-emerald-300"
+                      className={`rounded-md bg-emerald-500/12 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-500/22 dark:text-emerald-300 ${
+                        isNarrowDiffPane ? 'px-1' : 'px-1.5'
+                      }`}
                     >
                       <ArrowRight className="h-3 w-3" />
                     </button>
@@ -1533,17 +1694,23 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       type="button"
                       onClick={() => onMarkReviewedAndNext(unit.id)}
                       title="Đánh dấu Đã xem và chuyển tới nhóm chưa xem tiếp theo"
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                      className={`inline-flex items-center gap-1 rounded-md py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] ${
+                        isNarrowDiffPane ? 'px-1.5' : 'px-2'
+                      }`}
                     >
                       <CheckCircle2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                      <span className="whitespace-nowrap">Đã xem &amp; Tiếp</span>
+                      <span className="whitespace-nowrap">
+                        {isNarrowDiffPane ? 'Tiếp' : 'Đã xem & Tiếp'}
+                      </span>
                       <ArrowRight className="h-3 w-3 text-[var(--text-muted)]" />
                     </button>
                     <button
                       type="button"
                       onClick={() => onToggleUnitReviewed(unit.id)}
                       title="Chỉ đánh dấu Đã xem (Phím v)"
-                      className="rounded-md px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-emerald-600 dark:hover:text-emerald-400"
+                      className={`rounded-md py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-emerald-600 dark:hover:text-emerald-400 ${
+                        isNarrowDiffPane ? 'px-1' : 'px-1.5'
+                      }`}
                     >
                       <Check className="h-3 w-3" />
                     </button>
@@ -1553,8 +1720,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             </div>
           </div>
 
-          {/* Dedicated Triplet File Tabs Sub-row — always visible & clickable at 1280×800 / 1440×900 */}
-          {unit.files.length > 0 && (
+          {/* Dedicated Multi-File Tabs Sub-row — collapsed for single-file units to reclaim vertical code space */}
+          {unit.files.length > 1 && (
             <div
               role="tablist"
               aria-label={`Các file trong nhóm ${unit.name}`}
@@ -1614,7 +1781,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         </div>
 
         {/* File Path + Diff Toolbar Sub-bar — Strictly 1 Single Row */}
-        <div className="flex h-9 shrink-0 flex-nowrap items-center justify-between gap-2 bg-[var(--bg-code)] px-3.5">
+        <div className="flex h-9 shrink-0 flex-nowrap items-center justify-between gap-2 bg-[var(--bg-code)] px-2.5 sm:px-3.5">
           {/* Left: Status + Path + Copy */}
           <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
             <span
@@ -1631,7 +1798,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               {activeFile.status}
             </span>
             <span className="min-w-0 truncate" title={activeFile.path}>
-              {activeFile.path}
+              {displayFilePath}
             </span>
             <button
               type="button"
@@ -1654,7 +1821,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               <div className="inline-flex h-6 items-center gap-0.5 rounded-md bg-[var(--bg-surface)] px-0.5 text-[10.5px]">
                 <span className="whitespace-nowrap px-1.5 font-mono font-medium text-[var(--text-secondary)] tabular-nums">
                   {focusedIndex >= 0 ? focusedIndex + 1 : 1}/{fileFindings.length}
-                  {filePendingCount > 0 ? ` (${filePendingCount} chờ)` : ''}
+                  {!isNarrowDiffPane && filePendingCount > 0 ? ` (${filePendingCount} chờ)` : ''}
                 </span>
                 <button
                   type="button"
@@ -1677,18 +1844,39 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               </div>
             )}
 
-            {/* Contextual Bulk File Accept */}
+            {/* Contextual Bulk File Accept & Dismiss */}
             {filePendingCount >= 2 && (
-              <button
-                type="button"
-                disabled={batchBusy}
-                onClick={() => onAcceptFilePending(activeFile.path)}
-                className="inline-flex h-6 items-center gap-1 rounded-md bg-emerald-500/14 px-2 text-[10.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
-                title={`Chốt nhanh toàn bộ ${filePendingCount} lỗi chờ xử lý trong file này`}
-              >
-                <CheckCheck className="h-3 w-3" />
-                <span className="whitespace-nowrap">Chốt file ({filePendingCount})</span>
-              </button>
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={() => onAcceptFilePending(activeFile.path)}
+                  className="inline-flex h-6 items-center gap-1 rounded-md bg-emerald-500/14 px-2 text-[10.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
+                  title={`Chốt nhanh toàn bộ ${filePendingCount} lỗi chờ xử lý trong file này`}
+                >
+                  <CheckCheck className="h-3 w-3" />
+                  <span className="whitespace-nowrap">
+                    {isUltraCompactToolbar
+                      ? `(${filePendingCount})`
+                      : isCompactDiffToolbar
+                        ? `Chốt (${filePendingCount})`
+                        : `Chốt file (${filePendingCount})`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={() => onDismissFilePending(activeFile.path)}
+                  aria-label={`Bỏ qua toàn bộ ${filePendingCount} lỗi chờ xử lý trong file này`}
+                  className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 text-[10.5px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-rose-500/14 hover:text-rose-700 disabled:opacity-50 dark:hover:text-rose-300"
+                  title={`Bỏ qua toàn bộ ${filePendingCount} lỗi chờ xử lý trong file này (có thể Hoàn tác)`}
+                >
+                  <XCircle className="h-3 w-3" />
+                  {!isCompactDiffToolbar && !isUltraCompactToolbar && (
+                    <span className="whitespace-nowrap">Bỏ qua</span>
+                  )}
+                </button>
+              </div>
             )}
 
             {/* Icon-Only Unified | Split Segmented Toggle */}
@@ -1712,10 +1900,16 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 onClick={() => onChangeDiffViewMode('split')}
                 aria-label="Xem Diff song song (Split)"
                 aria-pressed={diffViewMode === 'split'}
-                title="Xem Diff song song (Split)"
-                className={`flex h-5 w-6 items-center justify-center rounded transition-colors ${
+                title={
+                  diffViewMode === 'split' && isTooNarrowForSplit
+                    ? 'Khung code đang hẹp (< 680px) — tự tạm gộp Unified để dễ đọc; phóng rộng cửa sổ sẽ tự trả lại Split'
+                    : 'Xem Diff song song (Split)'
+                }
+                className={`relative flex h-5 w-6 items-center justify-center rounded transition-colors ${
                   diffViewMode === 'split'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                    ? isTooNarrowForSplit
+                      ? 'bg-amber-500/18 text-amber-700 dark:text-amber-300'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
                 }`}
               >
@@ -1802,6 +1996,34 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 )}
               </button>
             )}
+            {fileFindings.length >= 2 && (
+              <button
+                type="button"
+                onClick={handleToggleFocusExpandMode}
+                aria-label={
+                  focusExpandMode
+                    ? 'Tập trung 1 thẻ — chỉ bung lỗi đang chọn để rộng vùng đọc code'
+                    : 'Mở rộng tất cả thẻ lỗi'
+                }
+                aria-pressed={focusExpandMode}
+                title={
+                  focusExpandMode
+                    ? 'Tập trung 1 thẻ — chỉ bung lỗi đang chọn để rộng vùng đọc code'
+                    : 'Mở rộng tất cả thẻ lỗi'
+                }
+                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                  focusExpandMode
+                    ? 'bg-violet-500/16 text-violet-700 hover:bg-violet-500/24 dark:text-violet-300'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {focusExpandMode ? (
+                  <FoldVertical className="h-3 w-3" />
+                ) : (
+                  <UnfoldVertical className="h-3 w-3" />
+                )}
+              </button>
+            )}
 
             {/* Open in Editor (Backend-wired 1-Click Button or Legacy Switcher Fallback) */}
             {onOpenInEditor ? (
@@ -1821,10 +2043,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     ? 'File đã bị xóa trong PR — không thể mở trên đĩa'
                     : 'Mở file này trong Editor (phím O)'
                 }
-                className="inline-flex h-6 items-center gap-1 rounded-md bg-sky-500/14 px-2 text-[10.5px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/22 disabled:cursor-not-allowed disabled:opacity-45 dark:text-sky-300"
+                className={`inline-flex h-6 items-center justify-center gap-1 rounded-md bg-sky-500/14 text-[10.5px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/22 disabled:cursor-not-allowed disabled:opacity-45 dark:text-sky-300 ${
+                  isCompactDiffToolbar ? 'w-6 px-0' : 'px-2'
+                }`}
               >
                 <ExternalLink className="h-3 w-3 shrink-0" />
-                <span className="whitespace-nowrap">Mở {editorLabel || 'Editor'}</span>
+                {!isCompactDiffToolbar && (
+                  <span className="whitespace-nowrap">Mở {editorLabel || 'Editor'}</span>
+                )}
               </button>
             ) : (
               <div className="relative inline-flex h-6 items-center gap-0.5 rounded-md bg-[var(--bg-surface)] p-0.5" ref={editorMenuRef}>
@@ -1937,6 +2163,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         key={finding.id}
                         finding={finding}
                         focused={finding.id === focusedFindingId}
+                        compactPending={
+                          focusExpandMode && finding.id !== activeExpandedFindingId
+                        }
                         isAnchored={false}
                         manualExpanded={Boolean(expandedResolvedIds[finding.id])}
                         onToggleExpand={handleToggleResolvedExpanded}
@@ -1997,100 +2226,161 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
           ) : (
             <div
               className={`${
-                diffViewMode === 'unified' && !wrapLines ? 'w-max min-w-full' : 'min-w-full'
-              } pb-14 font-mono text-[12px] leading-[1.6]`}
+                effectiveDiffViewMode === 'unified' && !wrapLines ? 'w-max min-w-full' : 'min-w-full'
+              } ${showCompletionBanner ? 'pb-4' : 'pb-14'} font-mono text-[12px] leading-[1.6]`}
             >
               {/* Compact Semantic Diff Banner for Moved Code Blocks */}
-              {movedBlocks.length > 0 && (
-                <div
-                  style={stickyStyle}
-                  className="sticky left-0 z-10 px-3 pb-1 pt-2 font-sans"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-indigo-500/[0.09] px-3 py-1.5 text-[11px] text-indigo-800 dark:bg-cyan-500/[0.10] dark:text-cyan-200">
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                      <span className="inline-flex shrink-0 items-center gap-1 font-semibold">
-                        <span aria-hidden="true">⇄</span>
-                        <span>
-                          Phát hiện {movedBlocks.length} khối code chỉ di chuyển vị trí (không đổi logic):
-                        </span>
-                      </span>
-                      {movedBlocks.map((block, bIdx) => {
-                        const oldKey = makeMovedBlockToggleKey(activeFile.path, bIdx, 'old');
-                        const newKey = makeMovedBlockToggleKey(activeFile.path, bIdx, 'new');
-                        const isBlockShown =
-                          !semanticDiffEnabled ||
-                          Boolean(expandedMovedBlocks[newKey] && expandedMovedBlocks[oldKey]);
-                        return (
-                          <button
-                            key={`${block.symbolName}-${block.oldStartLine}-${block.newStartLine}-${bIdx}`}
-                            type="button"
-                            onClick={() => {
-                              const nextVal = !isBlockShown;
-                              if (!nextVal && !semanticDiffEnabled) {
-                                // Keep all OTHER moved blocks & format-only hunks expanded when re-enabling Semantic Diff for this one block (S1-C3-19)
-                                const nextBlocks: Record<string, boolean> = { ...expandedMovedBlocks };
-                                movedBlocks.forEach((_, idx) => {
-                                  const oKey = makeMovedBlockToggleKey(activeFile.path, idx, 'old');
-                                  const nKey = makeMovedBlockToggleKey(activeFile.path, idx, 'new');
-                                  nextBlocks[oKey] = idx !== bIdx;
-                                  nextBlocks[nKey] = idx !== bIdx;
-                                });
-                                setExpandedMovedBlocks(nextBlocks);
-                                if (formatOnlyHunkSet.size > 0) {
-                                  const nextFormat: Record<string, boolean> = { ...expandedFormatHunks };
-                                  formatOnlyHunkSet.forEach((fhIdx) => {
-                                    nextFormat[`${activeFile.path}:${fhIdx}`] = true;
-                                  });
-                                  setExpandedFormatHunks(nextFormat);
-                                }
-                                handleToggleSemanticDiff();
-                              } else {
-                                setExpandedMovedBlocks((prev) => ({
-                                  ...prev,
-                                  [oldKey]: nextVal,
-                                  [newKey]: nextVal
-                                }));
-                              }
-                            }}
-                            title={`Bấm để ${isBlockShown ? 'thu gọn' : 'xem chi tiết'} ${block.symbolName} (dòng ${block.oldStartLine}→${block.newStartLine}, giống ${Math.round(block.similarity * 100)}%)`}
-                            className="inline-flex items-center gap-1 rounded-md bg-indigo-500/12 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 transition-colors hover:bg-indigo-500/20 dark:bg-cyan-500/14 dark:text-cyan-200 dark:hover:bg-cyan-500/24"
-                          >
-                            <span className="font-semibold">{block.symbolName}</span>
-                            <span className="tabular-nums opacity-85">
-                              (dòng {block.oldStartLine}→{block.newStartLine}, {block.lineCount} dòng)
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next: Record<string, boolean> = { ...expandedMovedBlocks };
-                        if (allMovedBlocksVisible) {
-                          movedBlocks.forEach((_, idx) => {
-                            next[makeMovedBlockToggleKey(activeFile.path, idx, 'old')] = false;
-                            next[makeMovedBlockToggleKey(activeFile.path, idx, 'new')] = false;
-                          });
-                          setExpandedMovedBlocks(next);
-                          if (!semanticDiffEnabled) {
-                            handleToggleSemanticDiff();
-                          }
-                        } else {
-                          movedBlocks.forEach((_, idx) => {
-                            next[makeMovedBlockToggleKey(activeFile.path, idx, 'old')] = true;
-                            next[makeMovedBlockToggleKey(activeFile.path, idx, 'new')] = true;
-                          });
-                          setExpandedMovedBlocks(next);
-                        }
-                      }}
-                      className="shrink-0 rounded-md bg-indigo-500/16 px-2 py-0.5 text-[10.5px] font-semibold text-indigo-700 transition-colors hover:bg-indigo-500/24 dark:bg-cyan-500/18 dark:text-cyan-200 dark:hover:bg-cyan-500/28"
+              {movedBlocks.length > 0 && (() => {
+                const toggleSingleMovedBlock = (bIdx: number, isBlockShown: boolean) => {
+                  const oldKey = makeMovedBlockToggleKey(activeFile.path, bIdx, 'old');
+                  const newKey = makeMovedBlockToggleKey(activeFile.path, bIdx, 'new');
+                  const nextVal = !isBlockShown;
+                  if (!nextVal && !semanticDiffEnabled) {
+                    // Keep all OTHER moved blocks & format-only hunks expanded when re-enabling Semantic Diff for this one block (S1-C3-19)
+                    const nextBlocks: Record<string, boolean> = { ...expandedMovedBlocks };
+                    movedBlocks.forEach((_, idx) => {
+                      const oKey = makeMovedBlockToggleKey(activeFile.path, idx, 'old');
+                      const nKey = makeMovedBlockToggleKey(activeFile.path, idx, 'new');
+                      nextBlocks[oKey] = idx !== bIdx;
+                      nextBlocks[nKey] = idx !== bIdx;
+                    });
+                    setExpandedMovedBlocks(nextBlocks);
+                    if (formatOnlyHunkSet.size > 0) {
+                      const nextFormat: Record<string, boolean> = { ...expandedFormatHunks };
+                      formatOnlyHunkSet.forEach((fhIdx) => {
+                        nextFormat[`${activeFile.path}:${fhIdx}`] = true;
+                      });
+                      setExpandedFormatHunks(nextFormat);
+                    }
+                    handleToggleSemanticDiff();
+                  } else {
+                    setExpandedMovedBlocks((prev) => ({
+                      ...prev,
+                      [oldKey]: nextVal,
+                      [newKey]: nextVal
+                    }));
+                  }
+                };
+
+                const toggleAllMovedBlocks = () => {
+                  const next: Record<string, boolean> = { ...expandedMovedBlocks };
+                  if (allMovedBlocksVisible) {
+                    movedBlocks.forEach((_, idx) => {
+                      next[makeMovedBlockToggleKey(activeFile.path, idx, 'old')] = false;
+                      next[makeMovedBlockToggleKey(activeFile.path, idx, 'new')] = false;
+                    });
+                    setExpandedMovedBlocks(next);
+                    if (!semanticDiffEnabled) {
+                      handleToggleSemanticDiff();
+                    }
+                  } else {
+                    movedBlocks.forEach((_, idx) => {
+                      next[makeMovedBlockToggleKey(activeFile.path, idx, 'old')] = true;
+                      next[makeMovedBlockToggleKey(activeFile.path, idx, 'new')] = true;
+                    });
+                    setExpandedMovedBlocks(next);
+                  }
+                };
+
+                const visibleMovedBlocks = isCompactMovedBanner
+                  ? movedBlocks.slice(0, 1)
+                  : movedBlocks;
+                const extraCompactBlocks = isCompactMovedBanner
+                  ? movedBlocks.slice(1)
+                  : [];
+
+                return (
+                  <div
+                    style={stickyStyle}
+                    className="sticky left-0 z-10 px-3 pb-1 pt-2 font-sans"
+                  >
+                    <div
+                      className={`flex items-center justify-between gap-2 rounded-lg bg-indigo-500/[0.09] text-[11px] text-indigo-800 dark:bg-cyan-500/[0.10] dark:text-cyan-200 ${
+                        isCompactMovedBanner ? 'flex-nowrap px-2.5 py-1' : 'flex-wrap px-3 py-1.5'
+                      }`}
                     >
-                      {allMovedBlocksVisible ? 'Ẩn' : 'Hiện'}
-                    </button>
+                      <div
+                        className={`flex min-w-0 items-center gap-1.5 ${
+                          isCompactMovedBanner ? 'flex-1 flex-nowrap overflow-hidden' : 'flex-wrap'
+                        }`}
+                      >
+                        <span
+                          title={`Phát hiện ${movedBlocks.length} khối code chỉ di chuyển vị trí (không đổi logic)`}
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-semibold"
+                        >
+                          <span aria-hidden="true">⇄</span>
+                          <span>
+                            {isCompactMovedBanner
+                              ? `${movedBlocks.length} khối di chuyển`
+                              : `Phát hiện ${movedBlocks.length} khối code chỉ di chuyển vị trí (không đổi logic):`}
+                          </span>
+                        </span>
+                        {visibleMovedBlocks.map((block, bIdx) => {
+                          const oldKey = makeMovedBlockToggleKey(activeFile.path, bIdx, 'old');
+                          const newKey = makeMovedBlockToggleKey(activeFile.path, bIdx, 'new');
+                          const isBlockShown =
+                            !semanticDiffEnabled ||
+                            Boolean(expandedMovedBlocks[newKey] && expandedMovedBlocks[oldKey]);
+                          const blockDetailTitle = `Bấm để ${isBlockShown ? 'thu gọn' : 'xem chi tiết'} ${block.symbolName} (dòng ${block.oldStartLine}→${block.newStartLine}, ${block.lineCount} dòng, giống ${Math.round(block.similarity * 100)}%)`;
+
+                          return (
+                            <button
+                              key={`${block.symbolName}-${block.oldStartLine}-${block.newStartLine}-${bIdx}`}
+                              type="button"
+                              onClick={() => toggleSingleMovedBlock(bIdx, isBlockShown)}
+                              title={blockDetailTitle}
+                              className={`inline-flex items-center gap-1 rounded-md bg-indigo-500/12 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 transition-colors hover:bg-indigo-500/20 dark:bg-cyan-500/14 dark:text-cyan-200 dark:hover:bg-cyan-500/24 ${
+                                isCompactMovedBanner ? 'min-w-0 max-w-full overflow-hidden' : ''
+                              }`}
+                            >
+                              {isCompactMovedBanner ? (
+                                <span className="min-w-0 truncate">
+                                  <span className="font-semibold">{block.symbolName}</span>{' '}
+                                  <span className="tabular-nums opacity-85">
+                                    ({block.oldStartLine}→{block.newStartLine}, {block.lineCount}d)
+                                  </span>
+                                </span>
+                              ) : (
+                                <>
+                                  <span className="font-semibold">{block.symbolName}</span>
+                                  <span className="tabular-nums opacity-85">
+                                    (dòng {block.oldStartLine}→{block.newStartLine}, {block.lineCount} dòng)
+                                  </span>
+                                </>
+                              )}
+                            </button>
+                          );
+                        })}
+                        {extraCompactBlocks.length > 0 && (
+                          <span
+                            title={extraCompactBlocks
+                              .map(
+                                (b) =>
+                                  `${b.symbolName} (dòng ${b.oldStartLine}→${b.newStartLine}, ${b.lineCount} dòng, giống ${Math.round(b.similarity * 100)}%)`
+                              )
+                              .join('\n')}
+                            className="shrink-0 rounded-md bg-indigo-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-indigo-700 dark:bg-cyan-500/14 dark:text-cyan-200"
+                          >
+                            +{extraCompactBlocks.length}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={toggleAllMovedBlocks}
+                        title={
+                          allMovedBlocksVisible
+                            ? 'Thu gọn tất cả khối code chỉ di chuyển'
+                            : 'Hiện tất cả khối code chỉ di chuyển'
+                        }
+                        className="shrink-0 rounded-md bg-indigo-500/16 px-2 py-0.5 text-[10.5px] font-semibold text-indigo-700 transition-colors hover:bg-indigo-500/24 dark:bg-cyan-500/18 dark:text-cyan-200 dark:hover:bg-cyan-500/28"
+                      >
+                        {allMovedBlocksVisible ? 'Ẩn' : 'Hiện'}
+                      </button>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Banner if Focus Mode hid clean hunks */}
               {focusMode && hiddenCleanHunkIndices.size > 0 && (
@@ -2206,7 +2496,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   ? Math.max(0, effectiveLineCap - cumulativeLinesRendered)
                   : Number.MAX_SAFE_INTEGER;
 
-                if (diffViewMode === 'split') {
+                if (effectiveDiffViewMode === 'split') {
                   const allRows = splitHunks[hIdx] ?? [];
                   const isHunkTruncated = allRows.length > remainingBudget;
                   const rows = isHunkTruncated
@@ -2449,6 +2739,15 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     );
                   };
 
+                  const hasVisibleSplitRow = splitSegments.some(
+                    (seg) => seg.kind === 'row' || seg.kind === 'moved-expanded'
+                  );
+                  const showAddedEmptySideNotice =
+                    isPureAddedSplitFile && !renderedSplitAddedNotice && hasVisibleSplitRow;
+                  if (showAddedEmptySideNotice) {
+                    renderedSplitAddedNotice = true;
+                  }
+
                   return (
                     <div
                       key={`${hunk.header}-${hIdx}`}
@@ -2477,7 +2776,35 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         )}
                       </div>
 
-                      {splitSegments.map((seg) => {
+                      <div className={showAddedEmptySideNotice ? 'relative' : undefined}>
+                        {showAddedEmptySideNotice && (
+                          <div
+                            data-testid="split-added-empty-notice"
+                            className="pointer-events-none absolute inset-y-0 left-0 z-[5] w-[calc(50%-1.5px)] pl-11 select-none"
+                          >
+                            <div
+                              className={
+                                rows.length >= 4
+                                  ? 'sticky top-3 flex items-center justify-center px-3 py-4 font-sans'
+                                  : 'flex h-full items-center justify-center px-3 font-sans'
+                              }
+                            >
+                              <div
+                                className={`inline-flex max-w-full items-center gap-1.5 rounded-full bg-[var(--bg-surface)]/75 px-3 text-[11px] font-medium text-[var(--text-muted)] ${
+                                  rows.length >= 4 ? 'py-1' : 'py-0.5'
+                                }`}
+                              >
+                                <FilePlus2
+                                  className="h-3.5 w-3.5 shrink-0 opacity-75"
+                                  aria-hidden="true"
+                                />
+                                <span className="truncate">File mới — chưa có bản cũ</span>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {splitSegments.map((seg) => {
                         if (seg.kind === 'folded') {
                           const count = seg.endIdx - seg.startIdx + 1;
                           const rangeKey = `split:${activeFile.path}:${hIdx}:${seg.startIdx}-${seg.endIdx}`;
@@ -2603,7 +2930,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         }
 
                         return renderSplitRowByIdx(seg.idx);
-                      })}
+                        })}
+                      </div>
                     </div>
                   );
                 }
@@ -3020,6 +3348,84 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               )}
             </div>
           )}
+
+          {/* Review Completion & Clean Zero-Finding Momentum Banner */}
+          {showCompletionBanner && onOpenExport && (
+            <div style={stickyStyle} className="sticky left-0 z-10 px-4 pb-10 pt-3 font-sans">
+              {showZeroFindingBanner ? (
+                <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 rounded-xl bg-emerald-500/[0.08] px-4 py-3.5">
+                  <div className="flex min-w-0 items-start gap-3">
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                      <CheckCircle2 className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-xs font-semibold text-[var(--text-primary)]">
+                          PR sạch 100% — Không phát hiện lỗi AST, trùng lặp hay lệch chuẩn
+                        </p>
+                        {typeof healthScore === 'number' && (
+                          <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
+                            {Math.round(healthScore)}/100
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                        Sẵn sàng duyệt và đẩy nhận xét Approve lên GitHub.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenExport('github')}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-500/18 px-3 py-1.5 text-[11.5px] font-semibold text-emerald-800 transition-colors hover:bg-emerald-500/26 dark:text-emerald-200"
+                  >
+                    <span>Xuất duyệt (Approve) →</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 rounded-xl bg-violet-500/[0.09] px-4 py-3.5">
+                  <div className="flex min-w-0 items-start gap-3">
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                      <CheckCircle2 className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-xs font-semibold text-[var(--text-primary)]">
+                          Đã review xong toàn bộ nhóm trong PR
+                        </p>
+                        {typeof healthScore === 'number' && (
+                          <span className="rounded-md bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
+                            {Math.round(healthScore)}/100
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                        {acceptedFindingsCount ?? 0} nhận xét đã chốt sẵn sàng xuất.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onOpenExport('github')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500/18 px-3 py-1.5 text-[11.5px] font-semibold text-violet-800 transition-colors hover:bg-violet-500/26 dark:text-violet-200"
+                    >
+                      <GitPullRequest className="h-3.5 w-3.5" />
+                      <span>Đẩy lên GitHub PR</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenExport('prompt')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-2)]"
+                    >
+                      <Copy className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+                      <span>Copy Fix Prompt</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </main>
     );
@@ -3106,7 +3512,7 @@ const InlineCommentComposer: React.FC<{
             }
           }}
           placeholder="Viết nhận xét review cho dòng code này (hỗ trợ `code` và **in đậm**)... Nhấn ⌘↵ để lưu & chốt ngay."
-          className="mt-2 w-full rounded-lg bg-[var(--bg-surface-2)]/75 p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60"
+          className="mt-2 w-full rounded-lg bg-[var(--bg-surface-2)]/75 p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-[background-color,box-shadow] focus:bg-[var(--bg-surface)] focus:outline-none focus:shadow-[0_0_0_2px_rgba(139,92,246,0.22)] dark:focus:shadow-[0_0_0_2px_rgba(167,139,250,0.28)]"
         />
 
         <div className="mt-2 flex items-center justify-end gap-2">
@@ -3341,6 +3747,7 @@ SplitDiffLineRow.displayName = 'SplitDiffLineRow';
 interface InlineFindingCardProps {
   finding: Finding;
   focused: boolean;
+  compactPending?: boolean;
   isAnchored: boolean;
   manualExpanded: boolean;
   onToggleExpand: (findingId: string) => void;
@@ -3377,6 +3784,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
   ({
     finding,
     focused,
+    compactPending = false,
     isAnchored,
     manualExpanded,
     onToggleExpand,
@@ -3578,6 +3986,85 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             )}
             <span className="text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
               Mở rộng
+            </span>
+          </div>
+        </div>
+      );
+    }
+
+    // Focus-Expand Accordion Mode: collapse non-active pending cards into a sleek 34px 1-line triage bar
+    if (!isResolved && compactPending && !focused && !manualExpanded) {
+      return (
+        <div
+          id={`finding-card-${finding.id}`}
+          data-finding-id={finding.id}
+          onClick={() => onFocus(finding.id)}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onFocus(finding.id);
+            }
+          }}
+          className="diff-finding-card-compact flex h-[34px] cursor-pointer items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-3 text-xs transition-colors hover:bg-[var(--bg-surface-2)]"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span className={`h-2 w-2 shrink-0 rounded-full ${severityMeta.dotClass}`} />
+            <span
+              className={`shrink-0 rounded px-1.5 py-0 text-[9.5px] font-semibold ${severityMeta.badgeClass}`}
+            >
+              {severityMeta.label}
+            </span>
+            <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+              {finding.ruleId}
+            </span>
+            <span className="truncate font-medium text-[var(--text-primary)]">
+              {renderInlineMarkdown(
+                finding.source === 'human' && finding.editedMessage?.trim()
+                  ? finding.editedMessage.trim().split('\n')[0]
+                  : finding.title
+              )}
+            </span>
+            {finding.shadow && (
+              <span
+                className="shrink-0 rounded bg-amber-500/14 px-1.5 py-0 text-[9.5px] font-semibold text-amber-700 dark:text-amber-300"
+                title="Chế độ Shadow — không ảnh hưởng điểm PR hay mặc định đẩy GitHub"
+              >
+                Shadow
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={busy || batchBusy}
+              onClick={(e) => {
+                e.stopPropagation();
+                void onUpdate(finding.id, { decision: 'accepted' });
+              }}
+              aria-label="Chấp nhận nhanh"
+              title="Chấp nhận nhanh"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-emerald-500/14 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/24 disabled:opacity-45 dark:text-emerald-300"
+            >
+              ✓
+            </button>
+            <button
+              type="button"
+              disabled={busy || batchBusy}
+              onClick={(e) => {
+                e.stopPropagation();
+                void onUpdate(finding.id, { decision: 'dismissed' });
+              }}
+              aria-label="Bỏ qua nhanh"
+              title="Bỏ qua nhanh"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-[var(--bg-surface-2)] text-[11px] font-semibold text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+            >
+              ×
+            </button>
+            <span className="ml-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
+              Mở
             </span>
           </div>
         </div>
@@ -4134,31 +4621,41 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
         {/* Decluttered Action Bar: 3 Primary Buttons + `⋯` Secondary Dropdown */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <button
+            <motion.button
               type="button"
               disabled={busy}
+              whileTap={{ scale: 0.96 }}
               onClick={(e) => {
                 e.stopPropagation();
                 void runPatch({ decision: isAccepted ? 'pending' : 'accepted' });
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-all ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                 isAccepted
                   ? 'bg-emerald-500/22 text-emerald-700 dark:text-emerald-300'
                   : 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
               }`}
             >
-              <Check className="h-3.5 w-3.5" />
+              <motion.span
+                key={isAccepted ? 'accepted' : 'pending'}
+                initial={isAccepted ? { scale: 1.35 } : false}
+                animate={{ scale: 1 }}
+                transition={SPRING_BADGE}
+                className="inline-flex"
+              >
+                <Check className="h-3.5 w-3.5" />
+              </motion.span>
               <span>{isAccepted ? 'Đã chấp nhận' : 'Chấp nhận'}</span>
               {focused && (
                 <kbd className="rounded bg-black/10 px-1 font-mono text-[9px] opacity-80 dark:bg-white/10">
                   a
                 </kbd>
               )}
-            </button>
+            </motion.button>
 
-            <button
+            <motion.button
               type="button"
               disabled={busy}
+              whileTap={{ scale: 0.96 }}
               onClick={(e) => {
                 e.stopPropagation();
                 void runPatch({
@@ -4178,7 +4675,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   d
                 </kbd>
               )}
-            </button>
+            </motion.button>
 
             {/* 1-Click Apply Local Fix + Inline Undo */}
             {appliedPatch ? (
@@ -4230,19 +4727,34 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             ) : null}
 
             {finding.decision === 'pending' && sameRulePendingCount >= 2 && (
-              <button
-                type="button"
-                disabled={batchBusy}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onBatchUpdateRule(finding.ruleId, 'accepted');
-                }}
-                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
-                title={`Chốt toàn bộ ${sameRulePendingCount} lỗi đang chờ của rule ${finding.ruleId}`}
-              >
-                <CheckCheck className="h-3.5 w-3.5" />
-                <span>Chốt cả {sameRulePendingCount} cùng rule</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onBatchUpdateRule(finding.ruleId, 'accepted');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
+                  title={`Chốt toàn bộ ${sameRulePendingCount} lỗi đang chờ của rule ${finding.ruleId}`}
+                >
+                  <CheckCheck className="h-3.5 w-3.5" />
+                  <span>Chốt cả {sameRulePendingCount} cùng rule</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onBatchUpdateRule(finding.ruleId, 'dismissed');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-rose-500/12 hover:text-rose-700 disabled:opacity-50 dark:hover:text-rose-300"
+                  title={`Bỏ qua toàn bộ ${sameRulePendingCount} lỗi đang chờ của rule ${finding.ruleId} (có thể Hoàn tác)`}
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  <span>Bỏ qua cả {sameRulePendingCount} cùng rule</span>
+                </button>
+              </>
             )}
 
             {/* Contextual AI Studio Discovery for Critical Findings */}
@@ -4341,22 +4853,6 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                     >
                       <Flag className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
                       <span>Báo sai (False Positive)</span>
-                    </button>
-                  )}
-
-                  {finding.decision === 'pending' && sameRulePendingCount >= 2 && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      disabled={batchBusy}
-                      onClick={() => {
-                        setMoreOpen(false);
-                        onBatchUpdateRule(finding.ruleId, 'dismissed');
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                    >
-                      <XCircle className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                      <span>Bỏ qua cả {sameRulePendingCount} cùng rule</span>
                     </button>
                   )}
 

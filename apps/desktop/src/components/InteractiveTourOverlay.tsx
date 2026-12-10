@@ -45,8 +45,11 @@ interface SpotlightRect {
 interface TourStepDef {
   id: string;
   badge: string;
+  cockpitBadge?: string;
   title: string;
+  cockpitTitle?: string;
   description: string;
+  cockpitDescription?: string;
   highlights: string[];
   keys?: string[];
   requiresActiveRun: boolean;
@@ -54,6 +57,7 @@ interface TourStepDef {
   selectorCockpit: string;
   fallbackSelector?: string;
   preferredSide: 'bottom' | 'right' | 'left' | 'top';
+  cockpitPreferredSide?: 'bottom' | 'right' | 'left' | 'top';
   clampHeight?: number;
   accentBg: string;
   accentText: string;
@@ -68,18 +72,23 @@ const TOUR_STEPS: TourStepDef[] = [
   {
     id: 'launchpad',
     badge: 'Khởi động · Nguồn PR',
+    cockpitBadge: 'Nguồn PR · Không gian làm việc',
     title: 'Chọn Repo, PR GitHub hoặc mở PR mẫu tức thì',
+    cockpitTitle: 'Đổi Repo, PR khác hoặc quay về Launchpad bất cứ lúc nào',
     description:
       'Tại Không gian làm việc, bạn có thể mở mọi Git repo để quét GitHub PR, so sánh nhánh local, quét Working Tree chưa commit — hoặc bấm “Mở PR mẫu” để trải nghiệm ngay PR 129 file.',
+    cockpitDescription:
+      'Bạn đang ở trong Cockpit của PR hiện tại. Bấm nút này trên thanh tiêu đề bất kỳ lúc nào để về Không gian làm việc — chọn Git repo khác, nạp GitHub PR, so sánh nhánh local hoặc quét Working Tree.',
     highlights: [
       'Mặc định dùng AST Only chạy cục bộ trong ~0.5 giây, chính xác 100%, không tốn token AI.',
-      'Có thể đổi sang Claude Sub / Codex Sub trong menu ⚙ trên thanh tiêu đề bất kỳ lúc nào.'
+      'Có thể đổi sang Claude Sub / Codex Sub trong menu Cài đặt trên thanh tiêu đề bất kỳ lúc nào.'
     ],
     requiresActiveRun: false,
     selectorLaunchpad: '[data-tour="launchpad-repo"]',
     selectorCockpit: '[data-tour="titlebar-home"]',
     fallbackSelector: '[data-tour="launchpad-demo"]',
     preferredSide: 'right',
+    cockpitPreferredSide: 'bottom',
     accentBg: 'bg-violet-500/16',
     accentText: 'text-violet-700 dark:text-violet-300',
     icon: <GitPullRequest className="h-4 w-4" />
@@ -403,14 +412,19 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
     return { left, top, width, height };
   }, [targetRect, viewport]);
 
-  const cardPosition = useMemo<{ left: number; top: number }>(() => {
+  const cardPosition = useMemo<{
+    left: number;
+    top: number;
+    caretStyle: React.CSSProperties | null;
+  }>(() => {
     const cardW = Math.min(CARD_WIDTH, viewport.w - VIEWPORT_MARGIN * 2);
     const cardH = cardHeight || CARD_ESTIMATED_HEIGHT;
 
-    if (!spotlightBox) {
+    if (!spotlightBox || !targetRect) {
       return {
         left: Math.round((viewport.w - cardW) / 2),
-        top: Math.round(Math.max(VIEWPORT_MARGIN, (viewport.h - cardH) / 2 - 16))
+        top: Math.round(Math.max(VIEWPORT_MARGIN, (viewport.h - cardH) / 2 - 16)),
+        caretStyle: null
       };
     }
 
@@ -442,19 +456,78 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
       }
     ];
 
-    const preferred = candidates.find((c) => c.side === step.preferredSide && c.fits);
+    const effectivePreferredSide =
+      hasActiveRun && step.cockpitPreferredSide ? step.cockpitPreferredSide : step.preferredSide;
+    const preferred = candidates.find((c) => c.side === effectivePreferredSide && c.fits);
     const chosen = preferred ?? candidates.find((c) => c.fits) ?? candidates[1];
 
-    return {
-      left: Math.round(clamp(chosen.left, VIEWPORT_MARGIN, viewport.w - cardW - VIEWPORT_MARGIN)),
-      top: Math.round(clamp(chosen.top, VIEWPORT_MARGIN, viewport.h - cardH - VIEWPORT_MARGIN))
-    };
-  }, [spotlightBox, viewport, step.preferredSide, cardHeight]);
+    const left = Math.round(clamp(chosen.left, VIEWPORT_MARGIN, viewport.w - cardW - VIEWPORT_MARGIN));
+    const top = Math.round(clamp(chosen.top, VIEWPORT_MARGIN, viewport.h - cardH - VIEWPORT_MARGIN));
+
+    const CARET_SIZE = 10; // h-2.5 w-2.5
+    const CARET_HALF = CARET_SIZE / 2;
+    const EDGE_INSET = 22;
+    const targetCenterX = targetRect.left + targetRect.width / 2;
+    const targetCenterY = targetRect.top + targetRect.height / 2;
+
+    let caretStyle: React.CSSProperties | null = null;
+    if (chosen.side === 'bottom' && top >= spotlightBox.top + spotlightBox.height - 4) {
+      const overlapLeft = Math.max(left + EDGE_INSET, targetRect.left);
+      const overlapRight = Math.min(left + cardW - EDGE_INSET, targetRect.left + targetRect.width);
+      const anchorX =
+        targetRect.width > cardW && overlapRight > overlapLeft
+          ? (overlapLeft + overlapRight) / 2
+          : targetCenterX;
+      const caretLeft = Math.round(
+        clamp(anchorX - left - CARET_HALF, EDGE_INSET, cardW - EDGE_INSET - CARET_SIZE)
+      );
+      caretStyle = { top: -CARET_HALF, left: caretLeft };
+    } else if (chosen.side === 'top' && top + cardH <= spotlightBox.top + 4) {
+      const overlapLeft = Math.max(left + EDGE_INSET, targetRect.left);
+      const overlapRight = Math.min(left + cardW - EDGE_INSET, targetRect.left + targetRect.width);
+      const anchorX =
+        targetRect.width > cardW && overlapRight > overlapLeft
+          ? (overlapLeft + overlapRight) / 2
+          : targetCenterX;
+      const caretLeft = Math.round(
+        clamp(anchorX - left - CARET_HALF, EDGE_INSET, cardW - EDGE_INSET - CARET_SIZE)
+      );
+      caretStyle = { bottom: -CARET_HALF, left: caretLeft };
+    } else if (chosen.side === 'right' && left >= spotlightBox.left + spotlightBox.width - 4) {
+      const overlapTop = Math.max(top + EDGE_INSET, targetRect.top);
+      const overlapBottom = Math.min(top + cardH - EDGE_INSET, targetRect.top + targetRect.height);
+      const anchorY =
+        targetRect.height > cardH && overlapBottom > overlapTop
+          ? (overlapTop + overlapBottom) / 2
+          : targetCenterY;
+      const caretTop = Math.round(
+        clamp(anchorY - top - CARET_HALF, EDGE_INSET, cardH - EDGE_INSET - CARET_SIZE)
+      );
+      caretStyle = { left: -CARET_HALF, top: caretTop };
+    } else if (chosen.side === 'left' && left + cardW <= spotlightBox.left + 4) {
+      const overlapTop = Math.max(top + EDGE_INSET, targetRect.top);
+      const overlapBottom = Math.min(top + cardH - EDGE_INSET, targetRect.top + targetRect.height);
+      const anchorY =
+        targetRect.height > cardH && overlapBottom > overlapTop
+          ? (overlapTop + overlapBottom) / 2
+          : targetCenterY;
+      const caretTop = Math.round(
+        clamp(anchorY - top - CARET_HALF, EDGE_INSET, cardH - EDGE_INSET - CARET_SIZE)
+      );
+      caretStyle = { right: -CARET_HALF, top: caretTop };
+    }
+
+    return { left, top, caretStyle };
+  }, [spotlightBox, targetRect, viewport, step.preferredSide, step.cockpitPreferredSide, hasActiveRun, cardHeight]);
 
   if (!open) return null;
 
   const isFirst = safeIndex === 0;
   const isLast = safeIndex === TOUR_STEPS.length - 1;
+  const activeBadge = hasActiveRun && step.cockpitBadge ? step.cockpitBadge : step.badge;
+  const activeTitle = hasActiveRun && step.cockpitTitle ? step.cockpitTitle : step.title;
+  const activeDescription =
+    hasActiveRun && step.cockpitDescription ? step.cockpitDescription : step.description;
 
   const handlePreviewAction = () => {
     if (!step.previewAction) return;
@@ -555,6 +628,15 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
           transition: 'left 220ms cubic-bezier(0.16, 1, 0.3, 1), top 220ms cubic-bezier(0.16, 1, 0.3, 1)'
         }}
       >
+        {/* Subtle Borderless Spatial Pointer Caret toward Spotlight Target */}
+        {cardPosition.caretStyle && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute h-2.5 w-2.5 rotate-45 bg-[var(--bg-surface)]"
+            style={cardPosition.caretStyle}
+          />
+        )}
+
         {/* Segmented 6-Step Progress Bar */}
         <div className="flex items-center gap-1">
           {TOUR_STEPS.map((st, idx) => {
@@ -565,7 +647,7 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
                 key={st.id}
                 type="button"
                 onClick={() => onChangeStep(idx)}
-                title={`Bước ${idx + 1}: ${st.title}`}
+                title={`Bước ${idx + 1}: ${hasActiveRun && st.cockpitTitle ? st.cockpitTitle : st.title}`}
                 aria-label={`Chuyển tới bước ${idx + 1}`}
                 className="group flex h-2 flex-1 items-center py-0.5"
               >
@@ -598,11 +680,11 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
                 </span>
                 <span className="text-[10px] text-[var(--text-muted)]">·</span>
                 <span className="truncate text-[10.5px] font-medium text-[var(--text-muted)]">
-                  {step.badge}
+                  {activeBadge}
                 </span>
               </div>
               <h3 className="mt-0.5 text-[14px] font-semibold leading-snug tracking-tight text-[var(--text-primary)]">
-                {step.title}
+                {activeTitle}
               </h3>
             </div>
           </div>
@@ -619,7 +701,7 @@ export const InteractiveTourOverlay: React.FC<InteractiveTourOverlayProps> = ({
         </div>
 
         {/* Description */}
-        <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{step.description}</p>
+        <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{activeDescription}</p>
 
         {/* Key Highlights Box */}
         <div className="flex flex-col gap-1.5 rounded-xl bg-[var(--bg-canvas)]/65 p-2.5">

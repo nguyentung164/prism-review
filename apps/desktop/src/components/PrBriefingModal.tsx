@@ -26,6 +26,7 @@ import { computeMergeReadiness, fileBasename, healthScoreColor, RISK_META } from
 import { ArchitectureGraphView } from './ArchitectureGraphView';
 import { MergeReadinessStrip } from './MergeReadinessStrip';
 import { PrWalkthroughModal } from './PrWalkthroughModal';
+import { SlidingTabIndicator } from './motion/PrismMotion';
 
 export type PrBriefingTab = 'overview' | 'graph' | 'walkthrough';
 
@@ -428,25 +429,33 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     <>
       {/* Header: Slim 1-Row 40px Sub-Tab Bar in embedded page mode (no duplicate PR title / ← Code Diff); full header in modal mode */}
       {embedded ? (
-        <div className="flex min-h-[42px] shrink-0 flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]/75 px-4 py-1.5 sm:px-6">
+        <div className="flex min-h-[42px] shrink-0 flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]/75 px-3.5 py-1.5 sm:px-5">
           <div
             role="tablist"
             aria-label="Chế độ hiểu nhanh PR"
-            className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-0.5"
+            className="inline-flex max-w-full items-center gap-0.5 rounded-xl bg-[var(--bg-canvas)]/70 p-0.5 sm:gap-1"
           >
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'overview'}
               onClick={() => setActiveTab('overview')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all ${
+              className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
                 activeTab === 'overview'
-                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  ? 'text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <LayoutGrid className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />
-              <span>Tổng quan PR</span>
+              {activeTab === 'overview' && (
+                <SlidingTabIndicator
+                  layoutId="pr-briefing-tab"
+                  className="rounded-lg bg-[var(--bg-surface)] shadow-xs"
+                />
+              )}
+              <LayoutGrid className="relative z-10 h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />
+              <span className="relative z-10 whitespace-nowrap">
+                Tổng quan<span className="hidden md:inline"> PR</span>
+              </span>
             </button>
 
             <button
@@ -454,16 +463,24 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
               role="tab"
               aria-selected={activeTab === 'graph'}
               onClick={() => setActiveTab('graph')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all ${
+              className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
                 activeTab === 'graph'
-                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  ? 'text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-              <span>Archify Studio</span>
+              {activeTab === 'graph' && (
+                <SlidingTabIndicator
+                  layoutId="pr-briefing-tab"
+                  className="rounded-lg bg-[var(--bg-surface)] shadow-xs"
+                />
+              )}
+              <Network className="relative z-10 h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+              <span className="relative z-10 whitespace-nowrap">
+                Archify<span className="hidden md:inline"> Studio</span>
+              </span>
               {graphAlertBadgeCount > 0 && (
-                <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
+                <span className="relative z-10 rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
                   {graphAlertBadgeCount}
                 </span>
               )}
@@ -474,16 +491,24 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
               role="tab"
               aria-selected={activeTab === 'walkthrough'}
               onClick={() => setActiveTab('walkthrough')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all ${
+              className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
                 activeTab === 'walkthrough'
-                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  ? 'text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <Play className="h-3.5 w-3.5 text-fuchsia-600 dark:text-fuchsia-300" />
-              <span>Trình chiếu 60s</span>
+              {activeTab === 'walkthrough' && (
+                <SlidingTabIndicator
+                  layoutId="pr-briefing-tab"
+                  className="rounded-lg bg-[var(--bg-surface)] shadow-xs"
+                />
+              )}
+              <Play className="relative z-10 h-3.5 w-3.5 text-fuchsia-600 dark:text-fuchsia-300" />
+              <span className="relative z-10 whitespace-nowrap">
+                Trình chiếu<span className="hidden md:inline"> 60s</span>
+              </span>
               {slopScore !== null && slopScore >= 25 && (
-                <span className="rounded-full bg-amber-500/16 px-1.5 py-0 font-mono text-[10px] font-bold text-amber-800 tabular-nums dark:text-amber-300">
+                <span className="relative z-10 rounded-full bg-amber-500/16 px-1.5 py-0 font-mono text-[10px] font-bold text-amber-800 tabular-nums dark:text-amber-300">
                   Slop {slopScore}
                 </span>
               )}
@@ -618,11 +643,9 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
       <div
         className={
           activeTab === 'walkthrough'
-            ? embedded
-              ? 'flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3 sm:px-6'
-              : 'flex min-h-0 flex-1 flex-col overflow-hidden p-5'
+            ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
             : embedded
-              ? 'flex-1 overflow-y-auto px-4 py-3 sm:px-6'
+              ? 'flex-1 overflow-y-auto px-4 py-4 sm:px-6'
               : 'flex-1 overflow-y-auto p-5'
         }
       >
@@ -793,7 +816,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                 </div>
                 {run.duplicates.length === 0 ? (
                   <p className="text-[11px] text-[var(--text-muted)]">
-                    Không phát hiện constant, enum hoặc helper bị đẻ thừa trong PR này.
+                    Không phát hiện constant, enum hoặc helper bị trùng lặp trong PR này.
                   </p>
                 ) : (
                   <div className="flex flex-col gap-1">

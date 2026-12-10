@@ -28,7 +28,6 @@ import type {
 } from '@prism/shared';
 import {
   apiClient,
-  ENGINE_URL,
   isTauri,
   pickDirectoryNative,
   type AutopilotStatusWithError
@@ -76,7 +75,7 @@ const NOTIFICATION_TOGGLES: Array<{
   {
     key: 'notifyOnLocalCommit',
     label: 'Commit nhánh local',
-    description: 'Tự động quét ngầm mỗi khi HEAD trên repo đang theo dõi thay đổi'
+    description: 'Quét ngầm tự động mỗi khi HEAD của repo thay đổi'
   }
 ];
 
@@ -416,8 +415,11 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     Bật Menu Bar Autopilot (Quét nền 0đ)
                   </div>
                   <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                    Tự động kiểm tra PR GitHub mới &amp; commit nhánh local theo chu kỳ. Chỉ dùng AST +
-                    Repo DNA cục bộ — tốn <span className="font-semibold text-emerald-700 dark:text-emerald-300">0đ token AI</span>.
+                    Tự kiểm tra PR GitHub mới &amp; commit local theo chu kỳ bằng AST + Repo DNA —{' '}
+                    <span className="whitespace-nowrap font-semibold text-emerald-700 dark:text-emerald-300">
+                      0đ token AI
+                    </span>
+                    .
                   </p>
                 </div>
                 <button
@@ -491,11 +493,25 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
 
             {/* Notification Toggles Card */}
             <div className="prism-card rounded-2xl p-4">
-              <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                <BellRing className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                Thông báo macOS Native
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                  <BellRing className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  <span>Thông báo macOS Native</span>
+                </div>
+                {!enabled && (
+                  <span
+                    className="inline-flex shrink-0 items-center rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]"
+                    title="Bật Autopilot ở trên để kích hoạt gửi thông báo macOS"
+                  >
+                    Tạm dừng
+                  </span>
+                )}
               </div>
-              <div className="flex flex-col gap-2">
+              <div
+                className={`flex flex-col gap-2 transition-opacity ${
+                  !enabled ? 'opacity-55' : 'opacity-100'
+                }`}
+              >
                 {NOTIFICATION_TOGGLES.map((item) => {
                   const checked = Boolean(config?.[item.key]);
                   return (
@@ -860,8 +876,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         {/* Footer */}
         <div className="flex items-center justify-between bg-[var(--bg-elevated)]/85 px-5 py-2 text-[10px] text-[var(--text-muted)]">
           <span>
-            Biểu tượng Menu Bar tự động cập nhật badge &amp; tooltip từ Engine (
-            {ENGINE_URL.replace(/^https?:\/\//, '')})
+            Biểu tượng Menu Bar tự động cập nhật badge &amp; trạng thái từ PrismReview Engine
           </span>
           <span className="font-mono">ESC để đóng</span>
         </div>

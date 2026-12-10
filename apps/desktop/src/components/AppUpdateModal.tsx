@@ -11,6 +11,7 @@ import {
   X
 } from 'lucide-react';
 import { PrismLogoMark } from './TitleBar';
+import { MotionModal } from './motion/PrismMotion';
 import {
   formatBytes,
   formatReleaseDateVi,
@@ -74,7 +75,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
   );
   const platformLabel = useMemo(() => detectPlatformLabel(), []);
 
-  if (!isOpen || !update) return null;
+  if (!update) return null;
 
   const isDownloading = phase === 'downloading';
   const isReadyToRestart = phase === 'ready-to-restart';
@@ -126,20 +127,15 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
   const fillPercent = isReadyToRestart || isInstalling ? 100 : (progress?.percent ?? 0);
 
   return (
-    <div
-      className="fixed inset-0 z-[85] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !isInstalling) {
-          onClose();
-        }
-      }}
+    <MotionModal
+      open={isOpen}
+      onClose={onClose}
+      disableDismiss={isInstalling}
+      zIndexClass="z-[85]"
+      ariaLabelledBy="app-update-modal-title"
+      overlayClassName="bg-black/55 p-4 backdrop-blur-sm"
+      panelClassName="prism-modal flex max-h-[86vh] w-full max-w-[540px] flex-col overflow-hidden rounded-2xl shadow-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="app-update-modal-title"
-        className="prism-modal animate-fade-slide-up flex max-h-[86vh] w-full max-w-[540px] flex-col overflow-hidden rounded-2xl shadow-2xl"
-      >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 bg-[var(--bg-elevated)]/70 px-5 py-4">
           <div className="flex min-w-0 items-center gap-3">
@@ -447,7 +443,6 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
             )}
           </div>
         </div>
-      </div>
-    </div>
+    </MotionModal>
   );
 };

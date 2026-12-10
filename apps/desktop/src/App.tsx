@@ -7,7 +7,13 @@ import React, {
   useRef,
   useState
 } from 'react';
-import { Minimize2 } from 'lucide-react';
+import { Layers, Minimize2, Radio, RefreshCw, Sparkles } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  EASE_OUT_EXPO,
+  SPRING_POPOVER,
+  useStickyMount
+} from './components/motion/PrismMotion';
 import type {
   AiBudgetStatusResponse,
   AiSlopRadarReport,
@@ -64,6 +70,7 @@ import {
   formatUsd,
   inferUnitChapter,
   matchesFilterTab,
+  PROVIDER_META,
   READING_CHAPTER_ORDER,
   sortFindingsDeterministic,
   type ReviewFilterTab
@@ -89,6 +96,7 @@ import { UnitSidebar, type SidebarGroupMode } from './components/UnitSidebar';
 import { DiffWorkspace } from './components/DiffWorkspace';
 import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
 import { ToastHost, type ToastAction, type ToastItem } from './components/ToastHost';
+import { ActionConfirmModal, type ActionConfirmModalProps } from './components/ActionConfirmModal';
 import type { CommandPaletteMode } from './components/CommandPalette';
 import type { GuideHubDemoTarget, GuideHubTab } from './components/ShortcutsHelpModal';
 import type { VerificationStudioTab } from './components/VerificationStudioModal';
@@ -320,6 +328,12 @@ function isLocalBranchReview(pr: ReviewRun['pr']): boolean {
   return pr.source === 'local-branch' || pr.source === 'local-commit-range';
 }
 
+function isBuiltInDemoRepo(repoPath?: string, repoName?: string): boolean {
+  if (repoName === 'demo-angular-repo') return true;
+  const normalized = (repoPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+  return normalized.endsWith('/demo-angular-repo');
+}
+
 function normalizeBranchRefName(ref?: string): string {
   return (ref ?? '')
     .trim()
@@ -531,6 +545,14 @@ function pickSmartFileForUnit(
   return firstNonNoise?.path ?? candidateFiles[0]?.path ?? null;
 }
 
+type CockpitViewportTier = 'wide' | 'compact' | 'narrow';
+
+function getCockpitViewportTier(width: number): CockpitViewportTier {
+  if (width >= 1260) return 'wide';
+  if (width >= 920) return 'compact';
+  return 'narrow';
+}
+
 export const App: React.FC = () => {
   // Theme state
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -581,9 +603,16 @@ export const App: React.FC = () => {
 
   // Isolated PR Workspace Sandbox & Local Runner state
   const [workspaceSandboxId, setWorkspaceSandboxId] = useState<string | null>(null);
+  const lastWorkspaceSandboxIdRef = useRef<string | null>(null);
+  if (workspaceSandboxId) {
+    lastWorkspaceSandboxIdRef.current = workspaceSandboxId;
+  }
   const [isolatingActiveRun, setIsolatingActiveRun] = useState(false);
   const [activeWorkspaceLiveUrl, setActiveWorkspaceLiveUrl] = useState<string | null>(null);
   const [verificationInitialLiveUrl, setVerificationInitialLiveUrl] = useState<string | null>(null);
+  const [pendingTaskConfirm, setPendingTaskConfirm] = useState<
+    'rescan' | 'isolate-workspace' | 'enable-live-watch' | 'resume-ai' | null
+  >(null);
 
   const streamUnsubRef = useRef<(() => void) | null>(null);
   const restoredRunRef = useRef(false);
@@ -594,6 +623,8 @@ export const App: React.FC = () => {
   const repoLoadSeqRef = useRef(0);
   const repoInfoPathRef = useRef<string | null>(null);
   const runSessionSeqRef = useRef(0);
+  const startOpSeqRef = useRef(0);
+  const rescanOpSeqRef = useRef(0);
   const inFlightRunFetchRef = useRef<string | null>(null);
   const pendingRunRefetchRef = useRef<string | null>(null);
   const dismissedRunningOverlayRef = useRef(false);
@@ -637,6 +668,10 @@ export const App: React.FC = () => {
   // Collapsible & Drag-Resizable Panes
   const [showSidebar, setShowSidebar] = useState(true);
   const [showInspector, setShowInspector] = useState(true);
+  const [cockpitTier, setCockpitTier] = useState<CockpitViewportTier>(() =>
+    getCockpitViewportTier(typeof window !== 'undefined' ? window.innerWidth : 1440)
+  );
+  const [overlayPane, setOverlayPane] = useState<'none' | 'sidebar' | 'inspector'>('none');
   const [zenMode, setZenMode] = useState(false);
   const preZenPanesRef = useRef<{ sidebar: boolean; inspector: boolean }>({
     sidebar: true,
@@ -746,6 +781,11 @@ export const App: React.FC = () => {
   updateStateRef.current = updateState;
   const updateModalOpenRef = useRef(false);
   updateModalOpenRef.current = updateModalOpen;
+  const stickyRuleStudioMounted = useStickyMount(ruleStudioOpen);
+  const stickyExportMounted = useStickyMount(exportModal.open);
+  const stickyCommandMounted = useStickyMount(commandState.open);
+  const stickyWorkspaceSandboxMounted = useStickyMount(Boolean(workspaceSandboxId));
+  const stickyUpdateModalMounted = useStickyMount(updateModalOpen && Boolean(updateState.update));
   const updateCheckInFlightRef = useRef(false);
   const checkingUpdate = updateState.phase === 'checking';
   const [companionPairingOpen, setCompanionPairingOpen] = useState(false);
@@ -872,27 +912,42 @@ export const App: React.FC = () => {
     };
   }, [theme]);
 
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+
   const notify = useCallback(
     (
       kind: 'success' | 'error' | 'info',
       title: string,
       description?: string,
-      options?: { action?: ToastAction; durationMs?: number }
+      options?: { action?: ToastAction; durationMs?: number; replaceKey?: string }
     ) => {
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const id = options?.replaceKey
+        ? `key:${options.replaceKey}`
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const prevTimer = toastTimersRef.current.get(id);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
       const duration = options?.durationMs ?? (options?.action ? 6000 : 4200);
       setToasts((prev) => [
-        ...prev.slice(-3),
+        ...prev.filter((t) => t.id !== id).slice(-2),
         { id, kind, title, description, action: options?.action }
       ]);
-      window.setTimeout(() => {
+      const timerId = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, duration);
+      toastTimersRef.current.set(id, timerId);
     },
     []
   );
 
   const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
@@ -1372,7 +1427,11 @@ export const App: React.FC = () => {
       } catch {
         // ignore
       }
-      if (updatedRun.repoPath && !updatedRun.isolatedWorkspace) {
+      if (
+        updatedRun.repoPath &&
+        !updatedRun.isolatedWorkspace &&
+        !isBuiltInDemoRepo(updatedRun.repoPath, updatedRun.repoName)
+      ) {
         syncRepoPath(updatedRun.repoPath);
       } else if (updatedRun.isolatedWorkspace?.sourceRepoPath) {
         syncRepoPath(updatedRun.isolatedWorkspace.sourceRepoPath);
@@ -1560,7 +1619,11 @@ export const App: React.FC = () => {
         } catch {
           // ignore
         }
-        if (initial.repoPath && !initial.isolatedWorkspace) {
+        if (
+          initial.repoPath &&
+          !initial.isolatedWorkspace &&
+          !isBuiltInDemoRepo(initial.repoPath, initial.repoName)
+        ) {
           syncRepoPath(initial.repoPath);
         } else if (initial.isolatedWorkspace?.sourceRepoPath) {
           syncRepoPath(initial.isolatedWorkspace.sourceRepoPath);
@@ -1969,27 +2032,50 @@ export const App: React.FC = () => {
     };
   }, [flushPendingRunState]);
 
-  // Keep panes clamped on window resize so DiffWorkspace always retains at least 380px
-  useEffect(() => {
-    const MIN_DIFF_WIDTH = 380;
-    const onResize = () => {
-      const vw = window.innerWidth;
-      if (vw <= 0) return;
-      if (showSidebar && showInspector) {
-        const available = vw - MIN_DIFF_WIDTH;
-        if (sidebarWidth + inspectorWidth > available) {
-          const nextInspector = Math.max(240, Math.min(inspectorWidth, Math.floor(available * 0.52)));
-          const nextSidebar = Math.max(200, Math.min(sidebarWidth, available - nextInspector));
-          if (nextInspector !== inspectorWidth) setInspectorWidth(nextInspector);
-          if (nextSidebar !== sidebarWidth) setSidebarWidth(nextSidebar);
-        }
-      }
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [showSidebar, showInspector, sidebarWidth, inspectorWidth]);
+  // Freeze inner CSS transitions while the OS window is actively drag-resizing or zooming/reverting
+  // so every pane and card stays locked 1:1 to the native window bounds without rubber-band lag.
+  const windowResizeTimerRef = useRef<number | null>(null);
+  const markWindowResizing = useCallback(() => {
+    const root = document.documentElement;
+    if (!root.classList.contains('window-resizing')) {
+      root.classList.add('window-resizing');
+    }
+    if (windowResizeTimerRef.current !== null) {
+      window.clearTimeout(windowResizeTimerRef.current);
+    }
+    windowResizeTimerRef.current = window.setTimeout(() => {
+      windowResizeTimerRef.current = null;
+      root.classList.remove('window-resizing');
+    }, 140);
+  }, []);
 
-  // Pane drag-resize handlers (with blur + unmount cleanup & minimum diff width clamp)
+  useEffect(() => {
+    const onResize = () => {
+      markWindowResizing();
+      const nextTier = getCockpitViewportTier(window.innerWidth);
+      setCockpitTier((prev) => (prev === nextTier ? prev : nextTier));
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (windowResizeTimerRef.current !== null) {
+        window.clearTimeout(windowResizeTimerRef.current);
+        windowResizeTimerRef.current = null;
+      }
+      document.documentElement.classList.remove('window-resizing');
+    };
+  }, [markWindowResizing]);
+
+  // Dismiss transient overlay drawers automatically when the window widens back to inline panes
+  useEffect(() => {
+    if (cockpitTier === 'wide') {
+      setOverlayPane((prev) => (prev === 'none' ? prev : 'none'));
+    } else if (cockpitTier === 'compact') {
+      setOverlayPane((prev) => (prev === 'sidebar' ? 'none' : prev));
+    }
+  }, [cockpitTier]);
+
+  // Pane drag-resize handlers (with rAF coalescing, blur + unmount cleanup & minimum diff width clamp)
   const startPaneResize = useCallback(
     (side: 'left' | 'right', e: React.MouseEvent) => {
       e.preventDefault();
@@ -1999,33 +2085,50 @@ export const App: React.FC = () => {
       const startWidth = side === 'left' ? sidebarWidth : inspectorWidth;
       document.body.style.cursor = 'col-resize';
       document.body.style.userSelect = 'none';
+      document.documentElement.classList.add('window-resizing');
 
       const MIN_DIFF_WIDTH = 380;
       let latestWidth = startWidth;
+      let pendingClientX = startX;
+      let rafId: number | null = null;
       let cleaned = false;
 
-      const onMove = (ev: MouseEvent) => {
-        const delta = ev.clientX - startX;
+      const applyMove = () => {
+        rafId = null;
+        if (cleaned) return;
+        const delta = pendingClientX - startX;
         const vw = window.innerWidth;
         if (side === 'left') {
-          const otherWidth = showInspector ? inspectorWidth : 0;
+          const otherWidth = showInspector && cockpitTier === 'wide' ? inspectorWidth : 0;
           const maxAllowed = Math.max(220, Math.min(460, vw - otherWidth - MIN_DIFF_WIDTH));
           latestWidth = Math.max(220, Math.min(maxAllowed, startWidth + delta));
           setSidebarWidth(latestWidth);
         } else {
-          const otherWidth = showSidebar ? sidebarWidth : 0;
+          const otherWidth = showSidebar && cockpitTier !== 'narrow' ? sidebarWidth : 0;
           const maxAllowed = Math.max(280, Math.min(520, vw - otherWidth - MIN_DIFF_WIDTH));
           latestWidth = Math.max(280, Math.min(maxAllowed, startWidth - delta));
           setInspectorWidth(latestWidth);
         }
       };
 
+      const onMove = (ev: MouseEvent) => {
+        pendingClientX = ev.clientX;
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(applyMove);
+        }
+      };
+
       const finish = (persist: boolean) => {
         if (cleaned) return;
         cleaned = true;
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         setDraggingPane(null);
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
+        document.documentElement.classList.remove('window-resizing');
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
         window.removeEventListener('blur', onBlur);
@@ -2053,7 +2156,7 @@ export const App: React.FC = () => {
       window.addEventListener('mouseup', onUp);
       window.addEventListener('blur', onBlur);
     },
-    [sidebarWidth, inspectorWidth, showSidebar, showInspector]
+    [sidebarWidth, inspectorWidth, showSidebar, showInspector, cockpitTier]
   );
 
   const handleLoadRepo = useCallback(
@@ -2153,6 +2256,7 @@ export const App: React.FC = () => {
   const handleStartDemo = useCallback(
     async (chosenProvider: ReviewProvider) => {
       const startSeq = ++runSessionSeqRef.current;
+      const opSeq = ++startOpSeqRef.current;
       streamUnsubRef.current?.();
       streamUnsubRef.current = null;
       setStartingRun(true);
@@ -2174,14 +2278,14 @@ export const App: React.FC = () => {
         timestamp: new Date().toISOString()
       });
       try {
-        const { runId, repoPath: demoRepo } = await apiClient.startDemoReview({
+        const { runId } = await apiClient.startDemoReview({
           provider: chosenProvider
         });
         if (startSeq !== runSessionSeqRef.current) {
           void apiClient.cancelRun(runId).catch(() => {});
           return;
         }
-        syncRepoPath(demoRepo);
+        // Keep the user's real repository intact on Launchpad instead of overwriting repoPath with the built-in demo fixture.
         setActiveTab('all');
         await attachToRun(runId);
       } catch (err) {
@@ -2198,10 +2302,12 @@ export const App: React.FC = () => {
           err instanceof Error ? err.message : 'Kiểm tra kết nối PrismReview Engine'
         );
       } finally {
-        setStartingRun(false);
+        if (opSeq === startOpSeqRef.current) {
+          setStartingRun(false);
+        }
       }
     },
-    [attachToRun, notify, syncRepoPath]
+    [attachToRun, notify]
   );
 
   const handleStartPrReview = useCallback(
@@ -2218,6 +2324,7 @@ export const App: React.FC = () => {
       progressMessage?: string;
     }) => {
       const startSeq = ++runSessionSeqRef.current;
+      const opSeq = ++startOpSeqRef.current;
       streamUnsubRef.current?.();
       streamUnsubRef.current = null;
       const trimmedRepo = opts.repoPath.trim();
@@ -2301,7 +2408,9 @@ export const App: React.FC = () => {
           err instanceof Error ? err.message : undefined
         );
       } finally {
-        setStartingRun(false);
+        if (opSeq === startOpSeqRef.current) {
+          setStartingRun(false);
+        }
       }
     },
     [attachToRun, notify, syncRepoPath]
@@ -2607,6 +2716,7 @@ export const App: React.FC = () => {
     if (!activeRun || rescanning) return;
     const prevRun = activeRun;
     const startSeq = ++runSessionSeqRef.current;
+    const rescanSeq = ++rescanOpSeqRef.current;
     const workingTreeMode = inferWorkingTreeMode(prevRun.pr);
     streamUnsubRef.current?.();
     streamUnsubRef.current = null;
@@ -2657,7 +2767,9 @@ export const App: React.FC = () => {
         err instanceof Error ? err.message : undefined
       );
     } finally {
-      setRescanning(false);
+      if (rescanSeq === rescanOpSeqRef.current) {
+        setRescanning(false);
+      }
     }
   }, [activeRun, rescanning, provider, attachToRun, notify]);
 
@@ -2666,6 +2778,7 @@ export const App: React.FC = () => {
       if (startingRun) return;
       const prevRun = activeRunRef.current;
       const startSeq = ++runSessionSeqRef.current;
+      const opSeq = ++startOpSeqRef.current;
       const workingTreeMode = inferWorkingTreeMode(run.pr);
       streamUnsubRef.current?.();
       streamUnsubRef.current = null;
@@ -2722,7 +2835,9 @@ export const App: React.FC = () => {
           err instanceof Error ? err.message : undefined
         );
       } finally {
-        setStartingRun(false);
+        if (opSeq === startOpSeqRef.current) {
+          setStartingRun(false);
+        }
       }
     },
     [startingRun, attachToRun, notify]
@@ -2754,8 +2869,10 @@ export const App: React.FC = () => {
     [notify]
   );
 
-  const handleCancelScan = useCallback(async () => {
+  const handleCancelScan = useCallback(() => {
     runSessionSeqRef.current += 1;
+    startOpSeqRef.current += 1;
+    rescanOpSeqRef.current += 1;
     streamUnsubRef.current?.();
     streamUnsubRef.current = null;
     liveWatchScanUnsubRef.current?.();
@@ -2766,14 +2883,12 @@ export const App: React.FC = () => {
     }
     const cancelTargetId =
       activeRun?.status === 'running' ? activeRun.id : scanProgress?.runId ?? null;
-    if (cancelTargetId && cancelTargetId !== 'pending') {
-      try {
-        await apiClient.cancelRun(cancelTargetId);
-      } catch {
-        // ignore
-      }
-    }
+
+    // Optimistic instant UI teardown: never freeze the scan overlay waiting for a busy engine
     pendingGuideModalRef.current = null;
+    setStartingRun(false);
+    setRescanning(false);
+    setPendingTaskConfirm(null);
     setActiveRun(null);
     setScanProgress(null);
     setPendingScanMeta(null);
@@ -2801,8 +2916,19 @@ export const App: React.FC = () => {
     } catch {
       // ignore
     }
-    void refreshRuns();
-  }, [activeRun, scanProgress, refreshRuns]);
+    notify('info', 'Đã hủy phiên phân tích');
+
+    if (cancelTargetId && cancelTargetId !== 'pending') {
+      void apiClient
+        .cancelRun(cancelTargetId)
+        .catch(() => {})
+        .finally(() => {
+          void refreshRuns();
+        });
+    } else {
+      void refreshRuns();
+    }
+  }, [activeRun, scanProgress, refreshRuns, notify]);
 
   const handleEnterLiveReview = useCallback(async () => {
     const targetId = activeRun?.id || scanProgress?.runId;
@@ -2836,6 +2962,8 @@ export const App: React.FC = () => {
   const handleGoHome = useCallback(() => {
     flushPendingRunState();
     runSessionSeqRef.current += 1;
+    startOpSeqRef.current += 1;
+    rescanOpSeqRef.current += 1;
     streamUnsubRef.current?.();
     streamUnsubRef.current = null;
     liveWatchScanUnsubRef.current?.();
@@ -2845,6 +2973,9 @@ export const App: React.FC = () => {
       liveWatchDebounceRef.current = null;
     }
     pendingGuideModalRef.current = null;
+    setStartingRun(false);
+    setRescanning(false);
+    setPendingTaskConfirm(null);
     setActiveRun(null);
     setScanProgress(null);
     setPendingScanMeta(null);
@@ -3242,6 +3373,7 @@ export const App: React.FC = () => {
         );
       }
       setFocusedFindingId(null);
+      setOverlayPane((prev) => (prev === 'none' ? prev : 'none'));
     },
     [activeRun, activeTab, onlyHighSeverity, onlyChangedSincePrevRun, changedFilesSincePrevSet]
   );
@@ -3618,6 +3750,7 @@ export const App: React.FC = () => {
           existing?.title,
           {
             durationMs: 5000,
+            replaceKey: 'triage-decision',
             action: {
               label: 'Hoàn tác',
               onClick: () => {
@@ -4230,6 +4363,38 @@ export const App: React.FC = () => {
     ]
   );
 
+  const handleDismissTabPending = useCallback(
+    (tab: ReviewFilterTab) => {
+      if (!activeRun || tab === 'all') return;
+      const targets = activeRun.findings.filter(
+        (f) =>
+          !f.shadow &&
+          f.decision === 'pending' &&
+          matchesFilterTab(f, tab) &&
+          matchesSeverityFilter(f, onlyHighSeverity) &&
+          (!onlyChangedSincePrevRun ||
+            changedFilesSincePrevSet.size === 0 ||
+            changedFilesSincePrevSet.has(f.filePath)) &&
+          (!bulkVisibleUnitIds || bulkVisibleUnitIds.has(f.unitId))
+      );
+      if (targets.length === 0) return;
+      void runBatchDecision(
+        targets,
+        'dismissed',
+        `Đã bỏ qua ${targets.length} lỗi đang chờ trong tab`,
+        'Bấm Hoàn tác nếu cần khôi phục lại trạng thái trước đó.'
+      );
+    },
+    [
+      activeRun,
+      onlyHighSeverity,
+      onlyChangedSincePrevRun,
+      changedFilesSincePrevSet,
+      bulkVisibleUnitIds,
+      runBatchDecision
+    ]
+  );
+
   const handleAcceptFilePending = useCallback(
     (filePath: string) => {
       if (!activeRun) return;
@@ -4246,6 +4411,28 @@ export const App: React.FC = () => {
         targets,
         'accepted',
         `Đã chốt ${targets.length} lỗi trong file`,
+        filePath
+      );
+    },
+    [activeRun, activeTab, onlyHighSeverity, runBatchDecision]
+  );
+
+  const handleDismissFilePending = useCallback(
+    (filePath: string) => {
+      if (!activeRun) return;
+      const targets = activeRun.findings.filter(
+        (f) =>
+          !f.shadow &&
+          f.filePath === filePath &&
+          f.decision === 'pending' &&
+          matchesFilterTab(f, activeTab) &&
+          matchesSeverityFilter(f, onlyHighSeverity)
+      );
+      if (targets.length === 0) return;
+      void runBatchDecision(
+        targets,
+        'dismissed',
+        `Đã bỏ qua ${targets.length} lỗi trong file`,
         filePath
       );
     },
@@ -4329,12 +4516,19 @@ export const App: React.FC = () => {
     [handleNavigateToUnit]
   );
 
-  const handleSelectClusterFromBriefing = useCallback((clusterName: string) => {
-    setWorkspacePage('review');
-    setShowSidebar(true);
-    setGroupMode('cluster');
-    setSidebarSearch(clusterName);
-  }, []);
+  const handleSelectClusterFromBriefing = useCallback(
+    (clusterName: string) => {
+      setWorkspacePage('review');
+      if (cockpitTier === 'narrow') {
+        setOverlayPane('sidebar');
+      } else {
+        setShowSidebar(true);
+      }
+      setGroupMode('cluster');
+      setSidebarSearch(clusterName);
+    },
+    [cockpitTier]
+  );
 
   const handlePeekFile = useCallback(
     (filePath: string, line: number, title?: string, subtitle?: string) => {
@@ -4344,9 +4538,13 @@ export const App: React.FC = () => {
   );
 
   const handleOpenBlastRadius = useCallback(() => {
-    setShowInspector(true);
     setInspectorTab('blast');
-  }, []);
+    if (cockpitTier === 'wide') {
+      setShowInspector(true);
+    } else {
+      setOverlayPane('inspector');
+    }
+  }, [cockpitTier]);
 
   const handleCreateRuleFromFinding = useCallback((finding: Finding) => {
     setRuleStudioDraft({
@@ -4379,12 +4577,20 @@ export const App: React.FC = () => {
   }, []);
 
   const handleToggleSidebar = useCallback(() => {
+    if (cockpitTier === 'narrow') {
+      setOverlayPane((prev) => (prev === 'sidebar' ? 'none' : 'sidebar'));
+      return;
+    }
     setShowSidebar((v) => !v);
-  }, []);
+  }, [cockpitTier]);
 
   const handleToggleInspector = useCallback(() => {
+    if (cockpitTier !== 'wide') {
+      setOverlayPane((prev) => (prev === 'inspector' ? 'none' : 'inspector'));
+      return;
+    }
     setShowInspector((v) => !v);
-  }, []);
+  }, [cockpitTier]);
 
   const handleToggleZenMode = useCallback(() => {
     if (!zenMode) {
@@ -4394,6 +4600,7 @@ export const App: React.FC = () => {
       };
       setShowSidebar(false);
       setShowInspector(false);
+      setOverlayPane('none');
       setZenMode(true);
     } else {
       const prev = preZenPanesRef.current;
@@ -4405,10 +4612,10 @@ export const App: React.FC = () => {
 
   // Auto-exit Zen mode when the user manually re-opens Sidebar or Inspector
   useEffect(() => {
-    if (zenMode && (showSidebar || showInspector)) {
+    if (zenMode && (showSidebar || showInspector || overlayPane !== 'none')) {
       setZenMode(false);
     }
-  }, [zenMode, showSidebar, showInspector]);
+  }, [zenMode, showSidebar, showInspector, overlayPane]);
 
   const handleToggleOnlyWithFindings = useCallback(() => {
     setOnlyWithFindings((v) => !v);
@@ -5755,7 +5962,13 @@ export const App: React.FC = () => {
       const tourBlocking = tourOpen && !showScanOverlay;
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        if (tourBlocking || showScanOverlay) return;
+        const hasBlockingDialog =
+          Boolean(pendingTaskConfirm) ||
+          Boolean(workspaceSandboxId) ||
+          Boolean(
+            !commandState.open && document.querySelector('[role="dialog"][aria-modal="true"]')
+          );
+        if (tourBlocking || showScanOverlay || hasBlockingDialog) return;
         e.preventDefault();
         setCommandState((prev) => {
           if (prev.open) return { ...prev, open: false };
@@ -5776,7 +5989,13 @@ export const App: React.FC = () => {
       }
 
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
-        if (tourBlocking || showScanOverlay || !activeRun) return;
+        const hasBlockingDialog =
+          Boolean(pendingTaskConfirm) ||
+          Boolean(workspaceSandboxId) ||
+          Boolean(
+            !commandState.open && document.querySelector('[role="dialog"][aria-modal="true"]')
+          );
+        if (tourBlocking || showScanOverlay || !activeRun || hasBlockingDialog) return;
         e.preventDefault();
         setCommandState((prev) => {
           if (prev.open && prev.mode === 'diff') return { ...prev, open: false };
@@ -5800,6 +6019,8 @@ export const App: React.FC = () => {
         if (e.defaultPrevented) return;
         let handled = true;
         if (tourBlocking) handleCloseTour(false);
+        else if (pendingTaskConfirm) setPendingTaskConfirm(null);
+        else if (workspaceSandboxId) setWorkspaceSandboxId(null);
         else if (updateModalOpen) {
           if (updateStateRef.current.phase !== 'installing') {
             setUpdateModalOpen(false);
@@ -5820,6 +6041,7 @@ export const App: React.FC = () => {
           setRuleStudioOpen(false);
           setRuleStudioDraft({});
         } else if (exportModal.open) setExportModal((prev) => ({ ...prev, open: false }));
+        else if (overlayPane !== 'none') setOverlayPane('none');
         else if (verificationOpen || briefingOpen) setWorkspacePage('review');
         else handled = false;
         if (handled) e.preventDefault();
@@ -5839,6 +6061,8 @@ export const App: React.FC = () => {
 
       const hasFloatingModal =
         showScanOverlay ||
+        Boolean(pendingTaskConfirm) ||
+        Boolean(workspaceSandboxId) ||
         updateModalOpen ||
         companionPairingOpen ||
         commandState.open ||
@@ -5850,7 +6074,8 @@ export const App: React.FC = () => {
         prHealerOpen ||
         autopilotOpen ||
         teamMemoryOpen ||
-        walkthroughOpen;
+        walkthroughOpen ||
+        Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
 
       // `?` opens Guide Hub anywhere (when no floating overlay modal or scan overlay is open)
       if (e.key === '?' && !hasFloatingModal) {
@@ -5959,13 +6184,13 @@ export const App: React.FC = () => {
 
       if (e.key === '[' || e.code === 'BracketLeft') {
         e.preventDefault();
-        setShowSidebar((v) => !v);
+        handleToggleSidebar();
         return;
       }
 
       if (e.key === ']' || e.code === 'BracketRight') {
         e.preventDefault();
-        setShowInspector((v) => !v);
+        handleToggleInspector();
         return;
       }
 
@@ -5998,6 +6223,8 @@ export const App: React.FC = () => {
     crossExamOpen,
     exportModal.open,
     handleChangeTab,
+    pendingTaskConfirm,
+    workspaceSandboxId,
     handleCloseTour,
     handleOpenArchitectureGraph,
     handleOpenCurrentInEditor,
@@ -6005,9 +6232,12 @@ export const App: React.FC = () => {
     handleOpenVerificationStudio,
     handleStepFinding,
     handleStepUnit,
+    handleToggleInspector,
+    handleToggleSidebar,
     handleToggleUnitReviewed,
     handleToggleZenMode,
     handleUpdateFinding,
+    overlayPane,
     prHealerOpen,
     ruleStudioOpen,
     selectedUnitId,
@@ -6047,31 +6277,53 @@ export const App: React.FC = () => {
     if (!inDesktopShell) return;
     document.documentElement.classList.add('tauri-frameless');
     let unlisten: (() => void) | undefined;
+    let syncTimer: number | null = null;
     void import('@tauri-apps/api/window')
       .then(async ({ getCurrentWindow }) => {
         const win = getCurrentWindow();
         const sync = async () => {
           try {
             const [max, full] = await Promise.all([win.isMaximized(), win.isFullscreen()]);
-            setDesktopWindowMaximized(max || full);
+            setDesktopWindowMaximized((prev) => (prev === (max || full) ? prev : max || full));
           } catch {
             // ignore
           }
         };
         await sync();
         unlisten = await win.onResized(() => {
-          void sync();
+          markWindowResizing();
+          if (syncTimer !== null) window.clearTimeout(syncTimer);
+          syncTimer = window.setTimeout(() => {
+            syncTimer = null;
+            void sync();
+          }, 140);
         });
       })
       .catch(() => {});
     return () => {
+      if (syncTimer !== null) window.clearTimeout(syncTimer);
       if (unlisten) unlisten();
     };
-  }, [inDesktopShell]);
+  }, [inDesktopShell, markWindowResizing]);
+
+  const inlineSidebarVisible = showSidebar && cockpitTier !== 'narrow';
+  const inlineInspectorVisible = showInspector && cockpitTier === 'wide';
+  const overlaySidebarVisible = cockpitTier === 'narrow' && overlayPane === 'sidebar';
+  const overlayInspectorVisible = cockpitTier !== 'wide' && overlayPane === 'inspector';
+  const effectiveSidebarOpen = inlineSidebarVisible || overlaySidebarVisible;
+  const effectiveInspectorOpen = inlineInspectorVisible || overlayInspectorVisible;
+  const inspectorAlertCount = useMemo(() => {
+    if (!activeRun) return 0;
+    const broken = activeRun.compilerCheck?.brokenExternalCallers ?? 0;
+    const pendingCrit = activeRun.findings.filter(
+      (f) => !f.shadow && f.decision === 'pending' && f.severity === 'critical'
+    ).length;
+    return broken + pendingCrit;
+  }, [activeRun]);
 
   return (
     <div
-      className={`flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] ${
+      className={`flex h-full w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] ${
         inDesktopShell && !desktopWindowMaximized ? framelessRadiusClass : ''
       }`}
     >
@@ -6088,11 +6340,11 @@ export const App: React.FC = () => {
         backgroundProgressPercent={scanProgress?.percent}
         onShowScanProgress={() => setDismissedRunningOverlay(false)}
         rescanning={rescanning}
-        onRescanRun={() => void handleRescanRun()}
-        onResumeRun={activeRun ? () => void handleResumeRun(activeRun) : undefined}
-        showSidebar={showSidebar}
+        onRescanRun={() => setPendingTaskConfirm('rescan')}
+        onResumeRun={activeRun ? () => setPendingTaskConfirm('resume-ai') : undefined}
+        showSidebar={effectiveSidebarOpen}
         onToggleSidebar={handleToggleSidebar}
-        showInspector={showInspector}
+        showInspector={effectiveInspectorOpen}
         onToggleInspector={handleToggleInspector}
         onGoHome={handleGoHome}
         onOpenRuleStudio={() => {
@@ -6118,7 +6370,13 @@ export const App: React.FC = () => {
         liveWatchRefreshing={liveWatchRefreshing}
         liveWatchResolvedDelta={liveWatchResolvedDelta}
         repoUpdateNotice={repoUpdateNotice}
-        onToggleLiveWatch={handleToggleLiveWatch}
+        onToggleLiveWatch={() => {
+          if (liveWatchActive) {
+            handleToggleLiveWatch();
+          } else {
+            setPendingTaskConfirm('enable-live-watch');
+          }
+        }}
         editors={editors}
         selectedEditor={selectedEditor}
         onSelectEditor={handleSelectEditor}
@@ -6163,13 +6421,30 @@ export const App: React.FC = () => {
                 .join(', ')}`
             : undefined
         }
-        onOpenIsolatedWorkspace={() => void handleOpenActiveRunIsolatedWorkspace()}
+        onOpenIsolatedWorkspace={() => {
+          if (activeRun?.isolatedWorkspace?.id) {
+            void handleOpenActiveRunIsolatedWorkspace();
+          } else {
+            setPendingTaskConfirm('isolate-workspace');
+          }
+        }}
         isolatedWorkspaceLiveUrl={activeWorkspaceLiveUrl}
         isolatingActiveRun={isolatingActiveRun}
+        windowMaximized={desktopWindowMaximized}
+        onBeforeWindowResize={markWindowResizing}
       />
 
       {/* Main Content Stage: Launchpad | Scan Progress | 3-Pane Cockpit */}
+      <AnimatePresence mode="wait" initial={false}>
       {showScanOverlay ? (
+        <motion.div
+          key="stage-scan"
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
+          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
         <ScanProgressOverlay
           run={activeRun}
           progress={scanProgress}
@@ -6187,7 +6462,16 @@ export const App: React.FC = () => {
           onEnterLiveReview={() => void handleEnterLiveReview()}
           resuming={startingRun}
         />
+        </motion.div>
       ) : !activeRun ? (
+        <motion.div
+          key="stage-launchpad"
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
+          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
         <WelcomeSetup
           envStatus={envStatus}
           engineOffline={engineOffline}
@@ -6211,6 +6495,27 @@ export const App: React.FC = () => {
           onWorkspaceDeleted={(wsId, deletedRunIds) =>
             handleIsolatedWorkspaceDeleted(wsId, deletedRunIds)
           }
+          onLocalBranchDeleted={(deletedBranch, switchedToBranch) => {
+            setRepoInfo((prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                ...(switchedToBranch ? { currentBranch: switchedToBranch } : {}),
+                ...(deletedBranch
+                  ? {
+                      branches: prev.branches.filter((b) => b !== deletedBranch),
+                      prs: prev.prs.filter(
+                        (p) => !(p.source === 'local-branch' && p.headRef === deletedBranch)
+                      )
+                    }
+                  : {})
+              };
+            });
+            const targetPath = repoInfo?.repoPath || repoPath;
+            if (targetPath) {
+              void refreshRepoInfoSilent(targetPath, { localOnly: true });
+            }
+          }}
           onOpenRun={(id) => void attachToRun(id)}
           onResumeRun={(run) => void handleResumeRun(run)}
           onDeleteRun={(id) => void handleDeleteRun(id)}
@@ -6227,8 +6532,16 @@ export const App: React.FC = () => {
           onOpenAutopilot={handleOpenAutopilot}
           onOpenTeamMemory={handleOpenTeamMemory}
         />
+        </motion.div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <motion.div
+          key={`stage-cockpit-${activeRun.id}`}
+          initial={{ opacity: 0, y: 5 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
+          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
           {/* Workspace Page 1: Code Diff 3-Pane Cockpit (kept mounted to preserve diff scroll & filter state) */}
           <div
             className={
@@ -6253,9 +6566,16 @@ export const App: React.FC = () => {
             onOpenBriefing={handleOpenBriefingOverview}
             onAcceptAllAstHigh={handleAcceptAllAstHigh}
             onAcceptTabPending={handleAcceptTabPending}
+            onDismissTabPending={handleDismissTabPending}
             batchBusy={batchBusy}
             zenMode={zenMode}
             onToggleZenMode={handleToggleZenMode}
+            showSidebar={effectiveSidebarOpen}
+            onToggleSidebar={handleToggleSidebar}
+            showInspector={effectiveInspectorOpen}
+            onToggleInspector={handleToggleInspector}
+            inspectorAlertCount={inspectorAlertCount}
+            acceptedCount={acceptedCount}
             onOpenArchitectureGraph={handleOpenArchitectureGraph}
             onOpenVerificationStudio={handleOpenVerificationStudio}
             externalBlastCount={externalBlastCount}
@@ -6268,14 +6588,20 @@ export const App: React.FC = () => {
             onOpenPrHealer={handleOpenPrHealer}
           />
 
-          {/* 3-Pane Resizable Review Cockpit */}
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            {/* Left Pane: Angular Units + Noise Drawer */}
-            {showSidebar && (
+          {/* 3-Pane Responsive Review Cockpit (auto-collapses to Overlay Drawers at <1260px / <920px) */}
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            {/* Left Pane: Angular Units + Noise Drawer (Inline on wide & compact tiers) */}
+            {inlineSidebarVisible && (
               <>
                 <UnitSidebar
                   runId={activeRun.id}
-                  width={sidebarWidth}
+                  width={
+                    inlineInspectorVisible
+                      ? `min(${sidebarWidth}px, max(200px, calc((100vw - 440px) * 0.46)))`
+                      : cockpitTier === 'compact'
+                        ? `min(${sidebarWidth}px, clamp(220px, 24vw, 272px))`
+                        : `min(${sidebarWidth}px, max(200px, calc(100vw - 440px)))`
+                  }
                   units={activeRun.units}
                   orderedUnits={visibleOrderedUnits}
                   clusters={activeRun.clusters}
@@ -6365,6 +6691,7 @@ export const App: React.FC = () => {
               onDeleteManualFinding={handleDeleteManualFinding}
               onBatchUpdateRule={handleBatchUpdateRule}
               onAcceptFilePending={handleAcceptFilePending}
+              onDismissFilePending={handleDismissFilePending}
               onCreateRuleFromFinding={handleCreateRuleFromFinding}
               onCopySuccess={handleCopySuccess}
               batchBusy={batchBusy}
@@ -6378,10 +6705,17 @@ export const App: React.FC = () => {
               onOpenAiBudget={handleOpenAiBudget}
               onOpenCrossExam={handleOpenCrossExam}
               onOpenPrHealer={handleOpenPrHealer}
+              onOpenExport={(tab) => handleOpenExport(tab ?? 'github')}
+              totalRunFindingsCount={nonShadowFindings.length}
+              allUnitsReviewed={
+                reviewableUnits.length > 0 && reviewedCount >= reviewableUnits.length
+              }
+              acceptedFindingsCount={acceptedCount}
+              healthScore={activeRun.summary.healthScore}
             />
 
-            {/* Right Pane: Drag-Resizable Collapsible Contextual Inspector */}
-            {showInspector && (
+            {/* Right Pane: Drag-Resizable Collapsible Contextual Inspector (Inline on wide tier) */}
+            {inlineInspectorVisible && (
               <>
                 <div
                   role="separator"
@@ -6392,7 +6726,11 @@ export const App: React.FC = () => {
                   title="Kéo để thay đổi độ rộng Inspector"
                 />
                 <InspectorDrawer
-                  width={inspectorWidth}
+                  width={
+                    inlineSidebarVisible
+                      ? `min(${inspectorWidth}px, max(260px, calc((100vw - 440px) * 0.54)))`
+                      : `min(${inspectorWidth}px, max(260px, calc(100vw - 440px)))`
+                  }
                   run={activeRun}
                   selectedUnit={selectedUnit}
                   activeTab={inspectorTab}
@@ -6401,7 +6739,7 @@ export const App: React.FC = () => {
                   onPeekFile={handlePeekFile}
                   onUnacceptFinding={handleUnacceptFinding}
                   onDeleteManualFinding={handleDeleteManualFinding}
-                  onOpenExport={handleOpenExport}
+                  onOpenExport={(tab) => handleOpenExport(tab ?? 'github')}
                   appliedPatches={appliedPatches}
                   applyingFindingId={applyingFindingId}
                   undoingPatchId={undoingPatchId}
@@ -6414,20 +6752,106 @@ export const App: React.FC = () => {
                 />
               </>
             )}
+
+            {/* Responsive Overlay Drawers on Compact (<1260px) & Narrow (<920px) Viewports */}
+            {(overlaySidebarVisible || overlayInspectorVisible) && (
+              <div
+                aria-hidden="true"
+                onClick={() => setOverlayPane('none')}
+                className="absolute inset-0 z-30 bg-black/35 backdrop-blur-[1px] transition-opacity"
+              />
+            )}
+
+            {overlaySidebarVisible && (
+              <div className="absolute inset-y-0 left-0 z-40 flex h-full max-w-[calc(100%-40px)]">
+                <UnitSidebar
+                  isOverlay
+                  onCloseOverlay={() => setOverlayPane('none')}
+                  runId={activeRun.id}
+                  width={`min(${Math.max(264, Math.min(320, sidebarWidth))}px, calc(100vw - 40px))`}
+                  units={activeRun.units}
+                  orderedUnits={visibleOrderedUnits}
+                  clusters={activeRun.clusters}
+                  findings={activeRun.findings}
+                  activeTab={activeTab}
+                  selectedUnitId={selectedUnitId}
+                  selectedFilePath={effectiveFilePath}
+                  groupMode={groupMode}
+                  onChangeGroupMode={setGroupMode}
+                  search={sidebarSearch}
+                  onChangeSearch={setSidebarSearch}
+                  onlyWithFindings={onlyWithFindings}
+                  onToggleOnlyWithFindings={handleToggleOnlyWithFindings}
+                  onlyHighSeverity={onlyHighSeverity}
+                  onToggleOnlyHighSeverity={handleToggleOnlyHighSeverity}
+                  hideReviewed={hideReviewed}
+                  onToggleHideReviewed={handleToggleHideReviewed}
+                  changedFilesCount={changedFilesSincePrevSet.size}
+                  changedFilesSet={changedFilesSincePrevSet}
+                  onlyChangedSincePrevRun={onlyChangedSincePrevRun}
+                  onToggleOnlyChangedSincePrevRun={handleToggleOnlyChangedSincePrevRun}
+                  reviewedUnitIds={reviewedUnitIds}
+                  onSelectUnit={handleSelectUnit}
+                  onResetFilters={() => {
+                    setActiveTab('all');
+                    setSidebarSearch('');
+                    setOnlyWithFindings(false);
+                    setOnlyHighSeverity(false);
+                    setHideReviewed(false);
+                    setOnlyChangedSincePrevRun(false);
+                  }}
+                />
+              </div>
+            )}
+
+            {overlayInspectorVisible && (
+              <div className="absolute inset-y-0 right-0 z-40 flex h-full max-w-[calc(100%-40px)]">
+                <InspectorDrawer
+                  isOverlay
+                  onCloseOverlay={() => setOverlayPane('none')}
+                  width={`min(${Math.max(320, Math.min(400, inspectorWidth))}px, calc(100vw - 40px))`}
+                  run={activeRun}
+                  selectedUnit={selectedUnit}
+                  activeTab={inspectorTab}
+                  onChangeTab={setInspectorTab}
+                  onJumpToFile={handleJumpToFile}
+                  onPeekFile={handlePeekFile}
+                  onUnacceptFinding={handleUnacceptFinding}
+                  onDeleteManualFinding={handleDeleteManualFinding}
+                  onOpenExport={(tab) => handleOpenExport(tab ?? 'github')}
+                  appliedPatches={appliedPatches}
+                  applyingFindingId={applyingFindingId}
+                  undoingPatchId={undoingPatchId}
+                  onApplyLocalFix={handleApplyLocalFix}
+                  onUndoLocalPatch={handleUndoLocalPatch}
+                  onOpenInEditor={handleOpenInEditor}
+                  editorLabel={editorLabel}
+                  onOpenCrossExam={handleOpenCrossExam}
+                  onOpenPrHealer={handleOpenPrHealer}
+                />
+              </div>
+            )}
           </div>
 
           {/* Floating Borderless Zen Mode Exit Pill — bottom-right so it never overlaps left-aligned code */}
-          {zenMode && (
-            <button
-              type="button"
-              onClick={handleToggleZenMode}
-              className="fixed right-4 bottom-3 z-30 flex items-center gap-1.5 rounded-full bg-[var(--bg-elevated)]/92 px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-md backdrop-blur-md transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-              title="Khôi phục Sidebar & Inspector (Phím Z)"
-            >
-              <Minimize2 className="h-3 w-3 shrink-0" />
-              <span>Thoát chế độ Zen (Z)</span>
-            </button>
-          )}
+          <AnimatePresence>
+            {zenMode && (
+              <motion.button
+                key="zen-exit-pill"
+                type="button"
+                initial={{ opacity: 0, y: 12, scale: 0.94 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 10, scale: 0.95 }}
+                transition={SPRING_POPOVER}
+                onClick={handleToggleZenMode}
+                className="prism-pressable fixed right-4 bottom-3 z-30 flex items-center gap-1.5 rounded-full bg-[var(--bg-elevated)]/92 px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-md backdrop-blur-md transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                title="Khôi phục Sidebar & Inspector (Phím Z)"
+              >
+                <Minimize2 className="h-3 w-3 shrink-0" />
+                <span>Thoát chế độ Zen (Z)</span>
+              </motion.button>
+            )}
+          </AnimatePresence>
           </div>
 
           {/* Workspace Page 2: Sơ đồ Kiến trúc & Bản đồ PR (Full-Bleed Workspace Page) */}
@@ -6491,8 +6915,9 @@ export const App: React.FC = () => {
               />
             </Suspense>
           )}
-        </div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Lazy-Loaded Modals */}
       <Suspense fallback={null}>
@@ -6517,7 +6942,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {ruleStudioOpen && (
+        {stickyRuleStudioMounted && (
           <RuleStudioModal
             open={ruleStudioOpen}
             repoPath={activeRun?.repoPath || repoPath || ''}
@@ -6533,7 +6958,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {exportModal.open && (
+        {stickyExportMounted && (
           <ExportActionModal
             open={exportModal.open}
             initialTab={exportModal.tab}
@@ -6541,10 +6966,13 @@ export const App: React.FC = () => {
             onClose={() => setExportModal((prev) => ({ ...prev, open: false }))}
             onNotify={notify}
             onDeleteIsolatedWorkspace={(wsId) => handleDeleteIsolatedWorkspaceById(wsId)}
+            onEditFindingMessage={(findingId, editedMessage) =>
+              handleUpdateFinding(findingId, { editedMessage }, { silentUndo: true })
+            }
           />
         )}
 
-        {commandState.open && (
+        {stickyCommandMounted && (
           <CommandPalette
             open={commandState.open}
             initialMode={commandState.mode}
@@ -6555,6 +6983,9 @@ export const App: React.FC = () => {
             onJumpToDiffLine={handleJumpToDiffLine}
             onSelectTab={handleChangeTab}
             onAcceptAllAstHigh={handleAcceptAllAstHigh}
+            activeTab={activeTab}
+            activeTabPendingCount={activeTabBulkPendingCount}
+            onDismissTabPending={handleDismissTabPending}
             onOpenBriefing={handleOpenBriefingOverview}
             onOpenArchitectureGraph={handleOpenArchitectureGraph}
             onOpenVerificationStudio={handleOpenVerificationStudio}
@@ -6754,10 +7185,10 @@ export const App: React.FC = () => {
           />
         )}
 
-        {workspaceSandboxId && (
+        {stickyWorkspaceSandboxMounted && lastWorkspaceSandboxIdRef.current && (
           <IsolatedWorkspaceModal
             open={Boolean(workspaceSandboxId)}
-            workspaceId={workspaceSandboxId}
+            workspaceId={workspaceSandboxId ?? lastWorkspaceSandboxIdRef.current}
             editorLabel={editorLabel}
             onClose={() => setWorkspaceSandboxId(null)}
             onWorkspaceDeleted={(wsId, deletedRunIds) =>
@@ -6775,7 +7206,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {updateModalOpen && updateState.update && (
+        {stickyUpdateModalMounted && updateState.update && (
           <AppUpdateModal
             isOpen={updateModalOpen}
             phase={updateState.phase}
@@ -6801,6 +7232,163 @@ export const App: React.FC = () => {
           />
         )}
       </Suspense>
+
+      {/* Topbar Task Confirmation Dialog — Clear explanation before executing tasks */}
+      {(() => {
+        const prLabel = activeRun
+          ? `${activeRun.pr.number ? `#${activeRun.pr.number} ` : ''}${activeRun.pr.title}`
+          : '';
+        const providerMeta = PROVIDER_META[provider];
+        const isWt = Boolean(activeRun && inferWorkingTreeMode(activeRun.pr));
+        const modalConfig: Omit<ActionConfirmModalProps, 'open' | 'onCancel'> | null =
+          pendingTaskConfirm === 'rescan' && activeRun
+            ? {
+                tone: 'violet',
+                icon: <RefreshCw className="h-5 w-5" />,
+                title: isWt
+                  ? 'Quét lại Working Tree?'
+                  : 'Quét lại PR (Incremental Re-Review)?',
+                subtitle: `${activeRun.repoName} · ${prLabel}`,
+                summary:
+                  'PrismReview sẽ kéo diff mới nhất và đối chiếu Delta với phiên hiện tại để phát hiện lỗi mới hoặc đánh dấu các lỗi bạn vừa sửa.',
+                bullets: [
+                  {
+                    label: 'Bảo toàn quyết định cũ',
+                    detail:
+                      'Các nhận xét đã Accept/Dismiss ở vùng code không đổi vẫn được giữ nguyên.'
+                  },
+                  {
+                    label: 'Động cơ phân tích',
+                    detail:
+                      provider === 'ast-only'
+                        ? `${providerMeta.label} — chạy 100% local, chi phí 0đ.`
+                        : `${providerMeta.label} — chạy AST + AI cho các phần thay đổi mới.`
+                  },
+                  {
+                    label: 'An toàn với Git',
+                    detail: 'Chỉ đọc diff & cây code, không sửa file hoặc commit trong repo của bạn.'
+                  }
+                ],
+                note:
+                  repoUpdateNotice
+                    ? 'Phát hiện repo vừa có thay đổi mới — nên quét lại để đồng bộ kết quả review.'
+                    : 'Bạn có thể hủy phiên bất cứ lúc nào nếu không cần chờ quét xong.',
+                confirmLabel: 'Bắt đầu quét lại',
+                busy: rescanning,
+                onConfirm: () => {
+                  setPendingTaskConfirm(null);
+                  void handleRescanRun();
+                }
+              }
+            : pendingTaskConfirm === 'isolate-workspace' && activeRun
+              ? {
+                  tone: 'cyan',
+                  icon: <Layers className="h-5 w-5" />,
+                  title: 'Tạo thư mục cô lập riêng cho PR này?',
+                  subtitle: `${activeRun.repoName} · ${prLabel}`,
+                  summary:
+                    'Tạo một bản checkout độc lập hoàn toàn cho PR này để bạn cài dependencies, chạy dev server và test trực tiếp trên máy local.',
+                  bullets: [
+                    {
+                      label: 'Thư mục tách biệt',
+                      detail:
+                        'Được tạo riêng trong `~/.prism-review/workspaces/prs/` bằng Git worktree/clone, không đụng tới nhánh đang code dở.'
+                    },
+                    {
+                      label: 'Chạy & Test ngay trên local',
+                      detail:
+                        'Tự nhận diện lệnh install / dev / test, cấp cổng riêng tránh trùng port và xem log realtime.'
+                    },
+                    {
+                      label: 'Dọn dẹp 1 chạm',
+                      detail:
+                        'Sau khi review xong bạn có thể bấm nút xóa để gỡ sạch thư mục & giải phóng dung lượng.'
+                    }
+                  ],
+                  note: 'Quá trình chuẩn bị thường mất vài giây tùy kích thước repo; không tốn token AI.',
+                  confirmLabel: 'Tạo thư mục cô lập',
+                  busy: isolatingActiveRun,
+                  onConfirm: () => {
+                    setPendingTaskConfirm(null);
+                    void handleOpenActiveRunIsolatedWorkspace();
+                  }
+                }
+              : pendingTaskConfirm === 'enable-live-watch' && activeRun
+                ? {
+                    tone: 'emerald',
+                    icon: <Radio className="h-5 w-5" />,
+                    title: 'Bật Live Watch tự động theo dõi?',
+                    subtitle: `${activeRun.repoName} · ${isWt ? 'Working Tree' : activeRun.pr.headRef}`,
+                    summary: isWt
+                      ? 'Tự động phát hiện khi bạn lưu file, git add hoặc git commit và quét lại ngay để cập nhật số lỗi đã khắc phục.'
+                      : 'Tự động phát hiện commit mới trên nhánh local và quét lại Delta ngay sau mỗi lần commit qua CLI.',
+                    bullets: [
+                      {
+                        label: 'Quét nền siêu nhẹ (0đ)',
+                        detail:
+                          'Chạy phân tích AST cục bộ tự động, không gọi AI trả phí và không làm gián đoạn màn hình đang xem.'
+                      },
+                      {
+                        label: 'Cập nhật Delta trực tiếp',
+                        detail:
+                          'Hiển thị ngay số lỗi vừa giảm (-N lỗi) trên thanh Topbar khi bạn fix code.'
+                      },
+                      {
+                        label: 'Tắt dễ dàng',
+                        detail: 'Bấm lại vào biểu tượng Live Watch bất cứ lúc nào để dừng theo dõi.'
+                      }
+                    ],
+                    confirmLabel: 'Bật Live Watch',
+                    onConfirm: () => {
+                      setPendingTaskConfirm(null);
+                      handleToggleLiveWatch();
+                    }
+                  }
+                : pendingTaskConfirm === 'resume-ai' && activeRun
+                  ? {
+                      tone: 'amber',
+                      icon: <Sparkles className="h-5 w-5" />,
+                      title: 'Tiếp tục chạy các batch AI từ Checkpoint?',
+                      subtitle: `${activeRun.repoName} · ${prLabel}`,
+                      summary:
+                        'Phiên review trước tạm dừng do giới hạn tốc độ (rate-limit). PrismReview sẽ tiếp tục chạy nốt các batch còn lại từ điểm đã lưu.',
+                      bullets: [
+                        {
+                          label: 'Không chạy lại phần đã xong',
+                          detail:
+                            'Toàn bộ nhận xét & checkpoint đã hoàn thành trước đó được tái sử dụng nguyên vẹn.'
+                        },
+                        {
+                          label: 'Động cơ AI',
+                          detail: `Tiếp tục với ${PROVIDER_META[activeRun.provider].label}.`
+                        }
+                      ],
+                      confirmLabel: 'Tiếp tục quét AI',
+                      busy: startingRun,
+                      onConfirm: () => {
+                        setPendingTaskConfirm(null);
+                        void handleResumeRun(activeRun);
+                      }
+                    }
+                  : null;
+
+        return (
+          <ActionConfirmModal
+            open={Boolean(modalConfig)}
+            tone={modalConfig?.tone ?? 'violet'}
+            icon={modalConfig?.icon ?? <RefreshCw className="h-5 w-5" />}
+            title={modalConfig?.title ?? ''}
+            subtitle={modalConfig?.subtitle}
+            summary={modalConfig?.summary ?? ''}
+            bullets={modalConfig?.bullets ?? []}
+            note={modalConfig?.note}
+            confirmLabel={modalConfig?.confirmLabel ?? 'Xác nhận'}
+            busy={modalConfig?.busy}
+            onConfirm={modalConfig?.onConfirm ?? (() => setPendingTaskConfirm(null))}
+            onCancel={() => setPendingTaskConfirm(null)}
+          />
+        );
+      })()}
 
       {/* Bottom-Right macOS HUD Toasts (with Undo Action Support) */}
       <ToastHost toasts={toasts} onDismiss={dismissToast} />

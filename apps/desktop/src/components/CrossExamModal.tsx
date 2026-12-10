@@ -842,7 +842,7 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                     Bác bỏ (Refuted)
                   </div>
                   <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    Đã có biện pháp xử lý / <code className="font-mono">prism-ignore</code> hoặc lệch dòng — loại bỏ chỉ với 1 click.
+                    Đã có biện pháp xử lý / <code className="whitespace-nowrap rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[10.5px]">prism-ignore</code> hoặc lệch dòng — loại bỏ chỉ với 1 click.
                   </p>
                 </div>
               </div>

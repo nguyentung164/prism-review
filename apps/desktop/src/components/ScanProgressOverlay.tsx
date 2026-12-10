@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { motion } from 'motion/react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -18,6 +19,12 @@ import {
 } from 'lucide-react';
 import type { ReviewProvider, ReviewRun, ScanProgressEvent } from '@prism/shared';
 import { formatCompactTokens, formatUsd, PROVIDER_META } from '../utils/format';
+import {
+  AnimatedNumber,
+  AnimatedProgressBar,
+  SPRING_MODAL,
+  staggerDelay
+} from './motion/PrismMotion';
 
 export interface PendingScanMeta {
   repoName: string;
@@ -64,7 +71,7 @@ const PIPELINE_STEPS: Array<{
   {
     id: 'deterministic',
     label: 'AST 100%, Trùng lặp & Lệch chuẩn',
-    sub: 'Phân tích Angular AST, tìm đẻ thừa & drift',
+    sub: 'Phân tích AST, tìm trùng lặp & lệch chuẩn',
     stages: ['running-ast', 'checking-duplicates', 'checking-consistency'],
     icon: <FileCode2 className="h-4 w-4" />
   },
@@ -252,7 +259,12 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
 
   return (
     <div className="prism-aura relative flex flex-1 items-center justify-center overflow-y-auto p-6">
-      <div className="prism-modal animate-fade-slide-up w-full max-w-2xl rounded-2xl p-6">
+      <motion.div
+        initial={{ opacity: 0, scale: 0.975, y: 12 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        transition={SPRING_MODAL}
+        className="prism-modal w-full max-w-2xl rounded-2xl p-6 will-change-transform"
+      >
         {/* Header */}
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -283,7 +295,14 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
               </h2>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
                 {activeOverlayRun
-                  ? `${activeOverlayRun.repoName} · ${activeOverlayRun.pr.number ? `#${activeOverlayRun.pr.number} ` : ''}${activeOverlayRun.pr.title}`
+                  ? `${activeOverlayRun.repoName} · ${
+                      activeOverlayRun.pr.number &&
+                      !new RegExp(`^(?:PR\\s*)?#${activeOverlayRun.pr.number}\\b`, 'i').test(
+                        activeOverlayRun.pr.title.trim()
+                      )
+                        ? `#${activeOverlayRun.pr.number} `
+                        : ''
+                    }${activeOverlayRun.pr.title}`
                   : pendingMeta
                     ? `${pendingMeta.repoName} · ${pendingMeta.targetLabel}`
                     : progress?.message || 'Đang khởi tạo pipeline...'}
@@ -293,7 +312,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
 
           <div className="text-right">
             <div className="font-mono text-2xl font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
-              {percent}%
+              <AnimatedNumber value={percent} durationMs={340} format={(n) => `${Math.round(n)}%`} />
             </div>
             {displayProvider && (
               <div className="text-[10px] font-medium text-[var(--text-muted)]">
@@ -304,16 +323,18 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
         </div>
 
         {/* Sleek Progress Bar */}
-        <div className="mt-5 h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface-2)]">
-          <div
-            className={`h-full rounded-full transition-all duration-500 ${
+        <div className="mt-5">
+          <AnimatedProgressBar
+            percent={Math.max(4, percent)}
+            heightClassName="h-2"
+            sheen={!isPaused && !isError && !isCompleted}
+            barClassName={
               isPaused
                 ? 'bg-gradient-to-r from-amber-500 to-orange-400'
                 : isError
                   ? 'bg-rose-500'
                   : 'bg-gradient-to-r from-violet-500 via-indigo-400 to-cyan-400'
-            }`}
-            style={{ width: `${Math.max(4, percent)}%` }}
+            }
           />
         </div>
 
@@ -381,9 +402,12 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
             const failedHere = idx === currentIdx && isError;
 
             return (
-              <div
+              <motion.div
                 key={step.id}
-                className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 transition-all ${
+                initial={{ opacity: 0, x: -6 }}
+                animate={{ opacity: 1, x: 0 }}
+                transition={{ delay: staggerDelay(idx, 0.04, 0.16), duration: 0.2 }}
+                className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 transition-colors duration-200 ${
                   active
                     ? 'bg-violet-500/12'
                     : pausedHere
@@ -441,7 +465,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                           ? 'Lỗi'
                           : 'Chờ'}
                 </span>
-              </div>
+              </motion.div>
             );
           })}
         </div>
@@ -593,7 +617,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                       setConfirmingCancel(false);
                       onCancel();
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500/22 px-3.5 py-1.5 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-500/32 dark:text-rose-200"
+                    className="prism-pressable inline-flex items-center gap-1.5 rounded-xl bg-rose-500/22 px-3.5 py-1.5 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-500/32 dark:text-rose-200"
                   >
                     <XCircle className="h-3.5 w-3.5" />
                     Xác nhận hủy?
@@ -603,7 +627,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmingCancel(true)}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-rose-500/12 px-3.5 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-500/22 dark:text-rose-300"
+                  className="prism-pressable inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-rose-500/12 px-3.5 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-500/22 dark:text-rose-300"
                 >
                   <XCircle className="h-3.5 w-3.5" />
                   Hủy phiên
@@ -612,7 +636,7 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
             </div>
           )}
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 };

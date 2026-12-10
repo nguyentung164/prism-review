@@ -26,6 +26,18 @@ export interface ScanRepoDNAOptions {
   baseRef?: string;
   /** Optional normalized relative paths to exclude from baseline DNA */
   excludePaths?: Iterable<string>;
+  /** Optional AbortSignal to stop DNA scanning immediately when the user cancels a run */
+  signal?: AbortSignal;
+}
+
+function throwIfDnaAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error('Run cancelled by user');
+  }
+}
+
+function yieldDnaEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 const execFile = promisify(execFileCb);
@@ -1157,9 +1169,11 @@ function isIncludedDnaPath(relPath: string, excludeSet?: Set<string>): 'ts' | 'h
 async function readGitBlobsBatch(
   resolvedRoot: string,
   entries: Array<{ relPath: string; sha: string }>,
+  signal?: AbortSignal,
 ): Promise<Map<string, string>> {
   const result = new Map<string, string>();
   if (entries.length === 0) return result;
+  throwIfDnaAborted(signal);
 
   const stdoutBuf = await new Promise<Buffer | null>((resolve) => {
     const child = spawn('git', ['cat-file', '--batch'], {
@@ -1169,26 +1183,51 @@ async function readGitBlobsBatch(
     });
     const chunks: Buffer[] = [];
     let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        resolve(null);
+      }
+    };
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
+        cleanup();
         child.kill();
         resolve(null);
       }
     }, 15_000);
 
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
     child.on('error', () => {
       if (!settled) {
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         resolve(null);
       }
     });
     child.on('close', (code) => {
       if (!settled) {
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         resolve(code === 0 ? Buffer.concat(chunks) : null);
       }
     });
@@ -1196,6 +1235,8 @@ async function readGitBlobsBatch(
     const input = entries.map((e) => e.sha).join('\n') + '\n';
     child.stdin.end(input, 'utf8');
   });
+
+  throwIfDnaAborted(signal);
 
   if (!stdoutBuf) return result;
 
@@ -1229,20 +1270,24 @@ async function loadDnaFilesFromGitRef(
   gitRef: string,
   maxFiles: number,
   excludeSet?: Set<string>,
+  signal?: AbortSignal,
 ): Promise<{
   tsEntries: Array<{ relPath: string; content: string }>;
   htmlEntries: Array<{ relPath: string; content: string }>;
   packageJsonContent?: string;
 } | null> {
+  throwIfDnaAborted(signal);
   let treeRaw: string;
   try {
     const { stdout } = await execFile('git', ['ls-tree', '-r', '-z', gitRef], {
       cwd: resolvedRoot,
       maxBuffer: 16 * 1024 * 1024,
       timeout: 10_000,
+      signal,
     });
     treeRaw = stdout;
   } catch {
+    throwIfDnaAborted(signal);
     return null;
   }
 
@@ -1277,7 +1322,8 @@ async function loadDnaFilesFromGitRef(
   }
 
   const allToRead = [...tsMeta, ...htmlMeta, ...(pkgMeta ? [pkgMeta] : [])];
-  const contentMap = await readGitBlobsBatch(resolvedRoot, allToRead);
+  const contentMap = await readGitBlobsBatch(resolvedRoot, allToRead, signal);
+  throwIfDnaAborted(signal);
 
   // Fallback to `git show <gitRef>:<relPath>` if batch cat-file failed
   if (contentMap.size === 0 && allToRead.length > 0) {
@@ -1286,10 +1332,12 @@ async function loadDnaFilesFromGitRef(
     await Promise.all(
       Array.from({ length: workers }, async () => {
         while (cursor < allToRead.length) {
+          if (signal?.aborted) return;
           const item = allToRead[cursor++];
           try {
             const { stdout } = await execFile('git', ['show', `${gitRef}:${item.relPath}`], {
               cwd: resolvedRoot,
+              signal,
               maxBuffer: 4 * 1024 * 1024,
               timeout: 5000,
             });
@@ -1349,7 +1397,10 @@ export async function scanRepoDNA(
       )
     : undefined;
 
+  const signal = options?.signal;
+  throwIfDnaAborted(signal);
   const { headSha, baselineRef } = await resolveBaselineRefForDna(resolvedRoot, options?.baseRef);
+  throwIfDnaAborted(signal);
   const commitSha = baselineRef ?? headSha;
 
   let tsEntries: Array<{ relPath: string; content: string }> = [];
@@ -1357,8 +1408,9 @@ export async function scanRepoDNA(
   let angularMajor: number | null = null;
 
   const fromGit = baselineRef
-    ? await loadDnaFilesFromGitRef(resolvedRoot, baselineRef, MAX_SCAN_FILES, excludeSet)
+    ? await loadDnaFilesFromGitRef(resolvedRoot, baselineRef, MAX_SCAN_FILES, excludeSet, signal)
     : null;
+  throwIfDnaAborted(signal);
 
   if (fromGit) {
     tsEntries = fromGit.tsEntries;
@@ -1425,7 +1477,15 @@ export async function scanRepoDNA(
 
   const baseApiCandidates = new Map<string, number>();
 
-  for (const { relPath, content } of tsEntries) {
+  let lastYieldTs = Date.now();
+  for (let entryIdx = 0; entryIdx < tsEntries.length; entryIdx++) {
+    if (entryIdx > 0 && (entryIdx % 25 === 0 || Date.now() - lastYieldTs >= 18)) {
+      throwIfDnaAborted(signal);
+      await yieldDnaEventLoop();
+      throwIfDnaAborted(signal);
+      lastYieldTs = Date.now();
+    }
+    const { relPath, content } = tsEntries[entryIdx];
     const dir = path.posix.dirname(relPath);
     // Parse TS AST ONCE per file and reuse across asset extraction + golden pattern profiling
     const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
@@ -1564,11 +1624,19 @@ export async function scanRepoDNA(
   }
 
   // Scan HTML templates for control flow style via `@angular/compiler` (ignores comments, attributes, plain text!)
-  for (const { content } of htmlEntries) {
+  for (let htmlIdx = 0; htmlIdx < htmlEntries.length; htmlIdx++) {
+    if (htmlIdx > 0 && (htmlIdx % 25 === 0 || Date.now() - lastYieldTs >= 18)) {
+      throwIfDnaAborted(signal);
+      await yieldDnaEventLoop();
+      throwIfDnaAborted(signal);
+      lastYieldTs = Date.now();
+    }
+    const { content } = htmlEntries[htmlIdx];
     const cfLines = findTemplateControlFlowLines(content);
     if (cfLines.modernLines.length > 0) modernControlFlowCount++;
     if (cfLines.legacyLines.length > 0) legacyControlFlowCount++;
   }
+  throwIfDnaAborted(signal);
 
   // Determine dominant BaseApiService if any (count references across repo files)
   let baseApiServiceName: string | undefined;

@@ -296,11 +296,16 @@ async function execGit(
   args: string[],
   timeoutMs = GIT_TIMEOUT_MS,
 ): Promise<{ stdout: string; stderr: string }> {
-  const { stdout, stderr } = await execFile('git', args, {
+  const effectiveArgs =
+    args[0] !== '--version' && !args.includes('core.longpaths=true')
+      ? ['-c', 'core.longpaths=true', ...args]
+      : args;
+  const { stdout, stderr } = await execFile('git', effectiveArgs, {
     cwd,
     timeout: timeoutMs,
     maxBuffer: GIT_MAX_BUFFER,
     env: process.env,
+    windowsHide: true,
   });
   return {
     stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),

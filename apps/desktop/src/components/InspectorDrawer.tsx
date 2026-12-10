@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { motion } from 'motion/react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -15,13 +16,13 @@ import {
   MinusCircle,
   Radio,
   RotateCcw,
-  Scale,
   Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
-  Wand2
+  Wand2,
+  X
 } from 'lucide-react';
 import type {
   AngularUnit,
@@ -33,6 +34,7 @@ import type {
   ReviewRun
 } from '@prism/shared';
 import { fileBasename, parseInlineMarkdown, SEVERITY_META, SOURCE_META } from '../utils/format';
+import { SPRING_BADGE, SlidingTabIndicator } from './motion/PrismMotion';
 
 function hasApplicableLocalFix(finding: Finding): boolean {
   if (finding.githubSuggestion !== undefined) return true;
@@ -99,7 +101,7 @@ function formatRepoBaselineHint(canonicalLabel: string, repoBaseline?: string): 
 export type InspectorTab = 'drift' | 'dna' | 'blast' | 'accepted';
 
 interface InspectorDrawerProps {
-  width: number;
+  width: number | string;
   run: ReviewRun;
   selectedUnit: AngularUnit | null;
   activeTab: InspectorTab;
@@ -118,6 +120,8 @@ interface InspectorDrawerProps {
   editorLabel?: string;
   onOpenCrossExam?: () => void;
   onOpenPrHealer?: () => void;
+  isOverlay?: boolean;
+  onCloseOverlay?: () => void;
 }
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
@@ -140,7 +144,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     onOpenInEditor,
     editorLabel,
     onOpenCrossExam,
-    onOpenPrHealer
+    onOpenPrHealer,
+    isOverlay = false,
+    onCloseOverlay
   }) => {
     const acceptedFindings = useMemo(
       () => run.findings.filter((f) => !f.shadow && f.decision === 'accepted'),
@@ -153,6 +159,59 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
         ).length,
       [run.findings]
     );
+    const brokenExternalCallers = run.compilerCheck?.brokenExternalCallers ?? 0;
+    const contextualAlert = useMemo(() => {
+      if (brokenExternalCallers <= 0 && pendingCriticalCount <= 0) return null;
+      if (!onOpenPrHealer && !onOpenCrossExam) return null;
+
+      if (brokenExternalCallers > 0 && onOpenPrHealer) {
+        return {
+          text:
+            pendingCriticalCount > 0
+              ? `${pendingCriticalCount} Critical · ${brokenExternalCallers} vỡ build`
+              : `${brokenExternalCallers} caller vỡ build`,
+          actionLabel: 'Tự chữa →',
+          onAction: onOpenPrHealer,
+          tooltip:
+            'Mở Worktree Healer (Tự chữa PR) để tự động sinh patch sửa lỗi và kiểm chứng build trong worktree cô lập'
+        };
+      }
+
+      if (pendingCriticalCount > 0 && onOpenCrossExam) {
+        return {
+          text:
+            brokenExternalCallers > 0
+              ? `${pendingCriticalCount} Critical · ${brokenExternalCallers} vỡ build`
+              : `${pendingCriticalCount} lỗi Critical chờ xử lý`,
+          actionLabel: 'Thẩm định →',
+          onAction: onOpenCrossExam,
+          tooltip:
+            'Mở Hội đồng Thẩm phán AI (Claude × Codex) để thẩm định sâu các lỗi Critical đang chờ xử lý'
+        };
+      }
+
+      if (onOpenPrHealer) {
+        return {
+          text: `${pendingCriticalCount} lỗi Critical chờ xử lý`,
+          actionLabel: 'Tự chữa →',
+          onAction: onOpenPrHealer,
+          tooltip:
+            'Mở Worktree Healer (Tự chữa PR) để tự động sinh patch sửa lỗi và kiểm chứng build trong worktree cô lập'
+        };
+      }
+
+      if (onOpenCrossExam) {
+        return {
+          text: `${brokenExternalCallers} caller vỡ build`,
+          actionLabel: 'Thẩm định →',
+          onAction: onOpenCrossExam,
+          tooltip:
+            'Mở Hội đồng Thẩm phán AI (Claude × Codex) để thẩm định sâu các lỗi đang chờ xử lý'
+        };
+      }
+
+      return null;
+    }, [brokenExternalCallers, pendingCriticalCount, onOpenPrHealer, onOpenCrossExam]);
 
     // Reconcile Inspector "Trùng lặp" tab with SummaryBar Tab 2 (Repo DNA duplicates + hygiene copy-paste blocks)
     const copyPasteFindings = useMemo(
@@ -266,8 +325,26 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     return (
       <aside
         style={{ width }}
-        className="flex shrink-0 flex-col bg-[var(--bg-elevated)]"
+        className={`flex shrink-0 flex-col bg-[var(--bg-elevated)] ${
+          isOverlay ? 'h-full shadow-2xl' : ''
+        }`}
       >
+        {isOverlay && onCloseOverlay && (
+          <div className="flex shrink-0 items-center justify-between px-3 pt-2.5 pb-0.5">
+            <span className="text-[11px] font-semibold tracking-tight text-[var(--text-secondary)]">
+              Inspector chi tiết
+            </span>
+            <button
+              type="button"
+              onClick={onCloseOverlay}
+              aria-label="Đóng Inspector"
+              title="Đóng Inspector (Esc)"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         {/* Contextual Mini-Tabs (Aligned cleanly with DiffWorkspace header) */}
         <div className="grid shrink-0 grid-cols-4 gap-1 px-2 py-2">
           {tabs.map((tab) => {
@@ -278,16 +355,26 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
                 type="button"
                 title={tab.tooltip}
                 onClick={() => onChangeTab(tab.id)}
-                className={`flex flex-col items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[10px] font-medium transition-all ${
+                className={`relative flex flex-col items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[10px] font-medium transition-colors ${
                   isActive
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                    ? 'text-[var(--text-primary)]'
                     : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
                 }`}
               >
-                <div className="flex items-center gap-1">
+                {isActive && (
+                  <SlidingTabIndicator
+                    layoutId="inspector-drawer-tab"
+                    className="rounded-lg bg-[var(--bg-surface)] shadow-sm"
+                  />
+                )}
+                <div className="relative z-10 flex items-center gap-1">
                   {tab.icon}
                   {typeof tab.count === 'number' && tab.count > 0 && (
-                    <span
+                    <motion.span
+                      key={`${tab.id}-${tab.count}`}
+                      initial={{ scale: 1.24 }}
+                      animate={{ scale: 1 }}
+                      transition={SPRING_BADGE}
                       className={`rounded-full px-1 font-mono text-[9px] font-bold tabular-nums ${
                         tab.id === 'accepted'
                           ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
@@ -297,53 +384,34 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
                       }`}
                     >
                       {tab.count}
-                    </span>
+                    </motion.span>
                   )}
                 </div>
-                <span className="truncate">{tab.label}</span>
+                <span className="relative z-10 truncate">{tab.label}</span>
               </button>
             );
           })}
         </div>
 
-        {/* Contextual AI Quick-Suggestion when Critical pending findings or broken compiler callers exist */}
-        {(pendingCriticalCount > 0 || (run.compilerCheck?.brokenExternalCallers ?? 0) > 0) &&
-          (onOpenCrossExam || onOpenPrHealer) && (
-            <div className="mx-2 mb-1 flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-rose-500/10 px-2.5 py-1.5">
-              <div className="flex min-w-0 items-center gap-1.5 text-[10.5px] font-semibold text-rose-700 dark:text-rose-300">
-                <AlertTriangle className="h-3 w-3 shrink-0" />
-                <span className="truncate">
-                  {pendingCriticalCount > 0
-                    ? `${pendingCriticalCount} lỗi Critical`
-                    : `${run.compilerCheck?.brokenExternalCallers ?? 0} vỡ build`}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                {onOpenCrossExam && (
-                  <button
-                    type="button"
-                    onClick={onOpenCrossExam}
-                    title="Mở Thẩm phán AI (Claude × Codex) để thẩm định sâu các lỗi Nghiêm trọng"
-                    className="inline-flex items-center gap-1 rounded-md bg-violet-500/16 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/26 dark:text-violet-300"
-                  >
-                    <Scale className="h-2.5 w-2.5" />
-                    <span>Thẩm phán</span>
-                  </button>
-                )}
-                {onOpenPrHealer && (
-                  <button
-                    type="button"
-                    onClick={onOpenPrHealer}
-                    title="Mở Tự chữa PR (PR Healer) để sinh patch & tự kiểm thử"
-                    className="inline-flex items-center gap-1 rounded-md bg-sky-500/16 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/26 dark:text-sky-300"
-                  >
-                    <Wand2 className="h-2.5 w-2.5" />
-                    <span>Tự chữa</span>
-                  </button>
-                )}
-              </div>
+        {/* Contextual single-action alert strip when broken build callers or pending Critical findings exist */}
+        {contextualAlert && (
+          <div className="mx-2 mb-1 flex items-center justify-between gap-2 rounded-xl bg-rose-500/10 px-2.5 py-1.5">
+            <div className="flex min-w-0 items-center gap-1.5 text-[10.5px] font-semibold text-rose-700 dark:text-rose-300">
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+              <span className="truncate" title={contextualAlert.text}>
+                {contextualAlert.text}
+              </span>
             </div>
-          )}
+            <button
+              type="button"
+              onClick={contextualAlert.onAction}
+              title={contextualAlert.tooltip}
+              className="shrink-0 whitespace-nowrap rounded-md bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-200"
+            >
+              {contextualAlert.actionLabel}
+            </button>
+          </div>
+        )}
 
         {/* Tab Content */}
         <div className="flex-1 overflow-y-auto p-3.5">
@@ -620,7 +688,7 @@ const RepoDnaPanel: React.FC<{
 
       <div>
         <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-[var(--text-primary)]">
-          <span>Trùng lặp &amp; Đẻ thừa phát hiện</span>
+          <span>Trùng lặp &amp; Dư thừa phát hiện</span>
           <span className="font-mono text-[10px] text-amber-700 tabular-nums dark:text-amber-300">
             {totalCount} mục
           </span>

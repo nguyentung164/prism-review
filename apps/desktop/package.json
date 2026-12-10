@@ -1,6 +1,6 @@
 {
   "name": "@prism/desktop",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "type": "module",
   "scripts": {
@@ -25,6 +25,7 @@
     "@tauri-apps/plugin-updater": "^2.14.1",
     "clsx": "^2.1.1",
     "lucide-react": "^0.487.0",
+    "motion": "^15.0.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

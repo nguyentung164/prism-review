@@ -1,6 +1,6 @@
 [package]
 name = "prism-review-companion"
-version = "0.1.7"
+version = "0.1.8"
 description = "PrismReview Companion — Native iOS, iPadOS & Android Thin Client for PrismReview"
 authors = ["PrismReview"]
 edition = "2021"

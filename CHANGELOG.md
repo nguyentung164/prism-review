@@ -3,6 +3,24 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.8] - 2026-12-10
+
+GitHub PR Review Export v2, Large-Diff Code-Only Fallback, Codex Rule Extraction, Safe Local Branch Deletion, and Motion UI Polish release.
+
+### GitHub PR Review Export v2
+- **Actionable HTTP 422 Diagnostics (`github.ts`)**: Parses structured GitHub JSON error responses (`stdout` + `stderr`) from `gh api` so conflicts such as existing Pending Draft Reviews, self-PR `REQUEST_CHANGES`/`APPROVE`, stale `commit_id`, and out-of-diff lines display clear, actionable Vietnamese guidance instead of bare `HTTP 422`.
+- **In-Modal Pending Draft Detection & Cleanup (`github.ts`, `server.ts`, `ExportActionModal.tsx`)**: Proactively detects existing `PENDING` reviews on the target PR (`GET /api/runs/:runId/github-pending-review`), links directly to the draft review and `Files changed` tab, and provides 2-step confirmed 1-click deletion (`DELETE /api/runs/:runId/github-pending-review/:reviewId`) + retry.
+- **Full Inline Comment Preview, Inline Editing & Pre-flight Badges (`githubExport.ts`, `ExportActionModal.tsx`)**: Expandable 1:1 Markdown preview for every inline comment before publishing (with `Xem đầy đủ tất cả`), direct inline `editedMessage` editing (`⌘/Ctrl+Enter`), and pre-flight `Đã có trên GitHub` / `Gộp vào Summary` badges.
+- **Approve PR & Summary-Only Reviews**: Added `Approve PR` (`APPROVE`) review mode with Merge Gate caution banner, unlocked summary-only reviews with 0 inline comments, and aligned `defaultSummary` category breakdowns and `RIGHT`-side `suggestionCount`.
+
+### Large-Diff Reliability & Git Workspace Hardening
+- **Automatic Large-Diff Code-Only Fallback (`github.ts`)**: Preserves `code`/`killed`/`message` in `safeExec` and automatically falls back to excluding `docs/**`, `*.md`, lockfiles, and build/minified bloat when `git diff` exceeds the 50 MB buffer (tagging `large-diff-code-only`), or surfaces clear `--shortstat` guidance if even code-only exceeds limits.
+- **Safe Local Branch Deletion & Windows Longpaths (`github.ts`, `workspace-manager.ts`)**: Added local branch safety inspection and safe deletion (`inspectLocalBranchSafety` / `deleteLocalBranch`) plus `core.longpaths=true` resilience in isolated PR workspaces.
+
+### Desktop Motion UI & Codex Rule Extraction
+- **Desktop UI Polish (`MotionModal`, `ActionConfirmModal`, `TitleBar`, `DiffWorkspace`, `ArchitectureGraphView`, `WelcomeSetup`)**: Refined Framer Motion modal transitions, responsive minimum window dimensions (`720x560`), confirmation modals, and workspace layout polish.
+- **Codex CLI Rule Extraction (`codex-cli.ts`, `rule-compiler.ts`, `repo-guidelines.ts`, `RuleStudioModal.tsx`)**: Hardened Codex rule compilation and guideline discovery across monorepos.
+
 ## [0.1.7] - 2026-12-09
 
 Remote Repo / PR URL Inspection, Isolated PR Workspaces (`git worktree` + bare mirror cache), Local Dev/Test Runner, and Post-Review Cleanup release.

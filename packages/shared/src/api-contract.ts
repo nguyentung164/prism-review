@@ -14,6 +14,10 @@ export const API_ROUTES = {
   HEALTH: '/api/health',
   /** GET ?repoPath=... -> { repoName, currentBranch, prs: PrSummary[], branches: string[], hasDna: boolean } */
   REPO_INFO: '/api/repo/info',
+  /** POST DeleteLocalBranchRequest -> DeleteLocalBranchResponse */
+  REPO_DELETE_BRANCH: '/api/repo/delete-branch',
+  /** GET ?repoPath=...&branch=... -> LocalBranchSafetyStatus */
+  REPO_BRANCH_SAFETY: '/api/repo/branch-safety',
   /** POST { repoPath, force? } -> RepoDNA */
   REPO_DNA_SCAN: '/api/repo/dna',
   /** GET ?repoPath=... -> RepoDNA | null */
@@ -64,6 +68,8 @@ export const API_ROUTES = {
   REPO_FILE_SLICE: '/api/repo/file-slice',
   /** POST /api/runs/:runId/publish-github GitHubPublishRequest -> GitHubPublishResult */
   PUBLISH_GITHUB: '/api/runs',
+  /** GET /api/runs/:runId/github-pending-review -> GitHubPendingReviewStatus; DELETE /api/runs/:runId/github-pending-review/:reviewId -> GitHubDeletePendingReviewResult */
+  GITHUB_PENDING_REVIEW: '/api/runs',
   /** POST /api/runs/:runId/fix-prompt FixPromptOptions -> FixPromptResult */
   FIX_PROMPT: '/api/runs',
   /** POST /api/runs/:runId/findings/:findingId/apply-fix ApplyLocalFixRequest -> ApplyLocalFixResponse */

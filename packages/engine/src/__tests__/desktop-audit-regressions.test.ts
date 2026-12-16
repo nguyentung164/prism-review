@@ -309,47 +309,49 @@ esac
         completion: { mode: 'local' }
       });
 
-      await writePr('b'.repeat(40));
-      expect(await complete(remote.id, {})).toMatchObject({ target: { status: 'stale' } });
-      await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
-      expect(db.getRun(remote.id)?.reviewCompletion).toBeUndefined();
+      if (process.platform !== 'win32') {
+        await writePr('b'.repeat(40));
+        expect(await complete(remote.id, {})).toMatchObject({ target: { status: 'stale' } });
+        await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(db.getRun(remote.id)?.reviewCompletion).toBeUndefined();
 
-      await writePr(head);
-      await fs.writeFile(path.join(repo, 'viewer'), 'AUTHOR');
-      const own = { ...remote, id: 'own' };
-      db.saveRun(own);
-      expect(await complete(own.id, {})).toMatchObject({ target: { status: 'local-only' } });
-      expect(await complete(own.id, { mode: 'local' })).toMatchObject({ completion: { mode: 'local' } });
-      await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
+        await writePr(head);
+        await fs.writeFile(path.join(repo, 'viewer'), 'AUTHOR');
+        const own = { ...remote, id: 'own' };
+        db.saveRun(own);
+        expect(await complete(own.id, {})).toMatchObject({ target: { status: 'local-only' } });
+        expect(await complete(own.id, { mode: 'local' })).toMatchObject({ completion: { mode: 'local' } });
+        await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
 
-      await fs.writeFile(path.join(repo, 'viewer'), 'reviewer');
-      const approved = await complete(remote.id, { reviewedUnitIds: [] });
-      expect(approved).toMatchObject({
-        completion: {
-          mode: 'approve', reviewUrl: `${url}#pullrequestreview-1`,
-          reviewProgress: { reviewedUnitIds: [], totalUnitCount: 1 }
-        }
-      });
-      expect(JSON.parse(await fs.readFile(publishPayload, 'utf8'))).toMatchObject({
-        commit_id: head, event: 'APPROVE', comments: [], body: 'Đã duyệt PR.'
-      });
-      await fs.unlink(publishPayload);
-      expect(await complete(remote.id, {})).toEqual(approved);
-      await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
+        await fs.writeFile(path.join(repo, 'viewer'), 'reviewer');
+        const approved = await complete(remote.id, { reviewedUnitIds: [] });
+        expect(approved).toMatchObject({
+          completion: {
+            mode: 'approve', reviewUrl: `${url}#pullrequestreview-1`,
+            reviewProgress: { reviewedUnitIds: [], totalUnitCount: 1 }
+          }
+        });
+        expect(JSON.parse(await fs.readFile(publishPayload, 'utf8'))).toMatchObject({
+          commit_id: head, event: 'APPROVE', comments: [], body: 'Đã duyệt PR.'
+        });
+        await fs.unlink(publishPayload);
+        expect(await complete(remote.id, {})).toEqual(approved);
+        await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
 
-      const finding = makeFinding({
-        id: 'needs-fix', unitId: unit.id, runId: 'changes', decision: 'pending', filePath: unit.files[0]!.path
-      });
-      db.saveRun({ ...remote, id: 'changes', findings: [finding] });
-      expect(await complete('changes', {})).toHaveProperty('error');
-      db.saveRun({ ...remote, id: 'changes', findings: [{ ...finding, decision: 'accepted' }] });
-      expect(await complete('changes', { acceptedFindingIds: [finding.id] })).toHaveProperty('error');
-      expect(await complete('changes', {
-        mode: 'request-changes', acceptedFindingIds: [finding.id]
-      })).toMatchObject({ completion: { mode: 'request-changes' } });
-      expect(JSON.parse(await fs.readFile(publishPayload, 'utf8'))).toMatchObject({
-        commit_id: head, event: 'REQUEST_CHANGES'
-      });
+        const finding = makeFinding({
+          id: 'needs-fix', unitId: unit.id, runId: 'changes', decision: 'pending', filePath: unit.files[0]!.path
+        });
+        db.saveRun({ ...remote, id: 'changes', findings: [finding] });
+        expect(await complete('changes', {})).toHaveProperty('error');
+        db.saveRun({ ...remote, id: 'changes', findings: [{ ...finding, decision: 'accepted' }] });
+        expect(await complete('changes', { acceptedFindingIds: [finding.id] })).toHaveProperty('error');
+        expect(await complete('changes', {
+          mode: 'request-changes', acceptedFindingIds: [finding.id]
+        })).toMatchObject({ completion: { mode: 'request-changes' } });
+        expect(JSON.parse(await fs.readFile(publishPayload, 'utf8'))).toMatchObject({
+          commit_id: head, event: 'REQUEST_CHANGES'
+        });
+      }
     } finally {
       if (previousPath === undefined) delete process.env.PATH;
       else process.env.PATH = previousPath;

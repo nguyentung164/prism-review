@@ -507,6 +507,41 @@ export class PrismDatabase {
       this.db.exec(`ALTER TABLE review_runs ADD COLUMN summary_json TEXT;`);
     }
 
+    // One-time migration (user_version < 2): ensure legacy summary_json rows embed compilerCheck
+    // so listRuns() never has to scan multi-megabyte data_json blobs on every Launchpad request.
+    const uvRow = this.db.prepare(`PRAGMA user_version`).get() as { user_version?: number } | undefined;
+    if ((uvRow?.user_version ?? 0) < 2) {
+      const legacySummaryRows = this.db
+        .prepare(
+          `SELECT id, summary_json, json_extract(data_json, '$.compilerCheck') AS compiler_check_json
+           FROM review_runs
+           WHERE summary_json IS NOT NULL
+             AND instr(summary_json, '"compilerCheck"') = 0`
+        )
+        .all() as Array<{ id: string; summary_json: string; compiler_check_json: string | null }>;
+      if (legacySummaryRows.length > 0) {
+        const updateSummary = this.db.prepare(`UPDATE review_runs SET summary_json = ? WHERE id = ?`);
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const row of legacySummaryRows) {
+            if (!row.compiler_check_json) continue;
+            try {
+              const parsed = JSON.parse(row.summary_json) as ReviewRun;
+              parsed.compilerCheck = JSON.parse(row.compiler_check_json) as CompilerCheckSummary;
+              updateSummary.run(JSON.stringify(parsed), row.id);
+            } catch {
+              // ignore malformed legacy row
+            }
+          }
+          this.db.exec('COMMIT');
+        } catch (err) {
+          this.db.exec('ROLLBACK');
+          throw err;
+        }
+      }
+      this.db.exec(`PRAGMA user_version = 2;`);
+    }
+
     // Safe migration for pre-existing DBs created before repo_dna_cache.base_ref column was added
     const dnaCols = this.db
       .prepare(`PRAGMA table_info(repo_dna_cache)`)
@@ -606,7 +641,7 @@ export class PrismDatabase {
           id,
           summary_json,
           CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json,
-          json_extract(data_json, '$.compilerCheck') AS compiler_check_json
+          NULL AS compiler_check_json
         FROM review_runs
         WHERE repo_path = ?
         ORDER BY started_at DESC
@@ -617,7 +652,7 @@ export class PrismDatabase {
           id,
           summary_json,
           CASE WHEN summary_json IS NULL THEN data_json ELSE NULL END AS fallback_data_json,
-          json_extract(data_json, '$.compilerCheck') AS compiler_check_json
+          NULL AS compiler_check_json
         FROM review_runs
         ORDER BY started_at DESC
         LIMIT ?

@@ -152,7 +152,7 @@ export const UiGuideVisualPreview: React.FC<{ variant: string }> = ({ variant })
       return (
         <span className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--text-secondary)]">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-          <span>v0.1.9</span>
+          <span>v0.1.10</span>
         </span>
       );
     case 'titlebar-page-review':

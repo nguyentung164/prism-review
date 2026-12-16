@@ -3,6 +3,20 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.10] - 2026-12-16
+
+Major Desktop Diff & SQLite History Performance Optimization, Engine/UI Stress Benchmarks, and Real-World Golden Evaluation Suite.
+
+### Performance Optimizations
+- **6.5x Faster Launchpad Run History on Large SQLite DBs (`db.ts`)**: Replaced per-query `json_extract(data_json, '$.compilerCheck')` full-blob scans in `listRunsAll` / `listRunsByRepo` with a one-time `PRAGMA user_version = 2` backfill migration into `summary_json` — reducing `GET /api/runs` p95 latency on a 122 MB / 100-run database from **103.5ms to 15.8ms**.
+- **6.6x Faster Large-File Diff Rendering & 72x Fewer DOM Nodes (`DiffWorkspace.tsx`)**: Enforced bounded chunked line rendering (`Math.max(visibleLineCap, 500)`) in Focus Mode instead of `Number.MAX_SAFE_INTEGER` so 10,000-line diffs render cleanly in **464ms** with **4,789 DOM nodes** (down from 346,909), **26.8 MB JS heap** (down from 184.4 MB), and **60 FPS** scrolling.
+
+### Performance Benchmarking & Real-World Evaluation Suite
+- **CI Performance Regression Guard (`perf-budgets.test.ts`)**: Enforces diff parser throughput (250 files / 15k lines), 50-run SQLite query & batch-triage latency, and `newContent` payload stripping on every CI run.
+- **Engine & SQLite Stress Benchmark (`pnpm bench:engine`)**: Measures sidecar cold-start p50, 500-file and 2,000-file full AST pipeline throughput + peak RSS, and 100-run SQLite HTTP p95 SLAs.
+- **Desktop UI Perf & Heap Leak E2E (`pnpm bench:ui`)**: Seeds a 140-unit / 10,000-line Mega-PR and verifies Cockpit load, bounded DOM nodes, 50-frame scroll FPS, 20-unit switch latency, and retained JS heap/listener delta via Chrome DevTools Protocol with forced GC.
+- **Real-World & Golden Evaluator (`pnpm eval:real`, `docs/PERFORMANCE_AND_EVAL.md`)**: Scores Recall/Precision/F1/False-Positives on the built-in 128-file Angular golden repo (`--repo demo`) or any real local Git repository with `ast-only`, `claude-cli`, `codex-cli`, or `dual`.
+
 ## [0.1.9] - 2026-12-16
 
 Multi-Account GitHub CLI Auth Resolution, Default AI Model Selection, Streamlined Verification Studio UI, Actionable Review Progress, and Analyzer Precision upgrades.

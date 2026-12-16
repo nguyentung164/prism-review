@@ -1252,7 +1252,6 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       viewportWidth > 0 && viewportWidth >= (externalCallerCount > 0 ? 880 : 760);
     const isCompactBlastBadge = viewportWidth > 0 && viewportWidth < 740;
     const isLargeFile = totalFileLines > LARGE_FILE_THRESHOLD;
-    const effectiveLineCap = focusMode ? Number.MAX_SAFE_INTEGER : visibleLineCap;
 
     const claudeInstalled = Boolean(envStatus?.claude.installed);
     const codexInstalled = Boolean(envStatus?.codex.installed);
@@ -1495,6 +1494,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     );
     const effectiveFocusMode =
       focusMode && (lineFindingsMap.size > 0 || hasUnresolvedGithubComments);
+    // Keep chunked large-file rendering active even in Focus Mode so 5k-10k line files
+    // (or large files with 0 findings) never dump 300k+ DOM nodes into the browser at once.
+    const effectiveLineCap = effectiveFocusMode ? Math.max(visibleLineCap, 500) : visibleLineCap;
     const hiddenCleanHunkIndices = new Set<number>();
     if (effectiveFocusMode) {
       activeFile.hunks.forEach((hunk, hIdx) => {

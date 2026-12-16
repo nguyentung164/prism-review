@@ -1180,7 +1180,8 @@ export async function deleteLocalBranch(
     };
   }
 
-  // Handle concurrent delete race (e.g. double-click or external `git branch -d` between show-ref & delete)
+  // Handle concurrent delete race (e.g. double-click or external `git branch -d` between show-ref & delete,
+  // including Windows lock/unlink/permission errors when two `git branch -d` race on the same ref).
   if (/\bnot found\b|no such ref/i.test(rawErr)) {
     return {
       statusCode: 404,
@@ -1195,25 +1196,26 @@ export async function deleteLocalBranch(
     };
   }
 
-  if (/cannot lock ref|unable to lock|file exists|reference already exists/i.test(rawErr)) {
-    const stillExists = await safeExec(
-      'git',
-      ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`],
-      { cwd: repoPath },
-    );
-    if (!stillExists.ok) {
-      return {
-        statusCode: 404,
-        result: {
-          deleted: false,
-          branch,
-          forced: Boolean(options.force),
-          code: 'NOT_FOUND',
-          ...(switchedToBranch ? { switchedToBranch } : {}),
-          error: `Nhánh local "${branch}" đã được xóa bởi một thao tác khác.`,
-        },
-      };
-    }
+  const stillExists = await safeExec(
+    'git',
+    ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`],
+    { cwd: repoPath },
+  );
+  if (!stillExists.ok) {
+    return {
+      statusCode: 404,
+      result: {
+        deleted: false,
+        branch,
+        forced: Boolean(options.force),
+        code: 'NOT_FOUND',
+        ...(switchedToBranch ? { switchedToBranch } : {}),
+        error: `Nhánh local "${branch}" đã được xóa bởi một thao tác khác.`,
+      },
+    };
+  }
+
+  if (/cannot lock ref|unable to lock|could not lock|file exists|reference already exists|permission denied|unable to unlink|cannot unlink|resource busy/i.test(rawErr)) {
     return {
       statusCode: 409,
       result: {

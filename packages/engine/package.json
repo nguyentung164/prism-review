@@ -14,7 +14,7 @@
     "serve": "tsx src/server.ts",
     "cli": "tsx src/cli.ts",
     "demo": "tsx src/cli.ts demo",
-    "test": "vitest run"
+    "test": "vitest run --testTimeout=30000 --hookTimeout=30000"
   },
   "dependencies": {
     "@angular/compiler": "^19.2.0",

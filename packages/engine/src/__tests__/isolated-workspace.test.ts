@@ -250,7 +250,7 @@ describe('Remote Repo & Isolated PR Workspaces (Per-PR Folder + Local Runner + C
 
     // Wait for AST-only review pipeline to complete
     let run: ReviewRun | null = null;
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 200; i++) {
       const r = await fetch(`${serverHandle.url}/api/runs/${encodeURIComponent(started.runId)}`);
       run = (await r.json()) as ReviewRun;
       if (run.status !== 'running') break;

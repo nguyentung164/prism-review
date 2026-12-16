@@ -5718,7 +5718,8 @@ export function runAngularAstRules(
                 side: 'RIGHT',
                 category: customRule.category,
                 severity: customRule.severity,
-                source: 'ast-100',
+                source: 'custom-rule',
+                ruleEngine: 'ast-regex',
                 ruleId: customRule.id,
                 ruleName: customRule.name,
                 title: customRule.name,
@@ -5729,7 +5730,7 @@ export function runAngularAstRules(
                 codeSnippet: rawText.trim(),
                 decision: 'pending',
                 verified: true,
-                confidence: 1.0,
+                confidence: 0.85,
               },
               customRule,
             );
@@ -5745,6 +5746,9 @@ export function runAngularAstRules(
       const rawLines = contentLines ?? [];
       for (const { rule: structRule, regex } of customStructureRules) {
         if (!matchesRuleGlobs(normPath, structRule.globs ?? [], structRule.excludeGlobs)) continue;
+        // Pure folder-placement rules (no code pattern) must only flag newly added or moved files —
+        // never spam false positives when a developer edits an unrelated line inside an existing file.
+        if (!regex && file.status !== 'added' && file.status !== 'renamed') continue;
 
         const hitsDisallowed =
           Boolean(structRule.disallowedPaths?.length) &&
@@ -5792,7 +5796,8 @@ export function runAngularAstRules(
             side: 'RIGHT',
             category: 'structure',
             severity: structRule.severity,
-            source: 'ast-100',
+            source: 'custom-rule',
+            ruleEngine: 'structure',
             ruleId: structRule.id,
             ruleName: structRule.name,
             title: structRule.name,
@@ -5804,7 +5809,7 @@ export function runAngularAstRules(
             codeSnippet: snippetAt(rawLines, matchLine),
             decision: 'pending',
             verified: true,
-            confidence: 1.0,
+            confidence: 0.85,
           },
           structRule,
         );

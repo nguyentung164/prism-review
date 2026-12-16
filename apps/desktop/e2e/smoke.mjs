@@ -8,9 +8,11 @@
  *   1. Launchpad loads with self-hosted fonts & ZERO external Google Fonts calls
  *   2. Demo Angular PR runs end-to-end into the 3-Pane Cockpit
  *   3. Code Diff header, collapsible "Ưu tiên" persistence & Dark/Light switch
- *   4. "Sơ đồ" page: Archify Studio ("Thoáng dây") + embedded "Trình chiếu 60s"
+ *   4. Kiến trúc & Blast Radius workspace
  *   5. "Kiểm thử AI" page renders without runtime errors
  *   6. Settings popover ("Kiểm tra cập nhật" + "Sao chép báo cáo lỗi") & Autopilot modal
+ *   7. Review queue, bulk viewed undo, and local completion with optional unread groups
+ *   8. GitHub approval confirmation and empty Inbox fallback (stubbed GitHub)
  */
 
 import { spawn } from 'node:child_process';
@@ -271,16 +273,21 @@ async function main() {
 
     // 2. Select deterministic AST Only provider, then start Demo Angular PR
     log('Step 2: Switching provider to AST Only and starting Demo Angular PR...');
-    const settingsBtn = page.locator('button[title="Cài đặt AI, Editor, Rule Studio & Giao diện"]');
+    const settingsBtn = page.getByRole('button', { name: 'Cài đặt & Môi trường', exact: true });
     await settingsBtn.click();
     await page.locator('[data-prism-popover="true"] button:has-text("AST Only")').click();
     await page.keyboard.press('Escape');
 
     await page.click('button[data-tour="launchpad-demo"]');
-    await page.waitForSelector('button[title="Trang Code Diff & Triage 3 cột"]', {
-      timeout: 45000
-    });
+    const diffTab = page.getByRole('tab', { name: 'Code Diff', exact: true });
+    await diffTab.waitFor({ timeout: 45000 });
     await page.waitForSelector('button[data-tour="btn-export"]', { timeout: 15000 });
+    assert(await page.locator('button[data-tour="btn-export"]').getAttribute('aria-label') === 'Tiếp tục review',
+      'A fresh demo run should guide the reviewer to the next item');
+    await page.getByRole('button', { name: 'Tùy chọn review', exact: true }).click();
+    await page.getByRole('button', { name: 'Xuất Review', exact: true }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: 'Copy Fix Prompt', exact: true }).waitFor({ state: 'visible' });
+    await page.keyboard.press('Escape');
     log('3-Pane Cockpit loaded from Demo PR.');
 
     // 3. Dark <-> Light theme toggle & Settings popover (Diagnostics + Auto-Update controls)
@@ -304,26 +311,96 @@ async function main() {
     }
     log('Settings controls & theme switch verified.');
 
-    // 4. Sơ đồ page: Archify Studio + embedded Trình chiếu 60s
-    log('Step 4: Verifying "Sơ đồ" workspace (Archify Studio & Trình chiếu 60s)...');
-    await page.click('button[title="Trang Sơ đồ Kiến trúc & Blast Radius (phím G)"]');
-    await page.waitForSelector('button:has-text("Trình chiếu 60s")', { timeout: 15000 });
-    await page.click('button:has-text("Trình chiếu 60s")');
-    await page.waitForTimeout(600);
-    log('"Sơ đồ" & embedded "Trình chiếu 60s" verified.');
+    await settingsBtn.click();
+    await page.getByRole('button', { name: 'Model mặc định', exact: true }).click();
+    const aiSettings = page.getByRole('dialog', { name: 'Quản lý Hạn mức và Chi phí AI' });
+    const claudeModelField = aiSettings.getByRole('combobox', { name: 'Model mặc định Claude Code CLI' });
+    const codexModelField = aiSettings.getByRole('combobox', { name: 'Model mặc định OpenAI Codex CLI' });
+    const saveAiSettings = aiSettings.getByRole('button', { name: 'Lưu cấu hình', exact: true });
+    const savedAiSettings = page.getByText('Đã lưu cấu hình Hạn mức & Tối ưu AI', { exact: true });
+    await claudeModelField.fill('sonnet');
+    await codexModelField.fill('gpt-6.2-sol');
+    await saveAiSettings.click();
+    await savedAiSettings.waitFor();
+    await aiSettings.getByRole('button', { name: 'Đóng', exact: true }).click();
+
+    await settingsBtn.click();
+    await page.getByText('Claude · sonnet · Codex · gpt-6.2-sol', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Model mặc định', exact: true }).click();
+    assert(await claudeModelField.inputValue() === 'sonnet' &&
+      await codexModelField.inputValue() === 'gpt-6.2-sol',
+      'Both default models should persist after reopening settings');
+    await aiSettings.getByRole('button', { name: 'Dùng mặc định CLI', exact: true }).nth(1).click();
+    await saveAiSettings.click();
+    await page.waitForFunction(async (url) => {
+      const response = await fetch(url);
+      const { settings } = await response.json();
+      return settings.accounts.claude.defaultModel === 'sonnet' && settings.accounts.codex.defaultModel === '';
+    }, `${engineUrl}/api/ai/budget`);
+    await aiSettings.getByRole('button', { name: 'Đóng', exact: true }).click();
+
+    log('Step 4: Verifying Kiến trúc & Blast Radius...');
+    await page.getByRole('tab', { name: 'Tổng quan PR & Sơ đồ Kiến trúc' }).click();
+    await page.getByText('Kiến trúc & Blast Radius', { exact: true }).first().waitFor({ timeout: 15000 });
 
     // 5. Kiểm thử AI page
     log('Step 5: Verifying "Kiểm thử AI" workspace...');
-    await page.click('button[title*="Trang Kiểm thử AI"]');
-    await page.waitForTimeout(600);
+    await page.getByRole('tab', { name: 'Kiểm thử AI', exact: true }).click();
+    const runSection = page.getByRole('region', { name: 'Chạy kiểm thử', exact: true });
+    await runSection.waitFor({ timeout: 15000 });
+    const shotDir = process.env.PRISM_E2E_SCREENSHOT_DIR;
+    const shoot = async (name) => {
+      if (!shotDir) return;
+      await page.waitForTimeout(220);
+      await fsp.mkdir(shotDir, { recursive: true });
+      await page.screenshot({ path: path.join(shotDir, `${name}.png`) });
+    };
+    const sandboxMode = runSection.getByRole('button', { name: /PR Sandbox/ }).first();
+    const liveMode = runSection.getByRole('button', { name: /Live App/ }).first();
+    assert(await sandboxMode.getAttribute('aria-pressed') === 'true', 'PR Sandbox should be the default target');
+    await runSection.getByRole('button', { name: 'Chạy PR Sandbox', exact: true }).waitFor();
+    assert(await runSection.getByRole('textbox', { name: 'URL app thật' }).count() === 0, 'URL field should stay hidden in PR Sandbox mode');
+    await shoot('verification-sandbox');
+
+    await liveMode.click();
+    await runSection.getByRole('textbox', { name: 'URL app thật' }).waitFor();
+    assert(await runSection.getByRole('button', { name: 'Chạy Live E2E', exact: true }).isDisabled(),
+      'Live E2E should wait for a URL');
+    await runSection.getByRole('textbox', { name: 'URL app thật' }).fill('localhost:4200');
+    assert(await runSection.getByRole('button', { name: 'Chạy Live E2E', exact: true }).isEnabled(),
+      'Live E2E should be runnable once a valid URL is entered');
+    await shoot('verification-live');
+
+    const optionsToggle = runSection.getByRole('button', { name: /Tùy chọn lượt chạy/ });
+    await optionsToggle.click();
+    await runSection.getByText('Tự chữa selector').waitFor();
+    const apiCheck = runSection.getByRole('checkbox', { name: /Kiểm tra API cùng E2E/ });
+    await apiCheck.check();
+    await runSection.getByRole('button', { name: /Phiên đăng nhập/ }).click();
+    await shoot('verification-options');
+
+    const toolsToggle = runSection.getByRole('button', { name: 'Công cụ' });
+    await toolsToggle.click();
+    assert(await optionsToggle.getAttribute('aria-expanded') === 'false', 'Only one settings panel should be open');
+    assert(await runSection.getByText('API', { exact: true }).isVisible(), 'Active option summary should appear when options panel collapses');
+    await runSection.getByRole('button', { name: 'Chạy kiểm tra API', exact: true }).waitFor();
+    await runSection.getByRole('button', { name: /Xuất file Playwright vào repo/ }).waitFor();
+    await runSection.getByRole('button', { name: /Chạy benchmark mẫu/ }).waitFor();
+    await shoot('verification-tools');
+    await optionsToggle.click();
+    await apiCheck.uncheck();
+    await optionsToggle.click();
+    await runSection.getByRole('textbox', { name: 'URL app thật' }).fill('');
+    await sandboxMode.click();
+    log('Kiểm thử AI run controls verified.');
 
     // Return to Code Diff
-    await page.click('button[title="Trang Code Diff & Triage 3 cột"]');
+    await diffTab.click();
     await page.waitForTimeout(300);
 
     // 6. Autopilot modal check ("Chọn thư mục" button)
     log('Step 6: Verifying Autopilot modal...');
-    const aiStudioBtn = page.locator('button[title*="AI Studio"]');
+    const aiStudioBtn = page.getByRole('button', { name: 'AI Studio', exact: true });
     if (await aiStudioBtn.isVisible()) {
       await aiStudioBtn.click();
       const autopilotBtn = page.locator('[data-prism-popover="true"] button:has-text("Autopilot")').first();
@@ -334,6 +411,174 @@ async function main() {
       }
     }
     log('Autopilot modal verified.');
+
+    log('Step 7: Verifying the local review completion flow...');
+    const runId = await page.evaluate(() => localStorage.getItem('prism-active-run-id'));
+    assert(runId, 'Expected the demo run ID to be persisted');
+    const runResponse = await fetch(`${engineUrl}/api/runs/${encodeURIComponent(runId)}`);
+    assert(runResponse.ok, 'Expected the demo run to be available');
+    const demoRun = await runResponse.json();
+    assert(demoRun.pr.source !== 'github-pr', 'Expected a local demo review');
+    const runUrl = `${engineUrl}/api/runs/${encodeURIComponent(runId)}`;
+    const reviewableUnits = demoRun.units.filter((unit) =>
+      unit.riskTier !== 'noise' && unit.files.some((file) => !file.isNoise)
+    );
+    const highRiskUnits = reviewableUnits.filter((unit) => ['high', 'critical'].includes(unit.riskTier));
+    assert(highRiskUnits.length > 0 && highRiskUnits.length < reviewableUnits.length,
+      'Expected both high-risk and optional groups in the demo');
+    const unitIds = new Set(reviewableUnits.map((unit) => unit.id));
+    const pending = demoRun.findings.filter((finding) => !finding.shadow && finding.decision === 'pending');
+    const remainingFinding = pending.find((finding) => unitIds.has(finding.unitId));
+    assert(remainingFinding, 'Expected a pending finding in a reviewable group');
+    const unreadHighRisk = highRiskUnits.find((unit) => unit.id !== remainingFinding.unitId);
+    const reviewedUnitIds = [...new Set([
+      remainingFinding.unitId,
+      ...highRiskUnits.filter((unit) => unit.id !== unreadHighRisk?.id).map((unit) => unit.id)
+    ])];
+    const dismissFindings = async (findings) => {
+      for (let offset = 0; offset < findings.length; offset += 50) {
+        const triage = await fetch(`${runUrl}/findings/batch`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            updates: findings.slice(offset, offset + 50).map((finding) => ({
+              findingId: finding.id, decision: 'dismissed'
+            }))
+          })
+        });
+        assert(triage.ok, 'Could not mark the demo findings as reviewed');
+      }
+    };
+    await dismissFindings(pending.filter((finding) => finding.id !== remainingFinding.id));
+    await page.addInitScript(({ id, reviewedUnitIds }) => {
+      if (sessionStorage.getItem('test-seeded-review-progress')) return;
+      const key = `prism-run-state:${id}`;
+      const state = JSON.parse(localStorage.getItem(key) || '{}');
+      localStorage.setItem(key, JSON.stringify({ ...state, reviewedUnitIds }));
+      sessionStorage.setItem('test-seeded-review-progress', '1');
+    }, { id: runId, reviewedUnitIds });
+    await page.reload();
+    const queueButton = page.getByRole('button', { name: `Còn ${unreadHighRisk ? 2 : 1} nhóm cần xem`, exact: true });
+    await queueButton.click({ timeout: 15000 });
+    const queueChip = page.getByRole('button', { name: 'Cần xem', exact: true });
+    await queueChip.waitFor();
+    const unitCard = (id) => page.locator(`[data-unit-id=${JSON.stringify(id)}]`);
+    await unitCard(remainingFinding.unitId).waitFor();
+    const optionalUnit = reviewableUnits.find((unit) =>
+      !reviewedUnitIds.includes(unit.id) && unit.id !== unreadHighRisk?.id
+    );
+    assert(optionalUnit && !(await unitCard(optionalUnit.id).count()),
+      'Optional unread groups must stay outside the review queue');
+
+    await page.getByRole('button', { name: 'Tùy chọn review', exact: true }).click();
+    await page.getByRole('button', { name: /^Đánh dấu đã xem tất cả \(\d+\)$/ }).click();
+    await page.getByRole('button', { name: 'Còn 1 nhóm cần xem', exact: true }).waitFor();
+    await unitCard(remainingFinding.unitId).waitFor();
+    await page.getByRole('button', { name: 'Hoàn tác', exact: true }).click();
+    await queueButton.waitFor();
+    await queueChip.click();
+    await unitCard(optionalUnit.id).waitFor();
+    if (unreadHighRisk) {
+      await unitCard(unreadHighRisk.id).click();
+      await page.getByRole('button', { name: 'Chỉ đánh dấu Đã xem (Phím v)', exact: true }).click();
+      reviewedUnitIds.push(unreadHighRisk.id);
+    }
+    await page.waitForFunction(({ id, reviewedUnitIds }) => {
+      const state = JSON.parse(localStorage.getItem(`prism-run-state:${id}`) || '{}');
+      return state.reviewedUnitIds?.length === reviewedUnitIds.length &&
+        reviewedUnitIds.every((unitId) => state.reviewedUnitIds.includes(unitId));
+    }, { id: runId, reviewedUnitIds });
+    await dismissFindings([remainingFinding]);
+    await page.reload();
+    await page.getByText('Đã xử lý hết', { exact: true }).waitFor();
+    const completeButton = page.locator('button[data-tour="btn-export"][aria-label="Hoàn thành review"]');
+    await completeButton.click({ timeout: 15000 });
+    const dialog = page.getByRole('dialog', { name: 'Hoàn thành review', exact: true });
+    const beforeCompletion = await (await fetch(runUrl)).json();
+    assert(!beforeCompletion.reviewCompletion, 'Opening the confirmation must leave the review open');
+    await dialog.getByRole('button', { name: 'Lưu kết quả', exact: true }).click();
+    const returnButton = page.locator('button[data-tour="btn-export"][aria-label="Về Launchpad"]');
+    await returnButton.waitFor({ timeout: 10000 });
+    await page.reload();
+    await returnButton.waitFor({ timeout: 15000 });
+    const completedRun = await (await fetch(runUrl)).json();
+    const savedProgress = completedRun.reviewCompletion?.reviewProgress;
+    assert(savedProgress?.totalUnitCount === reviewableUnits.length &&
+      savedProgress.reviewedUnitIds.length === reviewedUnitIds.length &&
+      reviewedUnitIds.every((id) => savedProgress.reviewedUnitIds.includes(id)),
+      'Completing the review must preserve the viewed groups at confirmation');
+    await returnButton.click();
+    await page.waitForSelector('button[data-tour="launchpad-demo"]', { timeout: 10000 });
+    const viewedLabel = `${reviewedUnitIds.length}/${reviewableUnits.length} nhóm`;
+    const recentCard = page.getByRole('article').filter({ hasText: viewedLabel });
+    await recentCard.getByText(viewedLabel, { exact: true }).waitFor();
+    const recentTitle = recentCard.getByRole('button').first();
+    for (const width of [1440, 1024]) {
+      await page.setViewportSize({ width, height: 900 });
+      const titleBox = await recentTitle.boundingBox();
+      const statusBox = await recentCard.getByText('Đã lưu review', { exact: true }).boundingBox();
+      const deleteBox = await recentCard.getByRole('button', { name: /^Xóa phiên review/ }).boundingBox();
+      const timeBox = await recentCard.locator('time').boundingBox();
+      const scoreBox = await recentCard.getByRole('img', { name: /^Điểm sức khỏe/ }).boundingBox();
+      const progressBox = await recentCard.getByText(viewedLabel, { exact: true }).boundingBox();
+      assert(titleBox && statusBox && deleteBox && timeBox && progressBox && scoreBox &&
+        titleBox.y + titleBox.height < statusBox.y && Math.abs(titleBox.y - timeBox.y) < 4 &&
+        statusBox.x + statusBox.width < progressBox.x &&
+        Math.abs(statusBox.y + statusBox.height / 2 - (progressBox.y + progressBox.height / 2)) < 3 &&
+        Math.abs(progressBox.x + progressBox.width - timeBox.x - timeBox.width) < 2 &&
+        scoreBox.x + scoreBox.width < titleBox.x && titleBox.x + titleBox.width <= timeBox.x &&
+        Math.abs(timeBox.x + timeBox.width - deleteBox.x - deleteBox.width) < 6,
+        `Recent review title, details, status, and progress should remain distinct at ${width}px`);
+      const clipped = await page.getByRole('article').evaluateAll((cards) =>
+        cards.filter((card) => card.scrollHeight > card.clientHeight + 1).length);
+      assert(clipped === 0, `Recent review cards must not be squashed by the scrolling list at ${width}px (${clipped} clipped)`);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await recentTitle.press('Enter');
+    await returnButton.waitFor({ timeout: 10000 });
+    await returnButton.click();
+    log('Local review completed, persisted across reload, and returned to the Launchpad.');
+
+    log('Step 8: Verifying GitHub approval confirmation and the Inbox fallback...');
+    const githubUrl = 'https://github.com/prism-example/demo/pull/42';
+    await page.route(runUrl, async (route) => {
+      const response = await route.fetch();
+      const run = await response.json();
+      await route.fulfill({ response, json: {
+        ...run,
+        reviewCompletion: undefined,
+        compilerCheck: undefined,
+        fullstackReport: undefined,
+        units: run.units.map((unit) => ({ ...unit, blastRadius: [] })),
+        pr: { ...run.pr, source: 'github-pr', number: 42, id: 'pr-42', url: githubUrl }
+      } });
+    });
+    let sentMode = null;
+    const headers = { 'Access-Control-Allow-Origin': '*' };
+    await page.route(`${runUrl}/review-completion`, async (route) => {
+      if (route.request().method() === 'GET') {
+        await route.fulfill({ headers, json: { status: 'ready' } });
+        return;
+      }
+      sentMode = route.request().postDataJSON().mode;
+      await route.fulfill({ headers, json: {
+        completion: { mode: sentMode, completedAt: new Date().toISOString(), reviewUrl: githubUrl }
+      } });
+    });
+    await page.route((url) => url.pathname === '/api/inbox', (route) => route.fulfill({
+      headers, json: { items: [], ghAuthenticated: true, fetchedAt: new Date().toISOString() }
+    }));
+    await page.evaluate((id) => localStorage.setItem('prism-active-run-id', id), runId);
+    await page.reload();
+    await completeButton.click({ timeout: 15000 });
+    const approveDialog = page.getByRole('dialog', { name: 'Hoàn thành review PR #42', exact: true });
+    await approveDialog.waitFor();
+    assert(sentMode === null, 'Opening the confirmation must not submit a review');
+    await approveDialog.getByText('Xác nhận sẽ gửi phê duyệt lên GitHub.', { exact: true }).waitFor();
+    await approveDialog.getByRole('button', { name: 'Duyệt trên GitHub', exact: true }).click();
+    await page.locator('button[data-tour="btn-export"][aria-label="Review PR tiếp theo"]').click();
+    assert(sentMode === 'approve', 'GitHub approval should be submitted after confirmation');
+    await page.getByRole('button', { name: /^Inbox 0$/ }).waitFor({ timeout: 10000 });
 
     assert(pageErrors.length === 0, `Uncaught page errors: ${pageErrors.join(' | ')}`);
     assert(consoleErrors.length === 0, `Console errors: ${consoleErrors.join(' | ')}`);

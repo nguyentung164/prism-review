@@ -239,6 +239,25 @@ function calibrateDuplicateConfidence(match: DuplicateMatch): number {
 
 const NOISE_PREFIX_RE = /^(my|local|temp|tmp|new|custom|app|feature|comp)_?/i;
 
+/**
+ * Conventional per-feature / per-screen constant names that legitimately recur across
+ * independent feature modules/modals/pages with screen-specific fields (e.g. Angular
+ * `form-config.ts` exporting `FORM_CONTROL_KEY`, table `COLUMNS`, `ROUTES`, `INITIAL_STATE`).
+ * Reusing the same architectural convention name in another feature is NOT a duplicate
+ * constant unless the literal sets themselves are genuinely near-identical.
+ */
+const PER_FEATURE_CONVENTION_NAME_RE =
+  /^(?:form_?control_?keys?|form_?control_?names?|form_?keys?|form_?config|form_?fields?|form_?schema|form_?defaults?|table_?columns?|displayed_?columns?|grid_?columns?|columns|column_?defs?|routes?|route_?paths?|initial_?state|initial_?values?|default_?values?|default_?filters?|default_?params?|default_?query|filter_?config|search_?config|tab_?keys?|tabs|breadcrumbs?|sort_?options?|page_?size_?options?|menu_?items?|step_?keys?|steps|validation_?messages?|error_?messages?)$/i;
+
+function isPerFeatureConventionName(name: string): boolean {
+  const compact = name.trim().replace(/[^a-zA-Z0-9_]/g, '');
+  if (!compact) return false;
+  return (
+    PER_FEATURE_CONVENTION_NAME_RE.test(compact) ||
+    PER_FEATURE_CONVENTION_NAME_RE.test(compact.replace(/_/g, ''))
+  );
+}
+
 function normalizeSymbolName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
@@ -565,23 +584,66 @@ function evaluateCandidate(
     normNew.length >= 3 &&
     (normNew === normExisting || (strippedNew === strippedExisting && existing.isSharedLocation))
   ) {
-    // Guard against false HIGH `exact-name` collisions on opposite-value or trivial constants/enums
-    // (e.g. `ENABLED = false` vs `FEATURE_ENABLED = true`, `COUNT = 0`, `LABEL = ''`, `STATUS = 'active'`,
-    // `DEFAULT_TIMEOUT_MS = 5000` vs `30000`, or disjoint `COLUMNS` arrays).
+    // Guard against false HIGH `exact-name` collisions on opposite-value, weakly-overlapping,
+    // trivial, or per-feature convention constants/enums (e.g. `FORM_CONTROL_KEY` per modal/screen,
+    // `ENABLED = false` vs `FEATURE_ENABLED = true`, `DEFAULT_TIMEOUT_MS = 5000` vs `30000`,
+    // or screen-specific `COLUMNS` / `ROUTES` / `INITIAL_STATE` configs).
     const isConstOrEnum = newAsset.kind === 'constant' || newAsset.kind === 'enum';
+    const isPerFeatureConvention = isConstOrEnum && isPerFeatureConventionName(newAsset.name);
     let valueCompatible = true;
+    let exactNameOverlapValues: string[] = [];
+
     if (isConstOrEnum && newAsset.literalValues.length > 0 && existing.literalValues.length > 0) {
-      const existingNormSet = new Set(
-        existing.literalValues.map((v) => v.trim().toLowerCase()),
-      );
-      let literalOverlap = 0;
+      const newNormMap = new Map<string, string>();
       for (const v of newAsset.literalValues) {
-        if (existingNormSet.has(v.trim().toLowerCase())) {
-          literalOverlap++;
+        const norm = v.trim().toLowerCase();
+        if (norm) newNormMap.set(norm, v);
+      }
+      const existingNormSet = new Set(
+        existing.literalValues.map((v) => v.trim().toLowerCase()).filter(Boolean),
+      );
+      for (const [norm, raw] of newNormMap.entries()) {
+        if (existingNormSet.has(norm)) {
+          exactNameOverlapValues.push(raw);
         }
       }
+      const literalOverlap = exactNameOverlapValues.length;
+      const newNormSet = new Set(newNormMap.keys());
+      const overlapJaccard = jaccard(newNormSet, existingNormSet);
+      const newCoverage = newNormSet.size > 0 ? literalOverlap / newNormSet.size : 0;
+
       // Disjoint/opposite values (even for single-literal constants!) are NEVER duplicates!
       if (literalOverlap === 0) {
+        valueCompatible = false;
+      } else if (isPerFeatureConvention) {
+        // Screen-local convention names (`FORM_CONTROL_KEY`, `COLUMNS`, `ROUTES`, ...) legitimately
+        // share 1-2 generic field names (`categoryName`, `accountCode`, ...) across unrelated screens.
+        // Only flag if their literal sets are genuinely near-identical.
+        if (literalOverlap < 2 || overlapJaccard < 0.75) {
+          valueCompatible = false;
+        }
+      } else if (newNormSet.size >= 2 && existingNormSet.size >= 2) {
+        if (existing.isSharedLocation) {
+          if (overlapJaccard < 0.35 && newCoverage < 0.5) {
+            valueCompatible = false;
+          }
+        } else {
+          // Two sibling feature-private files: require substantial value overlap before flagging
+          if (literalOverlap < 2 || (overlapJaccard < 0.5 && newCoverage < 0.65)) {
+            valueCompatible = false;
+          }
+        }
+      } else if (!existing.isSharedLocation && literalOverlap === 1) {
+        // Single-literal constant across two non-shared sibling features must be high-entropy
+        const onlyVal = exactNameOverlapValues[0]?.trim() ?? '';
+        if (!isHighEntropySingleLiteral(onlyVal)) {
+          valueCompatible = false;
+        }
+      }
+    } else if (isConstOrEnum) {
+      // One or both sides have no extractable literal values:
+      // Never flag per-feature convention names or sibling feature-private constants on name alone!
+      if (isPerFeatureConvention || !existing.isSharedLocation) {
         valueCompatible = false;
       }
     }
@@ -621,7 +683,7 @@ function evaluateCandidate(
         newLine: newAsset.line,
         matchType: 'exact-name',
         similarity: normNew === normExisting ? 1.0 : 0.95,
-        overlappingValues: [],
+        overlappingValues: exactNameOverlapValues,
         existingAsset: existing,
       };
     }
@@ -722,7 +784,12 @@ function evaluateCandidate(
             (isStatusContext && overlap.length >= 2 && coverageOfNew >= 0.8 && hasNonUltraShortLiteral) ||
             isHttpCodeOverlap);
 
-        if (hasStrongThreePlus || hasDomainSpecificTwo) {
+        const isPerFeaturePair =
+          !existing.isSharedLocation &&
+          isPerFeatureConventionName(newAsset.name) &&
+          isPerFeatureConventionName(existing.name);
+
+        if ((hasStrongThreePlus || hasDomainSpecificTwo) && (!isPerFeaturePair || jaccardRatio >= 0.75)) {
           const symmetricSim = Math.max(
             jaccardRatio,
             (coverageOfNew + coverageOfExisting) / 2,
@@ -809,6 +876,14 @@ function evaluateCandidate(
         ? nameDiceSim
         : 0;
     const bestSim = Math.max(nameTokenSim, fullTokenSim, trigramSim, helperTokenBoost);
+
+    // Never emit a fuzzy `semantic` duplicate for per-feature convention constants (`FORM_CONTROL_KEY`, `COLUMNS`, ...)
+    if (
+      (newAsset.kind === 'constant' || newAsset.kind === 'enum') &&
+      isPerFeatureConventionName(newAsset.name)
+    ) {
+      return null;
+    }
 
     const sharedTokens = Array.from(allNewTokens).filter((t) => allExistingTokens.has(t));
     // For constants/enums that carry literal sets, don't emit a `semantic` duplicate when their
@@ -897,6 +972,10 @@ function buildDuplicateFinding(
 
   const snippet = contentLines[match.newLine - 1]?.trim();
 
+  const suggestion = match.existingAsset.isSharedLocation
+    ? `Xóa khai báo \`${match.newSymbol}\` và import lại từ repo chung:\n\`\`\`ts\nimport { ${match.existingAsset.name} } from '${importPath}';\n\`\`\``
+    : `Cân nhắc tái sử dụng \`${match.existingAsset.name}\` từ \`${match.existingAsset.filePath}\` (hoặc tách ra thư mục \`shared/\` dùng chung) thay vì khai báo trùng lặp:\n\`\`\`ts\nimport { ${match.existingAsset.name} } from '${importPath}';\n\`\`\``;
+
   return {
     id: `dup-${runId}-${match.newFilePath}-${match.newLine}-${match.newSymbol}`,
     runId,
@@ -910,8 +989,8 @@ function buildDuplicateFinding(
     ruleId,
     ruleName,
     title: `Trùng lặp ${match.newKind} \`${match.newSymbol}\` với \`${match.existingAsset.name}\``,
-    message: `${reasonVi} Hãy tái sử dụng tài sản có sẵn thay vì khai báo trùng lặp.`,
-    suggestion: `Xóa khai báo \`${match.newSymbol}\` và import lại từ repo chung:\n\`\`\`ts\nimport { ${match.existingAsset.name} } from '${importPath}';\n\`\`\``,
+    message: `${reasonVi} Hãy tái sử dụng code có sẵn thay vì khai báo trùng lặp.`,
+    suggestion,
     codeSnippet: snippet,
     duplicateMatch: match,
     decision: 'pending',

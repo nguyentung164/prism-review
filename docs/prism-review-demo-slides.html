@@ -1,0 +1,2036 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PrismReview — Demo Deck</title>
+  <style>
+    :root {
+      --outer-bg: #05060b;
+      --bg: #0b0e17;
+      --surface: #121726;
+      --surface-2: #181f33;
+      --node-bg: #141a2b;
+      --node-bg-2: #1a2238;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f3f6fc;
+      --text-2: #b4bfd6;
+      --muted: #7f8ca8;
+      --grid-line: rgba(255, 255, 255, 0.025);
+      --violet: #8b5cf6;
+      --violet-text: #c4b5fd;
+      --violet-soft: rgba(139, 92, 246, 0.16);
+      --cyan: #22d3ee;
+      --cyan-text: #67e8f9;
+      --cyan-soft: rgba(34, 211, 238, 0.14);
+      --emerald: #34d399;
+      --emerald-text: #6ee7b7;
+      --emerald-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-text: #fcd34d;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --rose: #fb7185;
+      --rose-text: #fda4af;
+      --rose-soft: rgba(251, 113, 133, 0.14);
+      --title-grad: linear-gradient(135deg, #ffffff 25%, #c4b5fd 68%, #67e8f9 100%);
+      --shadow: 0 32px 96px rgba(0, 0, 0, 0.62);
+    }
+
+    html[data-theme="light"] {
+      --outer-bg: #e8ecf4;
+      --bg: #f8fafd;
+      --surface: #ffffff;
+      --surface-2: #f1f5fb;
+      --node-bg: #ffffff;
+      --node-bg-2: #f4f7fc;
+      --border: rgba(15, 23, 42, 0.1);
+      --border-strong: rgba(15, 23, 42, 0.18);
+      --text: #0f172a;
+      --text-2: #334155;
+      --muted: #64748b;
+      --grid-line: rgba(15, 23, 42, 0.04);
+      --violet: #7c3aed;
+      --violet-text: #6d28d9;
+      --violet-soft: rgba(124, 58, 237, 0.1);
+      --cyan: #0891b2;
+      --cyan-text: #0e7490;
+      --cyan-soft: rgba(8, 145, 178, 0.1);
+      --emerald: #059669;
+      --emerald-text: #047857;
+      --emerald-soft: rgba(5, 150, 105, 0.1);
+      --amber: #d97706;
+      --amber-text: #b45309;
+      --amber-soft: rgba(217, 119, 6, 0.11);
+      --rose: #e11d48;
+      --rose-text: #be123c;
+      --rose-soft: rgba(225, 29, 72, 0.1);
+      --title-grad: linear-gradient(135deg, #0f172a 20%, #6d28d9 68%, #0891b2 100%);
+      --shadow: 0 24px 64px rgba(15, 23, 42, 0.14);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background:
+        radial-gradient(60vw 42vh at 88% -6%, rgba(139, 92, 246, 0.14), transparent 64%),
+        radial-gradient(55vw 40vh at 8% 106%, rgba(34, 211, 238, 0.1), transparent 64%),
+        var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      background-image:
+        linear-gradient(var(--grid-line) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+      background-size: 48px 48px;
+      mask-image: radial-gradient(circle at 50% 45%, black 38%, transparent 88%);
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    .deck-viewport {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+      position: relative;
+      z-index: 1;
+    }
+
+    .slide-slot {
+      display: none;
+      position: relative;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .slide-slot.active {
+      display: flex;
+    }
+
+    /* Overview mode */
+    body.overview-mode {
+      overflow: auto;
+      background: var(--outer-bg);
+    }
+    body.overview-mode::before { display: none; }
+    body.overview-mode .deck-viewport {
+      height: auto;
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+      padding: 24px 28px 88px;
+      align-items: start;
+    }
+    body.overview-mode .slide-slot {
+      display: block !important;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: 16px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      background:
+        radial-gradient(880px 380px at 88% -8%, rgba(139, 92, 246, 0.14), transparent 64%),
+        radial-gradient(720px 360px at 8% 108%, rgba(34, 211, 238, 0.1), transparent 64%),
+        var(--bg);
+      box-shadow: var(--shadow);
+      cursor: pointer;
+      transition: transform 0.18s ease, border-color 0.18s ease;
+    }
+    body.overview-mode .slide-slot:hover {
+      transform: translateY(-3px);
+      border-color: var(--violet);
+    }
+    body.overview-mode .slide {
+      display: flex !important;
+      position: absolute;
+      top: 0;
+      left: 0;
+      transform-origin: top left;
+    }
+
+    .slide {
+      display: none;
+      width: 1280px;
+      height: 720px;
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      padding: 28px 42px 24px;
+      position: relative;
+      overflow: hidden;
+      flex-direction: column;
+      justify-content: space-between;
+      transform: scale(var(--slide-scale, 1));
+      transform-origin: center center;
+    }
+
+    .slide.active { display: flex; }
+
+    body::after {
+      content: "";
+      position: fixed;
+      inset: -15%;
+      background:
+        radial-gradient(36vw 32vh at 80% 18%, rgba(139, 92, 246, 0.11), transparent 65%),
+        radial-gradient(34vw 30vh at 18% 82%, rgba(34, 211, 238, 0.09), transparent 65%);
+      pointer-events: none;
+      z-index: 0;
+      animation: ambientDrift 16s ease-in-out infinite alternate;
+    }
+
+    @keyframes ambientDrift {
+      0%   { transform: translate3d(0, 0, 0) scale(1); }
+      50%  { transform: translate3d(-2%, 1.8%, 0) scale(1.04); }
+      100% { transform: translate3d(2%, -1.5%, 0) scale(0.98); }
+    }
+
+    /* ===== MOTION & ANIMATION LAYERS ===== */
+    .anim-up,
+    .anim-left,
+    .anim-pop,
+    .anim-bar {
+      opacity: 0;
+      will-change: transform, opacity;
+    }
+
+    .anim-pop {
+      transform-box: fill-box;
+      transform-origin: center center;
+    }
+
+    .anim-bar {
+      transform-box: fill-box;
+      transform-origin: left center;
+    }
+
+    .slide.play .anim-up {
+      animation: kfUp 0.56s cubic-bezier(0.22, 1, 0.36, 1) var(--d, 0s) forwards;
+    }
+
+    .slide.play .anim-left {
+      animation: kfLeft 0.56s cubic-bezier(0.22, 1, 0.36, 1) var(--d, 0s) forwards;
+    }
+
+    .slide.play .anim-pop {
+      animation: kfPop 0.52s cubic-bezier(0.22, 1, 0.36, 1) var(--d, 0s) forwards;
+    }
+
+    .slide.play .anim-bar {
+      animation: kfBar 0.72s cubic-bezier(0.22, 1, 0.36, 1) var(--d, 0s) forwards;
+    }
+
+    @keyframes kfUp {
+      from { opacity: 0; transform: translateY(16px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+
+    @keyframes kfLeft {
+      from { opacity: 0; transform: translateX(-20px); }
+      to   { opacity: 1; transform: translateX(0); }
+    }
+
+    @keyframes kfPop {
+      from { opacity: 0; transform: scale(0.92); }
+      to   { opacity: 1; transform: scale(1); }
+    }
+
+    @keyframes kfBar {
+      from { opacity: 0.2; transform: scaleX(0); }
+      to   { opacity: 1; transform: scaleX(1); }
+    }
+
+    /* Continuous ambient diagram flow */
+    .dash-flow {
+      animation: kfDash 1.15s linear infinite;
+    }
+
+    .dash-flow-slow {
+      animation: kfDash 2.6s linear infinite;
+    }
+
+    @keyframes kfDash {
+      from { stroke-dashoffset: 24; }
+      to   { stroke-dashoffset: 0; }
+    }
+
+    .prism-breathe {
+      transform-box: fill-box;
+      transform-origin: center center;
+      animation: kfPrismPulse 3.6s ease-in-out infinite;
+    }
+
+    @keyframes kfPrismPulse {
+      0%, 100% { filter: drop-shadow(0 0 8px rgba(139, 92, 246, 0.3)); transform: scale(1); }
+      50%      { filter: drop-shadow(0 0 18px rgba(34, 211, 238, 0.45)); transform: scale(1.022); }
+    }
+
+    .warn-pulse {
+      animation: kfWarnPulse 2.8s ease-in-out infinite;
+    }
+
+    @keyframes kfWarnPulse {
+      0%, 100% { filter: drop-shadow(0 0 4px rgba(251, 113, 133, 0.2)); }
+      50%      { filter: drop-shadow(0 0 14px rgba(251, 113, 133, 0.48)); }
+    }
+
+    .flow-dot {
+      filter: url(#glow-dot);
+    }
+
+    /* Interactive hover micro-lift for SVG stages */
+    .node-hover {
+      transition: filter 0.22s ease;
+      cursor: default;
+    }
+    .node-hover:hover {
+      filter: drop-shadow(0 8px 18px rgba(139, 92, 246, 0.22));
+    }
+
+    .kpi-card {
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.22s ease;
+    }
+    .kpi-card:hover {
+      transform: translateY(-3px);
+      border-color: rgba(139, 92, 246, 0.45);
+    }
+
+    /* Disable entrance hiding in overview, print, or reduced-motion */
+    body.overview-mode .anim-up,
+    body.overview-mode .anim-left,
+    body.overview-mode .anim-pop,
+    body.overview-mode .anim-bar,
+    body.overview-mode::after {
+      opacity: 1 !important;
+      transform: none !important;
+      animation: none !important;
+    }
+    body.overview-mode::after { display: none; }
+
+    @media (prefers-reduced-motion: reduce) {
+      body::after,
+      .dash-flow,
+      .dash-flow-slow,
+      .prism-breathe,
+      .warn-pulse,
+      .anim-up,
+      .anim-left,
+      .anim-pop,
+      .anim-bar {
+        animation: none !important;
+        opacity: 1 !important;
+        transform: none !important;
+      }
+      .flow-dot { display: none; }
+    }
+
+    .slide > * { position: relative; z-index: 1; }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--violet-text);
+      background: var(--violet-soft);
+      border: 1px solid rgba(139, 92, 246, 0.28);
+      padding: 5px 12px;
+      border-radius: 999px;
+      width: fit-content;
+    }
+
+    .slide-top {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 20px;
+      margin-bottom: 12px;
+    }
+
+    .slide-title {
+      font-size: 34px;
+      font-weight: 750;
+      letter-spacing: -0.025em;
+      line-height: 1.14;
+      margin-top: 8px;
+    }
+
+    .slide-num {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .diagram-stage {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      min-height: 0;
+    }
+
+    .flow-svg {
+      width: 100%;
+      height: auto;
+      max-height: 100%;
+      display: block;
+      overflow: visible;
+    }
+
+    .svg-title {
+      fill: var(--text);
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .svg-sub {
+      fill: var(--text-2);
+      font-weight: 500;
+    }
+
+    .svg-muted {
+      fill: var(--muted);
+      font-weight: 600;
+    }
+
+    .svg-mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700;
+    }
+
+    .slide-footer {
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      padding-top: 12px;
+      padding-right: 360px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 10px;
+      gap: 14px;
+    }
+
+    .footer-sep {
+      width: 1px;
+      height: 12px;
+      background: var(--border-strong);
+      flex-shrink: 0;
+    }
+
+    .brand-mini {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      color: var(--text-2);
+      flex-shrink: 0;
+    }
+
+    .prism-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      background: linear-gradient(135deg, var(--violet), var(--cyan));
+      box-shadow: 0 0 12px rgba(139, 92, 246, 0.65);
+    }
+
+    .punchline {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 11px 18px;
+      border-radius: 13px;
+      background: linear-gradient(90deg, var(--violet-soft), var(--cyan-soft));
+      border: 1px solid rgba(139, 92, 246, 0.28);
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
+      margin-top: 12px;
+      width: 100%;
+    }
+
+    /* Slide 1: Cover Split */
+    .cover-grid {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1.04fr 0.96fr;
+      gap: 28px;
+      align-items: center;
+      min-height: 0;
+    }
+
+    .cover-left {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .cover-title {
+      font-size: 66px;
+      font-weight: 850;
+      letter-spacing: -0.04em;
+      line-height: 1.02;
+      background: var(--title-grad);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .cover-lead {
+      font-size: 22px;
+      color: var(--text-2);
+      line-height: 1.4;
+      font-weight: 500;
+      max-width: 560px;
+    }
+
+    .cover-lead strong {
+      color: var(--text);
+      font-weight: 700;
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--text-2);
+      font-weight: 550;
+    }
+
+    .chip b { color: var(--text); }
+
+    /* Slide 4: Concrete Examples Grid */
+    .ex-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+      align-items: stretch;
+    }
+
+    .ex-card {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 18px;
+      padding: 20px 20px 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.22s ease;
+    }
+
+    .ex-card:hover {
+      transform: translateY(-3px);
+    }
+
+    .ex-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 10.5px;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      padding: 4px 10px;
+      border-radius: 7px;
+      width: fit-content;
+    }
+
+    .ex-card h3 {
+      font-size: 20px;
+      font-weight: 750;
+      letter-spacing: -0.02em;
+      margin-top: 8px;
+      color: var(--text);
+    }
+
+    .ex-def {
+      font-size: 13px;
+      color: var(--text-2);
+      line-height: 1.48;
+      margin-top: 5px;
+    }
+
+    .ex-demo {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex: 1;
+      justify-content: center;
+    }
+
+    .ex-demo-label {
+      font-size: 10.5px;
+      font-weight: 750;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .ex-code-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--node-bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 7px 9px;
+    }
+
+    .ex-code-row code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ex-pill {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .ex-ctx-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .ex-ctx-chip {
+      font-size: 11px;
+      font-weight: 650;
+      padding: 4px 8px;
+      border-radius: 7px;
+      background: var(--violet-soft);
+      color: var(--violet-text);
+      border: 1px solid rgba(139, 92, 246, 0.28);
+    }
+
+    .ex-arrow-down {
+      text-align: center;
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--violet-text);
+      line-height: 1;
+    }
+
+    .ex-finding {
+      background: var(--node-bg);
+      border: 1px solid rgba(139, 92, 246, 0.35);
+      border-left: 3px solid var(--violet);
+      border-radius: 9px;
+      padding: 9px 11px;
+    }
+
+    .ex-finding strong {
+      display: block;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+
+    .ex-finding span {
+      display: block;
+      font-size: 11px;
+      color: var(--text-2);
+      margin-top: 3px;
+      line-height: 1.4;
+    }
+
+    .ex-split {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .ex-folder {
+      background: var(--node-bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .ex-folder strong {
+      font-size: 11.8px;
+      color: var(--text);
+    }
+
+    .ex-folder code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+
+    .ex-live {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--emerald-text);
+    }
+
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: #34d399;
+      box-shadow: 0 0 8px #34d399;
+      animation: kfLiveDot 1.6s ease-in-out infinite;
+    }
+
+    @keyframes kfLiveDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.8); }
+    }
+
+    .ex-checks {
+      display: flex;
+      gap: 8px;
+    }
+
+    .ex-check-pill {
+      flex: 1;
+      text-align: center;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--emerald-soft);
+      color: var(--emerald-text);
+      border: 1px solid rgba(52, 211, 153, 0.3);
+    }
+
+    .ex-foot {
+      padding-top: 10px;
+      border-top: 1px dashed var(--border-strong);
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1.45;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .ex-foot-note {
+      font-size: 11.2px;
+      font-weight: 550;
+      color: var(--text-2);
+    }
+
+    /* Slide 5 KPI strip */
+    .kpi-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      margin-top: 14px;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .kpi-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 800;
+      font-size: 14px;
+      flex-shrink: 0;
+    }
+
+    .kpi-card h4 {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .kpi-card p {
+      font-size: 12px;
+      color: var(--text-2);
+      margin-top: 2px;
+    }
+
+    /* Slide 6 CTA */
+    .cta-box {
+      margin-top: 16px;
+      padding: 18px 24px;
+      border-radius: 16px;
+      background: linear-gradient(135deg, var(--violet-soft), var(--cyan-soft));
+      border: 1px solid rgba(139, 92, 246, 0.3);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .cta-box h3 {
+      font-size: 18px;
+      font-weight: 750;
+      color: var(--text);
+    }
+
+    .cta-box p {
+      font-size: 13px;
+      color: var(--text-2);
+      margin-top: 3px;
+    }
+
+    .cta-pill {
+      padding: 8px 14px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--violet-text);
+      white-space: nowrap;
+    }
+
+    /* Controls */
+    .controls {
+      position: fixed;
+      bottom: 12px;
+      right: 22px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      padding: 5px 10px;
+      z-index: 50;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+      opacity: 0.42;
+      transition: opacity 0.2s ease;
+    }
+
+    .controls:hover,
+    .controls:focus-within,
+    body.overview-mode .controls {
+      opacity: 1;
+    }
+
+    body.overview-mode .controls {
+      right: 50%;
+      transform: translateX(50%);
+    }
+
+    .ctrl-btn {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+
+    .ctrl-btn:hover:not(:disabled) {
+      background: var(--violet-soft);
+      border-color: rgba(139, 92, 246, 0.45);
+    }
+
+    .ctrl-btn:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+
+    .dots {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 4px;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--border-strong);
+      border: none;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+
+    .dot.active {
+      width: 22px;
+      background: linear-gradient(90deg, var(--violet), var(--cyan));
+    }
+
+    .counter {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text-2);
+      min-width: 42px;
+      text-align: center;
+      font-weight: 600;
+    }
+
+    /* Print / PDF */
+    @media print {
+      @page { size: 1280px 720px; margin: 0; }
+      html, body { overflow: visible; background: var(--bg); }
+      body::before, body::after { display: none !important; }
+      .deck-viewport { display: block !important; padding: 0 !important; height: auto; width: auto; }
+      .controls, .flow-dot { display: none !important; }
+      .anim-up, .anim-left, .anim-pop, .anim-bar {
+        opacity: 1 !important;
+        transform: none !important;
+        animation: none !important;
+      }
+      .slide-slot {
+        display: block !important;
+        width: 1280px;
+        height: 720px;
+        page-break-after: always;
+        break-after: page;
+        background:
+          radial-gradient(880px 380px at 88% -8%, rgba(139, 92, 246, 0.14), transparent 64%),
+          radial-gradient(720px 360px at 8% 108%, rgba(34, 211, 238, 0.1), transparent 64%),
+          var(--bg);
+      }
+      .slide {
+        display: flex !important;
+        width: 1280px;
+        height: 720px;
+        transform: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Shared SVG markers (refX=4.5 keeps line cap buried inside dart -> razor-sharp tip, zero square stub) -->
+  <svg width="0" height="0" style="position:absolute;">
+    <defs>
+      <marker id="arr-violet" markerUnits="userSpaceOnUse" viewBox="0 0 12 12" refX="4.5" refY="6" markerWidth="12" markerHeight="12" orient="auto">
+        <path d="M 1.5 1.8 L 11 6 L 1.5 10.2 L 4 6 z" fill="#8b5cf6" />
+      </marker>
+      <marker id="arr-cyan" markerUnits="userSpaceOnUse" viewBox="0 0 12 12" refX="4.5" refY="6" markerWidth="12" markerHeight="12" orient="auto">
+        <path d="M 1.5 1.8 L 11 6 L 1.5 10.2 L 4 6 z" fill="#22d3ee" />
+      </marker>
+      <marker id="arr-emerald" markerUnits="userSpaceOnUse" viewBox="0 0 12 12" refX="4.5" refY="6" markerWidth="12" markerHeight="12" orient="auto">
+        <path d="M 1.5 1.8 L 11 6 L 1.5 10.2 L 4 6 z" fill="#34d399" />
+      </marker>
+      <marker id="arr-rose" markerUnits="userSpaceOnUse" viewBox="0 0 12 12" refX="4.5" refY="6" markerWidth="12" markerHeight="12" orient="auto">
+        <path d="M 1.5 1.8 L 11 6 L 1.5 10.2 L 4 6 z" fill="#fb7185" />
+      </marker>
+      <marker id="arr-amber" markerUnits="userSpaceOnUse" viewBox="0 0 12 12" refX="4.5" refY="6" markerWidth="12" markerHeight="12" orient="auto">
+        <path d="M 1.5 1.8 L 11 6 L 1.5 10.2 L 4 6 z" fill="#fbbf24" />
+      </marker>
+      <marker id="arr-muted" markerUnits="userSpaceOnUse" viewBox="0 0 12 12" refX="4.5" refY="6" markerWidth="12" markerHeight="12" orient="auto">
+        <path d="M 1.5 1.8 L 11 6 L 1.5 10.2 L 4 6 z" fill="#7f8ca8" />
+      </marker>
+      <linearGradient id="prism-grad" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.34" />
+        <stop offset="55%" stop-color="#22d3ee" stop-opacity="0.22" />
+        <stop offset="100%" stop-color="#34d399" stop-opacity="0.28" />
+      </linearGradient>
+      <linearGradient id="line-grad" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="#22d3ee" />
+        <stop offset="50%" stop-color="#8b5cf6" />
+        <stop offset="100%" stop-color="#34d399" />
+      </linearGradient>
+      <filter id="glow-dot" x="-80%" y="-80%" width="260%" height="260%">
+        <feGaussianBlur stdDeviation="2.6" result="blur" />
+        <feMerge>
+          <feMergeNode in="blur" />
+          <feMergeNode in="SourceGraphic" />
+        </feMerge>
+      </filter>
+    </defs>
+  </svg>
+
+  <main class="deck-viewport">
+
+    <!-- ==================== SLIDE 1: COVER ==================== -->
+    <section class="slide active" data-slide="1">
+      <div class="cover-grid">
+        <div class="cover-left">
+          <div class="eyebrow anim-up" style="--d:0.04s">Internal Demo · Alpha · 11/12/2026</div>
+          <h1 class="cover-title anim-up" style="--d:0.12s">PrismReview</h1>
+          <p class="cover-lead anim-up" style="--d:0.22s">
+            Công cụ <strong>Code Review thông minh</strong> cho cả <strong>Dev</strong> và <strong>Reviewer</strong> — kết hợp kiểm tra tự động và AI theo đúng quy chuẩn dự án.
+          </p>
+          <div class="chip-row anim-up" style="--d:0.34s">
+            <div class="chip"><b>Đối tượng:</b> Dev &amp; Reviewer (PL)</div>
+            <div class="chip"><b>Phòng Seminar 1</b> · 15:00 – 16:00</div>
+          </div>
+        </div>
+
+        <!-- Visual Prism Refraction Flow -->
+        <div>
+          <svg class="flow-svg" viewBox="0 0 520 350" aria-label="Sơ đồ PrismReview">
+            <!-- Incoming beams (exact intersection on Prism left edge: (256,74)-(188,232)) -->
+            <g class="anim-up" style="--d:0.30s">
+              <path id="s1-in-1" d="M 150 65 C 190 65, 190 148, 224 148" fill="none" stroke="#7f8ca8" stroke-width="2" stroke-dasharray="6 6" class="dash-flow" />
+              <path id="s1-in-2" d="M 150 161 L 218 161" fill="none" stroke="#7f8ca8" stroke-width="2.2" stroke-dasharray="6 6" class="dash-flow" />
+              <path id="s1-in-3" d="M 150 257 C 190 257, 190 174, 213 174" fill="none" stroke="#7f8ca8" stroke-width="2" stroke-dasharray="6 6" class="dash-flow" />
+            </g>
+
+            <!-- Outgoing refracted beams (exact start on Prism right edge, 100% horizontal landing!) -->
+            <g class="anim-up" style="--d:0.46s">
+              <path id="s1-out-1" d="M 288 148 C 322 148, 320 65, 359 65" fill="none" stroke="#34d399" stroke-width="2.4" marker-end="url(#arr-emerald)" />
+              <path id="s1-out-2" d="M 294 161 L 359 161" fill="none" stroke="#22d3ee" stroke-width="2.4" marker-end="url(#arr-cyan)" />
+              <path id="s1-out-3" d="M 299 174 C 328 174, 322 257, 359 257" fill="none" stroke="#8b5cf6" stroke-width="2.4" marker-end="url(#arr-violet)" />
+            </g>
+
+            <!-- Live energy packets (smooth fade in/out, zero 0,0 stray dots) -->
+            <g>
+              <circle r="3.4" fill="#94a3b8" opacity="0" class="flow-dot">
+                <animateMotion dur="2.2s" begin="0.5s" repeatCount="indefinite"><mpath href="#s1-in-1" /></animateMotion>
+                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="2.2s" begin="0.5s" repeatCount="indefinite" />
+              </circle>
+              <circle r="3.6" fill="#cbd5e1" opacity="0" class="flow-dot">
+                <animateMotion dur="1.9s" begin="0.9s" repeatCount="indefinite"><mpath href="#s1-in-2" /></animateMotion>
+                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.9s" begin="0.9s" repeatCount="indefinite" />
+              </circle>
+              <circle r="3.4" fill="#94a3b8" opacity="0" class="flow-dot">
+                <animateMotion dur="2.2s" begin="1.3s" repeatCount="indefinite"><mpath href="#s1-in-3" /></animateMotion>
+                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="2.2s" begin="1.3s" repeatCount="indefinite" />
+              </circle>
+              <circle r="4" fill="#34d399" opacity="0" class="flow-dot">
+                <animateMotion dur="1.8s" begin="0.7s" repeatCount="indefinite"><mpath href="#s1-out-1" /></animateMotion>
+                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.8s" begin="0.7s" repeatCount="indefinite" />
+              </circle>
+              <circle r="4" fill="#22d3ee" opacity="0" class="flow-dot">
+                <animateMotion dur="1.6s" begin="1.1s" repeatCount="indefinite"><mpath href="#s1-out-2" /></animateMotion>
+                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.6s" begin="1.1s" repeatCount="indefinite" />
+              </circle>
+              <circle r="4" fill="#8b5cf6" opacity="0" class="flow-dot">
+                <animateMotion dur="1.8s" begin="1.5s" repeatCount="indefinite"><mpath href="#s1-out-3" /></animateMotion>
+                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.8s" begin="1.5s" repeatCount="indefinite" />
+              </circle>
+            </g>
+
+            <!-- Input nodes -->
+            <g class="anim-left node-hover" style="--d:0.18s">
+              <rect x="6" y="42" width="142" height="46" rx="12" fill="var(--node-bg)" stroke="var(--border-strong)" />
+              <text x="77" y="70" text-anchor="middle" font-size="13" class="svg-title">PR lớn · Đa module</text>
+
+              <rect x="6" y="138" width="142" height="46" rx="12" fill="var(--node-bg)" stroke="var(--border-strong)" />
+              <text x="77" y="166" text-anchor="middle" font-size="13" class="svg-title">Diff nhiều nhiễu</text>
+
+              <rect x="6" y="234" width="142" height="46" rx="12" fill="var(--node-bg)" stroke="var(--border-strong)" />
+              <text x="77" y="262" text-anchor="middle" font-size="13" class="svg-title">Code từ AI nhanh</text>
+            </g>
+
+            <!-- Center Prism (wider base so text sits comfortably inside) -->
+            <g class="anim-pop" style="--d:0.34s">
+              <g class="prism-breathe">
+                <polygon points="256,74 188,232 324,232" fill="url(#prism-grad)" stroke="url(#line-grad)" stroke-width="2.5" stroke-linejoin="round" />
+                <text x="256" y="180" text-anchor="middle" font-size="15" class="svg-title">PRISM</text>
+                <text x="256" y="201" text-anchor="middle" font-size="11" class="svg-sub">Quy trình chuẩn</text>
+              </g>
+            </g>
+
+            <!-- Bottom engine pill under Prism -->
+            <g class="anim-up" style="--d:0.60s">
+              <line x1="256" y1="294" x2="256" y2="232" stroke="#8b5cf6" stroke-width="1.6" stroke-dasharray="4 4" class="dash-flow" />
+              <rect x="76" y="296" width="360" height="36" rx="18" fill="var(--violet-soft)" stroke="#8b5cf6" stroke-opacity="0.45" />
+              <text x="256" y="319" text-anchor="middle" font-size="12" fill="var(--violet-text)" font-weight="700">Kiểm tra tĩnh  ·  AGENTS.md  ·  AI  ·  PR Cô lập</text>
+            </g>
+
+            <!-- Output nodes -->
+            <g class="anim-pop node-hover" style="--d:0.52s">
+              <rect x="368" y="42" width="146" height="46" rx="12" fill="var(--emerald-soft)" stroke="#34d399" stroke-opacity="0.55" />
+              <text x="441" y="70" text-anchor="middle" font-size="13" fill="var(--emerald-text)" font-weight="700">Đúng lỗi, ít nhiễu</text>
+
+              <rect x="368" y="138" width="146" height="46" rx="12" fill="var(--cyan-soft)" stroke="#22d3ee" stroke-opacity="0.55" />
+              <text x="441" y="166" text-anchor="middle" font-size="13" fill="var(--cyan-text)" font-weight="700">Kiểm chứng thật</text>
+
+              <rect x="368" y="234" width="146" height="46" rx="12" fill="var(--violet-soft)" stroke="#8b5cf6" stroke-opacity="0.55" />
+              <text x="441" y="262" text-anchor="middle" font-size="13" fill="var(--violet-text)" font-weight="700">Merge an toàn</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span class="brand-mini"><span class="prism-dot"></span>PrismReview</span>
+        <span class="footer-sep"></span>
+        <span>← / → chuyển slide · F toàn màn hình · G tổng quan · T sáng/tối · R phát lại</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 2: BỐI CẢNH (BOTTLENECK FLOW) ==================== -->
+    <section class="slide" data-slide="2">
+      <div class="anim-up" style="--d:0.04s">
+        <div class="eyebrow">01 · Bối cảnh</div>
+        <div class="slide-top">
+          <h2 class="slide-title">Nút thắt cổ chai khi tốc độ viết code vượt xa khâu review</h2>
+          <span class="slide-num">02 / 07</span>
+        </div>
+      </div>
+
+      <div class="diagram-stage">
+        <svg class="flow-svg" viewBox="0 0 1120 375" aria-label="Sơ đồ nút thắt cổ chai review">
+          <!-- Funnel converging into Bottleneck -->
+          <g class="anim-left" style="--d:0.24s">
+            <path d="M 258 118 C 304 118, 308 164, 344 170 L 344 202 C 308 208, 304 254, 258 254 Z" fill="#fb7185" fill-opacity="0.14" stroke="#fb7185" stroke-opacity="0.35" />
+            <path id="s2-funnel" d="M 262 186 L 338 186" fill="none" stroke="#fb7185" stroke-width="2.4" marker-end="url(#arr-rose)" />
+            <text x="301" y="148" text-anchor="middle" font-size="11.5" fill="var(--rose-text)" font-weight="700">PR đổ về</text>
+          </g>
+
+          <!-- Split arrows to 2 broken options (100% horizontal exit & horizontal entry!) -->
+          <g class="anim-up" style="--d:0.42s">
+            <path id="s2-top" d="M 524 166 C 560 166, 556 94, 593 94" fill="none" stroke="#fb7185" stroke-width="2.2" marker-end="url(#arr-rose)" />
+            <path id="s2-bot" d="M 524 206 C 560 206, 556 278, 593 278" fill="none" stroke="#fbbf24" stroke-width="2.2" marker-end="url(#arr-amber)" />
+          </g>
+
+          <!-- Converge to Outcome (100% horizontal exit & horizontal entry!) -->
+          <g class="anim-up" style="--d:0.64s">
+            <path id="s2-out-1" d="M 880 94 C 916 94, 910 164, 943 164" fill="none" stroke="#fb7185" stroke-width="2.2" marker-end="url(#arr-rose)" />
+            <path id="s2-out-2" d="M 880 278 C 916 278, 910 208, 943 208" fill="none" stroke="#fbbf24" stroke-width="2.2" marker-end="url(#arr-amber)" />
+          </g>
+
+          <!-- Live bottleneck flow dots (smooth opacity fade, zero stray 0,0 dot) -->
+          <g>
+            <circle r="4" fill="#fb7185" opacity="0" class="flow-dot">
+              <animateMotion dur="1.4s" begin="0.4s" repeatCount="indefinite"><mpath href="#s2-funnel" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.4s" begin="0.4s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.6" fill="#fb7185" opacity="0" class="flow-dot">
+              <animateMotion dur="1.7s" begin="0.7s" repeatCount="indefinite"><mpath href="#s2-top" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.7s" begin="0.7s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.6" fill="#fbbf24" opacity="0" class="flow-dot">
+              <animateMotion dur="1.9s" begin="1.1s" repeatCount="indefinite"><mpath href="#s2-bot" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.9s" begin="1.1s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.4" fill="#fb7185" opacity="0" class="flow-dot">
+              <animateMotion dur="1.6s" begin="1.3s" repeatCount="indefinite"><mpath href="#s2-out-1" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.6s" begin="1.3s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.4" fill="#fbbf24" opacity="0" class="flow-dot">
+              <animateMotion dur="1.6s" begin="1.6s" repeatCount="indefinite"><mpath href="#s2-out-2" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.6s" begin="1.6s" repeatCount="indefinite" />
+            </circle>
+          </g>
+
+          <!-- Stage 1: AI Coding (Wide high volume) -->
+          <g class="anim-left node-hover" style="--d:0.12s">
+            <rect x="10" y="74" width="248" height="224" rx="18" fill="var(--emerald-soft)" stroke="#34d399" stroke-opacity="0.55" stroke-width="1.5" />
+            <rect x="28" y="94" width="128" height="24" rx="8" fill="#34d399" fill-opacity="0.22" />
+            <text x="92" y="110" text-anchor="middle" font-size="11" fill="var(--emerald-text)" font-weight="800">KHÂU VIẾT CODE</text>
+            <text x="28" y="148" font-size="20" class="svg-title">Tỷ lệ dùng AI cao</text>
+            <rect x="28" y="164" width="212" height="8" rx="4" fill="var(--border-strong)" />
+            <rect x="28" y="164" width="186" height="8" rx="4" fill="#34d399" class="anim-bar" style="--d:0.30s" />
+            <rect x="28" y="190" width="212" height="30" rx="9" fill="var(--node-bg)" stroke="var(--border)" />
+            <text x="134" y="210" text-anchor="middle" font-size="12.5" class="svg-sub">PR lớn nhanh (50–100+ files)</text>
+            <rect x="28" y="228" width="212" height="30" rx="9" fill="var(--node-bg)" stroke="var(--border)" />
+            <text x="134" y="248" text-anchor="middle" font-size="12.5" class="svg-sub">FE · BE · Batch · Mobile</text>
+          </g>
+
+          <!-- Stage 2: Bottleneck -->
+          <g class="anim-pop node-hover" style="--d:0.32s">
+            <g class="warn-pulse">
+              <rect x="348" y="122" width="174" height="128" rx="18" fill="var(--rose-soft)" stroke="#fb7185" stroke-width="2" />
+              <text x="435" y="156" text-anchor="middle" font-size="11.5" fill="var(--rose-text)" font-weight="800" letter-spacing="1">NÚT THẮT</text>
+              <text x="435" y="186" text-anchor="middle" font-size="19" class="svg-title">Khâu Review</text>
+              <rect x="372" y="202" width="126" height="7" rx="3.5" fill="var(--border-strong)" />
+              <rect x="372" y="202" width="32" height="7" rx="3.5" fill="#fb7185" class="anim-bar" style="--d:0.50s" />
+              <text x="435" y="229" text-anchor="middle" font-size="11.5" class="svg-sub">Tỷ lệ dùng AI thấp</text>
+            </g>
+          </g>
+
+          <!-- Path A: Ad-hoc AI (crisp vector rose dots) -->
+          <g class="anim-up node-hover" style="--d:0.48s">
+            <rect x="602" y="18" width="276" height="152" rx="16" fill="var(--node-bg)" stroke="#fb7185" stroke-opacity="0.55" stroke-width="1.5" />
+            <text x="622" y="46" font-size="12" fill="var(--rose-text)" font-weight="800">HƯỚNG 1 · DÙNG AI RỜI RẠC</text>
+
+            <circle cx="628" cy="72" r="8" fill="var(--rose-soft)" />
+            <path d="M 625 69 L 631 75 M 631 69 L 625 75" stroke="#fb7185" stroke-width="1.8" stroke-linecap="round" />
+            <text x="646" y="77" font-size="13.8" class="svg-title">Hay quên &amp; thiếu context</text>
+
+            <circle cx="628" cy="103" r="8" fill="var(--rose-soft)" />
+            <path d="M 625 100 L 631 106 M 631 100 L 625 106" stroke="#fb7185" stroke-width="1.8" stroke-linecap="round" />
+            <text x="646" y="108" font-size="13.8" class="svg-title">Sót AGENTS.md &amp; code trùng</text>
+
+            <circle cx="628" cy="134" r="8" fill="var(--rose-soft)" />
+            <path d="M 625 131 L 631 137 M 631 131 L 625 137" stroke="#fb7185" stroke-width="1.8" stroke-linecap="round" />
+            <text x="646" y="139" font-size="13.8" class="svg-title">Báo sai nhiều, không ổn định</text>
+          </g>
+
+          <!-- Path B: Manual Review (crisp vector amber clock icons) -->
+          <g class="anim-up node-hover" style="--d:0.56s">
+            <rect x="602" y="202" width="276" height="152" rx="16" fill="var(--node-bg)" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.5" />
+            <text x="622" y="230" font-size="12" fill="var(--amber-text)" font-weight="800">HƯỚNG 2 · REVIEW TAY KỸ</text>
+
+            <circle cx="628" cy="256" r="8" fill="var(--amber-soft)" stroke="#fbbf24" stroke-opacity="0.6" stroke-width="1.2" />
+            <path d="M 628 252 L 628 256 L 631 258" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-linecap="round" />
+            <text x="646" y="261" font-size="13.8" class="svg-title">Tốn quá nhiều thời gian</text>
+
+            <circle cx="628" cy="287" r="8" fill="var(--amber-soft)" stroke="#fbbf24" stroke-opacity="0.6" stroke-width="1.2" />
+            <path d="M 628 283 L 628 287 L 631 289" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-linecap="round" />
+            <text x="646" y="292" font-size="13.8" class="svg-title">Lọc hàng trăm file diff nhiễu</text>
+
+            <circle cx="628" cy="318" r="8" fill="var(--amber-soft)" stroke="#fbbf24" stroke-opacity="0.6" stroke-width="1.2" />
+            <path d="M 628 314 L 628 318 L 631 320" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-linecap="round" />
+            <text x="646" y="323" font-size="13.8" class="svg-title">Bất tiện khi checkout chạy thử</text>
+          </g>
+
+          <!-- Stage 4: Consequence -->
+          <g class="anim-pop node-hover" style="--d:0.70s">
+            <rect x="952" y="102" width="158" height="168" rx="16" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.5" />
+            <text x="1031" y="136" text-anchor="middle" font-size="12" fill="var(--rose-text)" font-weight="800">HỆ QUẢ</text>
+            <line x1="974" y1="148" x2="1088" y2="148" stroke="var(--border)" />
+            <text x="1031" y="178" text-anchor="middle" font-size="14" class="svg-title">Chậm Merge</text>
+            <text x="1031" y="208" text-anchor="middle" font-size="14" class="svg-title">Dễ sót lỗi</text>
+            <text x="1031" y="238" text-anchor="middle" font-size="14" class="svg-title">Khó đồng đều</text>
+          </g>
+        </svg>
+
+        <div class="punchline anim-up" style="--d:0.78s">
+          <span style="color:var(--violet-text);">Hướng giải quyết:</span>
+          <span>Vẫn dùng AI để review nhanh, nhưng <strong>tự động nạp chuẩn dự án</strong> và kết hợp <strong>kiểm tra tĩnh</strong> để không quên ngữ cảnh, ít báo sai.</span>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span class="brand-mini"><span class="prism-dot"></span>PrismReview</span>
+        <span class="footer-sep"></span>
+        <span>Giải quyết đúng nguyên nhân khiến AI review chưa hiệu quả</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 3: KIẾN TRÚC PIPELINE ==================== -->
+    <section class="slide" data-slide="3">
+      <div class="anim-up" style="--d:0.04s">
+        <div class="eyebrow">02 · Kiến trúc giải pháp</div>
+        <div class="slide-top">
+          <h2 class="slide-title">Pipeline 3 tầng: Tách việc chính xác cho máy, việc khó cho AI</h2>
+          <span class="slide-num">03 / 07</span>
+        </div>
+      </div>
+
+      <div class="diagram-stage">
+        <svg class="flow-svg" viewBox="0 0 1120 405" aria-label="Sơ đồ pipeline 3 tầng của PrismReview">
+          <!-- Connectors behind boxes (clean 3px start gap & razor-sharp tip 2px before target edge) -->
+          <line class="anim-left" style="--d:0.18s" x1="127" y1="130" x2="159" y2="130" stroke="#7f8ca8" stroke-width="2.2" marker-end="url(#arr-muted)" />
+
+          <g class="anim-left" style="--d:0.32s">
+            <line x1="385" y1="130" x2="447" y2="130" stroke="#34d399" stroke-width="2.3" marker-end="url(#arr-emerald)" />
+            <text x="419" y="114" text-anchor="middle" font-size="11.5" fill="var(--emerald-text)" font-weight="700">Diff sạch</text>
+          </g>
+
+          <g class="anim-left" style="--d:0.48s">
+            <line x1="673" y1="130" x2="735" y2="130" stroke="#8b5cf6" stroke-width="2.3" marker-end="url(#arr-violet)" />
+            <text x="707" y="114" text-anchor="middle" font-size="11.5" fill="var(--violet-text)" font-weight="700">Findings</text>
+          </g>
+
+          <line class="anim-left" style="--d:0.62s" x1="947" y1="130" x2="981" y2="130" stroke="#22d3ee" stroke-width="2.3" marker-end="url(#arr-cyan)" />
+
+          <!-- Upward Injection Arrows aligned to exact centers of Repo DNA (302), Quy chuẩn (556), Team Memory (810) -->
+          <g class="anim-up" style="--d:0.74s">
+            <path id="s3-ctx-1" d="M 302 282 L 302 244" fill="none" stroke="#34d399" stroke-width="2.1" stroke-dasharray="4 4" class="dash-flow" marker-end="url(#arr-emerald)" />
+            <path id="s3-ctx-2" d="M 556 282 L 556 244" fill="none" stroke="#8b5cf6" stroke-width="2.2" stroke-dasharray="4 4" class="dash-flow" marker-end="url(#arr-violet)" />
+            <path id="s3-ctx-3" d="M 810 282 L 810 272 Q 810 260, 798 260 L 628 260 Q 616 260, 616 248 L 616 244" fill="none" stroke="#8b5cf6" stroke-width="2" stroke-dasharray="4 4" class="dash-flow" marker-end="url(#arr-violet)" />
+          </g>
+
+          <!-- Live packets flowing along connectors & context injection -->
+          <g>
+            <circle r="4" fill="#34d399" opacity="0" class="flow-dot">
+              <animateMotion dur="1.5s" begin="0.5s" repeatCount="indefinite" path="M 384 130 L 448 130" />
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.5s" begin="0.5s" repeatCount="indefinite" />
+            </circle>
+            <circle r="4" fill="#8b5cf6" opacity="0" class="flow-dot">
+              <animateMotion dur="1.5s" begin="0.95s" repeatCount="indefinite" path="M 672 130 L 736 130" />
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.5s" begin="0.95s" repeatCount="indefinite" />
+            </circle>
+            <circle r="4" fill="#22d3ee" opacity="0" class="flow-dot">
+              <animateMotion dur="1.4s" begin="1.4s" repeatCount="indefinite" path="M 946 130 L 982 130" />
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.4s" begin="1.4s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.4" fill="#34d399" opacity="0" class="flow-dot">
+              <animateMotion dur="1.5s" begin="0.9s" repeatCount="indefinite"><mpath href="#s3-ctx-1" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.5s" begin="0.9s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.4" fill="#8b5cf6" opacity="0" class="flow-dot">
+              <animateMotion dur="1.5s" begin="1.2s" repeatCount="indefinite"><mpath href="#s3-ctx-2" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.5s" begin="1.2s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.4" fill="#8b5cf6" opacity="0" class="flow-dot">
+              <animateMotion dur="2.2s" begin="1.5s" repeatCount="indefinite"><mpath href="#s3-ctx-3" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="2.2s" begin="1.5s" repeatCount="indefinite" />
+            </circle>
+          </g>
+
+          <!-- INPUT -->
+          <g class="anim-left node-hover" style="--d:0.10s">
+            <rect x="8" y="64" width="116" height="132" rx="16" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.5" />
+            <text x="66" y="96" text-anchor="middle" font-size="11" class="svg-muted">INPUT</text>
+            <text x="66" y="128" text-anchor="middle" font-size="15.5" class="svg-title">PR / Local</text>
+            <text x="66" y="150" text-anchor="middle" font-size="15.5" class="svg-title">Diff</text>
+            <text x="66" y="178" text-anchor="middle" font-size="11.5" class="svg-sub">Nhánh · GitHub</text>
+          </g>
+
+          <!-- STAGE 1 -->
+          <g class="anim-up node-hover" style="--d:0.22s">
+            <rect x="168" y="24" width="214" height="210" rx="18" fill="var(--node-bg)" stroke="#34d399" stroke-width="1.8" />
+            <rect x="182" y="40" width="186" height="24" rx="8" fill="var(--emerald-soft)" />
+            <text x="275" y="56" text-anchor="middle" font-size="10.8" fill="var(--emerald-text)" font-weight="800">TẦNG 1 · NHẤT QUÁN · 0 TOKEN</text>
+            <text x="184" y="94" font-size="18" class="svg-title">Kiểm tra tĩnh</text>
+            <rect x="182" y="110" width="186" height="28" rx="8" fill="var(--surface-2)" />
+            <text x="193" y="129" font-size="12.2" class="svg-sub">1. Lọc diff nhiễu / format</text>
+            <rect x="182" y="146" width="186" height="28" rx="8" fill="var(--surface-2)" />
+            <text x="193" y="165" font-size="12.2" class="svg-sub">2. Bắt lỗi cứng tự động</text>
+            <rect x="182" y="182" width="186" height="28" rx="8" fill="var(--surface-2)" />
+            <text x="193" y="201" font-size="12.2" class="svg-sub">3. Bắt trùng code có sẵn</text>
+          </g>
+
+          <!-- STAGE 2 -->
+          <g class="anim-up node-hover" style="--d:0.38s">
+            <rect x="456" y="24" width="214" height="210" rx="18" fill="var(--node-bg)" stroke="#8b5cf6" stroke-width="1.8" />
+            <rect x="470" y="40" width="186" height="24" rx="8" fill="var(--violet-soft)" />
+            <text x="563" y="56" text-anchor="middle" font-size="10.8" fill="var(--violet-text)" font-weight="800">TẦNG 2 · AI THEO QUY TẮC</text>
+            <text x="472" y="94" font-size="18" class="svg-title">Claude / Codex</text>
+            <rect x="470" y="110" width="186" height="28" rx="8" fill="var(--surface-2)" />
+            <text x="481" y="129" font-size="12.2" class="svg-sub">1. Soi logic nghiệp vụ sâu</text>
+            <rect x="470" y="146" width="186" height="28" rx="8" fill="var(--surface-2)" />
+            <text x="481" y="165" font-size="12.2" class="svg-sub">2. Đúng chuẩn từng module</text>
+            <rect x="470" y="182" width="186" height="28" rx="8" fill="var(--surface-2)" />
+            <text x="481" y="201" font-size="12.2" class="svg-sub">3. Phản biện giảm báo sai</text>
+          </g>
+
+          <!-- STAGE 3 -->
+          <g class="anim-up node-hover" style="--d:0.54s">
+            <rect x="744" y="24" width="200" height="210" rx="18" fill="var(--node-bg)" stroke="#22d3ee" stroke-width="1.8" />
+            <rect x="758" y="40" width="172" height="24" rx="8" fill="var(--cyan-soft)" />
+            <text x="844" y="56" text-anchor="middle" font-size="10.8" fill="var(--cyan-text)" font-weight="800">TẦNG 3 · CHẠY THẬT</text>
+            <text x="760" y="94" font-size="18" class="svg-title">PR Cô lập</text>
+            <rect x="758" y="110" width="172" height="28" rx="8" fill="var(--surface-2)" />
+            <text x="769" y="129" font-size="12.2" class="svg-sub">1. Thư mục riêng local</text>
+            <rect x="758" y="146" width="172" height="28" rx="8" fill="var(--surface-2)" />
+            <text x="769" y="165" font-size="12.2" class="svg-sub">2. Chạy app &amp; E2E / API</text>
+            <rect x="758" y="182" width="172" height="28" rx="8" fill="var(--surface-2)" />
+            <text x="769" y="201" font-size="12.2" class="svg-sub">3. Merge Readiness Gate</text>
+          </g>
+
+          <!-- OUTPUT -->
+          <g class="anim-pop node-hover" style="--d:0.68s">
+            <rect x="990" y="54" width="122" height="152" rx="16" fill="url(#prism-grad)" stroke="url(#line-grad)" stroke-width="1.8" />
+            <text x="1051" y="84" text-anchor="middle" font-size="11" fill="var(--emerald-text)" font-weight="800">OUTPUT</text>
+            <rect x="1002" y="96" width="98" height="26" rx="8" fill="var(--node-bg)" />
+            <text x="1051" y="114" text-anchor="middle" font-size="12" class="svg-title">GitHub PR</text>
+            <rect x="1002" y="130" width="98" height="26" rx="8" fill="var(--node-bg)" />
+            <text x="1051" y="148" text-anchor="middle" font-size="12" class="svg-title">Fix Prompt</text>
+            <rect x="1002" y="164" width="98" height="26" rx="8" fill="var(--node-bg)" />
+            <text x="1051" y="182" text-anchor="middle" font-size="12" fill="var(--emerald-text)" font-weight="700">Merge OK</text>
+          </g>
+
+          <!-- CONTEXT BUS (Bottom, cleanly aligned under Stage 1..3: 168..944) -->
+          <g class="anim-up" style="--d:0.74s">
+            <rect x="168" y="282" width="776" height="108" rx="16" fill="var(--surface)" stroke="#8b5cf6" stroke-opacity="0.45" stroke-dasharray="6 6" stroke-width="1.5" class="dash-flow-slow" />
+            <text x="556" y="306" text-anchor="middle" font-size="11.5" fill="var(--violet-text)" font-weight="800" letter-spacing="0.8">NGỮ CẢNH DỰ ÁN TỰ ĐỘNG NẠP — AI KHÔNG QUÊN CONTEXT</text>
+
+            <rect x="188" y="320" width="228" height="54" rx="11" fill="var(--surface-2)" stroke="var(--border-strong)" />
+            <text x="302" y="344" text-anchor="middle" font-size="13.5" class="svg-title">Repo DNA</text>
+            <text x="302" y="363" text-anchor="middle" font-size="11.5" class="svg-sub">Chỉ mục code dùng chung</text>
+
+            <rect x="442" y="320" width="228" height="54" rx="11" fill="var(--surface-2)" stroke="var(--border-strong)" />
+            <text x="556" y="344" text-anchor="middle" font-size="13.5" class="svg-title">Quy chuẩn dự án</text>
+            <text x="556" y="363" text-anchor="middle" font-size="11.5" class="svg-sub">AGENTS.md theo FE / BE / Mobile</text>
+
+            <rect x="696" y="320" width="228" height="54" rx="11" fill="var(--surface-2)" stroke="var(--border-strong)" />
+            <text x="810" y="344" text-anchor="middle" font-size="13.5" class="svg-title">Team Memory</text>
+            <text x="810" y="363" text-anchor="middle" font-size="11.5" class="svg-sub">Học từ các lần báo sai</text>
+          </g>
+        </svg>
+      </div>
+
+      <div class="slide-footer">
+        <span class="brand-mini"><span class="prism-dot"></span>PrismReview</span>
+        <span class="footer-sep"></span>
+        <span>Kiểm tra tĩnh nhất quán · AI hiểu ngữ cảnh · PR cô lập kiểm chứng thật</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 4: MINH HỌA CỤ THỂ (LÀ GÌ + VÍ DỤ) ==================== -->
+    <section class="slide" data-slide="4">
+      <div class="anim-up" style="--d:0.04s">
+        <div class="eyebrow">03 · Minh họa cụ thể</div>
+        <div class="slide-top">
+          <h2 class="slide-title">Hiểu nhanh 3 trụ cột qua ví dụ thực tế</h2>
+          <span class="slide-num">04 / 07</span>
+        </div>
+      </div>
+
+      <div class="diagram-stage">
+        <div class="ex-grid">
+          <!-- Pillar 1: Kiểm tra tĩnh -->
+          <div class="ex-card anim-up" style="--d:0.12s;border-color:rgba(52,211,153,0.38);">
+            <div>
+              <span class="ex-badge" style="background:var(--emerald-soft);color:var(--emerald-text);">TẦNG 1 · KHÔNG TỐN AI</span>
+              <h3>Kiểm tra tĩnh là gì?</h3>
+              <p class="ex-def">
+                Máy đọc thẳng <strong>cấu trúc code</strong> (như trình biên dịch) để bắt lỗi kỹ thuật cứng &amp; code viết trùng.
+              </p>
+            </div>
+
+            <div class="ex-demo">
+              <span class="ex-demo-label">Ví dụ máy tự bắt</span>
+              <div class="ex-code-row">
+                <code>key = "sk-live-9x..."</code>
+                <span class="ex-pill" style="background:var(--rose-soft);color:var(--rose-text);">Lộ secret</span>
+              </div>
+              <div class="ex-code-row">
+                <code>function formatDate()</code>
+                <span class="ex-pill" style="background:var(--amber-soft);color:var(--amber-text);">Trùng utils</span>
+              </div>
+              <div class="ex-code-row">
+                <code>obs$.subscribe(...)</code>
+                <span class="ex-pill" style="background:var(--cyan-soft);color:var(--cyan-text);">Memory leak</span>
+              </div>
+            </div>
+
+            <div class="ex-foot" style="color:var(--emerald-text);">
+              <span>✓ Nhất quán 100%, không quên khi PR dài</span>
+              <span class="ex-foot-note"><b style="color:var(--amber-text);">Lưu ý:</b> Chưa đảm bảo đúng 100% vì máy không hiểu ngữ cảnh nghiệp vụ (dễ báo sai file mock/test) → cần Tầng 2.</span>
+            </div>
+          </div>
+
+          <!-- Pillar 2: AI theo quy tắc -->
+          <div class="ex-card anim-up" style="--d:0.26s;border-color:rgba(139,92,246,0.42);">
+            <div>
+              <span class="ex-badge" style="background:var(--violet-soft);color:var(--violet-text);">TẦNG 2 · AI + NGỮ CẢNH</span>
+              <h3>AI theo quy tắc là gì?</h3>
+              <p class="ex-def">
+                Tool tự nạp <strong>chuẩn dự án &amp; bộ nhớ team</strong> vào Claude/Codex trước khi soi logic nghiệp vụ.
+              </p>
+            </div>
+
+            <div class="ex-demo">
+              <span class="ex-demo-label">Ví dụ ngữ cảnh tự nạp</span>
+              <div class="ex-ctx-row">
+                <span class="ex-ctx-chip">+ AGENTS.md (BE)</span>
+                <span class="ex-ctx-chip">+ Code dùng chung</span>
+                <span class="ex-ctx-chip">+ Báo sai cũ</span>
+              </div>
+              <div class="ex-arrow-down">↓</div>
+              <div class="ex-finding">
+                <strong>Thiếu check quyền trước khi xóa</strong>
+                <span>API <code>DELETE /orders/:id</code> chưa gọi <code>checkOwner()</code> theo quy chuẩn Backend của dự án.</span>
+              </div>
+            </div>
+
+            <div class="ex-foot" style="color:var(--violet-text);">
+              <span>✓ Soi sâu logic nghiệp vụ, ít báo sai</span>
+              <span class="ex-foot-note">Bù đúng điểm mù ngữ cảnh của Kiểm tra tĩnh và học dần từ lịch sử báo sai của team.</span>
+            </div>
+          </div>
+
+          <!-- Pillar 3: PR Cô lập & Kiểm chứng -->
+          <div class="ex-card anim-up" style="--d:0.40s;border-color:rgba(34,211,238,0.38);">
+            <div>
+              <span class="ex-badge" style="background:var(--cyan-soft);color:var(--cyan-text);">TẦNG 3 · CHẠY THỬ THẬT</span>
+              <h3>PR Cô lập là gì?</h3>
+              <p class="ex-def">
+                Tách PR ra <strong>thư mục riêng trên máy</strong> để chạy app &amp; test thật mà không chạm nhánh đang code.
+              </p>
+            </div>
+
+            <div class="ex-demo">
+              <span class="ex-demo-label">Ví dụ tách môi trường</span>
+              <div class="ex-split">
+                <div class="ex-folder">
+                  <strong>Code đang làm</strong>
+                  <code>feat/my-task</code>
+                  <span class="ex-pill" style="background:var(--surface-2);color:var(--muted);width:fit-content;margin-top:2px;">Giữ nguyên</span>
+                </div>
+                <div class="ex-folder" style="border-color:rgba(34,211,238,0.45);">
+                  <strong>Thư mục PR #42</strong>
+                  <span class="ex-live"><span class="live-dot"></span>localhost:3001</span>
+                  <span class="ex-pill" style="background:var(--cyan-soft);color:var(--cyan-text);width:fit-content;margin-top:2px;">Xóa 1-click</span>
+                </div>
+              </div>
+              <div class="ex-checks">
+                <div class="ex-check-pill">✓ API Test Pass</div>
+                <div class="ex-check-pill">✓ Playwright Pass</div>
+              </div>
+            </div>
+
+            <div class="ex-foot" style="color:var(--cyan-text);">
+              <span>✓ Duyệt PR bằng bằng chứng chạy thật</span>
+              <span class="ex-foot-note">Không cần stash/checkout, xác nhận trực tiếp UI &amp; API không bị vỡ trước khi merge.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span class="brand-mini"><span class="prism-dot"></span>PrismReview</span>
+        <span class="footer-sep"></span>
+        <span>Mỗi tầng đảm nhiệm đúng thế mạnh — dễ hiểu, dễ tin, dễ áp dụng cho cả team</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 5: WORKFLOW DEV & REVIEWER (SWIMLANE) ==================== -->
+    <section class="slide" data-slide="5">
+      <div class="anim-up" style="--d:0.04s">
+        <div class="eyebrow">04 · Quy trình thực tế</div>
+        <div class="slide-top">
+          <h2 class="slide-title">Luồng phối hợp khép kín giữa Dev và Reviewer (PL)</h2>
+          <span class="slide-num">05 / 07</span>
+        </div>
+      </div>
+
+      <div class="diagram-stage">
+        <svg class="flow-svg" viewBox="0 0 1120 404" aria-label="Swimlane workflow cho Dev và Reviewer">
+          <!-- ===== LANE 1: DEV ===== -->
+          <g class="anim-up" style="--d:0.10s">
+            <rect x="8" y="10" width="1104" height="156" rx="18" fill="var(--cyan-soft)" fill-opacity="0.55" stroke="#22d3ee" stroke-opacity="0.4" stroke-width="1.5" />
+            <rect x="24" y="42" width="102" height="92" rx="12" fill="var(--node-bg)" stroke="#22d3ee" stroke-opacity="0.5" />
+            <text x="75" y="78" text-anchor="middle" font-size="16" fill="var(--cyan-text)" font-weight="800">DEV</text>
+            <text x="75" y="102" text-anchor="middle" font-size="11.5" class="svg-sub">Trước tạo PR</text>
+          </g>
+
+          <!-- D1 -->
+          <g class="anim-left node-hover" style="--d:0.18s">
+            <rect x="148" y="34" width="194" height="108" rx="14" fill="var(--node-bg)" stroke="var(--border-strong)" />
+            <text x="166" y="60" font-size="11" fill="var(--cyan-text)" class="svg-mono">BƯỚC 1</text>
+            <text x="166" y="88" font-size="16" class="svg-title">Quét trên Local</text>
+            <text x="166" y="114" font-size="12.5" class="svg-sub">Diff đang code / nhánh</text>
+          </g>
+          <line class="anim-left" style="--d:0.24s" x1="345" y1="88" x2="379" y2="88" stroke="#22d3ee" stroke-width="2.2" marker-end="url(#arr-cyan)" />
+
+          <!-- D2 -->
+          <g class="anim-left node-hover" style="--d:0.28s">
+            <rect x="388" y="34" width="212" height="108" rx="14" fill="var(--node-bg)" stroke="var(--border-strong)" />
+            <text x="406" y="60" font-size="11" fill="var(--cyan-text)" class="svg-mono">BƯỚC 2</text>
+            <text x="406" y="88" font-size="16" class="svg-title">Bắt lỗi sớm</text>
+            <text x="406" y="114" font-size="12" class="svg-sub">Kiểm tra tĩnh · Code trùng · Rule</text>
+          </g>
+          <line class="anim-left" style="--d:0.34s" x1="603" y1="88" x2="637" y2="88" stroke="#22d3ee" stroke-width="2.2" marker-end="url(#arr-cyan)" />
+
+          <!-- D3 -->
+          <g class="anim-left node-hover" style="--d:0.38s">
+            <rect x="646" y="34" width="204" height="108" rx="14" fill="var(--node-bg)" stroke="#22d3ee" stroke-width="1.6" />
+            <text x="664" y="60" font-size="11" fill="var(--cyan-text)" class="svg-mono">BƯỚC 3</text>
+            <text x="664" y="88" font-size="16" class="svg-title">Sửa &amp; Mở PR sạch</text>
+            <text x="664" y="114" font-size="12.5" class="svg-sub">Giảm lỗi cơ bản vòng 1</text>
+          </g>
+
+          <!-- ===== HANDOFF CHANNEL (y=166..238) ===== -->
+          <g class="anim-pop" style="--d:0.46s">
+            <path id="s4-handoff" d="M 748 144 L 748 190 Q 748 202, 736 202 L 257 202 Q 245 202, 245 214 L 245 253" fill="none" stroke="url(#line-grad)" stroke-width="2.4" marker-end="url(#arr-violet)" />
+          </g>
+
+          <!-- Vertical Feedback Arrow behind pills -->
+          <g class="anim-up" style="--d:0.94s">
+            <path id="s4-feedback" d="M 997 260 L 997 147" fill="none" stroke="#fbbf24" stroke-width="2.1" stroke-dasharray="6 6" class="dash-flow" marker-end="url(#arr-amber)" />
+          </g>
+
+          <!-- Live workflow packets placed BEHIND label pills so text is NEVER obscured -->
+          <g>
+            <circle r="4.2" fill="#8b5cf6" opacity="0" class="flow-dot">
+              <animateMotion dur="2.8s" begin="0.7s" repeatCount="indefinite"><mpath href="#s4-handoff" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.9;1" dur="2.8s" begin="0.7s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.6" fill="#fbbf24" opacity="0" class="flow-dot">
+              <animateMotion dur="2.2s" begin="1.1s" repeatCount="indefinite"><mpath href="#s4-feedback" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="2.2s" begin="1.1s" repeatCount="indefinite" />
+            </circle>
+          </g>
+
+          <!-- Label pills ON TOP of paths & dots -->
+          <g class="anim-pop" style="--d:0.48s">
+            <rect x="392" y="185" width="206" height="34" rx="17" fill="var(--surface)" stroke="#8b5cf6" stroke-width="1.5" />
+            <text x="495" y="207" text-anchor="middle" font-size="12.5" class="svg-title">Đẩy PR sạch lên GitHub</text>
+          </g>
+
+          <!-- ===== LANE 2: REVIEWER / PL ===== -->
+          <g class="anim-up" style="--d:0.50s">
+            <rect x="8" y="238" width="1104" height="156" rx="18" fill="var(--violet-soft)" fill-opacity="0.5" stroke="#8b5cf6" stroke-opacity="0.4" stroke-width="1.5" />
+            <rect x="24" y="270" width="102" height="92" rx="12" fill="var(--node-bg)" stroke="#8b5cf6" stroke-opacity="0.55" />
+            <text x="75" y="306" text-anchor="middle" font-size="15" fill="var(--violet-text)" font-weight="800">REVIEWER</text>
+            <text x="75" y="330" text-anchor="middle" font-size="11.5" class="svg-sub">PL duyệt PR</text>
+          </g>
+
+          <!-- R1 -->
+          <g class="anim-left node-hover" style="--d:0.56s">
+            <rect x="148" y="262" width="194" height="108" rx="14" fill="var(--node-bg)" stroke="var(--border-strong)" />
+            <text x="166" y="288" font-size="11" fill="var(--violet-text)" class="svg-mono">BƯỚC 4</text>
+            <text x="166" y="316" font-size="16" class="svg-title">Mở PR cô lập</text>
+            <text x="166" y="342" font-size="12.5" class="svg-sub">Không đụng nhánh code</text>
+          </g>
+          <line class="anim-left" style="--d:0.62s" x1="345" y1="316" x2="379" y2="316" stroke="#8b5cf6" stroke-width="2.2" marker-end="url(#arr-violet)" />
+
+          <!-- R2 -->
+          <g class="anim-left node-hover" style="--d:0.66s">
+            <rect x="388" y="262" width="212" height="108" rx="14" fill="var(--node-bg)" stroke="var(--border-strong)" />
+            <text x="406" y="288" font-size="11" fill="var(--violet-text)" class="svg-mono">BƯỚC 5</text>
+            <text x="406" y="316" font-size="16" class="svg-title">Phân loại tập trung</text>
+            <text x="406" y="342" font-size="12.5" class="svg-sub">Tổng quan · Xử lý hàng loạt</text>
+          </g>
+          <line class="anim-left" style="--d:0.72s" x1="603" y1="316" x2="637" y2="316" stroke="#8b5cf6" stroke-width="2.2" marker-end="url(#arr-violet)" />
+
+          <!-- R3 -->
+          <g class="anim-left node-hover" style="--d:0.76s">
+            <rect x="646" y="262" width="204" height="108" rx="14" fill="var(--node-bg)" stroke="var(--border-strong)" />
+            <text x="664" y="288" font-size="11" fill="var(--violet-text)" class="svg-mono">BƯỚC 6</text>
+            <text x="664" y="316" font-size="16" class="svg-title">Kiểm chứng thật</text>
+            <text x="664" y="342" font-size="12.5" class="svg-sub">Chạy app · Test E2E / API</text>
+          </g>
+          <line class="anim-left" style="--d:0.82s" x1="853" y1="316" x2="891" y2="316" stroke="#34d399" stroke-width="2.3" marker-end="url(#arr-emerald)" />
+
+          <!-- R4 -->
+          <g class="anim-pop node-hover" style="--d:0.86s">
+            <rect x="900" y="262" width="194" height="108" rx="14" fill="var(--emerald-soft)" stroke="#34d399" stroke-width="1.8" />
+            <text x="918" y="288" font-size="11" fill="var(--emerald-text)" class="svg-mono">BƯỚC 7</text>
+            <text x="918" y="316" font-size="16" class="svg-title">Chốt &amp; Merge</text>
+            <text x="918" y="342" font-size="12.5" class="svg-sub">GitHub Review / Approve</text>
+          </g>
+
+          <!-- Feedback pills & box ON TOP of vertical feedback arrow & dot -->
+          <g class="anim-up" style="--d:0.94s">
+            <rect x="938" y="188" width="118" height="28" rx="14" fill="var(--surface)" stroke="#fbbf24" stroke-opacity="0.7" />
+            <text x="997" y="206" text-anchor="middle" font-size="11.5" fill="var(--amber-text)" font-weight="700">Nếu cần sửa</text>
+
+            <rect x="900" y="38" width="194" height="100" rx="14" fill="var(--node-bg)" stroke="#fbbf24" stroke-dasharray="6 6" stroke-width="1.6" class="dash-flow-slow" />
+            <text x="997" y="68" text-anchor="middle" font-size="11.5" fill="var(--amber-text)" font-weight="800">VÒNG PHẢN HỒI</text>
+            <text x="997" y="95" text-anchor="middle" font-size="15" class="svg-title">Nhận Fix Prompt</text>
+            <text x="997" y="117" text-anchor="middle" font-size="12" class="svg-sub">Sửa đúng ngữ cảnh</text>
+            <line x1="897" y1="88" x2="859" y2="88" stroke="#fbbf24" stroke-width="2.1" stroke-dasharray="4 4" class="dash-flow" marker-end="url(#arr-amber)" />
+          </g>
+        </svg>
+      </div>
+
+      <div class="slide-footer">
+        <span class="brand-mini"><span class="prism-dot"></span>PrismReview</span>
+        <span class="footer-sep"></span>
+        <span>Bản Alpha — thử nghiệm trực tiếp trên các dự án thực tế của team</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 6: TRƯỚC / SAU & KẾT QUẢ ==================== -->
+    <section class="slide" data-slide="6">
+      <div class="anim-up" style="--d:0.04s">
+        <div class="eyebrow">05 · Kết quả mong muốn</div>
+        <div class="slide-top">
+          <h2 class="slide-title">Rút gọn vòng lặp Review → Fix → Merge</h2>
+          <span class="slide-num">06 / 07</span>
+        </div>
+      </div>
+
+      <div class="diagram-stage">
+        <svg class="flow-svg" viewBox="0 0 1120 278" aria-label="So sánh luồng trước và sau PrismReview">
+          <!-- ===== BEFORE ROW ===== -->
+          <g class="anim-up" style="--d:0.12s">
+            <rect x="8" y="12" width="1104" height="120" rx="16" fill="var(--rose-soft)" fill-opacity="0.42" stroke="#fb7185" stroke-opacity="0.35" />
+            <rect x="24" y="54" width="84" height="48" rx="11" fill="var(--node-bg)" stroke="#fb7185" stroke-opacity="0.55" />
+            <text x="66" y="83" text-anchor="middle" font-size="13" fill="var(--rose-text)" font-weight="800">TRƯỚC</text>
+
+            <rect x="132" y="48" width="184" height="60" rx="12" fill="var(--node-bg)" stroke="var(--border-strong)" />
+            <text x="224" y="74" text-anchor="middle" font-size="14" class="svg-title">Mở PR lớn</text>
+            <text x="224" y="94" text-anchor="middle" font-size="11.5" class="svg-sub">Nhiều nhiễu &amp; lỗi vặt</text>
+
+            <line x1="319" y1="78" x2="353" y2="78" stroke="#fb7185" stroke-width="2.2" marker-end="url(#arr-rose)" />
+
+            <rect x="362" y="48" width="204" height="60" rx="12" fill="var(--node-bg)" stroke="var(--border-strong)" />
+            <text x="464" y="74" text-anchor="middle" font-size="14" class="svg-title">Review tay / AI chay</text>
+            <text x="464" y="94" text-anchor="middle" font-size="11.5" class="svg-sub">Quên context · Lọc báo sai</text>
+
+            <line x1="569" y1="78" x2="603" y2="78" stroke="#fb7185" stroke-width="2.2" marker-end="url(#arr-rose)" />
+
+            <rect x="612" y="48" width="214" height="60" rx="12" fill="var(--node-bg)" stroke="#fb7185" stroke-dasharray="6 6" class="dash-flow-slow" />
+            <text x="719" y="74" text-anchor="middle" font-size="14" class="svg-title">Sửa qua lại 3–4 vòng</text>
+            <text x="719" y="94" text-anchor="middle" font-size="11.5" class="svg-sub">Checkout tay để chạy thử</text>
+
+            <!-- Crisp rounded architectural U-arch landing 90 deg perpendicular -->
+            <path id="s5-loop-arch" d="M 719 46 L 719 32 Q 719 22, 707 22 L 476 22 Q 464 22, 464 32 L 464 39" fill="none" stroke="#fb7185" stroke-width="2.1" stroke-dasharray="6 6" class="dash-flow" marker-end="url(#arr-rose)" />
+
+            <line x1="829" y1="78" x2="865" y2="78" stroke="#fb7185" stroke-width="2.2" marker-end="url(#arr-rose)" />
+
+            <rect x="874" y="48" width="218" height="60" rx="12" fill="var(--rose-soft)" stroke="#fb7185" stroke-opacity="0.6" />
+            <text x="983" y="74" text-anchor="middle" font-size="14" fill="var(--rose-text)" font-weight="700">Chậm · Khó đồng đều</text>
+            <text x="983" y="94" text-anchor="middle" font-size="11.5" class="svg-sub">Tốn công cả Dev lẫn PL</text>
+          </g>
+
+          <!-- ===== AFTER ROW ===== -->
+          <g class="anim-up" style="--d:0.32s">
+            <rect x="8" y="150" width="1104" height="114" rx="16" fill="var(--emerald-soft)" fill-opacity="0.45" stroke="#34d399" stroke-opacity="0.45" />
+            <rect x="24" y="183" width="84" height="48" rx="11" fill="var(--node-bg)" stroke="#34d399" stroke-opacity="0.65" />
+            <text x="66" y="212" text-anchor="middle" font-size="13" fill="var(--emerald-text)" font-weight="800">SAU</text>
+
+            <g class="node-hover">
+              <rect x="132" y="177" width="184" height="60" rx="12" fill="var(--node-bg)" stroke="#22d3ee" stroke-opacity="0.6" />
+              <text x="224" y="203" text-anchor="middle" font-size="14" class="svg-title">Dev tự lọc Local</text>
+              <text x="224" y="223" text-anchor="middle" font-size="11.5" class="svg-sub">PR sạch ngay từ đầu</text>
+            </g>
+
+            <line x1="319" y1="207" x2="353" y2="207" stroke="#22d3ee" stroke-width="2.3" marker-end="url(#arr-cyan)" />
+
+            <g class="node-hover">
+              <rect x="362" y="177" width="204" height="60" rx="12" fill="var(--node-bg)" stroke="#8b5cf6" stroke-opacity="0.6" />
+              <text x="464" y="203" text-anchor="middle" font-size="14" class="svg-title">Kiểm tra tĩnh + Rule + AI</text>
+              <text x="464" y="223" text-anchor="middle" font-size="11.5" class="svg-sub">Tập trung đúng điểm rủi ro</text>
+            </g>
+
+            <line x1="569" y1="207" x2="603" y2="207" stroke="#8b5cf6" stroke-width="2.3" marker-end="url(#arr-violet)" />
+
+            <g class="node-hover">
+              <rect x="612" y="177" width="214" height="60" rx="12" fill="var(--node-bg)" stroke="#22d3ee" stroke-opacity="0.6" />
+              <text x="719" y="203" text-anchor="middle" font-size="14" class="svg-title">Kiểm chứng cô lập</text>
+              <text x="719" y="223" text-anchor="middle" font-size="11.5" class="svg-sub">Chạy thử không đụng nhánh</text>
+            </g>
+
+            <line x1="829" y1="207" x2="865" y2="207" stroke="#34d399" stroke-width="2.3" marker-end="url(#arr-emerald)" />
+
+            <g class="node-hover">
+              <rect x="874" y="177" width="218" height="60" rx="12" fill="var(--emerald-soft)" stroke="#34d399" stroke-width="1.8" />
+              <text x="983" y="203" text-anchor="middle" font-size="14.5" fill="var(--emerald-text)" font-weight="800">Merge nhanh &amp; tự tin</text>
+              <text x="983" y="223" text-anchor="middle" font-size="11.5" class="svg-sub">Đồng đều chuẩn toàn team</text>
+            </g>
+          </g>
+
+          <!-- Storytelling contrast packets with smooth opacity fade -->
+          <g>
+            <circle r="3.6" fill="#fb7185" opacity="0" class="flow-dot">
+              <animateMotion dur="2.4s" begin="0.5s" repeatCount="indefinite"><mpath href="#s5-loop-arch" /></animateMotion>
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.12;0.88;1" dur="2.4s" begin="0.5s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.8" fill="#22d3ee" opacity="0" class="flow-dot">
+              <animateMotion dur="1.3s" begin="0.7s" repeatCount="indefinite" path="M 318 207 L 352 207" />
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.3s" begin="0.7s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.8" fill="#8b5cf6" opacity="0" class="flow-dot">
+              <animateMotion dur="1.3s" begin="1.1s" repeatCount="indefinite" path="M 568 207 L 602 207" />
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.3s" begin="1.1s" repeatCount="indefinite" />
+            </circle>
+            <circle r="3.8" fill="#34d399" opacity="0" class="flow-dot">
+              <animateMotion dur="1.3s" begin="1.5s" repeatCount="indefinite" path="M 828 207 L 864 207" />
+              <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" dur="1.3s" begin="1.5s" repeatCount="indefinite" />
+            </circle>
+          </g>
+        </svg>
+
+        <!-- 3 concise KPI cards -->
+        <div class="kpi-row">
+          <div class="kpi-card anim-up" style="--d:0.48s">
+            <div class="kpi-icon" style="background:var(--cyan-soft);color:var(--cyan-text);">01</div>
+            <div>
+              <h4>PR sạch ngay từ đầu</h4>
+              <p>Giảm rõ rệt vòng sửa lỗi cơ bản &amp; code trùng</p>
+            </div>
+          </div>
+          <div class="kpi-card anim-up" style="--d:0.58s">
+            <div class="kpi-icon" style="background:var(--violet-soft);color:var(--violet-text);">02</div>
+            <div>
+              <h4>Tiết kiệm thời gian review</h4>
+              <p>Bỏ qua nhiễu, dồn sức vào logic &amp; kiến trúc</p>
+            </div>
+          </div>
+          <div class="kpi-card anim-up" style="--d:0.68s">
+            <div class="kpi-icon" style="background:var(--emerald-soft);color:var(--emerald-text);">03</div>
+            <div>
+              <h4>Nâng chất lượng đồng đều</h4>
+              <p>Chuẩn dự án &amp; kiểm chứng thật trước khi merge</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span class="brand-mini"><span class="prism-dot"></span>PrismReview</span>
+        <span class="footer-sep"></span>
+        <span>Hiệu quả thực tế sẽ được đo đạc &amp; tinh chỉnh qua góp ý của team</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 7: LIVE DEMO FLOW ==================== -->
+    <section class="slide" data-slide="7">
+      <div class="anim-up" style="--d:0.04s">
+        <div class="eyebrow">06 · Live Demo</div>
+        <div class="slide-top">
+          <h2 class="slide-title">Luồng Demo trực tiếp trên PR thực tế</h2>
+          <span class="slide-num">07 / 07</span>
+        </div>
+      </div>
+
+      <div class="diagram-stage">
+        <svg class="flow-svg" viewBox="0 0 1120 250" aria-label="4 bước demo trực tiếp">
+          <!-- Visible horizontal gradient bar (rect avoids 0-height SVG stroke-gradient bug!) -->
+          <rect x="140" y="52" width="840" height="4" rx="2" fill="url(#line-grad)" class="anim-bar" style="--d:0.12s" />
+          <path id="s6-track" d="M 140 54 L 980 54" fill="none" stroke="none" />
+
+          <!-- Glowing pulse gliding along the visible bar, BEHIND numbered circles -->
+          <circle r="5.2" fill="#67e8f9" opacity="0" class="flow-dot">
+            <animateMotion dur="3.4s" begin="0.7s" repeatCount="indefinite"><mpath href="#s6-track" /></animateMotion>
+            <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.08;0.92;1" dur="3.4s" begin="0.7s" repeatCount="indefinite" />
+          </circle>
+
+          <!-- Step 1 -->
+          <g class="anim-up node-hover" style="--d:0.20s">
+            <circle cx="140" cy="54" r="26" fill="var(--bg)" stroke="#22d3ee" stroke-width="3.5" />
+            <text x="140" y="60" text-anchor="middle" font-size="16" fill="var(--cyan-text)" class="svg-mono">01</text>
+            <line x1="140" y1="80" x2="140" y2="108" stroke="#22d3ee" stroke-width="2" stroke-dasharray="4 4" class="dash-flow" />
+            <rect x="20" y="110" width="240" height="122" rx="16" fill="var(--node-bg)" stroke="#22d3ee" stroke-opacity="0.5" stroke-width="1.5" />
+            <text x="140" y="148" text-anchor="middle" font-size="17" class="svg-title">Mở PR cô lập</text>
+            <text x="140" y="178" text-anchor="middle" font-size="13" class="svg-sub">Dán link GitHub PR</text>
+            <text x="140" y="200" text-anchor="middle" font-size="13" class="svg-sub">Không chạm nhánh đang code</text>
+          </g>
+
+          <!-- Step 2 -->
+          <g class="anim-up node-hover" style="--d:0.34s">
+            <circle cx="420" cy="54" r="26" fill="var(--bg)" stroke="#8b5cf6" stroke-width="3.5" />
+            <text x="420" y="60" text-anchor="middle" font-size="16" fill="var(--violet-text)" class="svg-mono">02</text>
+            <line x1="420" y1="80" x2="420" y2="108" stroke="#8b5cf6" stroke-width="2" stroke-dasharray="4 4" class="dash-flow" />
+            <rect x="300" y="110" width="240" height="122" rx="16" fill="var(--node-bg)" stroke="#8b5cf6" stroke-opacity="0.5" stroke-width="1.5" />
+            <text x="420" y="148" text-anchor="middle" font-size="17" class="svg-title">Lọc nhiễu &amp; Phân loại</text>
+            <text x="420" y="178" text-anchor="middle" font-size="12.5" class="svg-sub">Kiểm tra tĩnh · Code trùng · Rule</text>
+            <text x="420" y="200" text-anchor="middle" font-size="13" class="svg-sub">Xem nhanh &amp; xử lý hàng loạt</text>
+          </g>
+
+          <!-- Step 3 -->
+          <g class="anim-up node-hover" style="--d:0.48s">
+            <circle cx="700" cy="54" r="26" fill="var(--bg)" stroke="#8b5cf6" stroke-width="3.5" />
+            <text x="700" y="60" text-anchor="middle" font-size="16" fill="var(--violet-text)" class="svg-mono">03</text>
+            <line x1="700" y1="80" x2="700" y2="108" stroke="#8b5cf6" stroke-width="2" stroke-dasharray="4 4" class="dash-flow" />
+            <rect x="580" y="110" width="240" height="122" rx="16" fill="var(--node-bg)" stroke="#8b5cf6" stroke-opacity="0.5" stroke-width="1.5" />
+            <text x="700" y="148" text-anchor="middle" font-size="17" class="svg-title">Kiểm chứng thật</text>
+            <text x="700" y="178" text-anchor="middle" font-size="13" class="svg-sub">Chạy thử trên thư mục PR</text>
+            <text x="700" y="200" text-anchor="middle" font-size="13" class="svg-sub">Soi sâu bằng AI theo quy tắc</text>
+          </g>
+
+          <!-- Step 4 -->
+          <g class="anim-up node-hover" style="--d:0.62s">
+            <circle cx="980" cy="54" r="26" fill="var(--bg)" stroke="#34d399" stroke-width="3.5" />
+            <text x="980" y="60" text-anchor="middle" font-size="16" fill="var(--emerald-text)" class="svg-mono">04</text>
+            <line x1="980" y1="80" x2="980" y2="108" stroke="#34d399" stroke-width="2" stroke-dasharray="4 4" class="dash-flow" />
+            <rect x="860" y="110" width="240" height="122" rx="16" fill="var(--emerald-soft)" stroke="#34d399" stroke-width="1.8" />
+            <text x="980" y="148" text-anchor="middle" font-size="17" fill="var(--emerald-text)" font-weight="750">Xuất kết quả</text>
+            <text x="980" y="178" text-anchor="middle" font-size="13" class="svg-sub">Đẩy review lên GitHub PR</text>
+            <text x="980" y="200" text-anchor="middle" font-size="13" class="svg-sub">Hoặc gửi Fix Prompt cho Dev</text>
+          </g>
+        </svg>
+
+        <div class="cta-box anim-up" style="--d:0.74s">
+          <div>
+            <h3>Chuyển sang Demo trực tiếp &amp; Q&amp;A</h3>
+            <p>Bản Alpha — rất mong nhận góp ý thực tế từ mọi người để hoàn thiện công cụ cho team.</p>
+          </div>
+          <span class="cta-pill">Phòng Seminar 1 · 15:00 – 16:00 · 11/12/2026</span>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span class="brand-mini"><span class="prism-dot"></span>PrismReview</span>
+        <span class="footer-sep"></span>
+        <span>Cảm ơn mọi người đã lắng nghe!</span>
+      </div>
+    </section>
+
+  </main>
+
+  <nav class="controls" aria-label="Điều khiển slide">
+    <button class="ctrl-btn" id="prevBtn" type="button">← Trước</button>
+    <div class="dots" id="dots"></div>
+    <span class="counter" id="counter">1 / 7</span>
+    <button class="ctrl-btn" id="nextBtn" type="button">Tiếp →</button>
+    <button class="ctrl-btn" id="replayBtn" type="button" title="Phát lại hiệu ứng slide này (R)">↻</button>
+    <button class="ctrl-btn" id="overviewBtn" type="button" title="Xem tổng quan tất cả slide (G)">⊞</button>
+    <button class="ctrl-btn" id="themeBtn" type="button" title="Đổi nền Sáng / Tối (T)">☀</button>
+    <button class="ctrl-btn" id="fsBtn" type="button" title="Toàn màn hình (F)">⛶</button>
+  </nav>
+
+  <script>
+    const viewport = document.querySelector('.deck-viewport');
+    const slides = Array.from(document.querySelectorAll('.slide'));
+    const slots = slides.map((slide) => {
+      const slot = document.createElement('div');
+      slot.className = 'slide-slot';
+      viewport.insertBefore(slot, slide);
+      slot.appendChild(slide);
+      return slot;
+    });
+    const dotsWrap = document.getElementById('dots');
+    const counter = document.getElementById('counter');
+    const prevBtn = document.getElementById('prevBtn');
+    const nextBtn = document.getElementById('nextBtn');
+    const replayBtn = document.getElementById('replayBtn');
+    const overviewBtn = document.getElementById('overviewBtn');
+    const themeBtn = document.getElementById('themeBtn');
+    const fsBtn = document.getElementById('fsBtn');
+    let current = 0;
+
+    function replaySlide(index) {
+      const slide = slides[index];
+      if (!slide) return;
+      slide.classList.remove('play');
+      void slide.offsetWidth;
+      slide.classList.add('play');
+    }
+
+    function updateScale() {
+      if (document.body.classList.contains('overview-mode')) {
+        slots.forEach((slot, idx) => {
+          const rect = slot.getBoundingClientRect();
+          const s = rect.width / 1280;
+          slides[idx].style.setProperty('--slide-scale', s.toFixed(4));
+        });
+      } else {
+        const scale = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
+        document.documentElement.style.setProperty('--slide-scale', scale.toFixed(4));
+        slides.forEach((sl) => sl.style.removeProperty('--slide-scale'));
+      }
+    }
+
+    function renderDots() {
+      dotsWrap.innerHTML = '';
+      slides.forEach((_, idx) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'dot' + (idx === current ? ' active' : '');
+        b.setAttribute('aria-label', `Slide ${idx + 1}`);
+        b.onclick = () => {
+          document.body.classList.remove('overview-mode');
+          goTo(idx);
+          updateScale();
+        };
+        dotsWrap.appendChild(b);
+      });
+    }
+
+    function goTo(index) {
+      current = Math.max(0, Math.min(slides.length - 1, index));
+      slides.forEach((s, i) => {
+        const isActive = i === current;
+        s.classList.toggle('active', isActive);
+        if (!isActive) s.classList.remove('play');
+      });
+      slots.forEach((slot, i) => slot.classList.toggle('active', i === current));
+      counter.textContent = `${current + 1} / ${slides.length}`;
+      prevBtn.disabled = current === 0;
+      nextBtn.disabled = current === slides.length - 1;
+      renderDots();
+      replaySlide(current);
+    }
+
+    function toggleTheme() {
+      const root = document.documentElement;
+      const isLight = root.getAttribute('data-theme') === 'light';
+      root.setAttribute('data-theme', isLight ? 'dark' : 'light');
+      themeBtn.textContent = isLight ? '☀' : '☾';
+    }
+
+    function toggleOverview() {
+      document.body.classList.toggle('overview-mode');
+      requestAnimationFrame(updateScale);
+    }
+
+    slots.forEach((slot, idx) => {
+      slot.addEventListener('click', () => {
+        if (document.body.classList.contains('overview-mode')) {
+          document.body.classList.remove('overview-mode');
+          goTo(idx);
+          updateScale();
+        }
+      });
+    });
+
+    window.addEventListener('resize', updateScale);
+    document.addEventListener('fullscreenchange', () => setTimeout(updateScale, 60));
+
+    prevBtn.onclick = () => goTo(current - 1);
+    nextBtn.onclick = () => goTo(current + 1);
+    replayBtn.onclick = () => replaySlide(current);
+    overviewBtn.onclick = toggleOverview;
+    themeBtn.onclick = toggleTheme;
+    fsBtn.onclick = () => {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.();
+      } else {
+        document.exitFullscreen?.();
+      }
+    };
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') {
+        if (document.body.classList.contains('overview-mode')) return;
+        e.preventDefault();
+        goTo(current + 1);
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        if (document.body.classList.contains('overview-mode')) return;
+        e.preventDefault();
+        goTo(current - 1);
+      } else if (e.key === 'f' || e.key === 'F') {
+        fsBtn.click();
+      } else if (e.key === 'g' || e.key === 'G') {
+        toggleOverview();
+      } else if (e.key === 't' || e.key === 'T') {
+        toggleTheme();
+      } else if (e.key === 'r' || e.key === 'R') {
+        replaySlide(current);
+      } else if (e.key === 'Escape') {
+        document.body.classList.remove('overview-mode');
+        updateScale();
+      } else if (e.key === 'Home') {
+        goTo(0);
+      } else if (e.key === 'End') {
+        goTo(slides.length - 1);
+      }
+    });
+
+    goTo(0);
+    updateScale();
+  </script>
+</body>
+</html>

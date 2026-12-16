@@ -1,13 +1,14 @@
-import type {
-  AiAccountQuotaConfig,
-  AiBudgetAlert,
-  AiBudgetSettings,
-  AiBudgetStatusResponse,
-  AiEstimateRequest,
-  AiEstimateResponse,
-  AiProviderUsageBreakdown,
-  AiTokenUsage,
-  ReviewProvider
+import {
+  isValidAiModelId,
+  type AiAccountQuotaConfig,
+  type AiBudgetAlert,
+  type AiBudgetSettings,
+  type AiBudgetStatusResponse,
+  type AiEstimateRequest,
+  type AiEstimateResponse,
+  type AiProviderUsageBreakdown,
+  type AiTokenUsage,
+  type ReviewProvider
 } from '@prism/shared';
 import type { AiCliProvider } from './provider.js';
 
@@ -77,6 +78,7 @@ export function normalizeAiBudgetSettings(
       typeof src?.planLabel === 'string' && src.planLabel.trim().length > 0
         ? src.planLabel.trim().slice(0, 60)
         : fallback.planLabel,
+    defaultModel: isValidAiModelId(src?.defaultModel) ? src.defaultModel.trim() : '',
     inputPricePer1M: clampNum(src?.inputPricePer1M, fallback.inputPricePer1M, 0, 500),
     outputPricePer1M: clampNum(src?.outputPricePer1M, fallback.outputPricePer1M, 0, 1000),
     monthlyLimitUsd: clampNum(src?.monthlyLimitUsd, fallback.monthlyLimitUsd, 0, 100_000),
@@ -124,6 +126,25 @@ export function normalizeAiBudgetSettings(
       codex: normalizeAccount(raw.accounts?.codex, def.accounts.codex)
     },
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : new Date().toISOString()
+  };
+}
+
+export function resolveAiModel(
+  provider: AiCliProvider,
+  model: string | undefined,
+  settings?: AiBudgetSettings
+): string | undefined {
+  const account = provider === 'claude-cli' ? 'claude' : 'codex';
+  return model ?? (settings?.accounts[account].defaultModel || undefined);
+}
+
+export function resolveReviewModels(
+  models: Pick<AiEstimateRequest, 'claudeModel' | 'codexModel'>,
+  settings?: AiBudgetSettings
+): Pick<AiEstimateRequest, 'claudeModel' | 'codexModel'> {
+  return {
+    claudeModel: resolveAiModel('claude-cli', models.claudeModel, settings),
+    codexModel: resolveAiModel('codex-cli', models.codexModel, settings)
   };
 }
 
@@ -612,10 +633,15 @@ export function buildBudgetAlerts(
   };
 
   const fmtUsd = (n: number) => formatUsdCompact(n);
-  const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K tok` : `${n} tok`);
+  const fmtTok = (n: number) =>
+    n >= 1_000_000
+      ? `${(n / 1_000_000).toFixed(2)}M tok`
+      : n >= 1_000
+        ? `${(n / 1_000).toFixed(1)}K tok`
+        : `${n} tok`;
 
   checkCap('monthly', monthUsage.costUsd, settings.monthlyLimitUsd, 'Hạn mức tháng', fmtUsd);
-  checkCap('daily', todayUsage.totalTokens, settings.dailyTokenLimit, 'Hạn mức token hôm nay', fmtTok);
+  checkCap('daily', todayUsage.totalTokens, settings.dailyTokenLimit, 'Token mới hôm nay', fmtTok);
   checkCap(
     'claude',
     monthUsage.claudeCostUsd,
@@ -627,7 +653,7 @@ export function buildBudgetAlerts(
     'claude',
     todayUsage.claudeTokens,
     settings.accounts.claude.dailyTokenLimit,
-    'Hạn mức token ngày Claude',
+    'Token mới hôm nay (Claude)',
     fmtTok
   );
   checkCap(
@@ -641,7 +667,7 @@ export function buildBudgetAlerts(
     'codex',
     todayUsage.codexTokens,
     settings.accounts.codex.dailyTokenLimit,
-    'Hạn mức token ngày Codex',
+    'Token mới hôm nay (Codex)',
     fmtTok
   );
 
@@ -810,24 +836,25 @@ export function estimateQuickAiCost(
   const outputTokens = claudeOut + codexOut;
   const totalTokens = inputTokens + outputTokens;
   const unoptimizedInputTokens = claudeUnoptIn + codexUnoptIn;
+  const { claudeModel, codexModel } = resolveReviewModels(req, settings);
 
   const claudeCost =
     claudeBatches > 0
-      ? calculateCostUsd('claude-cli', req.claudeModel, claudeIn, claudeOut, 0, settings)
+      ? calculateCostUsd('claude-cli', claudeModel, claudeIn, claudeOut, 0, settings)
       : 0;
   const codexCost =
     codexBatches > 0
-      ? calculateCostUsd('codex-cli', req.codexModel, codexIn, codexOut, codexCacheReadIn, settings)
+      ? calculateCostUsd('codex-cli', codexModel, codexIn, codexOut, codexCacheReadIn, settings)
       : 0;
   const costUsd = Number((claudeCost + codexCost).toFixed(4));
 
   const unoptClaudeCost =
     claudeBatches > 0
-      ? calculateCostUsd('claude-cli', req.claudeModel, claudeUnoptIn, claudeOut, 0, settings)
+      ? calculateCostUsd('claude-cli', claudeModel, claudeUnoptIn, claudeOut, 0, settings)
       : 0;
   const unoptCodexCost =
     codexBatches > 0
-      ? calculateCostUsd('codex-cli', req.codexModel, codexUnoptIn, codexOut, 0, settings)
+      ? calculateCostUsd('codex-cli', codexModel, codexUnoptIn, codexOut, 0, settings)
       : 0;
   const unoptTotalCost = unoptClaudeCost + unoptCodexCost;
 

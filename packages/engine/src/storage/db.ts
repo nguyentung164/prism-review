@@ -211,6 +211,7 @@ function buildRunSummaryProjection(run: ReviewRun): ReviewRun {
     checkpoints: [],
     ...(run.previousRunId !== undefined ? { previousRunId: run.previousRunId } : {}),
     ...(run.headCommitSha !== undefined ? { headCommitSha: run.headCommitSha } : {}),
+    ...(run.reviewCompletion ? { reviewCompletion: run.reviewCompletion } : {}),
     ...(run.deltaSummary !== undefined ? { deltaSummary: run.deltaSummary } : {}),
     ...(run.compilerCheck !== undefined ? { compilerCheck: run.compilerCheck } : {}),
     ...(run.aiUsage !== undefined ? { aiUsage: run.aiUsage } : {}),
@@ -795,9 +796,11 @@ export class PrismDatabase {
             END
           ), 0) AS cache_hits,
           COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN cost_usd ELSE 0 END), 0) AS claude_cost_usd,
-          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens + cache_read_tokens ELSE 0 END), 0) AS claude_tokens,
+          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS claude_tokens,
+          COALESCE(SUM(CASE WHEN provider = 'claude-cli' THEN cache_read_tokens ELSE 0 END), 0) AS claude_cache_read_tokens,
           COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN cost_usd ELSE 0 END), 0) AS codex_cost_usd,
-          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN input_tokens + output_tokens + cache_read_tokens ELSE 0 END), 0) AS codex_tokens
+          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN input_tokens + output_tokens ELSE 0 END), 0) AS codex_tokens,
+          COALESCE(SUM(CASE WHEN provider = 'codex-cli' THEN cache_read_tokens ELSE 0 END), 0) AS codex_cache_read_tokens
         FROM ai_usage_log
         WHERE created_at >= ? AND created_at < ?
       `),
@@ -2126,15 +2129,16 @@ export class PrismDatabase {
     const allSavedRow = this.stmts.getAiUsageAllSaved.get() as Record<string, number>;
     const cacheCountRow = this.stmts.countAiUnitCache.get() as { cnt: number };
 
+    const monthInputTokens = Number(monthRow?.input_tokens ?? 0);
+    const monthOutputTokens = Number(monthRow?.output_tokens ?? 0);
     const monthCacheReadTokens = Number(monthRow?.cache_read_tokens ?? 0);
+    // `totalTokens` / `claudeTokens` / `codexTokens` track FRESH tokens (`input + output`)
+    // so multi-turn prompt cache hits (billed at 0.1x) never inflate daily caps or contradict `In + Out`.
     const monthUsage = {
-      inputTokens: Number(monthRow?.input_tokens ?? 0),
-      outputTokens: Number(monthRow?.output_tokens ?? 0),
+      inputTokens: monthInputTokens,
+      outputTokens: monthOutputTokens,
       cacheReadTokens: monthCacheReadTokens,
-      totalTokens:
-        Number(monthRow?.input_tokens ?? 0) +
-        Number(monthRow?.output_tokens ?? 0) +
-        monthCacheReadTokens,
+      totalTokens: monthInputTokens + monthOutputTokens,
       costUsd: Number(Number(monthRow?.cost_usd ?? 0).toFixed(4)),
       savedTokens: Number(monthRow?.saved_tokens ?? 0),
       savedCostUsd: Number(Number(monthRow?.saved_cost_usd ?? 0).toFixed(4)),
@@ -2143,26 +2147,29 @@ export class PrismDatabase {
       cacheHits: Number(monthRow?.cache_hits ?? 0),
       claudeCostUsd: Number(Number(monthRow?.claude_cost_usd ?? 0).toFixed(4)),
       claudeTokens: Number(monthRow?.claude_tokens ?? 0),
+      claudeCacheReadTokens: Number(monthRow?.claude_cache_read_tokens ?? 0),
       codexCostUsd: Number(Number(monthRow?.codex_cost_usd ?? 0).toFixed(4)),
-      codexTokens: Number(monthRow?.codex_tokens ?? 0)
+      codexTokens: Number(monthRow?.codex_tokens ?? 0),
+      codexCacheReadTokens: Number(monthRow?.codex_cache_read_tokens ?? 0)
     };
 
+    const dayInputTokens = Number(dayRow?.input_tokens ?? 0);
+    const dayOutputTokens = Number(dayRow?.output_tokens ?? 0);
     const dayCacheReadTokens = Number(dayRow?.cache_read_tokens ?? 0);
     const todayUsage = {
-      inputTokens: Number(dayRow?.input_tokens ?? 0),
-      outputTokens: Number(dayRow?.output_tokens ?? 0),
+      inputTokens: dayInputTokens,
+      outputTokens: dayOutputTokens,
       cacheReadTokens: dayCacheReadTokens,
-      totalTokens:
-        Number(dayRow?.input_tokens ?? 0) +
-        Number(dayRow?.output_tokens ?? 0) +
-        dayCacheReadTokens,
+      totalTokens: dayInputTokens + dayOutputTokens,
       costUsd: Number(Number(dayRow?.cost_usd ?? 0).toFixed(4)),
       savedTokens: Number(dayRow?.saved_tokens ?? 0),
       savedCostUsd: Number(Number(dayRow?.saved_cost_usd ?? 0).toFixed(4)),
       batchesCount: Number(dayRow?.batches_count ?? 0),
       cacheHits: Number(dayRow?.cache_hits ?? 0),
       claudeTokens: Number(dayRow?.claude_tokens ?? 0),
-      codexTokens: Number(dayRow?.codex_tokens ?? 0)
+      claudeCacheReadTokens: Number(dayRow?.claude_cache_read_tokens ?? 0),
+      codexTokens: Number(dayRow?.codex_tokens ?? 0),
+      codexCacheReadTokens: Number(dayRow?.codex_cache_read_tokens ?? 0)
     };
 
     interface UsageLogRow {

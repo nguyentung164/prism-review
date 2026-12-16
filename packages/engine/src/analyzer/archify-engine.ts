@@ -3192,12 +3192,6 @@ export function exportArchifyStandaloneHtml(
         <button class="tab-btn active" data-tab="architecture" role="tab" aria-selected="true">
           Kiến trúc &amp; Blast Radius <span class="tab-badge" id="badge-arch">0</span>
         </button>
-        <button class="tab-btn" data-tab="sequence" role="tab" aria-selected="false">
-          Luồng Sequence <span class="tab-badge" id="badge-seq">0</span>
-        </button>
-        <button class="tab-btn" data-tab="before-after" role="tab" aria-selected="false">
-          Trước ↔ Sau PR <span class="tab-badge" id="badge-ba">0</span>
-        </button>
       </nav>
 
       <div class="controls">
@@ -3382,9 +3376,12 @@ export function exportArchifyStandaloneHtml(
       } catch (_) {}
 
       // Badges
-      document.getElementById('badge-arch').textContent = String((DATA.architecture && DATA.architecture.nodes ? DATA.architecture.nodes.length : 0));
-      document.getElementById('badge-seq').textContent = String((DATA.sequence && DATA.sequence.steps ? DATA.sequence.steps.length : 0));
-      document.getElementById('badge-ba').textContent = String((DATA.beforeAfter && DATA.beforeAfter.items ? DATA.beforeAfter.items.length : 0));
+      var badgeArchEl = document.getElementById('badge-arch');
+      if (badgeArchEl) badgeArchEl.textContent = String((DATA.architecture && DATA.architecture.nodes ? DATA.architecture.nodes.length : 0));
+      var badgeSeqEl = document.getElementById('badge-seq');
+      if (badgeSeqEl) badgeSeqEl.textContent = String((DATA.sequence && DATA.sequence.steps ? DATA.sequence.steps.length : 0));
+      var badgeBaEl = document.getElementById('badge-ba');
+      if (badgeBaEl) badgeBaEl.textContent = String((DATA.beforeAfter && DATA.beforeAfter.items ? DATA.beforeAfter.items.length : 0));
 
       // Validation Drawer
       function renderValidationDrawer() {

@@ -76,6 +76,7 @@ const PROVIDER_LABEL: Record<
   'claude-cli': 'Claude',
   'codex-cli': 'Codex',
   'ast-100': 'AST',
+  'custom-rule': 'Rule dự án',
   'repo-dna': 'Repo DNA',
   human: 'Reviewer',
   deterministic: 'Heuristic'

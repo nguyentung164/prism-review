@@ -1415,7 +1415,7 @@ async function collectLocalHistoryFallbackSignals(repoReal: string): Promise<{
       addBoundary(
         'shared',
         'features/*',
-        'Tầng shared/ chỉ chứa tài sản dùng chung, cấm phụ thuộc ngược vào features/*.',
+        'Tầng shared/ chỉ chứa code dùng chung, cấm phụ thuộc ngược vào features/*.',
         'critical'
       );
     }

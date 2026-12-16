@@ -25,6 +25,7 @@ import {
   evaluateBudgetGuard,
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
+  resolveAiModel,
   resolveModelRates
 } from './pricing.js';
 
@@ -119,6 +120,7 @@ function normalizeFolderGlob(rawPath: string): string {
 function extractStructurePaths(text: string): {
   allowedPaths: string[];
   disallowedPaths: string[];
+  exceptionPaths: string[];
   globsHint?: string[];
   patternHint?: string;
   goodExample?: string;
@@ -126,14 +128,17 @@ function extractStructurePaths(text: string): {
 } {
   const allowedPaths: string[] = [];
   const disallowedPaths: string[] = [];
+  const exceptionPaths: string[] = [];
   const lower = text.toLowerCase();
 
   // Match folder/path mentions like `shared/constants/`, `features/`, `src/app/shared/models`
   const pathRe = /`?((?:src\/)?(?:[a-zA-Z0-9_-]+\/)+[a-zA-Z0-9_-]*\/?)`?/g;
+  const exampleOrExceptionCueRe =
+    /(?:ví dụ|vd\s*:?|e\.g\.|for example|such as|chẳng hạn|ngoại trừ|ngoài trừ|trừ\s|except|excluding|khi thư mục|nếu thư mục|đã dùng\s+\w+\s*\()\s*[^,.;!?]*$/i;
   const disallowCueRe =
     /(không được|không nên|không đặt|không để|cấm|tránh|never|forbid|not in|outside|disallowed|ban|avoid|no\s+\S+\s+in)\s*[^,.;]*$/i;
   const allowCueRe =
-    /(phải|gom về|đưa vào|đặt trong|đặt ở|chuyển về|chỉ được|chỉ nằm|must|only in|allowed|should be in|place in|move to|live in|belong in)\s*[^,.;]*$/i;
+    /(phải đặt|phải nằm|phải gom|gom về|đưa vào|đặt trong|đặt ở|chuyển về|chỉ đặt|chỉ nằm|must live in|must be in|only in|allowed in|should be in|place in|move to|live in|belong in)\s*[^,.;]*$/i;
 
   for (const m of text.matchAll(pathRe)) {
     const raw = m[1];
@@ -144,17 +149,25 @@ function extractStructurePaths(text: string): {
     if (!glob) continue;
 
     const idx = m.index ?? 0;
-    const prefix = text.slice(Math.max(0, idx - 60), idx);
+    const prefix = text.slice(Math.max(0, idx - 80), idx);
     const clause = prefix.split(/[,.;!?]/).pop() ?? prefix;
+
+    // Never turn illustrative/exception paths (e.g. "(ví dụ A/shared/components/ai-agent/**)")
+    // into mandatory allowedPaths that reject the rest of the repository.
+    if (exampleOrExceptionCueRe.test(clause)) {
+      if (!exceptionPaths.includes(glob)) exceptionPaths.push(glob);
+      continue;
+    }
 
     if (disallowCueRe.test(clause)) {
       if (!disallowedPaths.includes(glob)) disallowedPaths.push(glob);
     } else if (allowCueRe.test(clause)) {
       if (!allowedPaths.includes(glob)) allowedPaths.push(glob);
-    } else if (/(features|components|pages)\/?$/i.test(raw.replace(/\/+$/, ''))) {
+    } else if (
+      /(features|components|pages)\/?$/i.test(raw.replace(/\/+$/, '')) &&
+      /(cấm|không|tránh|forbid|avoid|never)/i.test(lower)
+    ) {
       if (!disallowedPaths.includes(glob)) disallowedPaths.push(glob);
-    } else {
-      if (!allowedPaths.includes(glob)) allowedPaths.push(glob);
     }
   }
 
@@ -218,7 +231,15 @@ function extractStructurePaths(text: string): {
       : `src/app/${firstDisallowedDir}/${sampleFile}`
     : undefined;
 
-  return { allowedPaths, disallowedPaths, globsHint, patternHint, goodExample, badExample };
+  return {
+    allowedPaths,
+    disallowedPaths,
+    exceptionPaths,
+    globsHint,
+    patternHint,
+    goodExample,
+    badExample
+  };
 }
 
 function extractCleanTriggers(text: string): string[] {
@@ -567,6 +588,138 @@ const AST_GREP_HEURISTIC_TEMPLATES: AstGrepHeuristicTemplate[] = [
   },
 ];
 
+const BACKTICK_PROHIBITION_CUE_RE =
+  /(?:cấm(?:\s+dùng|\s+sử\s+dụng|\s+gọi|\s+viết|\s+import|\s+throw)?|không\s+được(?:\s+dùng|\s+sử\s+dụng|\s+gọi|\s+viết|\s+import|\s+throw)?|không(?:\s+nên)?\s+(?:dùng|sử\s+dụng|gọi|viết|import|throw|khai\s+báo|tạo)|tránh(?:\s+dùng|\s+sử\s+dụng|\s+gọi|\s+viết|\s+import)?|forbid(?:s|den)?(?:\s+using)?|ban(?:s|ned)?(?:\s+using)?|avoid(?:\s+using|\s+calling|\s+importing)?|never\s+(?:use|call|import|throw|write)|do\s+not\s+(?:use|call|import|throw|write)|don't\s+(?:use|call|import|throw|write)|prohibit(?:s|ed)?(?:\s+using)?)/gi;
+
+const BACKTICK_EXCEPTION_OR_CONTRAST_RE =
+  /(?:\bngoài\b|\btrừ\b|\bngoại\s+trừ\b|\bthay\s+vì\b|\bthay\s+bằng\b|\bthay\s+thế\b|\bphải\s+dùng\b|\bnên\s+dùng\b|\bchỉ\s+dùng\b|\bchỉ\s+được\b|\bbằng\s+cách\b|\bưu\s+tiên\b|\bexcept\b|\binstead\s+of\b|\bother\s+than\b|\boutside\b|\bapart\s+from\b|\brather\s+than\b|\bprefer\b|\buse\s+only\b|\bmust\s+use\b|\bin\s+favor\s+of\b)/i;
+
+const BACKTICK_CONDITIONAL_BEFORE_RE =
+  /(?:\bnếu\b|\bkhi\b|\bchỉ\s+khi\b|\bif\b|\bwhen\b|\bunless\b|\bwithout\b)\s*$/i;
+
+const BACKTICK_CONDITIONAL_AFTER_RE = /^\s*(?:thì|sẽ\s+lỗi|là\s+sai|mới\s+được)\b/i;
+
+const BACKTICK_FILE_EXT_RE = /\.(?:md|json|ya?ml|ts|tsx|js|jsx|mjs|cjs|java|kt|py|go|rs|html|css|scss|sql|xml|txt)$/i;
+
+const GENERIC_NON_REGEX_BACKTICK_TOKENS = new Set([
+  'record',
+  'map',
+  'list',
+  'set',
+  'string',
+  'object',
+  'number',
+  'boolean',
+  'array',
+  'date',
+  'void',
+  'null',
+  'true',
+  'false',
+  'any',
+  'unknown',
+  'enum',
+  'class',
+  'interface',
+  'type',
+  'var',
+  'let',
+  'const',
+  'function',
+  'method',
+  'field',
+  'value',
+  'key',
+  'item',
+  'data',
+  'error',
+  'result',
+  'response',
+  'request',
+  'param',
+  'params',
+  'dto',
+  'model',
+  'service',
+  'component',
+  'dialog',
+  'toast',
+  'button',
+  'form'
+]);
+
+function extractAllExplicitlyForbiddenBacktickTokens(text: string): string[] {
+  const tokenRe = /`([a-zA-Z0-9_$.-]+)`/g;
+  const results: string[] = [];
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRe.exec(text)) !== null) {
+    const token = match[1]?.trim() ?? '';
+    if (token.length < 3) continue;
+    if (token.includes('/') || BACKTICK_FILE_EXT_RE.test(token)) continue;
+    // Skip placeholder-like tokens or pure version/number tokens
+    if (/^\d+(?:\.\d+)*$/.test(token)) continue;
+    // Skip generic lowercase language/domain words that cause noisy regex false positives
+    if (GENERIC_NON_REGEX_BACKTICK_TOKENS.has(token.toLowerCase()) && token === token.toLowerCase()) {
+      continue;
+    }
+
+    const beforeAll = text.slice(0, match.index);
+    const clausePrefix = beforeAll.split(/[,.;:!?()\n]/).pop() ?? '';
+    const afterAll = text.slice(match.index + match[0].length);
+    const clauseSuffix = afterAll.split(/[,.;:!?()\n]/)[0] ?? '';
+
+    if (BACKTICK_CONDITIONAL_AFTER_RE.test(clauseSuffix)) continue;
+
+    BACKTICK_PROHIBITION_CUE_RE.lastIndex = 0;
+    let lastCue: RegExpExecArray | null = null;
+    let cueMatch: RegExpExecArray | null;
+    while ((cueMatch = BACKTICK_PROHIBITION_CUE_RE.exec(clausePrefix)) !== null) {
+      lastCue = cueMatch;
+    }
+    if (!lastCue) continue;
+
+    const beforeCue = clausePrefix.slice(0, lastCue.index);
+    if (BACKTICK_CONDITIONAL_BEFORE_RE.test(beforeCue)) continue;
+
+    const between = clausePrefix.slice(lastCue.index + lastCue[0].length).trim();
+    if (BACKTICK_EXCEPTION_OR_CONTRAST_RE.test(between)) continue;
+
+    // Require the prohibition cue to sit right next to the target token (at most 3 short modifier
+    // words like "trực tiếp", "raw", "direct", "the") so we never latch onto an unrelated noun phrase.
+    const betweenWords = between ? between.split(/\s+/).filter(Boolean) : [];
+    if (betweenWords.length > 3) continue;
+
+    if (!results.includes(token)) {
+      results.push(token);
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Extract a backticked identifier ONLY when an explicit prohibition cue directly governs THAT
+ * specific backtick in the same clause, with no exception/contrast word (`ngoài`, `thay vì`,
+ * `except`, `instead of`, ...) between them.
+ *
+ * Prevents catastrophic inverted rules such as:
+ *   "Không dùng chuỗi mã lỗi rời rạc ngoài `MessageConstant`, không throw `RuntimeException` chung"
+ * which previously picked the FIRST backtick (`MessageConstant` — the ALLOWED class!) instead of
+ * `RuntimeException` (the FORBIDDEN class).
+ */
+export function extractForbiddenBacktickToken(text: string): string | null {
+  return extractAllExplicitlyForbiddenBacktickTokens(text)[0] ?? null;
+}
+
+export function isBacktickTokenExplicitlyForbidden(token: string, text: string): boolean {
+  const normalized = token.trim().toLowerCase();
+  if (!normalized) return false;
+  return extractAllExplicitlyForbiddenBacktickTokens(text).some(
+    (t) => t.toLowerCase() === normalized
+  );
+}
+
 export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleResponse {
   const text = req.naturalLanguage.trim();
   const lower = text.toLowerCase();
@@ -665,7 +818,7 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
     },
     {
       test: /\b(?:window\.)?(alert|confirm|prompt)\b|\balert\(/i,
-      regex: '\\b(window\\.)?(alert|confirm|prompt)\\s*\\(',
+      regex: '(?<!\\.)\\b(?:window\\.)?(alert|confirm|prompt)\\s*\\(',
       label: 'browser alert/confirm/prompt',
       bad: `window.confirm('Are you sure?');`,
       good: `this.dialogService.confirm({ title: 'Confirm' });`
@@ -679,8 +832,9 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
     }
   ];
 
-  // Also check explicit backticked identifier e.g. "Cấm dùng `fooBar`"
-  const backtickMatch = text.match(/`([a-zA-Z0-9_$.-]+)`/);
+  // Check ONLY explicitly prohibited backticked identifiers in the same clause
+  // (never latch onto allowed/exception tokens like "ngoài `MessageConstant`").
+  const forbiddenBacktickToken = extractForbiddenBacktickToken(text);
 
   let engine: RuleEngineKind = 'ai-scoped';
   let pattern: string | undefined;
@@ -688,6 +842,7 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
   let fixPattern: string | undefined;
   let allowedPaths: string[] | undefined;
   let disallowedPaths: string[] | undefined;
+  let excludeGlobs: string[] | undefined;
   let goodExample: string | undefined;
   let badExample: string | undefined;
   let explanation: string;
@@ -695,6 +850,8 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
   const astGrepTemplate = AST_GREP_HEURISTIC_TEMPLATES.find((t) => t.test(text, lower));
   const knownHit = knownTokenMatchers.find((m) => m.test.test(text));
   const pathHints = extractStructurePaths(text);
+  const mandatesStandaloneFalse =
+    /\bstandalone\s*:\s*false\b/i.test(text) && /\b(ngmodule|standalone)\b/i.test(lower);
 
   if (astGrepTemplate) {
     const built = astGrepTemplate.build(text);
@@ -712,7 +869,22 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
       );
       globs.splice(0, globs.length, ...scopedGlobs, '!**/*.spec.ts');
     }
+    if (pathHints.exceptionPaths.length > 0) {
+      excludeGlobs = [...pathHints.exceptionPaths];
+    }
     explanation = `Compiled into a 100% deterministic ast-grep structural AST rule targeting ${built.label}${fixPattern ? ' with automatic fixPattern' : ''} (zero AI tokens needed).`;
+  } else if (mandatesStandaloneFalse) {
+    engine = 'ast-regex';
+    category = 'consistency';
+    pattern = '\\bstandalone\\s*:\\s*true\\b';
+    globs.splice(0, globs.length, '**/*.component.ts', '!**/*.spec.ts');
+    if (pathHints.exceptionPaths.length > 0) {
+      excludeGlobs = [...pathHints.exceptionPaths];
+    }
+    badExample = `@Component({ selector: 'app-sample', standalone: true })`;
+    goodExample = `@Component({ selector: 'app-sample', standalone: false })`;
+    explanation =
+      'Compiled into a deterministic ast-regex rule flagging `standalone: true` outside standalone-enabled exception folders (zero AI tokens needed).';
   } else if (knownHit) {
     engine = 'ast-regex';
     category = category === 'security' ? 'security' : 'ast';
@@ -745,13 +917,13 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
       explanation =
         'No explicit folder paths were detected for deterministic structure matching, so this rule was compiled into a scoped AI architecture rule.';
     }
-  } else if (backtickMatch && /(cấm|không dùng|forbid|ban|avoid|never use|prohibit)/i.test(lower)) {
-    const escaped = backtickMatch[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  } else if (forbiddenBacktickToken) {
+    const escaped = forbiddenBacktickToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     engine = 'ast-regex';
     category = category === 'ai-logic' ? 'ast' : category;
     pattern = `\\b${escaped}\\b`;
-    badExample = `// Violates rule\n${backtickMatch[1]}(...)`;
-    explanation = `Compiled into a deterministic ast-regex rule matching \`${backtickMatch[1]}\`.`;
+    badExample = `// Violates rule\n${forbiddenBacktickToken}(...)`;
+    explanation = `Compiled into a deterministic ast-regex rule matching explicitly prohibited \`${forbiddenBacktickToken}\`.`;
   } else {
     engine = 'ai-scoped';
     explanation =
@@ -800,6 +972,7 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
     category,
     severity,
     globs,
+    ...(excludeGlobs && excludeGlobs.length > 0 ? { excludeGlobs } : {}),
     ...(pattern ? { pattern } : {}),
     ...(astGrepLanguage ? { astGrepLanguage } : {}),
     ...(fixPattern ? { fixPattern } : {}),
@@ -865,6 +1038,7 @@ export async function compileNaturalLanguageRule(
     const budgetStatus = db?.getAiBudgetStatus();
     const budgetSettings = budgetStatus?.settings;
     const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
+    const model = resolveAiModel(req.provider, undefined, budgetSettings);
 
     // Enforce AI Budget Guard BEFORE spawning CLI sub-process (S1-C8-01 / S1-C7-09)
     if (budgetStatus && budgetSettings) {
@@ -883,7 +1057,7 @@ export async function compileNaturalLanguageRule(
         harnessTok +
         unleanOverhead;
       const estOut = 600;
-      const estCost = calculateCostUsd(req.provider, undefined, estIn, estOut, 0, budgetSettings);
+      const estCost = calculateCostUsd(req.provider, model, estIn, estOut, 0, budgetSettings);
       const guard = evaluateBudgetGuard(budgetStatus, estCost, estIn + estOut, req.provider);
       if (guard.wouldBlock) {
         if (budgetSettings.onLimitAction === 'block') {
@@ -904,6 +1078,7 @@ export async function compileNaturalLanguageRule(
       systemPrompt,
       userPrompt,
       schema: COMPILE_RULE_SCHEMA as unknown as Record<string, unknown>,
+      model,
       effort: 'low' as const,
       leanCliFlags,
       timeoutMs: options?.timeoutMs ?? 90_000,
@@ -1273,6 +1448,7 @@ export async function compileNaturalLanguageRulesBatch(
     const budgetStatus = db?.getAiBudgetStatus();
     const budgetSettings = budgetStatus?.settings;
     const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
+    const model = resolveAiModel(provider, undefined, budgetSettings);
 
     if (budgetStatus && budgetSettings) {
       const harnessTok =
@@ -1281,7 +1457,7 @@ export async function compileNaturalLanguageRulesBatch(
           : BASE_CLI_HARNESS_TOKENS_CODEX;
       const estIn = estimateTokensFromText(systemPrompt) + estimateTokensFromText(userPrompt) + harnessTok;
       const estOut = Math.min(2500, items.length * 80);
-      const estCost = calculateCostUsd(provider, undefined, estIn, estOut, 0, budgetSettings);
+      const estCost = calculateCostUsd(provider, model, estIn, estOut, 0, budgetSettings);
       const guard = evaluateBudgetGuard(budgetStatus, estCost, estIn + estOut, provider);
       if (guard.wouldBlock) {
         return {
@@ -1301,6 +1477,7 @@ export async function compileNaturalLanguageRulesBatch(
       systemPrompt,
       userPrompt,
       schema: BATCH_COMPILE_RULES_SCHEMA as unknown as Record<string, unknown>,
+      model,
       effort: 'low' as const,
       leanCliFlags,
       timeoutMs: options?.timeoutMs ?? 45_000,

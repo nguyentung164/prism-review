@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -67,6 +67,8 @@ export interface VerificationStudioModalProps {
   run: ReviewRun | null;
   theme: 'dark' | 'light';
   initialTab?: VerificationStudioTab;
+  /** Incremented by parent whenever an explicit navigation to a specific tab is requested */
+  tabRequestSeq?: number;
   /** Optional live local dev server URL (e.g. from Isolated PR Workspace runner) */
   initialLiveUrl?: string | null;
   embedded?: boolean;
@@ -319,6 +321,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   run,
   theme,
   initialTab = 'e2e',
+  tabRequestSeq = 0,
   initialLiveUrl = null,
   embedded = false,
   editorLabel,
@@ -329,6 +332,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   onNotify
 }) => {
   const [activeTab, setActiveTab] = useState<VerificationStudioTab>(initialTab);
+  const [showLabsTabs, setShowLabsTabs] = useState<boolean>(
+    initialTab === 'self-healing' || initialTab === 'visual-diff'
+  );
   const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
 
   // Per-run caches (bounded LRU for base64 screenshot payloads to prevent RAM leaks)
@@ -361,6 +367,11 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [planError, setPlanError] = useState<string | null>(null);
   const [devServerUrl, setDevServerUrl] = useState(() => initialLiveUrl?.trim() ?? '');
+  const liveUrlInputId = useId();
+  const [e2eTarget, setE2eTarget] = useState<'sandbox' | 'live'>(
+    () => initialLiveUrl?.trim() ? 'live' : 'sandbox'
+  );
+  const isLiveTarget = e2eTarget === 'live';
   const [selectedAuthProfileId, setSelectedAuthProfileId] = useState<string | null>(null);
   const [prdMarkdown, setPrdMarkdown] = useState('');
   const [includeBackendApi, setIncludeBackendApi] = useState(false);
@@ -403,6 +414,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     const trimmed = initialLiveUrl?.trim();
     if (!trimmed) return;
     setDevServerUrl(trimmed);
+    setE2eTarget('live');
     setVisualHeadUrl(trimmed);
   }, [initialLiveUrl]);
   const [showVisualUrls, setShowVisualUrls] = useState(false);
@@ -466,12 +478,13 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   useEffect(() => {
     if (prevRepoPathRef.current !== repoPath) {
       prevRepoPathRef.current = repoPath;
-      setDevServerUrl('');
+      setDevServerUrl(initialLiveUrl?.trim() ?? '');
+      setE2eTarget(initialLiveUrl?.trim() ? 'live' : 'sandbox');
       setVisualBaseUrl('');
-      setVisualHeadUrl('');
+      setVisualHeadUrl(initialLiveUrl?.trim() ?? '');
       setShowVisualUrls(false);
     }
-  }, [repoPath]);
+  }, [repoPath, initialLiveUrl]);
 
   // Reset run-scoped transient view state & cancel in-flight spinners when switching runs
   useEffect(() => {
@@ -518,11 +531,19 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     [markCopied, onNotify]
   );
 
-  // Sync initialTab & lightbox when modal opens
+  // Sync initialTab & lightbox ONLY when modal opens or parent explicitly requests a tab
   useEffect(() => {
     if (!open) return;
     setActiveTab(initialTab);
+    if (initialTab === 'self-healing' || initialTab === 'visual-diff') {
+      setShowLabsTabs(true);
+    }
     setLightbox(null);
+  }, [open, initialTab, tabRequestSeq]);
+
+  // Sync visual diff theme independently so theme/run switches never snap activeTab back
+  useEffect(() => {
+    if (!open) return;
     if (runId) {
       const cachedForTheme =
         visualReportCacheRef.current.get(visualCacheKey(runId, theme)) ??
@@ -531,7 +552,15 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     } else {
       setVisualTheme(theme);
     }
-  }, [open, initialTab, theme, runId, visualCacheKey]);
+  }, [open, theme, runId, visualCacheKey]);
+
+  const handleToggleLabsTabs = useCallback(() => {
+    const next = !showLabsTabs;
+    setShowLabsTabs(next);
+    if (!next && (activeTab === 'self-healing' || activeTab === 'visual-diff')) {
+      setActiveTab('e2e');
+    }
+  }, [showLabsTabs, activeTab]);
 
   // ESC closes lightbox first, then modal — in embedded page mode, let App.tsx close stacked overlay modals before returning to Code Diff
   useEffect(() => {
@@ -857,6 +886,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
 
   const handleRunE2e = async (testCaseIds?: string[], opts?: { forceSandbox?: boolean }) => {
     if (!runId || runningE2e) return;
+    const runLive = isLiveTarget && !opts?.forceSandbox;
+    const liveUrl = normalizeDisplayLiveUrl(devServerUrl);
+    if (runLive && !liveUrl.normalized) return;
+    if (opts?.forceSandbox) setE2eTarget('sandbox');
     const originRunId = runId;
     const reqSeq = ++e2eReqSeqRef.current;
     const isSingleRun = Boolean(testCaseIds && testCaseIds.length === 1);
@@ -865,12 +898,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     setE2eError(null);
     setShowFullSpec(false);
     try {
-      const normalizedUrl = normalizeDisplayLiveUrl(devServerUrl);
-      const requestBaseUrl = opts?.forceSandbox
-        ? undefined
-        : devServerUrl.trim()
-          ? (normalizedUrl.normalized ?? devServerUrl.trim())
-          : undefined;
+      const requestBaseUrl = runLive ? liveUrl.normalized ?? undefined : undefined;
       const result = (await apiClient.runRuntimeVerification(originRunId, {
         baseUrl: requestBaseUrl,
         enableSelfHealing,
@@ -1468,7 +1496,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   );
   const verificationLiveUnreachable = Boolean(
     verification?.unreachable ||
-      (Boolean(devServerUrl.trim()) &&
+      (isLiveTarget &&
         Boolean(e2eError) &&
         /live url|econnrefused|timeout|không kết nối|unreachable/i.test(e2eError ?? ''))
   );
@@ -1493,7 +1521,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       {/* Header: Slim 1-Row 42px Tab Bar in embedded page mode (no duplicate PR title / ← Code Diff); full header + tab bar in modal mode */}
       {embedded ? (
         <div className="flex min-h-[42px] shrink-0 flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]/75 px-3.5 py-1.5 sm:px-5">
-          <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
+          <div
+            data-ui-guide="verification-tabs"
+            className="flex flex-wrap items-center gap-1 sm:gap-1.5"
+          >
             <StudioTabBtn
               active={activeTab === 'e2e'}
               onClick={() => setActiveTab('e2e')}
@@ -1506,26 +1537,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               badgeClass={e2eBadge?.tone}
             />
             <StudioTabBtn
-              active={activeTab === 'self-healing'}
-              onClick={() => setActiveTab('self-healing')}
-              icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
-              label="Autify · Tự chữa Selector"
-              shortLabel="Autify"
-              badgeText={selfHealingBadge?.text}
-              badgeClass={selfHealingBadge?.tone}
-            />
-            <StudioTabBtn
-              active={activeTab === 'visual-diff'}
-              onClick={() => setActiveTab('visual-diff')}
-              icon={
-                <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
-              }
-              label="Visual Diff · Trước ↔ Sau"
-              shortLabel="Visual Diff"
-              badgeText={visualBadge?.text}
-              badgeClass={visualBadge?.tone}
-            />
-            <StudioTabBtn
               active={activeTab === 'mcp'}
               onClick={() => setActiveTab('mcp')}
               icon={<Cpu className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />}
@@ -1534,6 +1545,55 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               badgeText={`${mcpConfig?.tools.length ?? 9} tools`}
               badgeClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
             />
+            {showLabsTabs && (
+              <>
+                <StudioTabBtn
+                  active={activeTab === 'self-healing'}
+                  onClick={() => setActiveTab('self-healing')}
+                  icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
+                  label="Autify · Tự chữa Selector"
+                  shortLabel="Autify"
+                  badgeText={selfHealingBadge?.text}
+                  badgeClass={selfHealingBadge?.tone}
+                />
+                <StudioTabBtn
+                  active={activeTab === 'visual-diff'}
+                  onClick={() => setActiveTab('visual-diff')}
+                  icon={
+                    <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
+                  }
+                  label="Visual Diff · Trước ↔ Sau"
+                  shortLabel="Visual Diff"
+                  badgeText={visualBadge?.text}
+                  badgeClass={visualBadge?.tone}
+                />
+              </>
+            )}
+            <button
+              type="button"
+              onClick={handleToggleLabsTabs}
+              title={
+                showLabsTabs
+                  ? 'Ẩn các tab thử nghiệm Labs (Tự chữa Selector & Visual Diff)'
+                  : remainingBrokenCount > 0
+                    ? `Mở rộng Labs — phát hiện ${remainingBrokenCount} selector .spec cần tự chữa`
+                    : 'Mở rộng tab thử nghiệm Labs (Tự chữa Selector & Visual Diff)'
+              }
+              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition-colors ${
+                showLabsTabs
+                  ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
+                  : remainingBrokenCount > 0
+                    ? 'bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span>{showLabsTabs ? 'Ẩn Labs' : 'Labs (2)'}</span>
+              {!showLabsTabs && remainingBrokenCount > 0 && (
+                <span className="rounded-full bg-rose-500/20 px-1.5 py-0.2 text-[9.5px] font-bold tabular-nums text-rose-700 dark:text-rose-200">
+                  {remainingBrokenCount}
+                </span>
+              )}
+            </button>
           </div>
 
           {verification && (
@@ -1605,7 +1665,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-current" />
                   {verificationHasError
-                    ? 'Chromium Lỗi'
+                    ? verification?.unreachable
+                      ? 'Live URL Lỗi'
+                      : 'Chromium Lỗi'
                     : verification.browserInfo.mode === 'chromium-live'
                       ? 'Live Server'
                       : 'PR Sandbox'}
@@ -1623,7 +1685,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
           </div>
 
           {/* 4-Tab Borderless Tonal Bar */}
-          <div className="flex flex-wrap items-center gap-1.5 bg-[var(--bg-elevated)]/45 px-5 py-2">
+          <div
+            data-ui-guide="verification-tabs"
+            className="flex flex-wrap items-center gap-1.5 bg-[var(--bg-elevated)]/45 px-5 py-2"
+          >
             <StudioTabBtn
               active={activeTab === 'e2e'}
               onClick={() => setActiveTab('e2e')}
@@ -1635,24 +1700,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               badgeClass={e2eBadge?.tone}
             />
             <StudioTabBtn
-              active={activeTab === 'self-healing'}
-              onClick={() => setActiveTab('self-healing')}
-              icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
-              label="Autify · Tự chữa Selector"
-              badgeText={selfHealingBadge?.text}
-              badgeClass={selfHealingBadge?.tone}
-            />
-            <StudioTabBtn
-              active={activeTab === 'visual-diff'}
-              onClick={() => setActiveTab('visual-diff')}
-              icon={
-                <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
-              }
-              label="Visual Diff · Trước ↔ Sau"
-              badgeText={visualBadge?.text}
-              badgeClass={visualBadge?.tone}
-            />
-            <StudioTabBtn
               active={activeTab === 'mcp'}
               onClick={() => setActiveTab('mcp')}
               icon={<Cpu className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />}
@@ -1660,6 +1707,53 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               badgeText={`${mcpConfig?.tools.length ?? 9} tools`}
               badgeClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
             />
+            {showLabsTabs && (
+              <>
+                <StudioTabBtn
+                  active={activeTab === 'self-healing'}
+                  onClick={() => setActiveTab('self-healing')}
+                  icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
+                  label="Autify · Tự chữa Selector"
+                  badgeText={selfHealingBadge?.text}
+                  badgeClass={selfHealingBadge?.tone}
+                />
+                <StudioTabBtn
+                  active={activeTab === 'visual-diff'}
+                  onClick={() => setActiveTab('visual-diff')}
+                  icon={
+                    <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
+                  }
+                  label="Visual Diff · Trước ↔ Sau"
+                  badgeText={visualBadge?.text}
+                  badgeClass={visualBadge?.tone}
+                />
+              </>
+            )}
+            <button
+              type="button"
+              onClick={handleToggleLabsTabs}
+              title={
+                showLabsTabs
+                  ? 'Ẩn các tab thử nghiệm Labs (Tự chữa Selector & Visual Diff)'
+                  : remainingBrokenCount > 0
+                    ? `Mở rộng Labs — phát hiện ${remainingBrokenCount} selector .spec cần tự chữa`
+                    : 'Mở rộng tab thử nghiệm Labs (Tự chữa Selector & Visual Diff)'
+              }
+              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition-colors ${
+                showLabsTabs
+                  ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
+                  : remainingBrokenCount > 0
+                    ? 'bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span>{showLabsTabs ? 'Ẩn Labs' : 'Labs (2)'}</span>
+              {!showLabsTabs && remainingBrokenCount > 0 && (
+                <span className="rounded-full bg-rose-500/20 px-1.5 py-0.2 text-[9.5px] font-bold tabular-nums text-rose-700 dark:text-rose-200">
+                  {remainingBrokenCount}
+                </span>
+              )}
+            </button>
           </div>
         </>
       )}
@@ -1686,91 +1780,118 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                * ================================================================= */}
               {activeTab === 'e2e' && (
                 <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden p-3 sm:px-4 sm:py-3">
-                  {/* Top Control Strip */}
-                  <div className="flex flex-col gap-2 rounded-2xl bg-[var(--bg-surface)]/90 p-3 shadow-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {/* Framework & Route Chips */}
-                      {testPlan ? (
-                        <div className="flex items-center gap-1.5">
-                          <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-500/14 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
-                            <Zap className="h-3 w-3" />
+                  <section aria-label="Chạy kiểm thử" className="shrink-0 overflow-hidden rounded-2xl bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+                    <div className="flex flex-col gap-3 px-4 pt-3.5 pb-3 sm:px-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-sm font-semibold text-[var(--text-primary)]">Chạy kiểm thử</h2>
+                        {testPlan && (
+                          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                            <Layers aria-hidden="true" className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
                             {FRAMEWORK_LABEL[testPlan.detectedFramework]}
                           </span>
-                          <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/14 px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-sky-700 dark:text-sky-300">
-                            {testPlan.detectedRoutes.length} routes
-                          </span>
-                        </div>
-                      ) : loadingPlan ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 text-[11px] text-[var(--text-muted)]">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          Đang phân tích route &amp; kịch bản PR...
-                        </span>
-                      ) : null}
-
-                      {/* Dev Server URL Input */}
-                      <div className="relative min-w-[160px] flex-1">
-                        <Globe className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-                        <input
-                          type="text"
-                          value={devServerUrl}
-                          onChange={(e) => setDevServerUrl(e.target.value)}
-                          placeholder={`${defaultPlaceholderUrl} — để trống để chạy PR Sandbox`}
-                          aria-label="Dev Server URL (tùy chọn)"
-                          className="w-full rounded-xl bg-[var(--bg-surface-2)]/85 py-1.5 pr-3 pl-8.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
-                        />
+                        )}
                       </div>
 
-                      {/* Autify Self-Healing Toggle Pill */}
-                      <button
-                        type="button"
-                        onClick={() => setEnableSelfHealing((v) => !v)}
-                        className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-3 py-1.5 text-[11.5px] font-semibold transition-all ${
-                          enableSelfHealing
-                            ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-                            : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                        }`}
-                        title="Tự động chữa selector bị vỡ ngay trong lúc chạy Playwright"
-                      >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span className="hidden lg:inline">Autify Self-Healing</span>
-                        <span className="lg:hidden">Self-Heal</span>
-                        <span
-                          className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
-                            enableSelfHealing
-                              ? 'bg-violet-600 dark:bg-violet-500'
-                              : 'bg-slate-300 dark:bg-slate-600'
-                          }`}
-                        >
-                          <span
-                            className={`h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
-                              enableSelfHealing ? 'translate-x-3' : 'translate-x-0'
-                            }`}
-                          />
-                        </span>
-                      </button>
+                      <div className="flex flex-col gap-3 md:flex-row md:items-start">
+                        <div className="min-w-0 flex-1">
+                          <div role="group" aria-label="Môi trường kiểm thử" className="grid gap-2 sm:grid-cols-2">
+                            {([
+                              { value: 'sandbox', title: 'PR Sandbox', hint: 'Giao diện mô phỏng từ PR', icon: FlaskConical },
+                              { value: 'live', title: 'Live App', hint: 'App thật đang chạy', icon: Globe }
+                            ] as const).map(({ value, title, hint, icon: Icon }) => {
+                              const selected = e2eTarget === value;
+                              return (
+                                <button
+                                  key={value}
+                                  type="button"
+                                  aria-pressed={selected}
+                                  disabled={runningE2e}
+                                  onClick={() => setE2eTarget(value)}
+                                  className={`flex min-w-0 items-center gap-3 rounded-xl px-3 py-2.5 text-left ring-1 ring-inset transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-500 disabled:opacity-65 ${
+                                    selected
+                                      ? 'bg-violet-500/9 ring-violet-500/45 dark:bg-violet-500/13 dark:ring-violet-400/45'
+                                      : 'bg-[var(--bg-canvas)] ring-black/5 hover:bg-[var(--bg-hover)] dark:ring-white/8'
+                                  }`}
+                                >
+                                  <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg ${
+                                    selected ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300' : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                                  }`}>
+                                    <Icon aria-hidden="true" className="h-4 w-4" />
+                                  </span>
+                                  <span className="min-w-0 flex-1">
+                                    <span className="block text-xs font-semibold text-[var(--text-primary)]">{title}</span>
+                                    <span className="mt-0.5 block text-[11px] text-[var(--text-secondary)]">{hint}</span>
+                                  </span>
+                                  {selected && <CheckCircle2 aria-hidden="true" className="h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />}
+                                </button>
+                              );
+                            })}
+                          </div>
 
-                      {/* Primary Run Chromium E2E CTA */}
-                      <button
-                        type="button"
-                        disabled={runningE2e || loadingPlan || !runId}
-                        onClick={() => void handleRunE2e()}
-                        className="prism-btn-glow inline-flex shrink-0 items-center gap-2 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
-                      >
-                        {runningE2e ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Play className="h-3.5 w-3.5 fill-current" />
-                        )}
-                        <span>{runningE2e ? 'Đang chạy Chromium...' : 'Chạy Chromium E2E'}</span>
-                      </button>
+                          {isLiveTarget && (
+                            <div className="mt-3">
+                              <label htmlFor={liveUrlInputId} className="block text-xs font-medium text-[var(--text-primary)]">
+                                URL app thật
+                              </label>
+                              <div className="mt-1.5 flex items-center gap-2 rounded-lg bg-[var(--bg-canvas)] px-2.5 ring-1 ring-inset ring-black/6 focus-within:ring-violet-500/55 dark:ring-white/10 dark:focus-within:ring-violet-400/60">
+                                <Globe aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                <input
+                                  id={liveUrlInputId}
+                                  type="text"
+                                  inputMode="url"
+                                  spellCheck={false}
+                                  value={devServerUrl}
+                                  onChange={(e) => setDevServerUrl(e.target.value)}
+                                  placeholder={defaultPlaceholderUrl}
+                                  aria-invalid={!liveUrlPreview.valid}
+                                  aria-describedby={!liveUrlPreview.valid ? `${liveUrlInputId}-error` : undefined}
+                                  className="h-9 w-full min-w-0 bg-transparent font-mono text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                                />
+                                {devServerUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDevServerUrl('')}
+                                    aria-label="Xóa URL app thật"
+                                    className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                  >
+                                    <X aria-hidden="true" className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                              {!liveUrlPreview.valid && (
+                                <p id={`${liveUrlInputId}-error`} className="mt-1.5 text-xs text-amber-800 dark:text-amber-300">
+                                  Nhập URL hợp lệ, ví dụ <code className="font-mono">{defaultPlaceholderUrl}</code>.
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          data-ui-guide="verification-run-btn"
+                          disabled={runningE2e || loadingPlan || !runId || (isLiveTarget && !liveUrlPreview.normalized)}
+                          onClick={() => void handleRunE2e()}
+                          className="prism-btn-glow inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-500 md:min-h-[3.25rem]"
+                        >
+                          {runningE2e
+                            ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+                            : <Play aria-hidden="true" className="h-3.5 w-3.5 fill-current" />}
+                          {runningE2e ? 'Đang chạy Chromium…' : isLiveTarget ? 'Chạy Live E2E' : 'Chạy PR Sandbox'}
+                        </button>
+                      </div>
                     </div>
 
-                    {/* Verification Engine v2 Power Panel (Dev Servers, Auth, PRD, Backend API, Auto-Heal Loop, Export) */}
                     {run && (
                       <VerificationPowerPanel
                         run={run}
-                        liveBaseUrl={devServerUrl}
+                        isLiveTarget={isLiveTarget}
+                        liveBaseUrl={isLiveTarget ? devServerUrl : ''}
                         onSelectBaseUrl={setDevServerUrl}
+                        failedVerification={!verificationHasError && verification?.status === 'failed' ? verification : undefined}
+                        runningE2e={runningE2e}
+                        enableSelfHealing={enableSelfHealing}
+                        onToggleSelfHealing={() => setEnableSelfHealing((v) => !v)}
                         selectedAuthProfileId={selectedAuthProfileId}
                         onSelectAuthProfileId={setSelectedAuthProfileId}
                         prdMarkdown={prdMarkdown}
@@ -1809,178 +1930,159 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         onNotify={onNotify}
                       />
                     )}
+                  </section>
 
-                    {/* Clear 1-line mode explanation: PR Sandbox vs Live Dev Server */}
-                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-snug text-[var(--text-muted)]">
-                      <span
-                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                          devServerUrl.trim()
-                            ? liveUrlPreview.valid
-                              ? 'bg-emerald-500'
-                              : 'bg-amber-500'
-                            : 'bg-sky-400'
-                        }`}
-                      />
-                      {devServerUrl.trim() ? (
-                        liveUrlPreview.valid && liveUrlPreview.normalized ? (
-                          <span className="truncate">
-                            <strong className="font-semibold text-[var(--text-secondary)]">
-                              Live Server:
-                            </strong>{' '}
-                            Chromium sẽ mở trực tiếp{' '}
-                            <span className="font-mono text-[var(--text-primary)]">
-                              {liveUrlPreview.normalized}
-                            </span>{' '}
-                            để chạy E2E, bắt lỗi console &amp; HTTP 5xx thực tế.
-                          </span>
-                        ) : (
-                          <span className="truncate text-amber-700 dark:text-amber-300">
-                            <strong>URL chưa hợp lệ:</strong> vui lòng nhập dạng{' '}
-                            <span className="font-mono">{defaultPlaceholderUrl}</span> (nếu không kết
-                            nối được sẽ cảnh báo và chuyển sang PR Sandbox).
-                          </span>
-                        )
-                      ) : (
-                        <span className="truncate">
-                          <strong className="font-semibold text-[var(--text-secondary)]">
-                            PR Sandbox:
-                          </strong>{' '}
-                          dựng nhanh từ code thay đổi trong PR để kiểm tra cấu trúc — nhập URL dev
-                          server thật (vd:{' '}
-                          <span className="font-mono text-[var(--text-secondary)]">
-                            {defaultPlaceholderUrl}
-                          </span>
-                          ) nếu muốn test app đang chạy.
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Interactive Route Filter Chips (click any route to filter test cases) & Right-Aligned Spec Actions */}
-                    <div className="flex items-center justify-between gap-2">
+                  {/* Zone 2: Calm Route Filter & Playwright Spec Strip (sits directly above Test Case list) */}
+                  {testPlan && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
                       <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto">
-                        {testPlan && testPlan.detectedRoutes.length > 0 && (
+                        {testPlan.detectedRoutes.length > 0 && (
                           <button
                             type="button"
                             aria-pressed={selectedRouteFilter === null}
                             onClick={() => setSelectedRouteFilter(null)}
                             title="Hiện toàn bộ kịch bản kiểm thử của tất cả các route"
-                            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                               selectedRouteFilter === null
-                                ? 'bg-violet-600 text-white shadow-xs dark:bg-violet-500'
-                                : 'bg-[var(--bg-surface-2)]/85 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                                ? 'bg-violet-600 text-white dark:bg-violet-500'
+                                : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                             }`}
                           >
                             <span>Tất cả</span>
                             <span className="font-mono text-[10px] opacity-85 tabular-nums">
-                              ({testPlan.testCases.length})
+                              {testPlan.testCases.length}
                             </span>
                           </button>
                         )}
-                        {(showAllRouteChips
-                          ? testPlan?.detectedRoutes
-                          : testPlan?.detectedRoutes.slice(0, 5)
-                        )?.map((route) => {
-                          const isRouteSelected = selectedRouteFilter === route.path;
-                          const routeCount = routeTestCounts.get(route.path) ?? 0;
-                          const hasTests = routeCount > 0;
-                          return (
-                            <button
-                              key={`${route.path}:${route.filePath}`}
-                              type="button"
-                              aria-pressed={isRouteSelected}
-                              onClick={() =>
-                                setSelectedRouteFilter((cur) =>
-                                  cur === route.path ? null : route.path
-                                )
-                              }
-                              title={`${route.componentName ? `${route.componentName} · ` : ''}${route.filePath} · Bấm để lọc ${routeCount} kịch bản thuộc route ${route.path}`}
-                              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 font-mono text-[10.5px] transition-colors ${
-                                isRouteSelected
-                                  ? hasTests
-                                    ? 'bg-emerald-600 font-semibold text-white shadow-xs dark:bg-emerald-500'
-                                    : 'bg-slate-600 font-semibold text-white shadow-xs dark:bg-slate-500'
-                                  : !hasTests
-                                    ? 'bg-[var(--bg-surface-2)]/70 text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-secondary)]'
-                                    : route.changedInPr
-                                      ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/24 dark:text-emerald-300'
-                                      : 'bg-[var(--bg-surface-2)]/80 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                              }`}
-                            >
-                              {route.changedInPr && (
-                                <span
-                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                    isRouteSelected
-                                      ? 'bg-white'
-                                      : hasTests
-                                        ? 'bg-emerald-500'
-                                        : 'bg-slate-400/55 dark:bg-slate-500/60'
-                                  }`}
-                                />
-                              )}
-                              <span>{route.path}</span>
-                              <span
-                                className={`text-[10px] tabular-nums ${
-                                  hasTests ? 'opacity-80' : 'opacity-65'
-                                }`}
-                              >
-                                ({routeCount})
-                              </span>
-                            </button>
+                        {(() => {
+                          const sortedRoutes = [...testPlan.detectedRoutes].sort((a, b) => {
+                            const ca = routeTestCounts.get(a.path) ?? 0;
+                            const cb = routeTestCounts.get(b.path) ?? 0;
+                            if (cb !== ca) return cb - ca;
+                            return a.path.localeCompare(b.path);
+                          });
+                          const activeRoutes = sortedRoutes.filter(
+                            (r) => (routeTestCounts.get(r.path) ?? 0) > 0
                           );
-                        })}
-                        {testPlan && testPlan.detectedRoutes.length > 5 && (
-                          <button
-                            type="button"
-                            onClick={() => setShowAllRouteChips((v) => !v)}
-                            className="shrink-0 whitespace-nowrap rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
-                          >
-                            {showAllRouteChips
-                              ? 'Thu gọn'
-                              : `+${testPlan.detectedRoutes.length - 5} route`}
-                          </button>
-                        )}
+                          const defaultVisible =
+                            activeRoutes.length > 0
+                              ? activeRoutes.slice(0, 6)
+                              : sortedRoutes.slice(0, 5);
+                          const displayedRoutes = showAllRouteChips ? sortedRoutes : defaultVisible;
+                          const hiddenCount = sortedRoutes.length - displayedRoutes.length;
+                          const onlyEmptyHidden =
+                            !showAllRouteChips &&
+                            hiddenCount > 0 &&
+                            hiddenCount === sortedRoutes.length - activeRoutes.length &&
+                            activeRoutes.length > 0;
+
+                          return (
+                            <>
+                              {displayedRoutes.map((route) => {
+                                const isRouteSelected = selectedRouteFilter === route.path;
+                                const routeCount = routeTestCounts.get(route.path) ?? 0;
+                                const hasTests = routeCount > 0;
+                                return (
+                                  <button
+                                    key={`${route.path}:${route.filePath}`}
+                                    type="button"
+                                    aria-pressed={isRouteSelected}
+                                    onClick={() =>
+                                      setSelectedRouteFilter((cur) =>
+                                        cur === route.path ? null : route.path
+                                      )
+                                    }
+                                    title={`${route.componentName ? `${route.componentName} · ` : ''}${route.filePath} · Bấm để lọc ${routeCount} kịch bản thuộc route ${route.path}`}
+                                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 font-mono text-[10.5px] transition-colors ${
+                                      isRouteSelected
+                                        ? hasTests
+                                          ? 'bg-emerald-600 font-semibold text-white dark:bg-emerald-500'
+                                          : 'bg-slate-600 font-semibold text-white dark:bg-slate-500'
+                                        : !hasTests
+                                          ? 'bg-[var(--bg-surface)]/65 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]'
+                                          : route.changedInPr
+                                            ? 'bg-emerald-500/12 text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-300'
+                                            : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                                    }`}
+                                  >
+                                    {route.changedInPr && (
+                                      <span
+                                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                          isRouteSelected
+                                            ? 'bg-white'
+                                            : hasTests
+                                              ? 'bg-emerald-500'
+                                              : 'bg-slate-400/55 dark:bg-slate-500/60'
+                                        }`}
+                                      />
+                                    )}
+                                    <span>{route.path}</span>
+                                    <span
+                                      className={`text-[10px] tabular-nums ${
+                                        hasTests ? 'opacity-80' : 'opacity-60'
+                                      }`}
+                                    >
+                                      {routeCount}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                              {(hiddenCount > 0 || (showAllRouteChips && sortedRoutes.length > defaultVisible.length)) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAllRouteChips((v) => !v)}
+                                  className="shrink-0 whitespace-nowrap rounded-lg px-2 py-1 text-[10.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                                >
+                                  {showAllRouteChips
+                                    ? 'Thu gọn'
+                                    : onlyEmptyHidden
+                                      ? `+${hiddenCount} route chưa có test`
+                                      : `+${hiddenCount} route`}
+                                </button>
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
 
-                      {testPlan && (
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleCopy(
-                                'full-spec',
-                                testPlan.fullPlaywrightSpec,
-                                'Đã copy file Playwright Spec đầy đủ',
-                                `${testPlan.testCases.length} kịch bản kiểm thử PR`
-                              )
-                            }
-                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--bg-surface-2)]/85 px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
-                          >
-                            {copiedKey === 'full-spec' ? (
-                              <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />
-                            ) : (
-                              <Copy className="h-3.5 w-3.5" />
-                            )}
-                            <span>
-                              {copiedKey === 'full-spec' ? 'Đã copy Spec' : 'Copy Playwright Spec'}
-                            </span>
-                          </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopy(
+                              'full-spec',
+                              testPlan.fullPlaywrightSpec,
+                              'Đã copy file Playwright Spec đầy đủ',
+                              `${testPlan.testCases.length} kịch bản kiểm thử PR`
+                            )
+                          }
+                          title="Copy toàn bộ mã nguồn Playwright Spec"
+                          className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          {copiedKey === 'full-spec' ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          <span>{copiedKey === 'full-spec' ? 'Đã copy' : 'Copy Spec'}</span>
+                        </button>
 
-                          <button
-                            type="button"
-                            onClick={() => setShowFullSpec((v) => !v)}
-                            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                              showFullSpec
-                                ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-                                : 'bg-[var(--bg-surface-2)]/85 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            <Code2 className="h-3.5 w-3.5" />
-                            <span>{showFullSpec ? 'Đóng code Spec' : 'Xem code Spec'}</span>
-                          </button>
-                        </div>
-                      )}
+                        <button
+                          type="button"
+                          onClick={() => setShowFullSpec((v) => !v)}
+                          title="Mở xem trước mã nguồn Playwright Spec sinh tự động"
+                          className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+                            showFullSpec
+                              ? 'bg-violet-500/16 font-semibold text-violet-700 dark:text-violet-300'
+                              : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <Code2 className="h-3.5 w-3.5" />
+                          <span>{showFullSpec ? 'Đóng Spec' : 'Xem Spec'}</span>
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  )}
 
                   {/* Error Banners (including Chromium launch status === 'error' & Q-05 Live URL unreachable) */}
                   {(planError || e2eError || verificationHasError) && (
@@ -1998,7 +2100,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
                         {(verificationLiveUnreachable ||
-                          ((e2eError || verificationHasError) && Boolean(devServerUrl.trim()))) && (
+                          ((e2eError || verificationHasError) && isLiveTarget)) && (
                           <button
                             type="button"
                             disabled={runningE2e}

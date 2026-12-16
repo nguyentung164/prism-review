@@ -54,7 +54,7 @@ import {
   runAiBatches,
   type AiReviewBatch
 } from './ai/batch-reviewer.js';
-import { createEmptyAiUsage, mergeAiUsage } from './ai/pricing.js';
+import { createEmptyAiUsage, mergeAiUsage, resolveReviewModels } from './ai/pricing.js';
 import * as gitModule from './git/index.js';
 import {
   fetchGitHubPrComments,
@@ -850,8 +850,10 @@ export class ReviewPipelineManager extends EventEmitter {
         dna,
         existingFindings: run.findings,
         provider: req.provider ?? 'ast-only',
-        claudeModel: req.claudeModel ?? run.claudeModel,
-        codexModel: req.codexModel ?? run.codexModel,
+        ...resolveReviewModels({
+          claudeModel: req.claudeModel ?? run.claudeModel,
+          codexModel: req.codexModel ?? run.codexModel
+        }, this.db.getAiBudgetSettings()),
         concurrency: 2,
         smartScope: false,
         existingCheckpoints: [],
@@ -1092,14 +1094,15 @@ export class ReviewPipelineManager extends EventEmitter {
             updatedAt: new Date().toISOString()
           };
 
+      const provider = req.provider ?? 'ast-only';
+      const modelSettings = provider === 'ast-only' ? undefined : this.db.getAiBudgetSettings();
       initialRun = {
         id: runId,
         repoPath: resolvedRepoPath,
         repoName: req.isolatedWorkspace?.repoName || path.basename(resolvedRepoPath),
         pr: placeholderPr,
-        provider: req.provider ?? 'ast-only',
-        claudeModel: req.claudeModel,
-        codexModel: req.codexModel,
+        provider,
+        ...resolveReviewModels(req, modelSettings),
         status: 'running',
         startedAt: new Date().toISOString(),
         summary: emptySummary(),
@@ -1126,6 +1129,8 @@ export class ReviewPipelineManager extends EventEmitter {
         ...req,
         repoPath: resolvedRepoPath,
         provider: initialRun.provider,
+        claudeModel: initialRun.claudeModel,
+        codexModel: initialRun.codexModel,
         workingTreeMode: effectiveWorkingTreeMode
       },
       initialRun,
@@ -1316,7 +1321,7 @@ export class ReviewPipelineManager extends EventEmitter {
         runId,
         stage: 'scanning-dna',
         percent: 25,
-        message: 'Đang nạp Repo DNA (tài sản dùng chung, cấu trúc thư mục & Golden Patterns)...',
+        message: 'Đang nạp Repo DNA (code dùng chung, cấu trúc thư mục & Golden Patterns)...',
         timestamp: new Date().toISOString()
       });
 
@@ -1463,7 +1468,7 @@ export class ReviewPipelineManager extends EventEmitter {
         runId,
         stage: 'checking-duplicates',
         percent: 52,
-        message: `Đang đối chiếu symbol PR với ${dna.assets.length} tài sản Repo DNA...`,
+        message: `Đang đối chiếu symbol PR với ${dna.assets.length} symbol dùng chung trong Repo DNA...`,
         findingsSoFar: countVisibleFindings([
           ...astFindings,
           ...astGrepFindings,

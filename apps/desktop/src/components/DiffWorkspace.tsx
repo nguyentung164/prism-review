@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
-import { SPRING_BADGE } from './motion/PrismMotion';
+import { MotionPopover, SPRING_BADGE } from './motion/PrismMotion';
+import type { ReviewToolbarAction } from './TitleBar';
+import { AiBadge } from './AiBadge';
 import {
   AlertOctagon,
   AlertTriangle,
   ArrowLeftRight,
   ArrowRight,
+  Ban,
   BookPlus,
   Brain,
   Check,
@@ -20,6 +23,7 @@ import {
   Coins,
   Columns2,
   Copy,
+  Crosshair,
   Dna,
   Edit3,
   ExternalLink,
@@ -27,11 +31,12 @@ import {
   EyeOff,
   FileCode,
   FilePlus2,
-  Filter,
   Flag,
   FoldVertical,
   FolderGit2,
   GitPullRequest,
+  Layers,
+  LayoutList,
   Loader2,
   MessageSquare,
   MessageSquareOff,
@@ -42,9 +47,9 @@ import {
   Rows3,
   Scale,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
-  UnfoldVertical,
   User,
   Wallet,
   Wand2,
@@ -78,15 +83,16 @@ import {
   formatRelativeTime,
   formatUsd,
   formatVnd,
+  getFindingSourceMeta,
   matchesFilterTab,
+  matchesSelectedSeverities,
   parseInlineMarkdown,
   RISK_META,
   SEVERITY_META,
   sortFindingsDeterministic,
-  SOURCE_META,
   stripCodeFences,
   SUPPRESSION_SCOPE_META,
-  type ReviewFilterTab
+  type ReviewCategorySelection
 } from '../utils/format';
 
 // ============================================================================
@@ -99,6 +105,65 @@ const LARGE_FILE_THRESHOLD = 300;
 const INITIAL_LINE_CAP = 350;
 const MANUAL_SEVERITIES: FindingSeverity[] = ['critical', 'high', 'medium', 'low'];
 const FP_SCOPES: SuppressionScope[] = ['line', 'file', 'folder', 'repo'];
+const EMPTY_FINDINGS: Finding[] = [];
+
+type CalloutPointerAlign = 'unified' | 'left' | 'right';
+
+const CALLOUT_POINTER_LEFT: Record<CalloutPointerAlign, string> = {
+  unified: 'left-[100px]',
+  left: 'left-[48px]',
+  right: 'left-[calc(50%+48px)]'
+};
+
+function getLineAnchoredSeverity(items: Finding[]): FindingSeverity | null {
+  let highest: FindingSeverity | null = null;
+  for (const f of items) {
+    if (f.decision !== 'pending') continue;
+    if (f.severity === 'critical') return 'critical';
+    if (f.severity === 'high') highest = 'high';
+    else if (highest === null) highest = f.severity;
+  }
+  return highest;
+}
+
+const LINE_ANCHOR_ACCENT_CLASS: Record<FindingSeverity, string> = {
+  critical: 'shadow-[inset_3px_0_0_0_rgba(244,63,94,0.85)]',
+  high: 'shadow-[inset_3px_0_0_0_rgba(245,158,11,0.85)]',
+  medium: 'shadow-[inset_3px_0_0_0_rgba(139,92,246,0.75)]',
+  low: 'shadow-[inset_3px_0_0_0_rgba(139,92,246,0.55)]',
+  info: 'shadow-[inset_3px_0_0_0_rgba(14,165,233,0.6)]'
+};
+
+const CalloutBeak: React.FC<{
+  align: CalloutPointerAlign;
+  fillClass: string;
+  strokeClass: string;
+}> = ({ align, fillClass, strokeClass }) => (
+  <svg
+    aria-hidden="true"
+    width="22"
+    height="10"
+    viewBox="0 0 22 10"
+    style={{ top: '-9px' }}
+    className={`pointer-events-none absolute z-10 ${CALLOUT_POINTER_LEFT[align]}`}
+  >
+    {/* Opaque fill matching the card surface — completely masks the card's 1px top border beneath the beak */}
+    <path
+      d="M0 10 L0 8.5 C4.6 8.5 7.3 2.7 10.1 0.95 C10.6 0.6 11.4 0.6 11.9 0.95 C14.7 2.7 17.4 8.5 22 8.5 L22 10 Z"
+      fill="currentColor"
+      className={`transition-colors duration-150 ${fillClass}`}
+    />
+    {/* Seamless 1px stroke whose centerline sits at y=8.5 — exact continuation of the card's 1px solid border */}
+    <path
+      d="M0 8.5 C4.6 8.5 7.3 2.7 10.1 0.95 C10.6 0.6 11.4 0.6 11.9 0.95 C14.7 2.7 17.4 8.5 22 8.5"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1"
+      strokeLinecap="butt"
+      className={`transition-colors duration-150 ${strokeClass}`}
+    />
+  </svg>
+);
 
 const STICKY_VIEWPORT_STYLE: React.CSSProperties = {
   width: 'var(--diff-viewport-w, 100%)'
@@ -349,23 +414,30 @@ function isRecordEmpty(rec: Record<string, boolean>): boolean {
 // DiffWorkspace Component
 // ============================================================================
 
+export type DiffViewMode = 'unified' | 'split' | 'cards';
+
 export interface DiffWorkspaceProps {
   runId?: string;
   repoPath: string;
   unit: AngularUnit | null;
+  allUnits?: AngularUnit[];
   selectedFilePath: string | null;
   onSelectFilePath: (path: string) => void;
   findings: Finding[];
   githubComments?: GitHubReviewComment[];
-  activeTab: ReviewFilterTab;
-  onlyHighSeverity: boolean;
+  activeTab: ReviewCategorySelection;
+  selectedSeverities: FindingSeverity[];
   focusedFindingId: string | null;
   onFocusFinding: (id: string) => void;
+  onJumpToFinding?: (finding: Finding) => void;
   onStepFinding: (direction: 1 | -1) => void;
   onStepUnit: (direction: 1 | -1) => void;
+  currentUnitPosition?: number;
+  totalUnitsCount?: number;
   canStepPrevUnit: boolean;
   canStepNextUnit: boolean;
   isUnitReviewed: boolean;
+  reviewQueueActive?: boolean;
   onToggleUnitReviewed: (unitId: string) => void;
   onMarkReviewedAndNext: (unitId: string) => void;
   provider: ReviewProvider;
@@ -376,8 +448,8 @@ export interface DiffWorkspaceProps {
     chosenProvider: 'claude-cli' | 'codex-cli' | 'both',
     customFocus?: string
   ) => Promise<void>;
-  diffViewMode: 'unified' | 'split';
-  onChangeDiffViewMode: (mode: 'unified' | 'split') => void;
+  diffViewMode: DiffViewMode;
+  onChangeDiffViewMode: (mode: DiffViewMode) => void;
   focusMode: boolean;
   onToggleFocusMode: () => void;
   cardsCollapsed: boolean;
@@ -419,11 +491,12 @@ export interface DiffWorkspaceProps {
   onOpenAiBudget?: () => void;
   onOpenCrossExam?: () => void;
   onOpenPrHealer?: () => void;
-  onOpenExport?: (tab?: 'github' | 'prompt') => void;
-  totalRunFindingsCount?: number;
-  allUnitsReviewed?: boolean;
-  acceptedFindingsCount?: number;
-  healthScore?: number;
+  completionNotice?: {
+    title: string;
+    detail: string;
+    action: ReviewToolbarAction;
+    onOpenReview?: () => void;
+  };
 }
 
 export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
@@ -431,19 +504,24 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     runId,
     repoPath,
     unit,
+    allUnits,
     selectedFilePath,
     onSelectFilePath,
     findings,
     githubComments,
     activeTab,
-    onlyHighSeverity,
+    selectedSeverities,
     focusedFindingId,
     onFocusFinding,
+    onJumpToFinding,
     onStepFinding,
     onStepUnit,
+    currentUnitPosition,
+    totalUnitsCount,
     canStepPrevUnit,
     canStepNextUnit,
     isUnitReviewed,
+    reviewQueueActive = false,
     onToggleUnitReviewed,
     onMarkReviewedAndNext,
     provider,
@@ -480,16 +558,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     onOpenAiBudget,
     onOpenCrossExam,
     onOpenPrHealer,
-    onOpenExport,
-    totalRunFindingsCount,
-    allUnitsReviewed,
-    acceptedFindingsCount,
-    healthScore
+    completionNotice
   }) => {
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const aiPopoverRef = useRef<HTMLDivElement | null>(null);
     const editorMenuRef = useRef<HTMLDivElement | null>(null);
     const riskPopoverRef = useRef<HTMLDivElement | null>(null);
+    const displayMenuRef = useRef<HTMLDivElement | null>(null);
+    const fileBulkMenuRef = useRef<HTMLDivElement | null>(null);
     const lastConsumedHighlightSeqRef = useRef<number | null>(null);
 
     const [viewportWidth, setViewportWidth] = useState<number>(0);
@@ -510,6 +586,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       });
     }, []);
     const [editorMenuOpen, setEditorMenuOpen] = useState(false);
+    const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
+    const [fileBulkMenuOpen, setFileBulkMenuOpen] = useState(false);
+    const [copiedPath, setCopiedPath] = useState(false);
     const [aiPopoverOpen, setAiPopoverOpen] = useState(false);
     const [aiCustomFocus, setAiCustomFocus] = useState('');
     const [unitAiEstimates, setUnitAiEstimates] = useState<
@@ -523,6 +602,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       {}
     );
     const [expandedResolvedIds, setExpandedResolvedIds] = useState<Record<string, boolean>>({});
+    const [cardsScope, setCardsScope] = useState<'file' | 'unit' | 'pr'>('file');
+    const [expandedCardCodeIds, setExpandedCardCodeIds] = useState<Record<string, boolean>>({});
     const [internalSemanticDiff, setInternalSemanticDiff] = useState<boolean>(true);
     const [expandedFormatHunks, setExpandedFormatHunks] = useState<Record<string, boolean>>({});
     const [expandedMovedBlocks, setExpandedMovedBlocks] = useState<Record<string, boolean>>({});
@@ -545,9 +626,17 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       side: 'RIGHT' | 'LEFT';
     } | null>(null);
 
-    // Close popovers on outside click
+    // Close popovers on outside click or Escape
     useEffect(() => {
-      if (!aiPopoverOpen && !editorMenuOpen && !riskPopoverOpen) return;
+      if (
+        !aiPopoverOpen &&
+        !editorMenuOpen &&
+        !riskPopoverOpen &&
+        !displayMenuOpen &&
+        !fileBulkMenuOpen
+      ) {
+        return;
+      }
       const onDocClick = (e: MouseEvent) => {
         if (aiPopoverOpen && aiPopoverRef.current && !aiPopoverRef.current.contains(e.target as Node)) {
           setAiPopoverOpen(false);
@@ -558,10 +647,32 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         if (riskPopoverOpen && riskPopoverRef.current && !riskPopoverRef.current.contains(e.target as Node)) {
           setRiskPopoverOpen(false);
         }
+        if (displayMenuOpen && displayMenuRef.current && !displayMenuRef.current.contains(e.target as Node)) {
+          setDisplayMenuOpen(false);
+        }
+        if (
+          fileBulkMenuOpen &&
+          fileBulkMenuRef.current &&
+          !fileBulkMenuRef.current.contains(e.target as Node)
+        ) {
+          setFileBulkMenuOpen(false);
+        }
+      };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape' && (displayMenuOpen || fileBulkMenuOpen)) {
+          e.preventDefault();
+          e.stopPropagation();
+          setDisplayMenuOpen(false);
+          setFileBulkMenuOpen(false);
+        }
       };
       window.addEventListener('mousedown', onDocClick);
-      return () => window.removeEventListener('mousedown', onDocClick);
-    }, [aiPopoverOpen, editorMenuOpen, riskPopoverOpen]);
+      window.addEventListener('keydown', onKeyDown, true);
+      return () => {
+        window.removeEventListener('mousedown', onDocClick);
+        window.removeEventListener('keydown', onKeyDown, true);
+      };
+    }, [aiPopoverOpen, editorMenuOpen, riskPopoverOpen, displayMenuOpen, fileBulkMenuOpen]);
 
     // Fetch exact per-unit AI token & USD cost estimates when the "Soi AI" popover opens
     useEffect(() => {
@@ -623,6 +734,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     // Reset per-file ephemeral UI state on run/unit/file switch ONLY when non-empty (zero wasted double-render!)
     useEffect(() => {
       setRiskPopoverOpen((prev) => (prev ? false : prev));
+      setDisplayMenuOpen((prev) => (prev ? false : prev));
+      setCopiedPath(false);
       setAiPopoverOpen((prev) => (prev ? false : prev));
       setAiCustomFocus((prev) => (prev ? '' : prev));
       setUnitAiEstimates((prev) => (Object.keys(prev).length === 0 ? prev : {}));
@@ -682,7 +795,41 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     }, [activeFile]);
 
     const isTooNarrowForSplit = viewportWidth > 0 && viewportWidth < 680;
-    const effectiveDiffViewMode: 'unified' | 'split' =
+    const handleToggleCardCode = useCallback((findingId: string) => {
+      setExpandedCardCodeIds((prev) => ({ ...prev, [findingId]: !prev[findingId] }));
+    }, []);
+
+    // O(1) lookup of parsed diff files across the entire PR for on-demand code snippets in `cards` mode
+    const fileByPath = useMemo(() => {
+      const map = new Map<string, ParsedFileDiff>();
+      if (allUnits) {
+        for (const u of allUnits) {
+          for (const f of u.files) {
+            map.set(f.path, f);
+          }
+        }
+      }
+      if (unit) {
+        for (const f of unit.files) {
+          map.set(f.path, f);
+        }
+      }
+      return map;
+    }, [allUnits, unit]);
+
+    const allTabFindings = useMemo(
+      () =>
+        findings
+          .filter((f) => {
+            if (!matchesFilterTab(f, activeTab)) return false;
+            if (!matchesSelectedSeverities(f, selectedSeverities)) return false;
+            return true;
+          })
+          .sort(sortFindingsDeterministic),
+      [findings, activeTab, selectedSeverities]
+    );
+
+    const effectiveDiffViewMode: DiffViewMode =
       diffViewMode === 'split' && isTooNarrowForSplit ? 'unified' : diffViewMode;
 
     // Lazy Split Compute: ONLY compute splitHunks when rendering split diff
@@ -713,24 +860,38 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return count;
     }, [activeFile]);
 
-    // Pre-compute pending count per ruleId across the entire run (excluding shadow findings for bulk rule buttons)
-    const pendingByRuleId = useMemo(() => {
-      const map = new Map<string, number>();
+    // Pre-compute pending count and full occurrence list per ruleId across the entire run
+    const { pendingByRuleId, findingsByRuleId } = useMemo(() => {
+      const pendingMap = new Map<string, number>();
+      const allMap = new Map<string, Finding[]>();
       for (const f of findings) {
-        if (f.shadow || f.decision !== 'pending') continue;
-        map.set(f.ruleId, (map.get(f.ruleId) ?? 0) + 1);
+        if (f.shadow) continue;
+        const list = allMap.get(f.ruleId);
+        if (list) list.push(f);
+        else allMap.set(f.ruleId, [f]);
+        if (f.decision === 'pending') {
+          pendingMap.set(f.ruleId, (pendingMap.get(f.ruleId) ?? 0) + 1);
+        }
       }
-      return map;
+      for (const list of allMap.values()) {
+        list.sort((a, b) => a.filePath.localeCompare(b.filePath) || a.line - b.line);
+      }
+      return { pendingByRuleId: pendingMap, findingsByRuleId: allMap };
     }, [findings]);
 
     const unitFindings = useMemo(() => {
       if (!unit) return [];
       return findings.filter((f) => {
         if (f.unitId !== unit.id || !matchesFilterTab(f, activeTab)) return false;
-        if (onlyHighSeverity && f.severity !== 'critical' && f.severity !== 'high') return false;
+        if (!matchesSelectedSeverities(f, selectedSeverities)) return false;
         return true;
       });
-    }, [unit, findings, activeTab, onlyHighSeverity]);
+    }, [unit, findings, activeTab, selectedSeverities]);
+
+    const sortedUnitFindings = useMemo(
+      () => [...unitFindings].sort(sortFindingsDeterministic),
+      [unitFindings]
+    );
 
     const fileStatsMap = useMemo(() => {
       const map = new Map<string, { total: number; pending: number }>();
@@ -1034,18 +1195,61 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     const isNarrowDiffPane = viewportWidth > 0 && viewportWidth < 600;
     const isCompactMovedBanner = viewportWidth > 0 && viewportWidth < 640;
     const isCompactDiffToolbar = viewportWidth > 0 && viewportWidth < 760;
-    const displayFilePath = (() => {
-      if (!activeFile) return '';
-      const raw = activeFile.path;
-      if (viewportWidth <= 0 || viewportWidth >= 900 || raw.length <= 42) return raw;
-      const parts = raw.replace(/\\/g, '/').split('/').filter(Boolean);
-      const base = parts[parts.length - 1] ?? raw;
-      if (viewportWidth < 740 || parts.length <= 2) return base;
-      const parent = parts[parts.length - 2];
-      return parts.length > 2 ? `…/${parent}/${base}` : raw;
+    const useSplitFileAndToolbarRows =
+      unit.files.length > 1 &&
+      (unit.files.length > 4 ||
+        (cardsCollapsed && fileFindings.length > 0 && viewportWidth > 0 && viewportWidth < 920) ||
+        (viewportWidth > 0 && viewportWidth < 760));
+    const showDiffViewModeLabels = viewportWidth <= 0 || viewportWidth >= 980;
+    const riskTierViLabel =
+      unit.riskTier === 'critical'
+        ? 'Nghiêm trọng'
+        : unit.riskTier === 'high'
+          ? 'Cao'
+          : unit.riskTier === 'medium'
+            ? 'Trung bình'
+            : unit.riskTier === 'low'
+              ? 'Thấp'
+              : 'Nhiễu';
+    const fileStatusViLabel =
+      activeFile.status === 'added'
+        ? 'Mới'
+        : activeFile.status === 'deleted'
+          ? 'Xóa'
+          : activeFile.status === 'renamed'
+            ? 'Đổi tên'
+            : 'Sửa';
+    const fileStatusBadgeClass =
+      activeFile.status === 'added'
+        ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+        : activeFile.status === 'deleted'
+          ? 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
+          : activeFile.status === 'renamed'
+            ? 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
+            : 'bg-amber-500/14 text-amber-800 dark:text-amber-300';
+    const activeFileBaseName = fileBasename(activeFile.path);
+    const activeFileParentDir = (() => {
+      const parts = activeFile.path.replace(/\\/g, '/').split('/').filter(Boolean);
+      if (parts.length <= 1) return '';
+      if (parts.length === 2) return `${parts[0]}/`;
+      return `…/${parts[parts.length - 2]}/`;
     })();
+    const nonDefaultDisplayCount =
+      (wrapLines ? 1 : 0) +
+      (cardsCollapsed ? 1 : 0) +
+      (!focusMode && fileFindings.length > 0 ? 1 : 0) +
+      (!focusExpandMode && fileFindings.length >= 2 ? 1 : 0) +
+      (!semanticDiffEnabled && hasSemanticNoise ? 1 : 0);
+    const handleCopyActiveFilePath = async () => {
+      const ok = await copyTextWithFallback(activeFile.path);
+      if (ok) {
+        setCopiedPath(true);
+        onCopySuccess('Đã copy đường dẫn file');
+        window.setTimeout(() => setCopiedPath(false), 1500);
+      }
+    };
     const showHeaderClusterPill =
-      viewportWidth > 0 && viewportWidth >= (externalCallerCount > 0 ? 840 : 720);
+      viewportWidth > 0 && viewportWidth >= (externalCallerCount > 0 ? 880 : 760);
     const isCompactBlastBadge = viewportWidth > 0 && viewportWidth < 740;
     const isLargeFile = totalFileLines > LARGE_FILE_THRESHOLD;
     const effectiveLineCap = focusMode ? Number.MAX_SAFE_INTEGER : visibleLineCap;
@@ -1081,9 +1285,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         <div
           key={`gh-cluster-${clusterKey}`}
           style={stickyStyle}
-          className="sticky left-0 z-10 bg-[var(--bg-canvas)]/92 px-4 py-2 font-sans"
+          className="sticky left-0 z-10 bg-[var(--bg-canvas)]/92 px-2.5 py-3 font-sans"
         >
-          <div className="mx-auto flex max-w-4xl flex-col gap-1.5">
+          <div className="flex w-full flex-col gap-2">
             {anchoredThreads.map((comment) => (
               <GitHubThreadCard key={comment.id} comment={comment} />
             ))}
@@ -1095,7 +1299,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     const renderFindingCluster = (
       clusterKey: string,
       lineNum: number,
-      anchoredFindings: Finding[]
+      anchoredFindings: Finding[],
+      pointerAlign: CalloutPointerAlign = 'unified'
     ) => {
       if (anchoredFindings.length === 0) return null;
 
@@ -1151,14 +1356,19 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return (
         <div
           style={stickyStyle}
-          className="sticky left-0 z-10 bg-[var(--bg-canvas)]/95 px-4 py-2.5 font-sans"
+          className="sticky left-0 z-10 bg-[var(--bg-canvas)]/95 px-2.5 pb-4 pt-3 font-sans"
         >
-          <div className="mx-auto flex max-w-4xl flex-col gap-2">
+          <div className="flex w-full flex-col gap-2">
             {isMulti && (
-              <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface-2)]/75 px-2.5 py-1 text-[11px]">
+              <div className="relative flex items-center justify-between gap-2 rounded-lg border border-[#d5dbe9] bg-[#e4e8f2] px-2.5 py-1 text-[11px] dark:border-[#2c334a] dark:bg-[#1d2130]">
+                <CalloutBeak
+                  align={pointerAlign}
+                  fillClass="text-[#e4e8f2] dark:text-[#1d2130]"
+                  strokeClass="text-[#d5dbe9] dark:text-[#2c334a]"
+                />
                 <div className="flex items-center gap-2">
                   <span className="font-semibold text-[var(--text-primary)] tabular-nums">
-                    {anchoredFindings.length} lỗi tại dòng {lineNum}
+                    ↑ {anchoredFindings.length} lỗi tại dòng {lineNum}
                   </span>
                   <span className="text-[var(--text-muted)]">·</span>
                   <span
@@ -1186,9 +1396,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               </div>
             )}
 
-            {anchoredFindings.map((finding) => {
+            {anchoredFindings.map((finding, fIdx) => {
               const isFocused = finding.id === focusedFindingId;
               const isCollapsedSibling = isMulti && !allExpanded && finding.id !== primaryFindingId;
+              const cardCalloutPointer = !isMulti && fIdx === 0 ? pointerAlign : null;
 
               if (isCollapsedSibling) {
                 const sev = SEVERITY_META[finding.severity];
@@ -1223,7 +1434,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                           }
                         >
                           {finding.decision === 'accepted'
-                            ? '✓ Đã chốt'
+                            ? '✓ Đã chấp nhận'
                             : finding.decision === 'dismissed'
                               ? 'Đã bỏ qua'
                               : 'Báo sai'}
@@ -1245,9 +1456,13 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     focusExpandMode && !allExpanded && finding.id !== activeExpandedFindingId
                   }
                   isAnchored={true}
+                  calloutPointer={cardCalloutPointer}
+                  anchoredLineNumber={lineNum}
                   manualExpanded={Boolean(expandedResolvedIds[finding.id])}
                   onToggleExpand={handleToggleResolvedExpanded}
                   sameRulePendingCount={pendingByRuleId.get(finding.ruleId) ?? 0}
+                  sameRuleFindings={findingsByRuleId.get(finding.ruleId) ?? EMPTY_FINDINGS}
+                  onJumpToFinding={onJumpToFinding}
                   batchBusy={batchBusy}
                   onFocus={onFocusFinding}
                   onUpdate={onUpdateFinding}
@@ -1303,15 +1518,6 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     let hasTruncatedLines = false;
     let renderedSplitAddedNotice = false;
 
-    const showZeroFindingBanner = Boolean(onOpenExport && totalRunFindingsCount === 0);
-    const showAllReviewedBanner = Boolean(
-      onOpenExport &&
-        !showZeroFindingBanner &&
-        allUnitsReviewed === true &&
-        (totalRunFindingsCount ?? 0) > 0
-    );
-    const showCompletionBanner = showZeroFindingBanner || showAllReviewedBanner;
-
     return (
       <main
         data-tour="diff-workspace"
@@ -1344,17 +1550,17 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               </h2>
               {showHeaderClusterPill && (
                 <span
-                  className="inline-flex max-w-[130px] shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]"
+                  className="inline-flex h-6 max-w-[140px] shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium leading-none text-[var(--text-secondary)]"
                   title={unit.featureCluster}
                 >
-                  <FolderGit2 className="h-2.5 w-2.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                  <FolderGit2 className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
                   <span className="truncate">{unit.featureCluster}</span>
                 </span>
               )}
 
               {/* Risk Badge with Popover for riskReasons */}
               {!isVeryNarrowDiffPane && (
-                <div className="relative shrink-0" ref={riskPopoverRef}>
+                <div className="relative flex shrink-0 items-center" ref={riskPopoverRef}>
                   <button
                     type="button"
                     aria-expanded={riskPopoverOpen}
@@ -1364,14 +1570,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       if (unit.riskReasons.length > 0) setRiskPopoverOpen(true);
                     }}
                     onMouseLeave={() => setRiskPopoverOpen(false)}
-                    className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
+                    className={`inline-flex h-6 items-center gap-1 rounded-md px-2 font-mono text-[10.5px] font-semibold leading-none tabular-nums transition-opacity hover:opacity-90 ${risk.pillClass}`}
                     title={
                       unit.riskReasons.length > 0
-                        ? `${risk.label} · ${unit.riskScore}/100 — ${unit.riskReasons.join(' • ')}`
-                        : `${risk.label} · Điểm rủi ro: ${unit.riskScore}/100`
+                        ? `Rủi ro ${riskTierViLabel} (${unit.riskScore}/100) — ${unit.riskReasons.join(' • ')}`
+                        : `Rủi ro ${riskTierViLabel} · Điểm rủi ro: ${unit.riskScore}/100`
                     }
                   >
-                    {isNarrowDiffPane ? unit.riskScore : `${risk.label} · ${unit.riskScore}`}
+                    {isNarrowDiffPane ? unit.riskScore : `${riskTierViLabel} · ${unit.riskScore}`}
                   </button>
 
                   {riskPopoverOpen && unit.riskReasons.length > 0 && (
@@ -1407,8 +1613,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 <button
                   type="button"
                   onClick={onOpenBlastRadius}
-                  className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
-                    isCompactBlastBadge ? 'gap-0.5' : 'gap-1'
+                  className={`inline-flex h-6 shrink-0 items-center rounded-md px-2 text-[10.5px] font-semibold leading-none transition-colors ${
+                    isCompactBlastBadge ? 'gap-1' : 'gap-1'
                   } ${
                     brokenExternalCallerCount > 0
                       ? 'bg-rose-500/20 text-rose-700 hover:bg-rose-500/28 dark:text-rose-200'
@@ -1440,51 +1646,64 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 isNarrowDiffPane ? 'gap-1' : 'gap-1.5'
               }`}
             >
-              {/* Subtle Prev/Next Unit Buttons */}
-              <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface)] p-0.5">
+              {/* Explicit Prev/Next Group/File Stepper (clearly labeled "Nhóm" so never confused with finding stepper) */}
+              <div
+                data-ui-guide="diff-unit-stepper"
+                className="inline-flex h-7 items-center gap-0.5 rounded-lg bg-[var(--bg-surface)] px-0.5 shadow-xs"
+                title={
+                  currentUnitPosition && totalUnitsCount
+                    ? `Chuyển giữa các nhóm/file trong PR (đang ở nhóm ${currentUnitPosition}/${totalUnitsCount} · Phím k / j)`
+                    : 'Chuyển giữa các nhóm/file trong PR (Phím k / j)'
+                }
+              >
                 <button
                   type="button"
                   disabled={!canStepPrevUnit}
                   onClick={() => onStepUnit(-1)}
                   aria-label="Nhóm trước"
-                  title="Nhóm trước (Phím k)"
-                  className={`rounded-md py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 ${
-                    isNarrowDiffPane ? 'px-1' : 'px-1.5'
-                  }`}
+                  title="Nhóm/file trước (Phím k)"
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
                 >
                   <ChevronUp className="h-3.5 w-3.5" />
                 </button>
+                {!isNarrowDiffPane && (
+                  <span className="whitespace-nowrap px-1 text-[10.5px] font-medium text-[var(--text-secondary)] tabular-nums">
+                    Nhóm
+                    {currentUnitPosition && totalUnitsCount
+                      ? ` ${currentUnitPosition}/${totalUnitsCount}`
+                      : ''}
+                  </span>
+                )}
                 <button
                   type="button"
                   disabled={!canStepNextUnit}
                   onClick={() => onStepUnit(1)}
                   aria-label="Nhóm tiếp theo"
-                  title="Nhóm tiếp theo (Phím j)"
-                  className={`rounded-md py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 ${
-                    isNarrowDiffPane ? 'px-1' : 'px-1.5'
-                  }`}
+                  title="Nhóm/file tiếp theo (Phím j)"
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
                 >
                   <ChevronDown className="h-3.5 w-3.5" />
                 </button>
               </div>
 
-              {/* On-Demand AI Deep-Dive per Unit (`✨ Soi AI`) */}
-              <div className="relative" ref={aiPopoverRef}>
+              {/* On-Demand AI Deep-Dive per Unit (`✨ Soi AI` — calm secondary surface button) */}
+              <div className="relative flex items-center" ref={aiPopoverRef}>
                 <button
                   type="button"
+                  data-ui-guide="diff-ai-unit-review"
                   disabled={Boolean(aiReviewingUnitId)}
                   aria-expanded={aiPopoverOpen}
                   aria-haspopup="dialog"
                   onClick={handleAiDeepDiveClick}
-                  title="Chạy AI soi sâu logic nghiệp vụ, race condition & bảo mật riêng cho nhóm này"
-                  className={`inline-flex items-center gap-1 rounded-lg bg-violet-500/14 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 disabled:opacity-55 dark:text-violet-300 ${
+                  title="Chạy AI soi sâu riêng nhóm này (hữu ích khi quét Kiểm tra tĩnh hoặc muốn hỏi AI trọng tâm cụ thể)"
+                  className={`inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--bg-surface)] text-[11px] font-medium text-violet-700 shadow-xs transition-colors hover:bg-violet-500/12 disabled:opacity-55 dark:text-violet-300 dark:hover:bg-violet-500/18 ${
                     isNarrowDiffPane ? 'px-2' : 'px-2.5'
                   }`}
                 >
                   {isAiReviewingThisUnit ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <Sparkles className="h-3 w-3" />
+                    <Sparkles className="h-3.5 w-3.5" />
                   )}
                   <span className="whitespace-nowrap">
                     {isAiReviewingThisUnit ? (isNarrowDiffPane ? '...' : 'Đang soi...') : isNarrowDiffPane ? 'AI' : 'Soi AI'}
@@ -1662,15 +1881,18 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 )}
               </div>
 
-              {/* Split Action: Đã xem & Tiếp → */}
-              <div className="inline-flex items-center gap-0.5 overflow-hidden rounded-lg bg-[var(--bg-surface)] p-0.5">
+              {/* Clean Split Action: Đã xem & Tiếp → (uniform h-7 container, h-6 inner buttons) */}
+              <div
+                data-ui-guide="diff-mark-reviewed"
+                className="inline-flex h-7 items-center gap-0.5 overflow-hidden rounded-lg bg-[var(--bg-surface)] p-0.5 shadow-xs"
+              >
                 {isUnitReviewed ? (
                   <>
                     <button
                       type="button"
                       onClick={() => onToggleUnitReviewed(unit.id)}
                       title="Bỏ đánh dấu Đã xem (Phím v)"
-                      className={`inline-flex items-center gap-1 rounded-md bg-emerald-500/15 py-0.5 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 dark:text-emerald-300 ${
+                      className={`inline-flex h-6 items-center gap-1 rounded-md bg-emerald-500/16 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/24 dark:text-emerald-300 ${
                         isNarrowDiffPane ? 'px-1.5' : 'px-2'
                       }`}
                     >
@@ -1680,10 +1902,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     <button
                       type="button"
                       onClick={() => onMarkReviewedAndNext(unit.id)}
-                      title="Chuyển tới nhóm chưa xem tiếp theo"
-                      className={`rounded-md bg-emerald-500/12 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-500/22 dark:text-emerald-300 ${
-                        isNarrowDiffPane ? 'px-1' : 'px-1.5'
-                      }`}
+                      aria-label={reviewQueueActive ? 'Sang nhóm cần xem tiếp theo' : 'Sang nhóm chưa xem tiếp theo'}
+                      title={reviewQueueActive ? 'Sang nhóm cần xem tiếp theo' : 'Sang nhóm chưa xem tiếp theo'}
+                      className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/10 text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
                     >
                       <ArrowRight className="h-3 w-3" />
                     </button>
@@ -1693,24 +1914,24 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     <button
                       type="button"
                       onClick={() => onMarkReviewedAndNext(unit.id)}
-                      title="Đánh dấu Đã xem và chuyển tới nhóm chưa xem tiếp theo"
-                      className={`inline-flex items-center gap-1 rounded-md py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] ${
-                        isNarrowDiffPane ? 'px-1.5' : 'px-2'
+                      title={reviewQueueActive
+                        ? 'Đánh dấu Đã xem và chuyển tới nhóm cần xem tiếp theo'
+                        : 'Đánh dấu Đã xem và chuyển tới nhóm chưa xem tiếp theo'}
+                      className={`inline-flex h-6 items-center gap-1 rounded-md bg-emerald-500/12 text-[11px] font-semibold text-emerald-800 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300 ${
+                        isNarrowDiffPane ? 'px-1.5' : 'px-2.5'
                       }`}
                     >
-                      <CheckCircle2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                       <span className="whitespace-nowrap">
                         {isNarrowDiffPane ? 'Tiếp' : 'Đã xem & Tiếp'}
                       </span>
-                      <ArrowRight className="h-3 w-3 text-[var(--text-muted)]" />
+                      <ArrowRight className="h-3 w-3 shrink-0" />
                     </button>
                     <button
                       type="button"
                       onClick={() => onToggleUnitReviewed(unit.id)}
-                      title="Chỉ đánh dấu Đã xem (Phím v)"
-                      className={`rounded-md py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-emerald-600 dark:hover:text-emerald-400 ${
-                        isNarrowDiffPane ? 'px-1' : 'px-1.5'
-                      }`}
+                      aria-label="Chỉ đánh dấu Đã xem (Phím v)"
+                      title="Chỉ đánh dấu Đã xem — giữ nguyên ở nhóm này (Phím v)"
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-emerald-700 dark:hover:text-emerald-300"
                     >
                       <Check className="h-3 w-3" />
                     </button>
@@ -1719,316 +1940,592 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               </div>
             </div>
           </div>
-
-          {/* Dedicated Multi-File Tabs Sub-row — collapsed for single-file units to reclaim vertical code space */}
-          {unit.files.length > 1 && (
-            <div
-              role="tablist"
-              aria-label={`Các file trong nhóm ${unit.name}`}
-              className="mt-1.5 flex max-h-[68px] min-w-0 flex-wrap items-center gap-1 overflow-y-auto border-t border-[var(--text-muted)]/10 pt-1.5"
-            >
-              {unit.files.map((file) => {
-                const isActive = file.path === activeFile.path;
-                const stats = fileStatsMap.get(file.path) ?? { total: 0, pending: 0 };
-                const drained = stats.total > 0 && stats.pending === 0;
-                const baseName = fileBasename(file.path);
-                const tabLabel =
-                  unit.kind === 'component-triplet' && baseName.includes('.component.')
-                    ? `.${baseName.split('.component.')[1]}`
-                    : baseName;
-
-                return (
-                  <button
-                    key={file.path}
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    onClick={() => onSelectFilePath(file.path)}
-                    className={`group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition-all ${
-                      isActive
-                        ? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-xs'
-                        : 'bg-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
-                    }`}
-                    title={file.path}
-                  >
-                    <span className="max-w-[220px] truncate font-mono text-[11px]">
-                      {tabLabel}
-                    </span>
-                    <span className="font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]">
-                      <span className="text-emerald-700 dark:text-emerald-400">
-                        +{file.additions}
-                      </span>
-                      {file.deletions > 0 && (
-                        <span className="ml-0.5 text-rose-700 dark:text-rose-400">
-                          -{file.deletions}
-                        </span>
-                      )}
-                    </span>
-                    {stats.pending > 0 ? (
-                      <span className="rounded-full bg-amber-500/18 px-1.5 py-0 font-mono text-[9.5px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                        {stats.pending}
-                      </span>
-                    ) : drained ? (
-                      <span className="inline-flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-emerald-500/15 px-0.5 text-emerald-700 dark:text-emerald-300">
-                        <Check className="h-2.5 w-2.5 stroke-[3]" />
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-          )}
         </div>
 
-        {/* File Path + Diff Toolbar Sub-bar — Strictly 1 Single Row */}
-        <div className="flex h-9 shrink-0 flex-nowrap items-center justify-between gap-2 bg-[var(--bg-code)] px-2.5 sm:px-3.5">
-          {/* Left: Status + Path + Copy */}
-          <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
-            <span
-              className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
-                activeFile.status === 'added'
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : activeFile.status === 'deleted'
-                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    : activeFile.status === 'renamed'
-                      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-              }`}
-            >
-              {activeFile.status}
-            </span>
-            <span className="min-w-0 truncate" title={activeFile.path}>
-              {displayFilePath}
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                const ok = await copyTextWithFallback(activeFile.path);
-                if (ok) onCopySuccess('Đã copy đường dẫn file');
-              }}
-              aria-label="Copy đường dẫn file"
-              className="shrink-0 rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              title="Copy đường dẫn file"
-            >
-              <Copy className="h-3 w-3" />
-            </button>
-          </div>
+        {/* Row 2: Unified File Tabs + Smart Diff Controls (1 row when spacious; 2 symmetrically balanced rows when compact) */}
+        <div
+          className={`shrink-0 bg-[var(--bg-code)] px-2.5 sm:px-3.5 ${
+            useSplitFileAndToolbarRows
+              ? 'flex flex-col gap-1.5 py-1.5'
+              : 'flex min-h-[38px] flex-nowrap items-center justify-between gap-2 py-1'
+          }`}
+        >
+          {/* Zone A: File Switcher / Single-File Name + Status & Copy Path */}
+          <div
+            className={`flex min-w-0 items-center gap-1.5 ${
+              useSplitFileAndToolbarRows ? 'w-full justify-between' : ''
+            }`}
+          >
+            {unit.files.length > 1 ? (
+              <>
+                <div
+                  role="tablist"
+                  data-ui-guide="diff-triplet-tabs"
+                  aria-label={`Các file trong nhóm ${unit.name}`}
+                  className="flex min-w-0 flex-wrap items-center gap-1"
+                >
+                  {unit.files.map((file) => {
+                    const isActive = file.path === activeFile.path;
+                    const stats = fileStatsMap.get(file.path) ?? { total: 0, pending: 0 };
+                    const drained = stats.total > 0 && stats.pending === 0;
+                    const baseName = fileBasename(file.path);
+                    const tabLabel =
+                      unit.kind === 'component-triplet' && baseName.includes('.component.')
+                        ? `.${baseName.split('.component.')[1]}`
+                        : baseName;
 
-          {/* Right: Compact 1-Row Icon Controls */}
-          <div className="flex shrink-0 items-center gap-1">
-            {/* Finding Cursor Pill */}
-            {fileFindings.length > 0 && (
-              <div className="inline-flex h-6 items-center gap-0.5 rounded-md bg-[var(--bg-surface)] px-0.5 text-[10.5px]">
-                <span className="whitespace-nowrap px-1.5 font-mono font-medium text-[var(--text-secondary)] tabular-nums">
-                  {focusedIndex >= 0 ? focusedIndex + 1 : 1}/{fileFindings.length}
-                  {!isNarrowDiffPane && filePendingCount > 0 ? ` (${filePendingCount} chờ)` : ''}
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        onClick={() => onSelectFilePath(file.path)}
+                        className={`group flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] transition-all ${
+                          isActive
+                            ? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-xs'
+                            : 'bg-transparent font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                        }`}
+                        title={file.path}
+                      >
+                        <span className="max-w-[200px] truncate font-mono text-[11px]">
+                          {tabLabel}
+                        </span>
+                        <span className="font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]">
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            +{file.additions}
+                          </span>
+                          {file.deletions > 0 && (
+                            <span className="ml-0.5 text-rose-700 dark:text-rose-400">
+                              -{file.deletions}
+                            </span>
+                          )}
+                        </span>
+                        {stats.pending > 0 ? (
+                          <span className="rounded-full bg-amber-500/18 px-1.5 py-0 font-mono text-[9.5px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                            {stats.pending}
+                          </span>
+                        ) : drained ? (
+                          <span className="inline-flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-emerald-500/15 px-0.5 text-emerald-700 dark:text-emerald-300">
+                            <Check className="h-2.5 w-2.5 stroke-[3]" />
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Compact Active File Status + Copy Full Path Pill */}
+                <button
+                  type="button"
+                  onClick={() => void handleCopyActiveFilePath()}
+                  aria-label="Copy đường dẫn file"
+                  title={`Copy đường dẫn: ${activeFile.path}`}
+                  className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[10px] font-semibold transition-opacity hover:opacity-85 ${fileStatusBadgeClass}`}
+                >
+                  <span>{fileStatusViLabel}</span>
+                  {copiedPath ? (
+                    <Check className="h-2.5 w-2.5 stroke-[3]" />
+                  ) : (
+                    <Copy className="h-2.5 w-2.5 opacity-75" />
+                  )}
+                </button>
+              </>
+            ) : (
+              <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                <span
+                  className={`inline-flex h-6 shrink-0 items-center rounded-md px-2 font-sans text-[10.5px] font-semibold leading-none ${fileStatusBadgeClass}`}
+                >
+                  {fileStatusViLabel}
+                </span>
+                <span className="flex min-w-0 items-baseline truncate" title={activeFile.path}>
+                  {!isNarrowDiffPane && activeFileParentDir && (
+                    <span className="hidden truncate text-[var(--text-muted)] xl:inline">
+                      {activeFileParentDir}
+                    </span>
+                  )}
+                  <span className="truncate font-semibold text-[var(--text-primary)]">
+                    {activeFileBaseName}
+                  </span>
                 </span>
                 <button
                   type="button"
-                  onClick={() => onStepFinding(-1)}
-                  aria-label="Lỗi trước"
-                  title="Lỗi trước (Phím p)"
-                  className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  onClick={() => void handleCopyActiveFilePath()}
+                  aria-label="Copy đường dẫn file"
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title={`Copy đường dẫn: ${activeFile.path}`}
                 >
-                  <ChevronLeft className="h-3 w-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onStepFinding(1)}
-                  aria-label="Lỗi tiếp theo"
-                  title="Lỗi tiếp theo (Phím n)"
-                  className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <ChevronRight className="h-3 w-3" />
-                </button>
-              </div>
-            )}
-
-            {/* Contextual Bulk File Accept & Dismiss */}
-            {filePendingCount >= 2 && (
-              <div className="inline-flex items-center gap-1">
-                <button
-                  type="button"
-                  disabled={batchBusy}
-                  onClick={() => onAcceptFilePending(activeFile.path)}
-                  className="inline-flex h-6 items-center gap-1 rounded-md bg-emerald-500/14 px-2 text-[10.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
-                  title={`Chốt nhanh toàn bộ ${filePendingCount} lỗi chờ xử lý trong file này`}
-                >
-                  <CheckCheck className="h-3 w-3" />
-                  <span className="whitespace-nowrap">
-                    {isUltraCompactToolbar
-                      ? `(${filePendingCount})`
-                      : isCompactDiffToolbar
-                        ? `Chốt (${filePendingCount})`
-                        : `Chốt file (${filePendingCount})`}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={batchBusy}
-                  onClick={() => onDismissFilePending(activeFile.path)}
-                  aria-label={`Bỏ qua toàn bộ ${filePendingCount} lỗi chờ xử lý trong file này`}
-                  className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 text-[10.5px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-rose-500/14 hover:text-rose-700 disabled:opacity-50 dark:hover:text-rose-300"
-                  title={`Bỏ qua toàn bộ ${filePendingCount} lỗi chờ xử lý trong file này (có thể Hoàn tác)`}
-                >
-                  <XCircle className="h-3 w-3" />
-                  {!isCompactDiffToolbar && !isUltraCompactToolbar && (
-                    <span className="whitespace-nowrap">Bỏ qua</span>
+                  {copiedPath ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
                   )}
                 </button>
               </div>
             )}
+          </div>
 
-            {/* Icon-Only Unified | Split Segmented Toggle */}
-            <div className="inline-flex h-6 items-center rounded-md bg-[var(--bg-surface-2)] p-0.5">
-              <button
-                type="button"
-                onClick={() => onChangeDiffViewMode('unified')}
-                aria-label="Xem Diff gộp (Unified)"
-                aria-pressed={diffViewMode === 'unified'}
-                title="Xem Diff gộp (Unified)"
-                className={`flex h-5 w-6 items-center justify-center rounded transition-colors ${
-                  diffViewMode === 'unified'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                }`}
-              >
-                <Rows3 className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeDiffViewMode('split')}
-                aria-label="Xem Diff song song (Split)"
-                aria-pressed={diffViewMode === 'split'}
-                title={
-                  diffViewMode === 'split' && isTooNarrowForSplit
-                    ? 'Khung code đang hẹp (< 680px) — tự tạm gộp Unified để dễ đọc; phóng rộng cửa sổ sẽ tự trả lại Split'
-                    : 'Xem Diff song song (Split)'
-                }
-                className={`relative flex h-5 w-6 items-center justify-center rounded transition-colors ${
-                  diffViewMode === 'split'
-                    ? isTooNarrowForSplit
-                      ? 'bg-amber-500/18 text-amber-700 dark:text-amber-300'
-                      : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                }`}
-              >
-                <Columns2 className="h-3 w-3" />
-              </button>
+          {/* Zone B: Calm, Balanced Diff Controls (Finding Triage on left when split; View Mode · Hiển thị · Editor on right) */}
+          <div
+            className={`flex shrink-0 items-center gap-1.5 ${
+              useSplitFileAndToolbarRows ? 'w-full justify-between' : ''
+            }`}
+          >
+            {/* Left Cluster: Finding Stepper (< Lỗi 1/3 >) + File Split Bulk Action (Chấp nhận N | ▾) + Hidden Cards Reminder */}
+            <div className="flex items-center gap-1.5">
+              {fileFindings.length > 0 && (
+                <div
+                  data-ui-guide="diff-finding-stepper"
+                  className="inline-flex h-7 items-center rounded-lg bg-[var(--bg-surface)] px-0.5 text-[11px] ring-1 ring-inset ring-slate-900/[0.06] dark:ring-white/[0.06]"
+                  title={
+                    filePendingCount > 0
+                      ? `Chuyển giữa các lỗi trong file: Lỗi ${focusedIndex >= 0 ? focusedIndex + 1 : 1}/${fileFindings.length} (${filePendingCount} chờ xử lý · Phím p / n)`
+                      : `Chuyển giữa các lỗi trong file: Lỗi ${focusedIndex >= 0 ? focusedIndex + 1 : 1}/${fileFindings.length} (đã xử lý hết · Phím p / n)`
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => onStepFinding(-1)}
+                    aria-label="Lỗi trước"
+                    title="Lỗi trước trong file (Phím p)"
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="whitespace-nowrap px-1 font-mono text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
+                    {!isUltraCompactToolbar && (
+                      <span className="mr-1 font-sans text-[10.5px] text-[var(--text-muted)]">
+                        Lỗi
+                      </span>
+                    )}
+                    {focusedIndex >= 0 ? focusedIndex + 1 : 1}/{fileFindings.length}
+                    {useSplitFileAndToolbarRows && !isNarrowDiffPane && filePendingCount > 0
+                      ? ` (${filePendingCount} chờ)`
+                      : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onStepFinding(1)}
+                    aria-label="Lỗi tiếp theo"
+                    title="Lỗi tiếp theo trong file (Phím n)"
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {filePendingCount >= 2 && (
+                <div ref={fileBulkMenuRef} className="relative">
+                  <div
+                    data-ui-guide="diff-file-bulk-accept"
+                    className="inline-flex h-7 items-stretch overflow-hidden rounded-lg bg-emerald-500/14 text-emerald-800 ring-1 ring-inset ring-emerald-600/20 dark:bg-emerald-500/16 dark:text-emerald-300 dark:ring-emerald-400/22"
+                  >
+                    <button
+                      type="button"
+                      disabled={batchBusy}
+                      onClick={() => {
+                        setFileBulkMenuOpen(false);
+                        onAcceptFilePending(activeFile.path);
+                      }}
+                      className="inline-flex items-center gap-1 pl-2.5 pr-2 text-[11px] font-semibold transition-colors hover:bg-emerald-500/18 focus:outline-none focus-visible:bg-emerald-500/20 active:bg-emerald-500/25 disabled:opacity-50 dark:hover:bg-emerald-400/18"
+                      title={`Chấp nhận nhanh toàn bộ ${filePendingCount} lỗi chờ xử lý trong file này`}
+                    >
+                      <CheckCheck className="h-3.5 w-3.5 shrink-0" />
+                      <span className="whitespace-nowrap tabular-nums">
+                        {isUltraCompactToolbar ? `${filePendingCount}` : `Chấp nhận ${filePendingCount}`}
+                      </span>
+                    </button>
+                    <span
+                      aria-hidden="true"
+                      className="w-px self-stretch bg-emerald-600/20 dark:bg-emerald-400/25"
+                    />
+                    <button
+                      type="button"
+                      data-ui-guide="diff-file-bulk-dismiss"
+                      disabled={batchBusy}
+                      aria-label={`Tùy chọn xử lý hàng loạt ${filePendingCount} lỗi trong file`}
+                      aria-haspopup="menu"
+                      aria-expanded={fileBulkMenuOpen}
+                      title={`Tùy chọn hàng loạt (${filePendingCount} lỗi chờ trong file)`}
+                      onClick={() => {
+                        setDisplayMenuOpen(false);
+                        setFileBulkMenuOpen((v) => !v);
+                      }}
+                      className={`inline-flex items-center justify-center px-1.5 transition-colors hover:bg-emerald-500/18 focus:outline-none focus-visible:bg-emerald-500/20 active:bg-emerald-500/25 disabled:opacity-50 dark:hover:bg-emerald-400/18 ${
+                        fileBulkMenuOpen ? 'bg-emerald-500/22 dark:bg-emerald-400/22' : ''
+                      }`}
+                    >
+                      <ChevronDown
+                        className={`h-3 w-3 opacity-80 transition-transform duration-150 ${
+                          fileBulkMenuOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  <MotionPopover
+                    open={fileBulkMenuOpen}
+                    align="left"
+                    role="menu"
+                    ariaLabel="Thao tác hàng loạt cho file"
+                    className="prism-modal absolute left-0 top-full z-50 mt-1.5 min-w-[228px] max-w-[290px] rounded-xl border border-slate-200/90 p-1 shadow-xl dark:border-white/10"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={batchBusy}
+                      onClick={() => {
+                        setFileBulkMenuOpen(false);
+                        onDismissFilePending(activeFile.path);
+                      }}
+                      className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-rose-500/10 disabled:opacity-50 dark:hover:bg-rose-500/14"
+                    >
+                      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                          Bỏ qua cả {filePendingCount} lỗi trong file
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                          {activeFileBaseName}
+                        </div>
+                      </div>
+                    </button>
+                  </MotionPopover>
+                </div>
+              )}
+
+              {/* Reminder Chip ONLY when Cards are Hidden so user never forgets why findings disappeared */}
+              {cardsCollapsed && fileFindings.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onToggleCardsCollapsed}
+                  title="Đang ẩn thẻ lỗi — bấm để hiện lại (Phím c)"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-amber-500/16 px-2 text-[10.5px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-300"
+                >
+                  <Eye className="h-3.5 w-3.5 shrink-0" />
+                  <span className="whitespace-nowrap">Đang ẩn thẻ</span>
+                  <X className="h-3 w-3 shrink-0 opacity-75" />
+                </button>
+              )}
             </div>
 
-            {/* Icon-Only Wrap / No-Wrap Toggle */}
-            <button
-              type="button"
-              onClick={() => setWrapLines((v) => !v)}
-              aria-label="Tự động xuống dòng"
-              aria-pressed={wrapLines}
-              title={wrapLines ? 'Đang bật xuống dòng (Wrap) — bấm để cuộn ngang không cắt từ' : 'Đang tắt xuống dòng (No-Wrap) — bấm để tự động xuống dòng'}
-              className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                wrapLines
-                  ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <WrapText className="h-3 w-3" />
-            </button>
-
-            {/* Semantic Diff Toggle (Only shown when file has moved blocks or format-only hunks!) */}
-            {hasSemanticNoise && (
-              <button
-                type="button"
-                onClick={handleToggleSemanticDiff}
-                aria-label="Bật hoặc tắt Semantic Diff"
-                aria-pressed={semanticDiffEnabled}
-                title={
-                  semanticDiffEnabled
-                    ? `Semantic Diff đang bật (${formatOnlyHunkSet.size} hunk chỉ đổi format, ${movedBlocks.length} khối di chuyển) — bấm để xem diff gốc`
-                    : `Semantic Diff đang tắt — bấm để ẩn ${formatOnlyHunkSet.size} hunk đổi format & thu gọn ${movedBlocks.length} khối di chuyển`
-                }
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                  semanticDiffEnabled
-                    ? 'bg-cyan-500/16 text-cyan-700 hover:bg-cyan-500/24 dark:text-cyan-300'
-                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <ArrowLeftRight className="h-3 w-3" />
-              </button>
+            {!useSplitFileAndToolbarRows && (fileFindings.length > 0 || filePendingCount >= 2) && (
+              <span
+                aria-hidden="true"
+                className="h-4 w-px shrink-0 bg-slate-900/10 dark:bg-white/10"
+              />
             )}
 
-            {/* Icon-Only Focus Mode (always shown while active so user can always disable it) & Collapse Cards */}
-            {(fileFindings.length > 0 || focusMode || effectiveFocusMode) && (
-              <button
-                type="button"
-                onClick={onToggleFocusMode}
-                aria-label="Chế độ tập trung lỗi"
-                aria-pressed={focusMode}
-                title={
-                  focusMode
-                    ? 'Tắt chế độ tập trung lỗi — hiện toàn bộ diff'
-                    : 'Chỉ hiện lỗi — thu gọn các đoạn code sạch (±4 dòng quanh lỗi)'
-                }
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                  focusMode
-                    ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                }`}
+            {/* Right Cluster: Uniform View Mode Segmented Control · Neutral Display Popover │ Neutral Open in IDE */}
+            <div className="flex items-center gap-1.5">
+              <div
+                data-ui-guide="diff-view-mode"
+                className="inline-flex h-7 items-center rounded-lg bg-[var(--bg-surface-2)] p-0.5 ring-1 ring-inset ring-slate-900/[0.06] dark:ring-white/[0.06]"
               >
-                <Filter className="h-3 w-3" />
-              </button>
-            )}
-            {fileFindings.length > 0 && (
-              <button
-                type="button"
-                onClick={onToggleCardsCollapsed}
-                aria-label={cardsCollapsed ? 'Hiện thẻ nhận xét' : 'Ẩn thẻ nhận xét'}
-                aria-pressed={cardsCollapsed}
-                title={cardsCollapsed ? 'Hiện thẻ nhận xét (Phím c)' : 'Ẩn thẻ nhận xét để đọc code thuần (Phím c)'}
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                  cardsCollapsed
-                    ? 'bg-amber-500/16 text-amber-700 dark:text-amber-300'
-                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {cardsCollapsed ? (
-                  <Eye className="h-3 w-3" />
-                ) : (
-                  <MessageSquareOff className="h-3 w-3" />
-                )}
-              </button>
-            )}
-            {fileFindings.length >= 2 && (
-              <button
-                type="button"
-                onClick={handleToggleFocusExpandMode}
-                aria-label={
-                  focusExpandMode
-                    ? 'Tập trung 1 thẻ — chỉ bung lỗi đang chọn để rộng vùng đọc code'
-                    : 'Mở rộng tất cả thẻ lỗi'
-                }
-                aria-pressed={focusExpandMode}
-                title={
-                  focusExpandMode
-                    ? 'Tập trung 1 thẻ — chỉ bung lỗi đang chọn để rộng vùng đọc code'
-                    : 'Mở rộng tất cả thẻ lỗi'
-                }
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                  focusExpandMode
-                    ? 'bg-violet-500/16 text-violet-700 hover:bg-violet-500/24 dark:text-violet-300'
-                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {focusExpandMode ? (
-                  <FoldVertical className="h-3 w-3" />
-                ) : (
-                  <UnfoldVertical className="h-3 w-3" />
-                )}
-              </button>
-            )}
+                <button
+                  type="button"
+                  onClick={() => onChangeDiffViewMode('unified')}
+                  aria-label="Xem Diff gộp (Unified)"
+                  aria-pressed={diffViewMode === 'unified'}
+                  title="Xem Diff gộp (Unified)"
+                  className={`flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[10.5px] font-medium transition-colors ${
+                    diffViewMode === 'unified'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <Rows3 className="h-3.5 w-3.5 shrink-0" />
+                  {showDiffViewModeLabels && <span>Gộp</span>}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeDiffViewMode('split')}
+                  aria-label="Xem Diff song song (Split)"
+                  aria-pressed={diffViewMode === 'split'}
+                  title={
+                    diffViewMode === 'split' && isTooNarrowForSplit
+                      ? 'Khung code đang hẹp (< 680px) — tự tạm gộp Unified để dễ đọc; phóng rộng cửa sổ sẽ tự trả lại Split'
+                      : 'Xem Diff 2 cột (Split)'
+                  }
+                  className={`relative flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[10.5px] font-medium transition-colors ${
+                    diffViewMode === 'split'
+                      ? isTooNarrowForSplit
+                        ? 'bg-amber-500/18 text-amber-700 dark:text-amber-300'
+                        : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <Columns2 className="h-3.5 w-3.5 shrink-0" />
+                  {showDiffViewModeLabels && <span>2 cột</span>}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeDiffViewMode('cards')}
+                  aria-label="Chế độ Chỉ lỗi (bấm để xem code)"
+                  aria-pressed={diffViewMode === 'cards'}
+                  title="Chế độ Chỉ lỗi — chỉ hiện các thẻ lỗi cho gọn, bấm vào thẻ để mở đoạn code liên quan"
+                  className={`flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[10.5px] font-medium transition-colors ${
+                    diffViewMode === 'cards'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <LayoutList className="h-3.5 w-3.5 shrink-0" />
+                  {showDiffViewModeLabels && <span>Chỉ lỗi</span>}
+                </button>
+              </div>
 
-            {/* Open in Editor (Backend-wired 1-Click Button or Legacy Switcher Fallback) */}
+              {/* Unified Display Options Popover (calm neutral tone; tiny violet dot only when customized) */}
+              <div ref={displayMenuRef} className="relative">
+                <button
+                  type="button"
+                  data-ui-guide="diff-display-options"
+                  onClick={() => {
+                    setFileBulkMenuOpen(false);
+                    setDisplayMenuOpen((v) => !v);
+                  }}
+                  aria-haspopup="menu"
+                  aria-expanded={displayMenuOpen}
+                  aria-label="Tùy chọn hiển thị Code Diff"
+                  title={
+                    nonDefaultDisplayCount > 0
+                      ? `Tùy chọn hiển thị (${nonDefaultDisplayCount} mục đang tùy chỉnh)`
+                      : 'Tùy chọn hiển thị (Tập trung quanh lỗi, Thu gọn thẻ, Ẩn thẻ, Xuống dòng...)'
+                  }
+                  className={`inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2 text-[11px] font-medium ring-1 ring-inset transition-colors ${
+                    displayMenuOpen
+                      ? 'bg-violet-500/16 text-violet-700 ring-violet-500/25 dark:text-violet-300 dark:ring-violet-400/25'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] ring-slate-900/[0.06] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] dark:ring-white/[0.06]'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                  {!isNarrowDiffPane && <span className="whitespace-nowrap">Hiển thị</span>}
+                  {nonDefaultDisplayCount > 0 && (
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-500"
+                    />
+                  )}
+                </button>
+
+              <MotionPopover
+                open={displayMenuOpen}
+                align="right"
+                role="menu"
+                ariaLabel="Tùy chọn hiển thị Code Diff"
+                className="prism-modal absolute right-0 top-full z-50 mt-1.5 flex w-[288px] flex-col gap-1.5 rounded-2xl p-2 shadow-xl"
+              >
+                <div className="px-1.5 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Tùy chọn hiển thị Diff
+                </div>
+
+                <div className="flex flex-col gap-0.5 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
+                  {/* 1. Focus Mode (±4 lines around findings) */}
+                  {(fileFindings.length > 0 || focusMode || effectiveFocusMode) && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={focusMode}
+                      onClick={onToggleFocusMode}
+                      className="flex w-full items-center justify-between gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <span className="flex min-w-0 items-start gap-2">
+                        <Crosshair className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+                        <span className="min-w-0">
+                          <span className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                            Chỉ hiện code quanh lỗi
+                          </span>
+                          <span className="block text-[10px] leading-snug text-[var(--text-muted)]">
+                            Thu gọn các đoạn sạch (±4 dòng quanh lỗi)
+                          </span>
+                        </span>
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                          focusMode ? 'bg-violet-500' : 'bg-[var(--bg-surface-2)]'
+                        }`}
+                      >
+                        <span
+                          className={`h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                            focusMode ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  )}
+
+                  {/* 2. Focus-Expand 1 Card at a time */}
+                  {fileFindings.length >= 2 && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={focusExpandMode}
+                      onClick={handleToggleFocusExpandMode}
+                      className="flex w-full items-center justify-between gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <span className="flex min-w-0 items-start gap-2">
+                        <FoldVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                        <span className="min-w-0">
+                          <span className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                            Tập trung 1 thẻ lỗi
+                          </span>
+                          <span className="block text-[10px] leading-snug text-[var(--text-muted)]">
+                            Chỉ bung thẻ đang chọn để rộng khung code
+                          </span>
+                        </span>
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                          focusExpandMode ? 'bg-violet-500' : 'bg-[var(--bg-surface-2)]'
+                        }`}
+                      >
+                        <span
+                          className={`h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                            focusExpandMode ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  )}
+
+                  {/* 3. Hide All Finding Cards */}
+                  {fileFindings.length > 0 && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={cardsCollapsed}
+                      onClick={onToggleCardsCollapsed}
+                      className="flex w-full items-center justify-between gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <span className="flex min-w-0 items-start gap-2">
+                        <MessageSquareOff className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <span className="min-w-0">
+                          <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-primary)]">
+                            <span>Ẩn thẻ nhận xét</span>
+                            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono text-[9.5px] font-normal text-[var(--text-muted)]">
+                              c
+                            </kbd>
+                          </span>
+                          <span className="block text-[10px] leading-snug text-[var(--text-muted)]">
+                            Đọc code thuần không bị chen thẻ lỗi
+                          </span>
+                        </span>
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                          cardsCollapsed ? 'bg-amber-500' : 'bg-[var(--bg-surface-2)]'
+                        }`}
+                      >
+                        <span
+                          className={`h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                            cardsCollapsed ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  )}
+
+                  {/* 4. Wrap Long Lines */}
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={wrapLines}
+                    onClick={() => setWrapLines((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <span className="flex min-w-0 items-start gap-2">
+                      <WrapText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                      <span className="min-w-0">
+                        <span className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                          Tự động xuống dòng
+                        </span>
+                        <span className="block text-[10px] leading-snug text-[var(--text-muted)]">
+                          Không cần cuộn ngang với dòng code dài
+                        </span>
+                      </span>
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                        wrapLines ? 'bg-violet-500' : 'bg-[var(--bg-surface-2)]'
+                      }`}
+                    >
+                      <span
+                        className={`h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                          wrapLines ? 'translate-x-3.5' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </span>
+                  </button>
+
+                  {/* 5. Semantic Diff (when file has format-only / moved blocks) */}
+                  {hasSemanticNoise && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={semanticDiffEnabled}
+                      onClick={handleToggleSemanticDiff}
+                      className="flex w-full items-center justify-between gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <span className="flex min-w-0 items-start gap-2">
+                        <ArrowLeftRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                        <span className="min-w-0">
+                          <span className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                            Lọc diff format &amp; di chuyển
+                          </span>
+                          <span className="block text-[10px] leading-snug text-[var(--text-muted)]">
+                            Ẩn {formatOnlyHunkSet.size} hunk format · {movedBlocks.length} khối di chuyển
+                          </span>
+                        </span>
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                          semanticDiffEnabled ? 'bg-cyan-500' : 'bg-[var(--bg-surface-2)]'
+                        }`}
+                      >
+                        <span
+                          className={`h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                            semanticDiffEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Full Path Readout & 1-Click Copy */}
+                <button
+                  type="button"
+                  onClick={() => void handleCopyActiveFilePath()}
+                  className="flex w-full items-center justify-between gap-2 rounded-xl bg-[var(--bg-canvas)]/70 px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                  title="Bấm để copy đường dẫn đầy đủ"
+                >
+                  <span className="min-w-0 truncate font-mono text-[10px] text-[var(--text-secondary)]">
+                    {activeFile.path}
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                    {copiedPath ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    <span>{copiedPath ? 'Đã copy' : 'Copy'}</span>
+                  </span>
+                </button>
+              </MotionPopover>
+            </div>
+
+            <span
+              aria-hidden="true"
+              className="h-4 w-px shrink-0 bg-slate-900/10 dark:bg-white/10"
+            />
+
+            {/* Open in Editor (1-Click Handoff — uniform h-7 neutral button with Code2 icon & optional editor label) */}
             {onOpenInEditor ? (
               <button
                 type="button"
+                data-ui-guide="diff-open-editor"
                 disabled={activeFile.status === 'deleted'}
                 onClick={() => {
                   const firstFindingLine =
@@ -2038,29 +2535,32 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     1;
                   onOpenInEditor(activeFile.path, Math.max(1, firstFindingLine || 1));
                 }}
+                aria-label={`Mở file này trong ${editorLabel || 'Editor'} (phím O)`}
                 title={
                   activeFile.status === 'deleted'
                     ? 'File đã bị xóa trong PR — không thể mở trên đĩa'
-                    : 'Mở file này trong Editor (phím O)'
+                    : `Mở file này trong ${editorLabel || 'Editor'} (phím O)`
                 }
-                className={`inline-flex h-6 items-center justify-center gap-1 rounded-md bg-sky-500/14 text-[10.5px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/22 disabled:cursor-not-allowed disabled:opacity-45 dark:text-sky-300 ${
-                  isCompactDiffToolbar ? 'w-6 px-0' : 'px-2'
-                }`}
+                className="inline-flex h-7 min-w-7 items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] ring-1 ring-inset ring-slate-900/[0.06] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45 dark:ring-white/[0.06]"
               >
-                <ExternalLink className="h-3 w-3 shrink-0" />
-                {!isCompactDiffToolbar && (
-                  <span className="whitespace-nowrap">Mở {editorLabel || 'Editor'}</span>
+                <Code2 className="h-3.5 w-3.5 shrink-0" />
+                {showDiffViewModeLabels && editorLabel && (
+                  <span className="max-w-[72px] truncate">{editorLabel}</span>
                 )}
               </button>
             ) : (
-              <div className="relative inline-flex h-6 items-center gap-0.5 rounded-md bg-[var(--bg-surface)] p-0.5" ref={editorMenuRef}>
+              <div
+                data-ui-guide="diff-open-editor"
+                className="relative inline-flex h-7 items-center gap-0.5 rounded-lg bg-[var(--bg-surface)] p-0.5 ring-1 ring-inset ring-slate-900/[0.06] dark:ring-white/[0.06]"
+                ref={editorMenuRef}
+              >
                 <button
                   type="button"
                   onClick={() => handleOpenInEditor()}
                   title={`Mở file này trong ${preferredEditor === 'cursor' ? 'Cursor' : 'VS Code'}`}
-                  className="flex h-5 items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  <Code2 className="h-3 w-3 text-sky-700 dark:text-sky-300" />
+                  <Code2 className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />
                   <span className="hidden 2xl:inline">
                     {preferredEditor === 'cursor' ? 'Cursor' : 'VS Code'}
                   </span>
@@ -2069,13 +2569,13 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   type="button"
                   onClick={() => setEditorMenuOpen((v) => !v)}
                   title="Đổi trình soạn thảo (VS Code / Cursor)"
-                  className="flex h-5 items-center rounded px-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="flex h-6 items-center rounded-md px-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  <ChevronDown className="h-2.5 w-2.5" />
+                  <ChevronDown className="h-3 w-3" />
                 </button>
 
                 {editorMenuOpen && (
-                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-7 z-40 w-36 rounded-lg p-1">
+                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-8 z-40 w-36 rounded-lg p-1">
                     <button
                       type="button"
                       onClick={() => selectEditor('vscode')}
@@ -2104,16 +2604,192 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 )}
               </div>
             )}
+            </div>
           </div>
         </div>
 
         {/* Scrollable Diff + Inline Finding Cards */}
         <div ref={scrollContainerRef} className="flex-1 overflow-auto bg-[var(--bg-code)]">
+          {effectiveDiffViewMode === 'cards' ? (() => {
+            const visibleCards =
+              cardsScope === 'pr'
+                ? allTabFindings
+                : cardsScope === 'unit'
+                  ? sortedUnitFindings
+                  : fileFindings;
+            const allCodeExpanded =
+              visibleCards.length > 0 &&
+              visibleCards.every((f) => Boolean(expandedCardCodeIds[f.id]));
+
+            return (
+              <div className="flex w-full flex-col gap-3.5 px-3 py-4 pb-14">
+                {/* Cards-Only Mode Toolbar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/85 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-primary)]">
+                      <LayoutList className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
+                      Chỉ lỗi
+                    </span>
+                    {(
+                      [
+                        ['file', `File này (${fileFindings.length})`],
+                        ['unit', `Nhóm này (${sortedUnitFindings.length})`],
+                        ['pr', `Toàn PR (${allTabFindings.length})`]
+                      ] as const
+                    ).map(([scopeId, label]) => (
+                      <button
+                        key={scopeId}
+                        type="button"
+                        onClick={() => setCardsScope(scopeId)}
+                        className={`rounded-lg px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                          cardsScope === scopeId
+                            ? 'bg-violet-500/18 text-violet-700 dark:text-violet-200'
+                            : 'bg-[var(--bg-surface-2)]/70 text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {visibleCards.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (allCodeExpanded) {
+                            setExpandedCardCodeIds({});
+                          } else {
+                            const next: Record<string, boolean> = {};
+                            for (const f of visibleCards) next[f.id] = true;
+                            setExpandedCardCodeIds(next);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                      >
+                        <Code2 className="h-3 w-3" />
+                        <span>{allCodeExpanded ? 'Ẩn code tất cả' : 'Mở code tất cả'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onChangeDiffViewMode('unified')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-medium text-violet-700 transition-colors hover:bg-violet-500/15 dark:text-violet-300"
+                    >
+                      <Rows3 className="h-3 w-3" />
+                      <span>Xem full diff</span>
+                    </button>
+                  </div>
+                </div>
+
+                {visibleCards.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-surface)]/70 px-6 py-10 text-center">
+                    <CheckCircle2 className="h-6 w-6 text-emerald-600 dark:text-emerald-400" />
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      {cardsScope === 'file'
+                        ? 'File này không có lỗi nào khớp bộ lọc hiện tại.'
+                        : cardsScope === 'unit'
+                          ? 'Nhóm này không có lỗi nào khớp bộ lọc hiện tại.'
+                          : 'Toàn bộ PR không có lỗi nào khớp bộ lọc hiện tại.'}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {cardsScope === 'file' && sortedUnitFindings.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setCardsScope('unit')}
+                          className="rounded-lg bg-violet-500/16 px-3 py-1 text-[11px] font-semibold text-violet-700 hover:bg-violet-500/24 dark:text-violet-200"
+                        >
+                          Xem {sortedUnitFindings.length} lỗi trong nhóm này
+                        </button>
+                      )}
+                      {cardsScope !== 'pr' && allTabFindings.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setCardsScope('pr')}
+                          className="rounded-lg bg-violet-500/16 px-3 py-1 text-[11px] font-semibold text-violet-700 hover:bg-violet-500/24 dark:text-violet-200"
+                        >
+                          Xem tất cả {allTabFindings.length} lỗi toàn PR
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onChangeDiffViewMode('unified')}
+                        className="rounded-lg bg-[var(--bg-surface-2)] px-3 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        Quay lại xem full diff
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  visibleCards.map((finding) => {
+                    const appliedPatch = appliedPatches?.[finding.id];
+                    const codeExpanded = Boolean(expandedCardCodeIds[finding.id]);
+                    const targetFile = fileByPath.get(finding.filePath);
+                    return (
+                      <InlineFindingCard
+                        key={finding.id}
+                        finding={finding}
+                        focused={finding.id === focusedFindingId}
+                        compactPending={false}
+                        isAnchored={false}
+                        manualExpanded={Boolean(expandedResolvedIds[finding.id])}
+                        onToggleExpand={handleToggleResolvedExpanded}
+                        sameRulePendingCount={pendingByRuleId.get(finding.ruleId) ?? 0}
+                        sameRuleFindings={findingsByRuleId.get(finding.ruleId) ?? EMPTY_FINDINGS}
+                        onJumpToFinding={onJumpToFinding}
+                        batchBusy={batchBusy}
+                        onFocus={onFocusFinding}
+                        onUpdate={onUpdateFinding}
+                        onDeleteManual={onDeleteManualFinding}
+                        onBatchUpdateRule={onBatchUpdateRule}
+                        onPeekFile={onPeekFile}
+                        onCreateRule={onCreateRuleFromFinding}
+                        onCopySuccess={onCopySuccess}
+                        appliedPatch={appliedPatch}
+                        isApplyingFix={applyingFindingId === finding.id}
+                        isUndoingPatch={Boolean(
+                          appliedPatch && undoingPatchId === appliedPatch.patchId
+                        )}
+                        onApplyLocalFix={onApplyLocalFix}
+                        onUndoLocalPatch={onUndoLocalPatch}
+                        onOpenInEditor={onOpenInEditor}
+                        editorLabel={editorLabel}
+                        onOpenCrossExam={onOpenCrossExam}
+                        onOpenPrHealer={onOpenPrHealer}
+                        showFileLocationBadge={cardsScope !== 'file'}
+                        codeExpanded={codeExpanded}
+                        onToggleCardCode={handleToggleCardCode}
+                        inlineCodeSlot={
+                          codeExpanded ? (
+                            <FindingDiffSnippet
+                              file={targetFile}
+                              finding={finding}
+                              wrapLines={wrapLines}
+                              onPeekFile={onPeekFile}
+                              onOpenInFullDiff={() => {
+                                onChangeDiffViewMode('unified');
+                                if (onJumpToFinding) {
+                                  onJumpToFinding(finding);
+                                } else {
+                                  onFocusFinding(finding.id);
+                                }
+                              }}
+                            />
+                          ) : undefined
+                        }
+                      />
+                    );
+                  })
+                )}
+              </div>
+            );
+          })() : (
+            <>
           {/* File-level / Unanchored Findings */}
           {topFindings.length > 0 && (
             <div
               style={stickyStyle}
-              className="sticky left-0 z-10 flex flex-col gap-2 bg-[var(--bg-canvas)]/80 px-4 py-3"
+              className="sticky left-0 z-10 flex flex-col gap-2.5 bg-[var(--bg-canvas)]/80 px-2.5 py-4"
             >
               {cardsCollapsed ? (() => {
                 const pendingTop = topFindings.filter((f) => f.decision === 'pending').length;
@@ -2121,7 +2797,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 const primaryTop =
                   topFindings.find((f) => f.id === focusedFindingId) ?? topFindings[0];
                 return (
-                  <div className="mx-auto w-full max-w-4xl" data-finding-id={primaryTop.id}>
+                  <div className="w-full" data-finding-id={primaryTop.id}>
                     {topFindings.map((f) =>
                       f.id === primaryTop.id ? null : (
                         <span key={f.id} data-finding-id={f.id} className="sr-only" />
@@ -2152,7 +2828,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   </div>
                 );
               })() : (
-                <div className="mx-auto flex w-full max-w-4xl flex-col gap-2">
+                <div className="flex w-full flex-col gap-2.5">
                   <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     Nhận xét cấp file ({topFindings.length})
                   </div>
@@ -2170,6 +2846,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         manualExpanded={Boolean(expandedResolvedIds[finding.id])}
                         onToggleExpand={handleToggleResolvedExpanded}
                         sameRulePendingCount={pendingByRuleId.get(finding.ruleId) ?? 0}
+                  sameRuleFindings={findingsByRuleId.get(finding.ruleId) ?? EMPTY_FINDINGS}
+                  onJumpToFinding={onJumpToFinding}
                         batchBusy={batchBusy}
                         onFocus={onFocusFinding}
                         onUpdate={onUpdateFinding}
@@ -2201,9 +2879,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
           {topGithubComments.length > 0 && (
             <div
               style={stickyStyle}
-              className="sticky left-0 z-10 flex flex-col gap-1.5 bg-[var(--bg-canvas)]/85 px-4 py-2.5"
+              className="sticky left-0 z-10 flex flex-col gap-2 bg-[var(--bg-canvas)]/85 px-2.5 py-3.5"
             >
-              <div className="mx-auto flex w-full max-w-4xl flex-col gap-1.5">
+              <div className="flex w-full flex-col gap-2">
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300">
                   Thread GitHub trên file này ({topGithubComments.length})
                 </div>
@@ -2227,7 +2905,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             <div
               className={`${
                 effectiveDiffViewMode === 'unified' && !wrapLines ? 'w-max min-w-full' : 'min-w-full'
-              } ${showCompletionBanner ? 'pb-4' : 'pb-14'} font-mono text-[12px] leading-[1.6]`}
+              } ${completionNotice ? 'pb-4' : 'pb-14'} font-mono text-[12px] leading-[1.6]`}
             >
               {/* Compact Semantic Diff Banner for Moved Code Blocks */}
               {movedBlocks.length > 0 && (() => {
@@ -2707,12 +3385,17 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     const isLineHighlighted =
                       tempHighlightLine !== null && row.lineNumbers.includes(tempHighlightLine);
 
+                    const leftSeverity = getLineAnchoredSeverity(leftFindings);
+                    const rightSeverity = getLineAnchoredSeverity(rightFindings);
+
                     return (
                       <React.Fragment key={rowKey}>
                         <SplitDiffLineRow
                           row={row}
                           rowKey={rowKey}
                           highlighted={isLineHighlighted}
+                          leftSeverity={leftSeverity}
+                          rightSeverity={rightSeverity}
                           primaryLine={anchorLine}
                           wrapLines={wrapLines}
                           onStartComment={handleStartComment}
@@ -2729,11 +3412,16 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         {renderGithubThreadCluster(rowKey, anchoredGh)}
                         {splitClustersSeparately ? (
                           <>
-                            {renderFindingCluster(`${rowKey}-L`, leftLineNum, leftFindings)}
-                            {renderFindingCluster(`${rowKey}-R`, rightLineNum, rightFindings)}
+                            {renderFindingCluster(`${rowKey}-L`, leftLineNum, leftFindings, 'left')}
+                            {renderFindingCluster(`${rowKey}-R`, rightLineNum, rightFindings, 'right')}
                           </>
                         ) : (
-                          renderFindingCluster(rowKey, singleClusterLine, anchored)
+                          renderFindingCluster(
+                            rowKey,
+                            singleClusterLine,
+                            anchored,
+                            leftFindings.length > 0 && rightFindings.length === 0 ? 'left' : 'right'
+                          )
                         )}
                       </React.Fragment>
                     );
@@ -3136,6 +3824,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     (line.newLineNumber === tempHighlightLine ||
                       line.oldLineNumber === tempHighlightLine);
 
+                  const anchoredSeverity = getLineAnchoredSeverity(anchored);
+
                   return (
                     <React.Fragment key={rowKey}>
                       <UnifiedDiffLineRow
@@ -3143,6 +3833,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         rowKey={rowKey}
                         tokens={lineTokensList[lIdx] ?? []}
                         highlighted={isLineHighlighted}
+                        anchoredSeverity={anchoredSeverity}
                         wrapLines={wrapLines}
                         onStartComment={handleStartComment}
                       />
@@ -3156,7 +3847,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         />
                       )}
                       {renderGithubThreadCluster(rowKey, anchoredGh)}
-                      {renderFindingCluster(rowKey, anchorLine, anchored)}
+                      {renderFindingCluster(rowKey, anchorLine, anchored, 'unified')}
                     </React.Fragment>
                   );
                 };
@@ -3348,82 +4039,33 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               )}
             </div>
           )}
+            </>
+          )}
 
-          {/* Review Completion & Clean Zero-Finding Momentum Banner */}
-          {showCompletionBanner && onOpenExport && (
-            <div style={stickyStyle} className="sticky left-0 z-10 px-4 pb-10 pt-3 font-sans">
-              {showZeroFindingBanner ? (
-                <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 rounded-xl bg-emerald-500/[0.08] px-4 py-3.5">
-                  <div className="flex min-w-0 items-start gap-3">
-                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                      <CheckCircle2 className="h-4 w-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-xs font-semibold text-[var(--text-primary)]">
-                          PR sạch 100% — Không phát hiện lỗi AST, trùng lặp hay lệch chuẩn
-                        </p>
-                        {typeof healthScore === 'number' && (
-                          <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
-                            {Math.round(healthScore)}/100
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                        Sẵn sàng duyệt và đẩy nhận xét Approve lên GitHub.
-                      </p>
-                    </div>
-                  </div>
+          {completionNotice && (
+            <div style={stickyStyle} className="sticky left-0 z-10 px-2.5 pb-10 pt-4 font-sans">
+              <section className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-surface)] px-4 py-3.5">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">{completionNotice.title}</p>
+                  <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">{completionNotice.detail}</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {completionNotice.onOpenReview && (
+                    <button type="button" onClick={completionNotice.onOpenReview} className="px-2 text-xs underline">
+                      Xem kết quả trên GitHub
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => onOpenExport('github')}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-500/18 px-3 py-1.5 text-[11.5px] font-semibold text-emerald-800 transition-colors hover:bg-emerald-500/26 dark:text-emerald-200"
+                    disabled={completionNotice.action.disabled || completionNotice.action.busy}
+                    onClick={completionNotice.action.onClick}
+                    className="prism-pressable inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface-2)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--bg-hover)] disabled:opacity-50"
                   >
-                    <span>Xuất duyệt (Approve) →</span>
+                    {completionNotice.action.label}
+                    {completionNotice.action.busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowRight className="h-3.5 w-3.5" />}
                   </button>
                 </div>
-              ) : (
-                <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 rounded-xl bg-violet-500/[0.09] px-4 py-3.5">
-                  <div className="flex min-w-0 items-start gap-3">
-                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                      <CheckCircle2 className="h-4 w-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-xs font-semibold text-[var(--text-primary)]">
-                          Đã review xong toàn bộ nhóm trong PR
-                        </p>
-                        {typeof healthScore === 'number' && (
-                          <span className="rounded-md bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 tabular-nums dark:text-violet-300">
-                            {Math.round(healthScore)}/100
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                        {acceptedFindingsCount ?? 0} nhận xét đã chốt sẵn sàng xuất.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onOpenExport('github')}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500/18 px-3 py-1.5 text-[11.5px] font-semibold text-violet-800 transition-colors hover:bg-violet-500/26 dark:text-violet-200"
-                    >
-                      <GitPullRequest className="h-3.5 w-3.5" />
-                      <span>Đẩy lên GitHub PR</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenExport('prompt')}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-2)]"
-                    >
-                      <Copy className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                      <span>Copy Fix Prompt</span>
-                    </button>
-                  </div>
-                </div>
-              )}
+              </section>
             </div>
           )}
         </div>
@@ -3463,9 +4105,9 @@ const InlineCommentComposer: React.FC<{
   return (
     <div
       style={stickyStyle}
-      className="sticky left-0 z-10 bg-[var(--bg-canvas)]/95 px-4 py-3 font-sans"
+      className="sticky left-0 z-10 my-1 bg-[var(--bg-canvas)]/95 px-2.5 py-3.5 font-sans"
     >
-      <div className="prism-card mx-auto max-w-4xl rounded-xl p-3 shadow-[0_6px_26px_-6px_rgba(14,165,233,0.28)]">
+      <div className="w-full rounded-xl bg-[var(--bg-surface)] p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300">
             <MessageSquarePlus className="h-3.5 w-3.5" />
@@ -3511,7 +4153,7 @@ const InlineCommentComposer: React.FC<{
               onCancel();
             }
           }}
-          placeholder="Viết nhận xét review cho dòng code này (hỗ trợ `code` và **in đậm**)... Nhấn ⌘↵ để lưu & chốt ngay."
+          placeholder="Viết nhận xét review cho dòng code này (hỗ trợ `code` và **in đậm**)... Nhấn ⌘↵ để lưu & chấp nhận ngay."
           className="mt-2 w-full rounded-lg bg-[var(--bg-surface-2)]/75 p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-[background-color,box-shadow] focus:bg-[var(--bg-surface)] focus:outline-none focus:shadow-[0_0_0_2px_rgba(139,92,246,0.22)] dark:focus:shadow-[0_0_0_2px_rgba(167,139,250,0.28)]"
         />
 
@@ -3547,9 +4189,10 @@ const UnifiedDiffLineRow = React.memo<{
   rowKey: string;
   tokens: SyntaxToken[];
   highlighted: boolean;
+  anchoredSeverity?: FindingSeverity | null;
   wrapLines: boolean;
   onStartComment: (lineNum: number, side: 'RIGHT' | 'LEFT', rowKey: string) => void;
-}>(({ line, rowKey, tokens, highlighted, wrapLines, onStartComment }) => {
+}>(({ line, rowKey, tokens, highlighted, anchoredSeverity, wrapLines, onStartComment }) => {
   const rowBg =
     line.type === 'add' ? 'diff-line-add' : line.type === 'del' ? 'diff-line-del' : '';
   const gutterClass =
@@ -3571,7 +4214,9 @@ const UnifiedDiffLineRow = React.memo<{
       data-diff-old-line={dataOldLine}
       className={`group flex items-stretch transition-colors hover:bg-[var(--bg-hover)] ${
         wrapLines ? 'w-full' : 'min-w-max'
-      } ${rowBg} ${highlighted ? 'bg-violet-500/18' : ''}`}
+      } ${rowBg} ${highlighted ? 'bg-violet-500/18' : ''} ${
+        anchoredSeverity ? LINE_ANCHOR_ACCENT_CLASS[anchoredSeverity] : ''
+      }`}
     >
       <span
         className={`relative w-12 shrink-0 select-none px-2.5 text-right text-[11px] tabular-nums ${gutterClass}`}
@@ -3631,10 +4276,12 @@ const SplitDiffLineRow = React.memo<{
   row: SplitRow;
   rowKey: string;
   highlighted: boolean;
+  leftSeverity?: FindingSeverity | null;
+  rightSeverity?: FindingSeverity | null;
   primaryLine: number;
   wrapLines: boolean;
   onStartComment: (lineNum: number, side: 'RIGHT' | 'LEFT', rowKey: string) => void;
-}>(({ row, rowKey, highlighted, primaryLine, wrapLines, onStartComment }) => {
+}>(({ row, rowKey, highlighted, leftSeverity, rightSeverity, primaryLine, wrapLines, onStartComment }) => {
   const renderCell = (
     cell: { line: DiffLine; tokens: SyntaxToken[] } | null,
     side: 'left' | 'right'
@@ -3669,12 +4316,14 @@ const SplitDiffLineRow = React.memo<{
       commentSide === 'RIGHT' ? (line.newLineNumber ?? lineNum) : lineNum;
     const sign = isAdd ? '+' : isDel ? '-' : ' ';
 
+    const sideSeverity = side === 'left' ? leftSeverity : rightSeverity;
+
     return (
       <div className="min-w-0 flex-1 bg-[var(--bg-code)]">
         <div
           className={`group/cell flex h-full min-w-0 items-stretch transition-colors hover:bg-[var(--bg-hover)] ${bg} ${
             highlighted ? 'bg-violet-500/18' : ''
-          }`}
+          } ${sideSeverity ? LINE_ANCHOR_ACCENT_CLASS[sideSeverity] : ''}`}
         >
           <span
             className={`relative w-11 shrink-0 select-none px-2 text-right text-[11px] tabular-nums ${gutter}`}
@@ -3741,6 +4390,165 @@ const SplitDiffLineRow = React.memo<{
 SplitDiffLineRow.displayName = 'SplitDiffLineRow';
 
 // ============================================================================
+// On-Demand Syntax-Highlighted Diff Snippet (used in Cards-Only "Chỉ lỗi" mode)
+// ============================================================================
+
+const FindingDiffSnippet = React.memo<{
+  file: ParsedFileDiff | undefined;
+  finding: Finding;
+  wrapLines: boolean;
+  onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
+  onOpenInFullDiff: () => void;
+}>(({ file, finding, wrapLines, onPeekFile, onOpenInFullDiff }) => {
+  const snippet = useMemo(() => {
+    if (!file || file.isBinary || file.hunks.length === 0 || finding.line <= 0) {
+      return null;
+    }
+    const targetEnd =
+      finding.endLine && finding.endLine >= finding.line ? finding.endLine : finding.line;
+    const isLeft = finding.side === 'LEFT';
+    const lang = detectLanguage(file.path);
+
+    for (const hunk of file.hunks) {
+      const startIdx = hunk.lines.findIndex((dl) =>
+        isLeft ? dl.oldLineNumber === finding.line : dl.newLineNumber === finding.line
+      );
+      if (startIdx < 0) continue;
+
+      let endIdx = startIdx;
+      if (targetEnd > finding.line) {
+        const foundEnd = hunk.lines.findIndex((dl) =>
+          isLeft ? dl.oldLineNumber === targetEnd : dl.newLineNumber === targetEnd
+        );
+        if (foundEnd > endIdx) endIdx = foundEnd;
+      }
+
+      const from = Math.max(0, startIdx - 5);
+      const to = Math.min(hunk.lines.length, endIdx + 6);
+      const rows = hunk.lines.slice(from, to).map((dl, relIdx) => {
+        const lineNum = isLeft ? dl.oldLineNumber : dl.newLineNumber;
+        const isTarget =
+          lineNum !== null && lineNum >= finding.line && lineNum <= targetEnd;
+        return {
+          key: `${from + relIdx}:${dl.oldLineNumber ?? 'n'}:${dl.newLineNumber ?? 'n'}`,
+          line: dl,
+          tokens: tokenizeLine(dl.content, lang),
+          isTarget
+        };
+      });
+      return { hunkHeader: hunk.header, rows };
+    }
+    return null;
+  }, [file, finding.line, finding.endLine, finding.side]);
+
+  return (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="mt-3 overflow-hidden rounded-xl bg-[var(--bg-code)]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-surface-2)]/75 px-3 py-1.5 text-[10.5px]">
+        <span className="min-w-0 flex-1 truncate font-mono text-[var(--text-secondary)]">
+          {finding.filePath}
+          {finding.line > 0 ? `:${finding.line}` : ''}
+        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() =>
+              onPeekFile(
+                finding.filePath,
+                Math.max(1, finding.line || 1),
+                finding.title,
+                `${finding.filePath}:${Math.max(1, finding.line || 1)}`
+              )
+            }
+            className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+          >
+            <Eye className="h-2.5 w-2.5" />
+            <span>Xem toàn file</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenInFullDiff}
+            className="inline-flex items-center gap-1 rounded-md bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-200"
+          >
+            <Rows3 className="h-2.5 w-2.5" />
+            <span>Mở trong Diff</span>
+          </button>
+        </div>
+      </div>
+
+      {snippet ? (
+        <div className="max-h-72 overflow-auto py-1 font-mono text-[11.5px] leading-[1.55]">
+          {snippet.rows.map(({ key, line: dl, tokens, isTarget }) => {
+            const rowBg =
+              dl.type === 'add' ? 'diff-line-add' : dl.type === 'del' ? 'diff-line-del' : '';
+            const gutterClass =
+              dl.type === 'add'
+                ? 'diff-gutter-add'
+                : dl.type === 'del'
+                  ? 'diff-gutter-del'
+                  : 'bg-[var(--bg-elevated)]/40 text-[var(--text-muted)]';
+            const sign = dl.type === 'add' ? '+' : dl.type === 'del' ? '-' : ' ';
+            return (
+              <div
+                key={key}
+                className={`flex items-stretch ${wrapLines ? 'w-full' : 'min-w-max'} ${rowBg} ${
+                  isTarget ? 'bg-violet-500/18 shadow-[inset_3px_0_0_0_rgba(139,92,246,0.8)]' : ''
+                }`}
+              >
+                <span
+                  className={`w-10 shrink-0 select-none px-2 text-right text-[10.5px] tabular-nums ${gutterClass}`}
+                >
+                  {dl.oldLineNumber ?? ''}
+                </span>
+                <span
+                  className={`w-10 shrink-0 select-none px-2 text-right text-[10.5px] tabular-nums ${gutterClass}`}
+                >
+                  {dl.newLineNumber ?? ''}
+                </span>
+                <span
+                  className={`w-5 shrink-0 select-none text-center font-semibold ${
+                    dl.type === 'add'
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : dl.type === 'del'
+                        ? 'text-rose-700 dark:text-rose-400'
+                        : 'text-transparent'
+                  }`}
+                >
+                  {sign}
+                </span>
+                <code
+                  className={`min-w-0 flex-1 pr-4 text-[var(--text-primary)] ${
+                    wrapLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                  }`}
+                >
+                  {tokens.map((tok, tIdx) =>
+                    tok.className ? (
+                      <span key={tIdx} className={tok.className}>
+                        {tok.text}
+                      </span>
+                    ) : (
+                      <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
+                    )
+                  )}
+                </code>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="px-3 py-3 text-[11px] text-[var(--text-muted)]">
+          Không tìm thấy diff hunk tương ứng cho dòng này — hãy bấm <strong>Xem toàn file</strong> để xem ngữ cảnh code đầy đủ.
+        </div>
+      )}
+    </div>
+  );
+});
+
+FindingDiffSnippet.displayName = 'FindingDiffSnippet';
+
+// ============================================================================
 // Inline Finding Card (Properly Memoized — Stable Callback Props Only!)
 // ============================================================================
 
@@ -3749,9 +4557,13 @@ interface InlineFindingCardProps {
   focused: boolean;
   compactPending?: boolean;
   isAnchored: boolean;
+  calloutPointer?: CalloutPointerAlign | null;
+  anchoredLineNumber?: number;
   manualExpanded: boolean;
   onToggleExpand: (findingId: string) => void;
   sameRulePendingCount: number;
+  sameRuleFindings: Finding[];
+  onJumpToFinding?: (finding: Finding) => void;
   batchBusy: boolean;
   onFocus: (findingId: string) => void;
   onUpdate: (
@@ -3778,6 +4590,10 @@ interface InlineFindingCardProps {
   onOpenAiBudget?: () => void;
   onOpenCrossExam?: () => void;
   onOpenPrHealer?: () => void;
+  showFileLocationBadge?: boolean;
+  codeExpanded?: boolean;
+  onToggleCardCode?: (findingId: string) => void;
+  inlineCodeSlot?: React.ReactNode;
 }
 
 const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
@@ -3786,9 +4602,13 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     focused,
     compactPending = false,
     isAnchored,
+    calloutPointer = null,
+    anchoredLineNumber,
     manualExpanded,
     onToggleExpand,
     sameRulePendingCount,
+    sameRuleFindings,
+    onJumpToFinding,
     batchBusy,
     onFocus,
     onUpdate,
@@ -3806,23 +4626,37 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     editorLabel,
     onOpenAiBudget,
     onOpenCrossExam,
-    onOpenPrHealer
+    onOpenPrHealer,
+    showFileLocationBadge = false,
+    codeExpanded = false,
+    onToggleCardCode,
+    inlineCodeSlot
   }) => {
     const [editing, setEditing] = useState(false);
     const [draftMsg, setDraftMsg] = useState(finding.editedMessage?.trim() || finding.message);
     const [reportingFp, setReportingFp] = useState(false);
     const [fpScope, setFpScope] = useState<SuppressionScope>('line');
     const [fpReason, setFpReason] = useState('');
+    const [showSameRuleList, setShowSameRuleList] = useState(false);
     const [moreOpen, setMoreOpen] = useState(false);
     const [moreMenuPos, setMoreMenuPos] = useState<{
       top?: number;
       bottom?: number;
       right: number;
     } | null>(null);
+    const [splitMenu, setSplitMenu] = useState<'accept' | 'dismiss' | null>(null);
+    const [splitMenuPos, setSplitMenuPos] = useState<{
+      top?: number;
+      bottom?: number;
+      left: number;
+    } | null>(null);
     const [busy, setBusy] = useState(false);
     const moreRef = useRef<HTMLDivElement | null>(null);
     const moreBtnRef = useRef<HTMLButtonElement | null>(null);
     const moreMenuRef = useRef<HTMLDivElement | null>(null);
+    const acceptGroupRef = useRef<HTMLDivElement | null>(null);
+    const dismissGroupRef = useRef<HTMLDivElement | null>(null);
+    const splitMenuRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
       setDraftMsg(finding.editedMessage?.trim() || finding.message);
@@ -3870,7 +4704,56 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
       };
     }, [moreOpen]);
 
-    const sourceMeta = SOURCE_META[finding.source] ?? SOURCE_META['ast-100'];
+    useEffect(() => {
+      if (!splitMenu) {
+        setSplitMenuPos(null);
+        return;
+      }
+      const updatePos = () => {
+        const anchor =
+          splitMenu === 'accept' ? acceptGroupRef.current : dismissGroupRef.current;
+        if (!anchor) return;
+        const rect = anchor.getBoundingClientRect();
+        const estimatedWidth = 264;
+        const left = Math.max(8, Math.min(rect.left, window.innerWidth - estimatedWidth - 8));
+        const spaceBelow = window.innerHeight - rect.bottom;
+        const openUpward = spaceBelow < 88 && rect.top > 96;
+        if (openUpward) {
+          setSplitMenuPos({ bottom: window.innerHeight - rect.top + 4, left });
+        } else {
+          setSplitMenuPos({ top: rect.bottom + 4, left });
+        }
+      };
+      updatePos();
+      const onDocClick = (e: MouseEvent) => {
+        const target = e.target as Node;
+        const inAccept = Boolean(acceptGroupRef.current?.contains(target));
+        const inDismiss = Boolean(dismissGroupRef.current?.contains(target));
+        const inMenu = Boolean(splitMenuRef.current?.contains(target));
+        if (!inAccept && !inDismiss && !inMenu) {
+          setSplitMenu(null);
+        }
+      };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          setSplitMenu(null);
+        }
+      };
+      const onScrollOrResize = () => setSplitMenu(null);
+      window.addEventListener('mousedown', onDocClick);
+      window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('scroll', onScrollOrResize, true);
+      window.addEventListener('resize', onScrollOrResize);
+      return () => {
+        window.removeEventListener('mousedown', onDocClick);
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('scroll', onScrollOrResize, true);
+        window.removeEventListener('resize', onScrollOrResize);
+      };
+    }, [splitMenu]);
+
+    const sourceMeta = getFindingSourceMeta(finding);
     const severityMeta = SEVERITY_META[finding.severity] ?? SEVERITY_META.medium;
     const isAstGrepRule =
       finding.ruleId.startsWith('ast-grep') ||
@@ -3898,19 +4781,44 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               onToggleExpand(finding.id);
             }
           }}
-          className={`diff-finding-card-compact flex h-[34px] cursor-pointer items-center justify-between gap-2 rounded-lg px-3 text-xs transition-colors ${
+          className={`diff-finding-card-compact group relative flex h-[34px] cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 text-xs transition-colors duration-150 ${
             focused
-              ? 'shadow-[0_6px_26px_-6px_rgba(139,92,246,0.34)] bg-violet-500/[0.06] dark:bg-[#1a1c2b]'
+              ? isAccepted
+                ? 'border-[#6dd0a3] bg-[#effbf5] dark:border-[#2b6b57] dark:bg-[#11241e]'
+                : 'border-[#bfc6f4] bg-white dark:border-[#3f4778] dark:bg-[#171b2a]'
               : isAccepted
-                ? 'bg-emerald-500/[0.08] hover:bg-emerald-500/[0.12]'
-                : 'bg-[var(--bg-surface)] opacity-75 hover:opacity-100'
+                ? 'border-[#b7e7d0] bg-[#f2fcf7] hover:border-[#85d7b1] hover:bg-[#effbf5] dark:border-[#1e483c] dark:bg-[#0f1f1a] dark:hover:border-[#275e4d] dark:hover:bg-[#122620]'
+                : 'border-[#e2e6f0] bg-[#fafbfe] opacity-90 hover:border-[#cfd6e6] hover:bg-white hover:opacity-100 dark:border-[#23283a] dark:bg-[#131620] dark:hover:border-[#323952] dark:hover:bg-[#171b28]'
           }`}
         >
+          {calloutPointer && (
+            <CalloutBeak
+              align={calloutPointer}
+              fillClass={
+                focused
+                  ? isAccepted
+                    ? 'text-[#effbf5] dark:text-[#11241e]'
+                    : 'text-white dark:text-[#171b2a]'
+                  : isAccepted
+                    ? 'text-[#f2fcf7] group-hover:text-[#effbf5] dark:text-[#0f1f1a] dark:group-hover:text-[#122620]'
+                    : 'text-[#fafbfe] group-hover:text-white dark:text-[#131620] dark:group-hover:text-[#171b28]'
+              }
+              strokeClass={
+                focused
+                  ? isAccepted
+                    ? 'text-[#6dd0a3] dark:text-[#2b6b57]'
+                    : 'text-[#bfc6f4] dark:text-[#3f4778]'
+                  : isAccepted
+                    ? 'text-[#b7e7d0] group-hover:text-[#85d7b1] dark:text-[#1e483c] dark:group-hover:text-[#275e4d]'
+                    : 'text-[#e2e6f0] group-hover:text-[#cfd6e6] dark:text-[#23283a] dark:group-hover:text-[#323952]'
+              }
+            />
+          )}
           <div className="flex min-w-0 items-center gap-2">
             {isAccepted ? (
               <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-300">
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                Đã chốt
+                Đã chấp nhận
               </span>
             ) : finding.decision === 'false-positive' ? (
               <span className="inline-flex shrink-0 items-center gap-1 font-medium text-rose-700 dark:text-rose-300">
@@ -4007,15 +4915,29 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               onFocus(finding.id);
             }
           }}
-          className="diff-finding-card-compact flex h-[34px] cursor-pointer items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-3 text-xs transition-colors hover:bg-[var(--bg-surface-2)]"
+          className="diff-finding-card-compact group relative flex h-[34px] cursor-pointer items-center justify-between gap-2 rounded-xl border border-[#e2e6f0] bg-[#fafbfe] px-3 text-xs transition-colors duration-150 hover:border-[#cfd6e6] hover:bg-white dark:border-[#23283a] dark:bg-[#131620] dark:hover:border-[#323952] dark:hover:bg-[#171b28]"
         >
+          {calloutPointer && (
+            <CalloutBeak
+              align={calloutPointer}
+              fillClass="text-[#fafbfe] group-hover:text-white dark:text-[#131620] dark:group-hover:text-[#171b28]"
+              strokeClass="text-[#e2e6f0] group-hover:text-[#cfd6e6] dark:text-[#23283a] dark:group-hover:text-[#323952]"
+            />
+          )}
           <div className="flex min-w-0 items-center gap-2">
             <span className={`h-2 w-2 shrink-0 rounded-full ${severityMeta.dotClass}`} />
             <span
+              data-ui-guide="finding-severity-badge"
               className={`shrink-0 rounded px-1.5 py-0 text-[9.5px] font-semibold ${severityMeta.badgeClass}`}
             >
               {severityMeta.label}
             </span>
+            {(finding.source === 'claude-cli' || finding.source === 'codex-cli') && (
+              <AiBadge
+                size="xs"
+                label={finding.source === 'claude-cli' ? 'AI · Claude' : 'AI · Codex'}
+              />
+            )}
             <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
               {finding.ruleId}
             </span>
@@ -4039,6 +4961,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
+              data-ui-guide="finding-accept-btn"
               disabled={busy || batchBusy}
               onClick={(e) => {
                 e.stopPropagation();
@@ -4052,6 +4975,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             </button>
             <button
               type="button"
+              data-ui-guide="finding-dismiss-btn"
               disabled={busy || batchBusy}
               onClick={(e) => {
                 e.stopPropagation();
@@ -4090,29 +5014,77 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     const cleanedSuggestion = rawSuggestion ? stripCodeFences(rawSuggestion) : '';
     const canApplyLocalFix = hasApplicableLocalFix(finding);
     const hideCategoryPill =
-      (finding.category === 'ast' && finding.source === 'ast-100') || finding.source === 'human';
+      (finding.category === 'ast' && finding.source === 'ast-100' && !sourceMeta.isCustomRule) ||
+      (finding.category === 'structure' && sourceMeta.customRuleKind === 'structure') ||
+      finding.source === 'human';
 
     return (
       <article
         id={`finding-card-${finding.id}`}
         data-finding-id={finding.id}
-        onClick={() => onFocus(finding.id)}
-        className={`prism-card diff-finding-card relative rounded-xl p-3.5 transition-colors ${
+        onClick={() => {
+          onFocus(finding.id);
+          if (onToggleCardCode && !editing && !reportingFp) {
+            onToggleCardCode(finding.id);
+          }
+        }}
+        className={`diff-finding-card group relative rounded-xl border p-3.5 transition-colors duration-150 ${
+          onToggleCardCode ? 'cursor-pointer' : ''
+        } ${
           focused
-            ? 'shadow-[0_6px_26px_-6px_rgba(139,92,246,0.34)] bg-violet-500/[0.06] dark:bg-[#1a1c2b]'
+            ? isAccepted
+              ? 'border-[#6dd0a3] bg-[#effbf5] dark:border-[#2b6b57] dark:bg-[#11241e]'
+              : 'border-[#bfc6f4] bg-white dark:border-[#3f4778] dark:bg-[#171b2a]'
             : isAccepted
-              ? 'bg-emerald-500/[0.06]'
-              : ''
+              ? 'border-[#b7e7d0] bg-[#f2fcf7] hover:border-[#85d7b1] hover:bg-[#effbf5] dark:border-[#1e483c] dark:bg-[#0f1f1a] dark:hover:border-[#275e4d] dark:hover:bg-[#122620]'
+              : 'border-[#e2e6f0] bg-[#fafbfe] hover:border-[#cfd6e6] hover:bg-white dark:border-[#23283a] dark:bg-[#131620] dark:hover:border-[#323952] dark:hover:bg-[#171b28]'
         } ${isDismissed ? 'opacity-75' : ''}`}
       >
+        {calloutPointer && (
+          <CalloutBeak
+            align={calloutPointer}
+            fillClass={
+              focused
+                ? isAccepted
+                  ? 'text-[#effbf5] dark:text-[#11241e]'
+                  : 'text-white dark:text-[#171b2a]'
+                : isAccepted
+                  ? 'text-[#f2fcf7] group-hover:text-[#effbf5] dark:text-[#0f1f1a] dark:group-hover:text-[#122620]'
+                  : 'text-[#fafbfe] group-hover:text-white dark:text-[#131620] dark:group-hover:text-[#171b28]'
+            }
+            strokeClass={
+              focused
+                ? isAccepted
+                  ? 'text-[#6dd0a3] dark:text-[#2b6b57]'
+                  : 'text-[#bfc6f4] dark:text-[#3f4778]'
+                : isAccepted
+                  ? 'text-[#b7e7d0] group-hover:text-[#85d7b1] dark:text-[#1e483c] dark:group-hover:text-[#275e4d]'
+                  : 'text-[#e2e6f0] group-hover:text-[#cfd6e6] dark:text-[#23283a] dark:group-hover:text-[#323952]'
+            }
+          />
+        )}
         {/* Top Meta Row */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
+            {/* Upward Line Anchor Indicator (clearly connects callout bubble to offending code line above) */}
+            {isAnchored && (anchoredLineNumber || finding.line) > 0 && (
+              <span
+                title={`Lỗi gắn trực tiếp vào dòng ${anchoredLineNumber || finding.line} ngay phía trên`}
+                className="inline-flex items-center gap-0.5 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-secondary)] tabular-nums"
+              >
+                ↑ Dòng {anchoredLineNumber || finding.line}
+              </span>
+            )}
             {/* Source Badge */}
             <span
+              data-ui-guide="finding-source-badge"
               className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold ${sourceMeta.badgeClass}`}
             >
-              {finding.source === 'ast-100' && <ShieldCheck className="h-3 w-3" />}
+              {!sourceMeta.isCustomRule && finding.source === 'ast-100' && (
+                <ShieldCheck className="h-3 w-3" />
+              )}
+              {sourceMeta.customRuleKind === 'ast-regex' && <Code2 className="h-3 w-3" />}
+              {sourceMeta.customRuleKind === 'structure' && <FolderGit2 className="h-3 w-3" />}
               {finding.source === 'repo-dna' && <Dna className="h-3 w-3" />}
               {(finding.source === 'claude-cli' || finding.source === 'codex-cli') && (
                 <Sparkles className="h-3 w-3" />
@@ -4123,6 +5095,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
 
             {/* Severity Badge */}
             <span
+              data-ui-guide="finding-severity-badge"
               className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${severityMeta.badgeClass}`}
             >
               <span className={`h-1.5 w-1.5 rounded-full ${severityMeta.dotClass}`} />
@@ -4140,6 +5113,17 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             {finding.source !== 'human' && (
               <span className="font-mono text-[10px] text-[var(--text-muted)]">
                 {finding.ruleId}
+              </span>
+            )}
+
+            {/* File location badge when viewing multi-file cards feed */}
+            {showFileLocationBadge && (
+              <span
+                title={finding.filePath}
+                className="rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--text-secondary)]"
+              >
+                {fileBasename(finding.filePath)}
+                {finding.line > 0 ? `:${finding.line}` : ''}
               </span>
             )}
 
@@ -4198,6 +5182,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               );
               return (
                 <span
+                  data-ui-guide="studio-cross-exam-verdict"
                   title={`${finding.crossExam.judgeVerdict}\nKhả năng là lỗi thật sau phản biện: ${realBugPct}%`}
                   className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
                     finding.crossExam.status === 'verified-consensus'
@@ -4228,13 +5213,38 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
           </div>
 
           <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
+            {onToggleCardCode && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onFocus(finding.id);
+                  onToggleCardCode(finding.id);
+                }}
+                title={codeExpanded ? 'Ẩn đoạn code diff' : 'Bấm để xem đoạn code diff quanh dòng lỗi'}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-sans text-[10.5px] font-semibold transition-colors ${
+                  codeExpanded
+                    ? 'bg-violet-500/20 text-violet-700 dark:text-violet-200'
+                    : 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/22 dark:text-violet-300'
+                }`}
+              >
+                <Code2 className="h-3 w-3" />
+                <span>{codeExpanded ? 'Ẩn code' : 'Xem code'}</span>
+                {codeExpanded ? (
+                  <ChevronDown className="h-2.5 w-2.5" />
+                ) : (
+                  <ChevronRight className="h-2.5 w-2.5" />
+                )}
+              </button>
+            )}
             {/* Show line number ONLY on unanchored file-level cards */}
-            {!isAnchored && finding.line > 0 && (
+            {!isAnchored && !onToggleCardCode && finding.line > 0 && (
               <span className="font-mono tabular-nums">Dòng {finding.line}</span>
             )}
             {onOpenInEditor && (
               <button
                 type="button"
+                data-ui-guide="diff-open-editor"
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenInEditor(finding.filePath, Math.max(1, finding.line || 1));
@@ -4249,7 +5259,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             {isAccepted && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
                 <CheckCircle2 className="h-3 w-3" />
-                Đã chốt
+                Đã chấp nhận
               </span>
             )}
             {finding.decision === 'dismissed' && (
@@ -4416,14 +5426,14 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                     dup.existingAsset.filePath,
                     dup.existingAsset.line,
                     dup.existingAsset.name,
-                    'Tài sản sẵn có trong Repo DNA'
+                    'Code có sẵn trong Repo DNA'
                   );
                 }}
                 className="group rounded-lg bg-emerald-500/[0.08] px-2.5 py-1.5 text-left transition-colors hover:bg-emerald-500/[0.14]"
-                title="Bấm để xem nhanh code tài sản có sẵn"
+                title="Bấm để xem nhanh code dùng chung có sẵn"
               >
                 <div className="flex items-center justify-between gap-1 text-[10px] text-[var(--text-muted)]">
-                  <span>Tài sản chung có sẵn:</span>
+                  <span>Code dùng chung có sẵn:</span>
                   <span className="inline-flex items-center gap-0.5 font-medium text-emerald-700 opacity-80 group-hover:opacity-100 dark:text-emerald-300">
                     <Eye className="h-2.5 w-2.5" />
                     Xem code
@@ -4466,7 +5476,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             cleanedSuggestion.includes('`') &&
             !/^(import|export|const|let|var|return|this\.|@|<)/.test(cleanedSuggestion);
           return (
-            <div className="mt-3 overflow-hidden rounded-lg bg-[var(--bg-code)]">
+            <div className="mt-3 overflow-hidden rounded-lg bg-[#f6f8fc] ring-1 ring-slate-900/[0.05] dark:bg-[var(--bg-code)] dark:ring-white/[0.05]">
               <div className="flex items-center justify-between px-2.5 py-1.5 text-[10px] text-[var(--text-muted)]">
                 <div className="flex items-center gap-1.5">
                   <span className="font-medium text-emerald-700 dark:text-emerald-300">
@@ -4618,64 +5628,228 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
           </div>
         )}
 
-        {/* Decluttered Action Bar: 3 Primary Buttons + `⋯` Secondary Dropdown */}
+        {/* On-Demand Inline Code Snippet (Cards-Only mode) */}
+        {inlineCodeSlot}
+
+        {/* Decluttered Action Bar: Split Button Groups (Accept / Dismiss) + Contextual Actions + `⋯` */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <motion.button
-              type="button"
-              disabled={busy}
-              whileTap={{ scale: 0.96 }}
-              onClick={(e) => {
-                e.stopPropagation();
-                void runPatch({ decision: isAccepted ? 'pending' : 'accepted' });
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                isAccepted
-                  ? 'bg-emerald-500/22 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
-              }`}
-            >
-              <motion.span
-                key={isAccepted ? 'accepted' : 'pending'}
-                initial={isAccepted ? { scale: 1.35 } : false}
-                animate={{ scale: 1 }}
-                transition={SPRING_BADGE}
-                className="inline-flex"
-              >
-                <Check className="h-3.5 w-3.5" />
-              </motion.span>
-              <span>{isAccepted ? 'Đã chấp nhận' : 'Chấp nhận'}</span>
-              {focused && (
-                <kbd className="rounded bg-black/10 px-1 font-mono text-[9px] opacity-80 dark:bg-white/10">
-                  a
-                </kbd>
-              )}
-            </motion.button>
+            {(() => {
+              const showSameRuleSplit =
+                finding.decision === 'pending' && sameRulePendingCount >= 2;
+              return (
+                <>
+                  {/* Split Button: Chấp nhận (+ caret batch same-rule) */}
+                  <div
+                    ref={acceptGroupRef}
+                    data-ui-guide="finding-accept-btn"
+                    className={`inline-flex items-stretch overflow-hidden rounded-lg transition-colors ${
+                      isAccepted
+                        ? 'bg-emerald-500/20 text-emerald-800 ring-1 ring-inset ring-emerald-600/22 dark:text-emerald-300 dark:ring-emerald-400/28'
+                        : 'bg-emerald-500/12 text-emerald-800 ring-1 ring-inset ring-emerald-600/18 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/22'
+                    }`}
+                  >
+                    <motion.button
+                      type="button"
+                      disabled={busy}
+                      whileTap={{ scale: 0.97 }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSplitMenu(null);
+                        void runPatch({ decision: isAccepted ? 'pending' : 'accepted' });
+                      }}
+                      className={`inline-flex items-center gap-1.5 py-1 pl-2.5 ${
+                        showSameRuleSplit ? 'pr-2' : 'pr-2.5'
+                      } text-[11px] font-semibold transition-colors hover:bg-emerald-500/15 active:bg-emerald-500/22 disabled:opacity-50 dark:hover:bg-emerald-400/15`}
+                    >
+                      <motion.span
+                        key={isAccepted ? 'accepted' : 'pending'}
+                        initial={isAccepted ? { scale: 1.35 } : false}
+                        animate={{ scale: 1 }}
+                        transition={SPRING_BADGE}
+                        className="inline-flex"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </motion.span>
+                      <span>{isAccepted ? 'Đã chấp nhận' : 'Chấp nhận'}</span>
+                      {focused && (
+                        <kbd className="rounded bg-black/10 px-1 font-mono text-[9px] opacity-80 dark:bg-white/10">
+                          a
+                        </kbd>
+                      )}
+                    </motion.button>
+                    {showSameRuleSplit && (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className="w-px self-stretch bg-emerald-600/20 dark:bg-emerald-400/25"
+                        />
+                        <button
+                          type="button"
+                          data-ui-guide="finding-same-rule-accept"
+                          disabled={batchBusy || busy}
+                          aria-label={`Tùy chọn chấp nhận ${sameRulePendingCount} chỗ cùng rule`}
+                          aria-haspopup="menu"
+                          aria-expanded={splitMenu === 'accept'}
+                          title={`Chấp nhận cả ${sameRulePendingCount} chỗ cùng rule (${finding.ruleId})`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setMoreOpen(false);
+                            setSplitMenu((prev) => (prev === 'accept' ? null : 'accept'));
+                          }}
+                          className={`inline-flex items-center justify-center px-1.5 transition-colors hover:bg-emerald-500/18 active:bg-emerald-500/25 disabled:opacity-50 dark:hover:bg-emerald-400/18 ${
+                            splitMenu === 'accept'
+                              ? 'bg-emerald-500/20 dark:bg-emerald-400/22'
+                              : ''
+                          }`}
+                        >
+                          <ChevronDown
+                            className={`h-3 w-3 opacity-80 transition-transform duration-150 ${
+                              splitMenu === 'accept' ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+                      </>
+                    )}
+                  </div>
 
-            <motion.button
-              type="button"
-              disabled={busy}
-              whileTap={{ scale: 0.96 }}
-              onClick={(e) => {
-                e.stopPropagation();
-                void runPatch({
-                  decision: finding.decision === 'dismissed' ? 'pending' : 'dismissed'
-                });
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                finding.decision === 'dismissed'
-                  ? 'bg-slate-500/22 text-slate-700 dark:text-slate-300'
-                  : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:brightness-105'
-              }`}
-            >
-              <XCircle className="h-3.5 w-3.5" />
-              <span>Bỏ qua</span>
-              {focused && (
-                <kbd className="rounded bg-black/10 px-1 font-mono text-[9px] opacity-80 dark:bg-white/10">
-                  d
-                </kbd>
-              )}
-            </motion.button>
+                  {/* Split Button: Bỏ qua (+ caret batch same-rule) */}
+                  <div
+                    ref={dismissGroupRef}
+                    data-ui-guide="finding-dismiss-btn"
+                    className={`inline-flex items-stretch overflow-hidden rounded-lg transition-colors ${
+                      finding.decision === 'dismissed'
+                        ? 'bg-slate-500/20 text-slate-700 ring-1 ring-inset ring-slate-500/20 dark:text-slate-300 dark:ring-white/12'
+                        : 'bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-900/[0.08] dark:bg-[var(--bg-surface-2)] dark:text-[var(--text-secondary)] dark:ring-white/[0.08]'
+                    }`}
+                  >
+                    <motion.button
+                      type="button"
+                      disabled={busy}
+                      whileTap={{ scale: 0.97 }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSplitMenu(null);
+                        void runPatch({
+                          decision: finding.decision === 'dismissed' ? 'pending' : 'dismissed'
+                        });
+                      }}
+                      className={`inline-flex items-center gap-1.5 py-1 pl-2.5 ${
+                        showSameRuleSplit ? 'pr-2' : 'pr-2.5'
+                      } text-[11px] font-medium transition-colors hover:bg-slate-200/80 hover:text-slate-900 active:bg-slate-200 disabled:opacity-50 dark:hover:bg-white/[0.07] dark:hover:text-[var(--text-primary)]`}
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      <span>Bỏ qua</span>
+                      {focused && (
+                        <kbd className="rounded bg-black/10 px-1 font-mono text-[9px] opacity-80 dark:bg-white/10">
+                          d
+                        </kbd>
+                      )}
+                    </motion.button>
+                    {showSameRuleSplit && (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className="w-px self-stretch bg-slate-900/10 dark:bg-white/10"
+                        />
+                        <button
+                          type="button"
+                          data-ui-guide="finding-same-rule-dismiss"
+                          disabled={batchBusy || busy}
+                          aria-label={`Tùy chọn bỏ qua ${sameRulePendingCount} chỗ cùng rule`}
+                          aria-haspopup="menu"
+                          aria-expanded={splitMenu === 'dismiss'}
+                          title={`Bỏ qua cả ${sameRulePendingCount} chỗ cùng rule (${finding.ruleId})`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setMoreOpen(false);
+                            setSplitMenu((prev) => (prev === 'dismiss' ? null : 'dismiss'));
+                          }}
+                          className={`inline-flex items-center justify-center px-1.5 transition-colors hover:bg-slate-200/80 hover:text-slate-900 active:bg-slate-200 disabled:opacity-50 dark:hover:bg-white/[0.07] dark:hover:text-[var(--text-primary)] ${
+                            splitMenu === 'dismiss'
+                              ? 'bg-slate-200/90 text-slate-900 dark:bg-white/[0.1] dark:text-[var(--text-primary)]'
+                              : ''
+                          }`}
+                        >
+                          <ChevronDown
+                            className={`h-3 w-3 opacity-75 transition-transform duration-150 ${
+                              splitMenu === 'dismiss' ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Portaled Dropdown for Split Buttons */}
+                  {showSameRuleSplit &&
+                    splitMenu &&
+                    splitMenuPos &&
+                    typeof document !== 'undefined' &&
+                    createPortal(
+                      <div
+                        ref={splitMenuRef}
+                        data-prism-popover="true"
+                        role="menu"
+                        style={{
+                          position: 'fixed',
+                          left: `${splitMenuPos.left}px`,
+                          ...(splitMenuPos.top !== undefined
+                            ? { top: `${splitMenuPos.top}px` }
+                            : { bottom: `${splitMenuPos.bottom}px` })
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        className="prism-modal animate-fade-slide-up z-[85] min-w-[232px] max-w-[310px] rounded-xl border border-slate-200/90 p-1 dark:border-white/10"
+                      >
+                        {splitMenu === 'accept' ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={batchBusy}
+                            onClick={() => {
+                              setSplitMenu(null);
+                              onBatchUpdateRule(finding.ruleId, 'accepted');
+                            }}
+                            className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-emerald-500/12 disabled:opacity-50 dark:hover:bg-emerald-500/16"
+                          >
+                            <CheckCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[11.5px] font-semibold text-emerald-800 dark:text-emerald-300">
+                                Chấp nhận cả {sameRulePendingCount} chỗ cùng rule
+                              </div>
+                              <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                {finding.ruleId}
+                              </div>
+                            </div>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={batchBusy}
+                            onClick={() => {
+                              setSplitMenu(null);
+                              onBatchUpdateRule(finding.ruleId, 'dismissed');
+                            }}
+                            className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-rose-500/10 disabled:opacity-50 dark:hover:bg-rose-500/14"
+                          >
+                            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                                Bỏ qua cả {sameRulePendingCount} chỗ cùng rule
+                              </div>
+                              <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                {finding.ruleId}
+                              </div>
+                            </div>
+                          </button>
+                        )}
+                      </div>,
+                      document.body
+                    )}
+                </>
+              );
+            })()}
 
             {/* 1-Click Apply Local Fix + Inline Undo */}
             {appliedPatch ? (
@@ -4709,6 +5883,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             ) : canApplyLocalFix && onApplyLocalFix ? (
               <button
                 type="button"
+                data-ui-guide="finding-apply-fix-btn"
                 disabled={isApplyingFix || busy}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -4726,35 +5901,29 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               </button>
             ) : null}
 
-            {finding.decision === 'pending' && sameRulePendingCount >= 2 && (
-              <>
-                <button
-                  type="button"
-                  disabled={batchBusy}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onBatchUpdateRule(finding.ruleId, 'accepted');
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300"
-                  title={`Chốt toàn bộ ${sameRulePendingCount} lỗi đang chờ của rule ${finding.ruleId}`}
-                >
-                  <CheckCheck className="h-3.5 w-3.5" />
-                  <span>Chốt cả {sameRulePendingCount} cùng rule</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={batchBusy}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onBatchUpdateRule(finding.ruleId, 'dismissed');
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-rose-500/12 hover:text-rose-700 disabled:opacity-50 dark:hover:text-rose-300"
-                  title={`Bỏ qua toàn bộ ${sameRulePendingCount} lỗi đang chờ của rule ${finding.ruleId} (có thể Hoàn tác)`}
-                >
-                  <XCircle className="h-3.5 w-3.5" />
-                  <span>Bỏ qua cả {sameRulePendingCount} cùng rule</span>
-                </button>
-              </>
+            {sameRuleFindings.length >= 2 && (
+              <button
+                type="button"
+                data-ui-guide="finding-same-rule-list"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowSameRuleList((v) => !v);
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                  showSameRuleList
+                    ? 'bg-violet-500/20 text-violet-700 dark:text-violet-200'
+                    : 'bg-violet-500/10 text-violet-700 hover:bg-violet-500/18 dark:text-violet-300'
+                }`}
+                title={`Xem toàn bộ ${sameRuleFindings.length} vị trí tương tự (rule ${finding.ruleId}) trong PR`}
+              >
+                <Layers className="h-3 w-3" />
+                <span>Xem {sameRuleFindings.length} chỗ tương tự</span>
+                {showSameRuleList ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+              </button>
             )}
 
             {/* Contextual AI Studio Discovery for Critical Findings */}
@@ -4763,6 +5932,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                 {onOpenCrossExam && (
                   <button
                     type="button"
+                    data-ui-guide="finding-cross-exam-btn"
                     onClick={(e) => {
                       e.stopPropagation();
                       onOpenCrossExam();
@@ -4771,12 +5941,14 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                     className="inline-flex items-center gap-1 rounded-lg bg-violet-500/12 px-2 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
                   >
                     <Scale className="h-3 w-3" />
-                    <span>Thẩm phán AI</span>
+                    <span>Thẩm phán</span>
+                    <AiBadge size="xs" hideIcon />
                   </button>
                 )}
                 {onOpenPrHealer && (
                   <button
                     type="button"
+                    data-ui-guide="finding-healer-btn"
                     onClick={(e) => {
                       e.stopPropagation();
                       onOpenPrHealer();
@@ -4786,6 +5958,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   >
                     <Wand2 className="h-3 w-3" />
                     <span>Tự chữa PR</span>
+                    <AiBadge size="xs" hideIcon />
                   </button>
                 )}
               </>
@@ -4797,11 +5970,13 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             <button
               ref={moreBtnRef}
               type="button"
+              data-ui-guide="finding-more-menu"
               aria-label="Thao tác khác"
               aria-expanded={moreOpen}
               aria-haspopup="menu"
               onClick={(e) => {
                 e.stopPropagation();
+                setSplitMenu(null);
                 setMoreOpen((v) => !v);
               }}
               title="Thao tác khác (Sửa, Báo sai, Tạo Rule...)"
@@ -4856,6 +6031,40 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                     </button>
                   )}
 
+                  {finding.source !== 'human' &&
+                    (() => {
+                      const normalizedPath = finding.filePath
+                        .replace(/\\/g, '/')
+                        .replace(/^\.\//, '')
+                        .replace(/^\/+/, '');
+                      const lastSlash = normalizedPath.lastIndexOf('/');
+                      const ruleId = finding.ruleId?.trim() ?? '';
+                      const isBroadAiRule = ruleId === 'ai-logic' || ruleId === 'security';
+                      if (lastSlash <= 0 || !ruleId || isBroadAiRule) return null;
+                      const folderPath = normalizedPath.slice(0, lastSlash);
+                      const shortFolder = folderPath.split('/').slice(-2).join('/');
+                      return (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={busy}
+                          title={`Tắt rule "${ruleId}" cho toàn bộ thư mục ${folderPath}/ (áp dụng từ lần quét sau)`}
+                          onClick={async () => {
+                            setMoreOpen(false);
+                            await runPatch({
+                              decision: 'false-positive',
+                              suppressionScope: 'folder',
+                              falsePositiveReason: `Tắt rule ${ruleId} cho thư mục ${folderPath}/`
+                            });
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-amber-800 transition-colors hover:bg-amber-500/12 disabled:opacity-45 dark:text-amber-300"
+                        >
+                          <Ban className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">Tắt rule cho {shortFolder}/</span>
+                        </button>
+                      );
+                    })()}
+
                   <button
                     type="button"
                     role="menuitem"
@@ -4894,6 +6103,122 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               )}
           </div>
         </div>
+
+        {/* Same-Rule Occurrences Collapsible List */}
+        {showSameRuleList && sameRuleFindings.length >= 2 && (
+          <div
+            className="mt-2.5 rounded-xl bg-[var(--bg-surface-2)]/70 p-2.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-1.5 flex items-center justify-between gap-2 text-[10.5px]">
+              <span className="font-semibold text-[var(--text-primary)]">
+                Các vị trí tương tự ({sameRuleFindings.length} chỗ)
+              </span>
+              <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                {finding.ruleId}
+              </span>
+            </div>
+            <div className="flex max-h-48 flex-col gap-1 overflow-y-auto pr-0.5">
+              {sameRuleFindings.map((item, idx) => {
+                const isCurrent = item.id === finding.id;
+                const decisionBadge =
+                  item.decision === 'accepted'
+                    ? {
+                        label: '✓ Đã chấp nhận',
+                        cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      }
+                    : item.decision === 'dismissed'
+                      ? {
+                          label: 'Đã bỏ qua',
+                          cls: 'bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                        }
+                      : item.decision === 'false-positive'
+                        ? {
+                            label: 'Báo sai',
+                            cls: 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
+                          }
+                        : {
+                            label: 'Chờ duyệt',
+                            cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          };
+
+                return (
+                  <div
+                    key={item.id}
+                    className={`flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[11px] transition-colors ${
+                      isCurrent
+                        ? 'bg-violet-500/14 text-[var(--text-primary)]'
+                        : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      disabled={isCurrent}
+                      onClick={() => {
+                        if (!isCurrent && onJumpToFinding) {
+                          onJumpToFinding(item);
+                        }
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
+                      title={
+                        isCurrent
+                          ? 'Vị trí bạn đang xem'
+                          : `Nhảy tới ${item.filePath}:${item.line}`
+                      }
+                    >
+                      <span className="w-4 shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                        {idx + 1}.
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                        {fileBasename(item.filePath)}:{item.line}
+                      </span>
+                      {item.filePath !== finding.filePath && (
+                        <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                          {item.filePath}
+                        </span>
+                      )}
+                      {item.filePath === finding.filePath && (
+                        <span className="min-w-0 flex-1 truncate text-[10.5px] text-[var(--text-muted)]">
+                          {item.title}
+                        </span>
+                      )}
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span
+                        className={`inline-flex h-5 w-[72px] items-center justify-center rounded-md text-[10px] font-semibold ${decisionBadge.cls}`}
+                      >
+                        {decisionBadge.label}
+                      </span>
+                      {isCurrent ? (
+                        <span className="inline-flex h-5 w-[82px] items-center justify-center rounded-md bg-violet-500/20 text-[10px] font-semibold text-violet-700 dark:text-violet-200">
+                          Đang xem
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onPeekFile(
+                              item.filePath,
+                              item.line,
+                              item.title,
+                              `${item.filePath}:${item.line}`
+                            )
+                          }
+                          title="Xem nhanh đoạn code tại vị trí này (không đổi vị trí cuộn hiện tại)"
+                          className="inline-flex h-5 w-[82px] items-center justify-center gap-1 rounded-md bg-[var(--bg-surface-2)] text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-violet-500/15 hover:text-violet-700 dark:hover:text-violet-300"
+                        >
+                          <Eye className="h-2.5 w-2.5 shrink-0" />
+                          <span>Xem nhanh</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </article>
     );
   }

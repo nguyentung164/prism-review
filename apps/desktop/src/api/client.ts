@@ -57,6 +57,9 @@ import {
   type GitHubPendingReviewStatus,
   type GitHubPublishRequest,
   type GitHubPublishResult,
+  type CompleteReviewRequest,
+  type CompleteReviewResult,
+  type ReviewCompletionTarget,
   type ImportRepoRulesRequest,
   type ImportRepoRulesResponse,
   type InboxResponse,
@@ -186,6 +189,19 @@ async function assertTauriEngineTrusted(): Promise<void> {
 
 let cachedEngineAuthToken: string | null | undefined = undefined;
 let engineAuthTokenPromise: Promise<string | null> | null = null;
+
+export async function ensureTauriEngineRunning(): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('resume_engine_after_update_cancel');
+    cachedEngineStatus = null;
+    cachedEngineAuthToken = undefined;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function getEngineAuthToken(): Promise<string | null> {
   if (cachedEngineAuthToken !== undefined) return cachedEngineAuthToken;
@@ -685,6 +701,19 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify({ ...payload, runId })
       }
+    );
+  },
+
+  getReviewCompletionTarget(runId: string): Promise<ReviewCompletionTarget> {
+    return request<ReviewCompletionTarget>(
+      `${API_ROUTES.REVIEW_COMPLETION}/${encodeURIComponent(runId)}/review-completion`
+    );
+  },
+
+  completeReview(runId: string, payload: CompleteReviewRequest): Promise<CompleteReviewResult> {
+    return request<CompleteReviewResult>(
+      `${API_ROUTES.REVIEW_COMPLETION}/${encodeURIComponent(runId)}/review-completion`,
+      { method: 'POST', body: JSON.stringify(payload) }
     );
   },
 

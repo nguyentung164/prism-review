@@ -1126,6 +1126,7 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
           rawLines ? rawLines[ln - 1] : hunkLineMap.get(ln);
 
         if (rule.engine === 'structure') {
+          if (!compiledRegex && file.status !== 'added' && file.status !== 'renamed') continue;
           const hitsDisallowed =
             Boolean(rule.disallowedPaths?.length) &&
             matchesAnyPathPattern(normPath, rule.disallowedPaths);

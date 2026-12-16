@@ -68,6 +68,8 @@ export const API_ROUTES = {
   REPO_FILE_SLICE: '/api/repo/file-slice',
   /** POST /api/runs/:runId/publish-github GitHubPublishRequest -> GitHubPublishResult */
   PUBLISH_GITHUB: '/api/runs',
+  /** GET /api/runs/:runId/review-completion checks GitHub; POST records a review decision. */
+  REVIEW_COMPLETION: '/api/runs',
   /** GET /api/runs/:runId/github-pending-review -> GitHubPendingReviewStatus; DELETE /api/runs/:runId/github-pending-review/:reviewId -> GitHubDeletePendingReviewResult */
   GITHUB_PENDING_REVIEW: '/api/runs',
   /** POST /api/runs/:runId/fix-prompt FixPromptOptions -> FixPromptResult */

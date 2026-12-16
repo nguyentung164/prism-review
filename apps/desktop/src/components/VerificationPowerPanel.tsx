@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Ellipsis,
   FileCode2,
   FileText,
   Gauge,
@@ -22,6 +23,7 @@ import {
   RotateCcw,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wand2,
@@ -43,11 +45,17 @@ import type {
   VerificationHealLoopResult
 } from '@prism/shared';
 import { apiClient } from '../api/client';
+import { AiBadge } from './AiBadge';
 
 export interface VerificationPowerPanelProps {
   run: ReviewRun;
+  isLiveTarget: boolean;
   liveBaseUrl: string;
   onSelectBaseUrl: (url: string) => void;
+  failedVerification?: PrRuntimeVerificationRun;
+  runningE2e?: boolean;
+  enableSelfHealing?: boolean;
+  onToggleSelfHealing?: () => void;
   selectedAuthProfileId: string | null;
   onSelectAuthProfileId: (profileId: string | null) => void;
   prdMarkdown: string;
@@ -56,9 +64,9 @@ export interface VerificationPowerPanelProps {
   onToggleIncludeBackendApi: (val: boolean) => void;
   apiBaseUrl: string;
   onChangeApiBaseUrl: (url: string) => void;
-  onRunSandboxFallback?: () => void;
   onPlanGenerated?: (plan: PrTestPlan) => void;
   onVerificationUpdated?: (verification: PrRuntimeVerificationRun) => void;
+  onRunSandboxFallback?: () => void;
   onNotify?: (toast: {
     kind: 'success' | 'error' | 'info';
     title: string;
@@ -67,6 +75,7 @@ export interface VerificationPowerPanelProps {
 }
 
 type OpenDrawer = 'auth' | 'prd' | null;
+type OpenPanel = 'options' | 'tools' | null;
 
 const FRAMEWORK_LABELS: Record<NonNullable<DetectedDevServer['framework']>, string> = {
   angular: 'Angular',
@@ -90,7 +99,30 @@ const API_BUCKET_DEFINITIONS: Array<{
 ];
 
 function normalizeUrlForCompare(raw: string): string {
-  return raw.trim().replace(/\/+$/, '').toLowerCase();
+  const trimmed = raw.trim().replace(/\/+$/, '').toLowerCase();
+  if (!trimmed) return '';
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
+  try {
+    const u = new URL(withScheme);
+    const host = u.hostname === '127.0.0.1' ? 'localhost' : u.hostname;
+    const port = u.port ? `:${u.port}` : '';
+    const pathname = u.pathname.replace(/\/+$/, '');
+    return `${u.protocol}//${host}${port}${pathname}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+function formatCompactServerLabel(srv: DetectedDevServer): string {
+  const fwLabel = FRAMEWORK_LABELS[srv.framework ?? 'generic'] ?? 'Local';
+  try {
+    const u = new URL(srv.url);
+    const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost';
+    const hostPart = isLoopback ? `:${u.port || srv.port}` : `${u.hostname}:${u.port || srv.port}`;
+    return `${hostPart} · ${fwLabel}`;
+  } catch {
+    return `:${srv.port} · ${fwLabel}`;
+  }
 }
 
 function formatPct(value: number): string {
@@ -128,8 +160,13 @@ function formatBytes(bytes: number): string {
 
 export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
   run,
+  isLiveTarget,
   liveBaseUrl,
   onSelectBaseUrl,
+  failedVerification,
+  runningE2e = false,
+  enableSelfHealing = true,
+  onToggleSelfHealing,
   selectedAuthProfileId,
   onSelectAuthProfileId,
   prdMarkdown,
@@ -138,12 +175,13 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
   onToggleIncludeBackendApi,
   apiBaseUrl,
   onChangeApiBaseUrl,
-  onRunSandboxFallback,
   onPlanGenerated,
   onVerificationUpdated,
+  onRunSandboxFallback,
   onNotify
 }) => {
-  const [deckCollapsed, setDeckCollapsed] = useState(true);
+  const panelId = useId();
+  const [openPanel, setOpenPanel] = useState<OpenPanel>(null);
   const [openDrawer, setOpenDrawer] = useState<OpenDrawer>(null);
 
   // 1. Auto-Detect Local Dev Servers
@@ -375,7 +413,6 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
 
   // Handlers
   const handleToggleDrawer = (drawer: Exclude<OpenDrawer, null>) => {
-    setDeckCollapsed(false);
     setOpenDrawer((cur) => (cur === drawer ? null : drawer));
   };
 
@@ -541,14 +578,14 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
     }
   };
 
-  const handleRunHealLoop = async () => {
-    if (runningHealLoop) return;
+  const handleRunHealLoop = async (baseUrl = liveBaseUrl) => {
+    if (runningHealLoop || runningE2e) return;
     setRunningHealLoop(true);
     setInlineError(null);
     setAppliedHealInfo(null);
     try {
       const result = await apiClient.runVerificationHealLoop(run.id, {
-        baseUrl: liveBaseUrl.trim() || undefined,
+        baseUrl: baseUrl.trim() || undefined,
         authProfileId: selectedAuthProfileId ?? undefined,
         prdMarkdown: prdMarkdown.trim() || undefined,
         includeBackendApi,
@@ -744,278 +781,302 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
     [benchmarkReport]
   );
 
+  const handleTogglePanel = (next: Exclude<OpenPanel, null>) => {
+    setOpenPanel((cur) => {
+      const target = cur === next ? null : next;
+      if (target !== 'options') {
+        setOpenDrawer(null);
+      }
+      return target;
+    });
+  };
+
+  const activeOptionTags = useMemo(() => {
+    const tags: string[] = [];
+    if (selectedProfile) tags.push(`Auth: ${selectedProfile.name}`);
+    if (includeBackendApi) tags.push('API');
+    if (prdMarkdown.trim()) tags.push('PRD');
+    if (onToggleSelfHealing && !enableSelfHealing) tags.push('Tắt tự chữa');
+    return tags;
+  }, [selectedProfile, includeBackendApi, prdMarkdown, onToggleSelfHealing, enableSelfHealing]);
+
   const visibleMemoryEntries = showAllMemory
     ? regressionEntries
     : regressionEntries.slice(0, 6);
 
-  return (
-    <section
-      aria-label="Bảng điều khiển Verification Engine v2"
-      className="flex shrink-0 flex-col gap-2 rounded-2xl bg-[var(--bg-elevated)]/90 px-3.5 py-2.5 shadow-[var(--shadow-card)]"
+  const apiUrlField = (
+    <label className="flex min-w-0 flex-col gap-1.5">
+      <span className="text-xs font-medium text-[var(--text-primary)]">URL backend</span>
+      <input
+        type="text"
+        inputMode="url"
+        spellCheck={false}
+        value={apiBaseUrl}
+        onChange={(e) => onChangeApiBaseUrl(e.target.value)}
+        placeholder="http://localhost:3000"
+        className="h-8 w-full min-w-0 rounded-lg bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] ring-1 ring-inset ring-black/6 outline-none placeholder:text-[var(--text-muted)] focus:ring-violet-500/60 dark:ring-white/10 dark:focus:ring-violet-400/60"
+      />
+    </label>
+  );
+
+  const healButton = (
+    <button
+      type="button"
+      disabled={runningHealLoop || runningE2e}
+      onClick={() => void handleRunHealLoop(
+        failedVerification
+          ? failedVerification.browserInfo.mode === 'chromium-live' ? failedVerification.baseUrl : ''
+          : liveBaseUrl
+      )}
+      className="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg bg-violet-500/12 px-2.5 py-1.5 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 focus-visible:outline-2 focus-visible:outline-violet-500 disabled:opacity-55 dark:text-violet-200"
     >
-      {/* Row 1: Compact Control Bar — Engine v2 Badge + Local Dev Servers + Drawer Trigger Pills */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {/* Left: Engine v2 + Auto-Detected Dev Servers 1-Click Pills */}
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-violet-500/16 px-2.5 py-1 text-[10.5px] font-semibold text-violet-700 dark:text-violet-300">
-            <Sparkles className="h-3 w-3" />
-            <span>Engine v2</span>
-          </span>
+      {runningHealLoop ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <Wand2 aria-hidden="true" className="h-3.5 w-3.5" />}
+      {runningHealLoop ? 'Đang sửa và chạy lại…' : 'Thử sửa bằng AI và chạy lại'}
+    </button>
+  );
 
-          <div className="flex min-w-0 flex-wrap items-center gap-1">
-            {detectedServers.length > 0 ? (
-              detectedServers.map((srv) => {
-                const isSelected = normalizedLiveUrl === normalizeUrlForCompare(srv.url);
-                const fwLabel = FRAMEWORK_LABELS[srv.framework ?? 'generic'] ?? 'Local';
-                return (
-                  <button
-                    key={`${srv.url}:${srv.port}`}
-                    type="button"
-                    onClick={() => onSelectBaseUrl(srv.url)}
-                    title={`${srv.title ? `${srv.title} · ` : ''}HTTP ${srv.statusCode} · ${srv.responsiveMs}ms · Bấm để chọn làm Base URL`}
-                    className={`inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[10.5px] font-medium transition-all ${
-                      isSelected
-                        ? 'bg-emerald-600 text-white shadow-xs dark:bg-emerald-500'
-                        : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-xs hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                        isSelected
-                          ? 'bg-white'
-                          : 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.75)]'
+  return (
+    <section aria-label="Tùy chọn và công cụ kiểm thử">
+      {isLiveTarget && (
+        <div className="flex min-w-0 items-center gap-2 px-4 pb-3 sm:px-5">
+          {detectedServers.length > 0 ? (
+            <>
+              <span className="shrink-0 text-[11px] font-medium text-[var(--text-secondary)]">Server tìm thấy</span>
+              <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
+                {detectedServers.map((srv) => {
+                  const selected = normalizedLiveUrl === normalizeUrlForCompare(srv.url);
+                  return (
+                    <button
+                      key={srv.url}
+                      type="button"
+                      aria-pressed={selected}
+                      title={srv.url}
+                      onClick={() => onSelectBaseUrl(srv.url)}
+                      className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 font-mono text-[11px] transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-500 ${
+                        selected
+                          ? 'bg-emerald-500/14 font-semibold text-emerald-800 dark:text-emerald-200'
+                          : 'bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
                       }`}
-                    />
-                    <span className="truncate">
-                      {srv.url} · {fwLabel}
-                    </span>
-                  </button>
-                );
-              })
-            ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface)]/75 px-2.5 py-1 text-[10.5px] text-[var(--text-muted)]">
-                {detectingServers ? (
-                  <>
-                    <Loader2 className="h-3 w-3 animate-spin text-violet-500" />
-                    <span>Đang quét local dev server...</span>
-                  </>
-                ) : (
-                  <span>Chưa phát hiện local dev server</span>
-                )}
-              </span>
-            )}
-
-            <button
-              type="button"
-              disabled={detectingServers}
-              onClick={() => void refreshDevServers(false)}
-              title="Quét lại local dev server đang chạy"
-              aria-label="Quét lại local dev server"
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--bg-surface-2)]/85 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3 w-3 ${detectingServers ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
-        </div>
-
-        {/* Right: Pill Triggers for Auth Manager, PRD/Regression Drawer & Master Collapse */}
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          {/* Auth Session Trigger Pill */}
-          <button
-            type="button"
-            aria-expanded={openDrawer === 'auth'}
-            onClick={() => handleToggleDrawer('auth')}
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold transition-all ${
-              openDrawer === 'auth'
-                ? 'bg-violet-600 text-white shadow-xs dark:bg-violet-500'
-                : selectedProfile
-                  ? 'bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
-                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-xs hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <KeyRound className="h-3 w-3 shrink-0" />
-            <span className="max-w-[140px] truncate">
-              {selectedProfile
-                ? `${selectedProfile.name}${selectedProfile.role ? ` (${selectedProfile.role})` : ''}`
-                : 'Không đăng nhập'}
+                    >
+                      {selected ? <Check aria-hidden="true" className="h-3 w-3" /> : <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
+                      {formatCompactServerLabel(srv)}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <span className="text-[11px] text-[var(--text-secondary)]" aria-live="polite">
+              {detectingServers ? 'Đang tìm server cục bộ…' : 'Chưa tìm thấy server cục bộ'}
             </span>
-            {authProfiles.length > 0 && (
-              <span
-                className={`rounded-full px-1.5 font-mono text-[9.5px] tabular-nums ${
-                  openDrawer === 'auth'
-                    ? 'bg-white/20 text-white'
-                    : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
-                }`}
-              >
-                {authProfiles.length}
-              </span>
-            )}
-          </button>
-
-          {/* PRD & Regression Memory Drawer Trigger Pill */}
+          )}
           <button
             type="button"
-            aria-expanded={openDrawer === 'prd'}
-            onClick={() => handleToggleDrawer('prd')}
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold transition-all ${
-              openDrawer === 'prd'
-                ? 'bg-violet-600 text-white shadow-xs dark:bg-violet-500'
-                : prdMarkdown.trim()
-                  ? 'bg-violet-500/15 text-violet-700 hover:bg-violet-500/22 dark:text-violet-300'
-                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-xs hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-            }`}
+            disabled={detectingServers}
+            onClick={() => void refreshDevServers(false)}
+            title="Tìm lại server cục bộ"
+            aria-label="Tìm lại server cục bộ"
+            className="grid h-7 w-7 shrink-0 place-items-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-violet-500 disabled:opacity-55"
           >
-            <FileText className="h-3 w-3 shrink-0" />
-            <span>PRD / Intent</span>
-            {regressionEntries.length > 0 && (
-              <span
-                title={`${regressionEntries.length} bài học Regression Memory đã khớp với repo`}
-                className={`inline-flex items-center gap-0.5 rounded-full px-1.5 font-mono text-[9.5px] tabular-nums ${
-                  openDrawer === 'prd'
-                    ? 'bg-white/20 text-white'
-                    : 'bg-amber-500/16 text-amber-700 dark:text-amber-300'
-                }`}
-              >
-                <History className="h-2.5 w-2.5" />
-                {regressionEntries.length}
-              </span>
-            )}
-          </button>
-
-          {/* Master Collapse / Expand Control Deck */}
-          <button
-            type="button"
-            onClick={() => {
-              setDeckCollapsed((prev) => {
-                const next = !prev;
-                if (next) setOpenDrawer(null);
-                return next;
-              });
-            }}
-            title={deckCollapsed ? 'Mở rộng bảng điều khiển Engine v2' : 'Thu gọn bảng điều khiển'}
-            aria-label={deckCollapsed ? 'Mở rộng bảng điều khiển' : 'Thu gọn bảng điều khiển'}
-            className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--bg-surface-2)]/85 px-2.5 text-[10.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            {deckCollapsed ? (
-              <>
-                <span>Mở rộng</span>
-                <ChevronDown className="h-3 w-3" />
-              </>
-            ) : (
-              <>
-                <span>Thu gọn</span>
-                <ChevronUp className="h-3 w-3" />
-              </>
-            )}
+            <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${detectingServers ? 'animate-spin' : ''}`} />
           </button>
         </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-black/5 bg-[var(--bg-canvas)]/55 px-3.5 py-1.5 sm:px-4.5 dark:border-white/8">
+        <div className="flex flex-wrap items-center gap-1">
+          {([
+            { value: 'options', title: 'Tùy chọn lượt chạy', icon: SlidersHorizontal },
+            { value: 'tools', title: 'Công cụ', icon: Ellipsis }
+          ] as const).map(({ value, title, icon: Icon }) => {
+            const expanded = openPanel === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                aria-expanded={expanded}
+                aria-controls={expanded ? panelId : undefined}
+                onClick={() => handleTogglePanel(value)}
+                className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-violet-500 ${
+                  expanded
+                    ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Icon aria-hidden="true" className="h-3.5 w-3.5" />
+                {title}
+                {value === 'options' && activeOptionTags.length > 0 && (
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-violet-500/18 px-1 font-mono text-[10px] font-semibold text-violet-700 dark:text-violet-200">
+                    {activeOptionTags.length}
+                  </span>
+                )}
+                {expanded ? <ChevronUp aria-hidden="true" className="h-3.5 w-3.5 opacity-70" /> : <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 opacity-70" />}
+              </button>
+            );
+          })}
+          {openPanel !== 'options' && activeOptionTags.length > 0 && (
+            <div className="ml-1 flex flex-wrap items-center gap-1">
+              {activeOptionTags.map((tag) => (
+                <span
+                  key={tag}
+                  className="inline-flex items-center rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+        {(failedVerification || runningHealLoop) && healButton}
       </div>
 
-      {!deckCollapsed && (
-        <>
-          {/* Row 2: Backend API Verification Strip + Closed-Loop Auto-Heal / Export / Benchmark Actions */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/80 px-2.5 py-2">
-            {/* Backend API Verification Strip */}
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={includeBackendApi}
-                onClick={() => onToggleIncludeBackendApi(!includeBackendApi)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-all ${
-                  includeBackendApi
-                    ? 'bg-sky-500/16 text-sky-700 dark:text-sky-300'
-                    : 'bg-[var(--bg-surface-2)]/85 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <span
-                  className={`flex h-3.5 w-6 items-center rounded-full p-0.5 transition-colors ${
-                    includeBackendApi ? 'bg-sky-500 justify-end' : 'bg-slate-400/45 justify-start'
-                  }`}
+      {(openPanel || inlineError || healResult || apiReport || exportResult || benchmarkReport) && (
+        <div id={panelId} className="max-h-[min(42dvh,24rem)] space-y-3 overflow-y-auto border-t border-black/5 bg-[var(--bg-canvas)]/55 px-4 py-3 sm:px-5 dark:border-white/8">
+          {openPanel === 'options' && (
+            <div className="space-y-3">
+              <div className="grid gap-2 sm:grid-cols-2">
+                {onToggleSelfHealing && (
+                  <label data-ui-guide="verification-self-healing" className="flex cursor-pointer items-start gap-2.5 rounded-xl bg-[var(--bg-surface)] px-3 py-2.5">
+                    <input
+                      type="checkbox"
+                      checked={enableSelfHealing}
+                      onChange={onToggleSelfHealing}
+                      className="mt-0.5 size-4 shrink-0 accent-violet-600"
+                    />
+                    <span className="text-xs font-medium text-[var(--text-primary)]">
+                      Tự chữa selector
+                      <span className="mt-0.5 block text-[11px] font-normal text-[var(--text-secondary)]">
+                        Tìm lại phần tử khi selector đổi.
+                      </span>
+                    </span>
+                  </label>
+                )}
+                <div className="rounded-xl bg-[var(--bg-surface)] px-3 py-2.5">
+                  <label className="flex cursor-pointer items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={includeBackendApi}
+                      onChange={(e) => onToggleIncludeBackendApi(e.target.checked)}
+                      className="mt-0.5 size-4 shrink-0 accent-violet-600"
+                    />
+                    <span className="text-xs font-medium text-[var(--text-primary)]">
+                      Kiểm tra API cùng E2E
+                      <span className="mt-0.5 block text-[11px] font-normal text-[var(--text-secondary)]">
+                        Kiểm tra đăng nhập, dữ liệu và cấu trúc phản hồi.
+                      </span>
+                    </span>
+                  </label>
+                  {includeBackendApi && (
+                    <div className="mt-2.5">
+                      {apiUrlField}
+                      {!isLiveTarget && !apiBaseUrl.trim() && (
+                        <p className="mt-1.5 text-[11px] text-amber-800 dark:text-amber-300">Nhập URL backend để chạy kiểm tra API cùng PR Sandbox.</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  aria-expanded={openDrawer === 'auth'}
+                  onClick={() => handleToggleDrawer('auth')}
+                  className="inline-flex min-h-8 min-w-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] aria-expanded:bg-[var(--bg-active)]"
                 >
-                  <span className="h-2.5 w-2.5 rounded-full bg-white shadow-xs" />
-                </span>
-                <span>Chạy Backend API Checks (401/400/Schema)</span>
-              </button>
-
-              <input
-                type="text"
-                value={apiBaseUrl}
-                onChange={(e) => onChangeApiBaseUrl(e.target.value)}
-                placeholder={
-                  liveBaseUrl.trim()
-                    ? `API URL (mặc định: ${liveBaseUrl.trim()})`
-                    : 'API Base URL tùy chọn (vd: http://localhost:3000)'
-                }
-                aria-label="API Base URL"
-                className="min-w-[190px] flex-1 rounded-lg bg-[var(--bg-canvas)]/80 px-2.5 py-1 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none transition-shadow focus-visible:shadow-[0_0_0_2px_rgba(139,92,246,0.45)]"
-              />
-
-              <button
-                type="button"
-                disabled={runningApiVerify}
-                onClick={() => void handleRunBackendApiVerify()}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-700 transition-colors hover:bg-sky-500/24 disabled:opacity-55 dark:text-sky-300"
-              >
-                {runningApiVerify ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Server className="h-3.5 w-3.5" />
-                )}
-                <span>{runningApiVerify ? 'Đang verify API...' : 'Chạy API Verify ngay'}</span>
-              </button>
+                  <KeyRound aria-hidden="true" className={`h-3.5 w-3.5 shrink-0 ${selectedProfile ? 'text-emerald-600 dark:text-emerald-300' : 'text-[var(--text-secondary)]'}`} />
+                  <span className="truncate">{selectedProfile?.name ?? 'Phiên đăng nhập'}</span>
+                  <ChevronDown aria-hidden="true" className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                </button>
+                <button
+                  type="button"
+                  aria-expanded={openDrawer === 'prd'}
+                  onClick={() => handleToggleDrawer('prd')}
+                  className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] aria-expanded:bg-[var(--bg-active)]"
+                >
+                  <FileText aria-hidden="true" className={`h-3.5 w-3.5 ${prdMarkdown.trim() ? 'text-violet-600 dark:text-violet-300' : 'text-[var(--text-secondary)]'}`} />
+                  Yêu cầu kiểm thử (PRD)
+                  {prdMarkdown.trim() && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-violet-500" />}
+                  <ChevronDown aria-hidden="true" className="h-3 w-3 text-[var(--text-muted)]" />
+                </button>
+              </div>
             </div>
+          )}
 
-            {/* Action Strip: Auto-Heal + Export .spec.ts + Benchmark */}
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                disabled={runningHealLoop}
-                onClick={() => void handleRunHealLoop()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-violet-500/16 px-3 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 disabled:opacity-55 dark:text-violet-200"
-              >
-                {runningHealLoop ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Wand2 className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {runningHealLoop ? 'Đang tự sửa & verify...' : 'Tự sửa & Verify tới khi Xanh'}
+          {openPanel === 'tools' && (
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div className="flex min-w-0 flex-col items-start gap-2 rounded-xl bg-[var(--bg-surface)] p-3">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                  <Server aria-hidden="true" className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />
+                  Kiểm tra API riêng
                 </span>
-              </button>
-
-              <button
-                type="button"
-                disabled={exportingSpec}
-                onClick={() => void handleExportSpec()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)]/90 px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-55"
-              >
-                {exportingSpec ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <FileCode2 className="h-3.5 w-3.5" />
-                )}
-                <span>Xuất file .spec.ts vào Repo</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={runningBenchmark}
-                onClick={() => void handleRunBenchmark()}
-                title="Chạy bộ kiểm chuẩn tổng hợp (synthetic fixtures nội bộ) để đo khả năng tự chữa của Auto-Heal"
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)]/90 px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-55"
-              >
-                {runningBenchmark ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Gauge className="h-3.5 w-3.5" />
-                )}
-                <span>Benchmark (Synthetic)</span>
-              </button>
+                <p className="-mt-1 text-[11px] text-[var(--text-secondary)]">Chạy ngay phần kiểm tra API, không cần chạy E2E.</p>
+                <div className="w-full">{apiUrlField}</div>
+                <button
+                  type="button"
+                  disabled={runningApiVerify}
+                  onClick={() => void handleRunBackendApiVerify()}
+                  className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-sky-500/12 px-2.5 text-xs font-medium text-sky-800 transition-colors hover:bg-sky-500/20 disabled:opacity-55 dark:text-sky-200"
+                >
+                  {runningApiVerify && <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />}
+                  {runningApiVerify ? 'Đang kiểm tra API…' : 'Chạy kiểm tra API'}
+                </button>
+              </div>
+              <div className="flex flex-col gap-1 rounded-xl bg-[var(--bg-surface)] p-1.5">
+                {([
+                  {
+                    key: 'export',
+                    icon: FileCode2,
+                    tone: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+                    busy: exportingSpec,
+                    disabled: exportingSpec,
+                    title: exportingSpec ? 'Đang xuất file Playwright…' : 'Xuất file Playwright vào repo',
+                    hint: 'Lưu kịch bản thành .spec.ts để chạy lại hoặc dùng trong CI.',
+                    onClick: () => void handleExportSpec()
+                  },
+                  {
+                    key: 'benchmark',
+                    icon: Gauge,
+                    tone: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
+                    busy: runningBenchmark,
+                    disabled: runningBenchmark,
+                    title: runningBenchmark ? 'Đang chạy benchmark mẫu…' : 'Chạy benchmark mẫu',
+                    hint: 'Đo khả năng tự chữa trên bộ ca mẫu, không dùng code PR.',
+                    onClick: () => void handleRunBenchmark()
+                  },
+                  ...(!failedVerification && !runningHealLoop
+                    ? [{
+                        key: 'heal',
+                        icon: Wand2,
+                        tone: 'bg-violet-500/12 text-violet-700 dark:text-violet-300',
+                        busy: false,
+                        disabled: runningE2e,
+                        title: 'Thử sửa bằng AI và chạy lại',
+                        hint: 'Sửa trong workspace tách riêng, bạn duyệt patch trước khi áp dụng.',
+                        onClick: () => void handleRunHealLoop(liveBaseUrl)
+                      }]
+                    : [])
+                ]).map(({ key, icon: Icon, tone, busy, disabled, title, hint, onClick }) => (
+                  <button
+                    key={key}
+                    type="button"
+                    disabled={disabled}
+                    onClick={onClick}
+                    className="flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-500 disabled:opacity-55"
+                  >
+                    <span className={`grid h-7 w-7 shrink-0 place-items-center rounded-lg ${tone}`}>
+                      {busy ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <Icon aria-hidden="true" className="h-3.5 w-3.5" />}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-xs font-medium text-[var(--text-primary)]">{title}</span>
+                      <span className="mt-0.5 block truncate text-[11px] text-[var(--text-secondary)]">{hint}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
-          {/* Inline Error Banner (explicit Q-05 unreachable error + optional PR Sandbox action) */}
           {inlineError && (
             <div
               role="alert"
@@ -1052,7 +1113,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
           )}
 
           {/* Collapsible Drawer A: Auth Session (storageState) Manager */}
-          {openDrawer === 'auth' && (
+          {openPanel === 'options' && openDrawer === 'auth' && (
             <div className="flex flex-col gap-2.5 rounded-xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -1259,7 +1320,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
           )}
 
           {/* Collapsible Drawer B: PRD / Intent Spec & Regression Memory */}
-          {openDrawer === 'prd' && (
+          {openPanel === 'options' && openDrawer === 'prd' && (
             <div className="flex flex-col gap-2.5 rounded-xl bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1307,6 +1368,9 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
                     )}
                     <span>
                       {generatingPrdPlan ? 'Đang sinh Test Plan...' : 'Sinh Test Plan theo PRD'}
+                    </span>
+                    <span className="rounded-full bg-white/20 px-1.5 py-0 font-mono text-[9.5px] font-bold">
+                      {useAiPlanner ? 'AI' : '0 AI'}
                     </span>
                   </button>
 
@@ -1598,7 +1662,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
                         disabled={undoingPatches}
                         onClick={() => void handleUndoHealPatches(appliedHealInfo.backupId)}
                         title={`Hoàn tác an toàn từ bản sao lưu ${appliedHealInfo.backupId}`}
-                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 py-1 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/20 disabled:opacity-55 dark:text-amber-300"
+                        className="inline-flex items-center gap-1 rounded-lg bg-amber-500/14 px-2.5 py-1 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/22 disabled:opacity-55 dark:text-amber-300"
                       >
                         {undoingPatches ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1815,7 +1879,7 @@ export const VerificationPowerPanel: React.FC<VerificationPowerPanelProps> = ({
               )}
             </div>
           )}
-        </>
+        </div>
       )}
     </section>
   );

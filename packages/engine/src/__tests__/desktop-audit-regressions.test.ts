@@ -9,6 +9,7 @@ import {
   DEFAULT_REVIEW_RULES,
   evaluateMergeReadiness,
   type AngularUnit,
+  type CompleteReviewRequest,
   type Finding,
   type ParsedFileDiff,
   type PrTestPlan,
@@ -240,6 +241,123 @@ afterEach(async () => {
 });
 
 describe('PrismReview Desktop Audit Regressions (DESK-C01..C12 & Q-01..Q-05)', () => {
+  it('preserves partial review progress and pins GitHub decisions to the confirmed commit', async () => {
+    const repo = await makeTempDir('prism-review-completion-');
+    const bin = path.join(repo, 'bin');
+    await fs.mkdir(bin);
+    execFileSync('git', ['init', '-q', repo]);
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/review.git'], { cwd: repo });
+
+    const url = 'https://github.com/acme/review/pull/42';
+    const head = 'a'.repeat(40);
+    const writePr = (sha: string) => fs.writeFile(path.join(repo, 'pr.json'), JSON.stringify({
+      state: 'open', html_url: url, head: { sha }, user: { login: 'author' }
+    }));
+    await writePr(head);
+    await fs.writeFile(path.join(repo, 'viewer'), 'reviewer');
+    await fs.writeFile(path.join(bin, 'gh'), `#!/bin/sh
+case "$1 $2" in
+  'repo view') echo acme/review ;;
+  'api user') cat viewer ;;
+  'api repos/acme/review/pulls/42') cat pr.json ;;
+  'api repos/acme/review/pulls/42/reviews')
+    cat > review-payload.json
+    echo '{"html_url":"${url}#pullrequestreview-1"}'
+    ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+
+    const token = 'review-completion-test-token';
+    const db = new PrismDatabase(path.join(repo, 'test.db'));
+    const port = await getFreePort();
+    const srv = await startServer(port, db, { authToken: token });
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ''}`;
+
+    const unit = makeUnit({ files: [makeAddedDiffFile('src/example.ts', 'export const count = 1;')] });
+    const local = makeMinimalRun({ id: 'local', repoPath: repo, units: [unit] });
+    const remote = makeMinimalRun({
+      id: 'remote', repoPath: repo, headCommitSha: head, units: [unit],
+      pr: { ...local.pr, id: 'pr-42', source: 'github-pr', number: 42, url }
+    });
+    const complete = async (id: string, decision: Partial<CompleteReviewRequest>) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/runs/${id}/review-completion`, {
+        method: 'POST',
+        headers: { 'X-Prism-Token': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'approve', reviewedUnitIds: [unit.id], acceptedFindingIds: [], ...decision })
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const publishPayload = path.join(repo, 'review-payload.json');
+    try {
+      db.saveRun(local);
+      db.saveRun(remote);
+      const partial = await complete(local.id, { mode: 'local', reviewedUnitIds: ['unknown-unit'] });
+      expect(partial).toMatchObject({
+        completion: { mode: 'local', reviewProgress: { reviewedUnitIds: [], totalUnitCount: 1 } }
+      });
+      expect(db.listRuns().find((run) => run.id === local.id)?.reviewCompletion).toEqual(partial.completion);
+
+      const highRisk = { ...local, id: 'high-risk', units: [{ ...unit, riskTier: 'high' as const }] };
+      db.saveRun(highRisk);
+      expect(await complete(highRisk.id, { mode: 'local', reviewedUnitIds: [] })).toMatchObject({
+        error: 'Còn nhóm rủi ro Cao hoặc Nghiêm trọng chưa xem.'
+      });
+      expect(await complete(highRisk.id, { mode: 'local' })).toMatchObject({
+        completion: { mode: 'local' }
+      });
+
+      await writePr('b'.repeat(40));
+      expect(await complete(remote.id, {})).toMatchObject({ target: { status: 'stale' } });
+      await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(db.getRun(remote.id)?.reviewCompletion).toBeUndefined();
+
+      await writePr(head);
+      await fs.writeFile(path.join(repo, 'viewer'), 'AUTHOR');
+      const own = { ...remote, id: 'own' };
+      db.saveRun(own);
+      expect(await complete(own.id, {})).toMatchObject({ target: { status: 'local-only' } });
+      expect(await complete(own.id, { mode: 'local' })).toMatchObject({ completion: { mode: 'local' } });
+      await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
+
+      await fs.writeFile(path.join(repo, 'viewer'), 'reviewer');
+      const approved = await complete(remote.id, { reviewedUnitIds: [] });
+      expect(approved).toMatchObject({
+        completion: {
+          mode: 'approve', reviewUrl: `${url}#pullrequestreview-1`,
+          reviewProgress: { reviewedUnitIds: [], totalUnitCount: 1 }
+        }
+      });
+      expect(JSON.parse(await fs.readFile(publishPayload, 'utf8'))).toMatchObject({
+        commit_id: head, event: 'APPROVE', comments: [], body: 'Đã duyệt PR.'
+      });
+      await fs.unlink(publishPayload);
+      expect(await complete(remote.id, {})).toEqual(approved);
+      await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const finding = makeFinding({
+        id: 'needs-fix', unitId: unit.id, runId: 'changes', decision: 'pending', filePath: unit.files[0]!.path
+      });
+      db.saveRun({ ...remote, id: 'changes', findings: [finding] });
+      expect(await complete('changes', {})).toHaveProperty('error');
+      db.saveRun({ ...remote, id: 'changes', findings: [{ ...finding, decision: 'accepted' }] });
+      expect(await complete('changes', { acceptedFindingIds: [finding.id] })).toHaveProperty('error');
+      expect(await complete('changes', {
+        mode: 'request-changes', acceptedFindingIds: [finding.id]
+      })).toMatchObject({ completion: { mode: 'request-changes' } });
+      expect(JSON.parse(await fs.readFile(publishPayload, 'utf8'))).toMatchObject({
+        commit_id: head, event: 'REQUEST_CHANGES'
+      });
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await srv.close();
+      db.close();
+    }
+  });
+
   it('DESK-C01 & Q-01: Angular XSS severities, DomSanitizer.NONE, comment bypass, OnPush Default & nested effect signal write', async () => {
     const htmlFile = makeAddedDiffFile(
       'src/app/features/profile/bio.component.html',

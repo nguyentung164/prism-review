@@ -21,6 +21,42 @@ export type { MergeCheckVisualStatus, RichMergeReadinessCheck, RichMergeReadines
 
 export type ReviewFilterTab = 'all' | 'duplicate' | 'structure-drift' | 'ast' | 'ai-security';
 
+export type ReviewCategoryFilter = Exclude<ReviewFilterTab, 'all'>;
+
+export const REVIEW_CATEGORY_ORDER: ReviewCategoryFilter[] = [
+  'duplicate',
+  'structure-drift',
+  'ast',
+  'ai-security'
+];
+
+export type ReviewCategorySelection = ReviewFilterTab | readonly ReviewCategoryFilter[];
+
+export function isReviewCategoryFilter(value: unknown): value is ReviewCategoryFilter {
+  return (
+    value === 'duplicate' ||
+    value === 'structure-drift' ||
+    value === 'ast' ||
+    value === 'ai-security'
+  );
+}
+
+export function normalizeCategorySelection(
+  categories: readonly ReviewCategoryFilter[]
+): ReviewCategoryFilter[] {
+  const unique = REVIEW_CATEGORY_ORDER.filter((c) => categories.includes(c));
+  return unique.length >= REVIEW_CATEGORY_ORDER.length ? [] : unique;
+}
+
+export function formatCategorySelectionLabel(
+  categories: readonly ReviewCategoryFilter[]
+): string {
+  if (categories.length === 0) return 'Tất cả loại lỗi';
+  return REVIEW_CATEGORY_ORDER.filter((c) => categories.includes(c))
+    .map((c) => REVIEW_TABS.find((t) => t.id === c)?.shortBulkLabel ?? c)
+    .join(', ');
+}
+
 export interface ReviewTabMeta {
   id: ReviewFilterTab;
   hotkey: string;
@@ -42,7 +78,7 @@ export const REVIEW_TABS: ReviewTabMeta[] = [
     hotkey: '2',
     label: 'Trùng lặp',
     shortBulkLabel: 'Trùng lặp',
-    tooltip: 'Tài sản mới tạo trùng tên hoặc trùng giá trị với Repo DNA (constant, enum, helper)'
+    tooltip: 'Code mới tạo trùng tên hoặc trùng giá trị với Repo DNA (constant, enum, helper)'
   },
   {
     id: 'structure-drift',
@@ -69,12 +105,42 @@ export const REVIEW_TABS: ReviewTabMeta[] = [
 ];
 
 /**
+ * Identifies whether a finding came from a custom Regex or Folder-Structure rule
+ * (`ast-regex` / `structure`), including backward-compatibility for cached runs
+ * persisted before `source: 'custom-rule'` existed.
+ */
+export function getCustomRuleKind(finding: Finding): 'ast-regex' | 'structure' | null {
+  if (finding.ruleEngine === 'ast-regex' || finding.id.startsWith('ast-regex-')) {
+    return 'ast-regex';
+  }
+  if (finding.ruleEngine === 'structure' || finding.id.startsWith('ast-struct-')) {
+    return 'structure';
+  }
+  if (finding.source === 'custom-rule') {
+    return finding.category === 'structure' ? 'structure' : 'ast-regex';
+  }
+  return null;
+}
+
+/**
+ * True ONLY for compiler / genuine AST rules (`ast-builtin`, Rust `ast-grep`, `tsc`,
+ * hygiene/fullstack static AST analyzers) — explicitly EXCLUDING custom regex & folder-structure
+ * rules so the "AST 100%" badge and 1-click "Chốt AST Crit/High" button never mislabel heuristic rules.
+ */
+export function isVerifiedAst100Finding(finding: Finding): boolean {
+  if (getCustomRuleKind(finding) !== null) return false;
+  return finding.source === 'ast-100';
+}
+
+/**
  * Assigns every finding to exactly ONE mutually exclusive filter tab so the 4 tabs
  * always sum cleanly to `Tất cả` without double-counting drift or security findings.
  */
 export function classifyFindingTab(finding: Finding): Exclude<ReviewFilterTab, 'all'> {
   if (finding.category === 'duplicate') return 'duplicate';
-  if (finding.category === 'consistency') return 'structure-drift';
+  if (finding.category === 'consistency' || getCustomRuleKind(finding) === 'structure') {
+    return 'structure-drift';
+  }
   if (
     finding.source === 'claude-cli' ||
     finding.source === 'codex-cli' ||
@@ -87,7 +153,14 @@ export function classifyFindingTab(finding: Finding): Exclude<ReviewFilterTab, '
   return 'ast';
 }
 
-export function matchesFilterTab(finding: Finding, tab: ReviewFilterTab): boolean {
+export function matchesFilterTab(
+  finding: Finding,
+  tab: ReviewCategorySelection
+): boolean {
+  if (Array.isArray(tab)) {
+    if (tab.length === 0) return true;
+    return tab.includes(classifyFindingTab(finding));
+  }
   if (tab === 'all') return true;
   return classifyFindingTab(finding) === tab;
 }
@@ -126,33 +199,53 @@ export function countPendingByTab(findings: Finding[]): Record<ReviewFilterTab, 
 
 export const PROVIDER_META: Record<
   ReviewProvider,
-  { label: string; shortLabel: string; description: string; dotClass: string }
+  { label: string; shortLabel: string; description: string; dotClass: string; usesAi: boolean }
 > = {
   'ast-only': {
     label: 'AST + Repo DNA (2s)',
     shortLabel: 'AST Only',
     description: 'Quét tức thì 100% local, không tốn quota AI',
-    dotClass: 'bg-emerald-500 dark:bg-emerald-400'
+    dotClass: 'bg-emerald-500 dark:bg-emerald-400',
+    usesAi: false
   },
   'claude-cli': {
     label: 'Claude Code Sub',
     shortLabel: 'Claude Sub',
     description: 'Dùng subscription Claude Code CLI của bạn',
-    dotClass: 'bg-orange-500 dark:bg-orange-400'
+    dotClass: 'bg-orange-500 dark:bg-orange-400',
+    usesAi: true
   },
   'codex-cli': {
     label: 'Codex Sub',
     shortLabel: 'Codex Sub',
     description: 'Dùng subscription OpenAI Codex CLI của bạn',
-    dotClass: 'bg-sky-500 dark:bg-sky-400'
+    dotClass: 'bg-sky-500 dark:bg-sky-400',
+    usesAi: true
   },
   both: {
     label: 'Claude + Codex (Kép)',
     shortLabel: 'Cả 2 AI',
     description: 'Phối hợp song song Claude & Codex cho PR quan trọng',
-    dotClass: 'bg-violet-500 dark:bg-violet-400'
+    dotClass: 'bg-violet-500 dark:bg-violet-400',
+    usesAi: true
   }
 };
+
+export const SEVERITY_FILTER_ORDER: FindingSeverity[] = [
+  'critical',
+  'high',
+  'medium',
+  'low',
+  'info'
+];
+
+export function matchesSelectedSeverities(
+  finding: Finding,
+  selectedSeverities: FindingSeverity[]
+): boolean {
+  if (selectedSeverities.length === 0) return true;
+  return selectedSeverities.includes(finding.severity);
+}
 
 export const SEVERITY_META: Record<
   FindingSeverity,
@@ -231,19 +324,24 @@ export const SOURCE_META: Record<
     shortLabel: 'AST',
     badgeClass: 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
   },
+  'custom-rule': {
+    label: 'Rule dự án',
+    shortLabel: 'Rule',
+    badgeClass: 'bg-cyan-500/14 text-cyan-700 dark:text-cyan-300'
+  },
   'repo-dna': {
     label: 'Repo DNA',
     shortLabel: 'DNA',
     badgeClass: 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
   },
   'claude-cli': {
-    label: 'Claude Sub',
-    shortLabel: 'Claude',
+    label: 'AI · Claude',
+    shortLabel: 'AI · Claude',
     badgeClass: 'bg-orange-500/14 text-orange-700 dark:text-orange-300'
   },
   'codex-cli': {
-    label: 'Codex Sub',
-    shortLabel: 'Codex',
+    label: 'AI · Codex',
+    shortLabel: 'AI · Codex',
     badgeClass: 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
   },
   human: {
@@ -252,6 +350,40 @@ export const SOURCE_META: Record<
     badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
   }
 };
+
+export function getFindingSourceMeta(finding: Finding): {
+  label: string;
+  shortLabel: string;
+  badgeClass: string;
+  isCustomRule: boolean;
+  customRuleKind: 'ast-regex' | 'structure' | null;
+} {
+  const customKind = getCustomRuleKind(finding);
+  if (customKind === 'ast-regex') {
+    return {
+      label: 'Regex Rule',
+      shortLabel: 'Regex',
+      badgeClass: 'bg-cyan-500/14 text-cyan-700 dark:text-cyan-300',
+      isCustomRule: true,
+      customRuleKind: 'ast-regex'
+    };
+  }
+  if (customKind === 'structure') {
+    return {
+      label: 'Rule cấu trúc',
+      shortLabel: 'Cấu trúc',
+      badgeClass: 'bg-indigo-500/14 text-indigo-700 dark:text-indigo-300',
+      isCustomRule: true,
+      customRuleKind: 'structure'
+    };
+  }
+  const base = SOURCE_META[finding.source] ?? SOURCE_META['ast-100'];
+  return {
+    ...base,
+    isCustomRule: false,
+    customRuleKind: null
+  };
+}
 
 export const CATEGORY_LABEL: Record<FindingCategory, string> = {
   duplicate: 'Trùng lặp',

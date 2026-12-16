@@ -9,6 +9,139 @@ import {
   type ParsedFileDiff,
   type ReviewRule
 } from '@prism/shared';
+import {
+  compileRuleHeuristically,
+  extractForbiddenBacktickToken,
+  isBacktickTokenExplicitlyForbidden
+} from '../ai/rule-compiler.js';
+
+const LEGACY_ALERT_CONFIRM_REGEX = '\\b(window\\.)?(alert|confirm|prompt)\\s*\\(';
+const SAFE_ALERT_CONFIRM_REGEX = '(?<!\\.)\\b(?:window\\.)?(alert|confirm|prompt)\\s*\\(';
+const SINGLE_WORD_BOUNDARY_TOKEN_RE = /^\\b([a-zA-Z0-9_$.\\-]+)\\b$/;
+
+function stripImportedSourceSuffix(description: string): string {
+  return description.replace(/\s*\(Imported from [^)]+\)\s*$/i, '').trim();
+}
+
+function unescapeSimpleRegexToken(raw: string): string {
+  return raw.replace(/\\([.*+?^${}()|[\]\\-])/g, '$1');
+}
+
+function escapeRegexLiteral(token: string): string {
+  return token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Self-heals legacy `imported-*` rules persisted in `.review-rules/rules.json` by older
+ * heuristic compilers before clause-local backtick guards and NgModule exception guards existed:
+ * 1. Inverted `\bAllowedToken\b` regexes (e.g. `\bMessageConstant\b`, `\bParamsDto\b`,
+ *    `\bApiService\.handleSuccess\b`, `\bAppForm\b`) are repaired to the actually forbidden token
+ *    (e.g. `\bRuntimeException\b`) or safely downgraded to `ai-scoped`.
+ * 2. Legacy `\b(window\.)?(alert|confirm|prompt)\s*\(` regexes are tightened with `(?<!\.)` so
+ *    wrapper calls like `SharedConfirmService.confirm(...)` are never flagged.
+ * 3. Legacy NgModule `standalone: false` rules miscompiled as `structure` with parenthetical
+ *    example folders in `allowedPaths` are repaired into `ast-regex` + `excludeGlobs`.
+ */
+export function sanitizeLegacyImportedRule(rule: ReviewRule): ReviewRule {
+  if (!rule || typeof rule.id !== 'string' || !rule.id.startsWith('imported-')) {
+    return rule;
+  }
+
+  const description = typeof rule.description === 'string' ? rule.description : '';
+  const directive = stripImportedSourceSuffix(description);
+  if (!directive) return rule;
+
+  // 1. Tighten legacy alert/confirm/prompt regex so service.confirm(...) is never flagged
+  if (rule.engine === 'ast-regex' && rule.pattern === LEGACY_ALERT_CONFIRM_REGEX) {
+    return {
+      ...rule,
+      pattern: SAFE_ALERT_CONFIRM_REGEX
+    };
+  }
+
+  // 2. Repair legacy inverted single-token backtick regexes (e.g. \bMessageConstant\b)
+  if (rule.engine === 'ast-regex' && typeof rule.pattern === 'string') {
+    const tokenMatch = rule.pattern.trim().match(SINGLE_WORD_BOUNDARY_TOKEN_RE);
+    if (tokenMatch?.[1]) {
+      const token = unescapeSimpleRegexToken(tokenMatch[1]);
+      const escapedForBacktickCheck = escapeRegexLiteral(token);
+      const tokenAppearsInBackticks = new RegExp(`\`[^\`]*${escapedForBacktickCheck}[^\`]*\``).test(
+        directive
+      );
+      const hasLegacyHeuristicBadExample =
+        typeof rule.badExample === 'string' &&
+        rule.badExample.startsWith('// Violates rule\n');
+
+      if (
+        (tokenAppearsInBackticks || hasLegacyHeuristicBadExample) &&
+        !isBacktickTokenExplicitlyForbidden(token, directive)
+      ) {
+        const replacementToken = extractForbiddenBacktickToken(directive);
+        if (replacementToken && replacementToken.toLowerCase() !== token.toLowerCase()) {
+          const nextPattern = `\\b${escapeRegexLiteral(replacementToken)}\\b`;
+          const nextBadExample = `// Violates rule\n${replacementToken}(...)`;
+          return {
+            ...rule,
+            pattern: nextPattern,
+            badExample: hasLegacyHeuristicBadExample ? nextBadExample : rule.badExample,
+            mustMatch: hasLegacyHeuristicBadExample ? [nextBadExample] : rule.mustMatch
+          };
+        }
+
+        const {
+          pattern: _droppedPattern,
+          badExample: _droppedBad,
+          mustMatch: _droppedMustMatch,
+          mustNotMatch: _droppedMustNotMatch,
+          ...rest
+        } = rule;
+        return {
+          ...rest,
+          engine: 'ai-scoped',
+          category: rule.category === 'ast' ? 'ai-logic' : rule.category,
+          promptInstruction: rule.promptInstruction || directive
+        };
+      }
+    }
+  }
+
+  // 3. Repair legacy NgModule `standalone: false` miscompiled into `structure` + blanket `allowedPaths`
+  if (
+    rule.engine === 'structure' &&
+    /\bstandalone\s*:\s*false\b/i.test(directive) &&
+    /\b(ngmodule|standalone)\b/i.test(directive)
+  ) {
+    const recompiled = compileRuleHeuristically({
+      repoPath: '.',
+      naturalLanguage: directive,
+      provider: 'heuristic'
+    }).rule;
+    if (recompiled.engine === 'ast-regex' && recompiled.pattern) {
+      const scopedDirs = (rule.globs ?? [])
+        .filter((g) => !g.startsWith('!') && g.endsWith('/**'))
+        .map((g) => `${g}/*.component.ts`);
+      const nextGlobs =
+        scopedDirs.length > 0
+          ? [...scopedDirs, '!**/*.spec.ts']
+          : recompiled.globs;
+      const { allowedPaths: _a, disallowedPaths: _d, ...rest } = rule;
+      return {
+        ...rest,
+        engine: 'ast-regex',
+        category: recompiled.category,
+        pattern: recompiled.pattern,
+        globs: nextGlobs,
+        excludeGlobs: recompiled.excludeGlobs ?? rule.excludeGlobs,
+        goodExample: recompiled.goodExample,
+        badExample: recompiled.badExample,
+        mustMatch: recompiled.mustMatch,
+        mustNotMatch: recompiled.mustNotMatch
+      };
+    }
+  }
+
+  return rule;
+}
 
 const loaderMinimatchCache = new Map<string, Minimatch>();
 
@@ -203,9 +336,12 @@ export function loadCustomRules(repoPath: string): ReviewRule[] {
   }
   const parsed = readJsonFileSafe<ReviewRule[] | { rules?: ReviewRule[] }>(filePath);
   if (!parsed) return [];
-  if (Array.isArray(parsed)) return parsed;
-  if (Array.isArray(parsed.rules)) return parsed.rules;
-  return [];
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed.rules)
+      ? parsed.rules
+      : [];
+  return rawList.map((r) => (r && typeof r === 'object' ? sanitizeLegacyImportedRule(r) : r));
 }
 
 export function loadEffectiveRules(repoPath: string): ReviewRule[] {

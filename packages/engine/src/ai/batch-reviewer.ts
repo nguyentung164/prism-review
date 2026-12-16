@@ -921,13 +921,19 @@ function isDuplicateFindingInBucket(candidate: Finding, sameFileExisting: Findin
   if (candidate.source === 'human') {
     return sameFileExisting.some((prev) => prev.id === candidate.id);
   }
-  const candDet = candidate.source === 'ast-100' || candidate.source === 'repo-dna';
+  const candDet =
+    candidate.source === 'ast-100' ||
+    candidate.source === 'custom-rule' ||
+    candidate.source === 'repo-dna';
   for (const prev of sameFileExisting) {
     if (prev.source === 'human') continue;
     const lineDist = Math.abs(prev.line - candidate.line);
     if (lineDist > 3) continue;
 
-    const prevDet = prev.source === 'ast-100' || prev.source === 'repo-dna';
+    const prevDet =
+      prev.source === 'ast-100' ||
+      prev.source === 'custom-rule' ||
+      prev.source === 'repo-dna';
 
     // Two deterministic findings with different ruleIds are distinct issues (e.g. subscribe leak + nested subscribe)
     if (candDet && prevDet) {
@@ -1143,8 +1149,10 @@ export function deduplicateFindings(findings: Finding[]): Finding[] {
     const aTriaged = a.decision !== 'pending' ? 1 : 0;
     const bTriaged = b.decision !== 'pending' ? 1 : 0;
     if (bTriaged !== aTriaged) return bTriaged - aTriaged;
-    const aDet = a.source === 'ast-100' || a.source === 'repo-dna' ? 1 : 0;
-    const bDet = b.source === 'ast-100' || b.source === 'repo-dna' ? 1 : 0;
+    const aDet =
+      a.source === 'ast-100' || a.source === 'repo-dna' ? 2 : a.source === 'custom-rule' ? 1 : 0;
+    const bDet =
+      b.source === 'ast-100' || b.source === 'repo-dna' ? 2 : b.source === 'custom-rule' ? 1 : 0;
     if (bDet !== aDet) return bDet - aDet;
     const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
     if (sevDiff !== 0) return sevDiff;

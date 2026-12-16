@@ -30,6 +30,7 @@ import type {
   ReviewRun,
 } from '@prism/shared';
 import { fileBasename, parseInlineMarkdown, SEVERITY_META } from '../utils/format';
+import { AiBadge } from './AiBadge';
 
 export interface PrHealerModalProps {
   isOpen: boolean;
@@ -111,22 +112,22 @@ type ProviderOption = NonNullable<PrHealerRequest['provider']>;
 const PROVIDER_OPTIONS: Array<{ value: ProviderOption; label: string; hint: string }> = [
   {
     value: 'auto',
-    label: 'Tự động',
+    label: 'Tự động (AST + AI)',
     hint: 'Ưu tiên deterministic ($0), tự dùng Claude/Codex CLI cho phần còn lại',
   },
   {
     value: 'deterministic-only',
-    label: 'Chỉ deterministic ($0)',
+    label: 'Chỉ deterministic (0 AI · $0)',
     hint: '100% cục bộ không tốn token AI (OnPush, console.log, any, suggestion)',
   },
   {
     value: 'claude-cli',
-    label: 'Claude CLI',
+    label: 'Claude CLI (AI)',
     hint: 'Deterministic + Claude Code CLI trong worktree',
   },
   {
     value: 'codex-cli',
-    label: 'Codex CLI',
+    label: 'Codex CLI (AI)',
     hint: 'Deterministic + OpenAI Codex CLI trong worktree',
   },
 ];
@@ -465,6 +466,11 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
                 >
                   Tự chữa lành PR (Worktree Healer)
                 </h2>
+                <AiBadge
+                  size="sm"
+                  variant={provider === 'deterministic-only' ? 'local' : 'ai'}
+                  label={provider === 'deterministic-only' ? '0 AI · Cục bộ' : 'AI'}
+                />
                 {statusBadge && (
                   <span
                     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusBadge.className}`}
@@ -718,7 +724,10 @@ export const PrHealerModal: React.FC<PrHealerModalProps> = ({
                 ) : (
                   <>
                     <Play className="h-3.5 w-3.5 shrink-0" />
-                    Tự Sửa &amp; Kiểm Chứng
+                    <span>Tự Sửa &amp; Kiểm Chứng</span>
+                    <span className="rounded-full bg-white/20 px-1.5 py-0 font-mono text-[9.5px] font-bold">
+                      {provider === 'deterministic-only' ? '0 AI' : 'AI'}
+                    </span>
                   </>
                 )}
               </button>

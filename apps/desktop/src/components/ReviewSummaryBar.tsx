@@ -1,15 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Check,
   CheckCheck,
   ChevronDown,
   ChevronRight,
   Coins,
-  Copy,
-  Cpu,
-  GitFork,
-  Layers,
   Map as MapIcon,
   Maximize2,
   Minimize2,
@@ -23,22 +18,20 @@ import {
   X,
   XCircle
 } from 'lucide-react';
-import type { ReviewRun } from '@prism/shared';
+import type { FindingSeverity, ReviewRun } from '@prism/shared';
 import {
+  formatCategorySelectionLabel,
   formatCompactDiffStat,
   formatCompactTokens,
   formatUsd,
   formatVnd,
   healthScoreColor,
-  REVIEW_TABS,
-  type ReviewFilterTab
+  SEVERITY_FILTER_ORDER,
+  SEVERITY_META,
+  type ReviewCategoryFilter
 } from '../utils/format';
 import type { VerificationStudioTab } from './VerificationStudioModal';
-import {
-  AnimatedNumber,
-  MotionAccordion,
-  SlidingTabIndicator
-} from './motion/PrismMotion';
+import { AnimatedNumber, MotionAccordion } from './motion/PrismMotion';
 
 const PRIORITY_STRIP_COLLAPSED_KEY = 'prism-priority-strip-collapsed';
 
@@ -56,20 +49,20 @@ function loadPriorityStripCollapsed(): boolean {
 
 interface ReviewSummaryBarProps {
   run: ReviewRun;
-  activeTab: ReviewFilterTab;
-  onChangeTab: (tab: ReviewFilterTab) => void;
-  totalTabCounts: Record<ReviewFilterTab, number>;
-  pendingTabCounts: Record<ReviewFilterTab, number>;
+  selectedCategories: ReviewCategoryFilter[];
+  selectedSeverities: FindingSeverity[];
   activeTabBulkCount?: number;
   pendingAstCritHighCount: number;
   reviewedCount: number;
   totalReviewableUnits: number;
-  resolvedFindingsCount: number;
-  totalFindingsCount: number;
+  reviewQueueCount: number;
+  hasPendingFindings: boolean;
+  reviewQueueActive: boolean;
+  onToggleReviewQueue: () => void;
   onOpenBriefing: () => void;
   onAcceptAllAstHigh: () => void;
-  onAcceptTabPending: (tab: ReviewFilterTab) => void;
-  onDismissTabPending: (tab: ReviewFilterTab) => void;
+  onAcceptTabPending: (categories: ReviewCategoryFilter[]) => void;
+  onDismissTabPending: (categories: ReviewCategoryFilter[]) => void;
   batchBusy: boolean;
   zenMode?: boolean;
   onToggleZenMode?: () => void;
@@ -91,14 +84,6 @@ interface ReviewSummaryBarProps {
   onOpenPrHealer?: () => void;
 }
 
-const SHORT_TAB_LABELS: Record<ReviewFilterTab, string> = {
-  all: 'Tất cả',
-  duplicate: 'Trùng',
-  'structure-drift': 'Lệch',
-  ast: 'AST',
-  'ai-security': 'AI'
-};
-
 function quantizeSummaryBarWidth(w: number): number {
   if (w <= 0) return 1440;
   if (w < 820) return 760;
@@ -110,55 +95,19 @@ function quantizeSummaryBarWidth(w: number): number {
   return 1600;
 }
 
-const TAB_VISUALS: Record<
-  ReviewFilterTab,
-  { icon: React.ReactNode; activeTextClass: string; pillBgClass: string; badgeClass: string }
-> = {
-  all: {
-    icon: <Layers className="relative z-10 h-3.5 w-3.5" />,
-    activeTextClass: 'text-[var(--text-primary)]',
-    pillBgClass: 'rounded-lg bg-[var(--bg-surface)] shadow-sm',
-    badgeClass: 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
-  },
-  duplicate: {
-    icon: <Copy className="relative z-10 h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />,
-    activeTextClass: 'text-amber-700 dark:text-amber-300',
-    pillBgClass: 'rounded-lg bg-amber-500/16',
-    badgeClass: 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
-  },
-  'structure-drift': {
-    icon: <GitFork className="relative z-10 h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
-    activeTextClass: 'text-violet-700 dark:text-violet-300',
-    pillBgClass: 'rounded-lg bg-violet-500/16',
-    badgeClass: 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
-  },
-  ast: {
-    icon: <Cpu className="relative z-10 h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
-    activeTextClass: 'text-emerald-700 dark:text-emerald-300',
-    pillBgClass: 'rounded-lg bg-emerald-500/16',
-    badgeClass: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
-  },
-  'ai-security': {
-    icon: <Sparkles className="relative z-10 h-3.5 w-3.5 text-orange-700 dark:text-orange-300" />,
-    activeTextClass: 'text-orange-700 dark:text-orange-300',
-    pillBgClass: 'rounded-lg bg-orange-500/16',
-    badgeClass: 'bg-orange-500/20 text-orange-700 dark:text-orange-300'
-  }
-};
-
 export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
   ({
     run,
-    activeTab,
-    onChangeTab,
-    totalTabCounts,
-    pendingTabCounts,
+    selectedCategories,
+    selectedSeverities,
     activeTabBulkCount,
     pendingAstCritHighCount,
     reviewedCount,
     totalReviewableUnits,
-    resolvedFindingsCount,
-    totalFindingsCount,
+    reviewQueueCount,
+    hasPendingFindings,
+    reviewQueueActive,
+    onToggleReviewQueue,
     onOpenBriefing,
     onAcceptAllAstHigh,
     onAcceptTabPending,
@@ -206,17 +155,15 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
       return () => ro.disconnect();
     }, []);
 
-    const showFullTabLabels = barWidth >= 1260;
-    const showShortTabLabels = barWidth >= 960;
-    const showBriefingPill = barWidth >= 820;
-    const showBriefingUnitWord = barWidth >= 1200;
-    const showProgressPill = barWidth >= 1300;
-    const showAiCostPill = barWidth >= 1380;
-    const showDeltaPill = barWidth >= 1400;
-    const showPriorityWord = barWidth >= 1260;
-    const showScoreDetail = barWidth >= 1520;
-    const showBulkFullLabel = barWidth >= 1320;
-    const showBulkCompactLabel = barWidth >= 820;
+    // With category tabs unified into Sidebar Filter, the summary bar has generous horizontal room
+    const showBriefingPill = barWidth >= 760;
+    const showFullQueueLabel = barWidth >= 1050;
+    const showAiCostPill = barWidth >= 1050;
+    const showDeltaPill = barWidth >= 1140;
+    const showPriorityWord = barWidth >= 960;
+    const showScoreDetail = barWidth >= 1200;
+    const showBulkFullLabel = barWidth >= 1050;
+    const showBulkCompactLabel = barWidth >= 760;
 
     const handleSetPriorityCollapsed = (next: boolean) => {
       setPriorityCollapsed(next);
@@ -234,30 +181,36 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     const circumference = 2 * Math.PI * r;
     const dashOffset = circumference * (1 - score / 100);
 
-    const reviewPercent =
-      totalReviewableUnits <= 0
-        ? 0
-        : reviewedCount >= totalReviewableUnits
-          ? 100
-          : reviewedCount <= 0
-            ? 0
-            : Math.max(
-                1,
-                Math.min(99, Math.round((reviewedCount / totalReviewableUnits) * 100))
-              );
-    const findingTriageText =
-      totalFindingsCount > 0
-        ? ` · Đã xử lý ${resolvedFindingsCount}/${totalFindingsCount} lỗi`
-        : ' · 0 lỗi cần xử lý';
+    const reviewCoverage = `Đã đánh dấu xem ${reviewedCount}/${totalReviewableUnits} nhóm`;
+    const reviewQueueLabel = `Còn ${reviewQueueCount} nhóm cần xem`;
 
-    const activeTabMeta = REVIEW_TABS.find((t) => t.id === activeTab);
-    const activeTabPending = activeTabBulkCount ?? (pendingTabCounts[activeTab] ?? 0);
+    const hasFindingFilter = selectedCategories.length > 0 || selectedSeverities.length > 0;
+    const filteredPendingCount = activeTabBulkCount ?? 0;
+
+    const filteredScopeParts: string[] = [];
+    if (selectedCategories.length > 0) {
+      filteredScopeParts.push(formatCategorySelectionLabel(selectedCategories));
+    }
+    if (selectedSeverities.length > 0) {
+      const isCritHigh =
+        selectedSeverities.length === 2 &&
+        selectedSeverities.includes('critical') &&
+        selectedSeverities.includes('high');
+      filteredScopeParts.push(
+        isCritHigh
+          ? 'Crit/High'
+          : SEVERITY_FILTER_ORDER.filter((s) => selectedSeverities.includes(s))
+              .map((s) => SEVERITY_META[s].label)
+              .join(', ')
+      );
+    }
+    const filteredScopeLabel = filteredScopeParts.join(' · ') || 'bộ lọc hiện tại';
 
     const healthTooltip = [
       `Điểm sức khỏe PR: ${score}/100 (${scoreStyle.label})`,
       `+${summary.totalAdditions} / -${summary.totalDeletions} dòng`,
       deltaSummary
-        ? `So với phiên trước: ✓ Sửa ${deltaSummary.fixed}, Còn ${deltaSummary.persisted}, +${deltaSummary.added} mới${
+        ? `So với phiên trước: Đã sửa ${deltaSummary.fixed}, Còn ${deltaSummary.persisted}, +${deltaSummary.added} mới${
             deltaSummary.carriedOverDismissed > 0
               ? `, Tự giữ ${deltaSummary.carriedOverDismissed} mục đã bỏ qua`
               : ''
@@ -267,7 +220,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
       .filter(Boolean)
       .join(' · ');
 
-    const briefingTooltip = `Xem Bản đồ PR (tổng quan 10 giây) — ${summary.totalFiles} file → ${totalReviewableUnits} nhóm${
+    const briefingTooltip = `Xem Tổng quan PR (Bản đồ PR) — ${summary.totalFiles} file → ${totalReviewableUnits} nhóm${
       summary.noiseFilesCollapsed > 0
         ? ` · đã gom ${summary.noiseFilesCollapsed} file nhiễu`
         : ''
@@ -277,6 +230,10 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     const aiTotalTokens = (aiUsage?.inputTokens ?? 0) + (aiUsage?.outputTokens ?? 0);
     const hasAiActivity = Boolean(
       aiUsage && (aiTotalTokens > 0 || aiUsage.cachedUnits > 0 || aiUsage.budgetNotice)
+    );
+
+    const hasMeaningfulDelta = Boolean(
+      deltaSummary && (deltaSummary.fixed > 0 || deltaSummary.added > 0)
     );
 
     const slopScore = run.slopRadar?.overallSlopScore ?? 0;
@@ -289,19 +246,120 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
 
     const showPrHealerChip = Boolean(pendingCriticalCount > 0 && onOpenPrHealer);
 
-    const priorityItemCount =
-      (externalBlastCount > 0 ? 1 : 0) +
-      (brokenSelectorCount > 0 ? 1 : 0) +
-      (circularCount > 0 ? 1 : 0) +
-      (showSlopChip ? 1 : 0) +
-      (showContractDriftChip ? 1 : 0) +
-      (aiUsage?.budgetNotice && onOpenAiBudget ? 1 : 0) +
-      (showPrHealerChip ? 1 : 0);
+    type PriorityTone = 'danger' | 'warn' | 'violet' | 'sky';
+    interface PriorityAlertItem {
+      id: string;
+      barLabel: string;
+      compactBarLabel: string;
+      stripLabel: string;
+      title: string;
+      tone: PriorityTone;
+      icon: React.ReactNode;
+      onClick: () => void;
+    }
 
-    const hasSeverePriority =
-      externalBlastCount > 0 || circularCount > 0 || showContractDriftChip || showPrHealerChip;
+    const priorityToneClasses: Record<PriorityTone, string> = {
+      danger:
+        'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:bg-rose-500/18 dark:text-rose-300 dark:hover:bg-rose-500/26',
+      warn: 'bg-amber-500/14 text-amber-800 hover:bg-amber-500/22 dark:bg-amber-500/18 dark:text-amber-300 dark:hover:bg-amber-500/26',
+      violet:
+        'bg-violet-500/15 text-violet-800 hover:bg-violet-500/24 dark:bg-violet-500/18 dark:text-violet-300 dark:hover:bg-violet-500/28',
+      sky: 'bg-sky-500/14 text-sky-800 hover:bg-sky-500/22 dark:bg-sky-500/16 dark:text-sky-300 dark:hover:bg-sky-500/24'
+    };
 
-    const showPriorityStrip = !zenMode && !priorityCollapsed && priorityItemCount > 0;
+    const priorityItems: PriorityAlertItem[] = [];
+    if (externalBlastCount > 0) {
+      priorityItems.push({
+        id: 'external-blast',
+        barLabel: `${externalBlastCount} file ngoài PR bị ảnh hưởng`,
+        compactBarLabel: `${externalBlastCount} file ngoài PR`,
+        stripLabel: `${externalBlastCount} file ngoài PR bị ảnh hưởng`,
+        title: 'Mở Sơ đồ Kiến trúc & Blast Radius để xem các file ngoài PR bị ảnh hưởng',
+        tone: 'danger',
+        icon: <AlertTriangle className="h-3 w-3 shrink-0" />,
+        onClick: () => onOpenArchitectureGraph?.()
+      });
+    }
+    if (circularCount > 0) {
+      priorityItems.push({
+        id: 'circular',
+        barLabel: `${circularCount} vòng lặp Circular`,
+        compactBarLabel: `${circularCount} Circular`,
+        stripLabel: `${circularCount} vòng lặp Circular`,
+        title: 'Mở Sơ đồ Kiến trúc để soi các vòng lặp phụ thuộc (Circular Dependency)',
+        tone: 'danger',
+        icon: <RotateCw className="h-3 w-3 shrink-0" />,
+        onClick: () => onOpenArchitectureGraph?.()
+      });
+    }
+    if (showContractDriftChip) {
+      priorityItems.push({
+        id: 'contract-drift',
+        barLabel: `${contractDriftCount} lệch Contract FE↔BE`,
+        compactBarLabel: `${contractDriftCount} lệch API`,
+        stripLabel: `${contractDriftCount} lệch Contract FE↔BE`,
+        title: 'Mở Sơ đồ Kiến trúc Archify để soi lệch API Contract giữa Frontend và Backend',
+        tone: 'danger',
+        icon: <Unplug className="h-3 w-3 shrink-0" />,
+        onClick: () => onOpenArchitectureGraph?.()
+      });
+    }
+    if (showPrHealerChip) {
+      priorityItems.push({
+        id: 'pr-healer',
+        barLabel: `${pendingCriticalCount} lỗi Critical cần sửa`,
+        compactBarLabel: `${pendingCriticalCount} Critical`,
+        stripLabel: `Tự chữa PR (${pendingCriticalCount} Critical)`,
+        title: `Có ${pendingCriticalCount} lỗi Nghiêm trọng — mở Tự chữa PR (PR Healer) để sinh patch & chạy verify tự động`,
+        tone: 'sky',
+        icon: <Wand2 className="h-3 w-3 shrink-0" />,
+        onClick: () => onOpenPrHealer?.()
+      });
+    }
+    if (brokenSelectorCount > 0) {
+      priorityItems.push({
+        id: 'broken-selector',
+        barLabel: `${brokenSelectorCount} selector E2E bị gãy`,
+        compactBarLabel: `${brokenSelectorCount} selector gãy`,
+        stripLabel: `${brokenSelectorCount} selector E2E bị gãy`,
+        title: 'Mở Tự chữa Selector (Autify) để xem & vá nhanh selector E2E bị gãy',
+        tone: 'warn',
+        icon: <Sparkles className="h-3 w-3 shrink-0" />,
+        onClick: () => onOpenVerificationStudio?.('self-healing')
+      });
+    }
+    if (showSlopChip && run.slopRadar) {
+      priorityItems.push({
+        id: 'slop-radar',
+        barLabel: `AI Slop ${run.slopRadar.overallSlopScore}/100`,
+        compactBarLabel: `Slop ${run.slopRadar.overallSlopScore}`,
+        stripLabel: `AI Slop ${run.slopRadar.overallSlopScore}/100`,
+        title: 'Mở Trình chiếu PR 60s & AI Slop Radar để kiểm tra chi tiết dấu hiệu AI Slop',
+        tone: slopScore >= 55 ? 'violet' : 'warn',
+        icon: <Radar className="h-3 w-3 shrink-0" />,
+        onClick: () => onOpenWalkthrough?.()
+      });
+    }
+    if (aiUsage?.budgetNotice && onOpenAiBudget) {
+      priorityItems.push({
+        id: 'ai-budget',
+        barLabel: aiUsage.budgetNotice,
+        compactBarLabel: 'Hạn mức AI',
+        stripLabel: aiUsage.budgetNotice,
+        title: 'Mở Quản lý Hạn mức AI để xem hoặc điều chỉnh ngưỡng',
+        tone: 'warn',
+        icon: <Coins className="h-3 w-3 shrink-0" />,
+        onClick: () => onOpenAiBudget()
+      });
+    }
+
+    const priorityItemCount = priorityItems.length;
+    const singlePriorityItem = priorityItemCount === 1 ? priorityItems[0] : null;
+    const hasSeverePriority = priorityItems.some(
+      (item) => item.tone === 'danger' || item.id === 'pr-healer'
+    );
+
+    const showPriorityStrip = !zenMode && !priorityCollapsed && priorityItemCount >= 2;
 
     return (
       <div className="flex shrink-0 flex-col">
@@ -310,11 +368,12 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
           ref={barRef}
           className="flex h-10 shrink-0 flex-nowrap items-center justify-between gap-1.5 overflow-hidden bg-[var(--bg-elevated)] px-2.5 2xl:gap-2 2xl:px-3"
         >
-          {/* Left: Sidebar Toggle + Health Score Gauge + Compact Briefing Pill + Progress + AI Spend + Delta */}
-          <div className="flex min-w-0 shrink-0 items-center gap-1.5 2xl:gap-2">
+          {/* Left: Sidebar Toggle + Health Gauge | Progress | Tổng quan Button | Priority Alert | Delta / AI Cost */}
+          <div className="flex min-w-0 shrink-0 items-center gap-2 2xl:gap-2.5">
             {onToggleSidebar && (
               <button
                 type="button"
+                data-ui-guide="summary-sidebar-toggle"
                 onClick={onToggleSidebar}
                 aria-pressed={showSidebar}
                 aria-label={showSidebar ? 'Ẩn Sidebar danh sách nhóm' : 'Mở Sidebar danh sách nhóm'}
@@ -329,8 +388,12 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
               </button>
             )}
 
-            {/* 30px Health Score Gauge */}
-            <div className="flex items-center gap-2" title={healthTooltip}>
+            {/* Layer 1 (Passive): 30px Health Score Gauge */}
+            <div
+              data-ui-guide="summary-health-gauge"
+              className="flex items-center gap-2"
+              title={healthTooltip}
+            >
               <div className="relative flex h-[30px] w-[30px] shrink-0 items-center justify-center">
                 <svg className="h-[30px] w-[30px] -rotate-90" viewBox="0 0 30 30">
                   <circle
@@ -376,57 +439,132 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
               )}
             </div>
 
-            {/* Compact Clickable Briefing Pill -> Opens Bản đồ PR (PrBriefingModal) */}
-            {showBriefingPill && (
-              <button
-                type="button"
-                onClick={onOpenBriefing}
-                className="flex shrink-0 items-center gap-1 rounded-full bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] transition-colors hover:bg-[var(--bg-surface-2)] 2xl:px-2.5"
-                title={briefingTooltip}
-              >
-                <MapIcon className="h-3 w-3 shrink-0 text-cyan-700 dark:text-cyan-300" />
-                <span className="whitespace-nowrap font-mono font-semibold text-[var(--text-primary)] tabular-nums">
-                  {summary.totalFiles}
-                </span>
-                <span className="text-[var(--text-muted)]">→</span>
-                <span className="whitespace-nowrap font-mono font-semibold text-violet-700 tabular-nums dark:text-violet-300">
-                  {totalReviewableUnits}
-                </span>
-                {showBriefingUnitWord && (
-                  <span className="whitespace-nowrap font-sans text-[11px] font-medium text-violet-700/90 dark:text-violet-300/90">
-                    nhóm
+            {!run.reviewCompletion &&
+              (reviewQueueCount > 0 || hasPendingFindings || run.status === 'completed') && (
+              <>
+                <span aria-hidden="true" className="h-4 w-px shrink-0 bg-[var(--text-muted)]/20" />
+                {reviewQueueCount > 0 ? (
+                  <button
+                    type="button"
+                    data-ui-guide="summary-progress-pill"
+                    aria-label={reviewQueueLabel}
+                    aria-pressed={reviewQueueActive}
+                    onClick={onToggleReviewQueue}
+                    title={`${reviewQueueActive ? 'Hiển thị tất cả thay đổi' : 'Lọc danh sách nhóm cần xem'} · ${reviewCoverage}`}
+                    className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold whitespace-nowrap tabular-nums transition-colors ${
+                      reviewQueueActive
+                        ? 'bg-amber-500/24 text-amber-900 dark:text-amber-200'
+                        : 'bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300'
+                    }`}
+                  >
+                    {showFullQueueLabel ? reviewQueueLabel : `${reviewQueueCount} cần xem`}
+                    <ChevronRight aria-hidden="true" className="h-3 w-3" />
+                  </button>
+                ) : (
+                  <span
+                    data-ui-guide="summary-progress-pill"
+                    title={reviewCoverage}
+                    className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] font-medium ${
+                      hasPendingFindings ? 'text-amber-800 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    {hasPendingFindings ? <AlertTriangle aria-hidden="true" className="h-3.5 w-3.5" /> : <CheckCheck aria-hidden="true" className="h-3.5 w-3.5" />}
+                    {hasPendingFindings ? 'Còn phát hiện' : 'Đã xử lý hết'}
                   </span>
                 )}
+              </>
+            )}
+
+            {/* Layer 2 (Clickable Action): Distinct Surface Button -> Opens Tổng quan / Bản đồ PR */}
+            {showBriefingPill && (
+              <>
+                <span aria-hidden="true" className="h-4 w-px shrink-0 bg-[var(--text-muted)]/20" />
+                <button
+                  type="button"
+                  data-ui-guide="summary-briefing-pill"
+                  onClick={onOpenBriefing}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-surface-2)]"
+                  title={briefingTooltip}
+                >
+                  <MapIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                  <span className="whitespace-nowrap">Tổng quan</span>
+                </button>
+              </>
+            )}
+
+            {/* Layer 3 (Semantic Alert): Direct 1-click alert if 1 item; collapsible dropdown if >= 2 */}
+            {!zenMode && singlePriorityItem && (
+              <button
+                type="button"
+                data-ui-guide="summary-priority-pill"
+                onClick={singlePriorityItem.onClick}
+                title={singlePriorityItem.title}
+                className={`group inline-flex h-7 max-w-[240px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-semibold transition-colors ${priorityToneClasses[singlePriorityItem.tone]}`}
+              >
+                {singlePriorityItem.icon}
+                <span className="truncate tabular-nums">
+                  {showScoreDetail ? singlePriorityItem.barLabel : singlePriorityItem.compactBarLabel}
+                </span>
+                <ChevronRight className="h-3 w-3 shrink-0 opacity-70 transition-transform group-hover:translate-x-0.5" />
               </button>
             )}
 
-            {/* Compact Live Review Progress Pill */}
-            {showProgressPill && (
-              <div
-                className="flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] 2xl:px-2.5"
-                title={`Đã đánh dấu xem ${reviewedCount}/${totalReviewableUnits} nhóm (${reviewPercent}%)${findingTriageText}`}
+            {!zenMode && priorityItemCount >= 2 && (
+              <button
+                type="button"
+                data-ui-guide="summary-priority-pill"
+                aria-expanded={!priorityCollapsed}
+                onClick={() => handleSetPriorityCollapsed(!priorityCollapsed)}
+                title={
+                  priorityCollapsed
+                    ? `Mở dải Ưu tiên trước (${priorityItemCount} cảnh báo quan trọng)`
+                    : 'Thu gọn dải Ưu tiên trước để tăng diện tích xem code'
+                }
+                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition-colors ${
+                  hasSeverePriority ? priorityToneClasses.danger : priorityToneClasses.warn
+                }`}
               >
-                <span className="whitespace-nowrap font-mono font-medium text-[var(--text-secondary)] tabular-nums">
-                  {reviewedCount}/{totalReviewableUnits}
-                </span>
-                <span className="text-[var(--text-muted)]">·</span>
-                <div className="flex items-center gap-1.5">
-                  <div className="h-1.5 w-8 overflow-hidden rounded-full bg-[var(--bg-surface-2)] 2xl:w-10">
-                    <div
-                      className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-                      style={{ width: `${reviewPercent}%` }}
-                    />
-                  </div>
-                  <span
-                    className={`whitespace-nowrap font-mono font-semibold tabular-nums ${
-                      reviewPercent > 0
-                        ? 'text-emerald-700 dark:text-emerald-300'
-                        : 'text-[var(--text-muted)]'
-                    }`}
-                  >
-                    {reviewPercent}%
+                <AlertTriangle className="h-3 w-3 shrink-0" />
+                {showPriorityWord && <span className="whitespace-nowrap">Ưu tiên</span>}
+                <span className="font-mono text-[10.5px] tabular-nums">({priorityItemCount})</span>
+                <ChevronDown
+                  className={`h-3 w-3 shrink-0 transition-transform ${
+                    priorityCollapsed ? '' : 'rotate-180'
+                  }`}
+                />
+              </button>
+            )}
+
+            {/* Incremental Re-Review Delta Badge (only shown when commits actually fixed or added findings) */}
+            {hasMeaningfulDelta && deltaSummary && showDeltaPill && (
+              <div
+                data-ui-guide="summary-delta-pill"
+                className={`flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[10.5px] font-medium tabular-nums ${
+                  deltaSummary.fixed > 0 && deltaSummary.added === 0
+                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : deltaSummary.added > 0 && deltaSummary.fixed === 0
+                      ? 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                }`}
+                title={`So sánh với phiên trước: Đã sửa ${deltaSummary.fixed}, Còn lại ${deltaSummary.persisted}, Mới thêm ${deltaSummary.added}${
+                  deltaSummary.carriedOverDismissed > 0
+                    ? `, Tự giữ ${deltaSummary.carriedOverDismissed} mục đã bỏ qua`
+                    : ''
+                }`}
+              >
+                {deltaSummary.fixed > 0 && (
+                  <span className="whitespace-nowrap font-semibold text-emerald-700 dark:text-emerald-300">
+                    Đã sửa {deltaSummary.fixed}
                   </span>
-                </div>
+                )}
+                {deltaSummary.fixed > 0 && deltaSummary.added > 0 && (
+                  <span className="text-[var(--text-muted)]">·</span>
+                )}
+                {deltaSummary.added > 0 && (
+                  <span className="whitespace-nowrap font-semibold text-amber-700 dark:text-amber-300">
+                    +{deltaSummary.added} mới
+                  </span>
+                )}
               </div>
             )}
 
@@ -434,6 +572,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
             {onOpenAiBudget && hasAiActivity && showAiCostPill && (
               <button
                 type="button"
+                data-ui-guide="summary-ai-cost-pill"
                 onClick={onOpenAiBudget}
                 title={
                   hasAiActivity && aiUsage
@@ -442,13 +581,13 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                           ? ` · Đã tiết kiệm ${formatCompactTokens(aiUsage.savedInputTokens)} tok (${formatUsd(aiUsage.savedCostUsd)})`
                           : ''
                       }${aiUsage.budgetNotice ? ` · ${aiUsage.budgetNotice}` : ''} — Bấm để mở Quản lý Hạn mức AI`
-                    : 'Chạy AST Only cục bộ — 0 token, $0.00. Bấm để mở Quản lý Hạn mức AI'
+                    : 'Chạy Kiểm tra tĩnh cục bộ — 0 token, $0.00. Bấm để mở Quản lý Hạn mức AI'
                 }
-                className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-1 font-mono text-[10.5px] font-medium tabular-nums transition-colors 2xl:px-2.5 ${
+                className={`flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 font-mono text-[10.5px] font-medium tabular-nums transition-colors ${
                   aiUsage?.budgetNotice
                     ? 'bg-amber-500/16 text-amber-800 hover:bg-amber-500/24 dark:text-amber-300'
                     : hasAiActivity
-                      ? 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-xs hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
                       : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
                 }`}
               >
@@ -468,134 +607,30 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 )}
               </button>
             )}
-
-            {/* Collapsible Priority Alert Toggle Pill (remembers open/collapsed state across runs) */}
-            {!zenMode && priorityItemCount > 0 && (
-              <button
-                type="button"
-                aria-expanded={!priorityCollapsed}
-                onClick={() => handleSetPriorityCollapsed(!priorityCollapsed)}
-                title={
-                  priorityCollapsed
-                    ? `Mở dải Ưu tiên trước (${priorityItemCount} cảnh báo quan trọng)`
-                    : 'Thu gọn dải Ưu tiên trước để tăng diện tích xem code'
-                }
-                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-semibold transition-colors ${
-                  hasSeverePriority
-                    ? 'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:bg-rose-500/18 dark:text-rose-300'
-                    : 'bg-amber-500/14 text-amber-800 hover:bg-amber-500/22 dark:bg-amber-500/18 dark:text-amber-300'
-                }`}
-              >
-                <AlertTriangle className="h-3 w-3 shrink-0" />
-                {showPriorityWord && <span className="whitespace-nowrap">Ưu tiên</span>}
-                <span className="font-mono text-[10px] tabular-nums">({priorityItemCount})</span>
-                <ChevronDown
-                  className={`h-3 w-3 shrink-0 transition-transform ${
-                    priorityCollapsed ? '' : 'rotate-180'
-                  }`}
-                />
-              </button>
-            )}
-
-            {/* Incremental Re-Review Delta Pill */}
-            {deltaSummary && showDeltaPill && (
-              <div
-                className="flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-1 font-mono text-[10px] font-medium tabular-nums 2xl:px-2.5"
-                title={`So sánh với phiên trước: Đã sửa ${deltaSummary.fixed}, Còn lại ${deltaSummary.persisted}, Mới thêm ${deltaSummary.added}${
-                  deltaSummary.carriedOverDismissed > 0
-                    ? `, Tự giữ ${deltaSummary.carriedOverDismissed} mục đã bỏ qua`
-                    : ''
-                }`}
-              >
-                <span className="text-emerald-700 dark:text-emerald-300">
-                  ✓{deltaSummary.fixed}
-                </span>
-                <span className="text-[var(--text-muted)]">·</span>
-                <span className="text-[var(--text-secondary)]">
-                  {deltaSummary.persisted}
-                </span>
-                <span className="text-[var(--text-muted)]">·</span>
-                <span className="text-amber-700 dark:text-amber-300">
-                  +{deltaSummary.added}
-                </span>
-              </div>
-            )}
           </div>
 
-          {/* Right: 5 Responsive Filter Tabs + Unified Bulk Accept + Zen + Inspector Toggle */}
+          {/* Right: Smart Bulk Actions (synced with unified Sidebar filter) + Zen + Inspector Toggle */}
           <div
             data-tour="summary-tabs"
-            className="flex shrink-0 flex-nowrap items-center gap-0.5 2xl:gap-1"
+            className="flex shrink-0 flex-nowrap items-center gap-1 2xl:gap-1.5"
           >
-            {REVIEW_TABS.map((tab) => {
-              const visuals = TAB_VISUALS[tab.id];
-              const isActive = activeTab === tab.id;
-              const total = totalTabCounts[tab.id];
-              const pending = pendingTabCounts[tab.id];
-              const drained = total > 0 && pending === 0;
-              const tabText = showFullTabLabels
-                ? tab.label
-                : showShortTabLabels || isActive
-                  ? SHORT_TAB_LABELS[tab.id]
-                  : null;
-
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => onChangeTab(tab.id)}
-                  title={`${tab.label} (Phím ${tab.hotkey}) — ${tab.tooltip} · ${pending} chờ / ${total} tổng`}
-                  className={`group relative flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium transition-colors 2xl:gap-1.5 2xl:px-2 2xl:text-[11.5px] ${
-                    isActive
-                      ? visuals.activeTextClass
-                      : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {isActive && (
-                    <SlidingTabIndicator
-                      layoutId="cockpit-filter-tab"
-                      className={visuals.pillBgClass}
-                    />
-                  )}
-                  {visuals.icon}
-                  {tabText && <span className="relative z-10 whitespace-nowrap">{tabText}</span>}
-                  {drained ? (
-                    <span className="relative z-10 inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
-                      <Check className="h-2.5 w-2.5 stroke-[3]" />
-                    </span>
-                  ) : (
-                    <span
-                      className={`relative z-10 rounded-full px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums ${
-                        pending === 0
-                          ? 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
-                          : isActive
-                            ? visuals.badgeClass
-                            : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
-                      }`}
-                    >
-                      {pending}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-
-            {activeTab === 'all' && pendingAstCritHighCount > 0 && (
+            {!hasFindingFilter && pendingAstCritHighCount > 0 && (
               <button
                 type="button"
+                data-ui-guide="summary-bulk-ast"
                 disabled={batchBusy}
                 onClick={onAcceptAllAstHigh}
-                title={`Chốt nhanh toàn bộ ${pendingAstCritHighCount} lỗi cứng AST 100% mức Nghiêm trọng/Cao`}
-                className="ml-0.5 inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300 2xl:ml-1 2xl:px-2.5"
+                title={`Chấp nhận nhanh toàn bộ ${pendingAstCritHighCount} lỗi kiểm tra tĩnh mức Nghiêm trọng/Cao`}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300 2xl:px-2.5"
               >
                 <CheckCheck className="h-3.5 w-3.5 shrink-0" />
                 <span className="whitespace-nowrap">
                   {showBulkFullLabel ? (
                     <>
-                      Chốt AST{showScoreDetail ? ' Crit/High' : ''} ({pendingAstCritHighCount})
+                      Chấp nhận lỗi tĩnh{showScoreDetail ? ' Crit/High' : ''} ({pendingAstCritHighCount})
                     </>
                   ) : showBulkCompactLabel ? (
-                    <>AST ({pendingAstCritHighCount})</>
+                    <>Lỗi tĩnh ({pendingAstCritHighCount})</>
                   ) : (
                     <>({pendingAstCritHighCount})</>
                   )}
@@ -603,31 +638,33 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
               </button>
             )}
 
-            {activeTab !== 'all' && activeTabPending > 0 && activeTabMeta && (
-              <div className="ml-0.5 inline-flex shrink-0 items-center gap-0.5 2xl:ml-1 2xl:gap-1">
+            {hasFindingFilter && filteredPendingCount > 0 && (
+              <div className="inline-flex shrink-0 items-center gap-1">
                 <button
                   type="button"
+                  data-ui-guide="summary-bulk-accept-tab"
                   disabled={batchBusy}
-                  onClick={() => onAcceptTabPending(activeTab)}
-                  aria-label={`Chốt toàn bộ ${activeTabPending} lỗi trong tab ${activeTabMeta.shortBulkLabel}`}
-                  title={`Chốt nhanh toàn bộ ${activeTabPending} lỗi đang chờ trong tab ${activeTabMeta.shortBulkLabel}`}
+                  onClick={() => onAcceptTabPending(selectedCategories)}
+                  aria-label={`Chấp nhận toàn bộ ${filteredPendingCount} lỗi đang chờ theo bộ lọc ${filteredScopeLabel}`}
+                  title={`Chấp nhận nhanh toàn bộ ${filteredPendingCount} lỗi đang chờ (${filteredScopeLabel})`}
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/14 px-2 py-1 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 disabled:opacity-50 dark:text-emerald-300 2xl:px-2.5"
                 >
                   <CheckCheck className="h-3.5 w-3.5 shrink-0" />
                   <span className="whitespace-nowrap">
                     {showBulkFullLabel
-                      ? `Chốt hết (${activeTabPending})`
+                      ? `Chấp nhận hết (${filteredPendingCount})`
                       : showBulkCompactLabel
-                        ? `Chốt (${activeTabPending})`
-                        : `(${activeTabPending})`}
+                        ? `Chấp nhận (${filteredPendingCount})`
+                        : `(${filteredPendingCount})`}
                   </span>
                 </button>
                 <button
                   type="button"
+                  data-ui-guide="summary-bulk-dismiss-tab"
                   disabled={batchBusy}
-                  onClick={() => onDismissTabPending(activeTab)}
-                  aria-label={`Bỏ qua toàn bộ ${activeTabPending} lỗi trong tab ${activeTabMeta.shortBulkLabel}`}
-                  title={`Bỏ qua toàn bộ ${activeTabPending} lỗi đang chờ trong tab ${activeTabMeta.shortBulkLabel} (có thể Hoàn tác)`}
+                  onClick={() => onDismissTabPending(selectedCategories)}
+                  aria-label={`Bỏ qua toàn bộ ${filteredPendingCount} lỗi đang chờ theo bộ lọc ${filteredScopeLabel}`}
+                  title={`Bỏ qua toàn bộ ${filteredPendingCount} lỗi đang chờ (${filteredScopeLabel} · có thể Hoàn tác)`}
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-rose-500/14 hover:text-rose-700 disabled:opacity-50 dark:hover:text-rose-300 2xl:px-2.5"
                 >
                   <XCircle className="h-3.5 w-3.5 shrink-0" />
@@ -643,6 +680,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
             {onToggleZenMode && (
               <button
                 type="button"
+                data-ui-guide="summary-zen-toggle"
                 onClick={onToggleZenMode}
                 aria-pressed={zenMode}
                 aria-label={zenMode ? 'Thoát chế độ tập trung Zen' : 'Chế độ tập trung Zen'}
@@ -668,6 +706,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
             {onToggleInspector && (
               <button
                 type="button"
+                data-ui-guide="summary-inspector-toggle"
                 onClick={onToggleInspector}
                 aria-pressed={showInspector}
                 aria-label={showInspector ? 'Ẩn Inspector chi tiết' : 'Mở Inspector chi tiết'}
@@ -677,7 +716,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                     : inspectorAlertCount > 0
                       ? `Mở Inspector phải (${inspectorAlertCount} cảnh báo Critical/vỡ build · Phím ])`
                       : acceptedCount > 0
-                        ? `Mở Inspector phải (${acceptedCount} nhận xét đã chốt · Phím ])`
+                        ? `Mở Inspector phải (${acceptedCount} nhận xét đã chấp nhận · Phím ])`
                         : 'Mở Inspector phải (Phím ])'
                 }
                 className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors ${
@@ -704,7 +743,7 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
           </div>
         </div>
 
-        {/* Smart 1-Line Guided Priority Strip (Hidden in Zen Mode or once dismissed for this run) */}
+        {/* Smart 1-Line Guided Priority Strip (Only expanded when there are >= 2 priority alerts) */}
         <MotionAccordion isOpen={showPriorityStrip}>
           <div className="flex h-8 shrink-0 items-center justify-between gap-2 bg-[var(--bg-surface)]/75 px-3.5">
             <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
@@ -713,111 +752,27 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 <span className="whitespace-nowrap">Ưu tiên trước:</span>
               </span>
 
-              {externalBlastCount > 0 && (
+              {priorityItems.map((item) => (
                 <button
+                  key={item.id}
                   type="button"
-                  onClick={() => onOpenArchitectureGraph?.()}
-                  title="Mở Sơ đồ Kiến trúc & Blast Radius để xem các file ngoài PR bị ảnh hưởng"
-                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-rose-500/13 px-2.5 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:bg-rose-500/16 dark:text-rose-300 dark:hover:bg-rose-500/24"
+                  onClick={item.onClick}
+                  title={item.title}
+                  className={`group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors ${priorityToneClasses[item.tone]}`}
                 >
-                  <AlertTriangle className="h-3 w-3 shrink-0" />
-                  <span className="whitespace-nowrap tabular-nums">
-                    {externalBlastCount} file ngoài PR bị ảnh hưởng
+                  {item.icon}
+                  <span
+                    className={
+                      item.id === 'ai-budget'
+                        ? 'max-w-[360px] truncate'
+                        : 'whitespace-nowrap tabular-nums'
+                    }
+                  >
+                    {item.stripLabel}
                   </span>
                   <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
                 </button>
-              )}
-
-              {brokenSelectorCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => onOpenVerificationStudio?.('self-healing')}
-                  title="Mở Tự chữa Selector (Autify) để xem & vá nhanh selector E2E bị gãy"
-                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-amber-500/14 px-2.5 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/22 dark:bg-amber-500/16 dark:text-amber-300 dark:hover:bg-amber-500/24"
-                >
-                  <Sparkles className="h-3 w-3 shrink-0" />
-                  <span className="whitespace-nowrap tabular-nums">
-                    {brokenSelectorCount} selector E2E bị gãy
-                  </span>
-                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
-                </button>
-              )}
-
-              {circularCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => onOpenArchitectureGraph?.()}
-                  title="Mở Sơ đồ Kiến trúc để soi các vòng lặp phụ thuộc (Circular Dependency)"
-                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-rose-500/13 px-2.5 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:bg-rose-500/16 dark:text-rose-300 dark:hover:bg-rose-500/24"
-                >
-                  <RotateCw className="h-3 w-3 shrink-0" />
-                  <span className="whitespace-nowrap tabular-nums">
-                    {circularCount} vòng lặp Circular
-                  </span>
-                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
-                </button>
-              )}
-
-              {showContractDriftChip && (
-                <button
-                  type="button"
-                  onClick={() => onOpenArchitectureGraph?.()}
-                  title="Mở Sơ đồ Kiến trúc Archify để soi lệch API Contract giữa Frontend và Backend"
-                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-rose-500/13 px-2.5 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-500/20 dark:bg-rose-500/16 dark:text-rose-300 dark:hover:bg-rose-500/24"
-                >
-                  <Unplug className="h-3 w-3 shrink-0" />
-                  <span className="whitespace-nowrap tabular-nums">
-                    {contractDriftCount} lệch Contract FE↔BE
-                  </span>
-                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
-                </button>
-              )}
-
-              {showSlopChip && run.slopRadar && (
-                <button
-                  type="button"
-                  onClick={() => onOpenWalkthrough?.()}
-                  title="Mở Trình chiếu PR 60s & AI Slop Radar để kiểm tra chi tiết dấu hiệu AI Slop"
-                  className={`group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
-                    slopScore >= 55
-                      ? 'bg-violet-500/15 text-violet-800 hover:bg-violet-500/24 dark:bg-violet-500/18 dark:text-violet-300 dark:hover:bg-violet-500/28'
-                      : 'bg-amber-500/14 text-amber-800 hover:bg-amber-500/22 dark:bg-amber-500/16 dark:text-amber-300 dark:hover:bg-amber-500/24'
-                  }`}
-                >
-                  <Radar className="h-3 w-3 shrink-0" />
-                  <span className="whitespace-nowrap font-mono tabular-nums">
-                    AI Slop {run.slopRadar.overallSlopScore}/100
-                  </span>
-                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
-                </button>
-              )}
-
-              {aiUsage?.budgetNotice && onOpenAiBudget && (
-                <button
-                  type="button"
-                  onClick={onOpenAiBudget}
-                  title="Mở Quản lý Hạn mức AI để xem hoặc điều chỉnh ngưỡng"
-                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-2.5 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-300"
-                >
-                  <Coins className="h-3 w-3 shrink-0" />
-                  <span className="max-w-[360px] truncate">{aiUsage.budgetNotice}</span>
-                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
-                </button>
-              )}
-              {pendingCriticalCount > 0 && onOpenPrHealer && (
-                <button
-                  type="button"
-                  onClick={onOpenPrHealer}
-                  title={`Có ${pendingCriticalCount} lỗi Nghiêm trọng — mở Tự chữa PR (PR Healer) để sinh patch & chạy verify tự động`}
-                  className="group inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full bg-sky-500/14 px-2.5 text-[11px] font-medium text-sky-800 transition-colors hover:bg-sky-500/22 dark:bg-sky-500/16 dark:text-sky-300 dark:hover:bg-sky-500/24"
-                >
-                  <Wand2 className="h-3 w-3 shrink-0" />
-                  <span className="whitespace-nowrap">
-                    Tự chữa PR ({pendingCriticalCount} Critical)
-                  </span>
-                  <ChevronRight className="h-3 w-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5" />
-                </button>
-              )}
+              ))}
             </div>
 
             <button

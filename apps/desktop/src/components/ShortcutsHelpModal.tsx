@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRight,
   BookOpen,
   BookOpenCheck,
-  CheckCircle2,
+  Check,
   Compass,
   Cpu,
   Dna,
@@ -14,10 +15,12 @@ import {
   HelpCircle,
   Keyboard,
   Layers,
+  Lightbulb,
   Network,
   Play,
   Plug,
   Radio,
+  ScanEye,
   Search,
   ShieldCheck,
   Sparkles,
@@ -27,9 +30,18 @@ import {
   X,
   Zap
 } from 'lucide-react';
+import {
+  UI_GUIDE_CATALOG,
+  UI_GUIDE_IMPACT_META,
+  UI_GUIDE_KIND_META,
+  UI_GUIDE_SCREEN_META,
+  type UiGuideKind,
+  type UiGuideScreen
+} from '../data/uiGuideCatalog';
+import { UiGuideVisualPreview } from './UiGuideVisualPreview';
 import type { VerificationStudioTab } from './VerificationStudioModal';
 
-export type GuideHubTab = 'quickstart' | 'features' | 'shortcuts';
+export type GuideHubTab = 'quickstart' | 'dictionary' | 'features' | 'shortcuts';
 
 export type GuideHubDemoTarget =
   | 'archify'
@@ -42,7 +54,11 @@ export interface ShortcutsHelpModalProps {
   open: boolean;
   onClose: () => void;
   initialTab?: GuideHubTab;
+  initialDictionaryQuery?: string;
   hasActiveRun?: boolean;
+  detailedHintsEnabled?: boolean;
+  onToggleDetailedHints?: () => void;
+  onStartXRay?: () => void;
   onStartTour?: () => void;
   onStartDemo?: (openAfterDemo?: GuideHubDemoTarget) => void;
   onGoHome?: () => void;
@@ -60,12 +76,73 @@ interface QuickStepItem {
   title: string;
   shortLabel: string;
   summary: string;
+  highlights: string[];
   tip: string;
   keys?: string[];
   accentBg: string;
   accentText: string;
   icon: React.ReactNode;
   actionId: 'demo-or-home' | 'tour-cockpit' | 'palette' | 'archify' | 'verification' | 'rules';
+}
+
+type EngineModeId = 'ast' | 'single-ai' | 'dual-ai';
+
+const ENGINE_MODES: Array<{
+  id: EngineModeId;
+  label: string;
+  badge: string;
+  dotClass: string;
+  activeClass: string;
+  detail: string;
+}> = [
+  {
+    id: 'ast',
+    label: 'AST Only',
+    badge: '~0.5s · 0 token',
+    dotClass: 'bg-emerald-500',
+    activeClass:
+      'bg-emerald-500/12 text-emerald-800 ring-1 ring-emerald-500/30 dark:bg-emerald-500/14 dark:text-emerald-300 dark:ring-emerald-400/35',
+    detail:
+      'Dùng mặc định cho mọi PR: quét AST, Rust ast-grep, tsc, Repo DNA trùng lặp, Drift và Archify chính xác 100%, không cần mạng.'
+  },
+  {
+    id: 'single-ai',
+    label: 'Claude / Codex Sub',
+    badge: 'Soi sâu logic',
+    dotClass: 'bg-amber-500',
+    activeClass:
+      'bg-amber-500/12 text-amber-800 ring-1 ring-amber-500/30 dark:bg-amber-500/14 dark:text-amber-300 dark:ring-amber-400/35',
+    detail:
+      'Tận dụng chính gói CLI sẵn trên máy. Khuyên chạy AST trước rồi bấm “Soi AI từng Unit” cho các component rủi ro cao.'
+  },
+  {
+    id: 'dual-ai',
+    label: 'Cả 2 AI',
+    badge: 'Đối chiếu chéo',
+    dotClass: 'bg-violet-500',
+    activeClass:
+      'bg-violet-500/12 text-violet-800 ring-1 ring-violet-500/30 dark:bg-violet-500/14 dark:text-violet-300 dark:ring-violet-400/35',
+    detail:
+      'Dành cho PR thanh toán, bảo mật hoặc refactor lõi — Claude và Codex đối chiếu chéo, tự gộp lỗi trùng thành 1 danh sách gọn.'
+  }
+];
+
+function renderInlineCode(text: string): React.ReactNode {
+  const parts = text.split(/(`[^`]+`)/g);
+  if (parts.length === 1) return text;
+  return parts.map((part, idx) => {
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="mx-0.5 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--text-primary)]"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
 }
 
 type FeatureCategory = 'all' | 'analysis' | 'architecture' | 'testing' | 'automation';
@@ -113,7 +190,7 @@ const SHORTCUTS: Array<{ keys: string[]; label: string; group: 'nav' | 'triage' 
     group: 'triage'
   },
   { keys: ['c'], label: 'Ẩn / Hiện nhanh toàn bộ thẻ lỗi để đọc code thuần', group: 'triage' },
-  { keys: ['1', '–', '5'], label: 'Chuyển nhanh 5 tab lọc (Tất cả → AI & Thủ công)', group: 'triage' },
+  { keys: ['1', '–', '5'], label: 'Lọc nhanh theo Loại lỗi (Tất cả → AI & Bảo mật)', group: 'triage' },
   { keys: ['G'], label: 'Mở Sơ đồ Kiến trúc & Blast Radius (Archify Pro)', group: 'studio' },
   {
     keys: ['T'],
@@ -133,8 +210,13 @@ const SHORTCUTS: Array<{ keys: string[]; label: string; group: 'nav' | 'triage' 
     label: 'Tìm kiếm trực tiếp nội dung code trong toàn bộ Diff PR',
     group: 'nav'
   },
-  { keys: ['?'], label: 'Mở Trung tâm Hướng dẫn, Phím tắt & Thuật ngữ này', group: 'studio' },
-  { keys: ['Esc'], label: 'Đóng hộp thoại / popover đang mở hoặc bỏ chọn hiện tại', group: 'nav' }
+  { keys: ['?'], label: 'Mở Trung tâm Hướng dẫn, Từ điển UI & Phím tắt này', group: 'studio' },
+  {
+    keys: ['⌘', '⇧', '/'],
+    label: 'Bật / tắt Chế độ Soi giao diện (UI X-Ray) để giải thích mọi nút/badge tại chỗ',
+    group: 'studio'
+  },
+  { keys: ['Esc'], label: 'Đóng hộp thoại / thoát chế độ Soi giao diện hoặc bỏ chọn hiện tại', group: 'nav' }
 ];
 
 const GLOSSARY: Array<{ term: string; badge: string; explanation: string }> = [
@@ -154,7 +236,7 @@ const GLOSSARY: Array<{ term: string; badge: string; explanation: string }> = [
     term: 'Trùng lặp (Repo DNA)',
     badge: 'Chống trùng lặp',
     explanation:
-      'Đối chiếu constant, enum, interface, pipe, validator mới tạo trong PR với toàn bộ tài sản dùng chung sẵn có trong repo để chống AI viết lại cái đã có.'
+      'Đối chiếu constant, enum, interface, pipe, validator mới tạo trong PR với toàn bộ code dùng chung sẵn có trong repo để chống AI viết lại cái đã có.'
   },
   {
     term: 'Lệch chuẩn (Drift)',
@@ -175,10 +257,10 @@ const GLOSSARY: Array<{ term: string; badge: string; explanation: string }> = [
       'Tự sinh kịch bản E2E từ diff, chạy song song bằng Chromium trên máy kèm ảnh chụp, đồng thời dò selector .spec bị gãy do đổi data-testid và đề xuất vá 1-click.'
   },
   {
-    term: 'Shadow Mode (Rule Studio)',
+    term: 'Chỉ theo dõi (Rule Studio)',
     badge: 'Thử luật an toàn',
     explanation:
-      'Chạy thử rule mới viết (tiếng Việt hoặc ast-grep) để đo độ chính xác trước khi bật Enforce — không trừ điểm PR và không tự đẩy bình luận lên GitHub.'
+      'Cho rule mới chạy ngầm để đo độ chính xác trước khi Bật thật — không trừ điểm PR và không tự đẩy bình luận lên GitHub.'
   },
   {
     term: 'Live Watch & MCP Server',
@@ -193,9 +275,14 @@ const QUICK_STEPS: QuickStepItem[] = [
     id: 'step-1',
     stepNo: '01',
     title: 'Nạp PR, nhánh local hoặc Working Tree',
-    shortLabel: 'Nạp PR',
+    shortLabel: 'Nạp PR / Nhánh',
     summary:
-      'Chọn thư mục Git bất kỳ để quét GitHub PR, so sánh nhánh local, thay đổi chưa commit — hoặc mở ngay PR mẫu 129 file chạy xong trong ~0.5 giây.',
+      'Quét GitHub PR, so sánh nhánh local hoặc thay đổi chưa commit ngay trên máy.',
+    highlights: [
+      'Chọn bất kỳ thư mục Git nào — xử lý 100% local, không gửi source code ra ngoài',
+      'Mở nhanh PR mẫu tích hợp sẵn để trải nghiệm đầy đủ tính năng trong ~0.5 giây',
+      'Tự nhận diện file mới sửa so với vòng review trước (Incremental Re-Review)'
+    ],
     tip: 'Đứng trong thư mục dự án ở Terminal, gõ `prism .` để bật thẳng app vào đúng repo.',
     accentBg: 'bg-violet-500/14',
     accentText: 'text-violet-700 dark:text-violet-300',
@@ -205,11 +292,16 @@ const QUICK_STEPS: QuickStepItem[] = [
   {
     id: 'step-2',
     stepNo: '02',
-    title: 'Đọc theo Triplet & Lọc 5 tab ưu tiên',
-    shortLabel: 'Cockpit 3 cột',
+    title: 'Đọc theo Triplet & Bộ lọc hợp nhất',
+    shortLabel: 'Đọc theo Triplet',
     summary:
-      '129 file tự thu gọn thành 41 nhóm logic (48 file nhiễu lock/snap tự gập lại). Dùng phím 1–5 lọc theo Trùng lặp, Lệch chuẩn, Lỗi cứng và chuyển nhóm bằng j/k.',
-    tip: 'Đổi chế độ nhóm Sidebar sang “Trình tự đọc” để đi từ Kiến trúc → Service → Component.',
+      'Tự gom file cùng component (.ts, .html, .scss, .spec) thành 1 nhóm logic và thu gọn file nhiễu.',
+    highlights: [
+      'Lockfile, snapshot và file sinh tự động được gập gọn vào ngăn Nhiễu ở đáy Sidebar',
+      'Bấm 1 nút Bộ lọc trên Sidebar để kết hợp Loại lỗi, Mức độ (Crit/High...), Trạng thái và Ẩn đã xem',
+      'Dùng phím 1–5 lọc nhanh Loại lỗi và phím j/k để chuyển mượt giữa các nhóm'
+    ],
+    tip: 'Đổi chế độ Sidebar sang “Trình tự” để đọc theo mạch kiến trúc: Model → Service → UI.',
     keys: ['j', 'k', '1–5'],
     accentBg: 'bg-sky-500/14',
     accentText: 'text-sky-700 dark:text-sky-300',
@@ -219,11 +311,16 @@ const QUICK_STEPS: QuickStepItem[] = [
   {
     id: 'step-3',
     stepNo: '03',
-    title: 'Chốt nhanh a/d, Auto-fix & Soi AI từng Unit',
-    shortLabel: 'Chốt & Sửa',
+    title: 'Chấp nhận nhanh a/d, Auto-fix & Soi AI từng Unit',
+    shortLabel: 'Chấp nhận & Sửa AI',
     summary:
-      'Thẻ lỗi nằm ngay dưới dòng diff: bấm a chấp nhận, d bỏ qua (Hoàn tác 5s), bấm “Sửa trực tiếp” để ghi thẳng file local (có Undo) hoặc gọi Claude/Codex soi riêng 1 Unit.',
-    tip: 'Bấm phím Z bật Zen Mode để đọc code toàn màn hình; bấm O nhảy thẳng sang Cursor/VS Code.',
+      'Duyệt thẻ lỗi ngay dưới dòng diff bằng bàn phím, ghi bản vá trực tiếp hoặc gọi AI soi riêng từng Unit.',
+    highlights: [
+      'Bấm `a` để chấp nhận, `d` để bỏ qua — mọi thao tác đều có Hoàn tác trong 5 giây',
+      'Bấm “Áp dụng sửa file” để ghi bản sửa thẳng vào file local kèm nút Hoàn tác 1-click',
+      'Gọi Claude/Codex soi sâu riêng 1 Unit rủi ro cao thay vì tốn token quét cả PR'
+    ],
+    tip: 'Bấm phím `Z` bật Zen Mode đọc code toàn màn hình; bấm `O` nhảy thẳng sang Cursor / VS Code.',
     keys: ['a', 'd', 'Z'],
     accentBg: 'bg-emerald-500/14',
     accentText: 'text-emerald-700 dark:text-emerald-300',
@@ -234,10 +331,15 @@ const QUICK_STEPS: QuickStepItem[] = [
     id: 'step-4',
     stepNo: '04',
     title: 'Soi Sơ đồ Kiến trúc & Blast Radius',
-    shortLabel: 'Archify Pro',
+    shortLabel: 'Sơ đồ Kiến trúc',
     summary:
-      'Nhìn toàn bộ 6 swimlane kiến trúc, các mũi tên đỏ báo caller ngoài PR bị vỡ chữ ký (TS2554) hoặc vòng lặp Circular, xem Luồng Sequence và đối chiếu Trước ↔ Sau PR.',
-    tip: 'Bấm trực tiếp vào 1 node (như BaseApiService) để spotlight toàn bộ nhánh ảnh hưởng.',
+      'Nhìn toàn cảnh luồng phụ thuộc giữa các module và bắt ngay caller ngoài PR bị vỡ chữ ký.',
+    highlights: [
+      '6 swimlane kiến trúc với mũi tên đỏ cảnh báo caller gãy build (TS2554) và vòng lặp Circular',
+      'Lọc nhanh theo Chỉ lỗi, Circular, Blast Radius ngoài PR hoặc Import chéo',
+      'Xuất sơ đồ ra ảnh PNG hoặc HTML offline để đính kèm thảo luận cùng team'
+    ],
+    tip: 'Bấm trực tiếp vào bất kỳ node nào (vd: `BaseApiService`) để spotlight toàn bộ nhánh ảnh hưởng.',
     keys: ['G'],
     accentBg: 'bg-indigo-500/14',
     accentText: 'text-indigo-700 dark:text-indigo-300',
@@ -248,9 +350,14 @@ const QUICK_STEPS: QuickStepItem[] = [
     id: 'step-5',
     stepNo: '05',
     title: 'Xác minh Runtime: E2E · Autify · Visual Diff',
-    shortLabel: 'Kiểm thử AI',
+    shortLabel: 'Xác minh Runtime',
     summary:
-      'Chạy 6 kịch bản E2E song song bằng Chromium thật (~2 giây), Autify tự tìm & vá selector .spec bị gãy, kéo thanh Visual Diff so sánh pixel và lấy cấu hình MCP Server.',
+      'Kiểm chứng hành vi thực tế bằng Chromium thật trên máy thay vì chỉ đọc diff tĩnh.',
+    highlights: [
+      'TestSprite tự sinh và chạy song song kịch bản E2E bằng Chrome sẵn có kèm ảnh chụp kết quả',
+      'Autify tự tìm selector `.spec` bị gãy khi đổi `data-testid` và đề xuất vá 1-click',
+      'Kéo thanh trượt Visual Diff so sánh pixel Trước ↔ Sau và lấy nhanh cấu hình MCP Server'
+    ],
     tip: 'Dùng chế độ Chromium Sandbox khi chưa bật dev server — hoặc dán URL localhost để test live.',
     keys: ['T'],
     accentBg: 'bg-cyan-500/14',
@@ -264,8 +371,13 @@ const QUICK_STEPS: QuickStepItem[] = [
     title: 'Rule Studio, Xuất Review & Live Watch',
     shortLabel: 'Rule & Xuất PR',
     summary:
-      'Tự nhập quy ước từ CLAUDE.md/REVIEW.md hoặc gõ tiếng Việt biên dịch ra Rust ast-grep. Xuất comment lên GitHub PR, copy Fix Prompt cho AI và bật Live Watch xem lỗi giảm real-time.',
-    tip: 'Rule mới luôn nên bật Shadow Mode trước để kiểm chứng độ chính xác trên PR thật.',
+      'Biến quy ước của team thành rule kiểm tra tự động, xuất review và theo dõi lỗi giảm real-time.',
+    highlights: [
+      'Nhập quy ước từ `CLAUDE.md` / `REVIEW.md` hoặc mô tả tiếng Việt biên dịch ra Rust ast-grep',
+      'Xác nhận kết quả review bằng nút chính. Menu ⋯ có Xuất Review và Copy Fix Prompt.',
+      'Bật Live Watch để tự quét lại mỗi khi lưu file và theo dõi số lỗi giảm tức thì'
+    ],
+    tip: 'Rule mới luôn nên để Chỉ theo dõi trước để kiểm chứng độ chính xác trên PR thật.',
     keys: ['⌘', 'K'],
     accentBg: 'bg-amber-500/14',
     accentText: 'text-amber-700 dark:text-amber-300',
@@ -296,7 +408,7 @@ const FEATURE_GUIDE: FeatureGuideItem[] = [
     accentText: 'text-rose-700 dark:text-rose-300',
     icon: <ShieldCheck className="h-4 w-4" />,
     problem: 'Bắt ngay rò rỉ RxJS, lỗi biên dịch tsc, trộn inject()/constructor() không cần tốn token AI.',
-    howTo: 'Bấm “Chốt tất cả AST nghiêm trọng” ở thanh tóm tắt trên cùng để duyệt loạt lỗi chắc chắn 100%.',
+    howTo: 'Bấm “Chấp nhận lỗi tĩnh Crit/High” ở thanh tóm tắt trên cùng để duyệt loạt lỗi chắc chắn 100%.',
     shortcutOrCmd: 'Phím 3 / 4'
   },
   {
@@ -314,8 +426,8 @@ const FEATURE_GUIDE: FeatureGuideItem[] = [
   {
     id: 'archify-pro',
     category: 'architecture',
-    title: 'Archify Pro Multi-Diagram (3 Sơ đồ)',
-    tag: '6 Swimlane · Sequence · Trước↔Sau',
+    title: 'Archify Studio · Kiến trúc & Blast Radius',
+    tag: '6 Swimlane · Blast Radius · PNG/HTML',
     accentBg: 'bg-indigo-500/14',
     accentText: 'text-indigo-700 dark:text-indigo-300',
     icon: <Network className="h-4 w-4" />,
@@ -333,7 +445,7 @@ const FEATURE_GUIDE: FeatureGuideItem[] = [
     accentBg: 'bg-emerald-500/14',
     accentText: 'text-emerald-700 dark:text-emerald-300',
     icon: <FlaskConical className="h-4 w-4" />,
-    problem: 'Code sạch AST nhưng chạy lên trình duyệt vẫn có thể lỗi runtime, vỡ API contract hoặc console error.',
+    problem: 'Code sạch kiểm tra tĩnh nhưng chạy lên trình duyệt vẫn có thể lỗi runtime, vỡ API contract hoặc console error.',
     howTo: 'Bấm T → bấm “Chạy kiểm thử” (dùng luôn Chrome có sẵn trên máy) để xem ảnh chụp + phân tích nguyên nhân gốc.',
     shortcutOrCmd: 'Phím T',
     actionLabel: 'Mở TestSprite',
@@ -348,8 +460,8 @@ const FEATURE_GUIDE: FeatureGuideItem[] = [
     accentText: 'text-amber-700 dark:text-amber-300',
     icon: <Wand2 className="h-4 w-4" />,
     problem: 'PR đổi data-testid hoặc text nút bấm làm hỏng hàng loạt file kiểm thử E2E mà reviewer dễ bỏ sót.',
-    howTo: 'Badge đỏ trên nút “Kiểm thử AI” báo ngay số selector gãy; mở tab Tự chữa Selector để áp dụng vá tự động.',
-    shortcutOrCmd: 'Phím T → Tab 2',
+    howTo: 'Badge đỏ trên nút “Kiểm thử AI” và nút “Labs (2)” báo ngay số selector gãy; mở Tự chữa Selector để áp dụng vá tự động.',
+    shortcutOrCmd: 'Phím T → Labs (2)',
     actionLabel: 'Mở Tự chữa',
     actionId: 'verification-heal'
   },
@@ -362,8 +474,8 @@ const FEATURE_GUIDE: FeatureGuideItem[] = [
     accentText: 'text-fuchsia-700 dark:text-fuchsia-300',
     icon: <Zap className="h-4 w-4" />,
     problem: 'Thay đổi CSS/layout nhỏ dễ làm lệch giao diện mà đọc diff code thuần không thể hình dung.',
-    howTo: 'Mở tab Visual Diff trong Trung tâm Xác minh, kéo thanh trượt giữa hoặc bật bản đồ nhiệt Pixel Diff.',
-    shortcutOrCmd: 'Phím T → Tab 3',
+    howTo: 'Mở tab Visual Diff trong mục Labs (2) của Trung tâm Xác minh, kéo thanh trượt giữa hoặc bật bản đồ nhiệt Pixel Diff.',
+    shortcutOrCmd: 'Phím T → Labs (2)',
     actionLabel: 'Mở Visual Diff',
     actionId: 'verification-visual'
   },
@@ -376,7 +488,7 @@ const FEATURE_GUIDE: FeatureGuideItem[] = [
     accentText: 'text-violet-700 dark:text-violet-300',
     icon: <BookOpenCheck className="h-4 w-4" />,
     problem: 'Mỗi team có quy ước riêng nhưng viết rule ESLint/AST thủ công quá mất công và dễ sinh false positive.',
-    howTo: 'Bấm Import từ CLAUDE.md/REVIEW.md, hoặc gõ mô tả tiếng Việt → Dry-Run trên PR hiện tại → lưu Shadow Mode.',
+    howTo: 'Bấm Import từ CLAUDE.md/REVIEW.md, hoặc gõ mô tả tiếng Việt → Chạy thử trên PR hiện tại → lưu ở chế độ Chỉ theo dõi.',
     shortcutOrCmd: 'Menu ⚙ → Rule Studio',
     actionLabel: 'Mở Rule Studio',
     actionId: 'rules'
@@ -437,7 +549,11 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
   open,
   onClose,
   initialTab = 'quickstart',
+  initialDictionaryQuery = '',
   hasActiveRun = false,
+  detailedHintsEnabled = true,
+  onToggleDetailedHints,
+  onStartXRay,
   onStartTour,
   onStartDemo,
   onGoHome,
@@ -450,8 +566,12 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<GuideHubTab>(initialTab);
   const [selectedStepId, setSelectedStepId] = useState<string>('step-1');
+  const [selectedEngine, setSelectedEngine] = useState<EngineModeId>('ast');
   const [featureCat, setFeatureCat] = useState<FeatureCategory>('all');
   const [shortcutQuery, setShortcutQuery] = useState('');
+  const [dictQuery, setDictQuery] = useState(initialDictionaryQuery);
+  const [dictScreen, setDictScreen] = useState<'all' | UiGuideScreen>('all');
+  const [dictKind, setDictKind] = useState<'all' | UiGuideKind>('all');
   const [canScrollGlossaryDown, setCanScrollGlossaryDown] = useState(false);
   const glossaryListRef = useRef<HTMLDivElement | null>(null);
 
@@ -469,8 +589,68 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
     if (open) {
       setActiveTab(initialTab);
       setShortcutQuery('');
+      setDictQuery(initialDictionaryQuery);
+      setDictScreen('all');
+      setDictKind('all');
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, initialDictionaryQuery]);
+
+  // Keyboard navigation on Lộ trình tab (←/→/↑/↓ and 1-6)
+  useEffect(() => {
+    if (!open || activeTab !== 'quickstart') return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+      const curIdx = QUICK_STEPS.findIndex((s) => s.id === selectedStepId);
+      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        const nextIdx = (curIdx + 1) % QUICK_STEPS.length;
+        setSelectedStepId(QUICK_STEPS[nextIdx].id);
+      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const prevIdx = (curIdx - 1 + QUICK_STEPS.length) % QUICK_STEPS.length;
+        setSelectedStepId(QUICK_STEPS[prevIdx].id);
+      } else if (event.key >= '1' && event.key <= '6') {
+        const idx = Number(event.key) - 1;
+        if (QUICK_STEPS[idx]) {
+          event.preventDefault();
+          setSelectedStepId(QUICK_STEPS[idx].id);
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, activeTab, selectedStepId]);
+
+  const filteredDictionary = useMemo(() => {
+    const q = dictQuery.trim().toLowerCase();
+    const matched = UI_GUIDE_CATALOG.filter((entry) => {
+      if (dictScreen !== 'all' && entry.screen !== dictScreen) return false;
+      if (dictKind !== 'all' && entry.kind !== dictKind) return false;
+      if (!q) return true;
+      return (
+        entry.title.toLowerCase().includes(q) ||
+        entry.meaning.toLowerCase().includes(q) ||
+        entry.onClickResult.toLowerCase().includes(q) ||
+        (entry.shortcut?.toLowerCase().includes(q) ?? false) ||
+        (entry.keywords?.some((kw) => kw.toLowerCase().includes(q)) ?? false) ||
+        UI_GUIDE_SCREEN_META[entry.screen].label.toLowerCase().includes(q)
+      );
+    });
+    if (!q) return matched;
+    const score = (entry: (typeof UI_GUIDE_CATALOG)[number]) => {
+      let s = 0;
+      if (entry.title.toLowerCase().includes(q)) s += 100;
+      if (entry.keywords?.some((kw) => kw.toLowerCase().includes(q))) s += 45;
+      if (entry.shortcut?.toLowerCase().includes(q)) s += 30;
+      if (entry.meaning.toLowerCase().includes(q)) s += 12;
+      if (entry.onClickResult.toLowerCase().includes(q)) s += 8;
+      return s;
+    };
+    return [...matched].sort((a, b) => score(b) - score(a));
+  }, [dictQuery, dictScreen, dictKind]);
 
   const filteredFeatures = useMemo(() => {
     if (featureCat === 'all') return FEATURE_GUIDE;
@@ -613,19 +793,26 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
   const getQuickActionLabel = (actionId: QuickStepItem['actionId']) => {
     switch (actionId) {
       case 'demo-or-home':
-        return hasActiveRun ? 'Về Launchpad' : 'Mở PR mẫu';
+        return hasActiveRun ? 'Về màn hình chính' : 'Mở PR mẫu';
       case 'tour-cockpit':
         return 'Chạy Tour 6 bước';
       case 'palette':
-        return 'Thử bảng lệnh ⌘K';
+        return 'Mở bảng lệnh ⌘K';
       case 'archify':
-        return hasActiveRun ? 'Mở Archify' : 'Mở PR mẫu trước';
+        return hasActiveRun ? 'Mở Sơ đồ Archify' : 'Xem Archify trên PR mẫu';
       case 'verification':
-        return hasActiveRun ? 'Mở Kiểm thử AI' : 'Mở PR mẫu trước';
+        return hasActiveRun ? 'Mở Trung tâm Kiểm thử' : 'Thử Kiểm thử trên PR mẫu';
       case 'rules':
         return 'Mở Rule Studio';
     }
   };
+
+  const selectedStepIndex = Math.max(
+    0,
+    QUICK_STEPS.findIndex((s) => s.id === selectedStepId)
+  );
+  const activeStep = QUICK_STEPS[selectedStepIndex] ?? QUICK_STEPS[0];
+  const activeEngine = ENGINE_MODES.find((e) => e.id === selectedEngine) ?? ENGINE_MODES[0];
 
   return (
     <div
@@ -633,45 +820,45 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="prism-modal animate-fade-slide-up flex h-[86vh] max-h-[820px] w-full max-w-5xl flex-col overflow-hidden rounded-2xl"
+        className="prism-modal animate-fade-slide-up flex h-[84vh] max-h-[760px] w-full max-w-[960px] flex-col overflow-hidden rounded-2xl"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-label="Trung tâm Hướng dẫn PrismReview"
       >
-        {/* Compact Single-Row Borderless Tonal Header */}
-        <div className="flex items-center justify-between gap-3 bg-[var(--bg-elevated)]/75 px-5 py-2.5">
+        {/* Clean Minimal Header */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 bg-[var(--bg-elevated)]/80 px-5 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/22 via-indigo-500/18 to-cyan-500/22 text-violet-700 dark:text-violet-300">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/20 via-indigo-500/18 to-cyan-500/20 text-violet-700 dark:text-violet-300">
               <Compass className="h-4 w-4" />
             </div>
-            <div className="min-w-0">
-              <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]">
-                Hướng dẫn PrismReview
-              </h2>
-              <p className="truncate text-[11px] text-[var(--text-muted)]">
-                Lộ trình 5 phút · Tính năng · Phím tắt
-              </p>
-            </div>
+            <h2 className="truncate text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
+              Hướng dẫn PrismReview
+            </h2>
           </div>
 
-          {/* 3-Tab Tonal Segmented Pill */}
-          <div className="flex shrink-0 items-center gap-0.5 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
+          {/* 4-Tab Tonal Segmented Pill */}
+          <div className="flex shrink-0 flex-wrap items-center gap-0.5 rounded-xl bg-[var(--bg-canvas)]/75 p-1">
             {(
               [
                 {
                   id: 'quickstart' as const,
-                  label: 'Lộ trình 5 phút',
+                  label: 'Lộ trình',
                   icon: <Sparkles className="h-3.5 w-3.5" />
                 },
                 {
+                  id: 'dictionary' as const,
+                  label: 'Từ điển UI',
+                  icon: <ScanEye className="h-3.5 w-3.5" />
+                },
+                {
                   id: 'features' as const,
-                  label: 'Toàn bộ tính năng',
+                  label: 'Tính năng',
                   icon: <BookOpen className="h-3.5 w-3.5" />
                 },
                 {
                   id: 'shortcuts' as const,
-                  label: 'Phím tắt & Thuật ngữ',
+                  label: 'Phím tắt',
                   icon: <Keyboard className="h-3.5 w-3.5" />
                 }
               ] as const
@@ -725,184 +912,477 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
 
         {/* Body Content */}
         <div
-          className={`min-h-0 flex-1 px-5 py-3.5 ${
-            activeTab === 'shortcuts'
+          className={`min-h-0 flex-1 px-5 py-4 ${
+            activeTab === 'shortcuts' || activeTab === 'quickstart'
               ? 'flex flex-col overflow-y-auto md:overflow-hidden'
               : 'overflow-y-auto'
           }`}
         >
-          {/* TAB 1: 5-Minute Newcomer Workflow */}
+          {/* TAB 1: Interactive 6-Step Spotlight Workflow */}
           {activeTab === 'quickstart' && (
-            <div className="flex flex-col gap-3">
-              {/* Visual 6-Step Connected Pipeline Strip */}
-              <div className="rounded-2xl bg-[var(--bg-canvas)]/65 p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
-                  <div className="flex items-center gap-2">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-violet-500/14 px-2.5 py-0.5 text-[10.5px] font-semibold text-violet-700 dark:text-violet-300">
-                      <Zap className="h-3 w-3" />
-                      Quy trình chuẩn 6 bước
+            <div className="flex min-h-0 flex-1 flex-col gap-3.5">
+              {/* Main Master-Detail Area */}
+              <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[260px_minmax(0,1fr)]">
+                {/* Left Column: Clean 6-Step Journey Rail */}
+                <nav
+                  aria-label="Các bước quy trình review"
+                  className="flex flex-col gap-1 overflow-y-auto rounded-2xl bg-[var(--bg-canvas)]/55 p-2"
+                >
+                  <div className="flex items-center justify-between px-2 pb-1.5 pt-0.5">
+                    <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Quy trình 6 bước
                     </span>
-                    <span className="text-xs text-[var(--text-secondary)]">
-                      Bấm vào từng bước để xem mẹo thực chiến hoặc bấm{' '}
-                      <strong className="font-semibold text-[var(--text-primary)]">
-                        Tour tương tác
-                      </strong>{' '}
-                      để app chỉ dẫn trực tiếp trên màn hình.
+                    <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                      {selectedStepIndex + 1}/6
                     </span>
                   </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
                   {QUICK_STEPS.map((st, idx) => {
-                    const isSelected = selectedStepId === st.id;
+                    const isSelected = st.id === activeStep.id;
                     return (
                       <button
                         key={st.id}
                         type="button"
+                        aria-current={isSelected ? 'step' : undefined}
                         onClick={() => setSelectedStepId(st.id)}
-                        className={`group relative flex items-center gap-2 rounded-xl px-2.5 py-2 text-left transition-all ${
+                        className={`group flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150 ${
                           isSelected
-                            ? 'bg-[var(--bg-surface)] shadow-[var(--shadow-card)]'
-                            : 'bg-[var(--bg-surface)]/45 hover:bg-[var(--bg-surface)]/80'
+                            ? 'bg-white ring-1 ring-inset ring-indigo-500/35 shadow-[0_6px_18px_-8px_rgba(79,70,229,0.22),0_1px_4px_-1px_rgba(15,23,42,0.06)] dark:bg-[#191d2c] dark:ring-indigo-400/40 dark:shadow-[0_8px_22px_-8px_rgba(0,0,0,0.65)]'
+                            : 'hover:bg-[var(--bg-hover)]'
                         }`}
                       >
-                        <span
-                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg font-mono text-[10.5px] font-bold ${
-                            isSelected
-                              ? 'bg-violet-500 text-white'
-                              : `${st.accentBg} ${st.accentText}`
-                          }`}
-                        >
-                          {st.stepNo}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-[11.5px] font-semibold text-[var(--text-primary)]">
-                            {st.shortLabel}
-                          </div>
-                          <div className="text-[10px] text-[var(--text-muted)]">
-                            Bước {idx + 1}/6
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg font-mono text-[11px] font-bold transition-colors ${
+                              isSelected
+                                ? 'bg-violet-600 text-white shadow-xs dark:bg-violet-500'
+                                : `${st.accentBg} ${st.accentText}`
+                            }`}
+                          >
+                            {st.stepNo}
+                          </span>
+                          <div className="min-w-0">
+                            <div
+                              className={`truncate text-[12px] leading-snug ${
+                                isSelected
+                                  ? 'font-semibold text-[var(--text-primary)]'
+                                  : 'font-medium text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {st.shortLabel}
+                            </div>
+                            <div className="text-[10px] text-[var(--text-muted)]">
+                              Bước {idx + 1}
+                            </div>
                           </div>
                         </div>
+
+                        {st.keys && (
+                          <kbd
+                            className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
+                              isSelected
+                                ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
+                                : 'bg-[var(--bg-surface-2)]/80 text-[var(--text-muted)]'
+                            }`}
+                          >
+                            {st.keys[0]}
+                          </kbd>
+                        )}
+                      </button>
+                    );
+                  })}
+                </nav>
+
+                {/* Right Column: Focused Step Spotlight Stage */}
+                <div className="flex min-h-0 flex-col justify-between gap-4 overflow-y-auto rounded-2xl bg-[var(--bg-surface)] p-5 ring-1 ring-slate-900/[0.06] shadow-[0_2px_10px_-4px_rgba(15,23,42,0.08)] dark:bg-[#141724] dark:ring-white/[0.06]">
+                  <div className="flex flex-col gap-4">
+                    {/* Top Meta + Keys */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${activeStep.accentBg} ${activeStep.accentText}`}
+                        >
+                          {activeStep.icon}
+                        </span>
+                        <span className="inline-flex items-center rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                          BƯỚC {activeStep.stepNo} / 06
+                        </span>
+                      </div>
+
+                      {activeStep.keys && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10.5px] text-[var(--text-muted)]">Phím nhanh:</span>
+                          {activeStep.keys.map((k) => (
+                            <kbd
+                              key={k}
+                              className="rounded-md bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)]"
+                            >
+                              {k}
+                            </kbd>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Title & Crisp 1-Sentence Summary */}
+                    <div>
+                      <h3 className="text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
+                        {activeStep.title}
+                      </h3>
+                      <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+                        {activeStep.summary}
+                      </p>
+                    </div>
+
+                    {/* 3 Scannable Highlights */}
+                    <ul className="flex flex-col gap-2.5">
+                      {activeStep.highlights.map((item, idx) => (
+                        <li
+                          key={idx}
+                          className="flex items-start gap-2.5 text-[12.5px] leading-relaxed text-[var(--text-primary)]"
+                        >
+                          <span
+                            className={`mt-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-full ${activeStep.accentBg} ${activeStep.accentText}`}
+                          >
+                            <Check className="h-2.5 w-2.5 stroke-[3]" />
+                          </span>
+                          <span className="text-[var(--text-secondary)]">
+                            {renderInlineCode(item)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+
+                    {/* Clean Pro Tip Callout */}
+                    <div className="flex items-start gap-2.5 rounded-xl bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                      <Lightbulb className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <div>
+                        <span className="font-semibold text-[var(--text-primary)]">Mẹo nhanh: </span>
+                        {renderInlineCode(activeStep.tip)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Step Action Bar & Prev/Next Controls */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => runQuickAction(activeStep.actionId)}
+                      className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[12px] font-semibold"
+                    >
+                      <span>{getQuickActionLabel(activeStep.actionId)}</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={selectedStepIndex === 0}
+                        onClick={() =>
+                          setSelectedStepId(QUICK_STEPS[Math.max(0, selectedStepIndex - 1)].id)
+                        }
+                        className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/80 px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-40"
+                      >
+                        <ArrowLeft className="h-3.5 w-3.5" />
+                        <span>Trước</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={selectedStepIndex === QUICK_STEPS.length - 1}
+                        onClick={() =>
+                          setSelectedStepId(
+                            QUICK_STEPS[Math.min(QUICK_STEPS.length - 1, selectedStepIndex + 1)].id
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/80 px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-violet-500/16 hover:text-violet-700 disabled:pointer-events-none disabled:opacity-40 dark:hover:text-violet-200"
+                      >
+                        <span>Tiếp theo</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Compact Interactive Engine Selector Strip */}
+              <div className="shrink-0 rounded-2xl bg-[var(--bg-canvas)]/55 px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
+                    <Cpu className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
+                    <span>Chọn động cơ quét:</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {ENGINE_MODES.map((eng) => {
+                      const active = eng.id === activeEngine.id;
+                      return (
+                        <button
+                          key={eng.id}
+                          type="button"
+                          onClick={() => setSelectedEngine(eng.id)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-all ${
+                            active
+                              ? eng.activeClass
+                              : 'bg-[var(--bg-surface)]/70 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full ${eng.dotClass}`} />
+                          <span className="font-semibold">{eng.label}</span>
+                          <span className="hidden opacity-75 sm:inline">· {eng.badge}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                  {activeEngine.detail}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: Visual UI Dictionary — Buttons, Badges & Icons */}
+          {activeTab === 'dictionary' && (
+            <div className="flex flex-col gap-3.5">
+              {/* Top Interactive Helper Bar: UI X-Ray CTA + Detailed Hover Hints Toggle */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-violet-500/10 px-4 py-3">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-violet-500/18 text-violet-700 dark:text-violet-300">
+                    <ScanEye className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      Muốn xem giải thích trực tiếp ngay trên màn hình đang mở?
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Bật chế độ Soi giao diện để rê chuột hoặc bấm vào bất kỳ nút/badge nào mà không sợ bấm nhầm.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {onToggleDetailedHints && (
+                    <button
+                      type="button"
+                      onClick={onToggleDetailedHints}
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold transition-colors ${
+                        detailedHintsEnabled
+                          ? 'bg-emerald-500/16 text-emerald-800 hover:bg-emerald-500/24 dark:text-emerald-200'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          detailedHintsEnabled ? 'bg-emerald-500' : 'bg-[var(--text-muted)]'
+                        }`}
+                      />
+                      <span>
+                        Gợi ý khi rê chuột: {detailedHintsEnabled ? 'Đang bật' : 'Đang tắt'}
+                      </span>
+                    </button>
+                  )}
+                  {onStartXRay && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onStartXRay();
+                      }}
+                      className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold"
+                    >
+                      <ScanEye className="h-3.5 w-3.5" />
+                      <span>Bật Soi giao diện</span>
+                      <kbd className="rounded bg-white/15 px-1 py-0 font-mono text-[10px]">
+                        ⌘⇧/
+                      </kbd>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Search + Screen & Kind Filters */}
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative min-w-[220px] flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                    <input
+                      type="text"
+                      value={dictQuery}
+                      onChange={(e) => setDictQuery(e.target.value)}
+                      placeholder="Tìm nút, badge, icon hoặc tác dụng (vd: nhánh lớn, bỏ qua, cô lập, 2/2, shadow, zen)..."
+                      className="w-full rounded-xl bg-[var(--bg-surface-2)]/80 py-2 pl-8 pr-8 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                    />
+                    {dictQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setDictQuery('')}
+                        aria-label="Xóa từ khóa tìm kiếm"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Kind Filter Pills */}
+                  <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
+                    {(
+                      [
+                        ['all', `Tất cả (${UI_GUIDE_CATALOG.length})`],
+                        ['button', 'Nút bấm'],
+                        ['badge', 'Badge'],
+                        ['icon', 'Icon']
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setDictKind(id)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          dictKind === id
+                            ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Screen Filter Strip */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setDictScreen('all')}
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      dictScreen === 'all'
+                        ? 'bg-violet-500/18 text-violet-700 dark:text-violet-200'
+                        : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Mọi màn hình
+                  </button>
+                  {(Object.keys(UI_GUIDE_SCREEN_META) as UiGuideScreen[]).map((screenId) => {
+                    const active = dictScreen === screenId;
+                    const count = UI_GUIDE_CATALOG.filter((e) => e.screen === screenId).length;
+                    return (
+                      <button
+                        key={screenId}
+                        type="button"
+                        onClick={() => setDictScreen(screenId)}
+                        className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'bg-violet-500/18 text-violet-700 dark:text-violet-200'
+                            : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {UI_GUIDE_SCREEN_META[screenId].shortLabel}{' '}
+                        <span className="font-mono text-[10px] opacity-75">({count})</span>
                       </button>
                     );
                   })}
                 </div>
               </div>
 
-              {/* 2×3 Interactive Step Cards */}
-              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
-                {QUICK_STEPS.map((st) => {
-                  const isSelected = selectedStepId === st.id;
+              {/* Impact Legend Strip */}
+              <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[var(--bg-canvas)]/55 px-3 py-2 text-[10.5px] text-[var(--text-muted)]">
+                <span className="font-semibold text-[var(--text-secondary)]">Ký hiệu độ an toàn:</span>
+                {(
+                  [
+                    'safe-read',
+                    'undoable',
+                    'writes-disk',
+                    'uses-ai',
+                    'github-confirm',
+                    'destructive-confirm'
+                  ] as const
+                ).map((imp) => {
+                  const meta = UI_GUIDE_IMPACT_META[imp];
                   return (
-                    <div
-                      key={st.id}
-                      onMouseEnter={() => setSelectedStepId(st.id)}
-                      className={`flex flex-col justify-between gap-2 rounded-2xl p-3 transition-all ${
-                        isSelected
-                          ? 'bg-[var(--bg-surface)] shadow-[0_6px_26px_-8px_rgba(139,92,246,0.34)]'
-                          : 'bg-[var(--bg-canvas)]/60 hover:bg-[var(--bg-surface)]/85'
-                      }`}
+                    <span
+                      key={imp}
+                      title={meta.tooltip}
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${meta.badgeClass}`}
                     >
-                      <div className="flex flex-col gap-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${st.accentBg} ${st.accentText}`}
-                            >
-                              {st.icon}
-                            </span>
-                            <span className="font-mono text-[10.5px] font-bold text-[var(--text-muted)]">
-                              BƯỚC {st.stepNo}
-                            </span>
-                          </div>
-                          {st.keys && (
-                            <div className="flex items-center gap-1">
-                              {st.keys.map((k) => (
-                                <kbd
-                                  key={k}
-                                  className="rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-primary)]"
-                                >
-                                  {k}
-                                </kbd>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
-                        <h3 className="text-[13px] font-semibold leading-snug text-[var(--text-primary)]">
-                          {st.title}
-                        </h3>
-                        <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                          {st.summary}
-                        </p>
-                      </div>
-
-                      <div className="flex flex-col gap-2 pt-1">
-                        <div className="rounded-xl bg-[var(--bg-surface-2)]/60 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-[var(--text-secondary)]">
-                          <span className="font-semibold text-[var(--text-primary)]">Mẹo: </span>
-                          {st.tip}
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => runQuickAction(st.actionId)}
-                          className="inline-flex items-center justify-between rounded-xl bg-[var(--bg-surface-2)]/75 px-3 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-violet-500/16 hover:text-violet-700 dark:hover:text-violet-200"
-                        >
-                          <span>{getQuickActionLabel(st.actionId)}</span>
-                          <ArrowRight className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
+                      {meta.label}
+                    </span>
                   );
                 })}
               </div>
 
-              {/* Engine Decision Strip: AST vs AI CLI */}
-              <div className="rounded-2xl bg-[var(--bg-canvas)]/65 p-3.5">
-                <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-                  <Cpu className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
-                  <span>Chọn động cơ quét nào cho từng tình huống?</span>
+              {/* Visual Dictionary Cards Grid */}
+              {filteredDictionary.length === 0 ? (
+                <div className="rounded-2xl bg-[var(--bg-canvas)]/60 py-10 text-center text-xs text-[var(--text-muted)]">
+                  Không tìm thấy nút, badge hoặc icon nào khớp “{dictQuery}”.
                 </div>
-                <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
-                  <div className="rounded-xl bg-[var(--bg-surface)]/80 px-3 py-2">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                      AST Only · ~0.5 giây · 0 token
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                  {filteredDictionary.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="flex flex-col justify-between gap-2 rounded-2xl bg-[var(--bg-canvas)]/70 p-3.5 transition-colors hover:bg-[var(--bg-surface-2)]/70"
+                    >
+                      <div>
+                        {/* Visual live preview + screen + shortcut */}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <UiGuideVisualPreview variant={entry.previewVariant} />
+                          <div className="flex items-center gap-1.5">
+                            <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+                              {UI_GUIDE_SCREEN_META[entry.screen].shortLabel}
+                            </span>
+                            {entry.shortcut && (
+                              <kbd className="rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-secondary)]">
+                                {entry.shortcut}
+                              </kbd>
+                            )}
+                          </div>
+                        </div>
+
+                        <h3 className="mt-2 text-xs font-semibold text-[var(--text-primary)]">
+                          {entry.title}
+                        </h3>
+
+                        <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                          {entry.meaning}
+                        </p>
+
+                        <p className="mt-1.5 rounded-xl bg-[var(--bg-surface)]/80 px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                          <strong className="font-semibold text-violet-700 dark:text-violet-300">
+                            {entry.kind === 'badge' ? '→ Tác dụng: ' : '→ Khi bấm: '}
+                          </strong>
+                          {entry.onClickResult}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {entry.impacts.map((imp) => {
+                            const meta = UI_GUIDE_IMPACT_META[imp];
+                            return (
+                              <span
+                                key={imp}
+                                title={meta.tooltip}
+                                className={`rounded-full px-2 py-0.5 text-[9.5px] font-semibold ${meta.badgeClass}`}
+                              >
+                                {meta.label}
+                              </span>
+                            );
+                          })}
+                        </div>
+                        <span
+                          className={`rounded-md px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                            UI_GUIDE_KIND_META[entry.kind].badgeClass
+                          }`}
+                        >
+                          {UI_GUIDE_KIND_META[entry.kind].label}
+                        </span>
+                      </div>
                     </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                      Dùng mặc định cho mọi PR: quét AST, Rust ast-grep, tsc, Repo DNA trùng lặp,
-                      Drift và Archify chính xác 100%, không cần mạng.
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-[var(--bg-surface)]/80 px-3 py-2">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300">
-                      <span className="h-2 w-2 rounded-full bg-amber-500" />
-                      Claude Sub / Codex Sub · Soi sâu logic
-                    </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                      Tận dụng chính gói CLI sẵn trên máy. Khuyên chạy AST trước rồi bấm{' '}
-                      <strong className="font-medium text-[var(--text-primary)]">
-                        Soi AI từng Unit
-                      </strong>{' '}
-                      cho các component rủi ro cao.
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-[var(--bg-surface)]/80 px-3 py-2">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-violet-700 dark:text-violet-300">
-                      <span className="h-2 w-2 rounded-full bg-violet-500" />
-                      Cả 2 AI · Cross-check PR trọng yếu
-                    </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                      Dành cho PR thanh toán, bảo mật hoặc refactor lõi — Claude và Codex đối chiếu
-                      chéo, tự gộp lỗi trùng thành 1 danh sách gọn gàng.
-                    </p>
-                  </div>
+                  ))}
                 </div>
-              </div>
+              )}
             </div>
           )}
 
-          {/* TAB 2: Complete Feature Handbook */}
+          {/* TAB 3: Complete Feature Handbook */}
           {activeTab === 'features' && (
             <div className="flex flex-col gap-3.5">
               {/* Category Filter Pills + Terminal Quick Tip */}
@@ -975,7 +1455,7 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
                           <span className="font-semibold text-emerald-700 dark:text-emerald-300">
                             Cách dùng:{' '}
                           </span>
-                          {feat.howTo}
+                          {renderInlineCode(feat.howTo)}
                         </p>
                       </div>
                     </div>
@@ -1130,24 +1610,39 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
           )}
         </div>
 
-        {/* Clean Footer Bar */}
+        {/* Clean Minimal Footer Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]/65 px-5 py-2.5 text-[11px] text-[var(--text-muted)]">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <HelpCircle className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
             <span>
-              Mở lại Trung tâm Hướng dẫn bất cứ lúc nào bằng phím{' '}
+              Nhấn{' '}
               <kbd className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-primary)]">
                 ?
               </kbd>{' '}
-              hoặc nút trên thanh tiêu đề.
+              để mở lại hướng dẫn
             </span>
+            {activeTab === 'quickstart' && (
+              <>
+                <span className="opacity-40">·</span>
+                <span>
+                  Dùng{' '}
+                  <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-primary)]">
+                    ←
+                  </kbd>{' '}
+                  <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-primary)]">
+                    →
+                  </kbd>{' '}
+                  hoặc{' '}
+                  <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-primary)]">
+                    1–6
+                  </kbd>{' '}
+                  để chuyển bước
+                </span>
+              </>
+            )}
           </div>
           <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              Sẵn sàng review
-            </span>
-            {!hasActiveRun && onStartDemo && (
+            {!hasActiveRun && onStartDemo && activeTab !== 'quickstart' && (
               <button
                 type="button"
                 onClick={() => {
@@ -1157,7 +1652,7 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
                 className="inline-flex items-center gap-1 rounded-lg bg-violet-500/16 px-2.5 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-200"
               >
                 <GitBranch className="h-3 w-3" />
-                Thử PR mẫu 129 file
+                Mở PR mẫu
               </button>
             )}
             <button
@@ -1165,7 +1660,7 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
               onClick={onClose}
               className="inline-flex items-center rounded-lg bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-2)]"
             >
-              Đã hiểu
+              Đóng
             </button>
           </div>
         </div>

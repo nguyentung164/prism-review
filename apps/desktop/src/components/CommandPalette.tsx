@@ -33,7 +33,14 @@ import {
   XCircle
 } from 'lucide-react';
 import type { ReviewRun } from '@prism/shared';
-import { fileBasename, REVIEW_TABS, RISK_META, type ReviewFilterTab } from '../utils/format';
+import {
+  fileBasename,
+  formatCategorySelectionLabel,
+  RISK_META,
+  type ReviewCategoryFilter,
+  type ReviewFilterTab
+} from '../utils/format';
+import { AiBadge } from './AiBadge';
 import { MotionModal, SlidingTabIndicator } from './motion/PrismMotion';
 import type { VerificationStudioTab } from './VerificationStudioModal';
 
@@ -42,6 +49,7 @@ interface CommandItem {
   group: string;
   label: string;
   hint?: string;
+  usesAi?: boolean;
   searchText?: string;
   snippet?: string;
   lineType?: 'add' | 'del' | 'context';
@@ -61,11 +69,14 @@ interface CommandPaletteProps {
   onJumpToDiffLine: (unitId: string, filePath: string, line: number, side?: 'LEFT' | 'RIGHT') => void;
   onSelectTab: (tab: ReviewFilterTab) => void;
   onAcceptAllAstHigh: () => void;
-  activeTab?: ReviewFilterTab;
+  selectedCategories?: ReviewCategoryFilter[];
   activeTabPendingCount?: number;
-  onDismissTabPending?: (tab: ReviewFilterTab) => void;
+  onDismissTabPending?: (categories: ReviewCategoryFilter[]) => void;
   onOpenBriefing: () => void;
   onOpenShortcutsHelp: () => void;
+  onOpenUiDictionary?: () => void;
+  uiXRayActive?: boolean;
+  onToggleUiXRay?: () => void;
   onStartTour?: () => void;
   onOpenRuleStudio: () => void;
   onOpenAiBudget?: () => void;
@@ -119,11 +130,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onJumpToDiffLine,
   onSelectTab,
   onAcceptAllAstHigh,
-  activeTab = 'all',
+  selectedCategories = [],
   activeTabPendingCount = 0,
   onDismissTabPending,
   onOpenBriefing,
   onOpenShortcutsHelp,
+  onOpenUiDictionary,
+  uiXRayActive = false,
+  onToggleUiXRay,
   onStartTour,
   onOpenRuleStudio,
   onOpenAiBudget,
@@ -234,8 +248,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'act-rule-studio',
         group: 'Hành động nhanh',
-        label: 'Mở Rule Studio — Biên dịch Rule Tiếng Việt',
-        hint: '.review-rules/',
+        label: 'Rule Studio — Quản lý & Biên dịch Rule Tiếng Việt',
+        hint: 'Quy tắc',
+        searchText: 'rule studio .review-rules ast-grep agents.md claude.md',
         icon: <BookOpenCheck className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
         run: onOpenRuleStudio
       },
@@ -244,8 +259,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             {
               id: 'act-autopilot',
               group: 'Hành động nhanh',
-              label: 'macOS Menu Bar Autopilot (Quét nền 0đ)',
+              label: 'Menu Bar Autopilot — Quét nền 0đ',
               hint: 'Autopilot',
+              searchText: 'macos menu bar autopilot quet nen',
               icon: <Radio className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
               run: onOpenAutopilot
             }
@@ -256,8 +272,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             {
               id: 'act-team-memory',
               group: 'Hành động nhanh',
-              label: 'Team Review Memory (Học từ 100 PR cũ)',
-              hint: 'Team DNA',
+              label: 'Team Review Memory — Học từ lịch sử PR',
+              hint: 'Bộ nhớ',
+              searchText: 'team dna memory lich su pr 100 pr',
               icon: <Brain className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
               run: onOpenTeamMemory
             }
@@ -268,8 +285,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             {
               id: 'act-ai-budget',
               group: 'Hành động nhanh',
-              label: 'Quản lý Hạn mức & Chi phí AI (Token · USD/VNĐ · Cache)',
-              hint: 'Quota AI',
+              label: 'Hạn mức & Chi phí AI (Token · USD/VNĐ · Cache)',
+              hint: 'Hạn mức AI',
+              searchText: 'quota ai budget chi phi token han muc',
               icon: <Wallet className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
               run: onOpenAiBudget
             }
@@ -278,18 +296,48 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'act-help',
         group: 'Hành động nhanh',
-        label: 'Mở Trung tâm Hướng dẫn, Lộ trình 5 phút & Phím tắt',
+        label: 'Trung tâm Hướng dẫn, Lộ trình & Phím tắt',
         hint: 'Phím ?',
+        searchText: 'help shortcuts guide hub huong dan phim tat',
         icon: <HelpCircle className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />,
         run: onOpenShortcutsHelp
       },
+      ...(onOpenUiDictionary
+        ? [
+            {
+              id: 'act-ui-dictionary',
+              group: 'Hành động nhanh',
+              label: 'Từ điển Nút bấm, Badge & Icon',
+              hint: 'Từ điển',
+              searchText: 'badge icon button y nghia giai thich tu dien nut bam',
+              icon: <ScanEye className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
+              run: onOpenUiDictionary
+            }
+          ]
+        : []),
+      ...(onToggleUiXRay
+        ? [
+            {
+              id: 'act-ui-xray',
+              group: 'Hành động nhanh',
+              label: uiXRayActive
+                ? 'Tắt chế độ Soi giao diện'
+                : 'Bật chế độ Soi giao diện trực tiếp trên màn hình',
+              hint: '⌘⇧/',
+              searchText: 'xray ui x-ray soi giao dien inspect whats this giai thich nut',
+              icon: <ScanEye className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
+              run: onToggleUiXRay
+            }
+          ]
+        : []),
       ...(onStartTour
         ? [
             {
               id: 'act-tour',
               group: 'Hành động nhanh',
-              label: 'Chạy Tour hướng dẫn tương tác (6 bước trên app)',
+              label: 'Chạy Tour hướng dẫn tương tác (6 bước)',
               hint: '60 giây',
+              searchText: 'tour onboarding huong dan',
               icon: <Sparkles className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
               run: onStartTour
             }
@@ -300,9 +348,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         group: 'Hành động nhanh',
         label:
           theme === 'dark'
-            ? 'Chuyển sang giao diện Apple Daylight Light'
-            : 'Chuyển sang giao diện macOS Obsidian Dark',
-        hint: 'Theme',
+            ? 'Chuyển sang giao diện Sáng (Light)'
+            : 'Chuyển sang giao diện Tối (Dark)',
+        hint: 'Giao diện',
+        searchText: 'theme dark light obsidian daylight giao dien sang toi',
         icon:
           theme === 'dark' ? (
             <Sun className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
@@ -314,7 +363,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'act-home',
         group: 'Hành động nhanh',
-        label: 'Về Launchpad (Đổi Repository / PR)',
+        label: 'Về trang chủ Launchpad (Đổi Repository / PR)',
+        hint: 'Trang chủ',
+        searchText: 'home launchpad repo',
         icon: <Home className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
         run: onGoHome
       }
@@ -325,8 +376,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         {
           id: 'act-briefing',
           group: 'Hành động nhanh',
-          label: 'Bản đồ PR — Tổng quan 10 giây & Hotspots',
-          hint: 'Briefing',
+          label: 'Tổng quan PR — Bản đồ 10 giây & Điểm nóng',
+          hint: 'Tổng quan',
+          searchText: 'briefing hotspots ban do pr tong quan',
           icon: <MapIcon className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
           run: onOpenBriefing
         }
@@ -337,7 +389,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           id: 'act-cross-exam',
           group: 'Hành động nhanh',
           label: 'Hội đồng Thẩm phán AI (Claude ↔ Codex)',
-          hint: 'Cross-Exam',
+          hint: 'Thẩm phán',
+          usesAi: true,
+          searchText: 'cross-exam cross exam judge tham phan ai',
           icon: <Scale className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
           run: onOpenCrossExam
         });
@@ -347,8 +401,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         runActions.push({
           id: 'act-pr-healer',
           group: 'Hành động nhanh',
-          label: 'Tự chữa lành PR (Worktree Healer)',
-          hint: 'Worktree',
+          label: 'Tự chữa lành PR (PR Healer)',
+          hint: 'Tự chữa',
+          usesAi: true,
+          searchText: 'worktree healer tu chua lanh pr patch',
           icon: <Wrench className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
           run: onOpenPrHealer
         });
@@ -359,7 +415,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           id: 'act-pr-walkthrough',
           group: 'Hành động nhanh',
           label: 'Trình chiếu PR 60s & AI Slop Radar',
-          hint: '60s · Slop',
+          hint: 'Trình chiếu',
+          searchText: 'walkthrough 60s slop radar trinh chieu',
           icon: <Play className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />,
           run: onOpenWalkthrough
         });
@@ -369,8 +426,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         runActions.push({
           id: 'act-architecture-graph',
           group: 'Hành động nhanh',
-          label: 'Mở Tổng quan PR & Sơ đồ Kiến trúc (G)',
+          label: 'Archify Studio · Sơ đồ Kiến trúc & Blast Radius',
           hint: 'Phím G',
+          searchText: 'archify graph so do kien truc blast radius',
           icon: <Network className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
           run: onOpenArchitectureGraph
         });
@@ -381,32 +439,37 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           {
             id: 'act-verification-e2e',
             group: 'Hành động nhanh',
-            label: 'Mở TestSprite · Chạy Chromium E2E (T)',
+            label: 'TestSprite · Chạy kiểm thử Chromium E2E',
             hint: 'Phím T',
+            usesAi: true,
+            searchText: 'testsprite e2e chromium kiem thu playwright',
             icon: <FlaskConical className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
             run: () => onOpenVerificationStudio('e2e')
           },
           {
             id: 'act-verification-self-healing',
             group: 'Hành động nhanh',
-            label: 'Mở Autify · Tự chữa Selector bị gãy',
-            hint: 'Autify',
+            label: 'Autify · Tự chữa Selector bị gãy',
+            hint: 'Tự chữa',
+            searchText: 'autify self-healing selector spec',
             icon: <Wand2 className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />,
             run: () => onOpenVerificationStudio('self-healing')
           },
           {
             id: 'act-verification-visual-diff',
             group: 'Hành động nhanh',
-            label: 'Mở Visual Diff · So sánh Trước ↔ Sau',
+            label: 'Visual Diff · So sánh giao diện Trước ↔ Sau',
             hint: 'Visual',
+            searchText: 'visual diff screenshot truoc sau pixel',
             icon: <ScanEye className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
             run: () => onOpenVerificationStudio('visual-diff')
           },
           {
             id: 'act-verification-mcp',
             group: 'Hành động nhanh',
-            label: 'Mở MCP Server · Cấu hình Claude Code / Cursor / Codex',
+            label: 'MCP Server · Cấu hình Claude Code / Cursor / Codex',
             hint: 'MCP',
+            searchText: 'mcp server claude cursor codex',
             icon: <Plug className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
             run: () => onOpenVerificationStudio('mcp')
           }
@@ -419,6 +482,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           group: 'Hành động nhanh',
           label: 'Bật / Tắt Live Watch (Working Tree & Git Commit)',
           hint: liveWatchActive ? 'Đang bật' : 'Đang tắt',
+          searchText: 'live watch theo doi tu dong quet',
           icon: (
             <Radio
               className={`h-3.5 w-3.5 ${
@@ -436,23 +500,27 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         runActions.push({
           id: 'act-open-in-editor',
           group: 'Hành động nhanh',
-          label: `Mở file / lỗi hiện tại trong ${editorLabel || 'Editor'} (O)`,
+          label: `Mở file / lỗi hiện tại trong ${editorLabel || 'Editor'}`,
           hint: 'Phím O',
+          searchText: 'open editor vscode cursor mo file',
           icon: <ExternalLink className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
           run: onOpenCurrentInEditor
         });
       }
 
-      if (activeTab !== 'all' && activeTabPendingCount > 0 && onDismissTabPending) {
-        const activeTabMeta = REVIEW_TABS.find((t) => t.id === activeTab);
+      if (activeTabPendingCount > 0 && onDismissTabPending) {
+        const scopeLabel =
+          selectedCategories.length > 0
+            ? formatCategorySelectionLabel(selectedCategories)
+            : 'bộ lọc hiện tại';
         runActions.push({
           id: 'act-dismiss-tab-pending',
           group: 'Hành động nhanh',
-          label: `Bỏ qua toàn bộ ${activeTabPendingCount} lỗi đang chờ trong tab ${activeTabMeta?.shortBulkLabel ?? activeTab}`,
-          hint: 'Bulk',
-          searchText: 'dismiss ignore bo qua tat ca category tab',
+          label: `Bỏ qua toàn bộ ${activeTabPendingCount} lỗi chờ (${scopeLabel})`,
+          hint: 'Hàng loạt',
+          searchText: 'bulk dismiss ignore bo qua tat ca category bo loc filter',
           icon: <XCircle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />,
-          run: () => onDismissTabPending(activeTab)
+          run: () => onDismissTabPending(selectedCategories)
         });
       }
 
@@ -460,8 +528,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         {
           id: 'act-accept-ast',
           group: 'Hành động nhanh',
-          label: 'Chấp nhận toàn bộ lỗi cứng AST 100% Critical/High',
-          hint: 'Bulk',
+          label: 'Chấp nhận toàn bộ lỗi cứng AST 100% Nghiêm trọng / Cao',
+          hint: 'Hàng loạt',
+          searchText: 'bulk accept ast critical high chot tat ca',
           icon: <CheckCheck className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />,
           run: onAcceptAllAstHigh
         },
@@ -469,31 +538,35 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           id: 'act-export-prompt',
           group: 'Hành động nhanh',
           label: 'Xuất Fix Prompt cho Member',
-          hint: 'Markdown',
+          hint: 'Fix Prompt',
+          searchText: 'export markdown prompt copy',
           icon: <Sparkles className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
           run: () => onOpenExport('prompt')
         },
         {
           id: 'act-export-gh',
           group: 'Hành động nhanh',
-          label: 'Đẩy Review đã chốt lên GitHub PR',
-          hint: 'Draft Review',
+          label: 'Đẩy Review đã chấp nhận lên GitHub PR',
+          hint: 'GitHub',
+          searchText: 'export github draft review approve',
           icon: <Send className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
           run: () => onOpenExport('github')
         },
         {
           id: 'act-split-diff',
           group: 'Hành động nhanh',
-          label: 'Chuyển đổi chế độ Unified / Split Diff',
-          hint: 'View',
+          label: 'Chuyển chế độ hiển thị Diff (Unified / Split)',
+          hint: 'Hiển thị',
+          searchText: 'view split unified diff',
           icon: <Columns2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
           run: onToggleDiffViewMode
         },
         {
           id: 'act-focus-mode',
           group: 'Hành động nhanh',
-          label: 'Bật / Tắt Chế độ tập trung (Chỉ hiện lỗi)',
-          hint: 'Focus',
+          label: 'Bật / Tắt Chế độ tập trung lỗi (ẩn đoạn code sạch)',
+          hint: 'Tập trung',
+          searchText: 'focus mode chi hien loi',
           icon: <Filter className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
           run: onToggleFocusMode
         },
@@ -502,8 +575,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               {
                 id: 'act-zen-mode',
                 group: 'Hành động nhanh',
-                label: 'Bật / Tắt Chế độ tập trung Zen (Z)',
+                label: 'Bật / Tắt Chế độ Zen (phóng rộng khung code)',
                 hint: zenMode ? 'Đang bật · Phím Z' : 'Phím Z',
+                searchText: 'zen mode full width',
                 icon: zenMode ? (
                   <Minimize2 className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />
                 ) : (
@@ -516,16 +590,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         {
           id: 'act-sidebar',
           group: 'Hành động nhanh',
-          label: 'Đóng / Mở danh sách Unit bên trái',
+          label: 'Đóng / Mở danh sách nhóm bên trái',
           hint: 'Phím [',
+          searchText: 'sidebar unit trai',
           icon: <PanelLeft className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
           run: onToggleSidebar
         },
         {
           id: 'act-inspector',
           group: 'Hành động nhanh',
-          label: 'Đóng / Mở thanh Inspector bên phải',
+          label: 'Đóng / Mở cột Inspector bên phải',
           hint: 'Phím ]',
+          searchText: 'inspector phai',
           icon: <PanelRight className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
           run: onToggleInspector
         }
@@ -539,7 +615,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         ['duplicate', 'Lọc: Trùng lặp (Repo DNA)', '2'],
         ['structure-drift', 'Lọc: Lệch chuẩn (Drift)', '3'],
         ['ast', 'Lọc: Lỗi cứng (AST 100%)', '4'],
-        ['ai-security', 'Lọc: AI & Thủ công', '5']
+        ['ai-security', 'Lọc: AI & Bảo mật', '5']
       ];
       for (const [tabId, label, key] of filterTabs) {
         actions.push({
@@ -576,7 +652,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         })
         .map((u) => ({
           id: `unit-${u.id}`,
-          group: 'Nhảy tới Nhóm (Unit)',
+          group: 'Nhảy tới Nhóm code',
           label: u.name,
           hint: `${u.featureCluster} · ${RISK_META[u.riskTier].label} · ${u.findingCounts.total} lỗi`,
           searchText: [u.basePath, ...u.files.map((f) => f.path)].filter(Boolean).join(' '),
@@ -614,11 +690,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onJumpToDiffLine,
     onSelectTab,
     onAcceptAllAstHigh,
-    activeTab,
+    selectedCategories,
     activeTabPendingCount,
     onDismissTabPending,
     onOpenBriefing,
     onOpenShortcutsHelp,
+    onOpenUiDictionary,
+    uiXRayActive,
+    onToggleUiXRay,
     onStartTour,
     onOpenRuleStudio,
     onOpenAiBudget,
@@ -740,8 +819,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   <span className="relative z-10">Tìm trong Code Diff</span>
                 </button>
               </div>
-              <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                Tab để đổi chế độ · ⌘⇧F
+              <span className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+                <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[9.5px]">
+                  Tab
+                </kbd>
+                <span>để đổi chế độ</span>
+                <span>·</span>
+                <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[9.5px]">
+                  ⌘⇧F
+                </kbd>
               </span>
             </div>
           )}
@@ -756,7 +842,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               placeholder={
                 mode === 'diff'
                   ? 'Gõ từ khóa tìm trong toàn bộ code diff PR (vd: HttpClient, subscribe, orderStatus)...'
-                  : 'Tìm nhóm code, hành động, Bản đồ PR, bộ lọc...'
+                  : 'Tìm nhóm code, hành động, Tổng quan PR, bộ lọc...'
               }
               className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
@@ -815,12 +901,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     }`}
                   >
                     <div className="flex w-full items-center justify-between gap-3">
-                      <div className="flex min-w-0 items-center gap-2">
+                      <div className="flex min-w-0 items-center gap-2.5">
                         {item.icon}
-                        <span className="truncate font-mono font-medium">{item.label}</span>
+                        <span
+                          className={`truncate font-medium ${
+                            mode === 'diff' ? 'font-mono text-[12px]' : 'font-sans text-[12.5px]'
+                          }`}
+                        >
+                          {item.label}
+                        </span>
+                        {item.usesAi && <AiBadge size="xs" />}
                       </div>
                       {item.hint && (
-                        <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                        <span className="shrink-0 font-sans text-[11px] font-medium text-[var(--text-muted)]">
                           {item.hint}
                         </span>
                       )}
@@ -857,9 +950,23 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           />
         </div>
 
-        <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-4 py-2 text-[10px] text-[var(--text-muted)]">
-          <span>↑↓ di chuyển · Enter để nhảy tới · Tab đổi chế độ</span>
-          <span className="font-mono">PrismReview {mode === 'diff' ? '⌘⇧F' : '⌘K'}</span>
+        <div className="flex items-center justify-between bg-[var(--bg-elevated)]/65 px-4 py-2 text-[10.5px] text-[var(--text-muted)]">
+          <span className="flex items-center gap-1.5">
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono text-[9.5px]">↑↓</kbd>
+            <span>di chuyển</span>
+            <span>·</span>
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono text-[9.5px]">Enter</kbd>
+            <span>để chọn</span>
+            <span>·</span>
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono text-[9.5px]">Tab</kbd>
+            <span>đổi chế độ</span>
+          </span>
+          <span className="inline-flex items-center gap-1 font-medium">
+            <span>PrismReview</span>
+            <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono text-[9.5px]">
+              {mode === 'diff' ? '⌘⇧F' : '⌘K'}
+            </kbd>
+          </span>
         </div>
     </MotionModal>
   );

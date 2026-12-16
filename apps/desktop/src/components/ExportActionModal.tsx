@@ -517,8 +517,8 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
               </h2>
               <p className="text-[11px] text-[var(--text-muted)]">
                 {acceptedFindings.length > 0
-                  ? `${acceptedFindings.length} comment đã chốt sẵn sàng xuất`
-                  : 'Chưa chốt comment nào — hãy bấm Chấp nhận (phím a) hoặc chọn tạo từ lỗi đang chờ'}
+                  ? `${acceptedFindings.length} nhận xét đã chấp nhận sẵn sàng xuất`
+                  : 'Chưa chấp nhận nhận xét nào — hãy bấm Chấp nhận (phím a) hoặc chọn tạo từ lỗi đang chờ'}
               </p>
             </div>
           </div>
@@ -532,7 +532,10 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
         </div>
 
         {/* Tabs */}
-        <div className="flex items-center gap-1.5 bg-[var(--bg-elevated)]/45 px-5 py-2">
+        <div
+          data-ui-guide="export-publish-modes"
+          className="flex items-center gap-1.5 bg-[var(--bg-elevated)]/45 px-5 py-2"
+        >
           <button
             type="button"
             onClick={() => setTab('github')}
@@ -866,7 +869,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                                 </div>
 
                                 {expanded && preview && (
-                                  <div className="border-t border-[var(--border-subtle)]/70 px-2.5 py-2">
+                                  <div className="bg-[var(--bg-canvas)]/45 px-2.5 py-2">
                                     <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[var(--text-muted)]">
                                       <span className="min-w-0 flex-1 truncate">{f.filePath}</span>
                                       <div className="flex shrink-0 items-center gap-1.5">
@@ -960,7 +963,10 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 <label className="block text-xs font-semibold text-[var(--text-primary)]">
                   Chế độ gửi Review lên GitHub
                 </label>
-                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div
+                  data-ui-guide="export-publish-modes"
+                  className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2"
+                >
                   {(
                     [
                       [
@@ -1378,6 +1384,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                   {/* Styled Blueprint Toggle Chip */}
                   <button
                     type="button"
+                    data-ui-guide="export-fix-prompt"
                     role="checkbox"
                     aria-checked={includeBlueprint}
                     onClick={() => setIncludeBlueprint((v) => !v)}
@@ -1402,6 +1409,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
 
                 <button
                   type="button"
+                  data-ui-guide="export-fix-prompt"
                   disabled={loadingPrompt || !promptResult}
                   onClick={() => void handleCopyPrompt()}
                   className="prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
@@ -1425,7 +1433,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                 <div className="flex flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/55 px-6 py-12 text-center">
                   <Sparkles className="h-7 w-7 text-violet-700/70 dark:text-violet-300/70" />
                   <h3 className="mt-2.5 text-sm font-semibold text-[var(--text-primary)]">
-                    Bạn chưa chốt (Chấp nhận) nhận xét nào
+                    Bạn chưa chấp nhận nhận xét nào
                   </h3>
                   <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--text-muted)]">
                     Để Fix Prompt chỉ chứa các lỗi bạn thực sự muốn member sửa, hãy bấm “Chấp nhận” (phím{' '}
@@ -1450,7 +1458,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                       {promptResult && (
                         <span>
                           {acceptedFindings.length > 0
-                            ? 'Gom các lỗi đã chốt: '
+                            ? 'Gom các lỗi đã chấp nhận: '
                             : 'Đang tạo từ toàn bộ lỗi đang chờ: '}
                           <strong className="font-mono text-[var(--text-primary)] tabular-nums">
                             {promptResult.findingCount} vấn đề

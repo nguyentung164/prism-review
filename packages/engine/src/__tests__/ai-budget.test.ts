@@ -1,7 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   calculateCostUsd,
   createDefaultAiBudgetSettings,
@@ -15,11 +16,19 @@ import {
   computeUnitAiCacheKey,
   estimateUnitsAiCost
 } from '../ai/batch-reviewer.js';
-import { parseCodexJsonlEvents } from '../ai/codex-cli.js';
+import { runClaudeStructured } from '../ai/claude-cli.js';
+import { parseCodexJsonlEvents, runCodexStructured } from '../ai/codex-cli.js';
 import { parseUnifiedDiff } from '../git/index.js';
 import { groupIntoAngularUnits } from '../analyzer/index.js';
 import { PrismDatabase } from '../storage/db.js';
 import { startServer } from '../server.js';
+import { ReviewPipelineManager } from '../pipeline.js';
+
+vi.mock('../ai/claude-cli.js', () => ({ runClaudeStructured: vi.fn() }));
+vi.mock('../ai/codex-cli.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../ai/codex-cli.js')>(),
+  runCodexStructured: vi.fn()
+}));
 
 describe('AI Token Optimization, Cost Estimation & Account Quota Manager', () => {
   it('computes accurate USD/VND costs, lean CLI savings, and budget guard triggers', () => {
@@ -236,6 +245,22 @@ describe('AI Token Optimization, Cost Estimation & Account Quota Manager', () =>
       expect(b2.settings.accounts.claude.billingMode).toBe('api');
       expect(b2.settings.accounts.claude.planLabel).toBe('Claude API Team');
 
+      const updateModels = (claude: string, codex: string) =>
+        fetch(`${srv.url}/api/ai/budget`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            accounts: { claude: { defaultModel: claude }, codex: { defaultModel: codex } }
+          })
+        });
+      expect((await updateModels('bad model', '')).status).toBe(400);
+      const selected = await updateModels(' claude-opus-4-5 ', 'gpt-6.2-astra');
+      expect(selected.status).toBe(200);
+      expect(db.getAiBudgetSettings().accounts).toMatchObject({
+        claude: { defaultModel: 'claude-opus-4-5', planLabel: 'Claude API Team' },
+        codex: { defaultModel: 'gpt-6.2-astra' }
+      });
+
       // 3. Record usage & verify alert + ledger appear in GET /api/ai/budget
       db.recordAiUsage({
         id: 'usage-test-1',
@@ -278,6 +303,12 @@ describe('AI Token Optimization, Cost Estimation & Account Quota Manager', () =>
       expect(est.totalTokens).toBeGreaterThan(0);
       expect(est.costUsd).toBeGreaterThan(0);
       expect(est.wouldBlock).toBe(true); // Claude account exceeded + block policy!
+      expect((await updateModels('', '')).status).toBe(200);
+      expect(db.getAiBudgetSettings().accounts.claude.defaultModel).toBe('');
+      const cliDefaultEstimate = estimateQuickAiCost({
+        provider: 'claude-cli', mode: 'pr', changedFiles: 20, additions: 600, deletions: 120
+      }, db.getAiBudgetStatus());
+      expect(est.costUsd).toBeGreaterThan(cliDefaultEstimate.costUsd);
 
       // 5. POST /api/ai/budget/reset
       const r5 = await fetch(`${srv.url}/api/ai/budget/reset`, {
@@ -297,6 +328,58 @@ describe('AI Token Optimization, Cost Estimation & Account Quota Manager', () =>
       expect(clearRes.clearedEntries).toBe(0);
     } finally {
       await srv.close();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('passes the saved defaults to each provider in a dual review and respects explicit overrides', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-ai-models-'));
+    const repoPath = path.join(tmpDir, 'repo');
+    fs.mkdirSync(repoPath);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repoPath, stdio: 'pipe' });
+    const db = new PrismDatabase(path.join(tmpDir, 'test.db'));
+    const claude = vi.mocked(runClaudeStructured);
+    const codex = vi.mocked(runCodexStructured);
+    const result = {
+      data: { findings: [] },
+      rawText: '{}',
+      durationMs: 1,
+      usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 0 }
+    };
+    claude.mockResolvedValue({ ...result, provider: 'claude-cli' });
+    codex.mockResolvedValue({ ...result, provider: 'codex-cli' });
+
+    try {
+      git('init', '-q');
+      git('-c', 'user.name=PrismTest', '-c', 'user.email=test@prism.local', 'commit', '--allow-empty', '-qm', 'init');
+      fs.mkdirSync(path.join(repoPath, 'src/app'), { recursive: true });
+      fs.writeFileSync(path.join(repoPath, 'src/app/orders.service.ts'), 'export class OrdersService { count = 1; }\n');
+      git('add', 'src/app/orders.service.ts');
+      const settings = db.getAiBudgetSettings();
+      db.saveAiBudgetSettings({
+        optimizations: { ...settings.optimizations, unitDiffCache: false },
+        accounts: {
+          claude: { ...settings.accounts.claude, defaultModel: 'sonnet' },
+          codex: { ...settings.accounts.codex, defaultModel: 'gpt-6.2-sol' }
+        }
+      });
+
+      const pipeline = new ReviewPipelineManager(db);
+      const run = await pipeline.runReviewAndWait({
+        repoPath, workingTreeMode: 'staged', provider: 'both', smartScope: false
+      });
+      expect(run).toMatchObject({ status: 'completed', claudeModel: 'sonnet', codexModel: 'gpt-6.2-sol' });
+      expect(claude).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'sonnet' }));
+      expect(codex).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'gpt-6.2-sol' }));
+
+      await pipeline.reviewSingleUnitWithAi(run.id, run.units[0]!.id, {
+        provider: 'codex-cli', codexModel: 'gpt-6.2-astra'
+      });
+      expect(codex).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'gpt-6.2-astra' }));
+    } finally {
+      claude.mockReset();
+      codex.mockReset();
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -412,6 +495,64 @@ describe('AI Token Optimization, Cost Estimation & Account Quota Manager', () =>
       });
       expect(exactEst.estimatedBatches).toBe(2);
       expect(exactEst.scopedUnits).toBe(2); // 1 unit x 2 auditors, NOT 4!
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks prompt cacheReadTokens separately so 1.71M cached prompt reads never inflate fresh totalTokens or falsely trigger daily token alerts', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-ai-cache-read-'));
+    const db = new PrismDatabase(path.join(tmpDir, 'test.db'));
+
+    try {
+      const defaults = createDefaultAiBudgetSettings(); // 300K daily global, 250K daily Codex
+      const costUsd = calculateCostUsd(
+        'codex-cli',
+        'codex-default',
+        173_000,
+        10_000,
+        1_710_000,
+        defaults
+      );
+      // 173K * $2.50/1M ($0.4325) + 1.71M * $0.25/1M ($0.4275) + 10K * $10/1M ($0.10) = $0.96
+      expect(costUsd).toBeCloseTo(0.96, 3);
+
+      db.recordAiUsage({
+        id: 'codex-cached-turns-1',
+        runId: 'run-codex-1',
+        batchId: 'b1',
+        repoName: 'dx-system',
+        provider: 'codex-cli',
+        model: 'codex-default',
+        inputTokens: 173_000,
+        outputTokens: 10_000,
+        cacheReadTokens: 1_710_000,
+        savedInputTokens: 4_500,
+        costUsd,
+        savedCostUsd: 0.01125,
+        cached: false,
+        createdAt: new Date().toISOString()
+      });
+
+      const status = db.getAiBudgetStatus();
+      // Fresh tokens MUST equal In + Out (183K), NEVER 1.89M!
+      expect(status.todayUsage.totalTokens).toBe(183_000);
+      expect(status.todayUsage.codexTokens).toBe(183_000);
+      expect(status.monthUsage.totalTokens).toBe(183_000);
+      expect(status.monthUsage.codexTokens).toBe(183_000);
+      // Prompt cache reads MUST be preserved transparently in their own fields
+      expect(status.todayUsage.cacheReadTokens).toBe(1_710_000);
+      expect(status.todayUsage.codexCacheReadTokens).toBe(1_710_000);
+      expect(status.monthUsage.cacheReadTokens).toBe(1_710_000);
+      expect(status.monthUsage.codexCacheReadTokens).toBe(1_710_000);
+      // ZERO fake 631% / 757% exceeded alerts!
+      expect(status.alerts).toHaveLength(0);
+
+      // Next 20K fresh batch (183K + 20K = 203K < 250K Codex & 300K global) must NOT be blocked
+      const guard = evaluateBudgetGuard(status, 0.06, 20_000, 'codex-cli');
+      expect(guard.exceedsDailyLimit).toBe(false);
+      expect(guard.wouldBlock).toBe(false);
     } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -111,6 +111,7 @@ impl Drop for WindowsEngineJob {
 
 struct EngineProcessState {
     child: Mutex<Option<Child>>,
+    recovery: Mutex<()>,
     #[cfg(target_os = "windows")]
     job: Mutex<Option<WindowsEngineJob>>,
 }
@@ -394,8 +395,22 @@ fn prepare_for_update(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn resume_engine_after_update_cancel(app: tauri::AppHandle) -> Result<(), String> {
+    let process_state = app.state::<EngineProcessState>();
+    let _recovery = process_state
+        .recovery
+        .lock()
+        .map_err(|err| err.to_string())?;
     if is_engine_reachable() {
         return Ok(());
+    }
+    {
+        let mut child_guard = process_state.child.lock().map_err(|err| err.to_string())?;
+        if let Some(child) = child_guard.as_mut() {
+            // The child can still be starting up while its port is closed.
+            if child.try_wait().map_err(|err| err.to_string())?.is_none() {
+                return Ok(());
+            }
+        }
     }
     let auth_state = app.state::<EngineAuthState>();
     let existing_token = auth_state
@@ -1859,6 +1874,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(EngineProcessState {
             child: Mutex::new(None),
+            recovery: Mutex::new(()),
             #[cfg(target_os = "windows")]
             job: Mutex::new(None),
         })

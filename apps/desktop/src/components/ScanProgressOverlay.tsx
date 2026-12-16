@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { ReviewProvider, ReviewRun, ScanProgressEvent } from '@prism/shared';
 import { formatCompactTokens, formatUsd, PROVIDER_META } from '../utils/format';
+import { AiBadge } from './AiBadge';
 import {
   AnimatedNumber,
   AnimatedProgressBar,
@@ -53,6 +54,7 @@ const PIPELINE_STEPS: Array<{
   sub: string;
   stages: ScanProgressEvent['stage'][];
   icon: React.ReactNode;
+  usesAi?: boolean;
 }> = [
   {
     id: 'fetch',
@@ -80,7 +82,8 @@ const PIPELINE_STEPS: Array<{
     label: 'Chạy Batch AI Claude/Codex',
     sub: 'Soi sâu logic nghiệp vụ, race condition & bảo mật',
     stages: ['running-ai-batches'],
-    icon: <Sparkles className="h-4 w-4" />
+    icon: <Sparkles className="h-4 w-4" />,
+    usesAi: true
   },
   {
     id: 'verify',
@@ -256,6 +259,15 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
   const liveAiUsage = progress?.aiUsage ?? activeOverlayRun?.aiUsage;
   const liveAiTokens = (liveAiUsage?.inputTokens ?? 0) + (liveAiUsage?.outputTokens ?? 0);
   const displayProvider = activeOverlayRun?.provider ?? pendingMeta?.provider;
+  const runUsesAi = displayProvider ? PROVIDER_META[displayProvider].usesAi : true;
+  const aiStepBadgeLabel =
+    displayProvider === 'codex-cli'
+      ? 'AI · Codex'
+      : displayProvider === 'claude-cli'
+        ? 'AI · Claude'
+        : displayProvider === 'both'
+          ? 'AI · Kép'
+          : 'AI';
 
   return (
     <div className="prism-aura relative flex flex-1 items-center justify-center overflow-y-auto p-6">
@@ -315,8 +327,19 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
               <AnimatedNumber value={percent} durationMs={340} format={(n) => `${Math.round(n)}%`} />
             </div>
             {displayProvider && (
-              <div className="text-[10px] font-medium text-[var(--text-muted)]">
-                {PROVIDER_META[displayProvider].shortLabel}
+              <div className="mt-1 flex justify-end">
+                {PROVIDER_META[displayProvider].usesAi ? (
+                  <AiBadge
+                    size="sm"
+                    label={
+                      displayProvider === 'both'
+                        ? 'AI · Claude + Codex'
+                        : `AI · ${PROVIDER_META[displayProvider].shortLabel}`
+                    }
+                  />
+                ) : (
+                  <AiBadge size="sm" variant="local" label="AST Only · 0 AI" />
+                )}
               </div>
             )}
           </div>
@@ -443,27 +466,42 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                   )}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="text-xs font-semibold text-[var(--text-primary)]">
-                    {idx + 1}. {step.label}
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                    <span>
+                      {idx + 1}. {step.label}
+                    </span>
+                    {step.usesAi &&
+                      (runUsesAi ? (
+                        <AiBadge size="xs" label={aiStepBadgeLabel} />
+                      ) : (
+                        <AiBadge
+                          size="xs"
+                          variant="local"
+                          label="Bỏ qua · 0 AI"
+                          title="Chế độ AST Only không chạy bước AI này"
+                        />
+                      ))}
                   </div>
                   <div className="text-[11px] text-[var(--text-muted)]">{step.sub}</div>
                 </div>
                 <span className="shrink-0 font-mono text-[10px] font-medium tabular-nums text-[var(--text-muted)]">
-                  {done
-                    ? step.id === 'ai' && liveTotalBatches > 0
-                      ? `${liveCompletedBatches}/${liveTotalBatches} batch`
-                      : 'Xong'
-                    : active
+                  {step.usesAi && !runUsesAi
+                    ? 'Bỏ qua'
+                    : done
                       ? step.id === 'ai' && liveTotalBatches > 0
                         ? `${liveCompletedBatches}/${liveTotalBatches} batch`
-                        : 'Đang chạy'
-                      : pausedHere
+                        : 'Xong'
+                      : active
                         ? step.id === 'ai' && liveTotalBatches > 0
-                          ? `Tạm dừng (${liveCompletedBatches}/${liveTotalBatches})`
-                          : 'Tạm dừng'
-                        : failedHere
-                          ? 'Lỗi'
-                          : 'Chờ'}
+                          ? `${liveCompletedBatches}/${liveTotalBatches} batch`
+                          : 'Đang chạy'
+                        : pausedHere
+                          ? step.id === 'ai' && liveTotalBatches > 0
+                            ? `Tạm dừng (${liveCompletedBatches}/${liveTotalBatches})`
+                            : 'Tạm dừng'
+                          : failedHere
+                            ? 'Lỗi'
+                            : 'Chờ'}
                 </span>
               </motion.div>
             );
@@ -598,7 +636,9 @@ export const ScanProgressOverlay: React.FC<ScanProgressOverlayProps> = ({
                 </button>
               ) : (
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  Mọi batch AI đều lưu checkpoint tự động — không bao giờ mất công nếu chạm giới hạn sub.
+                  {runUsesAi
+                    ? 'Mọi batch AI đều lưu checkpoint tự động — không bao giờ mất công nếu chạm giới hạn sub.'
+                    : 'Chế độ AST Only chạy 100% cục bộ — không gọi AI, không tốn quota.'}
                 </span>
               )}
 

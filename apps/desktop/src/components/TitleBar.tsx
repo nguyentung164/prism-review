@@ -1,14 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
 import {
+  ArrowRight,
   ArrowUp,
   BookOpenCheck,
   Brain,
   Bug,
   Check,
+  CheckCheck,
   ChevronDown,
   Code2,
   Command,
+  Copy,
   Download,
   FileDiff,
   FlaskConical,
@@ -19,13 +21,13 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  MoreHorizontal,
   Moon,
   Network,
-  PanelLeft,
-  PanelRight,
   Radio,
   RefreshCw,
   Scale,
+  ScanEye,
   Send,
   SlidersHorizontal,
   Smartphone,
@@ -47,15 +49,31 @@ import type {
 import { isTauri } from '../api/client';
 import { formatUsd, PROVIDER_META } from '../utils/format';
 import { CURRENT_APP_VERSION, type AppUpdateBannerState } from '../utils/updater';
+import { AiBadge } from './AiBadge';
 import type { VerificationStudioTab } from './VerificationStudioModal';
 import {
   MotionPopover,
   PrismTooltip,
-  SPRING_BADGE,
   SlidingTabIndicator
 } from './motion/PrismMotion';
 
 export type WorkspacePage = 'review' | 'briefing' | 'verification';
+
+export interface ReviewToolbarAction {
+  kind: 'continue' | 'complete' | 'send' | 'refresh' | 'next';
+  label: string;
+  onClick: () => void;
+  busy?: boolean;
+  disabled?: boolean;
+}
+
+const REVIEW_ACTION_ICONS = {
+  continue: BookOpenCheck,
+  complete: Check,
+  send: Send,
+  refresh: RefreshCw,
+  next: ArrowRight
+};
 
 export interface RepoUpdateNotice {
   kind: 'committed' | 'new-commit' | 'branch-switched' | 'working-tree-changed' | 'pr-local-commit';
@@ -72,25 +90,29 @@ interface TitleBarProps {
   onChangeProvider: (provider: ReviewProvider) => void;
   envStatus: EnvironmentStatus | null;
   activeRun: ReviewRun | null;
-  acceptedCount: number;
+  reviewAction?: ReviewToolbarAction;
+  markAllViewedCount?: number;
+  onMarkAllViewed?: () => void;
   backgroundScanning?: boolean;
   backgroundProgressPercent?: number;
   onShowScanProgress?: () => void;
   rescanning?: boolean;
   onRescanRun?: () => void;
   onResumeRun?: () => void;
-  showSidebar: boolean;
-  onToggleSidebar: () => void;
-  showInspector: boolean;
-  onToggleInspector: () => void;
   zenMode?: boolean;
   onToggleZenMode?: () => void;
   onGoHome: () => void;
   onOpenRuleStudio: () => void;
   onOpenCommandPalette: () => void;
   onOpenShortcutsHelp: () => void;
+  onOpenUiDictionary?: () => void;
+  uiXRayActive?: boolean;
+  onToggleUiXRay?: () => void;
+  detailedHintsEnabled?: boolean;
+  onToggleDetailedHints?: () => void;
   onStartTour?: () => void;
   onOpenExportModal: () => void;
+  onOpenFixPrompt: () => void;
   activeWorkspacePage?: WorkspacePage;
   onSelectWorkspacePage?: (page: WorkspacePage) => void;
   onOpenArchitectureGraph?: () => void;
@@ -108,6 +130,7 @@ interface TitleBarProps {
   onSelectEditor?: (editor: EditorId) => void;
   aiBudgetStatus?: AiBudgetStatusResponse | null;
   onOpenAiBudget?: () => void;
+  onOpenAiModels?: () => void;
   onOpenCrossExam?: () => void;
   crossExamConsensusCount?: number;
   crossExamMode?: 'live-cli' | 'deterministic-fallback' | 'single-model' | null;
@@ -215,25 +238,29 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onChangeProvider,
     envStatus,
     activeRun,
-    acceptedCount,
+    reviewAction,
+    markAllViewedCount = 0,
+    onMarkAllViewed,
     backgroundScanning = false,
     backgroundProgressPercent,
     onShowScanProgress,
     rescanning = false,
     onRescanRun,
     onResumeRun,
-    showSidebar,
-    onToggleSidebar,
-    showInspector,
-    onToggleInspector,
     zenMode = false,
     onToggleZenMode,
     onGoHome,
     onOpenRuleStudio,
     onOpenCommandPalette,
     onOpenShortcutsHelp,
+    onOpenUiDictionary,
+    uiXRayActive = false,
+    onToggleUiXRay,
+    detailedHintsEnabled = true,
+    onToggleDetailedHints,
     onStartTour,
     onOpenExportModal,
+    onOpenFixPrompt,
     activeWorkspacePage = 'review',
     onSelectWorkspacePage,
     onOpenArchitectureGraph,
@@ -251,6 +278,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onSelectEditor,
     aiBudgetStatus,
     onOpenAiBudget,
+    onOpenAiModels,
     onOpenCrossExam,
     crossExamConsensusCount = 0,
     crossExamMode = null,
@@ -277,6 +305,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [aiStudioOpen, setAiStudioOpen] = useState(false);
+    const [reviewExtrasOpen, setReviewExtrasOpen] = useState(false);
+    const reviewExtrasRef = useRef<HTMLDivElement>(null);
     const [windowFocused, setWindowFocused] = useState(true);
     const [localWindowMaximized, setLocalWindowMaximized] = useState(false);
     const windowMaximized = controlledWindowMaximized ?? localWindowMaximized;
@@ -380,7 +410,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     };
 
     useEffect(() => {
-      if (!settingsOpen && !aiStudioOpen) return;
+      if (!settingsOpen && !aiStudioOpen && !reviewExtrasOpen) return;
       const onDocClick = (e: MouseEvent) => {
         const target = e.target as Node;
         if (settingsOpen && settingsRef.current && !settingsRef.current.contains(target)) {
@@ -389,6 +419,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
         if (aiStudioOpen && aiStudioRef.current && !aiStudioRef.current.contains(target)) {
           setAiStudioOpen(false);
         }
+        if (reviewExtrasOpen && !reviewExtrasRef.current?.contains(target)) {
+          setReviewExtrasOpen(false);
+        }
       };
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
@@ -396,6 +429,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           e.stopPropagation();
           setSettingsOpen(false);
           setAiStudioOpen(false);
+          setReviewExtrasOpen(false);
         }
       };
       window.addEventListener('mousedown', onDocClick);
@@ -404,7 +438,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
         window.removeEventListener('mousedown', onDocClick);
         window.removeEventListener('keydown', onKeyDown, true);
       };
-    }, [settingsOpen, aiStudioOpen]);
+    }, [settingsOpen, aiStudioOpen, reviewExtrasOpen]);
+
+    useEffect(() => setReviewExtrasOpen(false), [activeRun?.id]);
 
     const hasAiStudioMenu = Boolean(
       onOpenCrossExam || onOpenPrHealer || onOpenTeamMemory || onOpenAutopilot
@@ -413,6 +449,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     const installedEditors = editors ? editors.filter((e) => e.installed) : [];
     const effectiveSelectedEditor = selectedEditor ?? installedEditors[0]?.id;
     const currentProviderMeta = PROVIDER_META[provider];
+    const claudeDefaultModel = aiBudgetStatus?.settings.accounts.claude.defaultModel || 'Mặc định CLI';
+    const codexDefaultModel = aiBudgetStatus?.settings.accounts.codex.defaultModel || 'Mặc định CLI';
+    const aiModelSummary = `Claude · ${claudeDefaultModel} · Codex · ${codexDefaultModel}`;
     const hasExceededBudget = Boolean(
       aiBudgetStatus?.alerts.some((a) => a.level === 'exceeded')
     );
@@ -493,8 +532,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     const showLiveWatchLabel = liveWatchActive ? headerWidth >= 1440 : headerWidth >= 1560;
     const showSecondaryRunActions = headerWidth >= 860;
     const showHelpShortcut = !activeRun || headerWidth >= 900;
+    const showXRayShortcut = !activeRun || headerWidth >= 960;
     const showCommandKeycap = !activeRun || headerWidth >= 820;
-    const showExportLabel = headerWidth >= 1060;
+    const showReviewLabel = headerWidth >= 1060;
+    const ReviewActionIcon = reviewAction?.busy ? Loader2 : REVIEW_ACTION_ICONS[reviewAction?.kind ?? 'continue'];
     const prBreadcrumbMaxWidthClass =
       headerWidth < 820
         ? 'max-w-[140px]'
@@ -578,10 +619,12 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             <PrismTooltip
               label={`PrismReview v${cleanAppVersion}`}
               description="Về trang chủ Launchpad"
+              guideId="titlebar-home"
             >
               <button
                 type="button"
                 data-tour="titlebar-home"
+                data-ui-guide="titlebar-home"
                 onClick={onGoHome}
                 aria-label="PrismReview — Về trang chủ Launchpad"
                 className="group flex h-7 shrink-0 items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
@@ -605,9 +648,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     ? `Có bản mới v${activeUpdateVersion} — bấm để xem & cập nhật`
                     : 'Bấm để kiểm tra bản cập nhật mới'
                 }
+                guideId="titlebar-version-pill"
               >
                 <button
                   type="button"
+                  data-ui-guide="titlebar-version-pill"
                   onClick={() => {
                     if (hasActiveUpdate && onOpenUpdateModal) {
                       onOpenUpdateModal();
@@ -693,10 +738,12 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   <PrismTooltip
                     label="Code Diff"
                     description="Trang Code Diff & Triage 3 cột"
+                    guideId="titlebar-page-review"
                   >
                     <button
                       type="button"
                       role="tab"
+                      data-ui-guide="titlebar-page-review"
                       aria-selected={activeWorkspacePage === 'review'}
                       aria-label="Code Diff"
                       onClick={() => onSelectWorkspacePage?.('review')}
@@ -723,12 +770,14 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   {onOpenArchitectureGraph && (
                     <PrismTooltip
                       label="Tổng quan PR & Sơ đồ Kiến trúc"
-                      description="Bản đồ PR, Sơ đồ Archify, Trình chiếu 60s & AI Slop"
+                      description="Bản đồ PR, Sơ đồ Archify & Blast Radius"
                       shortcut="G"
+                      guideId="titlebar-page-briefing"
                     >
                       <button
                         type="button"
                         role="tab"
+                        data-ui-guide="titlebar-page-briefing"
                         aria-selected={activeWorkspacePage === 'briefing'}
                         aria-label="Tổng quan PR & Sơ đồ Kiến trúc"
                         data-tour="btn-archify"
@@ -764,10 +813,12 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       label="Kiểm thử AI"
                       description="E2E Runtime, Tự chữa Selector, Visual Diff & MCP"
                       shortcut="T"
+                      guideId="titlebar-page-verification"
                     >
                       <button
                         type="button"
                         role="tab"
+                        data-ui-guide="titlebar-page-verification"
                         aria-selected={activeWorkspacePage === 'verification'}
                         aria-label="Kiểm thử AI"
                         data-tour="btn-verification"
@@ -814,10 +865,12 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     <PrismTooltip
                       label="AI Studio"
                       description="Thẩm phán AI, Tự chữa PR, Team Memory & Autopilot"
+                      guideId="titlebar-ai-studio"
                       disabled={aiStudioOpen}
                     >
                       <button
                         type="button"
+                        data-ui-guide="titlebar-ai-studio"
                         onClick={() => {
                           setSettingsOpen(false);
                           setAiStudioOpen((v) => !v);
@@ -858,7 +911,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       className="prism-modal absolute left-0 top-9 z-50 flex w-80 flex-col gap-1 rounded-2xl p-1.5 shadow-xl"
                     >
                         <div className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                          Công cụ AI &amp; Tự động hóa
+                          Mở rộng · Labs (AI nâng cao)
                         </div>
 
                         {onOpenCrossExam && (
@@ -874,8 +927,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                             <span className="flex min-w-0 items-center gap-2.5">
                               <Scale className="h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />
                               <span className="min-w-0">
-                                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
-                                  Hội đồng Thẩm phán (Claude ↔ Codex)
+                                <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                                  <span className="truncate">Hội đồng Thẩm phán (Claude ↔ Codex)</span>
+                                  <AiBadge size="xs" />
                                 </span>
                                 <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
                                   Phản biện chéo chống báo sai
@@ -916,8 +970,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                             <span className="flex min-w-0 items-center gap-2.5">
                               <Wrench className="h-4 w-4 shrink-0 text-cyan-700 dark:text-cyan-300" />
                               <span className="min-w-0">
-                                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
-                                  Tự chữa lành PR (Worktree Healer)
+                                <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                                  <span className="truncate">Tự chữa lành PR (Worktree Healer)</span>
+                                  <AiBadge size="xs" />
                                 </span>
                                 <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
                                   Sửa lỗi &amp; kiểm tra tsc trong nhánh cô lập
@@ -998,6 +1053,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   (showSecondaryRunActions || liveWatchActive) && (
                   <PrismTooltip
                     label={liveWatchActive ? 'Tắt Live Watch' : 'Bật Live Watch'}
+                    guideId="titlebar-live-watch"
                     description={
                       !canToggleLiveWatch
                         ? 'Khả dụng cho phiên Working Tree hoặc nhánh local'
@@ -1012,6 +1068,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   >
                     <button
                       type="button"
+                      data-ui-guide="titlebar-live-watch"
                       disabled={!canToggleLiveWatch}
                       onClick={() => {
                         if (!canToggleLiveWatch) return;
@@ -1093,9 +1150,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     <PrismTooltip
                       label="Quét lại PR (Incremental Re-Review)"
                       description="Kéo diff mới nhất & đối chiếu Delta với phiên trước"
+                      guideId="titlebar-rescan"
                     >
                       <button
                         type="button"
+                        data-ui-guide="titlebar-rescan"
                         disabled={rescanning}
                         onClick={onRescanRun}
                         aria-label="Quét lại PR (Incremental Re-Review)"
@@ -1119,9 +1178,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                           ? 'Bấm để mở terminal/log, test trên trình duyệt hoặc xóa thư mục'
                           : `${activeRun.isolatedWorkspace.workspacePath} — Bấm để chạy dev server, test hoặc xóa`
                       }
+                      guideId="titlebar-isolated-workspace"
                     >
                       <button
                         type="button"
+                        data-ui-guide="titlebar-isolated-workspace"
                         onClick={onOpenIsolatedWorkspace}
                         aria-label="Mở quản lý thư mục PR cô lập"
                         className={`inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-full text-[11px] font-semibold transition-colors ${
@@ -1155,9 +1216,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     <PrismTooltip
                       label="Chạy PR cô lập"
                       description="Tạo thư mục riêng cho PR này để chạy dev server & test local không ảnh hưởng nhánh hiện tại"
+                      guideId="titlebar-isolated-workspace"
                     >
                       <button
                         type="button"
+                        data-ui-guide="titlebar-isolated-workspace"
                         disabled={isolatingActiveRun}
                         onClick={onOpenIsolatedWorkspace}
                         aria-label="Chạy PR cô lập"
@@ -1213,9 +1276,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 <PrismTooltip
                   label="Menu Bar Autopilot"
                   description="Quét sẵn 0đ AST-only cho PR mới & commit local trên Menu Bar"
+                  guideId="titlebar-autopilot"
                 >
                   <button
                     type="button"
+                    data-ui-guide="titlebar-autopilot"
                     onClick={onOpenAutopilot}
                     aria-label="Menu Bar Autopilot"
                     className={`flex h-7 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors ${
@@ -1255,9 +1320,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 <PrismTooltip
                   label="Team Review Memory"
                   description="Học quy tắc & biên giới kiến trúc từ lịch sử PR cũ"
+                  guideId="titlebar-team-memory"
                 >
                   <button
                     type="button"
+                    data-ui-guide="titlebar-team-memory"
                     onClick={onOpenTeamMemory}
                     aria-label="Team Review Memory"
                     className={`flex h-7 items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] ${
@@ -1273,9 +1340,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               <PrismTooltip
                 label="Rule Studio"
                 description="Quản lý & biên dịch Rule từ tiếng Việt sang CLAUDE.md / ast-grep"
+                guideId="titlebar-rule-studio"
               >
                 <button
                   type="button"
+                  data-ui-guide="titlebar-rule-studio"
                   onClick={onOpenRuleStudio}
                   aria-label="Rule Studio"
                   className={`flex h-7 items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] ${
@@ -1433,9 +1502,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             label="Bảng lệnh nhanh"
             description="Tìm nhanh lệnh, chuyển trang hoặc tìm trong Code Diff (⌘⇧F)"
             shortcut="⌘K"
+            guideId="titlebar-command-palette"
           >
             <button
               type="button"
+              data-ui-guide="titlebar-command-palette"
               onClick={onOpenCommandPalette}
               aria-label="Mở bảng lệnh nhanh"
               className={`flex h-7 items-center justify-center gap-1 rounded-lg bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] ${
@@ -1447,15 +1518,44 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </button>
           </PrismTooltip>
 
+          {onToggleUiXRay && (showXRayShortcut || uiXRayActive) && (
+            <PrismTooltip
+              label={uiXRayActive ? 'Thoát chế độ Soi giao diện' : 'Soi nút & Badge (UI X-Ray)'}
+              description="Rê chuột hoặc bấm nút/badge bất kỳ để xem giải thích mà không bấm nhầm"
+              shortcut="⌘⇧/"
+              guideId="titlebar-xray-toggle"
+            >
+              <button
+                type="button"
+                data-ui-guide="titlebar-xray-toggle"
+                data-ui-xray-hud="true"
+                onClick={onToggleUiXRay}
+                aria-pressed={uiXRayActive}
+                aria-label={
+                  uiXRayActive ? 'Thoát chế độ Soi giao diện' : 'Bật chế độ Soi nút & Badge (UI X-Ray)'
+                }
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+                  uiXRayActive
+                    ? 'bg-violet-600 text-white shadow-xs hover:bg-violet-500'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-violet-700 dark:hover:text-violet-300'
+                }`}
+              >
+                <ScanEye className="h-3.5 w-3.5" />
+              </button>
+            </PrismTooltip>
+          )}
+
           {showHelpShortcut && (
             <PrismTooltip
-              label="Trung tâm Hướng dẫn & Phím tắt"
-              description="Lộ trình 5 phút, phím tắt & hướng dẫn sử dụng"
+              label="Trung tâm Hướng dẫn & Từ điển UI"
+              description="Lộ trình 5 phút, Từ điển Nút/Badge/Icon & Phím tắt"
               shortcut="?"
+              guideId="titlebar-guide-hub"
             >
               <button
                 type="button"
                 data-tour="btn-guide"
+                data-ui-guide="titlebar-guide-hub"
                 onClick={onOpenShortcutsHelp}
                 className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-violet-700 dark:hover:text-violet-300"
                 aria-label="Mở Trung tâm Hướng dẫn và Phím tắt"
@@ -1475,10 +1575,12 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             <PrismTooltip
               label="Cài đặt & Môi trường"
               description={`Động cơ: ${currentProviderMeta.shortLabel} · Editor, Rule Studio & Giao diện`}
+              guideId="titlebar-settings"
               disabled={settingsOpen}
             >
               <button
                 type="button"
+                data-ui-guide="titlebar-settings"
                 onClick={() => setSettingsOpen((v) => !v)}
                 aria-expanded={settingsOpen}
                 aria-haspopup="menu"
@@ -1563,8 +1665,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                               }`}
                             />
                             <div className="min-w-0">
-                              <div className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
-                                {meta.shortLabel}
+                              <div className="flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]">
+                                <span className="truncate">{meta.shortLabel}</span>
+                                {meta.usesAi && <AiBadge size="xs" hideIcon />}
                               </div>
                               {!ready && (
                                 <div className="text-[9.5px] font-medium text-amber-700 dark:text-amber-300">
@@ -1583,6 +1686,28 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   <p className="px-1.5 pt-1.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
                     {currentProviderMeta.description}
                   </p>
+                  {onOpenAiModels && (
+                    <button
+                      type="button"
+                      aria-label="Model mặc định"
+                      onClick={() => {
+                        setSettingsOpen(false);
+                        onOpenAiModels();
+                      }}
+                      className="mt-1.5 flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <span className="min-w-0">
+                        <span className="block font-medium text-[var(--text-primary)]">Model mặc định</span>
+                        <span
+                          className="block truncate text-[10px] text-[var(--text-muted)]"
+                          title={aiModelSummary}
+                        >
+                          {aiModelSummary}
+                        </span>
+                      </span>
+                      <ArrowRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                    </button>
+                  )}
                 </div>
 
                 {/* Section 2: Editor mặc định (phím O) */}
@@ -1600,7 +1725,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                         Phím O
                       </span>
                     </div>
-                    <div className="flex flex-wrap gap-1">
+                    <div className="grid grid-cols-2 gap-1">
                       {installedEditors.map((ed) => {
                         const isSelected = ed.id === effectiveSelectedEditor;
                         return (
@@ -1608,14 +1733,16 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                             key={ed.id}
                             type="button"
                             onClick={() => onSelectEditor(ed.id)}
-                            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors ${
+                            className={`flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors last:odd:col-span-2 ${
                               isSelected
                                 ? 'bg-[var(--bg-active)] font-semibold text-violet-700 dark:text-violet-200'
                                 : 'bg-[var(--bg-surface)]/80 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                             }`}
                           >
-                            {isSelected && <Check className="h-3 w-3 shrink-0" />}
-                            <span>{ed.label}</span>
+                            <span className="truncate">{ed.label}</span>
+                            {isSelected && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                            )}
                           </button>
                         );
                       })}
@@ -1732,6 +1859,84 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       </button>
                     )}
 
+                    {onToggleDetailedHints && (
+                      <button
+                        type="button"
+                        onClick={onToggleDetailedHints}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Sparkles
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              detailedHintsEnabled
+                                ? 'text-emerald-700 dark:text-emerald-300'
+                                : 'text-[var(--text-muted)]'
+                            }`}
+                          />
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            Gợi ý chi tiết khi rê chuột
+                          </span>
+                        </span>
+                        <span
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                            detailedHintsEnabled
+                              ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
+                          }`}
+                        >
+                          {detailedHintsEnabled ? 'Đang bật' : 'Đang tắt'}
+                        </span>
+                      </button>
+                    )}
+
+                    {onToggleUiXRay && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettingsOpen(false);
+                          onToggleUiXRay();
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <ScanEye className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            Soi nút &amp; Badge (UI X-Ray)
+                          </span>
+                        </span>
+                        {uiXRayActive ? (
+                          <span className="shrink-0 rounded-full bg-violet-500/18 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                            Đang bật
+                          </span>
+                        ) : (
+                          <kbd className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                            ⌘⇧/
+                          </kbd>
+                        )}
+                      </button>
+                    )}
+
+                    {onOpenUiDictionary && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenUiDictionary();
+                          setSettingsOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <HelpCircle className="h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" />
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            Từ điển Nút, Badge &amp; Icon
+                          </span>
+                        </span>
+                        <span className="shrink-0 rounded-md bg-cyan-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
+                          Tra cứu
+                        </span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => {
@@ -1773,52 +1978,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                     )}
                   </div>
                 </div>
-
-                {/* Section 4: Bố cục Cockpit (only when activeRun exists) */}
-                {activeRun && (
-                  <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
-                    <div className="px-1.5 pb-1.5 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      Bố cục Cockpit
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={onToggleSidebar}
-                        className={`flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] transition-colors ${
-                          showSidebar
-                            ? 'bg-violet-500/16 font-medium text-violet-700 dark:text-violet-300'
-                            : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        <span className="flex items-center gap-1.5">
-                          <PanelLeft className="h-3.5 w-3.5 shrink-0" />
-                          <span>Sidebar trái</span>
-                        </span>
-                        <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-                          [
-                        </kbd>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={onToggleInspector}
-                        className={`flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] transition-colors ${
-                          showInspector
-                            ? 'bg-violet-500/16 font-medium text-violet-700 dark:text-violet-300'
-                            : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        <span className="flex items-center gap-1.5">
-                          <PanelRight className="h-3.5 w-3.5 shrink-0" />
-                          <span>Inspector phải</span>
-                        </span>
-                        <kbd className="rounded bg-[var(--bg-surface-2)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-                          ]
-                        </kbd>
-                      </button>
-                    </div>
-                  </div>
-                )}
 
                 {/* Section 5: Hệ thống, Mobile Companion & Chẩn đoán */}
                 {(onCheckUpdate || onCopyDiagnostics || onOpenCompanionPairing) && (
@@ -1967,40 +2126,66 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </MotionPopover>
           </div>
 
-          {/* 3. Primary Export Review CTA (Single glowing CTA per Apple HIG) */}
-          {activeRun && (
-            <PrismTooltip
-              label="Xuất Review"
-              description={
-                acceptedCount > 0
-                  ? `Xuất ${acceptedCount} góp ý đã chọn lên GitHub / Markdown / Prompt`
-                  : 'Gửi nhận xét lên GitHub, copy Markdown hoặc tạo Prompt sửa lỗi'
-              }
-            >
-              <button
-                type="button"
-                data-tour="btn-export"
-                onClick={onOpenExportModal}
-                aria-label="Xuất Review"
-                className={`prism-btn-glow prism-pressable ml-0.5 flex h-7 items-center justify-center gap-1.5 rounded-lg text-xs font-semibold ${
-                  showExportLabel ? 'px-3' : 'px-2'
-                }`}
-              >
-                <Send className="h-3 w-3 shrink-0" />
-                {showExportLabel && <span className="whitespace-nowrap">Xuất Review</span>}
-                {acceptedCount > 0 && (
-                  <motion.span
-                    key={acceptedCount}
-                    initial={{ scale: 1.28 }}
-                    animate={{ scale: 1 }}
-                    transition={SPRING_BADGE}
-                    className="rounded-full bg-white/22 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums"
+          {activeRun && reviewAction && (
+            <div className="ml-0.5 flex shrink-0 items-center gap-1">
+              <PrismTooltip label={reviewAction.label} guideId="titlebar-export">
+                <button
+                  type="button"
+                  data-tour="btn-export"
+                  data-ui-guide="titlebar-export"
+                  onClick={reviewAction.onClick}
+                  disabled={reviewAction.disabled || reviewAction.busy}
+                  aria-label={reviewAction.label}
+                  className={`prism-btn-glow prism-pressable flex h-7 items-center justify-center gap-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 ${
+                    showReviewLabel ? 'px-2.5' : 'px-2'
+                  }`}
+                >
+                  <ReviewActionIcon className={`h-3.5 w-3.5 shrink-0 ${reviewAction.busy ? 'animate-spin' : ''}`} />
+                  {showReviewLabel && <span className="whitespace-nowrap">{reviewAction.label}</span>}
+                </button>
+              </PrismTooltip>
+              <div ref={reviewExtrasRef} className="relative">
+                <button
+                  type="button"
+                  aria-label="Tùy chọn review"
+                  aria-expanded={reviewExtrasOpen}
+                  title="Tùy chọn review"
+                  onClick={() => setReviewExtrasOpen((open) => !open)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </button>
+                <MotionPopover
+                  open={reviewExtrasOpen}
+                  className="prism-modal absolute right-0 top-8 z-[70] w-60 rounded-xl p-1 shadow-xl"
+                >
+                  {markAllViewedCount > 0 && onMarkAllViewed && (
+                    <button
+                      type="button"
+                      onClick={() => { setReviewExtrasOpen(false); onMarkAllViewed(); }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
+                    >
+                      <CheckCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <span>Đánh dấu đã xem tất cả ({markAllViewedCount})</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => { setReviewExtrasOpen(false); onOpenExportModal(); }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
                   >
-                    {acceptedCount}
-                  </motion.span>
-                )}
-              </button>
-            </PrismTooltip>
+                    <Send className="h-3.5 w-3.5" /> Xuất Review
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setReviewExtrasOpen(false); onOpenFixPrompt(); }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
+                  >
+                    <Copy className="h-3.5 w-3.5" /> Copy Fix Prompt
+                  </button>
+                </MotionPopover>
+              </div>
+            </div>
           )}
 
           {/* 4. Borderless Windows & Linux Window Controls */}

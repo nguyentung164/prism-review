@@ -2,32 +2,92 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCheck,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
+  Cpu,
   EyeOff,
+  Filter,
   Flame,
   FolderTree,
+  GitFork,
   History,
+  Layers,
   ListOrdered,
   Search,
   Sparkles,
   VolumeX,
   X
 } from 'lucide-react';
-import type { AngularUnit, FeatureCluster, Finding, ReadingChapterId } from '@prism/shared';
+import type {
+  AngularUnit,
+  FeatureCluster,
+  Finding,
+  FindingSeverity,
+  ReadingChapterId
+} from '@prism/shared';
+import { MotionPopover } from './motion/PrismMotion';
 import {
   compareUnitsByRisk,
   fileBasename,
+  formatCategorySelectionLabel,
   inferUnitChapter,
   matchesFilterTab,
+  matchesSelectedSeverities,
   NOISE_REASON_LABEL,
+  normalizeCategorySelection,
   READING_CHAPTER_META,
   READING_CHAPTER_ORDER,
-  RISK_META,
+  REVIEW_TABS,
+  SEVERITY_FILTER_ORDER,
+  SEVERITY_META,
   shortRolePill,
+  type ReviewCategoryFilter,
   type ReviewFilterTab
 } from '../utils/format';
+
+const CATEGORY_FILTER_VISUALS: Record<
+  ReviewFilterTab,
+  {
+    icon: React.ReactNode;
+    activeClass: string;
+    chipClass: string;
+    shortLabel: string;
+  }
+> = {
+  all: {
+    icon: <Layers className="h-3 w-3 shrink-0" />,
+    activeClass: 'bg-violet-500/16 font-semibold text-violet-700 dark:text-violet-300',
+    chipClass: 'bg-[var(--bg-surface)] text-[var(--text-primary)]',
+    shortLabel: 'Tất cả'
+  },
+  duplicate: {
+    icon: <Copy className="h-3 w-3 shrink-0 text-amber-700 dark:text-amber-300" />,
+    activeClass: 'bg-amber-500/16 font-semibold text-amber-800 dark:text-amber-300',
+    chipClass: 'bg-amber-500/14 text-amber-800 dark:text-amber-300',
+    shortLabel: 'Trùng lặp'
+  },
+  'structure-drift': {
+    icon: <GitFork className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />,
+    activeClass: 'bg-violet-500/16 font-semibold text-violet-700 dark:text-violet-300',
+    chipClass: 'bg-violet-500/14 text-violet-700 dark:text-violet-300',
+    shortLabel: 'Lệch chuẩn'
+  },
+  ast: {
+    icon: <Cpu className="h-3 w-3 shrink-0 text-emerald-700 dark:text-emerald-300" />,
+    activeClass: 'bg-emerald-500/16 font-semibold text-emerald-700 dark:text-emerald-300',
+    chipClass: 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300',
+    shortLabel: 'Lỗi cứng'
+  },
+  'ai-security': {
+    icon: <Sparkles className="h-3 w-3 shrink-0 text-orange-700 dark:text-orange-300" />,
+    activeClass: 'bg-orange-500/16 font-semibold text-orange-700 dark:text-orange-300',
+    chipClass: 'bg-orange-500/14 text-orange-700 dark:text-orange-300',
+    shortLabel: 'AI & Bảo mật'
+  }
+};
 
 function buildUnitDisambiguationHints(units: AngularUnit[]): Map<string, string> {
   const groups = new Map<string, AngularUnit[]>();
@@ -87,6 +147,125 @@ function buildUnitDisambiguationHints(units: AngularUnit[]): Map<string, string>
 
 export type SidebarGroupMode = 'risk' | 'cluster' | 'chapters';
 
+export type SidebarStatusKey = 'pending' | 'resolved' | 'clean';
+
+export const SIDEBAR_STATUS_ORDER: SidebarStatusKey[] = ['pending', 'resolved', 'clean'];
+
+export const WITH_FINDINGS_STATUS_PRESET: SidebarStatusKey[] = ['pending', 'resolved'];
+
+export function isSidebarStatusKey(value: unknown): value is SidebarStatusKey {
+  return value === 'pending' || value === 'resolved' || value === 'clean';
+}
+
+export function normalizeSidebarStatuses(
+  statuses: readonly SidebarStatusKey[]
+): SidebarStatusKey[] {
+  const unique = SIDEBAR_STATUS_ORDER.filter((s) => statuses.includes(s));
+  return unique.length >= SIDEBAR_STATUS_ORDER.length ? [] : unique;
+}
+
+export function isWithFindingsStatusPreset(statuses: readonly SidebarStatusKey[]): boolean {
+  return (
+    statuses.length === 2 && statuses.includes('pending') && statuses.includes('resolved')
+  );
+}
+
+export function sameSidebarStatuses(
+  a: readonly SidebarStatusKey[],
+  b: readonly SidebarStatusKey[]
+): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((item) => b.includes(item));
+}
+
+export function matchesSidebarStatuses(
+  count: number,
+  pendingCount: number,
+  selectedStatuses: readonly SidebarStatusKey[]
+): boolean {
+  if (selectedStatuses.length === 0) return true;
+  if (selectedStatuses.includes('pending') && pendingCount > 0) return true;
+  if (selectedStatuses.includes('resolved') && count > 0 && pendingCount === 0) return true;
+  if (selectedStatuses.includes('clean') && count === 0) return true;
+  return false;
+}
+
+const SIDEBAR_STATUS_OPTIONS: Array<{
+  id: SidebarStatusKey;
+  label: string;
+  description: string;
+  dotClass: string;
+}> = [
+  {
+    id: 'pending',
+    label: 'Chờ xử lý',
+    description: 'Mục còn ít nhất 1 lỗi chưa duyệt',
+    dotClass: 'bg-amber-500'
+  },
+  {
+    id: 'resolved',
+    label: 'Đã xử lý',
+    description: 'Mục đã duyệt/bỏ qua toàn bộ lỗi',
+    dotClass: 'bg-emerald-500'
+  },
+  {
+    id: 'clean',
+    label: 'Không có lỗi',
+    description: 'Mục sạch không có lỗi phát hiện',
+    dotClass: 'bg-[var(--text-muted)]/45'
+  }
+];
+
+const SIDEBAR_STATUS_LABEL: Record<SidebarStatusKey, string> = {
+  pending: 'Chờ xử lý',
+  resolved: 'Đã xử lý',
+  clean: 'Không có lỗi'
+};
+
+const SIDEBAR_STATUS_DOT_CLASS: Record<SidebarStatusKey, string> = {
+  pending: 'bg-amber-500',
+  resolved: 'bg-emerald-500',
+  clean: 'bg-[var(--text-muted)]/55'
+};
+
+export function formatSidebarStatusLabel(statuses: readonly SidebarStatusKey[]): string {
+  if (statuses.length === 0) return 'Tất cả';
+  if (isWithFindingsStatusPreset(statuses)) return 'Có lỗi';
+  return SIDEBAR_STATUS_ORDER.filter((s) => statuses.includes(s))
+    .map((s) => SIDEBAR_STATUS_LABEL[s])
+    .join(', ');
+}
+
+type SidebarPendingLevel = 'critical' | 'high' | 'normal';
+
+function getPendingSeverityLevel(items: Finding[]): SidebarPendingLevel {
+  let level: SidebarPendingLevel = 'normal';
+  for (const f of items) {
+    if (f.decision !== 'pending') continue;
+    if (f.severity === 'critical') return 'critical';
+    if (f.severity === 'high') level = 'high';
+  }
+  return level;
+}
+
+const PENDING_LEVEL_BADGE_CLASS: Record<SidebarPendingLevel, string> = {
+  critical: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
+  high: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
+  normal: 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+};
+
+const PENDING_LEVEL_DOT_CLASS: Record<SidebarPendingLevel, string> = {
+  critical: 'bg-rose-500',
+  high: 'bg-amber-500',
+  normal: 'bg-violet-500'
+};
+
+const PENDING_LEVEL_LABEL: Record<SidebarPendingLevel, string> = {
+  critical: 'Nghiêm trọng',
+  high: 'Cao',
+  normal: 'Trung bình / Thấp'
+};
+
 interface UnitSidebarProps {
   runId?: string;
   width: number | string;
@@ -94,17 +273,18 @@ interface UnitSidebarProps {
   orderedUnits: AngularUnit[];
   clusters: FeatureCluster[];
   findings: Finding[];
-  activeTab: ReviewFilterTab;
+  selectedCategories: ReviewCategoryFilter[];
+  onChangeSelectedCategories: (next: ReviewCategoryFilter[]) => void;
   selectedUnitId: string | null;
   selectedFilePath?: string | null;
   groupMode: SidebarGroupMode;
   onChangeGroupMode: (mode: SidebarGroupMode) => void;
   search: string;
   onChangeSearch: (value: string) => void;
-  onlyWithFindings: boolean;
-  onToggleOnlyWithFindings: () => void;
-  onlyHighSeverity: boolean;
-  onToggleOnlyHighSeverity: () => void;
+  selectedStatuses: SidebarStatusKey[];
+  onChangeSelectedStatuses: (next: SidebarStatusKey[]) => void;
+  selectedSeverities: FindingSeverity[];
+  onChangeSelectedSeverities: (next: FindingSeverity[]) => void;
   hideReviewed: boolean;
   onToggleHideReviewed: () => void;
   changedFilesCount: number;
@@ -112,6 +292,9 @@ interface UnitSidebarProps {
   onlyChangedSincePrevRun: boolean;
   onToggleOnlyChangedSincePrevRun: () => void;
   reviewedUnitIds: Set<string>;
+  unreviewedCount?: number;
+  onMarkAllViewed?: () => void;
+  reviewQueueCount?: number;
   onSelectUnit: (unitId: string, filePath?: string) => void;
   onResetFilters?: () => void;
   isOverlay?: boolean;
@@ -126,17 +309,18 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     orderedUnits,
     clusters,
     findings,
-    activeTab,
+    selectedCategories,
+    onChangeSelectedCategories,
     selectedUnitId,
     selectedFilePath,
     groupMode,
     onChangeGroupMode,
     search,
     onChangeSearch,
-    onlyWithFindings,
-    onToggleOnlyWithFindings,
-    onlyHighSeverity,
-    onToggleOnlyHighSeverity,
+    selectedStatuses,
+    onChangeSelectedStatuses,
+    selectedSeverities,
+    onChangeSelectedSeverities,
     hideReviewed,
     onToggleHideReviewed,
     changedFilesCount,
@@ -144,16 +328,46 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     onlyChangedSincePrevRun,
     onToggleOnlyChangedSincePrevRun,
     reviewedUnitIds,
+    unreviewedCount = 0,
+    onMarkAllViewed,
+    reviewQueueCount,
     onSelectUnit,
     onResetFilters,
     isOverlay = false,
     onCloseOverlay
   }) => {
     const [noiseOpen, setNoiseOpen] = useState(false);
+    const [filterMenuOpen, setFilterMenuOpen] = useState(false);
     const [collapsedChapters, setCollapsedChapters] = useState<Record<string, boolean>>({});
+    const [collapsedClusters, setCollapsedClusters] = useState<Record<string, boolean>>({});
     const listContainerRef = useRef<HTMLDivElement | null>(null);
+    const filterMenuRef = useRef<HTMLDivElement | null>(null);
     const prevRunIdRef = useRef<string | undefined>(runId);
     const prevUnitIdsRef = useRef<Set<string>>(new Set(units.map((u) => u.id)));
+
+    // Close unified filter menu on outside click or Escape
+    useEffect(() => {
+      if (!filterMenuOpen) return;
+      const handleMouseDown = (event: MouseEvent) => {
+        const target = event.target as Node;
+        if (filterMenuRef.current && !filterMenuRef.current.contains(target)) {
+          setFilterMenuOpen(false);
+        }
+      };
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          setFilterMenuOpen(false);
+        }
+      };
+      document.addEventListener('mousedown', handleMouseDown);
+      document.addEventListener('keydown', handleKeyDown, true);
+      return () => {
+        document.removeEventListener('mousedown', handleMouseDown);
+        document.removeEventListener('keydown', handleKeyDown, true);
+      };
+    }, [filterMenuOpen]);
 
     // Reset local drawer/chapter state when switching to a different review run (S1-C2-12)
     useEffect(() => {
@@ -161,7 +375,9 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         if (prevRunIdRef.current !== runId) {
           prevRunIdRef.current = runId;
           setNoiseOpen(false);
+          setFilterMenuOpen(false);
           setCollapsedChapters({});
+          setCollapsedClusters({});
         }
         return;
       }
@@ -177,19 +393,28 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         }
         if (!hasOverlap) {
           setNoiseOpen(false);
+          setFilterMenuOpen(false);
           setCollapsedChapters({});
+          setCollapsedClusters({});
         }
       }
       prevUnitIdsRef.current = nextIds;
     }, [runId, units]);
 
-    // Auto-expand collapsed chapter when j/k or navigation lands on a unit inside it (S1-C2-14)
+    // Auto-expand collapsed chapter or cluster when j/k or navigation lands on a unit inside it (S1-C2-14)
     useEffect(() => {
-      if (groupMode !== 'chapters' || !selectedUnitId) return;
+      if (!selectedUnitId) return;
       const selected = orderedUnits.find((u) => u.id === selectedUnitId);
       if (!selected) return;
-      const chapterId = inferUnitChapter(selected);
-      setCollapsedChapters((prev) => (prev[chapterId] ? { ...prev, [chapterId]: false } : prev));
+      if (groupMode === 'chapters') {
+        const chapterId = inferUnitChapter(selected);
+        setCollapsedChapters((prev) => (prev[chapterId] ? { ...prev, [chapterId]: false } : prev));
+      } else if (groupMode === 'cluster') {
+        const clusterKey = selected.featureCluster || 'other';
+        setCollapsedClusters((prev) =>
+          prev[clusterKey] ? { ...prev, [clusterKey]: false } : prev
+        );
+      }
     }, [groupMode, selectedUnitId, orderedUnits]);
 
     // Keep selected unit visible when navigating with j/k or switching groupMode
@@ -220,7 +445,98 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       if (target) {
         target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       }
-    }, [selectedUnitId, groupMode, collapsedChapters]);
+    }, [selectedUnitId, groupMode, collapsedChapters, collapsedClusters]);
+
+    const isSeverityFiltered = selectedSeverities.length > 0;
+    const isCategoryFiltered = selectedCategories.length > 0;
+    const isCritHighPreset =
+      selectedSeverities.length === 2 &&
+      selectedSeverities.includes('critical') &&
+      selectedSeverities.includes('high');
+
+    const toggleSingleCategory = (cat: ReviewCategoryFilter) => {
+      const exists = selectedCategories.includes(cat);
+      const next = exists
+        ? selectedCategories.filter((c) => c !== cat)
+        : [...selectedCategories, cat];
+      onChangeSelectedCategories(normalizeCategorySelection(next));
+    };
+
+    const toggleSingleStatus = (status: SidebarStatusKey) => {
+      const exists = selectedStatuses.includes(status);
+      const next = exists
+        ? selectedStatuses.filter((s) => s !== status)
+        : [...selectedStatuses, status];
+      onChangeSelectedStatuses(normalizeSidebarStatuses(next));
+    };
+
+    // Category counts synced with active severity & delta filter so numbers never contradict each other
+    const categoryStats = useMemo(() => {
+      const stats: Record<ReviewFilterTab, { total: number; pending: number }> = {
+        all: { total: 0, pending: 0 },
+        duplicate: { total: 0, pending: 0 },
+        'structure-drift': { total: 0, pending: 0 },
+        ast: { total: 0, pending: 0 },
+        'ai-security': { total: 0, pending: 0 }
+      };
+      const filterByChanged =
+        onlyChangedSincePrevRun && Boolean(changedFilesSet && changedFilesSet.size > 0);
+      for (const f of findings) {
+        if (f.shadow) continue;
+        if (!matchesSelectedSeverities(f, selectedSeverities)) continue;
+        if (filterByChanged && !changedFilesSet!.has(f.filePath)) continue;
+        stats.all.total++;
+        if (f.decision === 'pending') stats.all.pending++;
+        for (const tab of REVIEW_TABS) {
+          if (tab.id === 'all') continue;
+          if (matchesFilterTab(f, tab.id)) {
+            stats[tab.id].total++;
+            if (f.decision === 'pending') stats[tab.id].pending++;
+            break;
+          }
+        }
+      }
+      return stats;
+    }, [findings, selectedSeverities, onlyChangedSincePrevRun, changedFilesSet]);
+
+    const { severityCounts } = useMemo(() => {
+      const counts: Record<FindingSeverity, number> = {
+        critical: 0,
+        high: 0,
+        medium: 0,
+        low: 0,
+        info: 0
+      };
+      const filterByChanged =
+        onlyChangedSincePrevRun && Boolean(changedFilesSet && changedFilesSet.size > 0);
+      for (const f of findings) {
+        if (f.shadow) continue;
+        if (!matchesFilterTab(f, selectedCategories)) continue;
+        if (filterByChanged && !changedFilesSet!.has(f.filePath)) continue;
+        counts[f.severity]++;
+      }
+      return { severityCounts: counts };
+    }, [findings, selectedCategories, onlyChangedSincePrevRun, changedFilesSet]);
+
+    const highestSelectedSeverity: FindingSeverity | null = useMemo(() => {
+      for (const sev of SEVERITY_FILTER_ORDER) {
+        if (selectedSeverities.includes(sev)) return sev;
+      }
+      return null;
+    }, [selectedSeverities]);
+
+    const toggleSingleSeverity = (sev: FindingSeverity) => {
+      const exists = selectedSeverities.includes(sev);
+      const next = exists
+        ? selectedSeverities.filter((s) => s !== sev)
+        : [...selectedSeverities, sev];
+      // Selecting all 5 levels is equivalent to showing all severities
+      if (next.length >= SEVERITY_FILTER_ORDER.length) {
+        onChangeSelectedSeverities([]);
+      } else {
+        onChangeSelectedSeverities(next);
+      }
+    };
 
     const findingsByUnit = useMemo(() => {
       const map = new Map<string, Finding[]>();
@@ -228,20 +544,131 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         onlyChangedSincePrevRun && Boolean(changedFilesSet && changedFilesSet.size > 0);
       for (const f of findings) {
         if (f.shadow) continue;
-        if (!matchesFilterTab(f, activeTab)) continue;
-        if (onlyHighSeverity && f.severity !== 'critical' && f.severity !== 'high') continue;
+        if (!matchesFilterTab(f, selectedCategories)) continue;
+        if (!matchesSelectedSeverities(f, selectedSeverities)) continue;
         if (filterByChanged && !changedFilesSet!.has(f.filePath)) continue;
         const list = map.get(f.unitId) ?? [];
         list.push(f);
         map.set(f.unitId, list);
       }
       return map;
-    }, [findings, activeTab, onlyHighSeverity, onlyChangedSincePrevRun, changedFilesSet]);
+    }, [findings, selectedCategories, selectedSeverities, onlyChangedSincePrevRun, changedFilesSet]);
 
-    const activeUnitsCount = useMemo(
-      () => units.filter((u) => !(u.riskTier === 'noise' || u.files.every((f) => f.isNoise))).length,
+    const reviewableUnits = useMemo(
+      () => units.filter((u) => !(u.riskTier === 'noise' || u.files.every((f) => f.isNoise))),
       [units]
     );
+
+    const activeUnitsCount = reviewableUnits.length;
+
+    const hasAnyActiveFinding = useMemo(
+      () => findings.some((f) => !f.shadow),
+      [findings]
+    );
+
+    const defaultStatusFilters: SidebarStatusKey[] = useMemo(
+      () => (hasAnyActiveFinding ? WITH_FINDINGS_STATUS_PRESET : []),
+      [hasAnyActiveFinding]
+    );
+
+    const { statusCounts, withFindingsCount, reviewedActiveUnitsCount } = useMemo(() => {
+      const filterByChanged =
+        onlyChangedSincePrevRun && Boolean(changedFilesSet && changedFilesSet.size > 0);
+      const counts: Record<SidebarStatusKey, number> = {
+        pending: 0,
+        resolved: 0,
+        clean: 0
+      };
+      let withFindings = 0;
+      let reviewed = 0;
+
+      for (const u of reviewableUnits) {
+        if (filterByChanged && !u.files.some((f) => changedFilesSet!.has(f.path))) continue;
+        if (reviewedUnitIds.has(u.id)) reviewed++;
+
+        const list = findingsByUnit.get(u.id) ?? [];
+        const total = list.length;
+        const pending = list.reduce((sum, f) => sum + (f.decision === 'pending' ? 1 : 0), 0);
+        if (total === 0) {
+          counts.clean++;
+        } else {
+          withFindings++;
+          if (pending > 0) counts.pending++;
+          else counts.resolved++;
+        }
+      }
+
+      return {
+        statusCounts: counts,
+        withFindingsCount: withFindings,
+        reviewedActiveUnitsCount: reviewed
+      };
+    }, [
+      reviewableUnits,
+      findingsByUnit,
+      onlyChangedSincePrevRun,
+      changedFilesSet,
+      reviewedUnitIds
+    ]);
+
+    const isReviewQueue = reviewQueueCount !== undefined;
+    const isStatusAll = selectedStatuses.length === 0 && !isReviewQueue;
+    const isStatusWithFindingsPreset = isWithFindingsStatusPreset(selectedStatuses);
+    const isStatusNonDefault =
+      !isReviewQueue && !sameSidebarStatuses(selectedStatuses, defaultStatusFilters);
+    const activeExtraFilterCount =
+      (isCategoryFiltered ? 1 : 0) +
+      (isSeverityFiltered ? 1 : 0) +
+      (hideReviewed ? 1 : 0) +
+      (isStatusNonDefault || isReviewQueue ? 1 : 0);
+    const hasAnyMenuFilter = !isStatusAll || activeExtraFilterCount > 0;
+
+    const severityChipLabel = isCritHighPreset
+      ? 'Crit/High'
+      : selectedSeverities.length === 1
+        ? SEVERITY_META[selectedSeverities[0]].label
+        : `${selectedSeverities.length} mức`;
+
+    const severityChipClass =
+      highestSelectedSeverity === 'critical'
+        ? 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
+        : highestSelectedSeverity === 'high'
+          ? 'bg-amber-500/14 text-amber-800 dark:text-amber-300'
+          : highestSelectedSeverity === 'medium'
+            ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
+            : 'bg-sky-500/14 text-sky-700 dark:text-sky-300';
+
+    const statusSummaryLabel = isReviewQueue ? 'Cần xem' : formatSidebarStatusLabel(selectedStatuses);
+    const statusChipLabel = isStatusAll
+      ? 'Tất cả'
+      : isStatusWithFindingsPreset
+        ? 'Có lỗi'
+        : selectedStatuses.length === 1
+          ? SIDEBAR_STATUS_LABEL[selectedStatuses[0]]
+          : `${selectedStatuses.length} trạng thái`;
+
+    const categorySummaryLabel = formatCategorySelectionLabel(selectedCategories);
+
+    const filterTooltipParts = [`Trạng thái: ${statusSummaryLabel}`];
+    if (isCategoryFiltered) {
+      filterTooltipParts.push(`Loại: ${categorySummaryLabel}`);
+    }
+    if (isSeverityFiltered) {
+      filterTooltipParts.push(
+        `Mức độ: ${SEVERITY_FILTER_ORDER.filter((s) => selectedSeverities.includes(s))
+          .map((s) => SEVERITY_META[s].label)
+          .join(', ')}`
+      );
+    }
+    if (hideReviewed) filterTooltipParts.push('Ẩn đã xem');
+    const filterButtonTooltip = `Bộ lọc hợp nhất (${filterTooltipParts.join(' · ')})`;
+
+    const handleResetPopoverFilters = () => {
+      if (isCategoryFiltered) onChangeSelectedCategories([]);
+      if (selectedSeverities.length > 0) onChangeSelectedSeverities([]);
+      if (isStatusNonDefault || isReviewQueue) onChangeSelectedStatuses(defaultStatusFilters);
+      if (hideReviewed) onToggleHideReviewed();
+    };
 
     const disambiguationHints = useMemo(() => buildUnitDisambiguationHints(units), [units]);
 
@@ -292,12 +719,35 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         map.set(key, arr);
       }
       const clusterOrder = new Map(clusters.map((c, idx) => [c.name, idx]));
-      return Array.from(map.entries()).sort((a, b) => {
-        const aIdx = clusterOrder.get(a[0]) ?? 999;
-        const bIdx = clusterOrder.get(b[0]) ?? 999;
-        return aIdx - bIdx;
-      });
-    }, [groupMode, orderedUnits, clusters]);
+      return Array.from(map.entries())
+        .sort((a, b) => {
+          const aIdx = clusterOrder.get(a[0]) ?? 999;
+          const bIdx = clusterOrder.get(b[0]) ?? 999;
+          return aIdx - bIdx;
+        })
+        .map(([name, clusterUnits]) => {
+          let pendingCount = 0;
+          let totalCount = 0;
+          const pendingItems: Finding[] = [];
+          for (const u of clusterUnits) {
+            for (const f of findingsByUnit.get(u.id) ?? []) {
+              totalCount++;
+              if (f.decision === 'pending') {
+                pendingCount++;
+                pendingItems.push(f);
+              }
+            }
+          }
+          const severityLevel = getPendingSeverityLevel(pendingItems);
+          return {
+            name,
+            units: clusterUnits,
+            pendingCount,
+            allResolved: totalCount > 0 && pendingCount === 0,
+            severityLevel
+          };
+        });
+    }, [groupMode, orderedUnits, clusters, findingsByUnit]);
 
     const groupedByChapter = useMemo(() => {
       if (groupMode !== 'chapters') return [];
@@ -320,16 +770,19 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         });
 
         let pendingCount = 0;
-        let hasCritical = false;
+        let totalCount = 0;
+        const pendingItems: Finding[] = [];
         for (const u of sortedUnits) {
           const uFindings = findingsByUnit.get(u.id) ?? [];
           for (const f of uFindings) {
+            totalCount++;
             if (f.decision === 'pending') {
               pendingCount++;
-              if (f.severity === 'critical') hasCritical = true;
+              pendingItems.push(f);
             }
           }
         }
+        const severityLevel = getPendingSeverityLevel(pendingItems);
 
         return [
           {
@@ -337,7 +790,8 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
             meta: READING_CHAPTER_META[chapterId],
             units: sortedUnits,
             pendingCount,
-            hasCritical
+            allResolved: totalCount > 0 && pendingCount === 0,
+            severityLevel
           }
         ];
       });
@@ -353,9 +807,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       const totalCount = unitFindings.length;
       const allResolved = totalCount > 0 && pendingCount === 0;
 
-      const risk = RISK_META[unit.riskTier];
-      const hasCritical = pendingFindings.some((f) => f.severity === 'critical');
-      const hasDuplicate = pendingFindings.some((f) => f.category === 'duplicate');
+      const pendingLevel = getPendingSeverityLevel(pendingFindings);
       const brokenExternalCount = (unit.blastRadius ?? []).filter(
         (c) => !c.inPr && c.compilerBroken
       ).length;
@@ -381,8 +833,8 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
           title={unit.basePath || unit.files[0]?.path || unit.name}
           className={`group relative flex w-full flex-col gap-1.5 rounded-lg px-2.5 py-2 text-left transition-all duration-150 ${
             isSelected
-              ? 'bg-[var(--bg-active)] before:absolute before:inset-y-1.5 before:left-0 before:w-[3px] before:rounded-r-full before:bg-violet-500'
-              : 'hover:translate-x-[1.5px] hover:bg-[var(--bg-hover)]'
+              ? 'bg-white ring-1 ring-inset ring-indigo-500/40 shadow-[0_6px_18px_-8px_rgba(79,70,229,0.24),0_1px_4px_-1px_rgba(15,23,42,0.07)] dark:bg-[#191d2c] dark:ring-indigo-400/40 dark:shadow-[0_8px_22px_-8px_rgba(0,0,0,0.65)]'
+              : 'hover:translate-x-[1.5px] hover:bg-white/75 dark:hover:bg-[var(--bg-hover)]'
           } ${isReviewed && !isSelected ? 'opacity-70 hover:opacity-100' : ''}`}
         >
           <div className="flex items-center justify-between gap-2">
@@ -390,7 +842,15 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               {isReviewed ? (
                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
               ) : (
-                <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    pendingCount > 0
+                      ? PENDING_LEVEL_DOT_CLASS[pendingLevel]
+                      : allResolved
+                        ? 'bg-emerald-500'
+                        : 'bg-[var(--text-muted)]/35'
+                  }`}
+                />
               )}
               <span
                 className="truncate text-xs font-semibold text-[var(--text-primary)]"
@@ -402,19 +862,15 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
 
             {pendingCount > 0 ? (
               <span
-                className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums ${
-                  hasCritical
-                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    : hasDuplicate
-                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                      : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                }`}
-                title={`${pendingCount} lỗi chờ xử lý / ${totalCount} tổng`}
+                data-ui-guide="sidebar-risk-badge"
+                className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums ${PENDING_LEVEL_BADGE_CLASS[pendingLevel]}`}
+                title={`${pendingCount} lỗi chờ xử lý (${PENDING_LEVEL_LABEL[pendingLevel]}) / ${totalCount} tổng`}
               >
                 {pendingCount}
               </span>
             ) : allResolved ? (
               <span
+                data-ui-guide="sidebar-risk-badge"
                 className="inline-flex h-4 min-w-[18px] shrink-0 items-center justify-center rounded-full bg-emerald-500/15 px-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300"
                 title={`Đã xử lý hết ${totalCount} lỗi`}
               >
@@ -438,7 +894,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               {roleFiles.slice(0, 4).map((f) => (
                 <span
                   key={f.path}
-                  className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9px] font-medium text-[var(--text-muted)]"
+                  className="rounded bg-white/90 px-1.5 py-0 font-mono text-[9px] font-medium text-slate-600 ring-1 ring-slate-200/80 dark:bg-[var(--bg-surface-2)] dark:text-[var(--text-muted)] dark:ring-0"
                 >
                   {shortRolePill(f.role, f.path)}
                 </span>
@@ -450,6 +906,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               )}
               {brokenExternalCount > 0 && (
                 <span
+                  data-ui-guide="sidebar-risk-badge"
                   className="inline-flex items-center gap-0.5 whitespace-nowrap rounded bg-rose-500/16 px-1.5 py-0 font-mono text-[9px] font-semibold tabular-nums text-rose-700 dark:text-rose-300"
                   title={`${brokenExternalCount} caller ngoài PR bị vỡ build do thay đổi trong unit này`}
                 >
@@ -472,7 +929,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       <aside
         data-tour="cockpit-sidebar"
         style={{ width }}
-        className={`flex shrink-0 flex-col bg-[var(--bg-elevated)] ${
+        className={`flex shrink-0 flex-col border-r border-slate-200/80 bg-[#f4f6fa] dark:border-r-0 dark:bg-[var(--bg-elevated)] ${
           isOverlay ? 'h-full shadow-2xl' : ''
         }`}
       >
@@ -495,7 +952,10 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         {/* Top Controls */}
         <div className="flex flex-col gap-2 p-2.5">
           {/* View Mode Segmented Control */}
-          <div className="grid grid-cols-3 rounded-lg bg-[var(--bg-canvas)]/75 p-0.5">
+          <div
+            data-ui-guide="sidebar-sort-tabs"
+            className="grid grid-cols-3 rounded-lg bg-slate-200/70 p-0.5 dark:bg-[var(--bg-canvas)]/75"
+          >
             <button
               type="button"
               onClick={() => onChangeGroupMode('risk')}
@@ -537,82 +997,522 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
             </button>
           </div>
 
-          {/* Search Input with Clear Button */}
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => onChangeSearch(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (search) onChangeSearch('');
-                  e.currentTarget.blur();
-                }
-              }}
-              placeholder="Tìm component, service, file..."
-              className="w-full rounded-lg bg-[var(--bg-canvas)] py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface)] focus:outline-none"
-            />
-            {search.length > 0 && (
+          {/* Search Input + Unified Filter Icon Button (single compact row) */}
+          <div ref={filterMenuRef} className="relative flex items-center gap-1.5">
+            <div className="relative min-w-0 flex-1">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={search}
+                onFocus={() => setFilterMenuOpen(false)}
+                onChange={(e) => onChangeSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (search) onChangeSearch('');
+                    e.currentTarget.blur();
+                  }
+                }}
+                placeholder="Tìm component, file..."
+                className={`h-8 w-full rounded-lg bg-white pl-8 text-xs text-[var(--text-primary)] ring-1 ring-slate-200/85 placeholder:text-[var(--text-muted)] transition-colors focus:ring-indigo-400/60 focus:outline-none dark:bg-[var(--bg-canvas)] dark:ring-0 dark:focus:bg-[var(--bg-surface)] ${
+                  search.length > 0 ? 'pr-14' : 'pr-11'
+                }`}
+              />
+              <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
+                <span
+                  className="pointer-events-none font-mono text-[10px] text-[var(--text-muted)] tabular-nums"
+                  title={`${orderedUnits.length} đang hiển thị / ${activeUnitsCount} tổng (${statusSummaryLabel})`}
+                >
+                  {orderedUnits.length}/{activeUnitsCount}
+                </span>
+                {search.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeSearch('')}
+                    title="Xóa từ khóa tìm kiếm"
+                    className="rounded p-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Single Unified Filter Trigger + 3-Axis Context Menu (right side of search bar) */}
+            <button
+              type="button"
+              data-ui-guide="sidebar-quick-filters"
+              onClick={() => setFilterMenuOpen((v) => !v)}
+              aria-haspopup="menu"
+              aria-expanded={filterMenuOpen}
+              aria-label="Bộ lọc hợp nhất (Loại lỗi, Mức độ, Trạng thái)"
+              title={filterButtonTooltip}
+              className={`inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-2 font-medium transition-colors ${
+                filterMenuOpen
+                  ? 'bg-violet-500/22 text-violet-700 dark:text-violet-300'
+                  : hasAnyMenuFilter
+                    ? 'bg-violet-500/14 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300'
+                    : 'bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]'
+              }`}
+            >
+              <Filter className="h-3.5 w-3.5 shrink-0" />
+              {activeExtraFilterCount > 0 ? (
+                <span className="font-mono text-[10.5px] font-bold leading-none tabular-nums">
+                  {activeExtraFilterCount}
+                </span>
+              ) : !isStatusAll ? (
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    isStatusWithFindingsPreset
+                      ? 'bg-violet-500'
+                      : SIDEBAR_STATUS_DOT_CLASS[selectedStatuses[0]]
+                  }`}
+                />
+              ) : null}
+            </button>
+
+            {unreviewedCount > 0 && onMarkAllViewed && (
               <button
                 type="button"
-                onClick={() => onChangeSearch('')}
-                title="Xóa từ khóa tìm kiếm"
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                onClick={onMarkAllViewed}
+                aria-label={`Đánh dấu đã xem tất cả (${unreviewedCount} nhóm)`}
+                title={`Đánh dấu đã xem tất cả (${unreviewedCount} nhóm chưa xem)`}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-canvas)] text-[var(--text-muted)] transition-colors hover:bg-emerald-500/14 hover:text-emerald-700 dark:hover:text-emerald-300"
               >
-                <X className="h-3 w-3" />
+                <CheckCheck className="h-3.5 w-3.5 shrink-0" />
               </button>
             )}
+
+            <MotionPopover
+              open={filterMenuOpen}
+              align="right"
+              role="menu"
+              ariaLabel="Bộ lọc hợp nhất Sidebar"
+              className="prism-modal absolute left-0 top-full z-50 mt-1.5 flex max-h-[calc(100vh-170px)] w-[min(316px,calc(100vw-20px))] flex-col gap-1.5 overflow-y-auto rounded-2xl p-2 shadow-xl"
+            >
+                  {/* Popover Header */}
+                  <div className="flex items-center justify-between px-1.5 pt-0.5">
+                    <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                      Bộ lọc
+                    </span>
+                    {activeExtraFilterCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleResetPopoverFilters}
+                        className="text-[10.5px] font-medium text-violet-700 transition-colors hover:underline dark:text-violet-300"
+                      >
+                        Đặt lại
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Section 1: Loại lỗi (Category — Multi-select + All preset) */}
+                  <div className="rounded-xl bg-[var(--bg-canvas)]/70 p-1.5">
+                    <div className="flex items-center justify-between gap-1 px-1.5 pb-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        Loại lỗi
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[9.5px] text-[var(--text-muted)]">
+                          1–5
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onChangeSelectedCategories([])}
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                            !isCategoryFiltered
+                              ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                          title={`Hiển thị tất cả loại lỗi (${categoryStats.all.pending} đang chờ · Phím 1)`}
+                        >
+                          Tất cả
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 4 Specific Categories in crisp 2x2 multi-select grid */}
+                    <div className="grid grid-cols-2 gap-1">
+                      {REVIEW_TABS.filter((t) => t.id !== 'all').map((tab) => {
+                        const catId = tab.id as ReviewCategoryFilter;
+                        const vis = CATEGORY_FILTER_VISUALS[catId];
+                        const stat = categoryStats[catId];
+                        const checked = selectedCategories.includes(catId);
+                        const drained = stat.total > 0 && stat.pending === 0;
+                        return (
+                          <button
+                            key={catId}
+                            type="button"
+                            role="menuitemcheckbox"
+                            aria-checked={checked}
+                            title={`${tab.label} (Phím ${tab.hotkey}) — ${tab.tooltip}`}
+                            onClick={() => toggleSingleCategory(catId)}
+                            className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
+                              checked
+                                ? vis.activeClass
+                                : stat.total === 0
+                                  ? 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                                  : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              {vis.icon}
+                              <span className="truncate">{vis.shortLabel}</span>
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1">
+                              {drained ? (
+                                <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-emerald-500/18 text-emerald-700 dark:text-emerald-300">
+                                  <Check className="h-2.5 w-2.5 stroke-[3]" />
+                                </span>
+                              ) : (
+                                <span
+                                  className={`shrink-0 font-mono text-[10px] tabular-nums ${
+                                    stat.pending === 0
+                                      ? 'text-[var(--text-muted)]/75'
+                                      : checked
+                                        ? 'font-bold'
+                                        : 'text-[var(--text-secondary)]'
+                                  }`}
+                                >
+                                  {stat.pending}
+                                </span>
+                              )}
+                              {checked && <Check className="h-3 w-3 shrink-0 stroke-[2.5]" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Section 2: Mức độ lỗi (Severity — Quick Presets + 5-level multi-select) */}
+                  <div className="rounded-xl bg-[var(--bg-canvas)]/70 p-1.5">
+                    <div className="flex items-center justify-between gap-1 px-1.5 pb-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        Mức độ
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onChangeSelectedSeverities([])}
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                            !isSeverityFiltered
+                              ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          Tất cả
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeSelectedSeverities(
+                              isCritHighPreset ? [] : ['critical', 'high']
+                            )
+                          }
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                            isCritHighPreset
+                              ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          Crit/High
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1">
+                      {SEVERITY_FILTER_ORDER.map((sev) => {
+                        const checked = selectedSeverities.includes(sev);
+                        const meta = SEVERITY_META[sev];
+                        const count = severityCounts[sev];
+                        return (
+                          <button
+                            key={sev}
+                            type="button"
+                            role="menuitemcheckbox"
+                            aria-checked={checked}
+                            onClick={() => toggleSingleSeverity(sev)}
+                            className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
+                              checked
+                                ? 'bg-violet-500/16 font-semibold text-violet-700 dark:text-violet-300'
+                                : count === 0
+                                  ? 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                                  : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
+                              />
+                              <span className="truncate">{meta.label}</span>
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1">
+                              <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                                {count}
+                              </span>
+                              {checked && <Check className="h-3 w-3 shrink-0 stroke-[2.5]" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Section 3: Trạng thái nhóm & Hiển thị (Quick Presets + 3-state multi-select) */}
+                  <div className="rounded-xl bg-[var(--bg-canvas)]/70 p-1.5">
+                    <div className="flex items-center justify-between gap-1 px-1.5 pb-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        Trạng thái nhóm
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onChangeSelectedStatuses([])}
+                          title={`Hiển thị toàn bộ ${activeUnitsCount} nhóm trong PR`}
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                            isStatusAll
+                              ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          Tất cả
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeSelectedStatuses(
+                              isStatusWithFindingsPreset ? [] : WITH_FINDINGS_STATUS_PRESET
+                            )
+                          }
+                          title={`Chỉ hiện ${withFindingsCount} nhóm có ít nhất 1 lỗi (Chờ xử lý + Đã xử lý)`}
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                            isStatusWithFindingsPreset
+                              ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          Có lỗi ({withFindingsCount})
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1">
+                      {SIDEBAR_STATUS_OPTIONS.map((opt) => {
+                        const checked = selectedStatuses.includes(opt.id);
+                        const count = statusCounts[opt.id];
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="menuitemcheckbox"
+                            aria-checked={checked}
+                            title={opt.description}
+                            onClick={() => toggleSingleStatus(opt.id)}
+                            className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
+                              checked
+                                ? 'bg-violet-500/16 font-semibold text-violet-700 dark:text-violet-300'
+                                : count === 0
+                                  ? 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
+                                  : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`h-2 w-2 shrink-0 rounded-full ${opt.dotClass}`}
+                              />
+                              <span className="truncate">{opt.label}</span>
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1">
+                              <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                                {count}
+                              </span>
+                              {checked && <Check className="h-3 w-3 shrink-0 stroke-[2.5]" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Hide Reviewed toggle */}
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={hideReviewed}
+                      onClick={onToggleHideReviewed}
+                      title="Ẩn các mục đã đánh dấu Đã xem (phím v)"
+                      className={`mt-1 flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
+                        hideReviewed
+                          ? 'bg-emerald-500/14 font-semibold text-emerald-700 dark:text-emerald-300'
+                          : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <EyeOff className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <span className="truncate">Ẩn đã xem</span>
+                        {reviewedActiveUnitsCount > 0 && (
+                          <span className="font-mono text-[10px] font-normal text-[var(--text-muted)] tabular-nums">
+                            ({reviewedActiveUnitsCount})
+                          </span>
+                        )}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono text-[9.5px] font-normal text-[var(--text-muted)]">
+                          v
+                        </kbd>
+                        <span
+                          aria-hidden="true"
+                          className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                            hideReviewed ? 'bg-emerald-500' : 'bg-[var(--bg-surface-2)]'
+                          }`}
+                        >
+                          <span
+                            className={`h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                              hideReviewed ? 'translate-x-3.5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </span>
+                      </span>
+                    </button>
+                    {unreviewedCount > 0 && onMarkAllViewed && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setFilterMenuOpen(false);
+                          onMarkAllViewed();
+                        }}
+                        className="mt-0.5 flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/12 dark:text-emerald-300"
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <CheckCheck className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">Đánh dấu đã xem tất cả</span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] tabular-nums opacity-80">
+                          {unreviewedCount}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+            </MotionPopover>
           </div>
 
-          {/* Quick Filter Row */}
-          <div className="flex items-center justify-between gap-1 text-[10.5px]">
-            <div className="flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                onClick={onToggleOnlyWithFindings}
-                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition-colors ${
-                  onlyWithFindings
-                    ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-                    : 'bg-[var(--bg-surface)]/75 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]'
-                }`}
-              >
-                <Sparkles className="h-2.5 w-2.5" />
-                Có lỗi
-              </button>
-              <button
-                type="button"
-                onClick={onToggleOnlyHighSeverity}
-                title="Chỉ hiển thị lỗi mức Nghiêm trọng (Critical) & Cao (High)"
-                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition-colors ${
-                  onlyHighSeverity
-                    ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
-                    : 'bg-[var(--bg-surface)]/75 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]'
-                }`}
-              >
-                <AlertTriangle className="h-2.5 w-2.5" />
-                Crit/High
-              </button>
-              <button
-                type="button"
-                onClick={onToggleHideReviewed}
-                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition-colors ${
-                  hideReviewed
-                    ? 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-[var(--bg-surface)]/75 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]'
-                }`}
-                title="Ẩn các unit đã đánh dấu Đã xem (phím v)"
-              >
-                <EyeOff className="h-2.5 w-2.5" />
-                Ẩn xem
-              </button>
+          {/* Removable Active Filter Chips Row (only shown when extra filters or delta toggle exist) */}
+          {(isCategoryFiltered ||
+            isSeverityFiltered ||
+            isStatusNonDefault ||
+            isReviewQueue ||
+            hideReviewed ||
+            changedFilesCount > 0) && (
+            <div
+              data-testid="sidebar-active-chips"
+              className="flex flex-wrap items-center gap-1 text-[10.5px]"
+            >
+              {isReviewQueue && (
+                <button
+                  type="button"
+                  onClick={onResetFilters}
+                  title="Hiển thị tất cả thay đổi"
+                  className="inline-flex h-[22px] items-center gap-1 rounded-md bg-amber-500/14 px-1.5 text-[10px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-300"
+                >
+                  Cần xem
+                  <X aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
+                </button>
+              )}
+              {isCategoryFiltered && (
+                <button
+                  type="button"
+                  onClick={() => onChangeSelectedCategories([])}
+                  title={`Đang lọc loại: ${categorySummaryLabel} — bấm để bỏ`}
+                  className={`inline-flex h-[22px] max-w-[140px] items-center gap-1 rounded-md px-1.5 text-[10px] font-semibold transition-opacity hover:opacity-80 ${
+                    selectedCategories.length === 1
+                      ? CATEGORY_FILTER_VISUALS[selectedCategories[0]].chipClass
+                      : 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
+                  }`}
+                >
+                  {selectedCategories.length === 1
+                    ? CATEGORY_FILTER_VISUALS[selectedCategories[0]].icon
+                    : CATEGORY_FILTER_VISUALS.all.icon}
+                  <span className="truncate">
+                    {selectedCategories.length === 1
+                      ? CATEGORY_FILTER_VISUALS[selectedCategories[0]].shortLabel
+                      : `${selectedCategories.length} loại lỗi`}
+                  </span>
+                  <X className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                </button>
+              )}
+
+              {isSeverityFiltered && (
+                <button
+                  type="button"
+                  onClick={() => onChangeSelectedSeverities([])}
+                  title={`Đang lọc mức độ: ${SEVERITY_FILTER_ORDER.filter((s) =>
+                    selectedSeverities.includes(s)
+                  )
+                    .map((s) => SEVERITY_META[s].label)
+                    .join(', ')} — bấm để bỏ`}
+                  className={`inline-flex h-[22px] items-center gap-1 rounded-md px-1.5 text-[10px] font-semibold transition-opacity hover:opacity-80 ${severityChipClass}`}
+                >
+                  <span className="inline-flex shrink-0 items-center -space-x-0.5">
+                    {SEVERITY_FILTER_ORDER.filter((s) => selectedSeverities.includes(s))
+                      .slice(0, 3)
+                      .map((sev) => (
+                        <span
+                          key={sev}
+                          className={`h-1.5 w-1.5 rounded-full ${SEVERITY_META[sev].dotClass}`}
+                        />
+                      ))}
+                  </span>
+                  <span className="whitespace-nowrap">{severityChipLabel}</span>
+                  <X className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                </button>
+              )}
+
+              {isStatusNonDefault && (
+                <button
+                  type="button"
+                  onClick={() => onChangeSelectedStatuses(defaultStatusFilters)}
+                  title={`Trạng thái: ${statusSummaryLabel} — bấm để về mặc định`}
+                  className="inline-flex h-[22px] items-center gap-1 rounded-md bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {isStatusAll ? (
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500/75" />
+                  ) : isStatusWithFindingsPreset ? (
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-500" />
+                  ) : (
+                    <span className="inline-flex shrink-0 items-center -space-x-0.5">
+                      {SIDEBAR_STATUS_ORDER.filter((s) => selectedStatuses.includes(s)).map((s) => (
+                        <span
+                          key={s}
+                          className={`h-1.5 w-1.5 rounded-full ${SIDEBAR_STATUS_DOT_CLASS[s]}`}
+                        />
+                      ))}
+                    </span>
+                  )}
+                  <span className="whitespace-nowrap">{statusChipLabel}</span>
+                  <X className="h-2.5 w-2.5 shrink-0 opacity-65" />
+                </button>
+              )}
+
+              {hideReviewed && (
+                <button
+                  type="button"
+                  onClick={onToggleHideReviewed}
+                  title="Đang ẩn mục đã xem — bấm để hiện lại"
+                  className="inline-flex h-[22px] items-center gap-1 rounded-md bg-emerald-500/14 px-1.5 text-[10px] font-semibold text-emerald-700 transition-opacity hover:opacity-80 dark:text-emerald-300"
+                >
+                  <EyeOff className="h-2.5 w-2.5 shrink-0" />
+                  <span className="whitespace-nowrap">Ẩn xem</span>
+                  <X className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                </button>
+              )}
+
               {changedFilesCount > 0 && (
                 <button
                   type="button"
                   onClick={onToggleOnlyChangedSincePrevRun}
-                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition-colors ${
+                  className={`inline-flex h-[22px] items-center gap-1 rounded-md px-1.5 font-medium transition-colors ${
                     onlyChangedSincePrevRun
                       ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
                       : 'bg-violet-500/10 text-violet-700/80 hover:bg-violet-500/16 dark:text-violet-300/85'
@@ -624,10 +1524,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                 </button>
               )}
             </div>
-            <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-              {orderedUnits.length}/{activeUnitsCount}
-            </span>
-          </div>
+          )}
         </div>
 
         {/* Scrollable Units List */}
@@ -635,14 +1532,17 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
           {orderedUnits.length === 0 ? (
             <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
               <p className="text-xs font-medium text-[var(--text-secondary)]">
-                Không có Angular Unit khớp bộ lọc
+                {reviewQueueCount === 0 ? 'Đã xử lý hết nhóm cần xem' : 'Không có mục nào khớp bộ lọc'}
               </p>
-              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                Thử chuyển sang tab “Tất cả”, tắt “Ẩn xem” hoặc xóa từ khóa tìm kiếm.
-              </p>
+              {reviewQueueCount !== 0 && (
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  Thử đổi trạng thái trong bộ lọc, tắt “Ẩn đã xem” hoặc xóa từ khóa tìm kiếm.
+                </p>
+              )}
               {(Boolean(search) ||
-                onlyWithFindings ||
-                onlyHighSeverity ||
+                !isStatusAll ||
+                isCategoryFiltered ||
+                isSeverityFiltered ||
                 hideReviewed ||
                 onlyChangedSincePrevRun ||
                 Boolean(onResetFilters)) && (
@@ -653,8 +1553,9 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                       onResetFilters();
                     } else {
                       if (search) onChangeSearch('');
-                      if (onlyWithFindings) onToggleOnlyWithFindings();
-                      if (onlyHighSeverity) onToggleOnlyHighSeverity();
+                      if (isCategoryFiltered) onChangeSelectedCategories([]);
+                      if (!isStatusAll) onChangeSelectedStatuses([]);
+                      if (isSeverityFiltered) onChangeSelectedSeverities([]);
                       if (hideReviewed) onToggleHideReviewed();
                       if (onlyChangedSincePrevRun) onToggleOnlyChangedSincePrevRun();
                     }
@@ -662,21 +1563,53 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                   className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-violet-500/14 px-2.5 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
                 >
                   <X className="h-3 w-3" />
-                  Đặt lại bộ lọc
+                  Hiển thị tất cả
                 </button>
               )}
             </div>
           ) : groupMode === 'risk' ? (
-            <div className="flex flex-col gap-0.5">{riskSortedUnits.map(renderUnitCard)}</div>
+            <div className="flex flex-col gap-1">{riskSortedUnits.map(renderUnitCard)}</div>
           ) : groupMode === 'chapters' ? (
-            <div className="flex flex-col gap-2.5">
-              {groupedByChapter.map((chapter) => {
-                const isCollapsed = Boolean(collapsedChapters[chapter.id]);
-                const cleanTitle = chapter.meta.label.replace(/^\d+\.\s*/, '');
+            <div className="flex flex-col gap-2">
+              {groupedByChapter.length >= 2 && (() => {
+                const allCollapsed = groupedByChapter.every((c) => Boolean(collapsedChapters[c.id]));
                 return (
-                  <div key={chapter.id}>
+                  <div className="flex items-center justify-between px-1 pb-0.5 text-[10px] text-[var(--text-muted)]">
+                    <span>{groupedByChapter.length} chương</span>
                     <button
                       type="button"
+                      onClick={() => {
+                        if (allCollapsed) {
+                          setCollapsedChapters({});
+                        } else {
+                          const next: Record<string, boolean> = {};
+                          for (const c of groupedByChapter) next[c.id] = true;
+                          setCollapsedChapters(next);
+                        }
+                      }}
+                      className="font-medium text-violet-700 hover:underline dark:text-violet-300"
+                    >
+                      {allCollapsed ? 'Mở tất cả' : 'Thu gọn tất cả'}
+                    </button>
+                  </div>
+                );
+              })()}
+              {groupedByChapter.map((chapter, chapterIdx) => {
+                const isCollapsed = Boolean(collapsedChapters[chapter.id]);
+                const cleanTitle = chapter.meta.label.replace(/^\d+\.\s*/, '');
+                const hasSelected = chapter.units.some((u) => u.id === selectedUnitId);
+                return (
+                  <div
+                    key={chapter.id}
+                    className={
+                      chapterIdx > 0
+                        ? 'border-t border-slate-200/80 pt-2 dark:border-white/[0.06]'
+                        : ''
+                    }
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={!isCollapsed}
                       onClick={() =>
                         setCollapsedChapters((prev) => ({
                           ...prev,
@@ -684,48 +1617,56 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                         }))
                       }
                       title={`${chapter.meta.label} — ${chapter.meta.description}`}
-                      className="mb-1 flex w-full items-center justify-between gap-1.5 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                      className={`flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                        hasSelected
+                          ? 'bg-indigo-500/[0.06] hover:bg-indigo-500/[0.1] dark:bg-white/[0.04] dark:hover:bg-white/[0.06]'
+                          : 'hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04]'
+                      }`}
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
                         {isCollapsed ? (
-                          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                         ) : (
-                          <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                         )}
                         <span
                           className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-md font-mono text-[10px] font-bold tabular-nums ${chapter.meta.accentClass}`}
                         >
                           {chapter.meta.step}
                         </span>
-                        <span className="truncate text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                        <span className="truncate text-[11px] font-semibold text-[var(--text-primary)]">
                           {cleanTitle}
                         </span>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5">
-                        {chapter.pendingCount > 0 && (
+                        <span
+                          className="text-[10px] font-medium text-[var(--text-muted)] tabular-nums"
+                          title={`${chapter.units.length} nhóm code trong chương này`}
+                        >
+                          {chapter.units.length} mục
+                        </span>
+                        {chapter.pendingCount > 0 ? (
                           <span
-                            className={`rounded-full px-1.5 py-0 font-mono text-[9.5px] font-bold tabular-nums ${
-                              chapter.hasCritical
-                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                            }`}
-                            title={`${chapter.pendingCount} lỗi chờ xử lý trong chương này`}
+                            data-ui-guide="sidebar-risk-badge"
+                            className={`rounded-full px-1.5 py-0 font-mono text-[9.5px] font-bold tabular-nums ${PENDING_LEVEL_BADGE_CLASS[chapter.severityLevel]}`}
+                            title={`${chapter.pendingCount} lỗi chờ xử lý (${PENDING_LEVEL_LABEL[chapter.severityLevel]})`}
                           >
                             {chapter.pendingCount}
                           </span>
-                        )}
-                        <span
-                          className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-muted)] tabular-nums"
-                          title={`${chapter.units.length} unit`}
-                        >
-                          {chapter.units.length}
-                        </span>
+                        ) : chapter.allResolved ? (
+                          <span
+                            className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-emerald-700 dark:text-emerald-300"
+                            title="Đã xử lý hết lỗi trong chương này"
+                          >
+                            <Check className="h-2.5 w-2.5 stroke-[3]" />
+                          </span>
+                        ) : null}
                       </div>
                     </button>
 
                     {!isCollapsed && (
-                      <div className="flex flex-col gap-0.5">
+                      <div className="ml-2.5 mt-1 flex flex-col gap-1 border-l border-slate-300/70 pl-2 dark:border-white/[0.08]">
                         {chapter.units.map(renderUnitCard)}
                       </div>
                     )}
@@ -734,25 +1675,114 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
               })}
             </div>
           ) : (
-            <div className="flex flex-col gap-3">
-              {groupedByCluster.map(([clusterName, clusterUnits]) => (
-                <div key={clusterName}>
-                  <div className="mb-1 flex items-center justify-between px-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    <span className="truncate">{clusterName}</span>
-                    <span className="font-mono tabular-nums">{clusterUnits.length}</span>
+            <div className="flex flex-col gap-2">
+              {groupedByCluster.length >= 2 && (() => {
+                const allCollapsed = groupedByCluster.every((c) => Boolean(collapsedClusters[c.name]));
+                return (
+                  <div className="flex items-center justify-between px-1 pb-0.5 text-[10px] text-[var(--text-muted)]">
+                    <span>{groupedByCluster.length} nhóm thư mục</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (allCollapsed) {
+                          setCollapsedClusters({});
+                        } else {
+                          const next: Record<string, boolean> = {};
+                          for (const c of groupedByCluster) next[c.name] = true;
+                          setCollapsedClusters(next);
+                        }
+                      }}
+                      className="font-medium text-violet-700 hover:underline dark:text-violet-300"
+                    >
+                      {allCollapsed ? 'Mở tất cả' : 'Thu gọn tất cả'}
+                    </button>
                   </div>
-                  <div className="flex flex-col gap-0.5">{clusterUnits.map(renderUnitCard)}</div>
-                </div>
-              ))}
+                );
+              })()}
+              {groupedByCluster.map((cluster, clusterIdx) => {
+                const isCollapsed = Boolean(collapsedClusters[cluster.name]);
+                const hasSelected = cluster.units.some((u) => u.id === selectedUnitId);
+                return (
+                  <div
+                    key={cluster.name}
+                    className={
+                      clusterIdx > 0
+                        ? 'border-t border-slate-200/80 pt-2 dark:border-white/[0.06]'
+                        : ''
+                    }
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={!isCollapsed}
+                      onClick={() =>
+                        setCollapsedClusters((prev) => ({
+                          ...prev,
+                          [cluster.name]: !prev[cluster.name]
+                        }))
+                      }
+                      title={`${cluster.name} (${cluster.units.length} file/nhóm)`}
+                      className={`flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                        hasSelected
+                          ? 'bg-indigo-500/[0.06] hover:bg-indigo-500/[0.1] dark:bg-white/[0.04] dark:hover:bg-white/[0.06]'
+                          : 'hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {isCollapsed ? (
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                        )}
+                        <FolderTree className="h-3 w-3 shrink-0 text-violet-600/80 dark:text-violet-300/80" />
+                        <span className="truncate font-sans text-[10.5px] font-semibold uppercase tracking-wide text-[var(--text-primary)]">
+                          {cluster.name}
+                        </span>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span
+                          className="text-[10px] font-medium text-[var(--text-muted)] tabular-nums"
+                          title={`${cluster.units.length} nhóm code trong thư mục này`}
+                        >
+                          {cluster.units.length} mục
+                        </span>
+                        {cluster.pendingCount > 0 ? (
+                          <span
+                            data-ui-guide="sidebar-risk-badge"
+                            className={`rounded-full px-1.5 py-0 font-mono text-[9.5px] font-bold tabular-nums ${PENDING_LEVEL_BADGE_CLASS[cluster.severityLevel]}`}
+                            title={`${cluster.pendingCount} lỗi chờ xử lý (${PENDING_LEVEL_LABEL[cluster.severityLevel]})`}
+                          >
+                            {cluster.pendingCount}
+                          </span>
+                        ) : cluster.allResolved ? (
+                          <span
+                            className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-emerald-500/15 px-1 text-emerald-700 dark:text-emerald-300"
+                            title="Đã xử lý hết lỗi trong nhóm này"
+                          >
+                            <Check className="h-2.5 w-2.5 stroke-[3]" />
+                          </span>
+                        ) : null}
+                      </div>
+                    </button>
+
+                    {!isCollapsed && (
+                      <div className="ml-2.5 mt-1 flex flex-col gap-1 border-l border-slate-300/70 pl-2 dark:border-white/[0.08]">
+                        {cluster.units.map(renderUnitCard)}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
 
         {/* Collapsible Bottom Drawer: Noise Collapsed */}
-        {noiseFiles.length > 0 && (
+        {!isReviewQueue && noiseFiles.length > 0 && (
           <div className="bg-[var(--bg-canvas)]/45">
             <button
               type="button"
+              data-ui-guide="sidebar-noise-drawer"
               onClick={() => setNoiseOpen((v) => !v)}
               className="flex w-full items-center justify-between px-3 py-2 text-left text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -781,9 +1811,9 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                       key={`${nf.unitId}-${nf.path}`}
                       type="button"
                       onClick={() => onSelectUnit(nf.unitId, nf.path)}
-                      className={`relative flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[11px] transition-colors ${
+                      className={`relative flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[11px] transition-all duration-150 ${
                         isNoiseSelected
-                          ? 'bg-[var(--bg-active)] font-semibold text-[var(--text-primary)] before:absolute before:inset-y-1 before:left-0 before:w-[2.5px] before:rounded-r-full before:bg-violet-500'
+                          ? 'bg-white font-semibold text-[var(--text-primary)] ring-1 ring-inset ring-indigo-500/35 shadow-[0_3px_10px_-4px_rgba(79,70,229,0.2),0_1px_2px_rgba(15,23,42,0.05)] dark:bg-[#191d2c] dark:ring-indigo-400/40'
                           : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                       }`}
                       title={nf.path}

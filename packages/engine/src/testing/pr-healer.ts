@@ -29,6 +29,7 @@ import {
   evaluateBudgetGuard,
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
+  resolveAiModel,
   resolveModelRates,
 } from '../ai/pricing.js';
 import { runCompilerCheck } from '../analyzer/compiler-check.js';
@@ -1283,7 +1284,9 @@ async function attemptAiCliRepairInWorktree(params: {
   const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
 
   for (const p of providersToTry) {
-    const modelForProvider = p === 'claude-cli' ? run.claudeModel : run.codexModel;
+    const modelForProvider = resolveAiModel(
+      p, p === 'claude-cli' ? run.claudeModel : run.codexModel, budgetSettings
+    );
 
     // Enforce AI Budget Guard BEFORE spawning AI CLI subprocess
     if (budgetStatus && budgetSettings) {
@@ -1334,7 +1337,7 @@ async function attemptAiCliRepairInWorktree(params: {
               userPrompt,
               schema: AI_HEALER_SCHEMA,
               timeoutMs: AI_HEAL_TIMEOUT_MS,
-              model: run.claudeModel,
+              model: modelForProvider,
               leanCliFlags,
             })
           : await runCodexStructured<AiHealerResponsePayload>({
@@ -1343,7 +1346,7 @@ async function attemptAiCliRepairInWorktree(params: {
               userPrompt,
               schema: AI_HEALER_SCHEMA,
               timeoutMs: AI_HEAL_TIMEOUT_MS,
-              model: run.codexModel,
+              model: modelForProvider,
               leanCliFlags,
             });
 

@@ -347,7 +347,7 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
   if (duplicateFindings.length > 0) {
     lines.push(
       isVi
-        ? '## 1. Xóa file/constant/helper bị trùng & Import từ tài sản chung có sẵn'
+        ? '## 1. Xóa file/constant/helper bị trùng & Import từ code dùng chung có sẵn'
         : '## 1. Remove Duplicate Constants/Helpers & Reuse Existing Shared Assets'
     );
     lines.push('');

@@ -10,6 +10,10 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import {
   DEFAULT_ENGINE_PORT,
+  evaluateMergeReadiness,
+  isValidAiModelId,
+  isReviewableUnit,
+  requiresManualReview,
   type AiBudgetSettings,
   type AiEstimateRequest,
   type ApplyLocalFixRequest,
@@ -24,6 +28,8 @@ import {
   type CompanionPairedDevice,
   type CompanionPermissionMode,
   type CompileRuleRequest,
+  type CompleteReviewRequest,
+  type CompleteReviewResult,
   type CreateManualFindingRequest,
   type CreateManualFindingResponse,
   type CrossExamRequest,
@@ -60,7 +66,7 @@ import {
 import { estimateUnitsAiCost } from './ai/batch-reviewer.js';
 import { applyCrossExamToRun, runCrossExamination } from './ai/cross-exam.js';
 import { generateFixPrompt } from './ai/fix-prompt.js';
-import { createEmptyAiUsage, estimateQuickAiCost, mergeAiUsage } from './ai/pricing.js';
+import { createEmptyAiUsage, estimateQuickAiCost, mergeAiUsage, resolveReviewModels } from './ai/pricing.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
 import { analyzeAiSlopRadar, collectPrCommitTouchCounts } from './analyzer/ai-slop-radar.js';
 import { validateAstGrepPattern } from './analyzer/ast-grep-runner.js';
@@ -100,6 +106,7 @@ import {
   WorkspaceRunnerManager,
   type WorkingTreeWatcherHandle
 } from './git/index.js';
+import { getReviewCompletionTarget } from './git/github.js';
 import { CompanionBridgeManager, isAllowedCompanionOrigin } from './companion/companion-bridge.js';
 import { detectMcpClientStatuses, installMcpForClient } from './mcp/mcp-installer.js';
 import { getMcpConfigSnippet } from './mcp/mcp-server.js';
@@ -1048,6 +1055,7 @@ export function createPrismServer(
   const activeWatchCleanups = new Set<() => void>();
   const staleArchGraphRuns = new Set<string>();
   const staleSlopRadarRuns = new Set<string>();
+  const completingReviews = new Set<string>();
   const latestVerificationByRun = new Map<
     string,
     {
@@ -2487,6 +2495,13 @@ export function createPrismServer(
             }
           }
         }
+        for (const account of ['claude', 'codex'] as const) {
+          const model = body.accounts?.[account]?.defaultModel;
+          if (model !== undefined && model !== '' && !isValidAiModelId(model)) {
+            await replyError(400, `Model mặc định của ${account} cần là một mã model hợp lệ.`);
+            return;
+          }
+        }
         if (
           body.usdToVndRate !== undefined &&
           (typeof body.usdToVndRate !== 'number' ||
@@ -2546,6 +2561,7 @@ export function createPrismServer(
             ? body.customFocus.trim()
             : undefined;
         const disableCache = Boolean(body.disableCache);
+        const modelSettings = db.getAiBudgetSettings();
         const explicitInitialCost =
           typeof body.initialRunCostUsd === 'number' &&
           Number.isFinite(body.initialRunCostUsd) &&
@@ -2589,8 +2605,10 @@ export function createPrismServer(
             existingFindings: run.findings,
             repoGuidelines: repoGuidelines || undefined,
             resolveGuidelinesForFiles,
-            claudeModel: body.claudeModel ?? run.claudeModel,
-            codexModel: body.codexModel ?? run.codexModel,
+            ...resolveReviewModels({
+              claudeModel: body.claudeModel ?? run.claudeModel,
+              codexModel: body.codexModel ?? run.codexModel
+            }, modelSettings),
             smartScope: false,
             customFocus,
             disableCache,
@@ -2625,8 +2643,10 @@ export function createPrismServer(
               existingFindings: run.findings,
               repoGuidelines: repoGuidelines || undefined,
               resolveGuidelinesForFiles,
-              claudeModel: body.claudeModel ?? run.claudeModel,
-              codexModel: body.codexModel ?? run.codexModel,
+              ...resolveReviewModels({
+                claudeModel: body.claudeModel ?? run.claudeModel,
+                codexModel: body.codexModel ?? run.codexModel
+              }, modelSettings),
               smartScope: body.smartScope ?? true,
               customFocus,
               disableCache,
@@ -2676,8 +2696,7 @@ export function createPrismServer(
                 existingFindings: demoRun.findings,
                 repoGuidelines: repoGuidelines || undefined,
                 resolveGuidelinesForFiles,
-                claudeModel: body.claudeModel,
-                codexModel: body.codexModel,
+                ...resolveReviewModels(body, modelSettings),
                 smartScope: body.smartScope ?? true,
                 customFocus,
                 disableCache,
@@ -3910,6 +3929,120 @@ export function createPrismServer(
         return;
       }
 
+      const completionMatch = pathname.match(/^\/api\/runs\/([^/]+)\/review-completion$/);
+      if (completionMatch && (method === 'GET' || method === 'POST')) {
+        if (companionDevice) {
+          await replyError(403, 'Review completion is available in PrismReview Desktop.');
+          return;
+        }
+        const runId = safeDecodeParam(completionMatch[1]);
+        const run = db.getRun(runId);
+        if (!run) {
+          await replyError(404, `Run ${runId} not found`);
+          return;
+        }
+        if (method === 'GET') {
+          const { status, message } = await getReviewCompletionTarget(run);
+          await replyJson(200, { status, message });
+          return;
+        }
+
+        const body = await readJsonBody<Partial<CompleteReviewRequest>>(req);
+        const { mode, reviewedUnitIds, acceptedFindingIds } = body;
+        if ((mode !== 'local' && mode !== 'approve' && mode !== 'request-changes') ||
+            !Array.isArray(reviewedUnitIds) || !Array.isArray(acceptedFindingIds)) {
+          await replyError(400, 'A review decision and reviewed unit and finding IDs are required.');
+          return;
+        }
+        const replyCompletion = (result: CompleteReviewResult) => replyJson(200, result);
+        if (completingReviews.has(runId)) {
+          await replyCompletion({ error: 'Phiên review đang được hoàn thành. Hãy thử lại sau.' });
+          return;
+        }
+        completingReviews.add(runId);
+        try {
+          const saved = db.getRun(runId)?.reviewCompletion;
+          if (saved) {
+            await replyCompletion({ completion: saved });
+            return;
+          }
+
+          const liveComments = mode !== 'local' && run.pr.number && mode === 'request-changes'
+            ? await fetchGitHubPrComments(run.repoPath, run.pr.number).catch(() => undefined)
+            : undefined;
+          const target = await getReviewCompletionTarget(run);
+          if (target.status !== (mode === 'local' ? 'local-only' : 'ready')) {
+            await replyCompletion({
+              target: { status: target.status, message: target.message },
+              error: target.message || 'Trạng thái PR đã thay đổi. Hãy xem lại quyết định review.'
+            });
+            return;
+          }
+          const latest = db.getRun(runId);
+          if (!latest || latest.status !== 'completed' || latest.headCommitSha !== run.headCommitSha) {
+            await replyCompletion({ error: 'Phiên phân tích đã thay đổi. Hãy xem lại trước khi hoàn thành.' });
+            return;
+          }
+          const reviewed = new Set(reviewedUnitIds);
+          const reviewableUnits = latest.units.filter(isReviewableUnit);
+          if (reviewableUnits.some((unit) => requiresManualReview(unit) && !reviewed.has(unit.id))) {
+            await replyCompletion({ error: 'Còn nhóm rủi ro Cao hoặc Nghiêm trọng chưa xem.' });
+            return;
+          }
+          const reviewProgress = {
+            reviewedUnitIds: reviewableUnits.filter((unit) => reviewed.has(unit.id)).map((unit) => unit.id),
+            totalUnitCount: reviewableUnits.length
+          };
+          const findings = latest.findings.filter((f) => !f.shadow);
+          const accepted = findings.filter((f) => f.decision === 'accepted');
+          const confirmedIds = new Set(acceptedFindingIds);
+          if (findings.some((f) => f.decision === 'pending') ||
+              accepted.length !== confirmedIds.size || accepted.some((f) => !confirmedIds.has(f.id))) {
+            await replyCompletion({ error: 'Các phát hiện hoặc góp ý đã thay đổi. Hãy xem lại trước khi hoàn thành.' });
+            return;
+          }
+          if ((mode === 'approve' && (accepted.length > 0 || !evaluateMergeReadiness(latest).ready)) ||
+              (mode === 'request-changes' && accepted.length === 0)) {
+            await replyCompletion({ error: 'Kết quả review hiện tại cần một quyết định khác.' });
+            return;
+          }
+
+          let reviewUrl: string | undefined;
+          if (mode !== 'local' && latest.pr.number) {
+            const result = await publishGitHubReview(
+              latest.repoPath,
+              latest.pr.number,
+              {
+                mode,
+                summaryBody: mode === 'approve'
+                  ? 'Đã duyệt PR.'
+                  : 'Vui lòng xử lý các góp ý review trước khi merge PR.'
+              },
+              accepted,
+              liveComments ?? latest.githubComments ?? [],
+              {
+                files: latest.units.flatMap((u) => u.files),
+                commitId: latest.headCommitSha,
+                ownerRepo: target.ownerRepo,
+                allowSummaryOnly: mode === 'request-changes'
+              }
+            );
+            if (!result.success) {
+              await replyCompletion({ error: result.error || 'Không gửi được review lên GitHub.' });
+              return;
+            }
+            reviewUrl = result.reviewUrl;
+          }
+          const completion = { mode, completedAt: new Date().toISOString(), reviewUrl, reviewProgress };
+          const current = db.getRun(runId);
+          if (current) db.saveRun({ ...current, reviewCompletion: completion });
+          await replyCompletion({ completion });
+        } finally {
+          completingReviews.delete(runId);
+        }
+        return;
+      }
+
       // ── POST /api/runs/:runId/publish-github ───────────────────────────
       const publishMatch = pathname.match(/^\/api\/runs\/([^/]+)\/publish-github$/);
       if (method === 'POST' && publishMatch) {
@@ -4606,17 +4739,11 @@ export function createPrismServer(
           await replyError(400, 'maxFindings must be a positive number when provided');
           return;
         }
-        const isValidModelName = (val: unknown): boolean =>
-          typeof val === 'string' &&
-          val.trim().length > 0 &&
-          val.trim().length <= 128 &&
-          !val.trim().startsWith('-') &&
-          /^[A-Za-z0-9._:/-]+$/.test(val.trim());
-        if (body.claudeModel !== undefined && !isValidModelName(body.claudeModel)) {
+        if (body.claudeModel !== undefined && !isValidAiModelId(body.claudeModel)) {
           await replyError(400, 'claudeModel must be a valid model identifier');
           return;
         }
-        if (body.codexModel !== undefined && !isValidModelName(body.codexModel)) {
+        if (body.codexModel !== undefined && !isValidAiModelId(body.codexModel)) {
           await replyError(400, 'codexModel must be a valid model identifier');
           return;
         }

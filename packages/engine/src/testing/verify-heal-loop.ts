@@ -31,6 +31,7 @@ import {
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
   resolveModelRates,
+  resolveReviewModels,
 } from '../ai/pricing.js';
 import { runCompilerCheck } from '../analyzer/compiler-check.js';
 import { applyFindingFixToLocalFile } from '../rules/local-patch.js';
@@ -1276,10 +1277,11 @@ async function requestAiVerificationPatches(params: {
   const budgetStatus = db?.getAiBudgetStatus();
   const budgetSettings = budgetStatus?.settings;
   const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
+  const { claudeModel, codexModel } = resolveReviewModels(run, budgetSettings);
 
   const checkProviderBudget = (provider: 'claude-cli' | 'codex-cli'): string | null => {
     if (!budgetStatus || !budgetSettings) return null;
-    const modelForProvider = provider === 'claude-cli' ? run.claudeModel : run.codexModel;
+    const modelForProvider = provider === 'claude-cli' ? claudeModel : codexModel;
     const harnessTok =
       provider === 'claude-cli' ? BASE_CLI_HARNESS_TOKENS_CLAUDE : BASE_CLI_HARNESS_TOKENS_CODEX;
     const unleanOverhead = leanCliFlags
@@ -1339,7 +1341,7 @@ async function requestAiVerificationPatches(params: {
       continue;
     }
 
-    const modelForProvider = provider === 'claude-cli' ? run.claudeModel : run.codexModel;
+    const modelForProvider = provider === 'claude-cli' ? claudeModel : codexModel;
     try {
       const res =
         provider === 'claude-cli'
@@ -1349,7 +1351,7 @@ async function requestAiVerificationPatches(params: {
               userPrompt: prompt,
               schema: AI_VERIFICATION_PATCHES_SCHEMA,
               timeoutMs: AI_FIX_TIMEOUT_MS,
-              model: run.claudeModel,
+              model: modelForProvider,
               leanCliFlags,
             })
           : await runCodexStructured<AiStructuredPatchesPayload>({
@@ -1358,7 +1360,7 @@ async function requestAiVerificationPatches(params: {
               userPrompt: prompt,
               schema: AI_VERIFICATION_PATCHES_SCHEMA,
               timeoutMs: AI_FIX_TIMEOUT_MS,
-              model: run.codexModel,
+              model: modelForProvider,
               leanCliFlags,
             });
 

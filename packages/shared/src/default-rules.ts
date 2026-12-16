@@ -493,7 +493,7 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
   },
   {
     id: 'ai-architecture-and-reuse',
-    name: 'Kiểm tra Chuẩn kiến trúc, Tái sử dụng tài sản chung & Tính đồng nhất',
+    name: 'Kiểm tra Chuẩn kiến trúc, Tái sử dụng code dùng chung & Tính đồng nhất',
     description:
       'Đối chiếu code mới với Repo DNA (danh sách constants/utils/services/components có sẵn + Golden Patterns của project) để chỉ ra chỗ nào nên tái sử dụng hoặc tách layer đúng chuẩn.',
     enabled: true,

@@ -1487,6 +1487,7 @@ export async function importRepoRules(
     normDirective: string;
     scopePrefix?: string;
     compiled: ReturnType<typeof compileRuleHeuristically>;
+    aiRefined: boolean;
   }
 
   const prepared: PreparedDirective[] = [];
@@ -1520,7 +1521,8 @@ export async function importRepoRules(
       directive,
       normDirective,
       scopePrefix,
-      compiled: heuristicCompiled
+      compiled: heuristicCompiled,
+      aiRefined: false
     });
   }
 
@@ -1572,6 +1574,7 @@ export async function importRepoRules(
           const target = prepared[idx];
           if (target) {
             target.compiled = refined;
+            target.aiRefined = true;
           }
         }
         if (outcome.aiFailed) {
@@ -1586,7 +1589,7 @@ export async function importRepoRules(
   }
 
   // Step 3: Post-process, attach scope globs, enforce safety, deduplicate & optionally persist
-  for (const { item, directive, normDirective, scopePrefix, compiled } of prepared) {
+  for (const { item, directive, normDirective, scopePrefix, compiled, aiRefined } of prepared) {
     const relativePath = item.meta.relativePath;
     const rawRule = compiled.rule;
     if (
@@ -1629,6 +1632,16 @@ export async function importRepoRules(
     const safeEngine =
       isNonTsModule && rawRule.engine === 'ast-grep' ? 'ai-scoped' : rawRule.engine;
 
+    // Safety guardrail: heuristic-guessed regex/structure rules imported in bulk from Markdown
+    // (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules`) MUST start in `shadow` mode until verified via
+    // Dry-Run & promoted by the reviewer, so they never silently poison PR scores or GitHub comments.
+    const isHeuristicGuessedStatic =
+      !aiRefined && (safeEngine === 'ast-regex' || safeEngine === 'structure');
+    const initialMode: ReviewRule['mode'] =
+      isHeuristicGuessedStatic || isPatternBroad({ ...rawRule, engine: safeEngine })
+        ? 'shadow'
+        : 'enforce';
+
     const finalRule: ReviewRule = {
       ...rawRule,
       id: ruleId,
@@ -1643,7 +1656,7 @@ export async function importRepoRules(
       enabled: true,
       source: 'project',
       globs: effectiveGlobs,
-      mode: isPatternBroad({ ...rawRule, engine: safeEngine }) ? 'shadow' : 'enforce',
+      mode: initialMode,
       createdAt: new Date().toISOString()
     };
 

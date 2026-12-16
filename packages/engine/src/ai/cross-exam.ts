@@ -29,6 +29,7 @@ import {
   createDefaultAiBudgetSettings,
   estimateTokensFromText,
   evaluateBudgetGuard,
+  resolveAiModel,
   resolveModelRates
 } from './pricing.js';
 import {
@@ -210,6 +211,8 @@ function providerDisplayName(provider: Finding['source'] | AiCliProvider | 'dete
       return 'Kiểm chứng tĩnh';
     case 'ast-100':
       return 'AST 100%';
+    case 'custom-rule':
+      return 'Rule dự án';
     case 'repo-dna':
       return 'Repo DNA';
     case 'human':
@@ -1283,9 +1286,22 @@ function detectCodeMitigation(ctx: FindingEvidenceContext): string | null {
  * Returns true ONLY when deterministic static/AST verification can directly prove the finding's
  * rule violation on the target line/statement (not just that the line exists in the diff).
  */
+function isCustomRegexOrStructureFinding(finding: Finding): boolean {
+  return (
+    finding.source === 'custom-rule' ||
+    finding.ruleEngine === 'ast-regex' ||
+    finding.ruleEngine === 'structure' ||
+    finding.id.startsWith('ast-regex-') ||
+    finding.id.startsWith('ast-struct-')
+  );
+}
+
 function canDeterministicallyVerifyRule(ctx: FindingEvidenceContext): boolean {
   const { finding } = ctx;
-  if (finding.source === 'ast-100' || finding.source === 'repo-dna') {
+  if (
+    !isCustomRegexOrStructureFinding(finding) &&
+    (finding.source === 'ast-100' || finding.source === 'repo-dna')
+  ) {
     return true;
   }
 
@@ -1496,7 +1512,9 @@ function evaluateDeterministicVerdict(
     ? checkQuoteMatchesDiffMap(finding.evidenceQuote!, diffLineMap, finding.line, 2)
     : false;
 
-  const isDeterministicSource = finding.source === 'ast-100' || finding.source === 'repo-dna';
+  const isDeterministicSource =
+    !isCustomRegexOrStructureFinding(finding) &&
+    (finding.source === 'ast-100' || finding.source === 'repo-dna');
   const directlyVerifiedByStaticAst = canDeterministicallyVerifyRule(ctx);
 
   const lineVerifiedOnDisk = Boolean(
@@ -1524,7 +1542,7 @@ function evaluateDeterministicVerdict(
       defenseProvider,
       prosecutorSummary,
       defenseArgument: `Kiểm chứng tĩnh trực tiếp xác nhận mẫu vi phạm \`${finding.ruleId}\` trên ${evidenceBits.join(', ')} và không tìm thấy biện pháp phòng ngừa hợp lệ (\`prism-ignore\`, \`takeUntilDestroyed\`, \`OnPush\`, \`safeHtml\`).`,
-      judgeVerdict: `Xác thực tĩnh — dòng mã thực tế khớp trực tiếp với mẫu vi phạm \`${finding.ruleId}\` và chưa có biện pháp xử lý. Khuyên giữ (Chốt).`,
+      judgeVerdict: `Xác thực tĩnh — dòng mã thực tế khớp trực tiếp với mẫu vi phạm \`${finding.ruleId}\` và chưa có biện pháp xử lý. Khuyên giữ (Chấp nhận).`,
       confidenceAfter: confidence,
       recommendedAction: 'keep',
       examinedAt,
@@ -1541,7 +1559,7 @@ function evaluateDeterministicVerdict(
       defenseProvider,
       prosecutorSummary,
       defenseArgument: `Kiểm chứng tĩnh xác nhận mẫu vi phạm \`${finding.ruleId}\` tại L${finding.line} trong diff hunk của PR${diskSource === 'none' ? ' (không có bản sao file đầy đủ trên đĩa để mở rộng ngữ cảnh ngoài diff)' : ''}; không thấy chỉ thị miễn trừ.`,
-      judgeVerdict: `Xác thực tĩnh trên phạm vi diff hunk hiện có. Khuyên giữ (Chốt).`,
+      judgeVerdict: `Xác thực tĩnh trên phạm vi diff hunk hiện có. Khuyên giữ (Chấp nhận).`,
       confidenceAfter: isDeterministicSource ? 0.88 : 0.82,
       recommendedAction: 'keep',
       examinedAt,
@@ -1910,10 +1928,13 @@ export async function runCrossExamination(
 
       const providerFindings = groupedFindings[defenseProvider];
       const chunks = chunkArray(providerFindings, MAX_FINDINGS_PER_CLI_BATCH);
-      const model =
+      const model = resolveAiModel(
+        defenseProvider,
         defenseProvider === 'claude-cli'
           ? (request?.claudeModel ?? run.claudeModel)
-          : (request?.codexModel ?? run.codexModel);
+          : (request?.codexModel ?? run.codexModel),
+        budgetSettings
+      );
 
       for (const batchFindings of chunks) {
         if (signal?.aborted) {

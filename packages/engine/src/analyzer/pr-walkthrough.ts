@@ -1729,7 +1729,7 @@ export function buildPrWalkthrough(
 
   if (activeDuplicates.length > 0) {
     addQa(
-      `Kiểm tra ${activeDuplicates.length} tài sản trùng Repo DNA để tái sử dụng thay vì tạo trùng`,
+      `Kiểm tra ${activeDuplicates.length} đoạn code trùng với Repo DNA để tái sử dụng thay vì tạo mới`,
       'should',
       { filePath: activeDuplicates[0].newFilePath },
     );

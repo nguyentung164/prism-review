@@ -7,7 +7,8 @@ import React, {
   useRef,
   useState
 } from 'react';
-import { Layers, Minimize2, Radio, RefreshCw, Sparkles } from 'lucide-react';
+import { CheckCircle2, Layers, Minimize2, Radio, RefreshCw, Sparkles } from 'lucide-react';
+import { evaluateMergeReadiness, isReviewableUnit, requiresManualReview } from '@prism/shared';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   EASE_OUT_EXPO,
@@ -32,12 +33,15 @@ import type {
   EnvironmentStatus,
   Finding,
   FindingDecision,
+  FindingSeverity,
   InboxPrItem,
   LaunchTarget,
   PrHealerRequest,
   PrHealerSession,
   PrWalkthroughBundle,
   ReadingChapterId,
+  ReviewCompletionMode,
+  ReviewCompletionTarget,
   ReviewProvider,
   ReviewRun,
   ReviewRunSummary,
@@ -49,7 +53,9 @@ import type {
   WorkingTreeMode
 } from '@prism/shared';
 import {
+  ApiError,
   apiClient,
+  ensureTauriEngineRunning,
   isFullReviewRun,
   isTauri,
   openExternalUrl,
@@ -63,16 +69,20 @@ import {
 import {
   classifyFindingTab,
   compareUnitsByRisk,
-  countByTab,
-  countPendingByTab,
   fileBasename,
   formatCompactTokens,
   formatUsd,
   inferUnitChapter,
+  isReviewCategoryFilter,
+  isVerifiedAst100Finding,
   matchesFilterTab,
+  matchesSelectedSeverities,
+  normalizeCategorySelection,
   PROVIDER_META,
   READING_CHAPTER_ORDER,
   sortFindingsDeterministic,
+  type ReviewCategoryFilter,
+  type ReviewCategorySelection,
   type ReviewFilterTab
 } from './utils/format';
 import {
@@ -88,14 +98,27 @@ import {
   setSkippedUpdateVersion,
   type AppUpdateBannerState
 } from './utils/updater';
-import { TitleBar, type RepoUpdateNotice, type WorkspacePage } from './components/TitleBar';
+import {
+  TitleBar,
+  type RepoUpdateNotice,
+  type ReviewToolbarAction,
+  type WorkspacePage
+} from './components/TitleBar';
 import { WelcomeSetup } from './components/WelcomeSetup';
 import { ScanProgressOverlay, type PendingScanMeta } from './components/ScanProgressOverlay';
 import { ReviewSummaryBar } from './components/ReviewSummaryBar';
-import { UnitSidebar, type SidebarGroupMode } from './components/UnitSidebar';
+import {
+  matchesSidebarStatuses,
+  normalizeSidebarStatuses,
+  UnitSidebar,
+  WITH_FINDINGS_STATUS_PRESET,
+  type SidebarGroupMode,
+  type SidebarStatusKey
+} from './components/UnitSidebar';
 import { DiffWorkspace } from './components/DiffWorkspace';
 import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
 import { ToastHost, type ToastAction, type ToastItem } from './components/ToastHost';
+import { UiGuideOverlay } from './components/UiGuideOverlay';
 import { ActionConfirmModal, type ActionConfirmModalProps } from './components/ActionConfirmModal';
 import type { CommandPaletteMode } from './components/CommandPalette';
 import type { GuideHubDemoTarget, GuideHubTab } from './components/ShortcutsHelpModal';
@@ -245,9 +268,10 @@ function extractRepoBasename(pathValue: string): string {
 interface PersistedRunState {
   selectedUnitId: string | null;
   selectedFilePath: string | null;
-  activeTab: ReviewFilterTab;
+  selectedCategories?: ReviewCategoryFilter[];
+  activeTab?: ReviewFilterTab;
   reviewedUnitIds: string[];
-  diffViewMode: 'unified' | 'split';
+  diffViewMode: 'unified' | 'split' | 'cards';
   focusMode: boolean;
   groupMode?: SidebarGroupMode;
 }
@@ -452,13 +476,21 @@ function loadRunState(runId: string): Partial<PersistedRunState> | null {
     if (typeof obj.selectedFilePath === 'string' || obj.selectedFilePath === null) {
       clean.selectedFilePath = obj.selectedFilePath;
     }
-    if (isReviewFilterTab(obj.activeTab)) {
-      clean.activeTab = obj.activeTab;
+    if (Array.isArray(obj.selectedCategories)) {
+      clean.selectedCategories = normalizeCategorySelection(
+        obj.selectedCategories.filter(isReviewCategoryFilter)
+      );
+    } else if (isReviewFilterTab(obj.activeTab)) {
+      clean.selectedCategories = obj.activeTab === 'all' ? [] : [obj.activeTab];
     }
     if (Array.isArray(obj.reviewedUnitIds)) {
       clean.reviewedUnitIds = obj.reviewedUnitIds.filter((x): x is string => typeof x === 'string');
     }
-    if (obj.diffViewMode === 'unified' || obj.diffViewMode === 'split') {
+    if (
+      obj.diffViewMode === 'unified' ||
+      obj.diffViewMode === 'split' ||
+      obj.diffViewMode === 'cards'
+    ) {
       clean.diffViewMode = obj.diffViewMode;
     }
     if (typeof obj.focusMode === 'boolean') {
@@ -505,16 +537,31 @@ function saveRunState(runId: string, state: PersistedRunState): void {
   }
 }
 
-function matchesSeverityFilter(finding: Finding, onlyHighSeverity: boolean): boolean {
-  if (!onlyHighSeverity) return true;
-  return finding.severity === 'critical' || finding.severity === 'high';
+function getDefaultSidebarStatusFilters(
+  run: ReviewRun | null | undefined,
+  preferredUnitId?: string | null
+): SidebarStatusKey[] {
+  if (!run) return WITH_FINDINGS_STATUS_PRESET;
+  const activeFindings = run.findings.filter((f) => !f.shadow);
+  if (activeFindings.length === 0) return [];
+  if (preferredUnitId && !activeFindings.some((f) => f.unitId === preferredUnitId)) {
+    return [];
+  }
+  return WITH_FINDINGS_STATUS_PRESET;
+}
+
+function matchesSeverityFilter(
+  finding: Finding,
+  selectedSeverities: FindingSeverity[]
+): boolean {
+  return matchesSelectedSeverities(finding, selectedSeverities);
 }
 
 function pickSmartFileForUnit(
   unit: AngularUnit | undefined | null,
   findings: Finding[],
-  tab: ReviewFilterTab,
-  onlyHighSeverity = false,
+  tab: ReviewCategorySelection,
+  selectedSeverities: FindingSeverity[] = [],
   changedFilesSet?: Set<string> | null
 ): string | null {
   if (!unit || unit.files.length === 0) return null;
@@ -529,7 +576,7 @@ function pickSmartFileForUnit(
     (f) =>
       f.unitId === unit.id &&
       matchesFilterTab(f, tab) &&
-      matchesSeverityFilter(f, onlyHighSeverity)
+      matchesSeverityFilter(f, selectedSeverities)
   );
   for (const file of candidateFiles) {
     if (matching.some((f) => f.filePath === file.path && f.decision === 'pending')) {
@@ -590,9 +637,11 @@ export const App: React.FC = () => {
   // Runs & live scan state
   const [recentRuns, setRecentRuns] = useState<ReviewRun[]>([]);
   const [activeRun, setActiveRun] = useState<ReviewRun | null>(null);
+  const [launchpadInbox, setLaunchpadInbox] = useState(false);
   const [scanProgress, setScanProgress] = useState<ScanProgressEvent | null>(null);
   const [pendingScanMeta, setPendingScanMeta] = useState<PendingScanMeta | null>(null);
   const [startingRun, setStartingRun] = useState(false);
+  const [openingRunId, setOpeningRunId] = useState<string | null>(null);
   const [rescanning, setRescanning] = useState(false);
   const [viewPartialPaused, setViewPartialPaused] = useState(false);
   const [dismissedRunningOverlay, setDismissedRunningOverlay] = useState(false);
@@ -643,20 +692,24 @@ export const App: React.FC = () => {
   activeRunIdRef.current = activeRun?.id ?? null;
 
   // Cockpit UI state
-  const [activeTab, setActiveTab] = useState<ReviewFilterTab>('all');
+  const [selectedCategories, setSelectedCategories] = useState<ReviewCategoryFilter[]>([]);
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [focusedFindingId, setFocusedFindingId] = useState<string | null>(null);
   const [groupMode, setGroupMode] = useState<SidebarGroupMode>('risk');
   const [sidebarSearch, setSidebarSearch] = useState('');
   const deferredSidebarSearch = useDeferredValue(sidebarSearch);
-  const [onlyWithFindings, setOnlyWithFindings] = useState(false);
-  const [onlyHighSeverity, setOnlyHighSeverity] = useState(false);
+  const [selectedStatuses, setSelectedStatuses] = useState<SidebarStatusKey[]>(
+    WITH_FINDINGS_STATUS_PRESET
+  );
+  const [selectedSeverities, setSelectedSeverities] = useState<FindingSeverity[]>([]);
   const [hideReviewed, setHideReviewed] = useState(false);
   const [onlyChangedSincePrevRun, setOnlyChangedSincePrevRun] = useState(false);
   const [reviewedUnitIds, setReviewedUnitIds] = useState<Set<string>>(() => new Set());
-  const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split'>('unified');
-  const [focusMode, setFocusMode] = useState(false);
+  const [showReviewQueue, setShowReviewQueue] = useState(false);
+  const bulkViewedUndoRef = useRef<Set<string> | null>(null);
+  const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split' | 'cards'>('unified');
+  const [focusMode, setFocusMode] = useState(true);
   const [cardsCollapsed, setCardsCollapsed] = useState(false);
   const [highlightLineRequest, setHighlightLineRequest] = useState<{
     filePath: string;
@@ -699,6 +752,16 @@ export const App: React.FC = () => {
     open: boolean;
     tab: 'github' | 'prompt';
   }>({ open: false, tab: 'github' });
+  const [completionTarget, setCompletionTarget] = useState<{
+    runId: string;
+    target: ReviewCompletionTarget;
+  } | null>(null);
+  const completionTargetRequest = useRef<symbol | null>(null);
+  const [completionDialog, setCompletionDialog] = useState<string | null>(null);
+  const [completionError, setCompletionError] = useState<string | null>(null);
+  const [completingRunId, setCompletingRunId] = useState<string | null>(null);
+  const completionInFlight = useRef(false);
+  const [openingNextPr, setOpeningNextPr] = useState(false);
   const [codePeek, setCodePeek] = useState<{
     open: boolean;
     filePath: string | null;
@@ -713,11 +776,10 @@ export const App: React.FC = () => {
   const [workspacePage, setWorkspacePage] = useState<WorkspacePage>('review');
   const briefingOpen = workspacePage === 'briefing';
   const verificationOpen = workspacePage === 'verification';
-  const [briefingInitialTab, setBriefingInitialTab] = useState<
-    'overview' | 'graph' | 'walkthrough'
-  >('overview');
+  const [briefingInitialTab, setBriefingInitialTab] = useState<'overview' | 'graph'>('overview');
   const [verificationInitialTab, setVerificationInitialTab] =
     useState<VerificationStudioTab>('e2e');
+  const [verificationTabRequestSeq, setVerificationTabRequestSeq] = useState(0);
   const [verificationMounted, setVerificationMounted] = useState(false);
   const [brokenSelectorCount, setBrokenSelectorCount] = useState(0);
   const [selfHealingSyncSeq, setSelfHealingSyncSeq] = useState(0);
@@ -725,7 +787,17 @@ export const App: React.FC = () => {
   const lastSelfHealingRunIdRef = useRef<string | null>(null);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const [guideHubTab, setGuideHubTab] = useState<GuideHubTab>('quickstart');
+  const [guideHubQuery, setGuideHubQuery] = useState('');
+  const [uiXRayActive, setUiXRayActive] = useState(false);
+  const [detailedHintsEnabled, setDetailedHintsEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('prism-detailed-hints') !== '0';
+    } catch {
+      return true;
+    }
+  });
   const [aiBudgetOpen, setAiBudgetOpen] = useState(false);
+  const [aiBudgetInitialTab, setAiBudgetInitialTab] = useState<'overview' | 'accounts'>('overview');
   const [aiBudgetStatus, setAiBudgetStatus] = useState<AiBudgetStatusResponse | null>(null);
 
   // Next-Gen WOW Suite Modals (Features #1, #2, #4, #5, #7)
@@ -826,8 +898,8 @@ export const App: React.FC = () => {
   const focusedFindingIdRef = useRef<string | null>(null);
   const activeFileFindingsRef = useRef<Finding[]>([]);
   const activeRunRef = useRef<ReviewRun | null>(null);
-  const activeTabRef = useRef<ReviewFilterTab>(activeTab);
-  const onlyHighSeverityRef = useRef(onlyHighSeverity);
+  const selectedCategoriesRef = useRef<ReviewCategoryFilter[]>(selectedCategories);
+  const selectedSeveritiesRef = useRef<FindingSeverity[]>(selectedSeverities);
   const tourOpenRef = useRef(tourOpen);
   const tourStepIndexRef = useRef(tourStepIndex);
 
@@ -838,8 +910,8 @@ export const App: React.FC = () => {
   selectedFilePathRef.current = selectedFilePath;
   focusedFindingIdRef.current = focusedFindingId;
   activeRunRef.current = activeRun;
-  activeTabRef.current = activeTab;
-  onlyHighSeverityRef.current = onlyHighSeverity;
+  selectedCategoriesRef.current = selectedCategories;
+  selectedSeveritiesRef.current = selectedSeverities;
   tourOpenRef.current = tourOpen;
   tourStepIndexRef.current = tourStepIndex;
 
@@ -855,6 +927,12 @@ export const App: React.FC = () => {
   }, []);
 
   const handleOpenAiBudget = useCallback(() => {
+    setAiBudgetInitialTab('overview');
+    setAiBudgetOpen(true);
+  }, []);
+
+  const handleOpenAiModels = useCallback(() => {
+    setAiBudgetInitialTab('accounts');
     setAiBudgetOpen(true);
   }, []);
 
@@ -1366,18 +1444,22 @@ export const App: React.FC = () => {
   // Initialize or restore cockpit state for a loaded run
   const initializeRunCockpit = useCallback((run: ReviewRun) => {
     const saved = loadRunState(run.id);
-    const restoredTab: ReviewFilterTab = saved?.activeTab ?? 'all';
-    setActiveTab(restoredTab);
-    setReviewedUnitIds(new Set(saved?.reviewedUnitIds ?? []));
+    const restoredCategories: ReviewCategoryFilter[] = saved?.selectedCategories ?? [];
+    setSelectedCategories(restoredCategories);
+    setReviewedUnitIds(new Set(saved?.reviewedUnitIds ?? run.reviewCompletion?.reviewProgress?.reviewedUnitIds ?? []));
     setDiffViewMode(saved?.diffViewMode ?? 'unified');
-    setFocusMode(Boolean(saved?.focusMode));
+    setFocusMode(saved?.focusMode ?? true);
     if (isSidebarGroupMode(saved?.groupMode)) {
       setGroupMode(saved.groupMode);
     }
     setCardsCollapsed(false);
     setSidebarSearch('');
-    setOnlyWithFindings(false);
-    setOnlyHighSeverity(false);
+    const restoredUnitId =
+      saved?.selectedUnitId && run.units.some((u) => u.id === saved.selectedUnitId)
+        ? saved.selectedUnitId
+        : null;
+    setSelectedStatuses(getDefaultSidebarStatusFilters(run, restoredUnitId));
+    setSelectedSeverities([]);
     setHideReviewed(false);
     setOnlyChangedSincePrevRun(false);
     setWorkspacePage('review');
@@ -1388,7 +1470,7 @@ export const App: React.FC = () => {
       const validFile =
         saved.selectedFilePath && unit.files.some((f) => f.path === saved.selectedFilePath)
           ? saved.selectedFilePath
-          : pickSmartFileForUnit(unit, run.findings, restoredTab);
+          : pickSmartFileForUnit(unit, run.findings, restoredCategories);
       setSelectedFilePath(validFile);
       setFocusedFindingId(null);
       return;
@@ -1398,7 +1480,7 @@ export const App: React.FC = () => {
     const findingCountByUnit = new Map<string, number>();
     for (const f of run.findings) {
       if (f.shadow) continue;
-      if (!matchesFilterTab(f, restoredTab)) continue;
+      if (!matchesFilterTab(f, restoredCategories)) continue;
       findingCountByUnit.set(f.unitId, (findingCountByUnit.get(f.unitId) ?? 0) + 1);
     }
     const sorted = run.units
@@ -1406,7 +1488,7 @@ export const App: React.FC = () => {
       .sort((a, b) => compareUnitsByRisk(a, b, findingCountByUnit));
     const first = sorted[0] ?? run.units[0] ?? null;
     setSelectedUnitId(first?.id ?? null);
-    setSelectedFilePath(pickSmartFileForUnit(first, run.findings, restoredTab));
+    setSelectedFilePath(pickSmartFileForUnit(first, run.findings, restoredCategories));
     setFocusedFindingId(null);
   }, []);
 
@@ -1578,9 +1660,38 @@ export const App: React.FC = () => {
       streamUnsubRef.current = null;
       setViewPartialPaused(false);
       setDismissedRunningOverlay(false);
+      if (!silentIfMissing) {
+        setOpeningRunId(runId);
+      }
+
+      const fetchRunWithRecovery = async (): Promise<ReviewRun> => {
+        try {
+          return await apiClient.getRun(runId);
+        } catch (err) {
+          if (err instanceof ApiError && err.isNetworkError && isTauri()) {
+            const recovered = await ensureTauriEngineRunning();
+            if (recovered) {
+              const pingDelays = [180, 280, 420, 600, 900, 1200];
+              for (let i = 0; i < pingDelays.length; i++) {
+                if (sessionSeq !== runSessionSeqRef.current) throw err;
+                await new Promise((r) => window.setTimeout(r, pingDelays[i]));
+                try {
+                  await apiClient.ping();
+                  setEngineOffline(false);
+                  setEngineConnected(true);
+                  return await apiClient.getRun(runId);
+                } catch {
+                  // keep waiting for freshly spawned engine
+                }
+              }
+            }
+          }
+          throw err;
+        }
+      };
 
       try {
-        const initial = await apiClient.getRun(runId);
+        const initial = await fetchRunWithRecovery();
         if (sessionSeq !== runSessionSeqRef.current) return;
         if (
           silentIfMissing &&
@@ -1641,7 +1752,7 @@ export const App: React.FC = () => {
           }
           return;
         }
-      } catch {
+      } catch (err) {
         if (sessionSeq !== runSessionSeqRef.current) return;
         if (silentIfMissing) {
           try {
@@ -1651,7 +1762,35 @@ export const App: React.FC = () => {
           }
           return;
         }
-        // Run might still be initializing; subscribe to stream anyway
+        if (err instanceof ApiError && err.isNetworkError) {
+          setEngineConnected(false);
+          setEngineOffline(true);
+          notify(
+            'error',
+            'Không thể kết nối tới PrismReview Engine',
+            'Engine cục bộ đã dừng hoặc chưa phản hồi. Hãy bấm “Thử kết nối lại” rồi mở lại phiên này.'
+          );
+          return;
+        }
+        if (err instanceof ApiError && err.status === 404) {
+          notify(
+            'info',
+            'Không tìm thấy phiên review này',
+            'Phiên có thể đã bị xóa khỏi cơ sở dữ liệu — đang làm mới danh sách.'
+          );
+          void refreshRuns();
+          return;
+        }
+        notify(
+          'error',
+          'Không thể mở phiên review',
+          err instanceof Error ? err.message : String(err)
+        );
+        return;
+      } finally {
+        if (sessionSeq === runSessionSeqRef.current) {
+          setOpeningRunId(null);
+        }
       }
 
       if (sessionSeq !== runSessionSeqRef.current) return;
@@ -1677,6 +1816,7 @@ export const App: React.FC = () => {
       flushPendingRunState,
       initializeRunCockpit,
       notify,
+      refreshRuns,
       syncRepoPath
     ]
   );
@@ -1714,12 +1854,17 @@ export const App: React.FC = () => {
     try {
       const delays = [150, 300, 600, 1500];
       let connected = false;
+      let triedTauriRecovery = false;
       for (let attempt = 0; attempt <= delays.length; attempt++) {
         try {
           await apiClient.ping();
           connected = true;
           break;
         } catch {
+          if (!triedTauriRecovery && isTauri()) {
+            triedTauriRecovery = true;
+            await ensureTauriEngineRunning();
+          }
           if (attempt < delays.length) {
             await new Promise((r) => window.setTimeout(r, delays[attempt]));
           }
@@ -1857,8 +2002,13 @@ export const App: React.FC = () => {
     if (prevScopedRunIdRef.current !== nextRunId) {
       prevScopedRunIdRef.current = nextRunId;
       setSidebarSearch('');
-      setOnlyWithFindings(false);
-      setOnlyHighSeverity(false);
+      setShowReviewQueue(false);
+      bulkViewedUndoRef.current = null;
+      const savedUnitId = activeRun ? loadRunState(activeRun.id)?.selectedUnitId ?? null : null;
+      const validSavedUnitId =
+        savedUnitId && activeRun?.units.some((u) => u.id === savedUnitId) ? savedUnitId : null;
+      setSelectedStatuses(getDefaultSidebarStatusFilters(activeRun, validSavedUnitId));
+      setSelectedSeverities([]);
       setHideReviewed(false);
       setOnlyChangedSincePrevRun(false);
       setHighlightLineRequest(null);
@@ -1990,7 +2140,7 @@ export const App: React.FC = () => {
     const state: PersistedRunState = {
       selectedUnitId,
       selectedFilePath,
-      activeTab,
+      selectedCategories,
       reviewedUnitIds: Array.from(reviewedUnitIds),
       diffViewMode,
       focusMode,
@@ -2016,7 +2166,7 @@ export const App: React.FC = () => {
     activeRunStatus,
     selectedUnitId,
     selectedFilePath,
-    activeTab,
+    selectedCategories,
     reviewedUnitIds,
     diffViewMode,
     focusMode,
@@ -2238,7 +2388,7 @@ export const App: React.FC = () => {
         notify(
           'success',
           'Quét Repo DNA hoàn tất!',
-          `Đã lập chỉ mục ${dna.assets.length} tài sản từ ${dna.totalFilesScanned} file.`
+          `Đã lập chỉ mục ${dna.assets.length} symbol dùng chung từ ${dna.totalFilesScanned} file.`
         );
       } catch (err) {
         notify(
@@ -2286,7 +2436,7 @@ export const App: React.FC = () => {
           return;
         }
         // Keep the user's real repository intact on Launchpad instead of overwriting repoPath with the built-in demo fixture.
-        setActiveTab('all');
+        setSelectedCategories([]);
         await attachToRun(runId);
       } catch (err) {
         if (startSeq !== runSessionSeqRef.current) return;
@@ -2396,7 +2546,7 @@ export const App: React.FC = () => {
           void apiClient.cancelRun(res.runId).catch(() => {});
           return;
         }
-        setActiveTab('all');
+        setSelectedCategories([]);
         await attachToRun(res.runId);
       } catch (err) {
         if (startSeq !== runSessionSeqRef.current) return;
@@ -2973,6 +3123,8 @@ export const App: React.FC = () => {
       liveWatchDebounceRef.current = null;
     }
     pendingGuideModalRef.current = null;
+    setLaunchpadInbox(false);
+    setCompletionDialog(null);
     setStartingRun(false);
     setRescanning(false);
     setPendingTaskConfirm(null);
@@ -2987,8 +3139,9 @@ export const App: React.FC = () => {
     setBrokenSelectorCount(0);
     lastSelfHealingRunIdRef.current = null;
     setSidebarSearch('');
-    setOnlyWithFindings(false);
-    setOnlyHighSeverity(false);
+    setSelectedCategories([]);
+    setSelectedStatuses(WITH_FINDINGS_STATUS_PRESET);
+    setSelectedSeverities([]);
     setHideReviewed(false);
     setOnlyChangedSincePrevRun(false);
     if (zenModeRef.current) {
@@ -3022,30 +3175,52 @@ export const App: React.FC = () => {
     [activeRun?.changedFilesSincePrevRun]
   );
 
-  const totalTabCounts = useMemo(
-    () => countByTab(nonShadowFindings),
-    [nonShadowFindings]
-  );
-
-  const pendingTabCounts = useMemo(
-    () => countPendingByTab(nonShadowFindings),
-    [nonShadowFindings]
-  );
-
   const reviewableUnits = useMemo(
-    () =>
-      activeRun
-        ? activeRun.units.filter((u) => !(u.riskTier === 'noise' || u.files.every((f) => f.isNoise)))
-        : [],
+    () => activeRun?.units.filter(isReviewableUnit) ?? [],
     [activeRun]
   );
 
+  const pendingReviewFindings = useMemo(
+    () => nonShadowFindings.filter((finding) => finding.decision === 'pending'),
+    [nonShadowFindings]
+  );
+  const pendingReviewFinding = pendingReviewFindings[0];
+  const pendingReviewUnitIds = useMemo(() => {
+    const unitIds = new Set(activeRun?.units.map((unit) => unit.id));
+    const ids = new Set<string>();
+    for (const finding of pendingReviewFindings) {
+      if (unitIds.has(finding.unitId)) {
+        ids.add(finding.unitId);
+      } else {
+        const filePath = normalizeFilePath(finding.filePath);
+        const unit = activeRun?.units.find((candidate) =>
+          candidate.files.some((file) => normalizeFilePath(file.path) === filePath)
+        );
+        if (unit) ids.add(unit.id);
+      }
+    }
+    return ids;
+  }, [activeRun, pendingReviewFindings]);
+  const requiredReviewUnits = useMemo(
+    () => reviewableUnits.filter(requiresManualReview),
+    [reviewableUnits]
+  );
+  const reviewQueueUnits = useMemo(
+    () => activeRun?.units.filter((unit) =>
+      pendingReviewUnitIds.has(unit.id) ||
+      (requiresManualReview(unit) && !reviewedUnitIds.has(unit.id))
+    ) ?? [],
+    [activeRun, pendingReviewUnitIds, reviewedUnitIds]
+  );
+  const needsReview = reviewQueueUnits.length > 0 || Boolean(pendingReviewFinding);
+  const unitsInSidebarScope = showReviewQueue ? reviewQueueUnits : reviewableUnits;
+
   // Unit IDs currently visible after reviewable / search / hideReviewed / delta filters (for exact bulk triage scoping)
   const bulkVisibleUnitIds = useMemo(() => {
-    if (!activeRun || reviewableUnits.length === 0) return null;
+    if (!activeRun || (!showReviewQueue && unitsInSidebarScope.length === 0)) return null;
     const q = sidebarSearch.trim().toLowerCase();
     const ids = new Set<string>();
-    for (const u of reviewableUnits) {
+    for (const u of unitsInSidebarScope) {
       if (hideReviewed && reviewedUnitIds.has(u.id)) continue;
       if (
         onlyChangedSincePrevRun &&
@@ -3069,7 +3244,8 @@ export const App: React.FC = () => {
     return ids;
   }, [
     activeRun,
-    reviewableUnits,
+    showReviewQueue,
+    unitsInSidebarScope,
     sidebarSearch,
     hideReviewed,
     reviewedUnitIds,
@@ -3079,32 +3255,29 @@ export const App: React.FC = () => {
 
   const {
     acceptedCount,
-    resolvedFindingsCount,
     pendingAstCritHighCount,
     activeTabBulkPendingCount
   } = useMemo(() => {
     if (!activeRun) {
       return {
         acceptedCount: 0,
-        resolvedFindingsCount: 0,
         pendingAstCritHighCount: 0,
         activeTabBulkPendingCount: 0
       };
     }
     let accepted = 0;
-    let resolved = 0;
     let astCritHigh = 0;
     let tabBulkPending = 0;
     for (const f of nonShadowFindings) {
       if (f.decision === 'accepted') accepted++;
-      if (f.decision !== 'pending') resolved++;
       if (f.decision !== 'pending') continue;
       const matchesPrevDelta =
         !onlyChangedSincePrevRun ||
         changedFilesSincePrevSet.size === 0 ||
         changedFilesSincePrevSet.has(f.filePath);
       const isAstHardRule =
-        classifyFindingTab(f) === 'ast' || (f.source === 'ast-100' && f.category === 'security');
+        isVerifiedAst100Finding(f) &&
+        (classifyFindingTab(f) === 'ast' || f.category === 'security');
       if (
         isAstHardRule &&
         (f.severity === 'critical' || f.severity === 'high') &&
@@ -3113,9 +3286,9 @@ export const App: React.FC = () => {
         astCritHigh++;
       }
       if (
-        activeTab !== 'all' &&
-        matchesFilterTab(f, activeTab) &&
-        matchesSeverityFilter(f, onlyHighSeverity) &&
+        (selectedCategories.length > 0 || selectedSeverities.length > 0) &&
+        matchesFilterTab(f, selectedCategories) &&
+        matchesSeverityFilter(f, selectedSeverities) &&
         matchesPrevDelta &&
         (!bulkVisibleUnitIds || bulkVisibleUnitIds.has(f.unitId))
       ) {
@@ -3124,15 +3297,14 @@ export const App: React.FC = () => {
     }
     return {
       acceptedCount: accepted,
-      resolvedFindingsCount: resolved,
       pendingAstCritHighCount: astCritHigh,
       activeTabBulkPendingCount: tabBulkPending
     };
   }, [
     activeRun,
     nonShadowFindings,
-    activeTab,
-    onlyHighSeverity,
+    selectedCategories,
+    selectedSeverities,
     onlyChangedSincePrevRun,
     changedFilesSincePrevSet,
     bulkVisibleUnitIds
@@ -3177,10 +3349,11 @@ export const App: React.FC = () => {
   const visibleOrderedUnits = useMemo(() => {
     if (!activeRun) return [];
     const findingsMap = new Map<string, number>();
+    const pendingFindingsMap = new Map<string, number>();
     for (const f of activeRun.findings) {
       if (f.shadow) continue;
-      if (!matchesFilterTab(f, activeTab)) continue;
-      if (!matchesSeverityFilter(f, onlyHighSeverity)) continue;
+      if (!matchesFilterTab(f, selectedCategories)) continue;
+      if (!matchesSeverityFilter(f, selectedSeverities)) continue;
       if (
         onlyChangedSincePrevRun &&
         changedFilesSincePrevSet.size > 0 &&
@@ -3189,14 +3362,24 @@ export const App: React.FC = () => {
         continue;
       }
       findingsMap.set(f.unitId, (findingsMap.get(f.unitId) ?? 0) + 1);
+      if (f.decision === 'pending') {
+        pendingFindingsMap.set(f.unitId, (pendingFindingsMap.get(f.unitId) ?? 0) + 1);
+      }
     }
     const q = deferredSidebarSearch.trim().toLowerCase();
-    const baseSorted = reviewableUnits
+    const includesClean = selectedStatuses.includes('clean');
+    const baseSorted = unitsInSidebarScope
       .filter((u) => {
         const count = findingsMap.get(u.id) ?? 0;
-        if ((onlyWithFindings || onlyHighSeverity || activeTab !== 'all') && count === 0) {
+        const pendingCount = pendingFindingsMap.get(u.id) ?? 0;
+        if (
+          !includesClean &&
+          (selectedSeverities.length > 0 || selectedCategories.length > 0) &&
+          count === 0
+        ) {
           return false;
         }
+        if (!matchesSidebarStatuses(count, pendingCount, selectedStatuses)) return false;
         if (hideReviewed && reviewedUnitIds.has(u.id)) return false;
         if (
           onlyChangedSincePrevRun &&
@@ -3251,11 +3434,11 @@ export const App: React.FC = () => {
       .flatMap(([, list]) => list);
   }, [
     activeRun,
-    reviewableUnits,
-    activeTab,
+    unitsInSidebarScope,
+    selectedCategories,
     deferredSidebarSearch,
-    onlyWithFindings,
-    onlyHighSeverity,
+    selectedStatuses,
+    selectedSeverities,
     hideReviewed,
     onlyChangedSincePrevRun,
     changedFilesSincePrevSet,
@@ -3272,11 +3455,11 @@ export const App: React.FC = () => {
           !f.shadow &&
           f.unitId === selectedUnitId &&
           f.filePath === effectiveFilePath &&
-          matchesFilterTab(f, activeTab) &&
-          matchesSeverityFilter(f, onlyHighSeverity)
+          matchesFilterTab(f, selectedCategories) &&
+          matchesSeverityFilter(f, selectedSeverities)
       )
       .sort(sortFindingsDeterministic);
-  }, [activeRun, selectedUnitId, effectiveFilePath, activeTab, onlyHighSeverity]);
+  }, [activeRun, selectedUnitId, effectiveFilePath, selectedCategories, selectedSeverities]);
   activeFileFindingsRef.current = activeFileFindings;
 
   // Auto-fallback to first visible unit when selected unit is missing or filtered out
@@ -3308,8 +3491,8 @@ export const App: React.FC = () => {
       pickSmartFileForUnit(
         nextUnit,
         activeRun.findings,
-        activeTab,
-        onlyHighSeverity,
+        selectedCategories,
+        selectedSeverities,
         onlyChangedSincePrevRun ? changedFilesSincePrevSet : null
       )
     );
@@ -3318,8 +3501,8 @@ export const App: React.FC = () => {
     activeRun,
     visibleOrderedUnits,
     selectedUnitId,
-    activeTab,
-    onlyHighSeverity,
+    selectedCategories,
+    selectedSeverities,
     onlyChangedSincePrevRun,
     changedFilesSincePrevSet
   ]);
@@ -3337,22 +3520,35 @@ export const App: React.FC = () => {
     });
   }, [activeFileFindings]);
 
-  const handleChangeTab = useCallback(
-    (nextTab: ReviewFilterTab) => {
-      setActiveTab(nextTab);
+  const handleChangeSelectedCategories = useCallback(
+    (nextCategories: ReviewCategoryFilter[]) => {
+      const normalized = normalizeCategorySelection(nextCategories);
+      setSelectedCategories(normalized);
+      if (normalized.length > 0) {
+        setSelectedStatuses((cur) =>
+          cur.length === 1 && cur[0] === 'clean' ? WITH_FINDINGS_STATUS_PRESET : cur
+        );
+      }
       if (activeRun && selectedUnit) {
         const smartFile = pickSmartFileForUnit(
           selectedUnit,
           activeRun.findings,
-          nextTab,
-          onlyHighSeverity,
+          normalized,
+          selectedSeverities,
           onlyChangedSincePrevRun ? changedFilesSincePrevSet : null
         );
         if (smartFile) setSelectedFilePath(smartFile);
       }
       setFocusedFindingId(null);
     },
-    [activeRun, selectedUnit, onlyHighSeverity, onlyChangedSincePrevRun, changedFilesSincePrevSet]
+    [activeRun, selectedUnit, selectedSeverities, onlyChangedSincePrevRun, changedFilesSincePrevSet]
+  );
+
+  const handleChangeTab = useCallback(
+    (nextTab: ReviewFilterTab) => {
+      handleChangeSelectedCategories(nextTab === 'all' ? [] : [nextTab]);
+    },
+    [handleChangeSelectedCategories]
   );
 
   const handleSelectUnit = useCallback(
@@ -3366,8 +3562,8 @@ export const App: React.FC = () => {
           pickSmartFileForUnit(
             unit,
             activeRun.findings,
-            activeTab,
-            onlyHighSeverity,
+            selectedCategories,
+            selectedSeverities,
             onlyChangedSincePrevRun ? changedFilesSincePrevSet : null
           )
         );
@@ -3375,7 +3571,13 @@ export const App: React.FC = () => {
       setFocusedFindingId(null);
       setOverlayPane((prev) => (prev === 'none' ? prev : 'none'));
     },
-    [activeRun, activeTab, onlyHighSeverity, onlyChangedSincePrevRun, changedFilesSincePrevSet]
+    [
+      activeRun,
+      selectedCategories,
+      selectedSeverities,
+      onlyChangedSincePrevRun,
+      changedFilesSincePrevSet
+    ]
   );
 
   // Explicit navigation from CommandPalette / PrBriefingModal / ArchitectureGraphView:
@@ -3384,14 +3586,16 @@ export const App: React.FC = () => {
     (unitId: string, filePath?: string) => {
       if (activeRun) {
         const target = activeRun.units.find((u) => u.id === unitId);
-        const isReviewable =
-          target && !(target.riskTier === 'noise' || target.files.every((f) => f.isNoise));
+        const isReviewable = target && isReviewableUnit(target);
         if (isReviewable && !visibleOrderedUnits.some((u) => u.id === unitId)) {
+          if (showReviewQueue && !reviewQueueUnits.some((unit) => unit.id === unitId)) {
+            setShowReviewQueue(false);
+          }
           if (sidebarSearch.trim()) setSidebarSearch('');
           if (hideReviewed && reviewedUnitIds.has(unitId)) setHideReviewed(false);
-          if (onlyWithFindings) setOnlyWithFindings(false);
-          if (onlyHighSeverity) setOnlyHighSeverity(false);
-          if (activeTab !== 'all') setActiveTab('all');
+          if (selectedStatuses.length > 0) setSelectedStatuses([]);
+          if (selectedSeverities.length > 0) setSelectedSeverities([]);
+          if (selectedCategories.length > 0) setSelectedCategories([]);
           if (
             onlyChangedSincePrevRun &&
             changedFilesSincePrevSet.size > 0 &&
@@ -3407,12 +3611,14 @@ export const App: React.FC = () => {
     [
       activeRun,
       visibleOrderedUnits,
+      showReviewQueue,
+      reviewQueueUnits,
       sidebarSearch,
       hideReviewed,
       reviewedUnitIds,
-      onlyWithFindings,
-      onlyHighSeverity,
-      activeTab,
+      selectedStatuses,
+      selectedSeverities,
+      selectedCategories,
       onlyChangedSincePrevRun,
       changedFilesSincePrevSet,
       handleSelectUnit
@@ -3443,6 +3649,7 @@ export const App: React.FC = () => {
 
   const handleToggleUnitReviewed = useCallback(
     (unitId: string) => {
+      bulkViewedUndoRef.current?.delete(unitId);
       const wasReviewed = reviewedUnitIds.has(unitId);
       const nextReviewed = new Set(reviewedUnitIds);
       if (wasReviewed) nextReviewed.delete(unitId);
@@ -3472,19 +3679,21 @@ export const App: React.FC = () => {
       setReviewedUnitIds(nextReviewed);
 
       const curIdx = visibleOrderedUnits.findIndex((u) => u.id === unitId);
+      const shouldVisit = (unit: AngularUnit) =>
+        unit.id !== unitId && (showReviewQueue || !nextReviewed.has(unit.id));
       const nextUnreviewed =
         (curIdx >= 0
-          ? visibleOrderedUnits.slice(curIdx + 1).find((u) => !nextReviewed.has(u.id))
+          ? visibleOrderedUnits.slice(curIdx + 1).find(shouldVisit)
           : undefined) ??
-        visibleOrderedUnits.slice(0, Math.max(0, curIdx)).find((u) => !nextReviewed.has(u.id));
+        visibleOrderedUnits.slice(0, curIdx >= 0 ? curIdx : undefined).find(shouldVisit);
 
       if (nextUnreviewed) {
         handleSelectUnit(nextUnreviewed.id);
-      } else {
-        notify('success', 'Đã xem hết tất cả nhóm hiển thị!', 'Bạn có thể bấm Xuất Review ở góc trên phải.');
+      } else if (!pendingReviewFinding && requiredReviewUnits.every((unit) => nextReviewed.has(unit.id))) {
+        notify('success', 'Đã xử lý hết', 'Dùng nút trên thanh tiêu đề để chốt kết quả review.');
       }
     },
-    [reviewedUnitIds, visibleOrderedUnits, handleSelectUnit, notify]
+    [reviewedUnitIds, visibleOrderedUnits, showReviewQueue, pendingReviewFinding, requiredReviewUnits, handleSelectUnit, notify]
   );
 
   // Cross-file & Cross-unit `n` / `p` finding navigation!
@@ -3533,8 +3742,8 @@ export const App: React.FC = () => {
                 !f.shadow &&
                 f.unitId === selectedUnit.id &&
                 f.filePath === file.path &&
-                matchesFilterTab(f, activeTab) &&
-                matchesSeverityFilter(f, onlyHighSeverity)
+                matchesFilterTab(f, selectedCategories) &&
+                matchesSeverityFilter(f, selectedSeverities)
             )
             .sort(sortFindingsDeterministic);
           if (matches.length > 0) {
@@ -3570,8 +3779,8 @@ export const App: React.FC = () => {
                 !f.shadow &&
                 f.unitId === candidateUnit.id &&
                 (!activeChangedSet || activeChangedSet.has(f.filePath)) &&
-                matchesFilterTab(f, activeTab) &&
-                matchesSeverityFilter(f, onlyHighSeverity) &&
+                matchesFilterTab(f, selectedCategories) &&
+                matchesSeverityFilter(f, selectedSeverities) &&
                 (!requirePending || f.decision === 'pending')
             );
             if (unitMatches.length === 0) continue;
@@ -3579,8 +3788,8 @@ export const App: React.FC = () => {
               pickSmartFileForUnit(
                 candidateUnit,
                 activeRun.findings,
-                activeTab,
-                onlyHighSeverity,
+                selectedCategories,
+                selectedSeverities,
                 activeChangedSet
               ) ?? unitMatches[0].filePath;
             const fileMatches = activeRun.findings
@@ -3589,8 +3798,8 @@ export const App: React.FC = () => {
                   !f.shadow &&
                   f.unitId === candidateUnit.id &&
                   f.filePath === smartFile &&
-                  matchesFilterTab(f, activeTab) &&
-                  matchesSeverityFilter(f, onlyHighSeverity)
+                  matchesFilterTab(f, selectedCategories) &&
+                  matchesSeverityFilter(f, selectedSeverities)
               )
               .sort(sortFindingsDeterministic);
             const chosen =
@@ -3626,8 +3835,8 @@ export const App: React.FC = () => {
       activeFileFindings,
       focusedFindingId,
       effectiveFilePath,
-      activeTab,
-      onlyHighSeverity,
+      selectedCategories,
+      selectedSeverities,
       onlyChangedSincePrevRun,
       changedFilesSincePrevSet,
       visibleOrderedUnits,
@@ -3799,10 +4008,18 @@ export const App: React.FC = () => {
               };
             });
             if (patch.decision === 'false-positive' && !options?.silentUndo) {
+              const isFolderSuppression = patch.suppressionScope === 'folder';
+              const suppressedRuleLabel = existing?.ruleId?.trim();
               notify(
                 'info',
-                'Đã ghi nhận Báo sai (False Positive)',
-                'PrismReview sẽ lọc bỏ mẫu tương tự trong các lần quét sau.',
+                isFolderSuppression
+                  ? suppressedRuleLabel
+                    ? `Đã tắt rule “${suppressedRuleLabel}” cho thư mục`
+                    : 'Đã tắt rule cho thư mục'
+                  : 'Đã ghi nhận Báo sai (False Positive)',
+                isFolderSuppression
+                  ? 'PrismReview sẽ bỏ qua rule này trong thư mục của file từ các lần quét sau.'
+                  : 'PrismReview sẽ lọc bỏ mẫu tương tự trong các lần quét sau.',
                 prevDecision && prevDecision !== 'false-positive'
                   ? {
                       durationMs: 6000,
@@ -3903,7 +4120,7 @@ export const App: React.FC = () => {
         if (activeRunIdRef.current === runId) {
           setFocusedFindingId(res.finding.id);
         }
-        notify('success', 'Đã thêm nhận xét thủ công (Đã chốt)', `${req.filePath}:${req.line}`);
+        notify('success', 'Đã thêm nhận xét thủ công (Đã chấp nhận)', `${req.filePath}:${req.line}`);
       } catch (err) {
         notify(
           'error',
@@ -4313,33 +4530,34 @@ export const App: React.FC = () => {
       (f) =>
         !f.shadow &&
         f.decision === 'pending' &&
-        (classifyFindingTab(f) === 'ast' || (f.source === 'ast-100' && f.category === 'security')) &&
+        isVerifiedAst100Finding(f) &&
+        (classifyFindingTab(f) === 'ast' || f.category === 'security') &&
         (f.severity === 'critical' || f.severity === 'high') &&
         (!onlyChangedSincePrevRun ||
           changedFilesSincePrevSet.size === 0 ||
           changedFilesSincePrevSet.has(f.filePath))
     );
     if (targets.length === 0) {
-      notify('info', 'Không còn lỗi AST 100% Critical/High nào đang chờ chốt.');
+      notify('info', 'Không còn lỗi AST 100% Critical/High nào đang chờ chấp nhận.');
       return;
     }
     void runBatchDecision(
       targets,
       'accepted',
-      `Đã chốt nhanh ${targets.length} lỗi cứng AST 100%`,
+      `Đã chấp nhận nhanh ${targets.length} lỗi cứng AST 100%`,
       'Sẵn sàng đẩy lên GitHub hoặc xuất Fix Prompt.'
     );
   }, [activeRun, onlyChangedSincePrevRun, changedFilesSincePrevSet, notify, runBatchDecision]);
 
   const handleAcceptTabPending = useCallback(
-    (tab: ReviewFilterTab) => {
-      if (!activeRun || tab === 'all') return;
+    (categories: ReviewCategoryFilter[]) => {
+      if (!activeRun || (categories.length === 0 && selectedSeverities.length === 0)) return;
       const targets = activeRun.findings.filter(
         (f) =>
           !f.shadow &&
           f.decision === 'pending' &&
-          matchesFilterTab(f, tab) &&
-          matchesSeverityFilter(f, onlyHighSeverity) &&
+          matchesFilterTab(f, categories) &&
+          matchesSeverityFilter(f, selectedSeverities) &&
           (!onlyChangedSincePrevRun ||
             changedFilesSincePrevSet.size === 0 ||
             changedFilesSincePrevSet.has(f.filePath)) &&
@@ -4349,13 +4567,13 @@ export const App: React.FC = () => {
       void runBatchDecision(
         targets,
         'accepted',
-        `Đã chốt ${targets.length} lỗi đang chờ trong tab`,
+        `Đã chấp nhận ${targets.length} lỗi đang chờ theo bộ lọc`,
         'Bấm Hoàn tác nếu cần khôi phục lại trạng thái trước đó.'
       );
     },
     [
       activeRun,
-      onlyHighSeverity,
+      selectedSeverities,
       onlyChangedSincePrevRun,
       changedFilesSincePrevSet,
       bulkVisibleUnitIds,
@@ -4364,14 +4582,14 @@ export const App: React.FC = () => {
   );
 
   const handleDismissTabPending = useCallback(
-    (tab: ReviewFilterTab) => {
-      if (!activeRun || tab === 'all') return;
+    (categories: ReviewCategoryFilter[]) => {
+      if (!activeRun || (categories.length === 0 && selectedSeverities.length === 0)) return;
       const targets = activeRun.findings.filter(
         (f) =>
           !f.shadow &&
           f.decision === 'pending' &&
-          matchesFilterTab(f, tab) &&
-          matchesSeverityFilter(f, onlyHighSeverity) &&
+          matchesFilterTab(f, categories) &&
+          matchesSeverityFilter(f, selectedSeverities) &&
           (!onlyChangedSincePrevRun ||
             changedFilesSincePrevSet.size === 0 ||
             changedFilesSincePrevSet.has(f.filePath)) &&
@@ -4381,13 +4599,13 @@ export const App: React.FC = () => {
       void runBatchDecision(
         targets,
         'dismissed',
-        `Đã bỏ qua ${targets.length} lỗi đang chờ trong tab`,
+        `Đã bỏ qua ${targets.length} lỗi đang chờ theo bộ lọc`,
         'Bấm Hoàn tác nếu cần khôi phục lại trạng thái trước đó.'
       );
     },
     [
       activeRun,
-      onlyHighSeverity,
+      selectedSeverities,
       onlyChangedSincePrevRun,
       changedFilesSincePrevSet,
       bulkVisibleUnitIds,
@@ -4403,18 +4621,18 @@ export const App: React.FC = () => {
           !f.shadow &&
           f.filePath === filePath &&
           f.decision === 'pending' &&
-          matchesFilterTab(f, activeTab) &&
-          matchesSeverityFilter(f, onlyHighSeverity)
+          matchesFilterTab(f, selectedCategories) &&
+          matchesSeverityFilter(f, selectedSeverities)
       );
       if (targets.length === 0) return;
       void runBatchDecision(
         targets,
         'accepted',
-        `Đã chốt ${targets.length} lỗi trong file`,
+        `Đã chấp nhận ${targets.length} lỗi trong file`,
         filePath
       );
     },
-    [activeRun, activeTab, onlyHighSeverity, runBatchDecision]
+    [activeRun, selectedCategories, selectedSeverities, runBatchDecision]
   );
 
   const handleDismissFilePending = useCallback(
@@ -4425,8 +4643,8 @@ export const App: React.FC = () => {
           !f.shadow &&
           f.filePath === filePath &&
           f.decision === 'pending' &&
-          matchesFilterTab(f, activeTab) &&
-          matchesSeverityFilter(f, onlyHighSeverity)
+          matchesFilterTab(f, selectedCategories) &&
+          matchesSeverityFilter(f, selectedSeverities)
       );
       if (targets.length === 0) return;
       void runBatchDecision(
@@ -4436,7 +4654,7 @@ export const App: React.FC = () => {
         filePath
       );
     },
-    [activeRun, activeTab, onlyHighSeverity, runBatchDecision]
+    [activeRun, selectedCategories, selectedSeverities, runBatchDecision]
   );
 
   const handleBatchUpdateRule = useCallback(
@@ -4446,7 +4664,7 @@ export const App: React.FC = () => {
         (f) => !f.shadow && f.ruleId === ruleId && f.decision === 'pending'
       );
       if (targets.length === 0) return;
-      const verb = decision === 'accepted' ? 'Đã chốt' : 'Đã bỏ qua';
+      const verb = decision === 'accepted' ? 'Đã chấp nhận' : 'Đã bỏ qua';
       void runBatchDecision(
         targets,
         decision,
@@ -4471,11 +4689,11 @@ export const App: React.FC = () => {
       if (findingId) {
         const targetFinding = activeRun.findings.find((f) => f.id === findingId);
         if (targetFinding) {
-          if (!matchesFilterTab(targetFinding, activeTab)) {
-            setActiveTab('all');
+          if (!matchesFilterTab(targetFinding, selectedCategories)) {
+            setSelectedCategories([]);
           }
-          if (!matchesSeverityFilter(targetFinding, onlyHighSeverity)) {
-            setOnlyHighSeverity(false);
+          if (!matchesSeverityFilter(targetFinding, selectedSeverities)) {
+            setSelectedSeverities([]);
           }
         }
       }
@@ -4499,8 +4717,8 @@ export const App: React.FC = () => {
     },
     [
       activeRun,
-      activeTab,
-      onlyHighSeverity,
+      selectedCategories,
+      selectedSeverities,
       onlyChangedSincePrevRun,
       changedFilesSincePrevSet,
       handleNavigateToUnit
@@ -4617,17 +4835,47 @@ export const App: React.FC = () => {
     }
   }, [zenMode, showSidebar, showInspector, overlayPane]);
 
-  const handleToggleOnlyWithFindings = useCallback(() => {
-    setOnlyWithFindings((v) => !v);
+  const handleChangeSelectedStatuses = useCallback((next: SidebarStatusKey[]) => {
+    const normalized = normalizeSidebarStatuses(next);
+    setShowReviewQueue(false);
+    setSelectedStatuses(normalized);
+    if (normalized.length === 1 && normalized[0] === 'clean') {
+      setSelectedSeverities([]);
+      setSelectedCategories([]);
+    }
   }, []);
 
-  const handleToggleOnlyHighSeverity = useCallback(() => {
-    setOnlyHighSeverity((v) => !v);
+  const handleChangeSelectedSeverities = useCallback((next: FindingSeverity[]) => {
+    setSelectedSeverities(next);
+    if (next.length > 0) {
+      setSelectedStatuses((cur) =>
+        cur.length === 1 && cur[0] === 'clean' ? WITH_FINDINGS_STATUS_PRESET : cur
+      );
+    }
   }, []);
 
   const handleToggleHideReviewed = useCallback(() => {
+    setShowReviewQueue(false);
     setHideReviewed((v) => !v);
   }, []);
+
+  const handleResetSidebarFilters = useCallback(() => {
+    setShowReviewQueue(false);
+    setSidebarSearch('');
+    setSelectedCategories([]);
+    setSelectedStatuses([]);
+    setSelectedSeverities([]);
+    setHideReviewed(false);
+    setOnlyChangedSincePrevRun(false);
+  }, []);
+
+  const handleToggleReviewQueue = useCallback(() => {
+    handleResetSidebarFilters();
+    if (showReviewQueue) return;
+    setShowReviewQueue(true);
+    if (cockpitTier === 'narrow') setOverlayPane('sidebar');
+    else setShowSidebar(true);
+  }, [showReviewQueue, cockpitTier, handleResetSidebarFilters]);
 
   const handleToggleOnlyChangedSincePrevRun = useCallback(() => {
     setOnlyChangedSincePrevRun((v) => !v);
@@ -4657,6 +4905,255 @@ export const App: React.FC = () => {
     setWorkspacePage('briefing');
   }, []);
 
+  const completionRunId = activeRun?.id;
+  const githubCompletion = activeRun?.pr.source === 'github-pr' && Boolean(activeRun.pr.number);
+  const checkedTarget = completionTarget?.runId === completionRunId ? completionTarget?.target : null;
+  const remoteChanged = checkedTarget?.status === 'stale';
+  const hasNewReviewChanges = remoteChanged || Boolean(
+    repoUpdateNotice && (!githubCompletion || repoUpdateNotice.kind === 'new-commit')
+  );
+  const unreviewedCount = reviewableUnits.length - reviewedCount;
+  const completionReceipt = activeRun?.reviewCompletion;
+  const readyToConclude = activeRun?.status === 'completed' && !needsReview;
+  const approvalBlocker = useMemo(
+    () => activeRun && readyToConclude && acceptedCount === 0 && !completionReceipt
+      ? evaluateMergeReadiness(activeRun).checks.find((check) => check.blocking && !check.passed)
+      : undefined,
+    [activeRun, readyToConclude, acceptedCount, completionReceipt]
+  );
+  const canCompleteLocally = !githubCompletion || checkedTarget?.status === 'local-only';
+  const completionMode: ReviewCompletionMode = canCompleteLocally
+    ? 'local'
+    : acceptedCount > 0 ? 'request-changes' : 'approve';
+  const blockedApproval = completionMode === 'approve' && approvalBlocker;
+  const completionBusy = completingRunId === completionRunId && Boolean(completionRunId);
+  const completionOpen = Boolean(
+    activeRun && completionDialog === completionRunId && !completionReceipt && !hasNewReviewChanges
+  );
+  const completionActionLabel = completionMode === 'approve' ? 'Duyệt trên GitHub'
+    : completionMode === 'request-changes' ? 'Gửi lên GitHub' : 'Lưu kết quả';
+
+  const handleMarkAllViewed = () => {
+    if (!activeRun || completionInFlight.current) return;
+    const ids = new Set(reviewableUnits.filter((unit) => !reviewedUnitIds.has(unit.id)).map((unit) => unit.id));
+    if (ids.size === 0) return;
+    const runId = activeRun.id;
+    const session = runSessionSeqRef.current;
+    bulkViewedUndoRef.current = ids;
+    setReviewedUnitIds((current) => new Set([...current, ...ids]));
+    notify('success', `Đã đánh dấu xem tất cả (${ids.size} nhóm)`, undefined, {
+      replaceKey: 'bulk-mark-viewed',
+      action: {
+        label: 'Hoàn tác',
+        onClick: () => {
+          if (completionInFlight.current || activeRunIdRef.current !== runId || runSessionSeqRef.current !== session ||
+              bulkViewedUndoRef.current !== ids) return;
+          bulkViewedUndoRef.current = null;
+          setReviewedUnitIds((current) => new Set([...current].filter((id) => !ids.has(id))));
+        }
+      }
+    });
+  };
+
+  const refreshCompletionTarget = useCallback(async (runId: string) => {
+    const request = Symbol();
+    completionTargetRequest.current = request;
+    let target: ReviewCompletionTarget;
+    try {
+      target = await apiClient.getReviewCompletionTarget(runId);
+    } catch {
+      target = { status: 'unavailable', message: 'Chưa kiểm tra được trạng thái GitHub. Hãy thử lại.' };
+    }
+    if (completionTargetRequest.current === request && activeRunIdRef.current === runId) {
+      setCompletionTarget({ runId, target });
+      if (target.status === 'stale') setCompletionDialog(null);
+    }
+  }, []);
+
+  const monitoredHead = activeRun?.headCommitSha;
+  const monitorGithub = githubCompletion && activeRun?.status === 'completed' && engineConnected;
+  useEffect(() => {
+    if (!completionRunId || !monitorGithub) return;
+    const refresh = () => {
+      if (document.visibilityState === 'visible') void refreshCompletionTarget(completionRunId);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      completionTargetRequest.current = null;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [completionRunId, monitoredHead, monitorGithub, refreshCompletionTarget]);
+
+  const handleCompleteReview = async () => {
+    if (!activeRun || !readyToConclude || hasNewReviewChanges || completionInFlight.current ||
+        (completionMode !== 'local' && checkedTarget?.status !== 'ready') ||
+        (completionMode === 'approve' && approvalBlocker)) return;
+    const runId = activeRun.id;
+    completionInFlight.current = true;
+    setCompletingRunId(runId);
+    setCompletionError(null);
+    try {
+      const result = await apiClient.completeReview(runId, {
+        mode: completionMode,
+        reviewedUnitIds: Array.from(reviewedUnitIds),
+        acceptedFindingIds: nonShadowFindings
+          .filter((finding) => finding.decision === 'accepted')
+          .map((finding) => finding.id)
+      });
+      if ('completion' in result) {
+        if (activeRunIdRef.current === runId) bulkViewedUndoRef.current = null;
+        setActiveRun((run) => run?.id === runId ? { ...run, reviewCompletion: result.completion } : run);
+        setCompletionDialog((openRunId) => openRunId === runId ? null : openRunId);
+        const title = result.completion.mode === 'approve'
+          ? `Đã duyệt PR #${activeRun.pr.number}`
+          : result.completion.mode === 'request-changes'
+            ? 'Đã gửi yêu cầu sửa trên GitHub'
+            : 'Đã lưu kết quả review';
+        notify('success', title);
+        void refreshRuns();
+      } else if (activeRunIdRef.current === runId) {
+        if (result.target) {
+          completionTargetRequest.current = null;
+          setCompletionTarget({ runId, target: result.target });
+          if (result.target.status === 'stale') {
+            setCompletionDialog(null);
+            notify('info', 'PR có thay đổi mới', result.error);
+          }
+        }
+        setCompletionError(result.error);
+      }
+    } catch (err) {
+      if (activeRunIdRef.current === runId) {
+        const missingRoute = err instanceof ApiError && err.status === 404 && err.message.startsWith('Route not found:');
+        setCompletionError(missingRoute
+          ? 'Engine chưa hỗ trợ lưu kết quả review. Hãy khởi động lại PrismReview rồi thử lại.'
+          : err instanceof Error ? err.message : 'Không thể hoàn thành review. Hãy thử lại.');
+      }
+    } finally {
+      completionInFlight.current = false;
+      setCompletingRunId(null);
+    }
+  };
+
+  const handleReviewNextPr = async () => {
+    if (!activeRun || openingNextPr) return;
+    const run = activeRun;
+    const session = runSessionSeqRef.current;
+    setOpeningNextPr(true);
+    try {
+      const inbox = await apiClient.getInbox([run.repoPath, ...recentRepos]);
+      if (session !== runSessionSeqRef.current) return;
+      const normalizePrUrl = (url?: string) => url?.replace(/\/+$/, '').toLowerCase();
+      const next = inbox.items.find((item) => {
+        if (item.role !== 'review-requested' || item.isDraft) return false;
+        const url = normalizePrUrl(item.url);
+        return url !== normalizePrUrl(run.pr.url) && !recentRuns.some((recent) =>
+          normalizePrUrl(recent.pr.url) === url && recent.reviewCompletion &&
+          Date.parse(item.updatedAt) <= Date.parse(recent.reviewCompletion.completedAt)
+        );
+      });
+      if (next) {
+        await handleStartInboxPrReview(next);
+        return;
+      }
+    } catch {
+      if (session !== runSessionSeqRef.current) return;
+    } finally {
+      setOpeningNextPr(false);
+    }
+    if (session === runSessionSeqRef.current) {
+      handleGoHome();
+      setLaunchpadInbox(true);
+    }
+  };
+
+  let reviewToolbarAction: ReviewToolbarAction | undefined;
+  if (activeRun && hasNewReviewChanges) {
+    reviewToolbarAction = {
+      kind: 'refresh',
+      label: 'Xem thay đổi mới',
+      onClick: () => void handleRescanRun()
+    };
+  } else if (activeRun && completionReceipt) {
+    if (completionReceipt.mode !== 'local') {
+      reviewToolbarAction = {
+        kind: 'next', label: 'Review PR tiếp theo', busy: openingNextPr,
+        onClick: () => void handleReviewNextPr()
+      };
+    } else if (!githubCompletion && acceptedCount > 0) {
+      reviewToolbarAction = {
+        kind: 'refresh', label: 'Quét lại', onClick: () => void handleRescanRun()
+      };
+    } else {
+      reviewToolbarAction = {
+        kind: 'next',
+        label: githubCompletion ? 'Về danh sách PR' : 'Về Launchpad',
+        onClick: () => {
+          handleGoHome();
+          if (githubCompletion) setLaunchpadInbox(true);
+        }
+      };
+    }
+  } else if (activeRun && !readyToConclude) {
+    reviewToolbarAction = {
+      kind: 'continue',
+      label: 'Tiếp tục review',
+      disabled: !needsReview,
+      onClick: () => {
+        if (pendingReviewFinding) {
+          handleJumpToFile(pendingReviewFinding.filePath, pendingReviewFinding.id, pendingReviewFinding.line);
+        } else if (reviewQueueUnits[0]) {
+          handleNavigateToUnit(reviewQueueUnits[0].id);
+        }
+      }
+    };
+  } else if (activeRun) {
+    const blocked = blockedApproval && checkedTarget?.status === 'ready';
+    reviewToolbarAction = {
+      kind: blocked ? 'continue' : completionMode === 'request-changes' ? 'send' : 'complete',
+      label: blocked ? 'Xem chốt chặn' : completionMode === 'request-changes' ? 'Gửi yêu cầu sửa' : 'Hoàn thành review',
+      onClick: () => {
+        if (blocked) {
+          handleOpenBriefingOverview();
+          return;
+        }
+        setCompletionError(null);
+        setCompletionDialog(activeRun.id);
+        if (githubCompletion) void refreshCompletionTarget(activeRun.id);
+      }
+    };
+  }
+
+  const completedReviewLabel = completionReceipt?.mode === 'approve'
+    ? `Đã duyệt PR #${activeRun?.pr.number}`
+    : completionReceipt?.mode === 'request-changes'
+      ? 'Đã gửi yêu cầu sửa'
+      : 'Đã lưu kết quả review';
+  const savedReviewProgress = completionReceipt?.reviewProgress;
+  const completedReviewDetail = savedReviewProgress
+    ? `Đã xem ${savedReviewProgress.reviewedUnitIds.length}/${savedReviewProgress.totalUnitCount} nhóm khi chốt review.`
+    : completionReceipt?.mode === 'local' ? 'Kết quả đã lưu trong PrismReview.' : 'Kết quả đã gửi lên GitHub.';
+  const completionNotice = activeRun && reviewToolbarAction && (
+    hasNewReviewChanges || completionReceipt || readyToConclude
+  ) ? {
+    title: hasNewReviewChanges
+      ? 'Có thay đổi mới cần xem'
+      : completionReceipt ? completedReviewLabel : blockedApproval ? 'Cần xử lý chốt chặn' : 'Sẵn sàng chốt review',
+    detail: hasNewReviewChanges
+      ? checkedTarget?.message ?? 'Quét lại để review bản thay đổi hiện tại.'
+      : completionReceipt
+        ? completedReviewDetail
+        : (blockedApproval ? blockedApproval.detail : undefined) ??
+          (acceptedCount > 0 ? `${acceptedCount} góp ý cần sửa` : 'Không có góp ý cần sửa'),
+    action: reviewToolbarAction,
+    onOpenReview: !hasNewReviewChanges && completionReceipt?.reviewUrl
+      ? () => void openExternalUrl(completionReceipt.reviewUrl!)
+      : undefined
+  } : undefined;
+
   const handleOpenArchitectureGraph = useCallback(() => {
     setBriefingInitialTab('graph');
     setWorkspacePage('briefing');
@@ -4665,6 +5162,7 @@ export const App: React.FC = () => {
   const handleOpenVerificationStudio = useCallback((tab: VerificationStudioTab = 'e2e') => {
     setVerificationMounted(true);
     setVerificationInitialTab(tab);
+    setVerificationTabRequestSeq((seq) => seq + 1);
     setWorkspacePage('verification');
   }, []);
 
@@ -4728,6 +5226,13 @@ export const App: React.FC = () => {
       await handleUpdateFinding(findingId, { decision });
     },
     [handleUpdateFinding]
+  );
+
+  const handleJumpToFindingFromCard = useCallback(
+    (finding: Finding) => {
+      handleJumpToFile(finding.filePath, finding.id, finding.line);
+    },
+    [handleJumpToFile]
   );
 
   const handleCrossExamJumpToFinding = useCallback(
@@ -5102,22 +5607,11 @@ export const App: React.FC = () => {
     [notify]
   );
 
-  const handleEnsureWalkthrough = useCallback(() => {
-    const currentRun = activeRunRef.current;
-    if (!currentRun) return;
-    setWalkthroughError(null);
-    if (!walkthroughBundle || walkthroughBundle.runId !== currentRun.id) {
-      void fetchPrWalkthrough(currentRun.id);
-    }
-  }, [walkthroughBundle, fetchPrWalkthrough]);
-
   const handleOpenWalkthrough = useCallback(() => {
     const currentRun = activeRunRef.current;
     if (!currentRun) return;
-    setWalkthroughOpen(false);
-    setBriefingInitialTab('walkthrough');
-    setWorkspacePage('briefing');
     setWalkthroughError(null);
+    setWalkthroughOpen(true);
     if (!walkthroughBundle || walkthroughBundle.runId !== currentRun.id) {
       void fetchPrWalkthrough(currentRun.id);
     }
@@ -5129,10 +5623,52 @@ export const App: React.FC = () => {
     void fetchPrWalkthrough(currentRun.id, true);
   }, [fetchPrWalkthrough]);
 
-  const handleOpenGuideHub = useCallback((tab: GuideHubTab = 'quickstart') => {
-    setGuideHubTab(tab);
-    setShortcutsHelpOpen(true);
+  const handleOpenGuideHub = useCallback(
+    (tab: GuideHubTab = 'quickstart', searchQuery = '') => {
+      setUiXRayActive(false);
+      setGuideHubTab(tab);
+      setGuideHubQuery(searchQuery);
+      setShortcutsHelpOpen(true);
+    },
+    []
+  );
+
+  const handleToggleUiXRay = useCallback(() => {
+    setUiXRayActive((prev) => {
+      const next = !prev;
+      if (next) {
+        setShortcutsHelpOpen(false);
+        setCommandState((c) => (c.open ? { ...c, open: false } : c));
+      }
+      return next;
+    });
   }, []);
+
+  const handleToggleDetailedHints = useCallback(() => {
+    setDetailedHintsEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('prism-detailed-hints', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('prism-xray-active', uiXRayActive);
+    return () => {
+      document.documentElement.classList.remove('prism-xray-active');
+    };
+  }, [uiXRayActive]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('prism-detailed-hints', detailedHintsEnabled);
+    return () => {
+      document.documentElement.classList.remove('prism-detailed-hints');
+    };
+  }, [detailedHintsEnabled]);
 
   const handleDismissOnboarding = useCallback(() => {
     setOnboardingDismissed(true);
@@ -5215,16 +5751,22 @@ export const App: React.FC = () => {
     if (!activeRun) {
       return { externalBlastCount: 0, circularCount: 0, graphAlertCount: 0 };
     }
-    // Always compute TRUE deduplicated external caller count across ALL units (never capped at 14!)
+    // Deduplicated external callers across ALL units (informational) vs compiler-broken callers (real alerts)
     const extFiles = new Set<string>();
+    const brokenExtFiles = new Set<string>();
     for (const u of activeRun.units) {
       for (const c of u.blastRadius) {
         if (!c.inPr && c.filePath) {
-          extFiles.add(normalizeFilePath(c.filePath));
+          const norm = normalizeFilePath(c.filePath);
+          extFiles.add(norm);
+          if (c.compilerBroken) {
+            brokenExtFiles.add(norm);
+          }
         }
       }
     }
     const extCount = extFiles.size;
+    const brokenExtCount = brokenExtFiles.size;
 
     const allCircularFindings = activeRun.findings.filter(
       (f) => f.ruleId === 'hygiene-circular-dependency' && !f.shadow
@@ -5241,7 +5783,7 @@ export const App: React.FC = () => {
     return {
       externalBlastCount: extCount,
       circularCount: circCount,
-      graphAlertCount: extCount + circCount
+      graphAlertCount: brokenExtCount + circCount
     };
   }, [activeRun]);
 
@@ -5625,8 +6167,8 @@ export const App: React.FC = () => {
               pickSmartFileForUnit(
                 unitMatchingId,
                 nextRun.findings,
-                activeTabRef.current,
-                onlyHighSeverityRef.current
+                selectedCategoriesRef.current,
+                selectedSeveritiesRef.current
               )
             );
           } else {
@@ -5639,8 +6181,8 @@ export const App: React.FC = () => {
               pickSmartFileForUnit(
                 firstUnit,
                 nextRun.findings,
-                activeTabRef.current,
-                onlyHighSeverityRef.current
+                selectedCategoriesRef.current,
+                selectedSeveritiesRef.current
               )
             );
           }
@@ -6015,10 +6557,18 @@ export const App: React.FC = () => {
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === '?' || e.key === '/')) {
+        if (tourBlocking || showScanOverlay) return;
+        e.preventDefault();
+        handleToggleUiXRay();
+        return;
+      }
+
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
         let handled = true;
-        if (tourBlocking) handleCloseTour(false);
+        if (uiXRayActive) setUiXRayActive(false);
+        else if (tourBlocking) handleCloseTour(false);
         else if (pendingTaskConfirm) setPendingTaskConfirm(null);
         else if (workspaceSandboxId) setWorkspaceSandboxId(null);
         else if (updateModalOpen) {
@@ -6225,6 +6775,8 @@ export const App: React.FC = () => {
     handleChangeTab,
     pendingTaskConfirm,
     workspaceSandboxId,
+    uiXRayActive,
+    handleToggleUiXRay,
     handleCloseTour,
     handleOpenArchitectureGraph,
     handleOpenCurrentInEditor,
@@ -6335,17 +6887,15 @@ export const App: React.FC = () => {
         onChangeProvider={handleChangeProvider}
         envStatus={envStatus}
         activeRun={showScanOverlay ? null : activeRun}
-        acceptedCount={acceptedCount}
+        reviewAction={reviewToolbarAction}
+        markAllViewedCount={!completionBusy ? unreviewedCount : 0}
+        onMarkAllViewed={handleMarkAllViewed}
         backgroundScanning={backgroundScanning}
         backgroundProgressPercent={scanProgress?.percent}
         onShowScanProgress={() => setDismissedRunningOverlay(false)}
         rescanning={rescanning}
         onRescanRun={() => setPendingTaskConfirm('rescan')}
         onResumeRun={activeRun ? () => setPendingTaskConfirm('resume-ai') : undefined}
-        showSidebar={effectiveSidebarOpen}
-        onToggleSidebar={handleToggleSidebar}
-        showInspector={effectiveInspectorOpen}
-        onToggleInspector={handleToggleInspector}
         onGoHome={handleGoHome}
         onOpenRuleStudio={() => {
           setRuleStudioDraft({});
@@ -6355,8 +6905,14 @@ export const App: React.FC = () => {
           if (!showScanOverlay) setCommandState({ open: true, mode: 'all' });
         }}
         onOpenShortcutsHelp={() => handleOpenGuideHub('quickstart')}
+        onOpenUiDictionary={() => handleOpenGuideHub('dictionary')}
+        uiXRayActive={uiXRayActive}
+        onToggleUiXRay={handleToggleUiXRay}
+        detailedHintsEnabled={detailedHintsEnabled}
+        onToggleDetailedHints={handleToggleDetailedHints}
         onStartTour={() => handleStartTour(0)}
-        onOpenExportModal={() => setExportModal({ open: true, tab: 'github' })}
+        onOpenExportModal={() => handleOpenExport('github')}
+        onOpenFixPrompt={() => handleOpenExport('prompt')}
         activeWorkspacePage={workspacePage}
         onSelectWorkspacePage={handleSelectWorkspacePage}
         onOpenArchitectureGraph={handleOpenArchitectureGraph}
@@ -6382,6 +6938,7 @@ export const App: React.FC = () => {
         onSelectEditor={handleSelectEditor}
         aiBudgetStatus={aiBudgetStatus}
         onOpenAiBudget={handleOpenAiBudget}
+        onOpenAiModels={handleOpenAiModels}
         onOpenCrossExam={handleOpenCrossExam}
         crossExamConsensusCount={effectiveCrossExamReport?.summary.consensus ?? 0}
         crossExamMode={
@@ -6473,6 +7030,7 @@ export const App: React.FC = () => {
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
         <WelcomeSetup
+          initialRightTab={launchpadInbox ? 'inbox' : 'recent'}
           envStatus={envStatus}
           engineOffline={engineOffline}
           onRetryHealth={() => void bootEngine()}
@@ -6517,6 +7075,7 @@ export const App: React.FC = () => {
             }
           }}
           onOpenRun={(id) => void attachToRun(id)}
+          openingRunId={openingRunId}
           onResumeRun={(run) => void handleResumeRun(run)}
           onDeleteRun={(id) => void handleDeleteRun(id)}
           onNotify={notify}
@@ -6553,16 +7112,16 @@ export const App: React.FC = () => {
             {/* Single-Row Executive Triage Summary Bar */}
             <ReviewSummaryBar
             run={activeRun}
-            activeTab={activeTab}
-            onChangeTab={handleChangeTab}
-            totalTabCounts={totalTabCounts}
-            pendingTabCounts={pendingTabCounts}
+            selectedCategories={selectedCategories}
+            selectedSeverities={selectedSeverities}
             activeTabBulkCount={activeTabBulkPendingCount}
             pendingAstCritHighCount={pendingAstCritHighCount}
             reviewedCount={reviewedCount}
             totalReviewableUnits={reviewableUnits.length}
-            resolvedFindingsCount={resolvedFindingsCount}
-            totalFindingsCount={nonShadowFindings.length}
+            reviewQueueCount={reviewQueueUnits.length}
+            hasPendingFindings={Boolean(pendingReviewFinding)}
+            reviewQueueActive={showReviewQueue}
+            onToggleReviewQueue={handleToggleReviewQueue}
             onOpenBriefing={handleOpenBriefingOverview}
             onAcceptAllAstHigh={handleAcceptAllAstHigh}
             onAcceptTabPending={handleAcceptTabPending}
@@ -6606,17 +7165,18 @@ export const App: React.FC = () => {
                   orderedUnits={visibleOrderedUnits}
                   clusters={activeRun.clusters}
                   findings={activeRun.findings}
-                  activeTab={activeTab}
+                  selectedCategories={selectedCategories}
+                  onChangeSelectedCategories={handleChangeSelectedCategories}
                   selectedUnitId={selectedUnitId}
                   selectedFilePath={effectiveFilePath}
                   groupMode={groupMode}
                   onChangeGroupMode={setGroupMode}
                   search={sidebarSearch}
                   onChangeSearch={setSidebarSearch}
-                  onlyWithFindings={onlyWithFindings}
-                  onToggleOnlyWithFindings={handleToggleOnlyWithFindings}
-                  onlyHighSeverity={onlyHighSeverity}
-                  onToggleOnlyHighSeverity={handleToggleOnlyHighSeverity}
+                  selectedStatuses={selectedStatuses}
+                  onChangeSelectedStatuses={handleChangeSelectedStatuses}
+                  selectedSeverities={selectedSeverities}
+                  onChangeSelectedSeverities={handleChangeSelectedSeverities}
                   hideReviewed={hideReviewed}
                   onToggleHideReviewed={handleToggleHideReviewed}
                   changedFilesCount={changedFilesSincePrevSet.size}
@@ -6624,15 +7184,11 @@ export const App: React.FC = () => {
                   onlyChangedSincePrevRun={onlyChangedSincePrevRun}
                   onToggleOnlyChangedSincePrevRun={handleToggleOnlyChangedSincePrevRun}
                   reviewedUnitIds={reviewedUnitIds}
+                  unreviewedCount={!completionBusy ? unreviewedCount : 0}
+                  onMarkAllViewed={handleMarkAllViewed}
+                  reviewQueueCount={showReviewQueue ? reviewQueueUnits.length : undefined}
                   onSelectUnit={handleSelectUnit}
-                  onResetFilters={() => {
-                    setActiveTab('all');
-                    setSidebarSearch('');
-                    setOnlyWithFindings(false);
-                    setOnlyHighSeverity(false);
-                    setHideReviewed(false);
-                    setOnlyChangedSincePrevRun(false);
-                  }}
+                  onResetFilters={handleResetSidebarFilters}
                 />
                 <div
                   role="separator"
@@ -6654,12 +7210,15 @@ export const App: React.FC = () => {
               onSelectFilePath={setSelectedFilePath}
               findings={activeRun.findings}
               githubComments={activeRun.githubComments}
-              activeTab={activeTab}
-              onlyHighSeverity={onlyHighSeverity}
+              activeTab={selectedCategories}
+              selectedSeverities={selectedSeverities}
               focusedFindingId={focusedFindingId}
               onFocusFinding={setFocusedFindingId}
+              onJumpToFinding={handleJumpToFindingFromCard}
               onStepFinding={handleStepFinding}
               onStepUnit={handleStepUnit}
+              currentUnitPosition={selectedUnitIndex >= 0 ? selectedUnitIndex + 1 : undefined}
+              totalUnitsCount={visibleOrderedUnits.length}
               canStepPrevUnit={
                 visibleOrderedUnits.length > 0 &&
                 (selectedUnitIndex === -1 || selectedUnitIndex > 0)
@@ -6669,6 +7228,7 @@ export const App: React.FC = () => {
                 (selectedUnitIndex === -1 || selectedUnitIndex < visibleOrderedUnits.length - 1)
               }
               isUnitReviewed={Boolean(selectedUnit && reviewedUnitIds.has(selectedUnit.id))}
+              reviewQueueActive={showReviewQueue}
               onToggleUnitReviewed={handleToggleUnitReviewed}
               onMarkReviewedAndNext={handleMarkReviewedAndNext}
               provider={provider}
@@ -6679,6 +7239,7 @@ export const App: React.FC = () => {
               onReviewUnitWithAi={handleReviewUnitWithAi}
               diffViewMode={diffViewMode}
               onChangeDiffViewMode={setDiffViewMode}
+              allUnits={activeRun.units}
               focusMode={focusMode}
               onToggleFocusMode={handleToggleFocusMode}
               cardsCollapsed={cardsCollapsed}
@@ -6705,13 +7266,7 @@ export const App: React.FC = () => {
               onOpenAiBudget={handleOpenAiBudget}
               onOpenCrossExam={handleOpenCrossExam}
               onOpenPrHealer={handleOpenPrHealer}
-              onOpenExport={(tab) => handleOpenExport(tab ?? 'github')}
-              totalRunFindingsCount={nonShadowFindings.length}
-              allUnitsReviewed={
-                reviewableUnits.length > 0 && reviewedCount >= reviewableUnits.length
-              }
-              acceptedFindingsCount={acceptedCount}
-              healthScore={activeRun.summary.healthScore}
+              completionNotice={completionNotice}
             />
 
             {/* Right Pane: Drag-Resizable Collapsible Contextual Inspector (Inline on wide tier) */}
@@ -6773,17 +7328,18 @@ export const App: React.FC = () => {
                   orderedUnits={visibleOrderedUnits}
                   clusters={activeRun.clusters}
                   findings={activeRun.findings}
-                  activeTab={activeTab}
+                  selectedCategories={selectedCategories}
+                  onChangeSelectedCategories={handleChangeSelectedCategories}
                   selectedUnitId={selectedUnitId}
                   selectedFilePath={effectiveFilePath}
                   groupMode={groupMode}
                   onChangeGroupMode={setGroupMode}
                   search={sidebarSearch}
                   onChangeSearch={setSidebarSearch}
-                  onlyWithFindings={onlyWithFindings}
-                  onToggleOnlyWithFindings={handleToggleOnlyWithFindings}
-                  onlyHighSeverity={onlyHighSeverity}
-                  onToggleOnlyHighSeverity={handleToggleOnlyHighSeverity}
+                  selectedStatuses={selectedStatuses}
+                  onChangeSelectedStatuses={handleChangeSelectedStatuses}
+                  selectedSeverities={selectedSeverities}
+                  onChangeSelectedSeverities={handleChangeSelectedSeverities}
                   hideReviewed={hideReviewed}
                   onToggleHideReviewed={handleToggleHideReviewed}
                   changedFilesCount={changedFilesSincePrevSet.size}
@@ -6791,15 +7347,11 @@ export const App: React.FC = () => {
                   onlyChangedSincePrevRun={onlyChangedSincePrevRun}
                   onToggleOnlyChangedSincePrevRun={handleToggleOnlyChangedSincePrevRun}
                   reviewedUnitIds={reviewedUnitIds}
+                  unreviewedCount={!completionBusy ? unreviewedCount : 0}
+                  onMarkAllViewed={handleMarkAllViewed}
+                  reviewQueueCount={showReviewQueue ? reviewQueueUnits.length : undefined}
                   onSelectUnit={handleSelectUnit}
-                  onResetFilters={() => {
-                    setActiveTab('all');
-                    setSidebarSearch('');
-                    setOnlyWithFindings(false);
-                    setOnlyHighSeverity(false);
-                    setHideReviewed(false);
-                    setOnlyChangedSincePrevRun(false);
-                  }}
+                  onResetFilters={handleResetSidebarFilters}
                 />
               </div>
             )}
@@ -6875,12 +7427,6 @@ export const App: React.FC = () => {
                 onPeekExternalFile={handlePeekFile}
                 onOpenInEditor={handleOpenInEditor}
                 editorLabel={editorLabel}
-                walkthroughBundle={walkthroughBundle}
-                walkthroughSlopRadar={walkthroughSlopRadar ?? activeRun.slopRadar ?? null}
-                walkthroughLoading={walkthroughLoading}
-                walkthroughError={walkthroughError}
-                onEnsureWalkthrough={handleEnsureWalkthrough}
-                onRefreshWalkthrough={handleRefreshWalkthrough}
               />
             </Suspense>
           )}
@@ -6902,6 +7448,7 @@ export const App: React.FC = () => {
                 run={activeRun}
                 theme={theme}
                 initialTab={verificationInitialTab}
+                tabRequestSeq={verificationTabRequestSeq}
                 initialLiveUrl={verificationInitialLiveUrl ?? activeWorkspaceLiveUrl}
                 editorLabel={editorLabel}
                 onClose={() => setWorkspacePage('review')}
@@ -6983,7 +7530,7 @@ export const App: React.FC = () => {
             onJumpToDiffLine={handleJumpToDiffLine}
             onSelectTab={handleChangeTab}
             onAcceptAllAstHigh={handleAcceptAllAstHigh}
-            activeTab={activeTab}
+            selectedCategories={selectedCategories}
             activeTabPendingCount={activeTabBulkPendingCount}
             onDismissTabPending={handleDismissTabPending}
             onOpenBriefing={handleOpenBriefingOverview}
@@ -6999,6 +7546,9 @@ export const App: React.FC = () => {
             onOpenCurrentInEditor={handleOpenCurrentInEditor}
             editorLabel={editorLabel}
             onOpenShortcutsHelp={() => handleOpenGuideHub('quickstart')}
+            onOpenUiDictionary={() => handleOpenGuideHub('dictionary')}
+            uiXRayActive={uiXRayActive}
+            onToggleUiXRay={handleToggleUiXRay}
             onStartTour={() => handleStartTour(0)}
             onOpenRuleStudio={() => {
               setRuleStudioDraft({});
@@ -7021,7 +7571,11 @@ export const App: React.FC = () => {
           <ShortcutsHelpModal
             open={shortcutsHelpOpen}
             initialTab={guideHubTab}
+            initialDictionaryQuery={guideHubQuery}
             hasActiveRun={Boolean(activeRun)}
+            detailedHintsEnabled={detailedHintsEnabled}
+            onToggleDetailedHints={handleToggleDetailedHints}
+            onStartXRay={() => setUiXRayActive(true)}
             onClose={() => setShortcutsHelpOpen(false)}
             onStartTour={() => handleStartTour(0)}
             onStartDemo={(openAfterDemo) => {
@@ -7066,6 +7620,7 @@ export const App: React.FC = () => {
         {aiBudgetOpen && (
           <AiBudgetModal
             open={aiBudgetOpen}
+            initialTab={aiBudgetInitialTab}
             initialStatus={aiBudgetStatus}
             onClose={() => setAiBudgetOpen(false)}
             onStatusChange={setAiBudgetStatus}
@@ -7079,6 +7634,7 @@ export const App: React.FC = () => {
             run={activeRun}
             theme={theme}
             initialTab={verificationInitialTab}
+            tabRequestSeq={verificationTabRequestSeq}
             initialLiveUrl={verificationInitialLiveUrl ?? activeWorkspaceLiveUrl}
             editorLabel={editorLabel}
             onClose={() => setWorkspacePage('review')}
@@ -7232,6 +7788,56 @@ export const App: React.FC = () => {
           />
         )}
       </Suspense>
+
+      <ActionConfirmModal
+        open={completionOpen}
+        tone={completionMode === 'request-changes' ? 'amber' : 'emerald'}
+        icon={<CheckCircle2 className="h-5 w-5" />}
+        title={`${completionMode === 'request-changes' ? 'Gửi yêu cầu sửa' : 'Hoàn thành review'}${activeRun?.pr.number ? ` PR #${activeRun.pr.number}` : ''}`}
+        subtitle={activeRun?.pr.title}
+        summary={acceptedCount ? `${acceptedCount} góp ý cần sửa` : 'Không có góp ý cần sửa'}
+        bullets={[]}
+        banner={
+          <>
+            {completionOpen && completionMode === 'request-changes' && (
+              <ul aria-label="Góp ý sẽ gửi" className="max-h-52 space-y-2 overflow-auto rounded-xl bg-[var(--bg-surface)] p-3 text-xs">
+                {nonShadowFindings.filter((finding) => finding.decision === 'accepted').map((finding) => (
+                  <li key={finding.id} className="break-words">
+                    <p className="mb-0.5 font-medium text-[var(--text-muted)]">{finding.filePath}:{finding.line}</p>
+                    <p>{finding.editedMessage || finding.message}</p>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {completionError && <p role="alert" className="text-xs text-rose-600 dark:text-rose-300">{completionError}</p>}
+            {checkedTarget?.status === 'unavailable' && activeRun && (
+              <button
+                type="button"
+                onClick={() => void refreshCompletionTarget(activeRun.id)}
+                className="self-start text-xs font-medium text-[var(--text-primary)] underline"
+              >
+                Kiểm tra lại GitHub
+              </button>
+            )}
+          </>
+        }
+        note={
+          blockedApproval
+            ? blockedApproval.detail
+            : checkedTarget?.message ?? (!githubCompletion
+              ? 'Kết quả được lưu trong PrismReview.'
+              : !checkedTarget ? 'Đang kiểm tra commit và tài khoản trên GitHub…'
+                : completionMode === 'approve'
+                  ? 'Xác nhận sẽ gửi phê duyệt lên GitHub.'
+                  : 'Xác nhận sẽ gửi yêu cầu sửa lên GitHub.')
+        }
+        confirmLabel={completionActionLabel}
+        confirmDisabled={!readyToConclude || (!canCompleteLocally && checkedTarget?.status !== 'ready') ||
+          Boolean(blockedApproval)}
+        busy={completionBusy}
+        onConfirm={() => void handleCompleteReview()}
+        onCancel={() => setCompletionDialog(null)}
+      />
 
       {/* Topbar Task Confirmation Dialog — Clear explanation before executing tasks */}
       {(() => {
@@ -7389,6 +7995,14 @@ export const App: React.FC = () => {
           />
         );
       })()}
+
+      {/* Interactive UI X-Ray Mode + Global Rich Hover Hints */}
+      <UiGuideOverlay
+        xrayActive={uiXRayActive}
+        detailedHintsEnabled={detailedHintsEnabled}
+        onExitXRay={() => setUiXRayActive(false)}
+        onOpenDictionary={(q) => handleOpenGuideHub('dictionary', q ?? '')}
+      />
 
       {/* Bottom-Right macOS HUD Toasts (with Undo Action Support) */}
       <ToastHost toasts={toasts} onDismiss={dismissToast} />

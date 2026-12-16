@@ -96,12 +96,12 @@ const TOUR_STEPS: TourStepDef[] = [
   {
     id: 'cockpit-sidebar',
     badge: 'Cockpit 3 cột · Triplet',
-    title: 'Sidebar gom Triplet & 5 tab lọc ưu tiên',
+    title: 'Sidebar gom Triplet & Bộ lọc hợp nhất',
     description:
-      'PrismReview tự động gom file .ts / .html / .scss / .spec của cùng 1 component thành 1 Nhóm duy nhất, đồng thời thu gọn toàn bộ file nhiễu (lockfile, snapshot, generated).',
+      'PrismReview tự động gom file .ts / .html / .scss / .spec của cùng 1 component thành 1 Nhóm duy nhất, đồng thời gom toàn bộ bộ lọc (Loại lỗi, Mức độ, Trạng thái) vào 1 nút phễu gọn gàng ngay trên Sidebar.',
     highlights: [
       'Dùng phím j / k để nhảy mượt 60 FPS giữa các nhóm theo thứ tự Rủi ro hoặc Trình tự đọc.',
-      'Dùng phím 1 – 5 trên thanh tóm tắt để lọc nhanh Trùng lặp Repo DNA, Lệch chuẩn và Lỗi cứng AST.'
+      'Bấm nút Bộ lọc trên Sidebar (hoặc phím 1–5) để lọc Trùng lặp, Lệch chuẩn, Lỗi cứng, Crit/High.'
     ],
     keys: ['j', 'k', '1–5'],
     requiresActiveRun: true,
@@ -115,11 +115,11 @@ const TOUR_STEPS: TourStepDef[] = [
   {
     id: 'diff-workspace',
     badge: 'Duyệt nhanh · Sửa 1-click',
-    title: 'Đọc Diff thông minh, chốt a/d & Auto-fix tại chỗ',
+    title: 'Đọc Diff thông minh, chấp nhận a/d & Auto-fix tại chỗ',
     description:
-      'Mỗi lỗi hiển thị ngay dưới dòng code liên quan với giải thích rõ ràng. Bạn có thể chốt/bỏ qua tức thì bằng bàn phím, ghi bản vá thẳng vào file local (có Hoàn tác) hoặc gọi Soi AI riêng cho Unit này.',
+      'Mỗi lỗi hiển thị ngay dưới dòng code liên quan với giải thích rõ ràng. Bạn có thể chấp nhận/bỏ qua tức thì bằng bàn phím, ghi bản vá thẳng vào file local (có Hoàn tác) hoặc gọi Soi AI riêng cho Unit này.',
     highlights: [
-      'Phím a chốt lỗi, d bỏ qua (Hoàn tác trong 5s), c ẩn/hiện thẻ lỗi để đọc code thuần.',
+      'Phím a chấp nhận lỗi, d bỏ qua (Hoàn tác trong 5s), c ẩn/hiện thẻ lỗi để đọc code thuần.',
       'Phím Z bật Zen Mode toàn màn hình; phím O mở thẳng dòng code trong Cursor / VS Code.'
     ],
     keys: ['a', 'd', 'Z', 'O'],
@@ -137,7 +137,7 @@ const TOUR_STEPS: TourStepDef[] = [
     badge: 'Archify Pro Studio',
     title: 'Sơ đồ Kiến trúc 6 Swimlane & Blast Radius',
     description:
-      'Chỉ với 1 phím G, nhìn rõ toàn bộ kiến trúc PR theo 6 tầng, phát hiện ngay caller NGOÀI PR bị gãy (như TS2554) hoặc vòng lặp Circular, xem Luồng Sequence và đối chiếu Trước ↔ Sau PR.',
+      'Chỉ với 1 phím G, nhìn rõ toàn bộ kiến trúc PR theo 6 tầng và phát hiện ngay caller NGOÀI PR bị gãy (như TS2554) hoặc vòng lặp Circular.',
     highlights: [
       'Click trực tiếp bất kỳ node nào để spotlight toàn bộ đường phụ thuộc upstream / downstream.',
       'Hỗ trợ xuất ảnh PNG sắc nét và báo cáo HTML tương tác offline gửi cho team.'
@@ -154,10 +154,10 @@ const TOUR_STEPS: TourStepDef[] = [
   },
   {
     id: 'verification',
-    badge: 'TestSprite · Autify · Visual Diff · MCP',
+    badge: 'TestSprite E2E · MCP Server · Labs',
     title: 'Trung tâm Xác minh Runtime bằng Chromium thật',
     description:
-      'Chạy 6 kịch bản E2E song song bằng Chrome sẵn có trên máy (~2 giây), Autify tự tìm & vá selector .spec bị gãy, kéo thanh Visual Diff so sánh từng pixel và copy cấu hình MCP Server (9 tools).',
+      'Chạy kịch bản E2E trực tiếp bằng Chrome có sẵn trên máy và copy cấu hình MCP Server (9 tools) cho IDE; mở rộng Labs (2) khi cần Tự chữa Selector (Autify) hoặc so sánh Visual Diff.',
     highlights: [
       'Badge số đỏ trên nút “Kiểm thử AI” cảnh báo ngay nếu PR làm gãy selector E2E.',
       'Dán config MCP vào Claude Code / Cursor / Codex để AI Agent tự hỏi PrismReview.'
@@ -175,11 +175,11 @@ const TOUR_STEPS: TourStepDef[] = [
   {
     id: 'export-and-rules',
     badge: 'Khép kín vòng lặp AI',
-    title: 'Rule Studio, Live Watch & Xuất Review 1 chạm',
+    title: 'Hoàn thành review, Live Watch & Rule Studio',
     description:
-      'Xuất nhận xét chuẩn xác lên GitHub PR hoặc copy Fix Prompt giao lại cho Claude/Codex. Bật Live Watch để xem lỗi tự động giảm khi AI sửa file, và vào Rule Studio viết luật tiếng Việt / ast-grep cho team.',
+      'Dùng nút chính để tiếp tục review hoặc chốt kết quả. Menu ⋯ có Xuất Review và Copy Fix Prompt. Live Watch theo dõi thay đổi, còn Rule Studio dùng để quản lý quy tắc của team.',
     highlights: [
-      'Rule Studio tự đọc CLAUDE.md / REVIEW.md trong dự án và hỗ trợ Shadow Mode an toàn.',
+      'Rule Studio tự đọc CLAUDE.md / REVIEW.md trong dự án và cho rule mới chạy ở chế độ Chỉ theo dõi an toàn.',
       'Mở lại Cẩm nang & Phím tắt bất cứ lúc nào bằng phím ? hoặc nút ? trên thanh tiêu đề.'
     ],
     keys: ['⌘', 'K', '?'],

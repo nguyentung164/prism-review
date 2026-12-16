@@ -33,8 +33,14 @@ import type {
   Finding,
   ReviewRun
 } from '@prism/shared';
-import { fileBasename, parseInlineMarkdown, SEVERITY_META, SOURCE_META } from '../utils/format';
+import {
+  fileBasename,
+  getFindingSourceMeta,
+  parseInlineMarkdown,
+  SEVERITY_META
+} from '../utils/format';
 import { SPRING_BADGE, SlidingTabIndicator } from './motion/PrismMotion';
+import { AiBadge } from './AiBadge';
 
 function hasApplicableLocalFix(finding: Finding): boolean {
   if (finding.githubSuggestion !== undefined) return true;
@@ -315,7 +321,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
       },
       {
         id: 'accepted',
-        label: 'Đã chốt',
+        label: 'Chấp nhận',
         tooltip: 'Danh sách nhận xét đã chấp nhận để xuất GitHub hoặc Fix Prompt',
         count: acceptedFindings.length,
         icon: <CheckCircle2 className="h-3.5 w-3.5" />
@@ -346,7 +352,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
           </div>
         )}
         {/* Contextual Mini-Tabs (Aligned cleanly with DiffWorkspace header) */}
-        <div className="grid shrink-0 grid-cols-4 gap-1 px-2 py-2">
+        <div
+          data-ui-guide="inspector-tabs"
+          className="grid shrink-0 grid-cols-4 gap-1 px-2 py-2"
+        >
           {tabs.map((tab) => {
             const isActive = activeTab === tab.id;
             return (
@@ -395,7 +404,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
 
         {/* Contextual single-action alert strip when broken build callers or pending Critical findings exist */}
         {contextualAlert && (
-          <div className="mx-2 mb-1 flex items-center justify-between gap-2 rounded-xl bg-rose-500/10 px-2.5 py-1.5">
+          <div
+            data-ui-guide="inspector-smart-cta"
+            className="mx-2 mb-1 flex items-center justify-between gap-2 rounded-xl bg-rose-500/10 px-2.5 py-1.5"
+          >
             <div className="flex min-w-0 items-center gap-1.5 text-[10.5px] font-semibold text-rose-700 dark:text-rose-300">
               <AlertTriangle className="h-3 w-3 shrink-0" />
               <span className="truncate" title={contextualAlert.text}>
@@ -406,9 +418,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
               type="button"
               onClick={contextualAlert.onAction}
               title={contextualAlert.tooltip}
-              className="shrink-0 whitespace-nowrap rounded-md bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-200"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-200"
             >
-              {contextualAlert.actionLabel}
+              <AiBadge size="xs" hideIcon />
+              <span>{contextualAlert.actionLabel}</span>
             </button>
           </div>
         )}
@@ -655,7 +668,7 @@ const RepoDnaPanel: React.FC<{
 
           <div className="mt-2.5 grid grid-cols-2 gap-2">
             <div className="rounded-lg bg-[var(--bg-surface-2)]/70 px-2.5 py-2">
-              <div className="text-[10px] text-[var(--text-muted)]">Tài sản đã lập chỉ mục</div>
+              <div className="text-[10px] text-[var(--text-muted)]">Symbol dùng chung đã lập chỉ mục</div>
               <div className="mt-0.5 font-mono text-base font-bold text-[var(--text-primary)] tabular-nums">
                 {summary.totalAssets}
               </div>
@@ -706,7 +719,7 @@ const RepoDnaPanel: React.FC<{
               <div className="flex flex-col gap-2">
                 {copyPasteFindings.length > 0 && (
                   <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    <span>Trùng tài sản Repo DNA</span>
+                    <span>Trùng code Repo DNA</span>
                     <span className="font-mono tabular-nums">{duplicates.length}</span>
                   </div>
                 )}
@@ -746,7 +759,7 @@ const RepoDnaPanel: React.FC<{
                             dup.existingAsset.filePath,
                             dup.existingAsset.line,
                             dup.existingAsset.name,
-                            'Tài sản sẵn có trong Repo DNA'
+                            'Code có sẵn trong Repo DNA'
                           );
                         }}
                         className="inline-flex min-w-0 items-center gap-1 truncate rounded px-1 py-0.5 font-mono text-emerald-700 transition-colors hover:bg-emerald-500/12 hover:underline dark:text-emerald-300"
@@ -1208,7 +1221,7 @@ const AcceptedQueuePanel: React.FC<{
     {accepted.length === 0 ? (
       <EmptyInspector
         icon={<CheckCircle2 className="h-6 w-6 text-[var(--text-muted)]" />}
-        title="Chưa có comment nào được chốt"
+        title="Chưa có nhận xét nào được chấp nhận"
         sub="Bấm “Chấp nhận” (hoặc phím a) trên các thẻ lỗi trong diff để gom vào danh sách xuất GitHub / Fix Prompt."
       />
     ) : (
@@ -1235,7 +1248,7 @@ const AcceptedQueuePanel: React.FC<{
         <div className="flex flex-col gap-2">
           {accepted.map((f) => {
             const sev = SEVERITY_META[f.severity];
-            const src = SOURCE_META[f.source];
+            const src = getFindingSourceMeta(f);
             const patch = appliedPatches?.[f.id];
             const canApplyFix = hasApplicableLocalFix(f) && Boolean(onApplyLocalFix);
             const isApplying = applyingFindingId === f.id;
@@ -1325,7 +1338,7 @@ const AcceptedQueuePanel: React.FC<{
                     title={
                       f.source === 'human'
                         ? 'Xóa nhận xét thủ công này'
-                        : 'Gỡ khỏi danh sách đã chốt'
+                        : 'Gỡ khỏi danh sách đã chấp nhận'
                     }
                     className="shrink-0 rounded p-1 text-[var(--text-muted)] opacity-60 transition-colors hover:bg-rose-500/15 hover:text-rose-700 group-hover:opacity-100 dark:hover:text-rose-300"
                   >

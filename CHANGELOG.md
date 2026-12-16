@@ -3,6 +3,20 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-12-16
+
+Multi-Account GitHub CLI Auth Resolution, Default AI Model Selection, Streamlined Verification Studio UI, Actionable Review Progress, and Analyzer Precision upgrades.
+
+### Multi-Account GitHub Auth & Remote Workspace Reliability
+- **Automatic Multi-Account `gh` Resolution (`gh-auth.ts`, `workspace-manager.ts`, `github.ts`)**: Automatically detects and tries all logged-in `gh` CLI accounts for a GitHub host when accessing private organization repositories (remote link inspection, bare mirror clone/fetch, worktree checkout, local repo PR listing, diff fetching, and GitHub review publishing), caching the matched account per repo in memory without ever persisting or logging tokens.
+- **Neutral `cwd`, Host-Scoped Credential Reset & SSH Fallback (`workspace-manager.ts`)**: Runs repo-less `git ls-remote` / `git clone` from `os.tmpdir()` to avoid inheriting unrelated `.git/config` or `includeIf` credential rules, clears host-specific `credential.https://<host>.helper` and `username` overrides when using `!gh auth git-credential`, and adds non-interactive SSH (`BatchMode=yes`) fallback for SSH-only private repos.
+
+### Desktop Cockpit, AI Model Controls & Verification Studio UX
+- **Actionable «Còn N nhóm cần xem» Progress (`ReviewSummaryBar.tsx`, `UnitSidebar.tsx`, `review-progress.ts`, `App.tsx`)**: Replaced total-unit `Đã xem X/Y` counter with an actionable filter button focusing on units with pending findings or unviewed High/Critical risk, plus bulk mark-as-viewed with Undo in the `⋯` menu.
+- **Per-Provider Default AI Model Selection (`ai-model.ts`, `TitleBar.tsx`, `batch-reviewer.ts`, `pipeline.ts`)**: Added configurable default models for Claude Code and Codex in Settings (with CLI-default reset and full dual-provider support).
+- **Redesigned Verification Studio Controls (`VerificationStudioModal.tsx`, `VerificationPowerPanel.tsx`)**: Separated primary PR Sandbox / Live App execution from collapsible `Tùy chọn lượt chạy` and `Công cụ` drawers, with automatic server chip matching and inline AI auto-heal triggers on failed runs.
+- **Interactive UI Guide & Blast Radius / Structure Rule Precision (`UiGuideOverlay.tsx`, `blast-radius.ts`, `angular-ast-rules.ts`)**: Added interactive UI guide overlays and tightened blast-radius and structural AST rule accuracy with regression test coverage.
+
 ## [0.1.8] - 2026-12-10
 
 GitHub PR Review Export v2, Large-Diff Code-Only Fallback, Codex Rule Extraction, Safe Local Branch Deletion, and Motion UI Polish release.

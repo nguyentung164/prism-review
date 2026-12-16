@@ -2,33 +2,32 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
   Dna,
+  Download,
   FolderGit2,
   GitBranch,
   GitFork,
   GitPullRequest,
   LayoutGrid,
+  Loader2,
   Map as MapIcon,
   Network,
-  Play,
   Radio,
   X
 } from 'lucide-react';
 import type {
-  AiSlopRadarReport,
   ArchifyDiagramBundle,
   ArchitectureGraph,
-  PrWalkthroughBundle,
   ReviewRun
 } from '@prism/shared';
 import { apiClient } from '../api/client';
 import { computeMergeReadiness, fileBasename, healthScoreColor, RISK_META } from '../utils/format';
 import { ArchitectureGraphView } from './ArchitectureGraphView';
 import { MergeReadinessStrip } from './MergeReadinessStrip';
-import { PrWalkthroughModal } from './PrWalkthroughModal';
 import { SlidingTabIndicator } from './motion/PrismMotion';
 
-export type PrBriefingTab = 'overview' | 'graph' | 'walkthrough';
+export type PrBriefingTab = 'overview' | 'graph';
 
 export interface PrBriefingModalProps {
   open: boolean;
@@ -42,12 +41,15 @@ export interface PrBriefingModalProps {
   onPeekExternalFile?: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
-  walkthroughBundle?: PrWalkthroughBundle | null;
-  walkthroughSlopRadar?: AiSlopRadarReport | null;
-  walkthroughLoading?: boolean;
-  walkthroughError?: string | null;
-  onEnsureWalkthrough?: () => void;
-  onRefreshWalkthrough?: () => void;
+}
+
+function slugifySummaryFilename(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return slug || 'pr-summary';
 }
 
 function normalizeJumpFilePath(rawPath: string): string {
@@ -88,16 +90,12 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
   embedded = false,
   onPeekExternalFile,
   onOpenInEditor,
-  editorLabel,
-  walkthroughBundle = null,
-  walkthroughSlopRadar = null,
-  walkthroughLoading = false,
-  walkthroughError = null,
-  onEnsureWalkthrough,
-  onRefreshWalkthrough
+  editorLabel
 }) => {
   const [activeTab, setActiveTab] = useState<PrBriefingTab>(initialTab);
   const [showAllDuplicates, setShowAllDuplicates] = useState(false);
+  const [exportingHtml, setExportingHtml] = useState(false);
+  const [exportedHtml, setExportedHtml] = useState(false);
   const [fetchedGraph, setFetchedGraph] = useState<{
     runId: string;
     revision: string;
@@ -138,12 +136,30 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     }
   }, [open, initialTab]);
 
-  // Lazily load 60s PR Walkthrough & AI Slop Radar when switching to Tab 3 or after triage revision changes
-  useEffect(() => {
-    if (open && activeTab === 'walkthrough') {
-      onEnsureWalkthrough?.();
+  const handleExportHtmlSummary = useCallback(async () => {
+    if (!run || exportingHtml) return;
+    setExportingHtml(true);
+    try {
+      const res = await apiClient.getPrWalkthrough(run.id);
+      const html = res.walkthrough?.standaloneHtml;
+      if (!html) return;
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `prism-summary-${slugifySummaryFilename(run.pr.title)}.html`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setExportedHtml(true);
+      window.setTimeout(() => setExportedHtml(false), 2200);
+    } catch {
+      // ignore if engine offline or download unsupported
+    } finally {
+      setExportingHtml(false);
     }
-  }, [open, activeTab, runRevision, onEnsureWalkthrough]);
+  }, [run, exportingHtml]);
 
   // Reset local modal state cleanly when run.id changes or run revision mutates (e.g. AI completion / finding triage)
   useEffect(() => {
@@ -157,6 +173,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
       setFetchedArchifyBundle(null);
       setFetchedGraph(null);
       setGraphLoading(false);
+      setExportedHtml(false);
       return;
     }
 
@@ -167,11 +184,8 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
       archifyFailedRevRef.current = null;
       setFetchedArchifyBundle(null);
       setFetchedGraph(null);
-      if (open && activeTab === 'walkthrough') {
-        onRefreshWalkthrough?.();
-      }
     }
-  }, [run?.id, runRevision, open, activeTab, onRefreshWalkthrough]);
+  }, [run?.id, runRevision]);
 
   // Lazily fetch Archify Pro Multi-Diagram Bundle when opening Graph/Archify tab
   useEffect(() => {
@@ -252,22 +266,16 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     return null;
   }, [run, runRevision, resolvedArchifyBundle, fetchedGraph]);
 
+  // Only badge real breaking architecture alerts (compiler-broken external callers + circular cycles),
+  // NOT benign external references so touching a shared component never flashes a false red alarm.
   const graphAlertBadgeCount = useMemo(() => {
     if (!run) return 0;
-    if (resolvedGraph) {
-      const extStats = resolvedGraph.stats as ArchitectureGraph['stats'] & {
-        totalExternalImpactCount?: number;
-        circularCycleCount?: number;
-      };
-      return (
-        (extStats.totalExternalImpactCount ?? resolvedGraph.stats.externalImpactCount) +
-        (extStats.circularCycleCount ?? resolvedGraph.stats.circularEdgeCount)
-      );
-    }
-    const extFiles = new Set<string>();
+    const brokenExtFiles = new Set<string>();
     for (const u of run.units) {
       for (const c of u.blastRadius) {
-        if (!c.inPr) extFiles.add(normalizeJumpFilePath(c.filePath));
+        if (!c.inPr && c.compilerBroken && c.filePath) {
+          brokenExtFiles.add(normalizeJumpFilePath(c.filePath));
+        }
       }
     }
     const circularKeys = new Set<string>();
@@ -277,7 +285,16 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
         circularKeys.add(f.message || f.title || f.id);
       }
     }
-    return extFiles.size + circularKeys.size;
+    if (circularKeys.size > 0 || brokenExtFiles.size > 0) {
+      return brokenExtFiles.size + circularKeys.size;
+    }
+    if (resolvedGraph) {
+      const extStats = resolvedGraph.stats as ArchitectureGraph['stats'] & {
+        circularCycleCount?: number;
+      };
+      return extStats.circularCycleCount ?? resolvedGraph.stats.circularEdgeCount ?? 0;
+    }
+    return 0;
   }, [run, resolvedGraph]);
 
   const clusterStats = useMemo(() => {
@@ -423,7 +440,6 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
 
   const score = Math.max(0, Math.min(100, Math.round(run.summary.healthScore)));
   const scoreMeta = healthScoreColor(score);
-  const slopScore = (walkthroughSlopRadar ?? run.slopRadar)?.overallSlopScore ?? null;
 
   const contentNode = (
     <>
@@ -432,6 +448,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
         <div className="flex min-h-[42px] shrink-0 flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)]/75 px-3.5 py-1.5 sm:px-5">
           <div
             role="tablist"
+            data-ui-guide="briefing-subtabs"
             aria-label="Chế độ hiểu nhanh PR"
             className="inline-flex max-w-full items-center gap-0.5 rounded-xl bg-[var(--bg-canvas)]/70 p-0.5 sm:gap-1"
           >
@@ -480,36 +497,11 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                 Archify<span className="hidden md:inline"> Studio</span>
               </span>
               {graphAlertBadgeCount > 0 && (
-                <span className="relative z-10 rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
+                <span
+                  title={`${graphAlertBadgeCount} cảnh báo kiến trúc (vỡ build ngoài PR / vòng lặp Circular)`}
+                  className="relative z-10 rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300"
+                >
                   {graphAlertBadgeCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'walkthrough'}
-              onClick={() => setActiveTab('walkthrough')}
-              className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
-                activeTab === 'walkthrough'
-                  ? 'text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {activeTab === 'walkthrough' && (
-                <SlidingTabIndicator
-                  layoutId="pr-briefing-tab"
-                  className="rounded-lg bg-[var(--bg-surface)] shadow-xs"
-                />
-              )}
-              <Play className="relative z-10 h-3.5 w-3.5 text-fuchsia-600 dark:text-fuchsia-300" />
-              <span className="relative z-10 whitespace-nowrap">
-                Trình chiếu<span className="hidden md:inline"> 60s</span>
-              </span>
-              {slopScore !== null && slopScore >= 25 && (
-                <span className="relative z-10 rounded-full bg-amber-500/16 px-1.5 py-0 font-mono text-[10px] font-bold text-amber-800 tabular-nums dark:text-amber-300">
-                  Slop {slopScore}
                 </span>
               )}
             </button>
@@ -517,6 +509,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
 
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
             <span
+              data-ui-guide="summary-health-gauge"
               className={`rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${scoreMeta.text}`}
             >
               Điểm {score}/100 · {scoreMeta.label}
@@ -528,10 +521,33 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                 : ''}
             </span>
             {run.deltaSummary && (
-              <span className="hidden rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300 xl:inline">
+              <span
+                data-ui-guide="summary-delta-pill"
+                className="hidden rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 tabular-nums dark:text-emerald-300 xl:inline"
+              >
                 ✓ Sửa {run.deltaSummary.fixed} · Còn {run.deltaSummary.persisted} · +
                 {run.deltaSummary.added} mới
               </span>
+            )}
+            {activeTab === 'overview' && (
+              <button
+                type="button"
+                disabled={exportingHtml}
+                onClick={() => void handleExportHtmlSummary()}
+                title="Tải báo cáo tóm tắt PR dạng HTML độc lập để chia sẻ với Tech Lead / QA"
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                {exportingHtml ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : exportedHtml ? (
+                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <Download className="h-3 w-3" />
+                )}
+                <span className="whitespace-nowrap">
+                  {exportedHtml ? 'Đã tải HTML' : 'Xuất HTML'}
+                </span>
+              </button>
             )}
           </div>
         </div>
@@ -590,7 +606,10 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
 
           {/* Borderless Tonal Segmented Tab Bar */}
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1">
+            <div
+              data-ui-guide="briefing-subtabs"
+              className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-1"
+            >
               <button
                 type="button"
                 onClick={() => setActiveTab('overview')}
@@ -616,25 +635,34 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                 <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
                 <span>Archify Studio · Kiến trúc &amp; Blast Radius</span>
                 {graphAlertBadgeCount > 0 && (
-                  <span className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300">
+                  <span
+                    title={`${graphAlertBadgeCount} cảnh báo kiến trúc (vỡ build ngoài PR / vòng lặp Circular)`}
+                    className="rounded-full bg-rose-500/18 px-1.5 py-0 font-mono text-[10px] font-bold text-rose-700 tabular-nums dark:text-rose-300"
+                  >
                     {graphAlertBadgeCount}
                   </span>
                 )}
               </button>
+            </div>
 
+            {activeTab === 'overview' && (
               <button
                 type="button"
-                onClick={() => setActiveTab('walkthrough')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
-                  activeTab === 'walkthrough'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
+                disabled={exportingHtml}
+                onClick={() => void handleExportHtmlSummary()}
+                title="Tải báo cáo tóm tắt PR dạng HTML độc lập để chia sẻ với Tech Lead / QA"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
               >
-                <Play className="h-3.5 w-3.5 text-fuchsia-600 dark:text-fuchsia-300" />
-                <span>Trình chiếu 60s</span>
+                {exportingHtml ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : exportedHtml ? (
+                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <Download className="h-3 w-3" />
+                )}
+                <span>{exportedHtml ? 'Đã tải HTML' : 'Xuất tóm tắt HTML'}</span>
               </button>
-            </div>
+            )}
           </div>
         </div>
       )}
@@ -642,35 +670,12 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
       {/* Body */}
       <div
         className={
-          activeTab === 'walkthrough'
-            ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
-            : embedded
-              ? 'flex-1 overflow-y-auto px-4 py-4 sm:px-6'
-              : 'flex-1 overflow-y-auto p-5'
+          embedded
+            ? 'flex-1 overflow-y-auto px-4 py-4 sm:px-6'
+            : 'flex-1 overflow-y-auto p-5'
         }
       >
-          {activeTab === 'walkthrough' ? (
-            <PrWalkthroughModal
-              isOpen={open}
-              embedded
-              run={run}
-              bundle={walkthroughBundle}
-              slopRadar={walkthroughSlopRadar ?? run.slopRadar ?? null}
-              loading={walkthroughLoading}
-              error={walkthroughError}
-              onClose={onClose}
-              onRefresh={() => onRefreshWalkthrough?.()}
-              onJumpToUnit={(unitId) => {
-                onSelectUnit(unitId);
-                onClose();
-              }}
-              onJumpToFile={(filePath, line) => {
-                handleNormalizedJumpToFile(filePath, line);
-                onClose();
-              }}
-              onPeekExternalFile={onPeekExternalFile}
-            />
-          ) : activeTab === 'graph' ? (
+          {activeTab === 'graph' ? (
             <ArchitectureGraphView
               run={run}
               graph={resolvedGraph}

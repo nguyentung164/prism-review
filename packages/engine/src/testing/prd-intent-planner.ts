@@ -24,6 +24,7 @@ import {
   evaluateBudgetGuard,
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CLAUDE,
   LEAN_CLI_OVERHEAD_SAVED_TOKENS_CODEX,
+  resolveAiModel,
   resolveModelRates,
 } from '../ai/pricing.js';
 import type { PrismDatabase } from '../storage/db.js';
@@ -944,7 +945,9 @@ async function enrichPrdWithAiFallback(
     const budgetStatus = db?.getAiBudgetStatus();
     const budgetSettings = budgetStatus?.settings;
     const leanCliFlags = budgetSettings ? budgetSettings.optimizations.leanCliFlags : true;
-    const modelForProvider = provider === 'claude-cli' ? run.claudeModel : run.codexModel;
+    const modelForProvider = resolveAiModel(
+      provider, provider === 'claude-cli' ? run.claudeModel : run.codexModel, budgetSettings
+    );
 
     if (budgetStatus && budgetSettings) {
       const harnessTok =

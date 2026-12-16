@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  getUiGuideEntry,
+  UI_GUIDE_IMPACT_META
+} from '../../data/uiGuideCatalog';
+import {
   AnimatePresence,
   motion,
   useReducedMotion,
@@ -389,6 +393,7 @@ interface PrismTooltipProps {
   label: string;
   description?: string;
   shortcut?: string;
+  guideId?: string;
   side?: 'bottom' | 'top';
   delayMs?: number;
   disabled?: boolean;
@@ -400,6 +405,7 @@ export const PrismTooltip: React.FC<PrismTooltipProps> = ({
   label,
   description,
   shortcut,
+  guideId,
   side = 'bottom',
   delayMs = 130,
   disabled = false,
@@ -436,30 +442,53 @@ export const PrismTooltip: React.FC<PrismTooltipProps> = ({
 
   const computeAndOpen = useCallback(() => {
     if (Date.now() < suppressUntilRef.current) return;
+    if (
+      typeof document !== 'undefined' &&
+      document.documentElement.classList.contains('prism-xray-active')
+    ) {
+      return;
+    }
     const el = anchorRef.current;
     if (!el) return;
     // Never pop a hover tooltip over an active blocking dialog if this anchor is outside it
     const activeDialog = document.querySelector('[role="dialog"][aria-modal="true"]');
     if (activeDialog && !activeDialog.contains(el)) return;
+    const guideEntry =
+      guideId &&
+      typeof document !== 'undefined' &&
+      document.documentElement.classList.contains('prism-detailed-hints')
+        ? getUiGuideEntry(guideId)
+        : undefined;
     const rect = el.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const estHalfW = Math.min(165, Math.max(70, (description ? 260 : label.length * 7.2) / 2));
+    const estHalfW = guideEntry
+      ? 168
+      : Math.min(165, Math.max(70, (description ? 260 : label.length * 7.2) / 2));
+    const estH = guideEntry ? 155 : 72;
     const centerX = rect.left + rect.width / 2;
     const clampedX = Math.max(estHalfW + 10, Math.min(vw - estHalfW - 10, centerX));
     let resolvedSide = side;
-    if (side === 'bottom' && rect.bottom + 72 > vh) {
+    if (side === 'bottom' && rect.bottom + estH > vh) {
       resolvedSide = 'top';
-    } else if (side === 'top' && rect.top - 72 < 0) {
+    } else if (side === 'top' && rect.top - estH < 0) {
       resolvedSide = 'bottom';
     }
     const y = resolvedSide === 'bottom' ? rect.bottom + 8 : rect.top - 8;
     setCoords({ x: clampedX, y, resolvedSide });
     setOpen(true);
-  }, [description, label.length, side]);
+  }, [description, guideId, label.length, side]);
 
   const scheduleOpen = useCallback(() => {
-    if (disabled || !label || Date.now() < suppressUntilRef.current) return;
+    if (
+      disabled ||
+      !label ||
+      Date.now() < suppressUntilRef.current ||
+      (typeof document !== 'undefined' &&
+        document.documentElement.classList.contains('prism-xray-active'))
+    ) {
+      return;
+    }
     clearTimer();
     timerRef.current = window.setTimeout(computeAndOpen, delayMs);
   }, [disabled, label, clearTimer, computeAndOpen, delayMs]);
@@ -500,10 +529,19 @@ export const PrismTooltip: React.FC<PrismTooltipProps> = ({
   useEffect(() => () => clearTimer(), [clearTimer]);
 
   const portalTarget = typeof document !== 'undefined' ? document.body : null;
+  const detailedGuideEntry =
+    open &&
+    guideId &&
+    typeof document !== 'undefined' &&
+    document.documentElement.classList.contains('prism-detailed-hints')
+      ? getUiGuideEntry(guideId)
+      : undefined;
+  const resolvedShortcut = shortcut ?? detailedGuideEntry?.shortcut;
 
   return (
     <span
       ref={anchorRef}
+      data-prism-tooltip-host="true"
       className={className}
       onMouseEnter={scheduleOpen}
       onMouseLeave={hide}
@@ -560,22 +598,49 @@ export const PrismTooltip: React.FC<PrismTooltipProps> = ({
                       ? { duration: 0.08 }
                       : { duration: 0.14, ease: EASE_OUT_EXPO }
                   }
-                  className="prism-modal max-w-[300px] rounded-xl px-2.5 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.28)]"
+                  className={`prism-modal rounded-xl px-2.5 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.28)] ${
+                    detailedGuideEntry ? 'max-w-[330px] px-3 py-2' : 'max-w-[300px]'
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11.5px] font-semibold leading-snug text-[var(--text-primary)]">
                       {label}
                     </span>
-                    {shortcut && (
+                    {resolvedShortcut && (
                       <kbd className="shrink-0 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--text-secondary)]">
-                        {shortcut}
+                        {resolvedShortcut}
                       </kbd>
                     )}
                   </div>
-                  {description && (
+                  {(description || detailedGuideEntry?.meaning) && (
                     <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
-                      {description}
+                      {description || detailedGuideEntry?.meaning}
                     </p>
+                  )}
+                  {detailedGuideEntry && (
+                    <>
+                      <p className="mt-1.5 rounded-lg bg-[var(--bg-canvas)]/70 px-2 py-1 text-[10.5px] leading-snug text-[var(--text-secondary)]">
+                        <span className="font-semibold text-violet-700 dark:text-violet-300">
+                          {detailedGuideEntry.kind === 'badge' ? '→ Tác dụng: ' : '→ Khi bấm: '}
+                        </span>
+                        {detailedGuideEntry.onClickResult}
+                      </p>
+                      {detailedGuideEntry.impacts.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                          {detailedGuideEntry.impacts.map((imp) => {
+                            const meta = UI_GUIDE_IMPACT_META[imp];
+                            return (
+                              <span
+                                key={imp}
+                                className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${meta.badgeClass}`}
+                              >
+                                {meta.label}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
                   )}
                 </motion.div>
               </motion.div>

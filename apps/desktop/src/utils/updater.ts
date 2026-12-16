@@ -46,7 +46,7 @@ export {
   type UpdaterDownloadEventLike
 };
 
-export const CURRENT_APP_VERSION = '0.1.8';
+export const CURRENT_APP_VERSION = '0.1.9';
 
 export interface AppUpdateInfo {
   currentVersion: string;

@@ -36,6 +36,7 @@ import type {
   ReviewRun,
 } from '@prism/shared';
 import { fileBasename, parseInlineMarkdown } from '../utils/format';
+import { AiBadge } from './AiBadge';
 
 export interface PrWalkthroughModalProps {
   isOpen: boolean;
@@ -595,6 +596,7 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
               <button
                 type="button"
                 role="tab"
+                data-ui-guide="studio-slop-radar"
                 aria-selected={activeTab === 'slop-radar'}
                 onClick={() => setActiveTab('slop-radar')}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-all ${
@@ -614,6 +616,13 @@ export const PrWalkthroughModal: React.FC<PrWalkthroughModalProps> = ({
                 )}
               </button>
             </div>
+
+            <AiBadge
+              size="sm"
+              variant="local"
+              label="0 AI · Cục bộ"
+              title="Trình chiếu 60s & AI Slop Radar phân tích 100% cục bộ bằng AST/heuristic — không gọi AI, không tốn token"
+            />
 
             {embedded && mergeMeta && (
               <span

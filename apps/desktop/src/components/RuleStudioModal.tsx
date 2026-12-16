@@ -40,6 +40,7 @@ import {
   SEVERITY_META,
   SUPPRESSION_SCOPE_META
 } from '../utils/format';
+import { AiBadge } from './AiBadge';
 import { MotionModal, SlidingTabIndicator } from './motion/PrismMotion';
 
 interface RuleStudioModalProps {
@@ -197,7 +198,12 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 }) => {
   const normalizedRepoPath = repoPath.trim();
   const hasRepo = normalizedRepoPath.length > 0 && normalizedRepoPath !== '.';
-  const [tab, setTab] = useState<'compile' | 'rules' | 'suppressions'>('compile');
+  const repoDisplayName = useMemo(() => {
+    if (!hasRepo) return '';
+    const cleaned = normalizedRepoPath.replace(/\/+$/, '');
+    return cleaned.split('/').filter(Boolean).pop() ?? cleaned;
+  }, [hasRepo, normalizedRepoPath]);
+  const [tab, setTab] = useState<'compile' | 'import' | 'rules' | 'suppressions'>('compile');
   const [rules, setRules] = useState<ReviewRule[]>(DEFAULT_REVIEW_RULES);
   const [suppressions, setSuppressions] = useState<FalsePositiveSuppression[]>([]);
   const [stats, setStats] = useState<Record<string, RulePrecisionStats>>({});
@@ -207,9 +213,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const rulesMutationSeqRef = useRef(0);
 
   // Compiler & Rule Testbench state
-  const [authorMode, setAuthorMode] = useState<'nl' | 'ast-grep'>('nl');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [naturalText, setNaturalText] = useState(initialPrompt ?? '');
   const [sampleCode, setSampleCode] = useState(initialSampleCode ?? '');
+  const [showSampleCode, setShowSampleCode] = useState(Boolean(initialSampleCode?.trim()));
   const [compiler, setCompiler] = useState<'heuristic' | 'claude-cli' | 'codex-cli'>('heuristic');
   const [compiling, setCompiling] = useState(false);
   const [compileElapsedSec, setCompileElapsedSec] = useState(0);
@@ -253,7 +260,6 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   );
   const [previewScopeFilter, setPreviewScopeFilter] = useState<string>('all');
   const [importPreviewSourceLabel, setImportPreviewSourceLabel] = useState('');
-  const [importBannerExpanded, setImportBannerExpanded] = useState(true);
   const [importResultMsg, setImportResultMsg] = useState<string | null>(null);
 
   // Dry-Run state
@@ -348,6 +354,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
   const loadRuleIntoEditor = useCallback(
     (rule: ReviewRule, explanation: string, existing: boolean, autoDryRun = true) => {
+      setAdvancedOpen(false);
       const badInit =
         rule.mustMatch && rule.mustMatch.length > 0
           ? rule.mustMatch.join('\n---\n')
@@ -384,8 +391,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     if (initialPrompt) {
       setNaturalText(initialPrompt);
       setSampleCode(initialSampleCode ?? '');
+      setShowSampleCode(Boolean(initialSampleCode?.trim()));
       setTab('compile');
-      setAuthorMode('nl');
       setDraftRule(null);
       setDraftExplanation('');
       setIsEditingExisting(false);
@@ -452,7 +459,6 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     setExtraDocPathInput('');
     setImportResultMsg(null);
     setPreviewScopeFilter('all');
-    setImportBannerExpanded(true);
 
     const discover = async () => {
       try {
@@ -658,11 +664,11 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   };
 
   const handleStartManualAstGrep = () => {
-    setAuthorMode('ast-grep');
     if (draftRule) {
       if (draftRule.engine !== 'ast-grep') {
         handleSelectDraftEngine('ast-grep');
       }
+      setAdvancedOpen(true);
       return;
     }
     const desc = naturalText.trim() || 'Quy tắc AST Structural bằng ast-grep';
@@ -685,6 +691,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       createdAt: new Date().toISOString()
     };
     loadRuleIntoEditor(blankRule, desc, false, false);
+    setAdvancedOpen(true);
   };
 
   const handleAddExtraDocFile = async () => {
@@ -802,7 +809,6 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
       setImportedPreviewRules(res.importedRules);
       setSelectedImportRuleIds(new Set(res.importedRules.map((r) => r.id)));
-      setImportBannerExpanded(true);
       onNotify(
         'info',
         `Tìm thấy ${res.importedRules.length} rule đề xuất từ ${fileList}`,
@@ -904,7 +910,6 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       setDraftRule(null);
       setDraftExplanation('');
       setIsEditingExisting(false);
-      setAuthorMode('nl');
       setDryRunResult(null);
       setNaturalText('');
       setSampleCode('');
@@ -912,7 +917,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       onNotify(
         'success',
         isEditingExisting ? 'Đã cập nhật Rule trong .review-rules/' : 'Đã lưu Rule vào .review-rules/',
-        `Rule "${prepared.name}" (${prepared.mode === 'shadow' ? 'Shadow Mode' : 'Enforce'}) sẽ áp dụng từ lần review tiếp theo.`
+        `Rule "${prepared.name}" (${prepared.mode === 'shadow' ? 'Chỉ theo dõi' : 'Bật thật'}) sẽ áp dụng từ lần review tiếp theo.`
       );
     } catch (err) {
       onNotify(
@@ -960,7 +965,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       }
       onNotify(
         'info',
-        nextMode === 'shadow' ? `Đã chuyển "${rule.name}" sang Shadow` : `Đã bật Enforce cho "${rule.name}"`,
+        nextMode === 'shadow' ? `Đã chuyển "${rule.name}" sang Chỉ theo dõi` : `Đã bật thật "${rule.name}"`,
         nextMode === 'shadow'
           ? 'Rule chỉ theo dõi độ chính xác, chưa trừ điểm PR hay đẩy lên GitHub.'
           : 'Rule sẽ tính vào điểm PR và xuất review bình thường.'
@@ -971,7 +976,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       }
       onNotify(
         'error',
-        'Đổi chế độ Shadow/Enforce thất bại',
+        'Đổi chế độ rule thất bại',
         err instanceof Error ? err.message : undefined
       );
     }
@@ -1030,6 +1035,14 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       (dryRunResult.prMatchCount > 20 || dryRunResult.warning)
   );
 
+  const totalEstimatedImportRules = useMemo(
+    () =>
+      discoveredFiles
+        .filter((f) => selectedDiscoveredPaths.has(f.relativePath))
+        .reduce((acc, f) => acc + (f.estimatedRuleCount || 0), 0),
+    [discoveredFiles, selectedDiscoveredPaths]
+  );
+
   return (
     <MotionModal
       open={open}
@@ -1045,18 +1058,26 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
               <BookOpenCheck className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                Rule Studio — Quản trị độ chính xác &amp; Chuẩn Review
-              </h2>
-              <p className="truncate text-[11px] text-[var(--text-muted)]" title={hasRepo ? normalizedRepoPath : undefined}>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">Rule Studio</h2>
+                <span className="hidden rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)] sm:inline-block">
+                  Chuẩn Review &amp; Độ chính xác
+                </span>
+              </div>
+              <p
+                className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]"
+                title={hasRepo ? normalizedRepoPath : undefined}
+              >
                 {hasRepo ? (
                   <>
-                    Repo: <code className="font-mono text-[var(--text-secondary)]">{normalizedRepoPath}</code> · Lưu tại{' '}
-                    <code className="font-mono">.review-rules/</code>
+                    <span className="font-semibold text-[var(--text-secondary)]">
+                      {repoDisplayName}
+                    </span>{' '}
+                    · Lưu tại <code className="font-mono">.review-rules/</code>
                   </>
                 ) : (
                   <>
-                    Chưa chọn repository — Hãy nạp một repo trước để lưu vào{' '}
+                    Chưa nạp repository — Chọn repo để lưu vào{' '}
                     <code className="font-mono">.review-rules/</code>
                   </>
                 )}
@@ -1066,20 +1087,30 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Đóng Rule Studio"
             className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Navigation Tabs */}
-        <div className="flex items-center gap-1 bg-[var(--bg-elevated)]/45 px-5 py-2">
+        {/* Navigation Tabs — 4 Focused Workflows */}
+        <div className="flex flex-wrap items-center gap-1 bg-[var(--bg-elevated)]/45 px-5 py-2">
           <TabBtn
             active={tab === 'compile'}
             onClick={() => setTab('compile')}
             icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
-            label="Tạo Rule bằng Tiếng Việt"
+            label="Tạo Rule"
           />
+          {hasRepo && (
+            <TabBtn
+              active={tab === 'import'}
+              onClick={() => setTab('import')}
+              icon={<FileText className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-300" />}
+              label="Import từ Repo"
+              count={discoveredFiles.length > 0 ? discoveredFiles.length : undefined}
+            />
+          )}
           <TabBtn
             active={tab === 'rules'}
             onClick={() => setTab('rules')}
@@ -1124,385 +1155,33 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
             </div>
           )}
 
+          {/* TAB 1: DEDICATED SINGLE-RULE COMPOSER */}
           {tab === 'compile' && (
-            <div className="flex flex-col gap-4">
-              {/* Auto-Import Monorepo Instructions Banner (AGENTS.md / CLAUDE.md / REVIEW.md / docs/*lessons*.md / .cursor/rules) */}
-              {hasRepo && (
-                <div className="rounded-xl bg-indigo-500/12 p-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setImportBannerExpanded((v) => !v)}
-                      className="flex min-w-0 items-center gap-2 text-left"
-                    >
-                      <FileText className="h-4 w-4 shrink-0 text-indigo-700 dark:text-indigo-300" />
-                      <span className="text-xs font-semibold text-indigo-900 dark:text-indigo-200">
-                        {discoveredFiles.length > 0
-                          ? `Phát hiện ${discoveredFiles.length} file quy tắc & bài học trong repo:`
-                          : 'Import tự động từ AGENTS.md / docs/*.md trong repo'}
-                      </span>
-                      {importBannerExpanded ? (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-indigo-700/75 dark:text-indigo-300/75" />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-indigo-700/75 dark:text-indigo-300/75" />
-                      )}
-                    </button>
-
-                    {discoveredFiles.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={importingRepoRules}
-                          onClick={() => {
-                            if (selectedDiscoveredPaths.size === discoveredFiles.length) {
-                              setSelectedDiscoveredPaths(new Set());
-                            } else {
-                              setSelectedDiscoveredPaths(
-                                new Set(discoveredFiles.map((f) => f.relativePath))
-                              );
-                            }
-                          }}
-                          className="rounded-lg bg-indigo-500/14 px-2 py-1 text-[10.5px] font-medium text-indigo-800 transition-colors hover:bg-indigo-500/22 disabled:opacity-50 dark:text-indigo-200"
-                        >
-                          {selectedDiscoveredPaths.size === discoveredFiles.length
-                            ? 'Bỏ chọn tất cả'
-                            : 'Chọn tất cả'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={
-                            importingRepoRules ||
-                            savingImportedRules ||
-                            selectedDiscoveredPaths.size === 0
-                          }
-                          onClick={() => void handleImportRepoRules()}
-                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-violet-500/18 px-3 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/26 disabled:opacity-50 dark:text-violet-200"
-                        >
-                          {importingRepoRules ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Eye className="h-3.5 w-3.5" />
-                          )}
-                          {importingRepoRules
-                            ? `Đang trích xuất${importElapsedSec > 0 ? ` (${importElapsedSec}s)` : ''}…`
-                            : `Xem trước Rule (${selectedDiscoveredPaths.size}/${discoveredFiles.length} file)`}
-                        </button>
-                        {importingRepoRules && (
-                          <button
-                            type="button"
-                            onClick={handleCancelImportRepoRules}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/16 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 dark:text-rose-300"
-                          >
-                            <XCircle className="h-3.5 w-3.5" />
-                            <span>Hủy</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
+            <div className="flex flex-col gap-3.5">
+              {/* Calm 1-Line Discovery Nudge -> Jumps Straight to Dedicated Import Tab */}
+              {hasRepo && discoveredFiles.length > 0 && !isEditingExisting && !draftRule && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-indigo-500/8 px-3.5 py-2">
+                  <div className="flex min-w-0 items-center gap-2 text-xs">
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-300" />
+                    <span className="truncate text-[var(--text-secondary)]">
+                      Phát hiện{' '}
+                      <strong className="font-semibold text-[var(--text-primary)]">
+                        {discoveredFiles.length} file quy ước
+                      </strong>{' '}
+                      trong repo
+                      {totalEstimatedImportRules > 0
+                        ? ` (~${totalEstimatedImportRules} rule đề xuất)`
+                        : ''}
+                    </span>
                   </div>
-
-                  {importBannerExpanded && (
-                    <div className="mt-2.5 flex flex-col gap-2.5">
-                      {discoveredFiles.length > 0 && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)]/55 px-2.5 py-1.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
-                              Chế độ trích xuất:
-                            </span>
-                            {(
-                              [
-                                [
-                                  'heuristic',
-                                  'Nhanh (<1s)',
-                                  'Phân tích trực tiếp bằng Heuristic/AST, tức thì và không tốn token AI (Khuyên dùng).'
-                                ],
-                                [
-                                  'claude-cli',
-                                  'Claude AI',
-                                  'Dùng Claude Sub tinh chỉnh theo batch (tự fallback về Heuristic nếu quá hạn mức hoặc lỗi).'
-                                ],
-                                [
-                                  'codex-cli',
-                                  'Codex AI',
-                                  'Dùng Codex Sub tinh chỉnh theo batch (tự fallback về Heuristic nếu quá hạn mức hoặc lỗi).'
-                                ]
-                              ] as const
-                            ).map(([id, label, tip]) => (
-                              <button
-                                key={id}
-                                type="button"
-                                title={tip}
-                                disabled={importingRepoRules}
-                                onClick={() => setImportCompiler(id)}
-                                className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
-                                  importCompiler === id
-                                    ? 'bg-violet-500/20 text-violet-800 dark:text-violet-200'
-                                    : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                                }`}
-                              >
-                                {label}
-                              </button>
-                            ))}
-                          </div>
-                          {importingRepoRules && importCompiler !== 'heuristic' && (
-                            <span className="text-[10.5px] text-indigo-700 dark:text-indigo-300">
-                              Đang xử lý song song theo nhóm bằng{' '}
-                              {importCompiler === 'codex-cli' ? 'Codex Sub' : 'Claude Sub'} · bấm Hủy bất cứ lúc nào.
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {discoveredFiles.length > 0 && (
-                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                          {discoveredFiles.map((file) => {
-                            const selected = selectedDiscoveredPaths.has(file.relativePath);
-                            const scopeLabel = file.scopeLabel || 'Chung';
-                            const scopeGlobHint =
-                              file.scopeGlobs && file.scopeGlobs.length > 0
-                                ? file.scopeGlobs.join(', ')
-                                : '**/*';
-                            return (
-                              <label
-                                key={file.relativePath}
-                                title={`${file.relativePath} · Phạm vi tự động: ${scopeGlobHint}\n\n${file.preview}`}
-                                className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 transition-colors ${
-                                  selected
-                                    ? 'bg-[var(--bg-surface)] shadow-xs'
-                                    : 'bg-[var(--bg-surface)]/45 opacity-65 hover:opacity-90'
-                                }`}
-                              >
-                                <span className="flex min-w-0 items-center gap-2">
-                                  <input
-                                    type="checkbox"
-                                    checked={selected}
-                                    onChange={() =>
-                                      setSelectedDiscoveredPaths((prev) => {
-                                        const next = new Set(prev);
-                                        if (next.has(file.relativePath)) {
-                                          next.delete(file.relativePath);
-                                        } else {
-                                          next.add(file.relativePath);
-                                        }
-                                        return next;
-                                      })
-                                    }
-                                    className="h-3.5 w-3.5 shrink-0 rounded accent-indigo-600"
-                                  />
-                                  <span
-                                    className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9.5px] font-semibold ${getScopeBadgeClass(
-                                      scopeLabel
-                                    )}`}
-                                  >
-                                    {scopeLabel}
-                                  </span>
-                                  <span className="truncate font-mono text-[10.5px] text-[var(--text-primary)]">
-                                    {file.relativePath}
-                                  </span>
-                                </span>
-                                {file.estimatedRuleCount > 0 && (
-                                  <span className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-secondary)] tabular-nums">
-                                    ~{file.estimatedRuleCount}
-                                  </span>
-                                )}
-                              </label>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {/* Add custom repo-relative markdown file */}
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="text"
-                          value={extraDocPathInput}
-                          onChange={(e) => setExtraDocPathInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              void handleAddExtraDocFile();
-                            }
-                          }}
-                          placeholder="Thêm file .md khác trong repo (vd: docs/project-lessons.md, services/AGENTS.md)..."
-                          className="min-w-0 flex-1 rounded-lg bg-[var(--bg-surface)]/85 px-2.5 py-1.5 font-mono text-[10.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:bg-[var(--bg-surface)] focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={!extraDocPathInput.trim() || addingExtraDoc}
-                          onClick={() => void handleAddExtraDocFile()}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-500/18 px-2.5 py-1.5 text-[10.5px] font-semibold text-indigo-800 transition-colors hover:bg-indigo-500/28 disabled:opacity-45 dark:text-indigo-200"
-                        >
-                          {addingExtraDoc ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
-                            <Plus className="h-3 w-3" />
-                          )}
-                          <span>Thêm file</span>
-                        </button>
-                      </div>
-
-                      {importedPreviewRules.length > 0 && (
-                        <div className="mt-0.5 flex flex-col gap-2 rounded-xl bg-[var(--bg-surface)] p-3 shadow-xs">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-[11px] font-semibold text-[var(--text-primary)]">
-                              Xem trước {importedPreviewRules.length} rule tự gắn phạm vi (chưa lưu — kiểm tra kỹ trước khi chấp nhận):
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={savingImportedRules}
-                                onClick={() => {
-                                  const allVisibleSelected = visiblePreviewRules.every((r) =>
-                                    selectedImportRuleIds.has(r.id)
-                                  );
-                                  setSelectedImportRuleIds((prev) => {
-                                    const next = new Set(prev);
-                                    for (const r of visiblePreviewRules) {
-                                      if (allVisibleSelected) next.delete(r.id);
-                                      else next.add(r.id);
-                                    }
-                                    return next;
-                                  });
-                                }}
-                                className="rounded-lg bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                              >
-                                {visiblePreviewRules.every((r) => selectedImportRuleIds.has(r.id))
-                                  ? 'Bỏ chọn nhóm'
-                                  : 'Chọn nhóm'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={savingImportedRules}
-                                onClick={() => {
-                                  setImportedPreviewRules([]);
-                                  setSelectedImportRuleIds(new Set());
-                                  setPreviewScopeFilter('all');
-                                }}
-                                className="rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                              >
-                                Hủy
-                              </button>
-                              <button
-                                type="button"
-                                disabled={savingImportedRules || selectedImportRuleIds.size === 0}
-                                onClick={() => void handleConfirmSaveImportedRules()}
-                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[10.5px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-                              >
-                                {savingImportedRules ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : (
-                                  <Download className="h-3 w-3" />
-                                )}
-                                <span>
-                                  Lưu {selectedImportRuleIds.size}/{importedPreviewRules.length} rule đã chọn
-                                </span>
-                              </button>
-                            </div>
-                          </div>
-
-                          {previewScopes.length > 1 && (
-                            <div className="flex flex-wrap items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => setPreviewScopeFilter('all')}
-                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition-colors ${
-                                  previewScopeFilter === 'all'
-                                    ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
-                                    : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                                }`}
-                              >
-                                Tất cả ({importedPreviewRules.length})
-                              </button>
-                              {previewScopes.map(([label, count]) => (
-                                <button
-                                  key={label}
-                                  type="button"
-                                  onClick={() => setPreviewScopeFilter(label)}
-                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition-colors ${
-                                    previewScopeFilter === label
-                                      ? getScopeBadgeClass(label)
-                                      : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                                  }`}
-                                >
-                                  {label} ({count})
-                                </button>
-                              ))}
-                            </div>
-                          )}
-
-                          <div className="flex max-h-56 flex-col gap-1.5 overflow-y-auto pr-0.5">
-                            {visiblePreviewRules.map((rule) => {
-                              const checked = selectedImportRuleIds.has(rule.id);
-                              const scopeLabel = inferRuleScopeLabel(rule);
-                              return (
-                                <label
-                                  key={rule.id}
-                                  className="flex cursor-pointer items-start gap-2 rounded-lg bg-[var(--bg-canvas)]/65 px-2.5 py-2 text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={() =>
-                                      setSelectedImportRuleIds((prev) => {
-                                        const next = new Set(prev);
-                                        if (next.has(rule.id)) next.delete(rule.id);
-                                        else next.add(rule.id);
-                                        return next;
-                                      })
-                                    }
-                                    className="mt-0.5 h-3.5 w-3.5 rounded accent-violet-600"
-                                  />
-                                  <div className="min-w-0 flex-1">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span
-                                        className={`rounded px-1.5 py-0 text-[9.5px] font-semibold ${getScopeBadgeClass(
-                                          scopeLabel
-                                        )}`}
-                                      >
-                                        {scopeLabel}
-                                      </span>
-                                      <span className="font-semibold text-[var(--text-primary)]">
-                                        {rule.name}
-                                      </span>
-                                      <code className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-muted)]">
-                                        {rule.engine}
-                                      </code>
-                                      <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-secondary)]">
-                                        {rule.severity}
-                                      </span>
-                                      {rule.globs.length > 0 && (
-                                        <code className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-indigo-700 dark:text-indigo-300">
-                                          {rule.globs[0]}
-                                        </code>
-                                      )}
-                                    </div>
-                                    <p className="mt-0.5 line-clamp-2 text-[10.5px] text-[var(--text-muted)]">
-                                      {rule.promptInstruction || rule.pattern || rule.description}
-                                    </p>
-                                  </div>
-                                </label>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                      {importResultMsg && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/14 px-3 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
-                          <div className="flex items-center gap-1.5">
-                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                            <span>{importResultMsg}</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setTab('rules')}
-                            className="shrink-0 rounded-md bg-emerald-500/18 px-2 py-0.5 text-[10.5px] font-semibold transition-colors hover:bg-emerald-500/28"
-                          >
-                            Xem Bộ Rule →
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setTab('import')}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-500/14 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 transition-colors hover:bg-indigo-500/22 dark:text-indigo-200"
+                  >
+                    <span>Import từ Repo</span>
+                    <ChevronRight className="h-3 w-3" />
+                  </button>
                 </div>
               )}
 
@@ -1520,7 +1199,6 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                     onClick={() => {
                       setDraftRule(null);
                       setIsEditingExisting(false);
-                      setAuthorMode('nl');
                       setDryRunResult(null);
                     }}
                     className="rounded-md bg-violet-500/12 px-2 py-0.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
@@ -1529,85 +1207,31 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                   </button>
                 </div>
               ) : (
-                <>
-                  {/* 2-Mode Authoring Pill Toggle */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div
-                      role="tablist"
-                      aria-label="Chế độ tạo Rule"
-                      className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/75 p-1"
-                    >
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={authorMode === 'nl'}
-                        onClick={() => {
-                          setAuthorMode('nl');
-                          if (
-                            draftRule &&
-                            !isEditingExisting &&
-                            draftRule.id.startsWith('custom-ast-grep-') &&
-                            !patternInput.trim()
-                          ) {
-                            setDraftRule(null);
-                            setDryRunResult(null);
-                          }
-                        }}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-                          authorMode === 'nl'
-                            ? 'bg-[var(--bg-surface)] text-violet-700 shadow-sm dark:text-violet-300'
-                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        <Wand2 className="h-3.5 w-3.5" />
-                        <span>Biên dịch từ Tiếng Việt</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={authorMode === 'ast-grep'}
-                        onClick={handleStartManualAstGrep}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-                          authorMode === 'ast-grep'
-                            ? 'bg-[var(--bg-surface)] text-cyan-700 shadow-sm dark:text-cyan-300'
-                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        <Cpu className="h-3.5 w-3.5" />
-                        <span>Soạn ast-grep (Rust)</span>
-                      </button>
-                    </div>
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      {authorMode === 'nl'
-                        ? 'Mô tả bằng ngôn ngữ tự nhiên để tự sinh Rule'
-                        : 'Soạn trực tiếp AST Structural Pattern & Auto-Fix (Rust)'}
-                    </span>
-                  </div>
-
-                  {authorMode === 'nl' && (
-                    <>
+                <div className="flex flex-col gap-3.5 rounded-2xl bg-[var(--bg-surface-2)]/45 p-4">
+                  {/* Natural-language authoring (manual patterns live under Tùy chỉnh nâng cao) */}
+                  <>
                       <div>
                         <label className="block text-xs font-semibold text-[var(--text-primary)]">
-                          Mô tả quy tắc bằng ngôn ngữ tự nhiên (Tiếng Việt hoặc Tiếng Anh)
+                          Mô tả quy tắc cần kiểm tra (Tiếng Việt hoặc Tiếng Anh)
                         </label>
                         <textarea
                           rows={3}
                           value={naturalText}
                           onChange={(e) => setNaturalText(e.target.value)}
                           placeholder='Ví dụ: "Mọi component Angular mới phải bật ChangeDetectionStrategy.OnPush và dùng signal()"'
-                          className="mt-2 w-full rounded-xl bg-[var(--bg-surface-2)]/75 p-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:bg-[var(--bg-surface-2)] focus:outline-none"
+                          className="mt-2 w-full rounded-xl bg-[var(--bg-surface)] p-3 text-xs leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                         />
 
                         {/* Quick example chips */}
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                          <span className="text-[10px] text-[var(--text-muted)]">Gợi ý nhanh:</span>
+                          <span className="text-[10.5px] text-[var(--text-muted)]">Gợi ý:</span>
                           {EXAMPLE_PROMPTS.map((ex) => (
                             <button
                               key={ex.label}
                               type="button"
                               title={ex.prompt}
                               onClick={() => setNaturalText(ex.prompt)}
-                              className="whitespace-nowrap rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] hover:brightness-105"
+                              className="whitespace-nowrap rounded-full bg-[var(--bg-surface)] px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                             >
                               {ex.label}
                             </button>
@@ -1615,46 +1239,86 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         </div>
                       </div>
 
-                      <div>
-                        <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                          Đoạn code ví dụ sai / cần kiểm tra (tùy chọn)
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={sampleCode}
-                          onChange={(e) => setSampleCode(e.target.value)}
-                          placeholder="Dán 1 đoạn code mẫu để compiler sinh regex/AST chính xác hơn..."
-                          className="mt-1.5 w-full rounded-xl bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                        />
-                      </div>
+                      {/* Progressive Disclosure for Optional Sample Code */}
+                      {showSampleCode || sampleCode.trim().length > 0 ? (
+                        <div>
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-xs font-medium text-[var(--text-secondary)]">
+                              Đoạn code ví dụ sai (giúp sinh AST/regex chuẩn hơn)
+                            </label>
+                            {!sampleCode.trim() && (
+                              <button
+                                type="button"
+                                onClick={() => setShowSampleCode(false)}
+                                className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              >
+                                Thu gọn
+                              </button>
+                            )}
+                          </div>
+                          <textarea
+                            rows={3}
+                            value={sampleCode}
+                            onChange={(e) => setSampleCode(e.target.value)}
+                            placeholder="Dán 1 đoạn code vi phạm mẫu để trình biên dịch bắt chính xác cấu trúc..."
+                            className="mt-1.5 w-full rounded-xl bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                          />
+                        </div>
+                      ) : (
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setShowSampleCode(true)}
+                            className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                          >
+                            <Plus className="h-3 w-3" />
+                            <span>Thêm đoạn code ví dụ sai (tùy chọn)</span>
+                          </button>
+                        </div>
+                      )}
 
-                      {/* Compiler Selector + Action */}
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs text-[var(--text-muted)]">Trình biên dịch:</span>
-                          {(
-                            [
-                              ['heuristic', 'Heuristic / Nhanh'],
-                              ['claude-cli', 'Claude Sub'],
-                              ['codex-cli', 'Codex Sub']
-                            ] as const
-                          ).map(([id, label]) => (
-                            <button
-                              key={id}
-                              type="button"
-                              onClick={() => setCompiler(id)}
-                              className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
-                                compiler === id
-                                  ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-                                  : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                              }`}
-                            >
-                              {label}
-                            </button>
-                          ))}
+                      {/* Unified Compiler Selector (Consistent Labels) + Primary Action */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11.5px] font-medium text-[var(--text-muted)]">
+                            Trình biên dịch:
+                          </span>
+                          <div className="inline-flex items-center gap-0.5 rounded-xl bg-[var(--bg-canvas)]/80 p-0.5">
+                            {(
+                              [
+                                ['heuristic', 'Nhanh (<1s)'],
+                                ['claude-cli', 'Claude'],
+                                ['codex-cli', 'Codex']
+                              ] as const
+                            ).map(([id, label]) => (
+                              <button
+                                key={id}
+                                type="button"
+                                onClick={() => setCompiler(id)}
+                                className={`inline-flex items-center gap-1 rounded-[9px] px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                  compiler === id
+                                    ? 'bg-[var(--bg-surface)] text-violet-700 shadow-xs dark:text-violet-300'
+                                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                <span>{label}</span>
+                                {id !== 'heuristic' && <AiBadge size="xs" hideIcon />}
+                              </button>
+                            ))}
+                          </div>
                         </div>
 
                         <div className="flex items-center gap-1.5">
+                          {!compiling && !draftRule && (
+                            <button
+                              type="button"
+                              onClick={handleStartManualAstGrep}
+                              title="Dành cho người rành ast-grep: tự viết Structural Pattern từ đầu"
+                              className="rounded-lg px-2 py-1.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                            >
+                              Tự viết pattern
+                            </button>
+                          )}
                           {compiling && (
                             <button
                               type="button"
@@ -1679,12 +1343,16 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             {compiling
                               ? `Đang biên dịch${compileElapsedSec > 0 ? ` (${compileElapsedSec}s)` : ''}…`
                               : 'Biên dịch Rule'}
+                            {compiler !== 'heuristic' && (
+                              <span className="rounded-full bg-white/20 px-1.5 py-0 font-mono text-[9.5px] font-bold">
+                                AI
+                              </span>
+                            )}
                           </button>
                         </div>
                       </div>
-                    </>
-                  )}
-                </>
+                  </>
+                </div>
               )}
 
               {/* Compiled / Edited Rule Preview + Testbench + Dry-Run */}
@@ -1699,22 +1367,13 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           {draftRule.name}
                         </span>
                         <span
-                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                            draftRule.engine === 'ast-grep'
-                              ? 'bg-cyan-500/18 font-semibold text-cyan-700 dark:text-cyan-300'
-                              : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                          }`}
-                        >
-                          {draftRule.engine}
-                        </span>
-                        <span
                           className={`rounded px-1.5 py-0 text-[10px] font-semibold ${SEVERITY_META[draftRule.severity].badgeClass}`}
                         >
                           {SEVERITY_META[draftRule.severity].label}
                         </span>
                         {draftRule.mode === 'shadow' && (
                           <span className="rounded bg-amber-500/14 px-1.5 py-0 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                            Shadow Mode
+                            Chỉ theo dõi
                           </span>
                         )}
                       </div>
@@ -1735,7 +1394,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         ) : (
                           <FlaskConical className="h-3.5 w-3.5" />
                         )}
-                        Chạy thử trên PR hiện tại (Dry-Run)
+                        Chạy thử trên PR
                       </button>
 
                       <button
@@ -1753,13 +1412,13 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             ? 'Hãy nạp một repository trước khi lưu Rule'
                             : patternMissing
                               ? draftRule.engine === 'ast-grep'
-                                ? 'Hãy nhập Structural Pattern trước khi lưu'
-                                : 'Hãy nhập biểu thức Regex trước khi lưu'
+                                ? 'Hãy nhập Structural Pattern trong Tùy chỉnh nâng cao trước khi lưu'
+                                : 'Hãy nhập biểu thức Regex trong Tùy chỉnh nâng cao trước khi lưu'
                               : dryRunResult && !dryRunResult.regexSafe
                                 ? draftRule.engine === 'ast-grep'
                                   ? 'AST Pattern chưa hợp lệ — hãy kiểm tra lại pattern trước khi lưu'
                                   : 'Regex có nguy cơ ReDoS — hãy sửa pattern trước khi lưu'
-                                : undefined
+                                : 'Lưu vào .review-rules/ của repo'
                         }
                       >
                         {savingRule ? (
@@ -1767,256 +1426,89 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                         ) : (
                           <Plus className="h-3.5 w-3.5" />
                         )}
-                        {isEditingExisting ? 'Cập nhật Rule' : 'Lưu vào .review-rules/'}
+                        {isEditingExisting ? 'Cập nhật rule' : 'Lưu rule'}
                       </button>
                     </div>
                   </div>
 
-                  {/* Engine Selector Strip */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface-2)]/60 px-3 py-2">
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <Cpu className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
-                      <span className="font-medium text-[var(--text-primary)]">
-                        Động cơ phân tích (Engine)
-                      </span>
-                    </div>
-                    <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-surface)] p-0.5 text-[11px]">
-                      {EDITABLE_ENGINES.map((eng) => {
-                        const active = draftRule.engine === eng.id;
-                        const lockedBuiltin = draftRule.source === 'builtin';
-                        return (
-                          <button
-                            key={eng.id}
-                            type="button"
-                            disabled={lockedBuiltin}
-                            title={
-                              lockedBuiltin
-                                ? 'Không thể đổi động cơ của Rule mặc định (built-in)'
-                                : eng.hint
-                            }
-                            onClick={() => handleSelectDraftEngine(eng.id)}
-                            className={`rounded-md px-2.5 py-0.5 font-mono text-[10.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                              active
-                                ? eng.id === 'ast-grep'
-                                  ? 'bg-cyan-500/20 font-semibold text-cyan-700 dark:text-cyan-300'
-                                  : 'bg-violet-500/18 text-violet-700 dark:text-violet-300'
-                                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            {eng.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Scope & Pattern Controls */}
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    <div>
-                      <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
-                        Phạm vi file (globs, phân tách bằng dấu phẩy)
-                      </label>
-                      <input
-                        type="text"
-                        value={globsInput}
-                        onChange={(e) => {
-                          setGlobsInput(e.target.value);
-                          setDryRunResult(null);
-                        }}
-                        placeholder="**/*.ts, **/*.html"
-                        className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
-                        Loại trừ (excludeGlobs, tùy chọn)
-                      </label>
-                      <input
-                        type="text"
-                        value={excludeGlobsInput}
-                        onChange={(e) => {
-                          setExcludeGlobsInput(e.target.value);
-                          setDryRunResult(null);
-                        }}
-                        placeholder="**/*.spec.ts, src/legacy/**"
-                        className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  {/* ast-grep Structural Pattern & Auto-Fix Panel */}
-                  {draftRule.engine === 'ast-grep' && (
-                    <div className="flex flex-col gap-2.5 rounded-xl bg-cyan-500/[0.08] p-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/18 px-2.5 py-0.5 text-[10.5px] font-semibold text-cyan-700 dark:text-cyan-300">
-                          <Cpu className="h-3 w-3" />
-                          <span>ast-grep</span>
-                          <span className="opacity-75">·</span>
-                          <span>AST Structural · Rust</span>
-                        </span>
-
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
-                            Ngôn ngữ:
-                          </span>
-                          <div className="inline-flex rounded-lg bg-[var(--bg-surface)] p-0.5">
-                            {AST_GREP_LANGUAGES.map((lang) => {
-                              const active = astGrepLanguageInput === lang;
-                              return (
-                                <button
-                                  key={lang}
-                                  type="button"
-                                  onClick={() => {
-                                    setAstGrepLanguageInput(lang);
-                                    setDryRunResult(null);
-                                    setDraftRule((prev) =>
-                                      prev ? { ...prev, astGrepLanguage: lang } : prev
-                                    );
-                                  }}
-                                  className={`rounded-md px-2 py-0.5 font-mono text-[10.5px] font-medium transition-colors ${
-                                    active
-                                      ? 'bg-cyan-500/20 font-semibold text-cyan-700 dark:text-cyan-300'
-                                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                                  }`}
-                                >
-                                  {lang}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </div>
-
-                      {draftRule.source !== 'builtin' && (
-                        <div>
-                          <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
-                            Tên Rule
-                          </label>
-                          <input
-                            type="text"
-                            value={draftRule.name}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setDraftRule((prev) =>
-                                prev ? { ...prev, name: val, description: val } : prev
-                              );
-                              setDraftExplanation(val);
-                            }}
-                            placeholder="VD: Cấm ghi signal trong effect()"
-                            className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                          />
-                        </div>
-                      )}
-
+                  {/* Basics everyone understands: name + severity */}
+                  <div className="grid grid-cols-1 items-end gap-2.5 sm:grid-cols-[minmax(0,1fr)_auto]">
+                    {draftRule.source !== 'builtin' ? (
                       <div>
                         <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
-                          Structural Pattern (ast-grep)
+                          Tên rule
                         </label>
                         <input
                           type="text"
-                          value={patternInput}
+                          value={draftRule.name}
                           onChange={(e) => {
-                            setPatternInput(e.target.value);
-                            setDryRunResult(null);
+                            const val = e.target.value;
+                            setDraftRule((prev) =>
+                              prev ? { ...prev, name: val, description: val } : prev
+                            );
+                            setDraftExplanation(val);
                           }}
-                          placeholder="VD: effect(() => { $$$A $SIG.set($$$V) $$$B })"
-                          className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                          placeholder="VD: Cấm ghi signal trong effect()"
+                          className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                         />
                       </div>
-
-                      <div>
-                        <label className="flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
-                          <Wrench className="h-3 w-3 text-cyan-700 dark:text-cyan-300" />
-                          <span>Auto-Fix Pattern (1-click GitHub Suggestion)</span>
-                          <span className="text-[10px] font-normal text-[var(--text-muted)]">
-                            (tùy chọn)
-                          </span>
-                        </label>
-                        <input
-                          type="text"
-                          value={fixPatternInput}
-                          onChange={(e) => {
-                            setFixPatternInput(e.target.value);
-                            setDryRunResult(null);
-                          }}
-                          placeholder="VD: this.tokenStorage.set($KEY, $VAL)"
-                          className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Regex Pattern Input (for regex rules) */}
-                  {draftRule.engine !== 'ast-grep' &&
-                    (draftRule.engine === 'ast-regex' ||
-                      (draftRule.engine === 'structure' && draftRule.pattern !== undefined)) && (
-                      <div>
-                        <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
-                          Biểu thức Regex (pattern)
-                        </label>
-                        <input
-                          type="text"
-                          value={patternInput}
-                          onChange={(e) => {
-                            setPatternInput(e.target.value);
-                            setDryRunResult(null);
-                          }}
-                          placeholder="Ví dụ: new\s+HttpClient\b"
-                          className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                        />
-                      </div>
+                    ) : (
+                      <div />
                     )}
-
-                  {/* Allowed / Disallowed Paths (for structure rules) */}
-                  {draftRule.engine === 'structure' && (
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                      <div>
-                        <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
-                          Thư mục hợp lệ (allowedPaths)
-                        </label>
-                        <input
-                          type="text"
-                          value={allowedPathsInput}
-                          onChange={(e) => {
-                            setAllowedPathsInput(e.target.value);
-                            setDryRunResult(null);
-                          }}
-                          placeholder="src/app/shared/constants/**"
-                          className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
-                          Thư mục cấm đặt (disallowedPaths)
-                        </label>
-                        <input
-                          type="text"
-                          value={disallowedPathsInput}
-                          onChange={(e) => {
-                            setDisallowedPathsInput(e.target.value);
-                            setDryRunResult(null);
-                          }}
-                          placeholder="**/components/**"
-                          className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
-                        />
+                    <div>
+                      <span className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                        Mức độ
+                      </span>
+                      <div
+                        role="radiogroup"
+                        aria-label="Mức độ của rule"
+                        className="mt-1 inline-flex rounded-lg bg-[var(--bg-surface-2)] p-0.5 text-[11px]"
+                      >
+                        {(['critical', 'high', 'medium', 'low'] as const).map((sev) => {
+                          const active = draftRule.severity === sev;
+                          return (
+                            <button
+                              key={sev}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              disabled={draftRule.source === 'builtin'}
+                              onClick={() => setDraftRule((prev) => (prev ? { ...prev, severity: sev } : prev))}
+                              className={`rounded-md px-2.5 py-1 font-medium transition-colors disabled:cursor-not-allowed ${
+                                active
+                                  ? SEVERITY_META[sev].badgeClass
+                                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50'
+                              }`}
+                            >
+                              {SEVERITY_META[sev].label}
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
-                  )}
+                  </div>
 
-                  {/* Shadow Mode Toggle Strip */}
+                  {/* Enforce / Shadow mode in plain words */}
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface-2)]/60 px-3 py-2">
-                    <div className="flex items-center gap-2 text-xs">
-                      <Eye className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                      <div>
-                        <span className="font-medium text-[var(--text-primary)]">
-                          Chế độ Shadow
-                        </span>
+                    <div className="flex min-w-0 items-center gap-2 text-xs">
+                      {draftRule.mode === 'shadow' ? (
+                        <Eye className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                      ) : (
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
+                      )}
+                      <div className="min-w-0">
+                        <span className="font-medium text-[var(--text-primary)]">Khi phát hiện vi phạm</span>
                         <span className="ml-1.5 text-[11px] text-[var(--text-muted)]">
-                          (theo dõi độ chính xác, chưa trừ điểm / chưa đẩy GitHub)
+                          {draftRule.mode === 'shadow'
+                            ? 'Chỉ ghi nhận để đo độ chính xác, chưa trừ điểm PR hay gửi lên GitHub.'
+                            : 'Trừ điểm PR và đưa vào nhận xét review.'}
                         </span>
                       </div>
                     </div>
-                    <div className="inline-flex rounded-lg bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                    <div
+                      data-ui-guide="rule-shadow-enforce"
+                      className="inline-flex rounded-lg bg-[var(--bg-surface)] p-0.5 text-[11px]"
+                    >
                       <button
                         type="button"
                         onClick={() => setDraftRule({ ...draftRule, mode: 'enforce' })}
@@ -2026,7 +1518,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                         }`}
                       >
-                        Enforce
+                        Bật thật
                       </button>
                       <button
                         type="button"
@@ -2037,7 +1529,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                         }`}
                       >
-                        Shadow
+                        Chỉ theo dõi
                       </button>
                     </div>
                   </div>
@@ -2046,25 +1538,25 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     <div className="rounded-lg bg-rose-500/[0.08] p-2.5">
                       <label className="block text-[10.5px] font-semibold text-rose-700 dark:text-rose-400">
-                        ✗ Mẫu phải bắt (Bad)
+                        ✗ Code sai — rule phải bắt
                       </label>
                       <textarea
                         rows={2}
                         value={badSampleInput}
                         onChange={(e) => setBadSampleInput(e.target.value)}
-                        placeholder="Đoạn code sai mà rule BẮT BUỘC phải phát hiện..."
+                        placeholder="Dán đoạn code vi phạm…"
                         className="mt-1.5 w-full rounded-md bg-[var(--bg-code)] p-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
                     </div>
                     <div className="rounded-lg bg-emerald-500/[0.08] p-2.5">
                       <label className="block text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-400">
-                        ✓ Mẫu không được bắt (Good)
+                        ✓ Code đúng — rule không được bắt
                       </label>
                       <textarea
                         rows={2}
                         value={goodSampleInput}
                         onChange={(e) => setGoodSampleInput(e.target.value)}
-                        placeholder="Đoạn code đúng mà rule KHÔNG được báo nhầm..."
+                        placeholder="Dán đoạn code hợp lệ…"
                         className="mt-1.5 w-full rounded-md bg-[var(--bg-code)] p-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
                     </div>
@@ -2086,14 +1578,14 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/14 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                                 <ShieldCheck className="h-3 w-3" />
                                 {draftRule.engine === 'ast-grep'
-                                  ? '✓ AST Pattern hợp lệ'
-                                  : '✓ Regex an toàn'}
+                                  ? 'Rule hợp lệ'
+                                  : 'Regex an toàn'}
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/16 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
                                 <ShieldAlert className="h-3 w-3" />
                                 {draftRule.engine === 'ast-grep'
-                                  ? 'AST Pattern chưa hợp lệ'
+                                  ? 'Pattern chưa hợp lệ'
                                   : 'Regex không an toàn (ReDoS)'}
                               </span>
                             )}
@@ -2113,8 +1605,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                   <XCircle className="h-3 w-3" />
                                 )}
                                 {passedTests === totalTests
-                                  ? `✓ ${passedTests}/${totalTests} mẫu kiểm thử đạt`
-                                  : `✗ ${passedTests}/${totalTests} mẫu kiểm thử đạt`}
+                                  ? `${passedTests}/${totalTests} mẫu kiểm thử đạt`
+                                  : `${passedTests}/${totalTests} mẫu kiểm thử đạt`}
                               </span>
                             )}
 
@@ -2183,7 +1675,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                                 <span>
                                   {dryRunResult.warning ||
-                                    `Rule khớp tới ${dryRunResult.prMatchCount} vị trí trên PR này — dễ gây nhiễu! Nên thu hẹp globs/excludeGlobs hoặc bật Shadow Mode trước.`}
+                                    `Rule khớp tới ${dryRunResult.prMatchCount} vị trí trên PR này — dễ gây nhiễu! Nên thu hẹp phạm vi file trong Tùy chỉnh nâng cao hoặc chuyển sang Chỉ theo dõi trước.`}
                                 </span>
                               </div>
                               {draftRule.mode !== 'shadow' && (
@@ -2192,7 +1684,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                   onClick={handleToggleDraftMode}
                                   className="shrink-0 rounded-md bg-rose-500/18 px-2 py-0.5 text-[10.5px] font-semibold text-rose-700 hover:bg-rose-500/28 dark:text-rose-200"
                                 >
-                                  Bật Shadow Mode
+                                  Chuyển sang Chỉ theo dõi
                                 </button>
                               )}
                             </div>
@@ -2223,15 +1715,658 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                     </div>
                   )}
 
-                  {/* Compiled JSON */}
-                  <details>
-                    <summary className="cursor-pointer text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]">
-                      Xem cấu hình JSON đã biên dịch
-                    </summary>
-                    <pre className="mt-2 max-h-44 overflow-auto rounded-lg bg-[var(--bg-code)] p-3 font-mono text-[11px] text-[var(--text-secondary)]">
-                      {JSON.stringify(effectivePreviewRule, null, 2)}
-                    </pre>
-                  </details>
+                  {/* Advanced (engine, scope, patterns, JSON) — collapsed by default */}
+                  <div className="rounded-xl bg-[var(--bg-surface-2)]/35">
+                    <button
+                      type="button"
+                      aria-expanded={advancedOpen || patternMissing}
+                      onClick={() => setAdvancedOpen((v) => !v)}
+                      className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--bg-surface-2)]/60"
+                    >
+                      {advancedOpen || patternMissing ? (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      )}
+                      <span className="font-medium text-[var(--text-primary)]">Tùy chỉnh nâng cao</span>
+                      <span className="min-w-0 truncate text-[11px] text-[var(--text-muted)]">
+                        Cách kiểm tra, phạm vi file, pattern
+                      </span>
+                      <span className="ml-auto shrink-0 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                        {draftRule.engine}
+                      </span>
+                    </button>
+                    {(advancedOpen || patternMissing) && (
+                      <div className="flex flex-col gap-3 px-3 pb-3 pt-1">
+                        {/* Engine Selector Strip */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface-2)]/60 px-3 py-2">
+                          <div className="flex items-center gap-1.5 text-xs">
+                            <Cpu className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
+                            <span className="font-medium text-[var(--text-primary)]">
+                              Động cơ phân tích (Engine)
+                            </span>
+                          </div>
+                          <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                            {EDITABLE_ENGINES.map((eng) => {
+                              const active = draftRule.engine === eng.id;
+                              const lockedBuiltin = draftRule.source === 'builtin';
+                              return (
+                                <button
+                                  key={eng.id}
+                                  type="button"
+                                  disabled={lockedBuiltin}
+                                  title={
+                                    lockedBuiltin
+                                      ? 'Không thể đổi động cơ của Rule mặc định (built-in)'
+                                      : eng.hint
+                                  }
+                                  onClick={() => handleSelectDraftEngine(eng.id)}
+                                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-mono text-[10.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                    active
+                                      ? eng.id === 'ast-grep'
+                                        ? 'bg-cyan-500/20 font-semibold text-cyan-700 dark:text-cyan-300'
+                                        : 'bg-violet-500/18 text-violet-700 dark:text-violet-300'
+                                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  <span>{eng.label}</span>
+                                  {eng.id === 'ai-scoped' && <AiBadge size="xs" hideIcon />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Scope & Pattern Controls */}
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <div>
+                            <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                              Phạm vi file (globs, phân tách bằng dấu phẩy)
+                            </label>
+                            <input
+                              type="text"
+                              value={globsInput}
+                              onChange={(e) => {
+                                setGlobsInput(e.target.value);
+                                setDryRunResult(null);
+                              }}
+                              placeholder="**/*.ts, **/*.html"
+                              className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                              Loại trừ (excludeGlobs, tùy chọn)
+                            </label>
+                            <input
+                              type="text"
+                              value={excludeGlobsInput}
+                              onChange={(e) => {
+                                setExcludeGlobsInput(e.target.value);
+                                setDryRunResult(null);
+                              }}
+                              placeholder="**/*.spec.ts, src/legacy/**"
+                              className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+
+                        {/* ast-grep Structural Pattern & Auto-Fix Panel */}
+                        {draftRule.engine === 'ast-grep' && (
+                          <div className="flex flex-col gap-2.5 rounded-xl bg-[var(--bg-surface-2)]/45 p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/18 px-2.5 py-0.5 text-[10.5px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                <Cpu className="h-3 w-3" />
+                                <span>ast-grep</span>
+                                <span className="opacity-75">·</span>
+                                <span>AST Structural · Rust</span>
+                              </span>
+
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
+                                  Ngôn ngữ:
+                                </span>
+                                <div className="inline-flex rounded-lg bg-[var(--bg-surface)] p-0.5">
+                                  {AST_GREP_LANGUAGES.map((lang) => {
+                                    const active = astGrepLanguageInput === lang;
+                                    return (
+                                      <button
+                                        key={lang}
+                                        type="button"
+                                        onClick={() => {
+                                          setAstGrepLanguageInput(lang);
+                                          setDryRunResult(null);
+                                          setDraftRule((prev) =>
+                                            prev ? { ...prev, astGrepLanguage: lang } : prev
+                                          );
+                                        }}
+                                        className={`rounded-md px-2 py-0.5 font-mono text-[10.5px] font-medium transition-colors ${
+                                          active
+                                            ? 'bg-cyan-500/20 font-semibold text-cyan-700 dark:text-cyan-300'
+                                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                        }`}
+                                      >
+                                        {lang}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            </div>
+
+
+                            <div>
+                              <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                                Structural Pattern (ast-grep)
+                              </label>
+                              <input
+                                type="text"
+                                value={patternInput}
+                                onChange={(e) => {
+                                  setPatternInput(e.target.value);
+                                  setDryRunResult(null);
+                                }}
+                                placeholder="VD: effect(() => { $$$A $SIG.set($$$V) $$$B })"
+                                className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                                <Wrench className="h-3 w-3 text-cyan-700 dark:text-cyan-300" />
+                                <span>Auto-Fix Pattern (1-click GitHub Suggestion)</span>
+                                <span className="text-[10px] font-normal text-[var(--text-muted)]">
+                                  (tùy chọn)
+                                </span>
+                              </label>
+                              <input
+                                type="text"
+                                value={fixPatternInput}
+                                onChange={(e) => {
+                                  setFixPatternInput(e.target.value);
+                                  setDryRunResult(null);
+                                }}
+                                placeholder="VD: this.tokenStorage.set($KEY, $VAL)"
+                                className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Regex Pattern Input (for regex rules) */}
+                        {draftRule.engine !== 'ast-grep' &&
+                          (draftRule.engine === 'ast-regex' ||
+                            (draftRule.engine === 'structure' && draftRule.pattern !== undefined)) && (
+                            <div>
+                              <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                                Biểu thức Regex (pattern)
+                              </label>
+                              <input
+                                type="text"
+                                value={patternInput}
+                                onChange={(e) => {
+                                  setPatternInput(e.target.value);
+                                  setDryRunResult(null);
+                                }}
+                                placeholder="Ví dụ: new\s+HttpClient\b"
+                                className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                              />
+                            </div>
+                          )}
+
+                        {/* Allowed / Disallowed Paths (for structure rules) */}
+                        {draftRule.engine === 'structure' && (
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                            <div>
+                              <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                                Thư mục hợp lệ (allowedPaths)
+                              </label>
+                              <input
+                                type="text"
+                                value={allowedPathsInput}
+                                onChange={(e) => {
+                                  setAllowedPathsInput(e.target.value);
+                                  setDryRunResult(null);
+                                }}
+                                placeholder="src/app/shared/constants/**"
+                                className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10.5px] font-medium text-[var(--text-secondary)]">
+                                Thư mục cấm đặt (disallowedPaths)
+                              </label>
+                              <input
+                                type="text"
+                                value={disallowedPathsInput}
+                                onChange={(e) => {
+                                  setDisallowedPathsInput(e.target.value);
+                                  setDryRunResult(null);
+                                }}
+                                placeholder="**/components/**"
+                                className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Compiled JSON */}
+                        <details>
+                          <summary className="cursor-pointer text-[10.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+                            Xem cấu hình JSON
+                          </summary>
+                          <pre className="mt-2 max-h-44 overflow-auto rounded-lg bg-[var(--bg-code)] p-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                            {JSON.stringify(effectivePreviewRule, null, 2)}
+                          </pre>
+                        </details>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: DEDICATED REPO MARKDOWN / GUIDELINES IMPORT WORKSPACE */}
+          {tab === 'import' && hasRepo && (
+            <div className="flex flex-col gap-3.5">
+              <div className="flex flex-col gap-3 rounded-2xl bg-[var(--bg-surface-2)]/45 p-4">
+                {/* Row 1: Summary + Select All + Primary Extract CTA */}
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                      {discoveredFiles.length > 0
+                        ? `Tài liệu quy ước & bài học trong repo (${discoveredFiles.length} file)`
+                        : 'Import quy tắc từ AGENTS.md / CLAUDE.md / docs/*.md'}
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      {discoveredFiles.length > 0
+                        ? `Đã chọn ${selectedDiscoveredPaths.size}/${discoveredFiles.length} file${
+                            totalEstimatedImportRules > 0
+                              ? ` · Ước tính ~${totalEstimatedImportRules} rule`
+                              : ''
+                          } · Tự động gắn phạm vi (BE, FE, Mobile...)`
+                        : 'Thêm đường dẫn file .md bên dưới để trích xuất rule tự động.'}
+                    </p>
+                  </div>
+
+                  {discoveredFiles.length > 0 && (
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={importingRepoRules}
+                        onClick={() => {
+                          if (selectedDiscoveredPaths.size === discoveredFiles.length) {
+                            setSelectedDiscoveredPaths(new Set());
+                          } else {
+                            setSelectedDiscoveredPaths(
+                              new Set(discoveredFiles.map((f) => f.relativePath))
+                            );
+                          }
+                        }}
+                        className="rounded-xl bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        {selectedDiscoveredPaths.size === discoveredFiles.length
+                          ? 'Bỏ chọn tất cả'
+                          : 'Chọn tất cả'}
+                      </button>
+                      {importingRepoRules && (
+                        <button
+                          type="button"
+                          onClick={handleCancelImportRepoRules}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-rose-500/16 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 dark:text-rose-300"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          <span>Hủy</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={
+                          importingRepoRules ||
+                          savingImportedRules ||
+                          selectedDiscoveredPaths.size === 0
+                        }
+                        onClick={() => void handleImportRepoRules()}
+                        className="prism-btn-glow inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-50"
+                      >
+                        {importingRepoRules ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {importingRepoRules
+                            ? `Đang trích xuất${importElapsedSec > 0 ? ` (${importElapsedSec}s)` : ''}…`
+                            : `Xem trước Rule (${selectedDiscoveredPaths.size}/${discoveredFiles.length})`}
+                        </span>
+                        {importCompiler !== 'heuristic' && (
+                          <span className="rounded-full bg-white/20 px-1.5 py-0 font-mono text-[9.5px] font-bold">
+                            AI
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Row 2: Unified Extraction Mode Switcher */}
+                {discoveredFiles.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      data-ui-guide="rule-import-mode"
+                      className="flex flex-wrap items-center gap-2"
+                    >
+                      <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                        Chế độ trích xuất:
+                      </span>
+                      <div className="inline-flex items-center gap-0.5 rounded-xl bg-[var(--bg-canvas)]/80 p-0.5">
+                        {(
+                          [
+                            [
+                              'heuristic',
+                              'Nhanh (<1s)',
+                              'Phân tích trực tiếp bằng Heuristic/AST, tức thì và không tốn token AI (Khuyên dùng).'
+                            ],
+                            [
+                              'claude-cli',
+                              'Claude',
+                              'Dùng Claude Sub tinh chỉnh theo batch (tự fallback về Heuristic nếu quá hạn mức hoặc lỗi).'
+                            ],
+                            [
+                              'codex-cli',
+                              'Codex',
+                              'Dùng Codex Sub tinh chỉnh theo batch (tự fallback về Heuristic nếu quá hạn mức hoặc lỗi).'
+                            ]
+                          ] as const
+                        ).map(([id, label, tip]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            title={tip}
+                            disabled={importingRepoRules}
+                            onClick={() => setImportCompiler(id)}
+                            className={`inline-flex items-center gap-1 rounded-[9px] px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                              importCompiler === id
+                                ? 'bg-[var(--bg-surface)] text-violet-700 shadow-xs dark:text-violet-300'
+                                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <span>{label}</span>
+                            {id !== 'heuristic' && <AiBadge size="xs" hideIcon />}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {importingRepoRules && importCompiler !== 'heuristic' && (
+                      <span className="text-[10.5px] text-indigo-700 dark:text-indigo-300">
+                        Đang xử lý song song bằng{' '}
+                        {importCompiler === 'codex-cli' ? 'Codex Sub' : 'Claude Sub'} · bấm Hủy bất
+                        cứ lúc nào.
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Row 3: Clean 2-Column File Picker Grid */}
+                {discoveredFiles.length > 0 && (
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    {discoveredFiles.map((file) => {
+                      const selected = selectedDiscoveredPaths.has(file.relativePath);
+                      const scopeLabel = file.scopeLabel || 'Chung';
+                      const scopeGlobHint =
+                        file.scopeGlobs && file.scopeGlobs.length > 0
+                          ? file.scopeGlobs.join(', ')
+                          : '**/*';
+                      return (
+                        <label
+                          key={file.relativePath}
+                          title={`${file.relativePath} · Phạm vi tự động: ${scopeGlobHint}\n\n${file.preview}`}
+                          className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 transition-colors ${
+                            selected
+                              ? 'bg-[var(--bg-surface)]'
+                              : 'bg-[var(--bg-surface)]/45 opacity-60 hover:opacity-90'
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={selected}
+                              onChange={() =>
+                                setSelectedDiscoveredPaths((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(file.relativePath)) {
+                                    next.delete(file.relativePath);
+                                  } else {
+                                    next.add(file.relativePath);
+                                  }
+                                  return next;
+                                })
+                              }
+                              className="h-3.5 w-3.5 shrink-0 rounded accent-violet-600"
+                            />
+                            <span
+                              className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${getScopeBadgeClass(
+                                scopeLabel
+                              )}`}
+                            >
+                              {scopeLabel}
+                            </span>
+                            <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                              {file.relativePath}
+                            </span>
+                          </span>
+                          {file.estimatedRuleCount > 0 && (
+                            <span className="shrink-0 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] tabular-nums">
+                              ~{file.estimatedRuleCount}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Row 4: Add Custom Markdown File */}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={extraDocPathInput}
+                    onChange={(e) => setExtraDocPathInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleAddExtraDocFile();
+                      }
+                    }}
+                    placeholder="Thêm file .md khác trong repo (vd: docs/project-lessons.md, services/AGENTS.md)..."
+                    className="min-w-0 flex-1 rounded-xl bg-[var(--bg-surface)] px-3 py-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!extraDocPathInput.trim() || addingExtraDoc}
+                    onClick={() => void handleAddExtraDocFile()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[var(--bg-surface)] px-3 py-2 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                  >
+                    {addingExtraDoc ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Plus className="h-3 w-3" />
+                    )}
+                    <span>Thêm file</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Spacious Extracted Rules Preview Table */}
+              {importedPreviewRules.length > 0 && (
+                <div className="flex flex-col gap-2.5 rounded-2xl bg-[var(--bg-surface-2)]/45 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[var(--text-primary)]">
+                      Xem trước {importedPreviewRules.length} rule tự gắn phạm vi (chưa lưu)
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={savingImportedRules}
+                        onClick={() => {
+                          const allVisibleSelected = visiblePreviewRules.every((r) =>
+                            selectedImportRuleIds.has(r.id)
+                          );
+                          setSelectedImportRuleIds((prev) => {
+                            const next = new Set(prev);
+                            for (const r of visiblePreviewRules) {
+                              if (allVisibleSelected) next.delete(r.id);
+                              else next.add(r.id);
+                            }
+                            return next;
+                          });
+                        }}
+                        className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        {visiblePreviewRules.every((r) => selectedImportRuleIds.has(r.id))
+                          ? 'Bỏ chọn nhóm'
+                          : 'Chọn nhóm'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingImportedRules}
+                        onClick={() => {
+                          setImportedPreviewRules([]);
+                          setSelectedImportRuleIds(new Set());
+                          setPreviewScopeFilter('all');
+                        }}
+                        className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        Hủy
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingImportedRules || selectedImportRuleIds.size === 0}
+                        onClick={() => void handleConfirmSaveImportedRules()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        {savingImportedRules ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Download className="h-3 w-3" />
+                        )}
+                        <span>
+                          Lưu {selectedImportRuleIds.size}/{importedPreviewRules.length} rule đã
+                          chọn
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {previewScopes.length > 1 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewScopeFilter('all')}
+                        className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                          previewScopeFilter === 'all'
+                            ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
+                            : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        Tất cả ({importedPreviewRules.length})
+                      </button>
+                      {previewScopes.map(([label, count]) => (
+                        <button
+                          key={label}
+                          type="button"
+                          onClick={() => setPreviewScopeFilter(label)}
+                          className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                            previewScopeFilter === label
+                              ? getScopeBadgeClass(label)
+                              : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {label} ({count})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex max-h-[320px] flex-col gap-1.5 overflow-y-auto pr-0.5">
+                    {visiblePreviewRules.map((rule) => {
+                      const checked = selectedImportRuleIds.has(rule.id);
+                      const scopeLabel = inferRuleScopeLabel(rule);
+                      return (
+                        <label
+                          key={rule.id}
+                          className="flex cursor-pointer items-start gap-2.5 rounded-xl bg-[var(--bg-surface)] px-3 py-2 text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedImportRuleIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(rule.id)) next.delete(rule.id);
+                                else next.add(rule.id);
+                                return next;
+                              })
+                            }
+                            className="mt-0.5 h-3.5 w-3.5 rounded accent-violet-600"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`rounded px-1.5 py-0 text-[9.5px] font-semibold ${getScopeBadgeClass(
+                                  scopeLabel
+                                )}`}
+                              >
+                                {scopeLabel}
+                              </span>
+                              <span className="font-semibold text-[var(--text-primary)]">
+                                {rule.name}
+                              </span>
+                              {rule.engine === 'ai-scoped' ? (
+                                <AiBadge
+                                  size="xs"
+                                  label="AI · ai-scoped"
+                                  title="Quy tắc ngữ nghĩa chạy bằng AI (Claude/Codex) — chỉ kích hoạt khi bật động cơ AI"
+                                />
+                              ) : (
+                                <code className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-muted)]">
+                                  {rule.engine}
+                                </code>
+                              )}
+                              <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-[var(--text-secondary)]">
+                                {rule.severity}
+                              </span>
+                              {rule.globs.length > 0 && (
+                                <code className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 font-mono text-[9.5px] text-indigo-700 dark:text-indigo-300">
+                                  {rule.globs[0]}
+                                </code>
+                              )}
+                            </div>
+                            <p className="mt-0.5 line-clamp-2 text-[10.5px] text-[var(--text-muted)]">
+                              {rule.promptInstruction || rule.pattern || rule.description}
+                            </p>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {importResultMsg && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/12 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>{importResultMsg}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTab('rules')}
+                    className="shrink-0 rounded-lg bg-emerald-500/18 px-2.5 py-1 text-[11px] font-semibold transition-colors hover:bg-emerald-500/28"
+                  >
+                    Xem Bộ Rule →
+                  </button>
                 </div>
               )}
             </div>
@@ -2318,15 +2453,23 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 text-[10px] text-[var(--text-secondary)]">
                               {CATEGORY_LABEL[rule.category]}
                             </span>
-                            <span
-                              className={`rounded px-1.5 py-0 font-mono text-[10px] ${
-                                rule.engine === 'ast-grep'
-                                  ? 'bg-cyan-500/18 font-semibold text-cyan-700 dark:text-cyan-300'
-                                  : 'bg-violet-500/12 text-violet-700 dark:text-violet-300'
-                              }`}
-                            >
-                              {rule.engine}
-                            </span>
+                            {rule.engine === 'ai-scoped' ? (
+                              <AiBadge
+                                size="xs"
+                                label="AI · ai-scoped"
+                                title="Quy tắc ngữ nghĩa chạy bằng AI (Claude/Codex) — chỉ kích hoạt khi bật động cơ AI"
+                              />
+                            ) : (
+                              <span
+                                className={`rounded px-1.5 py-0 font-mono text-[10px] ${
+                                  rule.engine === 'ast-grep'
+                                    ? 'bg-cyan-500/18 font-semibold text-cyan-700 dark:text-cyan-300'
+                                    : 'bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                                }`}
+                              >
+                                {rule.engine}
+                              </span>
+                            )}
 
                             {rule.engine === 'ast-grep' && rule.fixPattern && (
                               <span className="rounded bg-emerald-500/14 px-1.5 py-0 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
@@ -2337,7 +2480,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             {/* Precision Scoreboard Badge */}
                             {ruleStats && precisionPct !== null && (
                               <span
-                                title={`Đã chốt: ${ruleStats.accepted} · Bỏ qua: ${ruleStats.dismissed} · Báo sai (FP): ${ruleStats.falsePositives}`}
+                                title={`Đã chấp nhận: ${ruleStats.accepted} · Bỏ qua: ${ruleStats.dismissed} · Báo sai (FP): ${ruleStats.falsePositives}`}
                                 className={`rounded-full px-2 py-0 font-mono text-[10px] font-semibold tabular-nums ${
                                   ruleStats.suggestDisable
                                     ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
@@ -2361,7 +2504,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                             {/* Shadow Badge */}
                             {isShadow && (
                               <span className="rounded bg-amber-500/14 px-1.5 py-0 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                                Shadow
+                                Chỉ theo dõi
                               </span>
                             )}
 
@@ -2409,14 +2552,15 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                           {/* 1-Click Shadow <-> Enforce Toggle */}
                           <button
                             type="button"
+                            data-ui-guide="rule-shadow-enforce"
                             disabled={!hasRepo}
                             onClick={() => void handleToggleRuleMode(rule)}
                             title={
                               !hasRepo
                                 ? 'Hãy nạp một repository trước để thay đổi chế độ Rule'
                                 : isShadow
-                                  ? 'Đang ở Shadow Mode — bấm để chuyển sang Enforce'
-                                  : 'Đang ở Enforce — bấm để chuyển sang Shadow Mode (theo dõi độ chính xác)'
+                                  ? 'Đang chỉ theo dõi — bấm để bật thật (trừ điểm PR, đưa vào review)'
+                                  : 'Đang bật thật — bấm để chuyển sang chỉ theo dõi (đo độ chính xác, chưa trừ điểm)'
                             }
                             className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                               isShadow
@@ -2424,7 +2568,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:brightness-105'
                             }`}
                           >
-                            {isShadow ? 'Shadow → Enforce' : 'Enforce → Shadow'}
+                            {isShadow ? '→ Bật thật' : '→ Chỉ theo dõi'}
                           </button>
 
                           {/* Edit / Dry-Run in Tab 1 */}

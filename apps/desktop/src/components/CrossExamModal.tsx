@@ -39,6 +39,7 @@ import {
   SEVERITY_META,
   SOURCE_META
 } from '../utils/format';
+import { AiBadge } from './AiBadge';
 
 export interface CrossExamModalProps {
   isOpen: boolean;
@@ -62,17 +63,17 @@ const DEFENSE_OPTIONS: Array<{
 }> = [
   {
     value: 'auto',
-    label: 'Tự động đối lập (Claude ↔ Codex)',
+    label: 'Tự động đối lập (Claude ↔ Codex · AI)',
     shortDesc: 'Lỗi Claude tìm → Codex phản biện & ngược lại'
   },
   {
     value: 'codex-cli',
-    label: 'Codex phản biện',
+    label: 'Codex phản biện (AI)',
     shortDesc: 'Dùng OpenAI Codex CLI làm luật sư & thẩm phán'
   },
   {
     value: 'claude-cli',
-    label: 'Claude phản biện',
+    label: 'Claude phản biện (AI)',
     shortDesc: 'Dùng Claude Code CLI làm luật sư & thẩm phán'
   }
 ];
@@ -96,7 +97,7 @@ const STATUS_META: Record<
     badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
     ringClass: 'ring-1 ring-inset ring-emerald-500/25',
     barClass: 'bg-emerald-500',
-    actionHint: 'Khuyên giữ (Chốt)'
+    actionHint: 'Khuyên giữ (Chấp nhận)'
   },
   disputed: {
     label: 'Tranh luận (Disputed)',
@@ -191,7 +192,7 @@ function decisionPill(decision: FindingDecision): { label: string; className: st
   switch (decision) {
     case 'accepted':
       return {
-        label: 'Đã chốt',
+        label: 'Đã chấp nhận',
         className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
       };
     case 'dismissed':
@@ -456,6 +457,7 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                       ? 'Hội Đồng Thẩm Phán · Đơn mô hình'
                       : 'Hội Đồng Thẩm Phán AI (Claude ↔ Codex)'}
                 </h2>
+                {!isDeterministicReport && <AiBadge size="sm" />}
                 {report && (
                   <span
                     className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold ${
@@ -565,6 +567,9 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
               <>
                 <Play className="h-3.5 w-3.5 fill-current" />
                 <span>Bắt đầu Thẩm định chéo</span>
+                <span className="rounded-full bg-white/20 px-1.5 py-0 font-mono text-[9.5px] font-bold">
+                  AI
+                </span>
               </>
             )}
           </button>
@@ -573,7 +578,10 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
         {/* Summary Strip (when report exists) */}
         {report && (
           <div className="shrink-0 bg-[var(--bg-canvas)]/55 px-5 py-3">
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <div
+              data-ui-guide="studio-cross-exam-verdict"
+              className="grid grid-cols-2 gap-2.5 sm:grid-cols-4"
+            >
               <div className="prism-card flex items-center justify-between rounded-xl px-3.5 py-2.5">
                 <div>
                   <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
@@ -764,10 +772,10 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                 )}
                 <span>
                   {isDeterministicReport
-                    ? 'Chốt tất cả Kiểm chứng tĩnh (0 token)'
+                    ? 'Chấp nhận tất cả Kiểm chứng tĩnh (0 token)'
                     : isSingleModelReport
-                      ? 'Chốt tất cả Xác nhận đơn mô hình'
-                      : 'Chốt tất cả Xác thực kép (2/2)'}
+                      ? 'Chấp nhận tất cả Xác nhận đơn mô hình'
+                      : 'Chấp nhận tất cả Xác thực kép (2/2)'}
                   {actionableConsensus.length > 0 ? ` · ${actionableConsensus.length}` : ''}
                 </span>
               </button>
@@ -824,7 +832,7 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                     Xác thực kép (2/2)
                   </div>
                   <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    Cả 2 phía đều xác nhận lỗi có thật trên mã nguồn — ưu tiên chốt ngay.
+                    Cả 2 phía đều xác nhận lỗi có thật trên mã nguồn — ưu tiên chấp nhận ngay.
                   </p>
                 </div>
                 <div className="prism-card rounded-xl p-3">
@@ -1044,7 +1052,7 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                             className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusMeta.badgeClass}`}
                           >
                             {verdict.recommendedAction === 'keep'
-                              ? 'Khuyên giữ (Chốt)'
+                              ? 'Khuyên giữ (Chấp nhận)'
                               : verdict.recommendedAction === 'dismiss'
                                 ? 'Khuyên bỏ qua / báo sai'
                                 : 'Cần Tech Lead xem'}
@@ -1116,7 +1124,7 @@ export const CrossExamModal: React.FC<CrossExamModalProps> = ({
                           ) : (
                             <Check className="h-3.5 w-3.5" />
                           )}
-                          <span>Giữ (Chốt)</span>
+                          <span>Chấp nhận</span>
                         </button>
 
                         <button

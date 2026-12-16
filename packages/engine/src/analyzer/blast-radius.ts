@@ -206,8 +206,6 @@ function extractDeletedExportedSymbols(
 interface UnitTarget {
   unit: AngularUnit;
   ownFiles: Set<string>;
-  ownDirPrefixes: string[];
-  ownModuleStems: string[];
   symbols: Set<string>;
   callerByFile: Map<string, { caller: BlastRadiusCaller; isImportOnly: boolean }>;
   externalCallers: BlastRadiusCaller[];
@@ -307,9 +305,59 @@ function matchSpecifierAgainstTarget(
       return 'direct';
     }
     // Check if specifier points to an ancestor barrel (e.g. `../shared` or `../core/services`)
-    const dirPrefix = base === '.' ? '' : `${base.replace(/\/index$/, '')}/`;
+    // Avoid matching root `.` or ultra-broad top-level containers (`src`, `app`, `modules`) across deep unrelated folders.
+    if (base === '.' || base === '..' || base === '') return null;
+    const baseClean = base.replace(/\/index$/, '');
+    const dirPrefix = `${baseClean}/`;
+    const lastSeg = baseClean.split('/').pop()?.toLowerCase() ?? '';
+    const isUltraBroadContainer = /^(?:src|app|modules|features|pages)$/.test(lastSeg);
     for (const own of target.ownFiles) {
-      if (dirPrefix === '' || own.startsWith(dirPrefix)) {
+      if (own.startsWith(dirPrefix)) {
+        const remainder = own.slice(dirPrefix.length);
+        const depth = remainder.split('/').length;
+        if (isUltraBroadContainer && depth > 1) continue;
+        return 'barrel';
+      }
+    }
+    return null;
+  }
+
+  // Support `@/` and `~/` root aliases (commonly mapped to `src/` or repo root)
+  if (cleanedSpec.startsWith('@/') || cleanedSpec.startsWith('~/')) {
+    const subPath = cleanedSpec.slice(2).replace(/^\/+/, '');
+    if (!subPath) return null;
+    const subLower = subPath.toLowerCase();
+    const subClean = subLower.replace(/\/index$/, '');
+    for (const own of target.ownFiles) {
+      const ownLower = own.replace(CODE_FILE_EXT_RE, '').toLowerCase();
+      if (
+        ownLower === subLower ||
+        ownLower === `src/${subLower}` ||
+        ownLower.endsWith(`/src/${subLower}`) ||
+        ownLower === `${subClean}/index` ||
+        ownLower === `src/${subClean}/index` ||
+        ownLower.endsWith(`/src/${subClean}/index`)
+      ) {
+        return 'direct';
+      }
+    }
+    const lastSeg = subClean.split('/').pop() ?? '';
+    const isUltraBroad = /^(?:src|app|modules|features|pages)$/.test(lastSeg);
+    const dirPrefix = `${subClean}/`;
+    const srcDirPrefix = `src/${subClean}/`;
+    for (const own of target.ownFiles) {
+      const ownLower = own.toLowerCase();
+      let remainder: string | null = null;
+      if (ownLower.startsWith(srcDirPrefix)) {
+        remainder = ownLower.slice(srcDirPrefix.length);
+      } else if (ownLower.startsWith(dirPrefix)) {
+        remainder = ownLower.slice(dirPrefix.length);
+      } else {
+        const idx = ownLower.indexOf(`/${srcDirPrefix}`);
+        if (idx >= 0) remainder = ownLower.slice(idx + 1 + srcDirPrefix.length);
+      }
+      if (remainder !== null) {
+        if (isUltraBroad && remainder.split('/').length > 1) continue;
         return 'barrel';
       }
     }
@@ -335,16 +383,23 @@ function matchSpecifierAgainstTarget(
     );
 
   if (withoutAlias) {
+    const withoutLower = withoutAlias.toLowerCase();
+    const withoutCleanLower = withoutLower.replace(/\/index$/, '');
+    const aliasWithSub = isKnownFolderAlias && aliasRoot ? `${aliasRoot}/${withoutCleanLower}` : null;
     for (const own of target.ownFiles) {
       const ownNoExt = own.replace(CODE_FILE_EXT_RE, '');
       const ownLower = ownNoExt.toLowerCase();
-      // Prevent `@shared/utils` from falsely matching `features/billing/utils.ts`!
-      if (
-        isKnownFolderAlias &&
-        aliasRoot &&
-        !ownLower.includes(`/${aliasRoot}/`) &&
-        !ownLower.startsWith(`${aliasRoot}/`)
-      ) {
+      if (aliasWithSub) {
+        // Strict segment match: `@app/form-config` matches `src/app/form-config.ts`,
+        // NEVER `src/app/modules/order/cart/form-config.ts`!
+        if (
+          ownLower === aliasWithSub ||
+          ownLower.endsWith(`/${aliasWithSub}`) ||
+          ownLower === `${aliasWithSub}/index` ||
+          ownLower.endsWith(`/${aliasWithSub}/index`)
+        ) {
+          return 'direct';
+        }
         continue;
       }
       if (
@@ -353,19 +408,18 @@ function matchSpecifierAgainstTarget(
         ownNoExt.endsWith(`/${withoutAlias}/index`)
       ) {
         // For non-folder org scopes (e.g. `@acme/utils`), require symbol check via `'barrel'`
-        return !aliasRoot || isKnownFolderAlias ? 'direct' : 'barrel';
+        return !aliasRoot ? 'direct' : 'barrel';
       }
     }
     // Check barrel directory alias (e.g. `@shared/utils` or `@core/services`)
     const seg = `/${withoutAlias.replace(/\/index$/, '')}/`;
+    const aliasDirPrefix = aliasWithSub ? `${aliasWithSub}/` : null;
     for (const own of target.ownFiles) {
       const ownLower = own.toLowerCase();
-      if (
-        isKnownFolderAlias &&
-        aliasRoot &&
-        !ownLower.includes(`/${aliasRoot}/`) &&
-        !ownLower.startsWith(`${aliasRoot}/`)
-      ) {
+      if (aliasDirPrefix) {
+        if (ownLower.startsWith(aliasDirPrefix) || ownLower.includes(`/${aliasDirPrefix}`)) {
+          return 'barrel';
+        }
         continue;
       }
       if (own.includes(seg) || own.startsWith(`${withoutAlias}/`)) {
@@ -445,12 +499,12 @@ function verifyTsCandidateFile(
   inPr: boolean,
   targets: UnitTarget[],
   sourceFileCache?: Map<string, ts.SourceFile>,
-): void {
+): boolean {
   let sf: ts.SourceFile;
   try {
     sf = getOrParseSourceFile(relPath, content, sourceFileCache);
   } catch {
-    return;
+    return false;
   }
 
   const lines = content.split('\n');
@@ -561,6 +615,112 @@ function verifyTsCandidateFile(
     const snippet = (lines[chosenLine - 1] ?? '').trim();
     addCallerToTarget(target, relPath, chosenLine, chosenSym, snippet, inPr, !usage);
   }
+  return matchedByTarget.size > 0;
+}
+
+function collectReferencedTargets(
+  node: ts.Node,
+  importedTargets: Map<string, Set<UnitTarget>>,
+): Set<UnitTarget> {
+  const found = new Set<UnitTarget>();
+  const visit = (cur: ts.Node): void => {
+    if (ts.isIdentifier(cur)) {
+      const parent = cur.parent;
+      if (parent && ts.isPropertyAssignment(parent) && parent.name === cur) return;
+      if (parent && ts.isPropertyAccessExpression(parent) && parent.name === cur) return;
+      const targetsForIdent = importedTargets.get(cur.text);
+      if (targetsForIdent) {
+        for (const t of targetsForIdent) found.add(t);
+      }
+      return;
+    }
+    ts.forEachChild(cur, visit);
+  };
+  visit(node);
+  return found;
+}
+
+function extractCompanionTargetBindings(
+  compTsRel: string,
+  compTsContent: string,
+  targets: UnitTarget[],
+  sourceFileCache?: Map<string, ts.SourceFile>,
+): Map<string, Set<UnitTarget>> | null {
+  let compSf: ts.SourceFile;
+  try {
+    compSf = getOrParseSourceFile(compTsRel, compTsContent, sourceFileCache);
+  } catch {
+    return null;
+  }
+
+  const symbolTargets = new Map<string, Set<UnitTarget>>();
+  const bind = (ident: string, target: UnitTarget): void => {
+    let set = symbolTargets.get(ident);
+    if (!set) {
+      set = new Set<UnitTarget>();
+      symbolTargets.set(ident, set);
+    }
+    set.add(target);
+  };
+
+  for (const stmt of compSf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !stmt.importClause || !ts.isStringLiteral(stmt.moduleSpecifier)) {
+      continue;
+    }
+    const spec = stmt.moduleSpecifier.text;
+    const clause = stmt.importClause;
+
+    for (const target of targets) {
+      if (target.ownFiles.has(compTsRel)) continue;
+      const kind = matchSpecifierAgainstTarget(compTsRel, spec, target);
+      if (!kind) continue;
+
+      if (clause.name) {
+        const defName = clause.name.text;
+        if (kind === 'direct' || target.symbols.has(defName)) {
+          bind(defName, target);
+        }
+      }
+      if (clause.namedBindings) {
+        if (ts.isNamespaceImport(clause.namedBindings) && kind === 'direct') {
+          bind(clause.namedBindings.name.text, target);
+        } else if (ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            const exportedName = (el.propertyName ?? el.name).text;
+            const localName = el.name.text;
+            if (kind === 'direct' || target.symbols.has(exportedName)) {
+              // Bind localName only so aliased imports (`import { A as B }`) do not leak `A`
+              bind(localName, target);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Forward Angular component class properties & getters that expose imported symbols to the HTML template
+  // e.g. `readonly cfg = FORM_CONFIG;`, `readonly cfg = signal(FORM_CONFIG);`, `get cfg() { return FORM_CONFIG; }`
+  if (symbolTargets.size > 0) {
+    const importedSnapshot = new Map(symbolTargets);
+    for (const stmt of compSf.statements) {
+      if (!ts.isClassDeclaration(stmt)) continue;
+      for (const member of stmt.members) {
+        if (ts.isPropertyDeclaration(member) && ts.isIdentifier(member.name) && member.initializer) {
+          const forwarded = collectReferencedTargets(member.initializer, importedSnapshot);
+          for (const t of forwarded) {
+            bind(member.name.text, t);
+          }
+        } else if (ts.isGetAccessorDeclaration(member) && ts.isIdentifier(member.name) && member.body) {
+          const forwarded = collectReferencedTargets(member.body, importedSnapshot);
+          for (const t of forwarded) {
+            bind(member.name.text, t);
+          }
+        }
+      }
+    }
+  }
+
+  return symbolTargets;
 }
 
 function verifyHtmlCandidateFile(
@@ -569,8 +729,15 @@ function verifyHtmlCandidateFile(
   inPr: boolean,
   allWatchedSymbols: Set<string>,
   symbolToTargets: Map<string, UnitTarget[]>,
-  companionTsImportedSymbols?: Set<string>,
+  companionSymbolTargets?: Map<string, Set<UnitTarget>> | null,
 ): void {
+  // If a companion `.ts` component exists and was parsed, only attribute HTML symbol usage to the
+  // exact UnitTarget(s) that the companion `.ts` actually imported from! This prevents sibling files
+  // with identical exported names (e.g. `form-config.ts` across different modules) from polluting each other.
+  if (companionSymbolTargets && companionSymbolTargets.size === 0) {
+    return;
+  }
+
   const stripped = stripMultiLineHtmlComments(content);
   const rawLines = content.split('\n');
   const strippedLines = stripped.split('\n');
@@ -588,11 +755,17 @@ function verifyHtmlCandidateFile(
       let m: RegExpExecArray | null;
       while ((m = IDENTIFIER_RE.exec(expr)) !== null) {
         const ident = m[0];
-        if (!allWatchedSymbols.has(ident)) continue;
-        // If companion .ts exists, require the symbol to actually be imported/declared by the component
-        if (companionTsImportedSymbols && !companionTsImportedSymbols.has(ident)) continue;
-        const owners = symbolToTargets.get(ident);
-        if (!owners) continue;
+        let owners: Iterable<UnitTarget> | undefined;
+        if (companionSymbolTargets) {
+          owners = companionSymbolTargets.get(ident);
+          if (!owners) continue;
+        } else {
+          if (!allWatchedSymbols.has(ident)) continue;
+          const fallbackOwners = symbolToTargets.get(ident);
+          // Without a companion `.ts`, only attribute unambiguous symbols (avoid cross-polluting sibling files)
+          if (!fallbackOwners || fallbackOwners.length !== 1) continue;
+          owners = fallbackOwners;
+        }
         const snippet = (rawLines[idx] ?? '').trim();
         for (const target of owners) {
           addCallerToTarget(target, relPath, idx + 1, ident, snippet, inPr, false);
@@ -853,24 +1026,18 @@ export async function computeBlastRadius(
     }
 
     const ownFiles = new Set<string>();
-    const ownDirPrefixes = new Set<string>();
-    const ownModuleStems = new Set<string>();
     const symbolSet = new Set<string>();
 
     for (const f of unit.files) {
       const norm = f.path.replace(/\\/g, '/').replace(/^\.\//, '');
       ownFiles.add(norm);
-      ownDirPrefixes.add(path.posix.dirname(norm));
       const stem = path.posix.basename(norm).replace(CODE_FILE_EXT_RE, '');
-      if (stem.length >= 3) ownModuleStems.add(stem);
 
       if (f.oldPath) {
         const oldNorm = f.oldPath.replace(/\\/g, '/').replace(/^\.\//, '');
         ownFiles.add(oldNorm);
-        ownDirPrefixes.add(path.posix.dirname(oldNorm));
         const oldStem = path.posix.basename(oldNorm).replace(CODE_FILE_EXT_RE, '');
         if (oldStem.length >= 3) {
-          ownModuleStems.add(oldStem);
           allSearchTerms.add(oldStem);
         }
       }
@@ -919,8 +1086,6 @@ export async function computeBlastRadius(
     const target: UnitTarget = {
       unit,
       ownFiles,
-      ownDirPrefixes: Array.from(ownDirPrefixes),
-      ownModuleStems: Array.from(ownModuleStems),
       symbols: symbolSet,
       callerByFile: new Map<string, { caller: BlastRadiusCaller; isImportOnly: boolean }>(),
       externalCallers: [],
@@ -948,7 +1113,14 @@ export async function computeBlastRadius(
     if (isCodeSourceFile(relPath)) {
       verifyTsCandidateFile(relPath, content, true, targets, sourceFileCache);
     } else if (relPath.endsWith('.html')) {
-      verifyHtmlCandidateFile(relPath, content, true, allWatchedSymbols, symbolToTargets);
+      const compTsRel = relPath.replace(/\.html$/i, '.ts');
+      const compTsContent =
+        prContentByPath.get(compTsRel) ??
+        (await readExternalFileContent(resolvedRoot, compTsRel, headRef));
+      const companionBindings = compTsContent
+        ? extractCompanionTargetBindings(compTsRel, compTsContent, targets, sourceFileCache)
+        : null;
+      verifyHtmlCandidateFile(relPath, content, true, allWatchedSymbols, symbolToTargets, companionBindings);
     }
   }
 
@@ -969,6 +1141,7 @@ export async function computeBlastRadius(
 
   // Phase 3: Whole-file AST/comment-stripped verification on each external candidate file
   if (externalCandidates.length > 0) {
+    const verifiedHtmlFiles = new Set<string>();
     let cursor = 0;
     const workerCount = Math.min(FALLBACK_READ_CONCURRENCY, externalCandidates.length);
     await Promise.all(
@@ -979,41 +1152,55 @@ export async function computeBlastRadius(
           if (content === null) continue;
 
           if (isCodeSourceFile(relPath)) {
-            verifyTsCandidateFile(relPath, content, false, targets, sourceFileCache);
+            const matched = verifyTsCandidateFile(relPath, content, false, targets, sourceFileCache);
+            // If an external Angular component `.ts` matched a target, also inspect its sibling `.html`
+            // even if the template only references forwarded class properties/getters (not the raw symbol name).
+            if (matched && relPath.endsWith('.ts')) {
+              const siblingHtmlRel = relPath.replace(/\.ts$/i, '.html');
+              if (
+                !allPrFiles.has(siblingHtmlRel) &&
+                !verifiedHtmlFiles.has(siblingHtmlRel) &&
+                !isExcludedPath(siblingHtmlRel)
+              ) {
+                verifiedHtmlFiles.add(siblingHtmlRel);
+                const htmlContent = await readExternalFileContent(resolvedRoot, siblingHtmlRel, headRef);
+                if (htmlContent !== null) {
+                  const companionBindings = extractCompanionTargetBindings(
+                    relPath,
+                    content,
+                    targets,
+                    sourceFileCache,
+                  );
+                  verifyHtmlCandidateFile(
+                    siblingHtmlRel,
+                    htmlContent,
+                    false,
+                    allWatchedSymbols,
+                    symbolToTargets,
+                    companionBindings,
+                  );
+                }
+              }
+            }
           } else if (relPath.endsWith('.html')) {
-            // Load companion .ts file if present so HTML matches require real component import/binding
+            if (verifiedHtmlFiles.has(relPath)) continue;
+            verifiedHtmlFiles.add(relPath);
+            // Load companion .ts file if present so HTML matches bind ONLY to the exact UnitTarget(s)
+            // imported by the component's `.ts` file (prevents sibling basename/symbol cross-pollution).
             const compTsRel = relPath.replace(/\.html$/i, '.ts');
             const compTsContent =
               prContentByPath.get(compTsRel) ??
               (await readExternalFileContent(resolvedRoot, compTsRel, headRef));
-            let companionImported: Set<string> | undefined;
-            if (compTsContent) {
-              companionImported = new Set<string>();
-              try {
-                const compSf = getOrParseSourceFile(compTsRel, compTsContent, sourceFileCache);
-                for (const stmt of compSf.statements) {
-                  if (ts.isImportDeclaration(stmt) && stmt.importClause) {
-                    if (stmt.importClause.name) companionImported.add(stmt.importClause.name.text);
-                    const nb = stmt.importClause.namedBindings;
-                    if (nb && ts.isNamedImports(nb)) {
-                      for (const el of nb.elements) {
-                        companionImported.add(el.name.text);
-                        if (el.propertyName) companionImported.add(el.propertyName.text);
-                      }
-                    }
-                  }
-                }
-              } catch {
-                companionImported = undefined;
-              }
-            }
+            const companionBindings = compTsContent
+              ? extractCompanionTargetBindings(compTsRel, compTsContent, targets, sourceFileCache)
+              : null;
             verifyHtmlCandidateFile(
               relPath,
               content,
               false,
               allWatchedSymbols,
               symbolToTargets,
-              companionImported,
+              companionBindings,
             );
           }
         }

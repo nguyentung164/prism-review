@@ -99,6 +99,7 @@ export interface ActionConfirmModalProps {
   note?: string;
   confirmLabel: string;
   cancelLabel?: string;
+  secondaryAction?: { label: string; onClick: () => void };
   busy?: boolean;
   confirmDisabled?: boolean;
   onConfirm: () => void;
@@ -152,6 +153,7 @@ export const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
   note,
   confirmLabel,
   cancelLabel = 'Hủy',
+  secondaryAction,
   busy = false,
   confirmDisabled = false,
   onConfirm,
@@ -166,7 +168,7 @@ export const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
         e.preventDefault();
         e.stopPropagation();
         onCancel();
-      } else if (e.key === 'Enter' && !busy && !confirmDisabled) {
+      } else if (e.key === 'Enter' && !busy && !confirmDisabled && !secondaryAction) {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA') return;
         e.preventDefault();
@@ -176,7 +178,7 @@ export const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, busy, confirmDisabled, onCancel, onConfirm]);
+  }, [open, busy, confirmDisabled, secondaryAction, onCancel, onConfirm]);
 
   return (
     <MotionModal
@@ -228,7 +230,7 @@ export const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
 
         {banner}
 
-        <div className="flex flex-col gap-2 rounded-xl bg-[var(--bg-surface)]/80 p-3">
+        {bullets.length > 0 && <div className="flex flex-col gap-2 rounded-xl bg-[var(--bg-surface)]/80 p-3">
           {bullets.map((item, idx) => (
             <div key={idx} className="flex items-start gap-2.5 text-xs">
               <CheckCircle2
@@ -244,7 +246,7 @@ export const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
               </div>
             </div>
           ))}
-        </div>
+        </div>}
 
         {note && (
           <div className="flex items-start gap-2 rounded-xl bg-[var(--bg-surface-2)]/65 px-3 py-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
@@ -260,11 +262,12 @@ export const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
       <div className="flex items-center justify-end gap-2 bg-[var(--bg-elevated)]/65 px-5 py-3.5">
         <button
           type="button"
-          onClick={onCancel}
+          autoFocus={Boolean(secondaryAction)}
+          onClick={secondaryAction?.onClick ?? onCancel}
           disabled={busy}
           className="prism-pressable rounded-xl bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >
-          {cancelLabel}
+          {secondaryAction?.label ?? cancelLabel}
         </button>
         <button
           type="button"

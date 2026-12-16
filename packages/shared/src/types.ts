@@ -322,7 +322,13 @@ export type FindingCategory =
 
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';
 
-export type FindingSource = 'ast-100' | 'repo-dna' | 'claude-cli' | 'codex-cli' | 'human';
+export type FindingSource =
+  | 'ast-100'
+  | 'custom-rule'
+  | 'repo-dna'
+  | 'claude-cli'
+  | 'codex-cli'
+  | 'human';
 
 export type FindingDecision = 'pending' | 'accepted' | 'dismissed' | 'false-positive';
 
@@ -337,6 +343,8 @@ export interface Finding {
   category: FindingCategory;
   severity: FindingSeverity;
   source: FindingSource;
+  /** Optional rule engine that emitted this finding (distinguishes `ast-regex`/`structure` from verified AST) */
+  ruleEngine?: RuleEngineKind;
   ruleId: string;
   ruleName: string;
   title: string;
@@ -570,6 +578,8 @@ export interface ReviewRun {
   previousRunId?: string;
   /** Head commit SHA when this run was scanned (for True Round-2 Diff) */
   headCommitSha?: string;
+  /** The reviewer's explicit decision for this scanned snapshot. */
+  reviewCompletion?: ReviewCompletion;
   /** File paths changed between previousRunId.headCommitSha and current headCommitSha */
   changedFilesSincePrevRun?: string[];
   /** Synced existing GitHub PR review comments & threads (anti-duplicate + read replies) */
@@ -680,6 +690,34 @@ export interface CompileRuleResponse {
 }
 
 export type GitHubPublishMode = 'pending-draft' | 'comment' | 'request-changes' | 'approve';
+
+export type ReviewCompletionMode = 'local' | 'approve' | 'request-changes';
+
+export interface ReviewCompletion {
+  mode: ReviewCompletionMode;
+  completedAt: string;
+  reviewUrl?: string;
+  /** Reviewer's progress at the time of confirmation. Legacy receipts may omit it. */
+  reviewProgress?: {
+    reviewedUnitIds: string[];
+    totalUnitCount: number;
+  };
+}
+
+export interface ReviewCompletionTarget {
+  status: 'ready' | 'local-only' | 'stale' | 'unavailable';
+  message?: string;
+}
+
+export interface CompleteReviewRequest {
+  mode: ReviewCompletionMode;
+  reviewedUnitIds: string[];
+  acceptedFindingIds: string[];
+}
+
+export type CompleteReviewResult =
+  | { completion: ReviewCompletion }
+  | { target?: ReviewCompletionTarget; error: string };
 
 export interface GitHubPublishRequest {
   runId: string;
@@ -1462,6 +1500,8 @@ export interface AiTokenUsage {
 export interface AiAccountQuotaConfig {
   billingMode: AiAccountBillingMode;
   planLabel: string;
+  /** Empty or absent keeps the CLI's default model. */
+  defaultModel?: string;
   inputPricePer1M: number;
   outputPricePer1M: number;
   monthlyLimitUsd: number; // 0 = unlimited
@@ -1522,6 +1562,9 @@ export interface AiBudgetStatusResponse {
   monthUsage: {
     inputTokens: number;
     outputTokens: number;
+    /** Server-side prompt cache read tokens (billed at ~0.1x, tracked separately from fresh totalTokens) */
+    cacheReadTokens?: number;
+    /** Fresh billable tokens (`inputTokens + outputTokens`), excluding prompt cache reads */
     totalTokens: number;
     costUsd: number;
     savedTokens: number;
@@ -1531,12 +1574,17 @@ export interface AiBudgetStatusResponse {
     cacheHits: number;
     claudeCostUsd: number;
     claudeTokens: number;
+    claudeCacheReadTokens?: number;
     codexCostUsd: number;
     codexTokens: number;
+    codexCacheReadTokens?: number;
   };
   todayUsage: {
     inputTokens: number;
     outputTokens: number;
+    /** Server-side prompt cache read tokens today (tracked separately from daily fresh token caps) */
+    cacheReadTokens?: number;
+    /** Fresh billable tokens today (`inputTokens + outputTokens`), enforced against dailyTokenLimit */
     totalTokens: number;
     costUsd: number;
     savedTokens: number;
@@ -1544,7 +1592,9 @@ export interface AiBudgetStatusResponse {
     batchesCount: number;
     cacheHits: number;
     claudeTokens: number;
+    claudeCacheReadTokens?: number;
     codexTokens: number;
+    codexCacheReadTokens?: number;
   };
   cacheStats: {
     cachedEntries: number;
@@ -1601,7 +1651,7 @@ export type CrossExamStatus = 'verified-consensus' | 'disputed' | 'refuted' | 's
 export interface CrossExamVerdict {
   findingId: string;
   status: CrossExamStatus;
-  prosecutorProvider: 'claude-cli' | 'codex-cli' | 'ast-100' | 'repo-dna' | 'human';
+  prosecutorProvider: 'claude-cli' | 'codex-cli' | 'ast-100' | 'custom-rule' | 'repo-dna' | 'human';
   defenseProvider: 'claude-cli' | 'codex-cli' | 'deterministic';
   prosecutorSummary: string;
   defenseArgument: string;

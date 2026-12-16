@@ -273,16 +273,26 @@ export function buildDefaultGitHubSummary(run: ReviewRun, findings: Finding[]): 
 
   let duplicate = 0;
   let ast = 0;
+  let customRules = 0;
   let security = 0;
   let aiLogic = 0;
   let human = 0;
   let other = 0;
 
   for (const f of findings) {
+    const isCustomStatic =
+      f.source === 'custom-rule' ||
+      f.ruleEngine === 'ast-regex' ||
+      f.ruleEngine === 'structure' ||
+      f.id.startsWith('ast-regex-') ||
+      f.id.startsWith('ast-struct-');
+
     if (f.source === 'human') {
       human++;
     } else if (f.category === 'duplicate') {
       duplicate++;
+    } else if (isCustomStatic) {
+      customRules++;
     } else if (f.category === 'security') {
       security++;
     } else if (f.source === 'ast-100' || f.category === 'ast') {
@@ -299,13 +309,14 @@ export function buildDefaultGitHubSummary(run: ReviewRun, findings: Finding[]): 
   }
 
   const parts: string[] = [];
-  if (duplicate > 0) parts.push(`${duplicate} trùng lặp tài sản chung`);
+  if (duplicate > 0) parts.push(`${duplicate} trùng lặp code`);
   if (security > 0) parts.push(`${security} bảo mật`);
   if (ast > 0) parts.push(`${ast} lỗi cứng AST`);
+  if (customRules > 0) parts.push(`${customRules} quy tắc dự án`);
   if (aiLogic > 0) parts.push(`${aiLogic} phân tích AI/logic`);
   if (human > 0) parts.push(`${human} ghi chú reviewer`);
   if (other > 0) parts.push(`${other} cấu trúc/nhất quán`);
 
   const detailSuffix = parts.length > 0 ? ` (${parts.join(', ')})` : '';
-  return `${header}\n\n${scopeLine}\n- Chốt **${findings.length} nhận xét** cần xử lý${detailSuffix}.`;
+  return `${header}\n\n${scopeLine}\n- Chấp nhận **${findings.length} nhận xét** cần xử lý${detailSuffix}.`;
 }

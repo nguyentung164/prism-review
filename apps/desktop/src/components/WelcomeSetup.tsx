@@ -29,7 +29,8 @@ import {
   Terminal,
   Trash2,
   Wallet,
-  X
+  X,
+  Zap
 } from 'lucide-react';
 import type {
   AiBudgetStatusResponse,
@@ -67,9 +68,11 @@ import {
 } from '../utils/format';
 import { PrismLogoMark } from './TitleBar';
 import { ActionConfirmModal } from './ActionConfirmModal';
+import { AiBadge } from './AiBadge';
 import { PrismTooltip, SlidingTabIndicator } from './motion/PrismMotion';
 
 interface WelcomeSetupProps {
+  initialRightTab?: 'recent' | 'inbox';
   envStatus: EnvironmentStatus | null;
   engineOffline: boolean;
   onRetryHealth: () => void;
@@ -102,6 +105,7 @@ interface WelcomeSetupProps {
   onWorkspaceDeleted?: (workspaceId: string, deletedRunIds: string[]) => void;
   onLocalBranchDeleted?: (branch: string, switchedToBranch?: string) => void;
   onOpenRun: (runId: string) => void;
+  openingRunId?: string | null;
   onResumeRun: (run: ReviewRun) => void;
   onDeleteRun: (runId: string) => void;
   onNotify: (kind: 'success' | 'error' | 'info', title: string, description?: string) => void;
@@ -167,47 +171,15 @@ function repoBasename(p: string): string {
   return p.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || p;
 }
 
-function getRunModeBadge(run: ReviewRun): { label: string; cls: string; title: string } {
-  const isWorkingTree =
-    run.pr.source === 'working-tree' || run.pr.headRef === 'WORKING_TREE';
-
-  if (isWorkingTree) {
-    return {
-      label: 'Working Tree',
-      cls: 'bg-amber-500/14 text-amber-700 dark:text-amber-300',
-      title: `Working Tree · ${PROVIDER_META[run.provider].label}`
-    };
-  }
-
-  switch (run.provider) {
-    case 'ast-only':
-      return {
-        label: 'AST',
-        cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
-        title: PROVIDER_META['ast-only'].label
-      };
-    case 'claude-cli':
-      return {
-        label: 'Claude',
-        cls: 'bg-orange-500/12 text-orange-700 dark:text-orange-300',
-        title: PROVIDER_META['claude-cli'].label
-      };
-    case 'codex-cli':
-      return {
-        label: 'Codex',
-        cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300',
-        title: PROVIDER_META['codex-cli'].label
-      };
-    case 'both':
-      return {
-        label: 'Both',
-        cls: 'bg-violet-500/14 text-violet-700 dark:text-violet-300',
-        title: PROVIDER_META.both.label
-      };
-  }
-}
+const RUN_PROVIDER_LABELS: Record<ReviewProvider, string> = {
+  'ast-only': 'Kiểm tra tĩnh',
+  'claude-cli': 'AI · Claude',
+  'codex-cli': 'AI · Codex',
+  both: 'AI · Kép'
+};
 
 export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
+  initialRightTab = 'recent',
   envStatus,
   engineOffline,
   onRetryHealth,
@@ -230,6 +202,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   onWorkspaceDeleted,
   onLocalBranchDeleted,
   onOpenRun,
+  openingRunId = null,
   onResumeRun,
   onDeleteRun,
   onNotify,
@@ -296,13 +269,13 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   }, [deleteTargetBranch, repoInfo?.repoPath, repoPath]);
   const [runSearch, setRunSearch] = useState('');
   const [runScope, setRunScope] = useState<'all' | 'repo'>('all');
-  const [rightTab, setRightTab] = useState<'recent' | 'inbox' | 'workspaces'>('recent');
+  const [rightTab, setRightTab] = useState<'recent' | 'inbox' | 'workspaces'>(initialRightTab);
   const [inboxData, setInboxData] = useState<InboxResponse | null>(null);
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [inboxError, setInboxError] = useState<string | null>(null);
   const [inboxSearch, setInboxSearch] = useState('');
   const [browseHint, setBrowseHint] = useState<string | null>(null);
-  const [setupPopover, setSetupPopover] = useState<'gh' | 'claude' | 'codex' | 'prism-cli' | null>(null);
+  const [envPopoverOpen, setEnvPopoverOpen] = useState(false);
   const [providerMenuOpen, setProviderMenuOpen] = useState(false);
   const [copiedCmdKey, setCopiedCmdKey] = useState<string | null>(null);
   const [costEstimate, setCostEstimate] = useState<AiEstimateResponse | null>(null);
@@ -347,16 +320,16 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   }, [repoPath]);
 
   useEffect(() => {
-    if (!setupPopover) return;
+    if (!envPopoverOpen) return;
     const onDocClick = (e: MouseEvent) => {
       if (setupPopoverRef.current && !setupPopoverRef.current.contains(e.target as Node)) {
-        setSetupPopover(null);
+        setEnvPopoverOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        setSetupPopover(null);
+        setEnvPopoverOpen(false);
       }
     };
     window.addEventListener('mousedown', onDocClick);
@@ -365,7 +338,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
       window.removeEventListener('mousedown', onDocClick);
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [setupPopover]);
+  }, [envPopoverOpen]);
 
   useEffect(() => {
     if (!providerMenuOpen) return;
@@ -812,6 +785,17 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
     );
   }, [repoInfo, prSearch]);
 
+  const hasDeletableLocalBranch = useMemo(
+    () =>
+      filteredPrs.some(
+        (pr) =>
+          pr.source === 'local-branch' &&
+          Boolean(pr.headRef) &&
+          !['main', 'master', 'dev', 'develop', 'HEAD'].includes(pr.headRef)
+      ),
+    [filteredPrs]
+  );
+
   const filteredRemotePrs = useMemo(() => {
     if (!remoteRepoInfo) return [];
     const q = remotePrSearch.trim().toLowerCase();
@@ -1053,162 +1037,439 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             </div>
           </div>
 
-          {/* Right: Compact Telemetry Status Pills + CLI Install Pill + Understated Demo Pill */}
+          {/* Right: Unified Utility Capsule (Environment & CLI + AI Budget) + Distinct Demo Action */}
           <div
-            className="relative flex flex-wrap items-center justify-end gap-1.5"
+            className="relative flex flex-wrap items-center justify-end gap-2"
             ref={setupPopoverRef}
           >
-            <CliStatusGroupPill
-              items={[
+            {(() => {
+              const formatCleanVersion = (raw?: string | null): string | null => {
+                if (!raw) return null;
+                const match = raw.match(/\d+\.\d+(?:\.\d+)?/);
+                return match ? `v${match[0]}` : raw.trim();
+              };
+
+              const cliTools = [
                 {
-                  key: 'gh',
-                  label: 'gh',
-                  ready: ghReady,
-                  active: setupPopover === 'gh',
-                  title: `gh CLI — ${
-                    envStatus?.gh.authenticated
-                      ? 'Đã đăng nhập (bấm xem lệnh)'
-                      : envStatus?.gh.installed
-                        ? 'Chưa đăng nhập (bấm xem lệnh)'
-                        : 'Chưa cài đặt (bấm xem lệnh)'
-                  }`,
-                  onClick: () => setSetupPopover((v) => (v === 'gh' ? null : 'gh'))
+                  key: 'gh' as const,
+                  name: 'GitHub CLI',
+                  shortName: 'gh',
+                  icon: <GitHubBrandIcon className="h-3.5 w-3.5 shrink-0" />,
+                  status: ghReady
+                    ? ('ready' as const)
+                    : envStatus?.gh.installed
+                      ? ('warning' as const)
+                      : ('missing' as const),
+                  meta: ghReady
+                    ? [
+                        envStatus?.gh.account ? `@${envStatus.gh.account}` : null,
+                        formatCleanVersion(envStatus?.gh.version)
+                      ]
+                        .filter(Boolean)
+                        .join(' · ') || 'Đã xác thực GitHub'
+                    : envStatus?.gh.installed
+                      ? 'Đã cài trên máy · Chưa đăng nhập'
+                      : 'Chưa tìm thấy trong PATH',
+                  path: envStatus?.gh.path,
+                  command:
+                    envStatus?.gh.installed && !envStatus?.gh.authenticated
+                      ? 'gh auth login'
+                      : CLI_SETUP_COMMANDS.gh.command
                 },
                 {
-                  key: 'claude',
-                  label: 'Claude',
-                  ready: claudeReady,
-                  active: setupPopover === 'claude',
-                  title: `Claude Code CLI — ${
-                    claudeReady ? 'Sẵn sàng (bấm xem lệnh)' : 'Chưa cài đặt (bấm xem lệnh)'
-                  }`,
-                  onClick: () => setSetupPopover((v) => (v === 'claude' ? null : 'claude'))
+                  key: 'claude' as const,
+                  name: 'Claude Code',
+                  shortName: 'Claude',
+                  icon: (
+                    <ClaudeBrandIcon className="h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+                  ),
+                  status: claudeReady ? ('ready' as const) : ('missing' as const),
+                  meta: claudeReady
+                    ? [formatCleanVersion(envStatus?.claude.version), 'Sẵn sàng chạy AI']
+                        .filter(Boolean)
+                        .join(' · ')
+                    : 'Chưa cài đặt trong PATH',
+                  path: envStatus?.claude.path,
+                  command: CLI_SETUP_COMMANDS.claude.command
                 },
                 {
-                  key: 'codex',
-                  label: 'Codex',
-                  ready: codexReady,
-                  active: setupPopover === 'codex',
-                  title: `OpenAI Codex CLI — ${
-                    codexReady ? 'Sẵn sàng (bấm xem lệnh)' : 'Chưa cài đặt (bấm xem lệnh)'
-                  }`,
-                  onClick: () => setSetupPopover((v) => (v === 'codex' ? null : 'codex'))
+                  key: 'codex' as const,
+                  name: 'OpenAI Codex',
+                  shortName: 'Codex',
+                  icon: (
+                    <CodexBrandIcon className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                  ),
+                  status: codexReady ? ('ready' as const) : ('missing' as const),
+                  meta: codexReady
+                    ? [formatCleanVersion(envStatus?.codex.version), 'Sẵn sàng chạy AI']
+                        .filter(Boolean)
+                        .join(' · ')
+                    : 'Chưa cài đặt trong PATH',
+                  path: envStatus?.codex.path,
+                  command: CLI_SETUP_COMMANDS.codex.command
                 }
-              ]}
-            />
-            {hardwareLabel && (
-              <div
-                title={hardwareTooltip}
-                className="hidden h-7 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-card)] xl:inline-flex"
-              >
-                <Cpu className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                <span className="whitespace-nowrap">{hardwareLabel}</span>
-              </div>
-            )}
-            <button
-              type="button"
-              onClick={() => setSetupPopover((v) => (v === 'prism-cli' ? null : 'prism-cli'))}
-              title="Cài đặt Terminal CLI (prism .) & Skill Claude Code /prism-review"
-              className={`hidden h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 font-mono text-[11px] font-medium transition-colors lg:inline-flex ${
-                setupPopover === 'prism-cli'
-                  ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
-                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <span className="font-bold opacity-75">&gt;_</span>
-              <span className="whitespace-nowrap">prism .</span>
-            </button>
+              ];
 
-            {onOpenAiBudget && (
-              <button
-                type="button"
-                onClick={onOpenAiBudget}
-                title={
-                  aiBudgetStatus
-                    ? `Quản lý Hạn mức AI — Tháng này: ${formatUsd(aiBudgetStatus.monthUsage.costUsd)}${
-                        aiBudgetStatus.settings.monthlyLimitUsd > 0
-                          ? ` / ${formatUsd(aiBudgetStatus.settings.monthlyLimitUsd)}`
-                          : ''
-                      } · Hôm nay: ${formatCompactTokens(aiBudgetStatus.todayUsage.totalTokens)} tok`
-                    : 'Mở Quản lý Hạn mức & Chi phí AI'
-                }
-                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 font-mono text-[11px] font-medium transition-colors ${
-                  budgetAlertLevel === 'exceeded'
-                    ? 'bg-rose-500/16 text-rose-700 hover:bg-rose-500/24 dark:text-rose-300'
-                    : budgetAlertLevel === 'warning'
-                      ? 'bg-amber-500/16 text-amber-800 hover:bg-amber-500/24 dark:text-amber-300'
-                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <Wallet className="h-3 w-3 shrink-0 text-violet-700 dark:text-violet-300" />
-                <span className="whitespace-nowrap tabular-nums">
-                  {aiBudgetStatus
-                    ? aiBudgetStatus.settings.monthlyLimitUsd > 0
-                      ? `${formatUsd(aiBudgetStatus.monthUsage.costUsd)}/${formatUsd(aiBudgetStatus.settings.monthlyLimitUsd)}`
-                      : `${formatUsd(aiBudgetStatus.monthUsage.costUsd)} AI`
-                    : 'Hạn mức AI'}
-                </span>
-              </button>
-            )}
+              const readyCount = cliTools.filter((t) => t.status === 'ready').length;
+              const missingCount = cliTools.length - readyCount;
+              const hasWarningOnly =
+                missingCount > 0 && cliTools.every((t) => t.status !== 'missing');
+              const envTriggerLabel =
+                readyCount === cliTools.length
+                  ? 'Sẵn sàng'
+                  : hasWarningOnly
+                    ? 'Cần đăng nhập'
+                    : `Thiếu ${missingCount} CLI`;
 
-            <button
-              type="button"
-              data-tour="launchpad-demo"
-              disabled={starting || engineOffline}
-              onClick={() => onStartDemo(provider)}
-              title={
-                !repoInfo && costEstimate && provider !== 'ast-only'
-                  ? `Mở PR mẫu Angular 120+ file · Dự kiến ~${formatCompactTokens(costEstimate.totalTokens)} tok (${formatUsd(costEstimate.costUsd)} ≈ ${formatVnd(costEstimate.costVnd)})`
-                  : 'Mở nhanh PR mẫu Angular 120+ file để trải nghiệm Cockpit'
-              }
-              className="ml-1 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-violet-500/14 px-3 text-[11.5px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 disabled:cursor-not-allowed disabled:opacity-45 dark:text-violet-300"
-            >
-              {starting ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Play className="h-3 w-3 fill-current" />
-              )}
-              <span className="whitespace-nowrap">Mở PR mẫu</span>
-            </button>
+              const monthCost = aiBudgetStatus?.monthUsage.costUsd ?? 0;
+              const monthLimit = aiBudgetStatus?.settings.monthlyLimitUsd ?? 0;
+              const budgetPct =
+                monthLimit > 0 ? Math.min(100, Math.round((monthCost / monthLimit) * 100)) : 0;
+              const compactLimit =
+                monthLimit > 0
+                  ? Number.isInteger(monthLimit)
+                    ? `$${monthLimit}`
+                    : formatUsd(monthLimit)
+                  : null;
 
-            {setupPopover && (
-              <div className="prism-modal animate-fade-slide-up absolute right-0 top-9 z-40 w-[380px] max-w-[92vw] rounded-xl p-3.5 text-left">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="text-xs font-semibold text-[var(--text-primary)]">
-                    {CLI_SETUP_COMMANDS[setupPopover].title}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setSetupPopover(null)}
-                    className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-code)] px-2.5 py-2">
-                  <code className="truncate font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
-                    {CLI_SETUP_COMMANDS[setupPopover].command}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopyCliCmd(setupPopover, CLI_SETUP_COMMANDS[setupPopover].command)
-                    }
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
-                  >
-                    {copiedCmdKey === setupPopover ? (
-                      <Check className="h-3 w-3 text-emerald-500" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
+              return (
+                <>
+                  {/* Unified Flat Utility Capsule: Environment + AI Budget */}
+                  <div className="inline-flex h-8 items-center rounded-xl bg-[var(--bg-surface)] p-0.5">
+                    {/* Segment 1: Environment & CLI Trigger */}
+                    <PrismTooltip
+                      label={`Môi trường & Công cụ (${readyCount}/${cliTools.length} sẵn sàng)`}
+                      description={`${cliTools.map((t) => t.shortName).join(' · ')}${hardwareLabel ? ` · ${hardwareLabel}` : ''} · Lệnh prism . — Bấm để xem chi tiết & cài đặt.`}
+                      disabled={envPopoverOpen}
+                    >
+                      <button
+                        type="button"
+                        data-ui-guide="launchpad-env-pills"
+                        aria-label="Môi trường & Công cụ CLI"
+                        aria-expanded={envPopoverOpen}
+                        aria-haspopup="dialog"
+                        onClick={() => setEnvPopoverOpen((v) => !v)}
+                        className={`inline-flex h-7 cursor-pointer items-center gap-2 rounded-[10px] px-2.5 text-[11.5px] font-medium transition-colors ${
+                          envPopoverOpen
+                            ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
+                            : missingCount > 0
+                              ? 'bg-amber-500/10 text-amber-800 hover:bg-amber-500/16 dark:text-amber-300'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5" aria-hidden="true">
+                          {cliTools.map((tool) => (
+                            <span
+                              key={tool.key}
+                              className={`relative inline-flex items-center justify-center ${
+                                tool.status === 'missing' ? 'opacity-40' : ''
+                              }`}
+                            >
+                              {tool.icon}
+                              <span
+                                className={`absolute -bottom-0.5 -right-0.5 h-1.5 w-1.5 rounded-full ring-[1.5px] ${
+                                  envPopoverOpen
+                                    ? 'ring-[var(--bg-active)]'
+                                    : 'ring-[var(--bg-surface)]'
+                                } ${
+                                  tool.status === 'ready'
+                                    ? 'bg-emerald-500'
+                                    : tool.status === 'warning'
+                                      ? 'bg-amber-500'
+                                      : 'bg-[var(--text-muted)]/55'
+                                }`}
+                              />
+                            </span>
+                          ))}
+                        </span>
+                        <span className="whitespace-nowrap">{envTriggerLabel}</span>
+                        <ChevronDown
+                          className={`h-3 w-3 shrink-0 opacity-60 transition-transform ${
+                            envPopoverOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+                    </PrismTooltip>
+
+                    {/* Segment 2: Smart AI Budget Meter */}
+                    {onOpenAiBudget && (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border-subtle)]/75"
+                        />
+                        <PrismTooltip
+                          label="Ngân sách AI tháng này"
+                          description={
+                            aiBudgetStatus
+                              ? `Đã dùng ${formatUsd(monthCost)}${
+                                  compactLimit ? ` / ${compactLimit} (${budgetPct}%)` : ''
+                                } · Hôm nay: ${formatCompactTokens(aiBudgetStatus.todayUsage.totalTokens)} tok — Bấm để cấu hình giới hạn.`
+                              : 'Mở Quản lý Hạn mức & Chi phí AI'
+                          }
+                        >
+                          <button
+                            type="button"
+                            data-ui-guide="summary-ai-cost-pill"
+                            onClick={onOpenAiBudget}
+                            className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[10px] px-2.5 text-[11.5px] font-medium transition-colors ${
+                              budgetAlertLevel === 'exceeded'
+                                ? 'bg-rose-500/14 text-rose-700 hover:bg-rose-500/22 dark:text-rose-300'
+                                : budgetAlertLevel === 'warning'
+                                  ? 'bg-amber-500/14 text-amber-800 hover:bg-amber-500/22 dark:text-amber-300'
+                                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <Wallet
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                budgetAlertLevel === 'exceeded'
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : budgetAlertLevel === 'warning'
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-violet-600 dark:text-violet-300'
+                              }`}
+                            />
+                            <span className="inline-flex items-baseline gap-0.5 whitespace-nowrap font-mono tabular-nums">
+                              {aiBudgetStatus ? (
+                                compactLimit ? (
+                                  <>
+                                    <span className="font-semibold text-[var(--text-primary)]">
+                                      {formatUsd(monthCost)}
+                                    </span>
+                                    <span className="text-[10.5px] text-[var(--text-muted)]">
+                                      /{compactLimit}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span className="font-semibold text-[var(--text-primary)]">
+                                      {formatUsd(monthCost)}
+                                    </span>
+                                    <span className="text-[10.5px] text-[var(--text-muted)]">AI</span>
+                                  </>
+                                )
+                              ) : (
+                                <span>Hạn mức AI</span>
+                              )}
+                            </span>
+                            {aiBudgetStatus && monthLimit > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="hidden h-1.5 w-7 overflow-hidden rounded-full bg-[var(--bg-surface-2)] sm:inline-block"
+                              >
+                                <span
+                                  className={`block h-full rounded-full transition-all ${
+                                    budgetAlertLevel === 'exceeded'
+                                      ? 'bg-rose-500'
+                                      : budgetAlertLevel === 'warning'
+                                        ? 'bg-amber-500'
+                                        : 'bg-violet-500'
+                                  }`}
+                                  style={{ width: `${Math.max(budgetPct, monthCost > 0 ? 12 : 0)}%` }}
+                                />
+                              </span>
+                            )}
+                          </button>
+                        </PrismTooltip>
+                      </>
                     )}
-                    Copy
+                  </div>
+
+                  {/* Distinct Demo Action CTA */}
+                  <button
+                    type="button"
+                    data-tour="launchpad-demo"
+                    data-ui-guide="launchpad-demo-btn"
+                    disabled={starting || engineOffline}
+                    onClick={() => onStartDemo(provider)}
+                    title={
+                      !repoInfo && costEstimate && provider !== 'ast-only'
+                        ? `Mở PR mẫu Angular 120+ file · Dự kiến ~${formatCompactTokens(costEstimate.totalTokens)} tok (${formatUsd(costEstimate.costUsd)} ≈ ${formatVnd(costEstimate.costVnd)})`
+                        : 'Mở nhanh PR mẫu Angular 120+ file để trải nghiệm Cockpit'
+                    }
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-xl bg-violet-500/14 px-3 text-[12px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 disabled:cursor-not-allowed disabled:opacity-45 dark:text-violet-300"
+                  >
+                    {starting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Play className="h-3 w-3 fill-current" />
+                    )}
+                    <span className="whitespace-nowrap">Mở PR mẫu</span>
                   </button>
-                </div>
-                <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                  {CLI_SETUP_COMMANDS[setupPopover].note}
-                </p>
-              </div>
-            )}
+
+                  {/* Unified Environment & CLI Popover */}
+                  {envPopoverOpen && (
+                    <div
+                      role="dialog"
+                      aria-label="Môi trường và Công cụ CLI"
+                      className="prism-modal animate-fade-slide-up absolute right-0 top-full z-40 mt-2 w-[412px] max-w-[92vw] rounded-2xl p-3.5 text-left"
+                    >
+                      {/* Popover Header: Clean Two-Line Title + Hardware Subtitle & Refresh/Close */}
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-semibold leading-tight text-[var(--text-primary)]">
+                            Môi trường & Công cụ
+                          </div>
+                          <div
+                            title={hardwareTooltip}
+                            className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]"
+                          >
+                            {hardwareLabel && (
+                              <span className="inline-flex items-center gap-1">
+                                <Cpu className="h-3 w-3 shrink-0 opacity-75" />
+                                <span>
+                                  {hardwareLabel}
+                                  {envStatus?.memoryGb ? ` · ${envStatus.memoryGb}GB RAM` : ''}
+                                </span>
+                              </span>
+                            )}
+                            {hardwareLabel && <span aria-hidden="true">·</span>}
+                            <span>
+                              {readyCount}/{cliTools.length} CLI sẵn sàng
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onRetryHealth()}
+                            title="Kiểm tra lại trạng thái CLI trên máy"
+                            className="inline-flex h-6 items-center gap-1 rounded-lg px-2 text-[10.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>Quét lại</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEnvPopoverOpen(false)}
+                            aria-label="Đóng bảng Môi trường"
+                            className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Section 1: 3 CLI Connections */}
+                      <div className="mt-3 flex flex-col gap-1.5">
+                        {cliTools.map((tool) => {
+                          const needsAction = tool.status !== 'ready';
+                          return (
+                            <div
+                              key={tool.key}
+                              className="rounded-xl bg-[var(--bg-canvas)]/70 px-2.5 py-2"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-primary)]">
+                                    {tool.icon}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                        {tool.name}
+                                      </span>
+                                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                                        {tool.shortName}
+                                      </span>
+                                    </div>
+                                    <p
+                                      className="truncate text-[10.5px] text-[var(--text-muted)]"
+                                      title={tool.path || tool.meta}
+                                    >
+                                      {tool.meta}
+                                    </p>
+                                  </div>
+                                </div>
+                                {tool.status === 'ready' ? (
+                                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                    <CheckCircle2 className="h-3 w-3" />
+                                    Sẵn sàng
+                                  </span>
+                                ) : tool.status === 'warning' ? (
+                                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/14 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                                    <AlertTriangle className="h-3 w-3" />
+                                    Đăng nhập
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+                                    Chưa cài
+                                  </span>
+                                )}
+                              </div>
+
+                              {needsAction && (
+                                <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5">
+                                  <code className="truncate font-mono text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                                    {tool.command}
+                                  </code>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyCliCmd(tool.key, tool.command)}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                                  >
+                                    {copiedCmdKey === tool.key ? (
+                                      <Check className="h-3 w-3 text-emerald-500" />
+                                    ) : (
+                                      <Copy className="h-3 w-3" />
+                                    )}
+                                    Copy
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Section 2: Terminal CLI & Claude Skill (`prism .`) */}
+                      <div className="mt-3 rounded-xl bg-[var(--bg-canvas)]/70 p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
+                            <Terminal className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+                            <span>Mở nhanh từ Terminal</span>
+                          </div>
+                          <div className="flex items-center gap-1 font-mono text-[10px] text-[var(--text-muted)]">
+                            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5">
+                              prism .
+                            </span>
+                            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5">
+                              /prism-review
+                            </span>
+                          </div>
+                        </div>
+                        <p className="mt-1 text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+                          Chạy lệnh dưới để mở thẳng Cockpit từ bất kỳ thư mục repo nào và đăng ký
+                          skill cho Claude Code.
+                        </p>
+                        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5">
+                          <code className="truncate font-mono text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                            {CLI_SETUP_COMMANDS['prism-cli'].command}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyCliCmd(
+                                'prism-cli',
+                                CLI_SETUP_COMMANDS['prism-cli'].command
+                              )
+                            }
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                          >
+                            {copiedCmdKey === 'prism-cli' ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            Copy
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </header>
 
@@ -1296,7 +1557,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             </div>
 
             {/* Folder Picker + Path Input */}
-            <form onSubmit={handleLoadSubmit} className="mt-3.5 flex shrink-0 gap-2">
+            <form
+              data-ui-guide="launchpad-repo-input"
+              onSubmit={handleLoadSubmit}
+              className="mt-3.5 flex shrink-0 gap-2"
+            >
               <button
                 type="button"
                 onClick={() => void handleBrowseFolder()}
@@ -1426,7 +1691,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             ) : remoteRepoInfo ? (
               <div className="mt-3.5 flex min-h-0 flex-1 flex-col">
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div
+                    data-ui-guide="launchpad-source-tabs"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
                     <span className="inline-flex items-center gap-1 rounded-full bg-cyan-500/14 px-2.5 py-1 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300">
                       <Globe className="h-3 w-3" />
                       <span>{remoteRepoInfo.repoName}</span>
@@ -1666,6 +1934,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         <span className="font-semibold text-[var(--text-primary)]">
                           {PROVIDER_META[provider].label}
                         </span>
+                        {PROVIDER_META[provider].usesAi ? (
+                          <AiBadge size="xs" />
+                        ) : (
+                          <AiBadge size="xs" variant="local" label="0 AI" />
+                        )}
                       </button>
                       {remoteSourceTab === 'branches' &&
                         remoteBaseBranch &&
@@ -1719,6 +1992,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         <Layers className="h-3.5 w-3.5" />
                       )}
                       <span>Tạo thư mục cô lập &amp; Review</span>
+                      {PROVIDER_META[provider].usesAi && (
+                        <span className="rounded-full bg-white/20 px-1.5 py-0 font-mono text-[9.5px] font-bold">
+                          AI
+                        </span>
+                      )}
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -1728,7 +2006,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             ) : repoInfo ? (
               <div className="mt-3.5 flex min-h-0 flex-1 flex-col">
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div
+                    data-ui-guide="launchpad-source-tabs"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
                     <button
                       type="button"
                       onClick={() => setSourceTab('prs')}
@@ -1805,7 +2086,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   )}
                 </div>
 
-                {/* Subtle Working Tree quick-jump banner when uncommitted changes exist on another tab */}
+                {/* Subtle Working Tree 1-click Dev self-review banner when uncommitted changes exist */}
                 {workingTreeTotal > 0 && sourceTab !== 'working-tree' && (
                   <div className="mb-2.5 flex shrink-0 items-center justify-between gap-2 rounded-xl bg-amber-500/10 px-3 py-2 text-[11.5px]">
                     <div className="flex min-w-0 items-center gap-2 text-amber-800 dark:text-amber-200">
@@ -1815,14 +2096,34 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         <code className="font-mono text-[11px]">{repoInfo.currentBranch}</code>
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setSourceTab('working-tree')}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/16 px-2.5 py-1 text-[11px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/24 dark:text-amber-200"
-                    >
-                      <span>Review ngay</span>
-                      <ArrowRight className="h-3 w-3" />
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {onStartWorkingTreeReview && (
+                        <button
+                          type="button"
+                          disabled={starting || loadingRepo || engineOffline}
+                          onClick={() =>
+                            onStartWorkingTreeReview(repoInfo.repoPath || repoPath, 'all')
+                          }
+                          title="Quét nhanh toàn bộ file chưa commit trên máy local trước khi tạo PR"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/22 px-2.5 py-1 text-[11px] font-semibold text-amber-900 transition-colors hover:bg-amber-500/32 disabled:opacity-45 dark:text-amber-100"
+                        >
+                          {starting ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Zap className="h-3 w-3" />
+                          )}
+                          <span>Quét ngay</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSourceTab('working-tree')}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/12 px-2 py-1 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/20 dark:text-amber-200"
+                      >
+                        <span>Xem file</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1918,7 +2219,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                         #{pr.number}
                                       </span>
                                     ) : isLocalBranchPr ? (
-                                      <span className="shrink-0 rounded bg-amber-500/16 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-amber-800 dark:text-amber-300">
+                                      <span
+                                        data-ui-guide="launchpad-local-badge"
+                                        className="shrink-0 rounded bg-amber-500/16 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-amber-800 dark:text-amber-300"
+                                      >
                                         LOCAL
                                       </span>
                                     ) : null}
@@ -1927,6 +2231,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                     </span>
                                     {isHugeDiff && (
                                       <span
+                                        data-ui-guide="launchpad-huge-diff-badge"
                                         className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-amber-500/16 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-800 dark:text-amber-300"
                                         title={`Diff rất lớn (+${pr.additions.toLocaleString('en-US')} / -${pr.deletions.toLocaleString('en-US')} dòng) — kiểm tra có dính thư mục build/dist/vendor không`}
                                       >
@@ -1949,13 +2254,14 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                 </div>
                                 <div className="flex shrink-0 items-center gap-2.5">
                                   <div
+                                    data-ui-guide="launchpad-diff-stats"
                                     className="flex flex-col items-end gap-1 font-mono text-[11px] tabular-nums"
                                     title={`+${pr.additions.toLocaleString('en-US')} / -${pr.deletions.toLocaleString('en-US')} dòng · ${pr.changedFiles} file`}
                                   >
-                                    <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                                    <span className="whitespace-nowrap rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
                                       {pr.changedFiles} file
                                     </span>
-                                    <div>
+                                    <div className="whitespace-nowrap">
                                       <span className="text-emerald-700 dark:text-emerald-400">
                                         +{formatCompactDiffStat(pr.additions)}
                                       </span>{' '}
@@ -1966,33 +2272,40 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                   </div>
 
                                   <div className="flex shrink-0 items-center gap-1.5">
-                                    {canDeleteLocalBranch && (
-                                      <PrismTooltip
-                                        label="Xóa nhánh local"
-                                        description={`Xóa nhánh "${pr.headRef}" khỏi Git local (có hộp thoại xác nhận)`}
-                                      >
-                                        <button
-                                          type="button"
-                                          disabled={starting || engineOffline || deletingBranch}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            setBranchDeleteModal({ pr, forceStage: false });
-                                          }}
-                                          onDoubleClick={(e) => e.stopPropagation()}
-                                          aria-label={`Xóa nhánh local ${pr.headRef}`}
-                                          className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-rose-500/10 text-rose-600 transition-all hover:bg-rose-500/20 hover:text-rose-700 disabled:opacity-45 dark:text-rose-300 dark:hover:text-rose-200 ${
-                                            isSelected
-                                              ? 'opacity-100'
-                                              : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
-                                          }`}
-                                        >
-                                          <Trash2 className="h-3.5 w-3.5" />
-                                        </button>
-                                      </PrismTooltip>
+                                    {hasDeletableLocalBranch && (
+                                      <div className="flex h-7 w-7 shrink-0 items-center justify-center">
+                                        {canDeleteLocalBranch && (
+                                          <PrismTooltip
+                                            label="Xóa nhánh local"
+                                            description={`Xóa nhánh "${pr.headRef}" khỏi Git local (có hộp thoại xác nhận)`}
+                                            guideId="launchpad-delete-branch-btn"
+                                          >
+                                            <button
+                                              type="button"
+                                              data-ui-guide="launchpad-delete-branch-btn"
+                                              disabled={starting || engineOffline || deletingBranch}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setBranchDeleteModal({ pr, forceStage: false });
+                                              }}
+                                              onDoubleClick={(e) => e.stopPropagation()}
+                                              aria-label={`Xóa nhánh local ${pr.headRef}`}
+                                              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-rose-500/10 text-rose-600 transition-all hover:bg-rose-500/20 hover:text-rose-700 disabled:opacity-45 dark:text-rose-300 dark:hover:text-rose-200 ${
+                                                isSelected
+                                                  ? 'opacity-100'
+                                                  : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100'
+                                              }`}
+                                            >
+                                              <Trash2 className="h-3.5 w-3.5" />
+                                            </button>
+                                          </PrismTooltip>
+                                        )}
+                                      </div>
                                     )}
 
                                     <button
                                       type="button"
+                                      data-ui-guide="launchpad-pr-review-btn"
                                       disabled={starting || engineOffline}
                                       onClick={(e) => {
                                         e.stopPropagation();
@@ -2007,7 +2320,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                       className={`inline-flex shrink-0 items-center gap-1 rounded-lg bg-violet-500/16 px-2.5 py-1.5 text-[11px] font-semibold text-violet-700 transition-all hover:bg-violet-500/26 disabled:opacity-45 dark:text-violet-300 ${
                                         isSelected
                                           ? 'opacity-100'
-                                          : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                          : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100'
                                       }`}
                                     >
                                       <span>Review</span>
@@ -2293,6 +2606,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                         <span className="truncate font-semibold text-[var(--text-primary)]">
                           {PROVIDER_META[provider].label}
                         </span>
+                        {PROVIDER_META[provider].usesAi ? (
+                          <AiBadge size="xs" />
+                        ) : (
+                          <AiBadge size="xs" variant="local" label="0 AI" />
+                        )}
                         {loadingEstimate ? (
                           <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
                         ) : (
@@ -2344,8 +2662,13 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                       className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
                                     />
                                     <div className="min-w-0">
-                                      <div className="truncate text-[11.5px] font-semibold">
-                                        {meta.label}
+                                      <div className="flex items-center gap-1.5 text-[11.5px] font-semibold">
+                                        <span className="truncate">{meta.label}</span>
+                                        {meta.usesAi ? (
+                                          <AiBadge size="xs" />
+                                        ) : (
+                                          <AiBadge size="xs" variant="local" label="0 AI" />
+                                        )}
                                       </div>
                                       <div className="truncate text-[10px] text-[var(--text-muted)]">
                                         {meta.description}
@@ -2387,6 +2710,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        data-ui-guide="launchpad-isolate-toggle"
                         aria-pressed={isolateLocalPr}
                         onClick={() => setIsolateLocalPr((v) => !v)}
                         title="Tạo thư mục Git Worktree riêng trong ~/.prism-review/workspaces/prs/ để chạy & test PR mà không đổi nhánh trên thư mục gốc"
@@ -2456,6 +2780,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                           <Play className="h-3.5 w-3.5 fill-current" />
                         )}
                         {isolateLocalPr ? 'Cô lập & Review' : 'Bắt đầu Review'}
+                        {PROVIDER_META[provider].usesAi && (
+                          <span className="rounded-full bg-white/20 px-1.5 py-0 font-mono text-[9.5px] font-bold">
+                            AI
+                          </span>
+                        )}
                       </button>
                     </div>
                   )}
@@ -2652,7 +2981,10 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
           {/* Right Column: Phiên gần đây & Inbox PR */}
           <section className="prism-card flex flex-col rounded-2xl p-3.5 sm:p-4 lg:h-full lg:min-h-0 lg:max-h-full">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-              <div className="inline-flex min-w-0 items-center gap-0.5 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
+              <div
+                data-ui-guide="launchpad-right-tabs"
+                className="inline-flex min-w-0 items-center gap-0.5 rounded-xl bg-[var(--bg-surface-2)]/85 p-1"
+              >
                 <button
                   type="button"
                   onClick={() => handleSelectRightTab('recent')}
@@ -2829,148 +3161,102 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     )}
                   </div>
                 ) : (
-                  <div className="mt-3 flex max-h-[420px] min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1 lg:max-h-none">
+                  <div className="mt-3 flex max-h-[420px] min-h-0 flex-1 flex-col gap-2 overflow-y-auto pb-2 pr-1.5 lg:max-h-none">
                     {filteredRuns.map((run) => {
                       const hasValidScore =
                         run.status === 'completed' || run.status === 'paused-rate-limit';
                       const score = hasValidScore ? (run.summary?.healthScore ?? 0) : 0;
                       const scoreMeta = healthScoreColor(score);
                       const isPaused = run.status === 'paused-rate-limit';
-                      const modeBadge = getRunModeBadge(run);
+                      const completionLabel = run.reviewCompletion?.mode === 'approve'
+                        ? 'Đã duyệt'
+                        : run.reviewCompletion?.mode === 'request-changes'
+                          ? 'Đã yêu cầu sửa'
+                          : run.reviewCompletion ? 'Đã lưu review' : 'Đã quét';
+                      const reviewProgress = run.reviewCompletion?.reviewProgress;
+                      const isWorkingTree =
+                        run.pr.source === 'working-tree' || run.pr.headRef === 'WORKING_TREE';
+                      const providerLabel = isWorkingTree && run.provider === 'ast-only'
+                        ? '0 AI'
+                        : RUN_PROVIDER_LABELS[run.provider];
+                      const runTitle = `${run.pr.number ? `#${run.pr.number} ` : ''}${
+                        isWorkingTree ? run.pr.title.replace(/ \(Working Tree\)$/, '') : run.pr.title
+                      }`;
                       const totalFindings =
                         run.findings.length ||
                         sumRecordValues(run.summary?.countsBySeverity) ||
                         sumRecordValues(run.summary?.countsByCategory) ||
                         sumRecordValues(run.summary?.countsByDecision);
-                      const circumference = 2 * Math.PI * 14;
-                      const dashOffset =
-                        circumference * (1 - Math.max(0, Math.min(100, score)) / 100);
+                      const aiUsage = run.aiUsage;
+                      const usageLabel = aiUsage && aiUsage.costUsd > 0
+                        ? formatUsd(aiUsage.costUsd)
+                        : aiUsage && aiUsage.cachedUnits > 0 ? `${aiUsage.cachedUnits} cache` : null;
+                      const scoreLabel = hasValidScore
+                        ? `Điểm sức khỏe ${score}/100 · ${scoreMeta.label}`
+                        : 'Chưa có điểm sức khỏe';
+                      const isOpening = openingRunId === run.id;
+                      const openRun = () => {
+                        if (!isOpening) onOpenRun(run.id);
+                      };
 
                       return (
-                        <div
+                        <article
                           key={run.id}
-                          onClick={() => onOpenRun(run.id)}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              onOpenRun(run.id);
-                            }
-                          }}
-                          className="group flex cursor-pointer items-center gap-3 rounded-xl bg-[var(--bg-surface-2)]/55 p-3 transition-all hover:bg-[var(--bg-surface-2)]"
+                          aria-busy={isOpening}
+                          onClick={openRun}
+                          className={`group grid min-w-0 shrink-0 grid-cols-[36px_minmax(0,1fr)_auto] items-center gap-x-3 rounded-xl px-3 py-2.5 transition-colors ${
+                            isOpening
+                              ? 'cursor-wait bg-indigo-500/10'
+                              : 'cursor-pointer bg-[var(--bg-surface-2)]/45 hover:bg-[var(--bg-surface-2)] focus-within:bg-[var(--bg-surface-2)]'
+                          }`}
                         >
-                          {/* Mini SVG Health Gauge */}
-                          <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
-                            <svg className="h-9 w-9 -rotate-90" viewBox="0 0 36 36">
-                              <circle
-                                cx="18"
-                                cy="18"
-                                r="14"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="3"
-                                className="text-[var(--bg-surface)]"
-                              />
-                              {hasValidScore && (
+                          <span
+                            role="img"
+                            aria-label={scoreLabel}
+                            title={scoreLabel}
+                            className={`relative row-span-2 flex h-9 w-9 items-center justify-center self-center ${
+                              hasValidScore ? scoreMeta.text : 'text-[var(--text-muted)]'
+                            }`}
+                          >
+                            <svg aria-hidden="true" className="absolute inset-0 h-9 w-9 -rotate-90" viewBox="0 0 36 36">
+                              <circle cx="18" cy="18" r="15.5" fill="none" stroke="currentColor" strokeWidth="3" className="opacity-15" strokeDasharray={hasValidScore ? undefined : '3 3'} />
+                              {hasValidScore && score > 0 && (
                                 <circle
                                   cx="18"
                                   cy="18"
-                                  r="14"
+                                  r="15.5"
                                   fill="none"
                                   stroke={scoreMeta.stroke}
                                   strokeWidth="3"
-                                  strokeDasharray={circumference}
-                                  strokeDashoffset={dashOffset}
                                   strokeLinecap="round"
+                                  strokeDasharray={2 * Math.PI * 15.5}
+                                  strokeDashoffset={2 * Math.PI * 15.5 * (1 - Math.min(score, 100) / 100)}
                                 />
                               )}
                             </svg>
-                            <span className="absolute font-mono text-[10px] font-bold tabular-nums text-[var(--text-primary)]">
-                              {hasValidScore ? score : '—'}
-                            </span>
-                          </div>
+                            <span className="relative text-[11px] font-bold tabular-nums">{hasValidScore ? score : '—'}</span>
+                          </span>
 
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="min-w-0 truncate text-xs font-semibold text-[var(--text-primary)]">
-                                {run.pr.number ? `#${run.pr.number} ` : ''}
-                                {run.pr.title}
-                              </span>
-                              <span
-                                title={modeBadge.title}
-                                className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[9.5px] font-semibold leading-none ${modeBadge.cls}`}
-                              >
-                                {modeBadge.label}
-                              </span>
-                            </div>
-                            {/* Single-line metadata — zero orphan dot wrapping */}
-                            <div className="mt-1 flex flex-nowrap items-center gap-1 overflow-hidden text-[10px] text-[var(--text-muted)]">
-                              <span className="min-w-0 truncate font-mono" title={run.repoName}>
-                                {run.repoName}
-                              </span>
-                              <span className="shrink-0">·</span>
-                              <span className="shrink-0 whitespace-nowrap tabular-nums">
-                                {run.summary.totalFiles}f
-                              </span>
-                              <span className="shrink-0">·</span>
-                              <span className="shrink-0 whitespace-nowrap tabular-nums">
-                                {totalFindings} lỗi
-                              </span>
-                              {run.aiUsage && (run.aiUsage.costUsd > 0 || run.aiUsage.cachedUnits > 0) && (
-                                <>
-                                  <span className="shrink-0">·</span>
-                                  <span
-                                    className="shrink-0 whitespace-nowrap font-mono tabular-nums text-violet-700 dark:text-violet-300"
-                                    title={`AI: ${formatCompactTokens(run.aiUsage.inputTokens + run.aiUsage.outputTokens)} tok · ${formatUsd(run.aiUsage.costUsd)}`}
-                                  >
-                                    {run.aiUsage.costUsd > 0
-                                      ? formatUsd(run.aiUsage.costUsd)
-                                      : `${run.aiUsage.cachedUnits} cache`}
-                                  </span>
-                                </>
-                              )}
-                              <span className="shrink-0">·</span>
-                              <span className="shrink-0 whitespace-nowrap">
-                                {formatRelativeTime(run.startedAt)}
-                              </span>
-                            </div>
-                          </div>
+                          <button
+                            type="button"
+                            title={runTitle}
+                            disabled={isOpening}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openRun();
+                            }}
+                            className="min-w-0 truncate rounded-sm text-left text-[13px] font-semibold leading-5 text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-indigo-500"
+                          >
+                            {runTitle}
+                          </button>
 
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {isPaused ? (
-                              <button
-                                type="button"
-                                disabled={starting || engineOffline}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onResumeRun(run);
-                                }}
-                                className="inline-flex items-center gap-1 rounded-lg bg-amber-500/16 px-2 py-1 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45 dark:text-amber-300"
-                              >
-                                <RotateCcw className="h-3 w-3" />
-                                Tiếp tục
-                              </button>
-                            ) : (
-                              <span
-                                className={`whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                                  run.status === 'completed'
-                                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                                    : run.status === 'running'
-                                      ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                                      : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
-                                }`}
-                              >
-                                {run.status === 'completed'
-                                  ? 'Hoàn tất'
-                                  : run.status === 'running'
-                                    ? 'Đang chạy'
-                                    : run.status === 'cancelled'
-                                      ? 'Đã hủy'
-                                      : 'Lỗi'}
-                              </span>
-                            )}
-
+                          <span className="relative flex h-5 items-center justify-end">
+                            <time
+                              dateTime={run.startedAt}
+                              className="whitespace-nowrap text-[11px] tabular-nums text-[var(--text-muted)] transition-opacity group-hover:opacity-0 group-focus-within:opacity-0"
+                            >
+                              {formatRelativeTime(run.startedAt)}
+                            </time>
                             <button
                               type="button"
                               onClick={(e) => {
@@ -2978,12 +3264,80 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                 onDeleteRun(run.id);
                               }}
                               title="Xóa phiên review khỏi lịch sử"
-                              className="rounded-lg p-1 text-[var(--text-muted)] opacity-0 transition-all hover:bg-rose-500/15 hover:text-rose-700 group-hover:opacity-100 focus:opacity-100 dark:hover:text-rose-300"
+                              aria-label={`Xóa phiên review ${runTitle}`}
+                              className="absolute -right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-[var(--text-muted)] opacity-0 transition hover:bg-rose-500/15 hover:text-rose-700 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-indigo-500 group-hover:opacity-100 group-focus-within:opacity-100 dark:hover:text-rose-300"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
-                          </div>
-                        </div>
+                          </span>
+
+                          <span
+                            title={`${run.repoName} · ${PROVIDER_META[run.provider].label}`}
+                            className="col-span-2 col-start-2 min-w-0 truncate text-[11px] leading-4 tabular-nums text-[var(--text-muted)]"
+                          >
+                            <span className="text-[var(--text-secondary)]">{repoBasename(run.repoName)}</span>
+                            <span className="px-1.5 opacity-50">·</span>{run.summary.totalFiles} tệp
+                            <span className="px-1.5 opacity-50">·</span>
+                            <span className={totalFindings > 0 ? 'text-[var(--text-secondary)]' : undefined}>{totalFindings} lỗi</span>
+                            <span className="px-1.5 opacity-50">·</span>{providerLabel}
+                            {usageLabel && aiUsage && <><span className="px-1.5 opacity-50">·</span>{usageLabel}</>}
+                          </span>
+
+                          {(isOpening || isPaused || run.status !== 'completed' || run.reviewCompletion || reviewProgress) && (
+                            <div className="col-span-2 col-start-2 mt-2 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+                              {isOpening ? (
+                                <span role="status" className="inline-flex h-5 shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] font-medium text-[var(--text-secondary)]">
+                                  <Loader2 className="h-3 w-3 animate-spin" /> Đang mở…
+                                </span>
+                              ) : isPaused ? (
+                                <button
+                                  type="button"
+                                  disabled={starting || engineOffline}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onResumeRun(run);
+                                  }}
+                                  className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md bg-amber-500/14 px-1.5 text-[11px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 focus-visible:outline-2 focus-visible:outline-indigo-500 disabled:cursor-not-allowed disabled:opacity-45 dark:text-amber-300"
+                                >
+                                  <RotateCcw className="h-3 w-3" /> Tiếp tục
+                                </button>
+                              ) : (run.status !== 'completed' || run.reviewCompletion) ? (
+                                <span
+                                  className={`inline-flex h-5 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-[11px] font-medium ${
+                                    run.status === 'completed'
+                                      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                      : run.status === 'running'
+                                        ? 'bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                                        : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                                  }`}
+                                >
+                                  {run.status === 'completed' && <Check className="h-3 w-3" />}
+                                  {run.status === 'completed'
+                                    ? completionLabel
+                                    : run.status === 'running'
+                                      ? 'Đang chạy'
+                                      : run.status === 'cancelled' ? 'Đã hủy' : 'Lỗi'}
+                                </span>
+                              ) : null}
+                              {reviewProgress && (
+                                <span
+                                  title={`Đã xem ${reviewProgress.reviewedUnitIds.length}/${reviewProgress.totalUnitCount} nhóm`}
+                                  className="ml-auto shrink-0 whitespace-nowrap text-[11px] leading-4 tabular-nums text-[var(--text-secondary)]"
+                                >
+                                  {reviewProgress.reviewedUnitIds.length}/{reviewProgress.totalUnitCount} nhóm
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {reviewProgress && reviewProgress.totalUnitCount > 0 && (
+                            <span aria-hidden="true" className="col-span-2 col-start-2 mt-2 block h-1 overflow-hidden rounded-full bg-[var(--text-muted)]/15">
+                              <span
+                                className="block h-full rounded-full bg-emerald-500/80"
+                                style={{ width: `${(reviewProgress.reviewedUnitIds.length / reviewProgress.totalUnitCount) * 100}%` }}
+                              />
+                            </span>
+                          )}
+                        </article>
                       );
                     })}
                   </div>
@@ -3020,7 +3374,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setSetupPopover('gh')}
+                      onClick={() => setEnvPopoverOpen(true)}
                       className="shrink-0 rounded-md bg-amber-500/20 px-2 py-0.5 text-[10.5px] font-semibold hover:bg-amber-500/30"
                     >
                       Hướng dẫn
@@ -3169,6 +3523,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                                 className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-violet-500/16 px-2.5 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/26 disabled:opacity-45 dark:text-violet-300"
                               >
                                 <span>Review ngay</span>
+                                {PROVIDER_META[provider].usesAi && <AiBadge size="xs" hideIcon />}
                                 <ArrowRight className="h-3 w-3" />
                               </button>
                             ) : (
@@ -3595,57 +3950,21 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   );
 };
 
-interface CliStatusItem {
-  key: 'gh' | 'claude' | 'codex';
-  label: string;
-  ready: boolean;
-  active: boolean;
-  title: string;
-  onClick: () => void;
-}
+const GitHubBrandIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
+    <path d="M12 1.5C6.2 1.5 1.5 6.2 1.5 12c0 4.64 3.01 8.57 7.18 9.96.53.1.72-.23.72-.5 0-.25-.01-1.08-.01-1.96-2.92.63-3.54-1.24-3.54-1.24-.48-1.21-1.16-1.53-1.16-1.53-.95-.65.07-.64.07-.64 1.05.07 1.61 1.08 1.61 1.08.93 1.6 2.45 1.14 3.05.87.09-.68.37-1.14.67-1.4-2.33-.26-4.78-1.17-4.78-5.19 0-1.15.41-2.08 1.08-2.82-.11-.26-.47-1.33.1-2.78 0 0 .88-.28 2.89 1.08a10.1 10.1 0 0 1 5.26 0c2-1.36 2.88-1.08 2.88-1.08.58 1.45.22 2.52.11 2.78.67.74 1.08 1.67 1.08 2.82 0 4.03-2.46 4.92-4.8 5.18.38.33.71.97.71 1.95 0 1.41-.01 2.55-.01 2.89 0 .28.19.61.73.5A10.5 10.5 0 0 0 22.5 12C22.5 6.2 17.8 1.5 12 1.5Z" />
+  </svg>
+);
 
-const CliStatusGroupPill: React.FC<{ items: CliStatusItem[] }> = ({ items }) => (
-  <div
-    role="group"
-    aria-label="Trạng thái công cụ CLI"
-    className="inline-flex h-7 items-center gap-0.5 rounded-full bg-[var(--bg-surface)] px-1 text-[11px] font-medium shadow-[var(--shadow-card)]"
-  >
-    {items.map((item, idx) => (
-      <React.Fragment key={item.key}>
-        {idx > 0 && (
-          <span
-            aria-hidden="true"
-            className="select-none text-[10px] text-[var(--text-muted)]/40"
-          >
-            ·
-          </span>
-        )}
-        <button
-          type="button"
-          onClick={item.onClick}
-          title={item.title}
-          aria-pressed={item.active}
-          className={`inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full px-2 transition-colors ${
-            item.active
-              ? 'bg-[var(--bg-active)] text-violet-700 dark:text-violet-200'
-              : item.ready
-                ? 'text-[var(--text-primary)] hover:bg-[var(--bg-surface-2)]'
-                : 'text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-secondary)]'
-          }`}
-        >
-          <span className="whitespace-nowrap">{item.label}</span>
-          {item.ready ? (
-            <span className="text-[10.5px] font-semibold text-emerald-600 dark:text-emerald-400">
-              ✓
-            </span>
-          ) : (
-            <span
-              aria-hidden="true"
-              className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]/45"
-            />
-          )}
-        </button>
-      </React.Fragment>
-    ))}
-  </div>
+const ClaudeBrandIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" aria-hidden="true" className={className}>
+    <path d="M12 2.5v19M4.2 7.5l15.6 9M19.8 7.5l-15.6 9" />
+  </svg>
+);
+
+const CodexBrandIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={className}>
+    <path d="M12 2.75 19.8 7.25v9.5L12 21.25l-7.8-4.5v-9.5L12 2.75Z" />
+    <path d="m9.2 10.1 2.1 1.9-2.1 1.9M12.8 14h2.4" />
+  </svg>
 );

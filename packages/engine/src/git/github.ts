@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { buildGhAuthEnv, runWithGhRepoAuth } from './gh-auth.js';
 import type {
   CliToolStatus,
   DeleteLocalBranchResponse,
@@ -17,6 +18,8 @@ import type {
   LocalBranchSafetyStatus,
   ParsedFileDiff,
   PrSummary,
+  ReviewCompletionTarget,
+  ReviewRun,
   WorkingTreeMode,
   WorkingTreeStatus,
 } from '@prism/shared';
@@ -143,6 +146,27 @@ async function safeExec(
       signal: e?.signal ?? null,
     };
   }
+}
+
+async function execGhForRepo(
+  githubSlug: string | undefined,
+  args: string[],
+  opts: {
+    cwd?: string;
+    timeoutMs?: number;
+    maxBuffer?: number;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): Promise<ExecResult> {
+  const { result } = await runWithGhRepoAuth({
+    githubSlug,
+    runner: (authEnv) =>
+      safeExec('gh', args, {
+        ...opts,
+        env: authEnv ? { ...(opts.env ?? {}), ...authEnv } : opts.env,
+      }),
+  });
+  return result;
 }
 
 async function resolveBinaryPath(cmd: string): Promise<string | undefined> {
@@ -593,8 +617,8 @@ export async function getRepoInfo(
     ? null
     : await findGitHubRemoteSlug(repoPath, remoteUrl ?? '');
   if (githubRemoteSlug) {
-    const ghRes = await safeExec(
-      'gh',
+    const ghRes = await execGhForRepo(
+      githubRemoteSlug,
       [
         'pr',
         'list',
@@ -1320,9 +1344,13 @@ export async function fetchPrDiff(
   opts: { prNumber?: number; baseRef?: string; headRef?: string },
 ): Promise<{ pr: PrSummary; rawDiff: string; headCommitSha?: string }> {
   if (typeof opts.prNumber === 'number') {
+    const originRes = await safeExec('git', ['remote', 'get-url', 'origin'], { cwd: repoPath });
+    const githubSlug =
+      (await findGitHubRemoteSlug(repoPath, originRes.ok ? originRes.stdout.trim() : '')) ??
+      undefined;
     const [viewRes, diffRes] = await Promise.all([
-      safeExec(
-        'gh',
+      execGhForRepo(
+        githubSlug,
         [
           'pr',
           'view',
@@ -1332,7 +1360,7 @@ export async function fetchPrDiff(
         ],
         { cwd: repoPath, timeoutMs: 15_000 },
       ),
-      safeExec('gh', ['pr', 'diff', String(opts.prNumber)], {
+      execGhForRepo(githubSlug, ['pr', 'diff', String(opts.prNumber)], {
         cwd: repoPath,
         timeoutMs: 30_000,
         maxBuffer: DIFF_MAX_BUFFER,
@@ -1916,8 +1944,8 @@ async function resolveOwnerRepo(repoPath: string): Promise<string> {
       'Could not determine GitHub owner/repo: repository does not have a valid GitHub remote.',
     );
   }
-  const ghView = await safeExec(
-    'gh',
+  const ghView = await execGhForRepo(
+    githubSlug,
     ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'],
     { cwd: repoPath, timeoutMs: 8000 },
   );
@@ -1927,11 +1955,65 @@ async function resolveOwnerRepo(repoPath: string): Promise<string> {
   return githubSlug;
 }
 
-function runGhApiWithStdin(
+export async function getReviewCompletionTarget(
+  run: ReviewRun
+): Promise<ReviewCompletionTarget & { ownerRepo?: string }> {
+  if (run.pr.source !== 'github-pr' || !run.pr.number) return { status: 'local-only' };
+  if (!run.headCommitSha || !/^[a-f0-9]{40}$/i.test(run.headCommitSha)) {
+    return { status: 'stale', message: 'Hãy quét lại để xác định commit đã review.' };
+  }
+
+  try {
+    const ownerRepo = await resolveOwnerRepo(run.repoPath);
+    const prWrapped = await runWithGhRepoAuth({
+      githubSlug: ownerRepo,
+      runner: (authEnv) =>
+        safeExec('gh', ['api', `repos/${ownerRepo}/pulls/${run.pr.number}`], {
+          cwd: run.repoPath,
+          env: authEnv,
+        }),
+    });
+    const pr = prWrapped.result;
+    if (!pr.ok) throw new Error('Could not load PR');
+    const viewerEnv = prWrapped.token ? buildGhAuthEnv('github.com', prWrapped.token) : undefined;
+    const viewer = await safeExec('gh', ['api', 'user', '--jq', '.login'], {
+      cwd: run.repoPath,
+      env: viewerEnv,
+    });
+    const data = JSON.parse(pr.stdout) as {
+      head?: { sha?: string };
+      html_url?: string;
+      user?: { login?: string };
+      state?: string;
+      draft?: boolean;
+    };
+    const normalizeUrl = (url: string) => url.replace(/\/+$/, '').toLowerCase();
+    if (!data.head?.sha || !data.html_url || !data.user?.login || !data.state ||
+        (run.pr.url && normalizeUrl(run.pr.url) !== normalizeUrl(data.html_url))) {
+      throw new Error('Could not verify the PR identity');
+    }
+    if (data.head.sha.toLowerCase() !== run.headCommitSha.toLowerCase()) {
+      return { status: 'stale', message: 'PR có commit mới trên GitHub. Hãy xem lại phần thay đổi.' };
+    }
+    if (data.state !== 'open' || data.draft) {
+      return { status: 'local-only', message: 'PR đã đóng hoặc đang ở dạng nháp.' };
+    }
+    if (!viewer.ok || !viewer.stdout.trim()) throw new Error('Could not verify GitHub account');
+    if (viewer.stdout.trim().toLowerCase() === data.user.login.toLowerCase()) {
+      return { status: 'local-only', message: 'Đây là PR của bạn. Kết quả được lưu trong PrismReview.' };
+    }
+    return { status: 'ready', ownerRepo };
+  } catch {
+    return { status: 'unavailable', message: 'Chưa xác minh được PR và tài khoản GitHub. Hãy thử lại.' };
+  }
+}
+
+function spawnGhApiWithStdinOnce(
   repoPath: string,
   endpoint: string,
   payloadJson: string,
-  timeoutMs: number = GH_API_PUBLISH_TIMEOUT_MS,
+  timeoutMs: number,
+  extraEnv?: NodeJS.ProcessEnv,
 ): Promise<ExecResult> {
   return new Promise((resolve) => {
     let settled = false;
@@ -1939,7 +2021,7 @@ function runGhApiWithStdin(
 
     const child = spawn('gh', ['api', endpoint, '--method', 'POST', '--input', '-'], {
       cwd: repoPath,
-      env: process.env,
+      env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -2007,6 +2089,20 @@ function runGhApiWithStdin(
       // Ignore synchronous write failure; 'error'/'close' resolves the promise
     }
   });
+}
+
+async function runGhApiWithStdin(
+  repoPath: string,
+  endpoint: string,
+  payloadJson: string,
+  timeoutMs: number = GH_API_PUBLISH_TIMEOUT_MS,
+  ownerRepo?: string,
+): Promise<ExecResult> {
+  const { result } = await runWithGhRepoAuth({
+    githubSlug: ownerRepo,
+    runner: (authEnv) => spawnGhApiWithStdinOnce(repoPath, endpoint, payloadJson, timeoutMs, authEnv),
+  });
+  return result;
 }
 
 export async function getHeadCommitSha(
@@ -2203,7 +2299,7 @@ export async function fetchGitHubPrCommentsWithStatus(
       args.push('-f', `cursor=${cursor}`);
     }
 
-    const gqlRes = await safeExec('gh', args, { cwd: repoPath, timeoutMs: 12_000 });
+    const gqlRes = await execGhForRepo(ownerRepo, args, { cwd: repoPath, timeoutMs: 12_000 });
     if (!gqlRes.ok || !gqlRes.stdout.trim()) {
       gqlError = extractGhApiErrorDetails(
         gqlRes.stdout,
@@ -2280,8 +2376,8 @@ export async function fetchGitHubPrCommentsWithStatus(
   }
 
   // Fallback: REST pulls/{prNumber}/comments
-  const restRes = await safeExec(
-    'gh',
+  const restRes = await execGhForRepo(
+    ownerRepo,
     ['api', `repos/${ownerRepo}/pulls/${prNumber}/comments?per_page=100`],
     { cwd: repoPath, timeoutMs: 12_000 },
   );
@@ -2824,8 +2920,8 @@ async function findExistingPendingReview(
 }> {
   const filesUrl = `https://github.com/${ownerRepo}/pull/${prNumber}/files`;
   try {
-    const res = await safeExec(
-      'gh',
+    const res = await execGhForRepo(
+      ownerRepo,
       ['api', `repos/${ownerRepo}/pulls/${prNumber}/reviews?per_page=100`],
       { cwd: repoPath, timeoutMs: 6_000 },
     );
@@ -2855,8 +2951,8 @@ async function findExistingPendingReview(
 
     let commentCount: number | undefined;
     if (options?.includeCommentCount && typeof pending.id === 'number') {
-      const commentsRes = await safeExec(
-        'gh',
+      const commentsRes = await execGhForRepo(
+        ownerRepo,
         ['api', `repos/${ownerRepo}/pulls/${prNumber}/reviews/${pending.id}/comments?per_page=100`],
         { cwd: repoPath, timeoutMs: 5_000 },
       );
@@ -2926,8 +3022,8 @@ export async function deletePendingGitHubReview(
   }
   try {
     const ownerRepo = await resolveOwnerRepo(repoPath);
-    const res = await safeExec(
-      'gh',
+    const res = await execGhForRepo(
+      ownerRepo,
       [
         'api',
         `repos/${ownerRepo}/pulls/${prNumber}/reviews/${reviewId}`,
@@ -2971,6 +3067,8 @@ export async function publishGitHubReview(
   options?: {
     files?: ParsedFileDiff[];
     commitId?: string;
+    ownerRepo?: string;
+    allowSummaryOnly?: boolean;
   },
 ): Promise<GitHubPublishResult> {
   const rawComments: GitHubReviewCommentPayload[] = [];
@@ -3029,7 +3127,8 @@ export async function publishGitHubReview(
     findings.length > 0 &&
     commentsToPost.length === 0 &&
     outOfDiffNotes.length === 0 &&
-    skippedDuplicates > 0
+    skippedDuplicates > 0 &&
+    !options?.allowSummaryOnly
   ) {
     return {
       success: false,
@@ -3054,7 +3153,7 @@ export async function publishGitHubReview(
       : sanitizedSummaryBody;
 
   try {
-    const ownerRepo = await resolveOwnerRepo(repoPath);
+    const ownerRepo = options?.ownerRepo ?? await resolveOwnerRepo(repoPath);
     const endpoint = `repos/${ownerRepo}/pulls/${prNumber}/reviews`;
 
     const payload: Record<string, unknown> = {
@@ -3075,7 +3174,7 @@ export async function publishGitHubReview(
       payload.event = 'APPROVE';
     }
 
-    const res = await runGhApiWithStdin(repoPath, endpoint, JSON.stringify(payload));
+    const res = await runGhApiWithStdin(repoPath, endpoint, JSON.stringify(payload), GH_API_PUBLISH_TIMEOUT_MS, ownerRepo);
     if (!res.ok) {
       const errorDetails = extractGhApiErrorDetails(
         res.stdout,

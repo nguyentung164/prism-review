@@ -47,7 +47,7 @@ function renderToastActionIcon(label: string): React.ReactNode {
   if (/releases|github|external|liên kết|link/i.test(label)) {
     return <ExternalLink className="h-3 w-3" />;
   }
-  if (/cập nhật|áp dụng|xác nhận|chốt|đồng ý/i.test(label)) {
+  if (/cập nhật|áp dụng|xác nhận|chấp nhận|chốt|đồng ý/i.test(label)) {
     return <Check className="h-3 w-3" />;
   }
   return <ArrowUpRight className="h-3 w-3" />;

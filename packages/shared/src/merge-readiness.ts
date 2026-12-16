@@ -51,9 +51,9 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
     criticalUnresolved === 0
       ? '0 lỗi Critical'
       : criticalPending > 0 && criticalAccepted > 0
-        ? `${criticalUnresolved} lỗi Critical chưa xử lý (${criticalPending} chờ, ${criticalAccepted} đã chốt)`
+        ? `${criticalUnresolved} lỗi Critical chưa xử lý (${criticalPending} chờ, ${criticalAccepted} đã chấp nhận)`
         : criticalAccepted > 0
-          ? `${criticalAccepted} lỗi Critical đã chốt cần sửa`
+          ? `${criticalAccepted} lỗi Critical đã chấp nhận cần sửa`
           : `${criticalPending} lỗi Critical đang chờ`;
 
   // 2. Compiler ground-truth (in-PR + external callers + crash/config failure)
@@ -190,9 +190,9 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
     dupUnresolved === 0
       ? '0 trùng lặp High/Crit'
       : dupPending > 0 && dupAccepted > 0
-        ? `${dupUnresolved} trùng lặp High/Crit (${dupPending} chờ, ${dupAccepted} đã chốt)`
+        ? `${dupUnresolved} trùng lặp High/Crit (${dupPending} chờ, ${dupAccepted} đã chấp nhận)`
         : dupAccepted > 0
-          ? `${dupAccepted} trùng lặp đã chốt cần sửa`
+          ? `${dupAccepted} trùng lặp đã chấp nhận cần sửa`
           : `${dupPending} trùng lặp High/Crit`;
 
   const checks: RichMergeReadinessCheck[] = [
@@ -238,7 +238,7 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
     },
     {
       id: 'duplicate-assets',
-      label: 'Trùng lặp tài sản',
+      label: 'Trùng lặp code',
       passed: dupUnresolved === 0,
       blocking: false,
       count: dupUnresolved,

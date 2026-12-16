@@ -1,10 +1,10 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "PrismReview",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "identifier": "dev.prismreview.macos",
   "build": {
-    "beforeDevCommand": "pnpm --filter @prism/desktop dev",
+    "beforeDevCommand": "pnpm --filter @prism/shared build && pnpm --filter @prism/engine build && pnpm --filter @prism/desktop dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "pnpm --filter @prism/desktop build",
     "frontendDist": "../dist"

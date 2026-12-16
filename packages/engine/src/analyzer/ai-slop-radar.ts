@@ -1499,7 +1499,7 @@ export function analyzeAiSlopRadar(
       line: dup.newLine,
       unitId: fileToUnitId.get(normNew),
       title: `Tạo mới \`${dup.newSymbol}\` trùng ${Math.round(dup.similarity * 100)}% với Repo DNA`,
-      detail: `Tài sản \`${dup.newSymbol}\` trùng với \`${dup.existingAsset.name}\` tại ${dup.existingAsset.filePath} — nên tái sử dụng thay vì sinh mới boilerplate.`,
+      detail: `Symbol \`${dup.newSymbol}\` trùng với \`${dup.existingAsset.name}\` tại ${dup.existingAsset.filePath} — nên tái sử dụng thay vì sinh mới boilerplate.`,
       scoreImpact: 12,
     });
   }

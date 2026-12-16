@@ -17,7 +17,6 @@ import {
   FileCode2,
   Filter,
   GitBranch,
-  GitCompareArrows,
   ImageDown,
   Info,
   Layers,
@@ -29,14 +28,12 @@ import {
   Route,
   Search,
   ShieldCheck,
-  Workflow,
   X
 } from 'lucide-react';
 import type {
   AngularUnit,
   ArchifyBeforeAfterItem,
   ArchifyDiagramBundle,
-  ArchifyDiagramKind,
   ArchifySequenceParticipant,
   ArchifySequenceStep,
   ArchifyValidationIssue,
@@ -66,8 +63,6 @@ export interface ArchitectureGraphViewProps {
 }
 
 type GraphFilterMode = 'all' | 'risk-focus' | 'circular' | 'blast-radius' | 'cross-feature';
-type SequenceFilterMode = 'all' | 'issues' | 'http' | 'signal';
-type BeforeAfterFilterMode = 'all' | 'broken-external' | 'circular' | 'added' | 'modified' | 'removed';
 type ZoomMode = '70' | '100' | '125' | 'fit';
 
 interface LaneMeta {
@@ -215,37 +210,6 @@ const SEQUENCE_ROLE_META: Record<ArchifySequenceParticipant['role'], SequenceRol
   }
 };
 
-const SEQUENCE_STEP_KIND_META: Record<
-  ArchifySequenceStep['kind'],
-  { label: string; colorHex: string; pillClass: string }
-> = {
-  call: {
-    label: 'Gọi hàm / Import',
-    colorHex: '#8b5cf6',
-    pillClass: 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-  },
-  http: {
-    label: 'HTTP / API',
-    colorHex: '#0ea5e9',
-    pillClass: 'bg-sky-500/16 text-sky-700 dark:text-sky-300'
-  },
-  signal: {
-    label: 'Signal / State',
-    colorHex: '#06b6d4',
-    pillClass: 'bg-cyan-500/16 text-cyan-700 dark:text-cyan-300'
-  },
-  broken: {
-    label: 'Vỡ biên dịch',
-    colorHex: '#f43f5e',
-    pillClass: 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
-  },
-  circular: {
-    label: 'Circular ↻',
-    colorHex: '#fb7185',
-    pillClass: 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
-  }
-};
-
 const BEFORE_AFTER_STATUS_META: Record<
   ArchifyBeforeAfterItem['status'],
   {
@@ -311,16 +275,6 @@ const LANE_PAD_BOTTOM = 18;
 const NODE_W = 224;
 const NODE_H = 74;
 const NODE_GAP_Y = 14;
-
-// Sequence Diagram geometry constants
-const SEQ_PAD_X = 28;
-const SEQ_PAD_Y = 22;
-const SEQ_COL_W = 166;
-const SEQ_COL_GAP = 36;
-const SEQ_HEADER_H = 62;
-const SEQ_FIRST_STEP_Y = SEQ_PAD_Y + SEQ_HEADER_H + 54;
-const SEQ_STEP_H = 66;
-const SEQ_BOTTOM_PAD = 70;
 
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -420,43 +374,6 @@ function getRiskTextColor(tier: RiskTier, palette: SvgSemanticPalette): string {
       return palette.emerald;
     case 'noise':
       return palette.slate;
-  }
-}
-
-function getRoleTextColor(
-  role: ArchifySequenceParticipant['role'],
-  palette: SvgSemanticPalette
-): string {
-  switch (role) {
-    case 'route':
-      return palette.amber;
-    case 'ui':
-      return palette.emerald;
-    case 'service':
-      return palette.purple;
-    case 'state':
-      return palette.cyan;
-    case 'api':
-      return palette.sky;
-    case 'external':
-      return palette.rose;
-  }
-}
-
-function getStepKindTextColor(
-  kind: ArchifySequenceStep['kind'],
-  palette: SvgSemanticPalette
-): string {
-  switch (kind) {
-    case 'call':
-      return palette.purple;
-    case 'http':
-      return palette.sky;
-    case 'signal':
-      return palette.cyan;
-    case 'broken':
-    case 'circular':
-      return palette.rose;
   }
 }
 
@@ -1653,106 +1570,10 @@ function resolveCssVariablesInSvg(svgEl: SVGSVGElement): {
   };
 }
 
-function buildBeforeAfterShareSvg(
-  bundle: ArchifyDiagramBundle,
-  items: ArchifyBeforeAfterItem[],
-  isLight: boolean
-): { markup: string; width: number; height: number } {
-  const width = 1040;
-  const visible = items.slice(0, 10);
-  const omittedCount = Math.max(0, items.length - visible.length);
-  const rowH = 74;
-  const headerH = 128;
-  const extraFooterH = omittedCount > 0 ? 28 : 0;
-  const height = headerH + Math.max(1, visible.length) * (rowH + 10) + 32 + extraFooterH;
-
-  const palette = getSvgSemanticPalette(isLight);
-  const surface = isLight ? '#ffffff' : '#151822';
-  const elevated = isLight ? '#e7eaf2' : '#0e1017';
-  const textPrimary = isLight ? '#0f172a' : '#f1f3f9';
-  const textSecondary = isLight ? '#475569' : '#a1a8be';
-  const textMuted = isLight ? '#64748b' : '#8690a8';
-
-  const circularItemCount = items.filter((i) => i.status === 'circular').length;
-  const kpis = [
-    { label: `+${bundle.beforeAfter.summary.added} Thêm mới`, color: palette.emerald, bg: 'rgba(16,185,129,0.14)' },
-    { label: `~${bundle.beforeAfter.summary.modified} Sửa đổi`, color: palette.purple, bg: 'rgba(139,92,246,0.14)' },
-    { label: `⚠ ${bundle.beforeAfter.summary.brokenExternal} Vỡ ngoài PR`, color: palette.rose, bg: 'rgba(244,63,94,0.16)' },
-    {
-      label:
-        circularItemCount > 0
-          ? `↻ ${bundle.beforeAfter.summary.circularPairs} Vòng lặp (${circularItemCount} file)`
-          : `↻ ${bundle.beforeAfter.summary.circularPairs} Vòng lặp`,
-      color: palette.rose,
-      bg: 'rgba(244,63,94,0.14)'
-    }
-  ];
-
-  const kpiSvg = kpis
-    .map((k, i) => {
-      const x = 28 + i * 248;
-      return `
-        <rect x="${x}" y="68" width="234" height="40" rx="12" fill="${k.bg}" />
-        <text x="${x + 16}" y="93" font-size="13" font-weight="700" fill="${k.color}" font-family="JetBrains Mono, monospace">${escapeHtml(k.label)}</text>
-      `;
-    })
-    .join('');
-
-  const statusTextColor = (st: ArchifyBeforeAfterItem['status']): string => {
-    if (st === 'broken-external' || st === 'circular') return palette.rose;
-    if (st === 'added') return palette.emerald;
-    if (st === 'modified') return palette.purple;
-    return palette.slate;
-  };
-
-  const rowsSvg = visible
-    .map((item, idx) => {
-      const y = headerH + idx * (rowH + 10);
-      const meta = BEFORE_AFTER_STATUS_META[item.status];
-      const fgColor = statusTextColor(item.status);
-      const rightTint =
-        item.status === 'broken-external' || item.status === 'circular'
-          ? 'rgba(244,63,94,0.13)'
-          : item.status === 'added'
-            ? 'rgba(16,185,129,0.12)'
-            : 'rgba(139,92,246,0.12)';
-      return `
-        <g transform="translate(28, ${y})">
-          <rect x="0" y="0" width="984" height="${rowH}" rx="14" fill="${surface}" />
-          <rect x="14" y="12" width="110" height="20" rx="10" fill="${meta.accentHex}" fill-opacity="0.16" />
-          <text x="69" y="25.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="${fgColor}">${escapeHtml(meta.label)}</text>
-          <text x="136" y="26" font-size="12.5" font-weight="700" fill="${textPrimary}">${escapeHtml(truncateText(item.label, 38))}</text>
-          <text x="970" y="25" text-anchor="end" font-size="11" font-weight="700" font-family="JetBrains Mono, monospace" fill="${textMuted}">+${item.deltaLines.added} / -${item.deltaLines.removed}</text>
-          <rect x="14" y="38" width="452" height="26" rx="8" fill="${elevated}" />
-          <text x="24" y="55" font-size="10.5" fill="${textSecondary}">Trước: ${escapeHtml(truncateText(item.beforeSummary, 58))}</text>
-          <text x="492" y="55" text-anchor="middle" font-size="13" font-weight="700" fill="${fgColor}">→</text>
-          <rect x="518" y="38" width="452" height="26" rx="8" fill="${rightTint}" />
-          <text x="528" y="55" font-size="10.5" fill="${textPrimary}">Sau: ${escapeHtml(truncateText(item.afterSummary, 58))}</text>
-        </g>
-      `;
-    })
-    .join('');
-
-  const omittedNoteSvg =
-    omittedCount > 0
-      ? `<text x="520" y="${height - 16}" text-anchor="middle" font-size="11" font-weight="600" fill="${textMuted}">+${omittedCount} mục thay đổi khác (xem đầy đủ trong HTML Export hoặc ứng dụng)</text>`
-      : '';
-
-  const markup = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif;">
-    <text x="28" y="34" font-size="16" font-weight="700" fill="${textPrimary}">Trước ↔ Sau PR · ${escapeHtml(truncateText(bundle.prTitle, 64))}</text>
-    <text x="28" y="54" font-size="11.5" fill="${textMuted}">${escapeHtml(bundle.repoName)} · Archify Pro Quality ${bundle.validation.score}/100</text>
-    ${kpiSvg}
-    ${rowsSvg}
-    ${omittedNoteSvg}
-  </svg>`;
-
-  return { markup, width, height };
-}
-
 function buildFallbackInteractiveHtml(
   run: ReviewRun,
   bundle: ArchifyDiagramBundle,
-  svgs: { archSvgMarkup: string | null; seqSvgMarkup: string | null }
+  svgs: { archSvgMarkup: string | null }
 ): string {
   const title = `PrismReview Archify Pro — ${run.pr.number ? `#${run.pr.number} ` : ''}${run.pr.title}`;
   const isLight = typeof document !== 'undefined' && document.documentElement.classList.contains('light');
@@ -1761,36 +1582,6 @@ function buildFallbackInteractiveHtml(
   const elevated = isLight ? '#e7eaf2' : '#0e1017';
   const text = isLight ? '#0f172a' : '#f1f3f9';
   const muted = isLight ? '#64748b' : '#8690a8';
-
-  const beforeAfterRows = bundle.beforeAfter.items
-    .map(
-      (item) => `
-      <div class="ba-card">
-        <div class="ba-head">
-          <span class="pill" style="background:${BEFORE_AFTER_STATUS_META[item.status].accentHex}28;color:${BEFORE_AFTER_STATUS_META[item.status].accentHex}">${escapeHtml(BEFORE_AFTER_STATUS_META[item.status].label)}</span>
-          <strong>${escapeHtml(item.label)}</strong>
-          <span class="mono muted">${escapeHtml(item.filePath)} (+${item.deltaLines.added}/-${item.deltaLines.removed})</span>
-        </div>
-        <div class="ba-grid">
-          <div class="ba-box"><em>Trước PR</em><p>${escapeHtml(item.beforeSummary)}</p></div>
-          <div class="ba-box after"><em>Sau PR</em><p>${escapeHtml(item.afterSummary)}</p></div>
-        </div>
-      </div>`
-    )
-    .join('\n');
-
-  const sequenceRows = bundle.sequence.steps
-    .map(
-      (s) => `
-      <tr>
-        <td class="mono">${s.order}</td>
-        <td>${escapeHtml(s.kind)}</td>
-        <td>${escapeHtml(s.label)}</td>
-        <td class="mono">${escapeHtml(s.diagnosticCode ?? '—')}</td>
-        <td>${escapeHtml(s.detail ?? '')}</td>
-      </tr>`
-    )
-    .join('\n');
 
   return `<!DOCTYPE html>
 <html lang="vi">
@@ -1808,19 +1599,8 @@ function buildFallbackInteractiveHtml(
     .tab.active { background: ${surface}; color: ${text}; box-shadow: 0 2px 8px rgba(0,0,0,0.15); }
     .panel { display: none; background: ${surface}; border-radius: 18px; padding: 20px; box-shadow: 0 10px 28px -12px rgba(0,0,0,0.28); overflow: auto; }
     .panel.active { display: block; }
-    .pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
     .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; }
     .muted { color: ${muted}; }
-    .ba-card { background: ${elevated}; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
-    .ba-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
-    .ba-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    .ba-box { background: ${surface}; border-radius: 10px; padding: 10px 12px; font-size: 13px; }
-    .ba-box.after { background: rgba(139,92,246,0.12); }
-    .ba-box em { display: block; font-style: normal; font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: ${muted}; margin-bottom: 4px; }
-    .ba-box p { margin: 0; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 10px 12px; }
-    tr:nth-child(even) { background: ${elevated}; }
     pre { background: ${elevated}; padding: 14px; border-radius: 12px; overflow: auto; font-size: 12px; }
   </style>
 </head>
@@ -1834,35 +1614,17 @@ function buildFallbackInteractiveHtml(
       </div>
       <div class="tabs">
         <button class="tab active" onclick="showTab('arch', this)">Kiến trúc &amp; Blast Radius</button>
-        <button class="tab" onclick="showTab('seq', this)">Luồng Sequence (${bundle.sequence.steps.length})</button>
-        <button class="tab" onclick="showTab('ba', this)">Trước ↔ Sau PR (${bundle.beforeAfter.items.length})</button>
         <button class="tab" onclick="showTab('mmd', this)">Mermaid Source</button>
       </div>
     </div>
 
     <div id="tab-arch" class="panel active">
-      ${svgs.archSvgMarkup ?? '<p class="muted">Xem Mermaid Source để nhúng sơ đồ kiến trúc (chuyển sang tab Kiến trúc trước khi xuất HTML offline).</p>'}
-    </div>
-
-    <div id="tab-seq" class="panel">
-      ${svgs.seqSvgMarkup ? `<div style="margin-bottom:14px;">${svgs.seqSvgMarkup}</div>` : ''}
-      <table>
-        <thead><tr><th>#</th><th>Loại</th><th>Hành động</th><th>Chẩn đoán</th><th>Chi tiết</th></tr></thead>
-        <tbody>${sequenceRows || '<tr><td colspan="5" class="muted">Không có bước sequence.</td></tr>'}</tbody>
-      </table>
-    </div>
-
-    <div id="tab-ba" class="panel">
-      ${beforeAfterRows || '<p class="muted">Không có mục thay đổi.</p>'}
+      ${svgs.archSvgMarkup ?? '<p class="muted">Xem Mermaid Source để nhúng sơ đồ kiến trúc.</p>'}
     </div>
 
     <div id="tab-mmd" class="panel">
       <h3>Architecture Mermaid</h3>
       <pre class="mono">${escapeHtml(bundle.architecture.mermaid)}</pre>
-      <h3>Sequence Mermaid</h3>
-      <pre class="mono">${escapeHtml(bundle.sequence.mermaid)}</pre>
-      <h3>Before vs After Mermaid</h3>
-      <pre class="mono">${escapeHtml(bundle.beforeAfter.mermaid)}</pre>
     </div>
   </div>
   <script>
@@ -1890,11 +1652,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   onOpenInEditor,
   onCopyMermaid
 }) => {
-  // Archify Pro 3-Mode Diagram Switcher
-  const [activeMode, setActiveMode] = useState<ArchifyDiagramKind>('architecture');
-
   // Architecture mode states
   const [filterMode, setFilterMode] = useState<GraphFilterMode>('all');
+  const [autoFocusedLargePr, setAutoFocusedLargePr] = useState(false);
+  const autoFocusAppliedRunRef = useRef<string | null>(null);
   const [zoomMode, setZoomMode] = useState<ZoomMode>('fit');
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
@@ -1902,17 +1663,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [pathTracerEnabled, setPathTracerEnabled] = useState(false);
   const [calmEdges, setCalmEdges] = useState(true);
-
-  // Sequence mode states
-  const [seqFilterMode, setSeqFilterMode] = useState<SequenceFilterMode>('all');
-  const [seqZoomMode, setSeqZoomMode] = useState<ZoomMode>('fit');
-  const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
-  const [hoveredParticipantId, setHoveredParticipantId] = useState<string | null>(null);
-  const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
-  const [selectedParticipantId, setSelectedParticipantId] = useState<string | null>(null);
-
-  // Before ↔ After mode states
-  const [beforeAfterFilter, setBeforeAfterFilter] = useState<BeforeAfterFilterMode>('all');
 
   // Validation & Export popovers + Export feedback states
   const [validationOpen, setValidationOpen] = useState(false);
@@ -1936,7 +1686,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const archSvgRef = useRef<SVGSVGElement | null>(null);
-  const seqSvgRef = useRef<SVGSVGElement | null>(null);
   const validationPopoverRef = useRef<HTMLDivElement | null>(null);
   const exportPopoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -1988,21 +1737,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     return () => mo.disconnect();
   }, []);
 
-  // Reset selections, filters, tab, zoom & scroll cleanly when run changes
+  // Reset selections, filters, zoom & scroll cleanly when run changes
   useEffect(() => {
-    setActiveMode('architecture');
+    autoFocusAppliedRunRef.current = null;
+    setAutoFocusedLargePr(false);
     setFilterMode('all');
-    setSeqFilterMode('all');
-    setBeforeAfterFilter('all');
     setZoomMode('fit');
-    setSeqZoomMode('fit');
     setSelectedNodeId(null);
     setHoveredNodeId(null);
     setHoveredEdgeId(null);
-    setSelectedStepId(null);
-    setSelectedParticipantId(null);
-    setHoveredStepId(null);
-    setHoveredParticipantId(null);
     setSearchQuery('');
     setValidationOpen(false);
     setExportMenuOpen(false);
@@ -2012,6 +1755,60 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       scrollContainerRef.current.scrollTop = 0;
     }
   }, [run.id]);
+
+  const computeRiskFocusNodeIds = useCallback(
+    (nodes: ArchitectureGraphNode[], edges: ArchitectureGraphEdge[]): Set<string> => {
+      const seedIds = new Set<string>();
+      for (const n of nodes) {
+        if (
+          n.hasCircular ||
+          n.hasBlastRadius ||
+          n.hasCrossFeature ||
+          n.isExternal ||
+          n.criticalCount > 0 ||
+          n.compilerErrorCount > 0 ||
+          n.riskTier === 'critical'
+        ) {
+          seedIds.add(n.id);
+        }
+      }
+      // Graceful fallback when PR has no critical/blast/circular nodes yet has high-risk or finding nodes
+      if (seedIds.size === 0) {
+        for (const n of nodes) {
+          if (n.riskTier === 'high' || n.findingCount > 0) {
+            seedIds.add(n.id);
+          }
+        }
+      }
+      const expandedIds = new Set<string>(seedIds);
+      for (const e of edges) {
+        if (e.kind !== 'import') {
+          expandedIds.add(e.source);
+          expandedIds.add(e.target);
+        } else if (seedIds.has(e.source) || seedIds.has(e.target)) {
+          expandedIds.add(e.source);
+          expandedIds.add(e.target);
+        }
+      }
+      return expandedIds;
+    },
+    []
+  );
+
+  // Auto-enable focused view ('risk-focus') once per large PR (> 25 nodes) when risk/blast nodes exist
+  // and strictly reduce the graph (never leaves an empty canvas)
+  useEffect(() => {
+    if (!effectiveGraph || autoFocusAppliedRunRef.current === run.id) return;
+    autoFocusAppliedRunRef.current = run.id;
+    const totalNodes = effectiveGraph.nodes.length;
+    if (totalNodes > 25) {
+      const focusedIds = computeRiskFocusNodeIds(effectiveGraph.nodes, effectiveGraph.edges);
+      if (focusedIds.size > 0 && focusedIds.size < totalNodes) {
+        setFilterMode('risk-focus');
+        setAutoFocusedLargePr(true);
+      }
+    }
+  }, [effectiveGraph, run.id, computeRiskFocusNodeIds]);
 
   // Clean up feedback timers on unmount
   useEffect(() => {
@@ -2104,7 +1901,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       if (settleTimer !== null) window.clearTimeout(settleTimer);
     };
-  }, [filterMode, seqFilterMode, activeMode, effectiveGraph]);
+  }, [filterMode, effectiveGraph]);
 
   // ---------------------------------------------------------------------------
   // Mode 1: Architecture & Blast Radius Computation
@@ -2174,35 +1971,12 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     }
 
     // 'risk-focus'
-    const seedIds = new Set<string>();
-    for (const n of nodes) {
-      if (
-        n.hasCircular ||
-        n.hasBlastRadius ||
-        n.hasCrossFeature ||
-        n.isExternal ||
-        n.criticalCount > 0 ||
-        n.compilerErrorCount > 0 ||
-        n.riskTier === 'critical'
-      ) {
-        seedIds.add(n.id);
-      }
-    }
-    const expandedIds = new Set<string>(seedIds);
-    for (const e of edges) {
-      if (e.kind !== 'import') {
-        expandedIds.add(e.source);
-        expandedIds.add(e.target);
-      } else if (seedIds.has(e.source) || seedIds.has(e.target)) {
-        expandedIds.add(e.source);
-        expandedIds.add(e.target);
-      }
-    }
+    const expandedIds = computeRiskFocusNodeIds(nodes, edges);
     return {
       visibleNodes: nodes.filter((n) => expandedIds.has(n.id)),
       visibleEdges: edges.filter((e) => expandedIds.has(e.source) && expandedIds.has(e.target))
     };
-  }, [effectiveGraph, filterMode]);
+  }, [effectiveGraph, filterMode, computeRiskFocusNodeIds]);
 
   // Auto-clear selectedNodeId if filter switch hides it (prevents dimming the whole canvas)
   useEffect(() => {
@@ -2231,27 +2005,14 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         setSearchQuery('');
         return;
       }
-      if (activeMode === 'architecture' && selectedNodeId) {
+      if (selectedNodeId) {
         e.preventDefault();
         setSelectedNodeId(null);
-        return;
-      }
-      if (activeMode === 'sequence' && (selectedStepId || selectedParticipantId)) {
-        e.preventDefault();
-        setSelectedStepId(null);
-        setSelectedParticipantId(null);
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [
-    validationOpen,
-    searchQuery,
-    activeMode,
-    selectedNodeId,
-    selectedStepId,
-    selectedParticipantId
-  ]);
+  }, [validationOpen, searchQuery, selectedNodeId]);
 
   // Live node search matching
   const normalizedSearch = searchQuery.trim().toLowerCase();
@@ -2860,127 +2621,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   }, [zoomMode, viewportWidth, layout.totalWidth]);
 
   // ---------------------------------------------------------------------------
-  // Mode 2: Sequence Diagram Layout & Filtering
-  // ---------------------------------------------------------------------------
-  const sequenceData = useMemo(() => {
-    const rawParticipants = effectiveBundle?.sequence.participants ?? [];
-    const rawSteps = effectiveBundle?.sequence.steps ?? [];
-
-    const filteredSteps = rawSteps.filter((s) => {
-      if (seqFilterMode === 'all') return true;
-      if (seqFilterMode === 'issues') return s.kind === 'broken' || s.kind === 'circular';
-      if (seqFilterMode === 'http') return s.kind === 'http';
-      if (seqFilterMode === 'signal') return s.kind === 'signal';
-      return true;
-    });
-
-    const participantById = new Map(rawParticipants.map((p) => [p.id, p]));
-    const activeIds = new Set<string>();
-    if (seqFilterMode === 'all') {
-      rawParticipants.forEach((p) => activeIds.add(p.id));
-    } else {
-      filteredSteps.forEach((s) => {
-        activeIds.add(s.fromId);
-        activeIds.add(s.toId);
-      });
-    }
-
-    const participants = rawParticipants.filter((p) => activeIds.has(p.id));
-    const colPositions = new Map<string, { x: number; cx: number; index: number }>();
-    participants.forEach((p, idx) => {
-      const x = SEQ_PAD_X + idx * (SEQ_COL_W + SEQ_COL_GAP);
-      colPositions.set(p.id, { x, cx: x + SEQ_COL_W / 2, index: idx });
-    });
-
-    const validSteps = filteredSteps.filter(
-      (s) => colPositions.has(s.fromId) && colPositions.has(s.toId)
-    );
-
-    const lastParticipantId = participants.length > 0 ? participants[participants.length - 1].id : null;
-    const hasRightSelfCall = Boolean(
-      lastParticipantId &&
-        validSteps.some((s) => s.fromId === lastParticipantId && s.toId === lastParticipantId)
-    );
-    const extraRightPad = hasRightSelfCall ? 185 : 0;
-
-    const totalWidth = Math.max(
-      620,
-      SEQ_PAD_X * 2 +
-        participants.length * SEQ_COL_W +
-        Math.max(0, participants.length - 1) * SEQ_COL_GAP +
-        36 +
-        extraRightPad
-    );
-    const totalHeight = Math.max(
-      320,
-      SEQ_FIRST_STEP_Y + Math.max(1, validSteps.length) * SEQ_STEP_H + SEQ_BOTTOM_PAD
-    );
-
-    const brokenCount = rawSteps.filter((s) => s.kind === 'broken').length;
-    const circularCountSeq = rawSteps.filter((s) => s.kind === 'circular').length;
-    const httpCount = rawSteps.filter((s) => s.kind === 'http').length;
-    const signalCount = rawSteps.filter((s) => s.kind === 'signal').length;
-
-    return {
-      participants,
-      participantById,
-      colPositions,
-      steps: validSteps,
-      allStepCount: rawSteps.length,
-      brokenCount,
-      circularCount: circularCountSeq,
-      httpCount,
-      signalCount,
-      totalWidth,
-      totalHeight
-    };
-  }, [effectiveBundle?.sequence, seqFilterMode]);
-
-  const seqZoomScale = useMemo(() => {
-    if (seqZoomMode === '70') return 0.7;
-    if (seqZoomMode === '100') return 1;
-    if (seqZoomMode === '125') return 1.25;
-    const available = Math.max(320, viewportWidth - 20);
-    return Math.min(1.06, Math.max(0.32, available / sequenceData.totalWidth));
-  }, [seqZoomMode, viewportWidth, sequenceData.totalWidth]);
-
-  const selectedSequenceStep = useMemo(() => {
-    if (!selectedStepId) return null;
-    const step = sequenceData.steps.find((s) => s.id === selectedStepId);
-    if (!step) return null;
-    return {
-      step,
-      from: sequenceData.participantById.get(step.fromId) ?? null,
-      to: sequenceData.participantById.get(step.toId) ?? null
-    };
-  }, [selectedStepId, sequenceData]);
-
-  const selectedSequenceParticipant = useMemo(() => {
-    if (!selectedParticipantId) return null;
-    const participant = sequenceData.participantById.get(selectedParticipantId);
-    if (!participant) return null;
-    const relatedSteps = sequenceData.steps.filter(
-      (s) => s.fromId === participant.id || s.toId === participant.id
-    );
-    return { participant, relatedSteps };
-  }, [selectedParticipantId, sequenceData]);
-
-  // ---------------------------------------------------------------------------
-  // Mode 3: Before ↔ After Diff Filtering
-  // ---------------------------------------------------------------------------
-  const beforeAfterItems = useMemo(() => {
-    const all = effectiveBundle?.beforeAfter.items ?? [];
-    return all.filter((item) => {
-      if (beforeAfterFilter !== 'all' && item.status !== beforeAfterFilter) return false;
-      if (normalizedSearch) {
-        const hay = `${item.label} ${item.sublabel} ${item.filePath} ${item.beforeSummary} ${item.afterSummary}`.toLowerCase();
-        return hay.includes(normalizedSearch);
-      }
-      return true;
-    });
-  }, [effectiveBundle?.beforeAfter.items, beforeAfterFilter, normalizedSearch]);
-
-  // ---------------------------------------------------------------------------
   // Canvas Panning & Interactions (window-level mousemove/mouseup prevents stuck pan on mouse leave)
   // ---------------------------------------------------------------------------
   const stopPanning = useCallback(() => {
@@ -3047,35 +2687,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     [layout.nodePosMap, zoomScale]
   );
 
-  // Resolve exact broken/affected line for external or PR files (used by Before/After & Sequence CTAs)
-  const resolveEntityLine = useCallback(
-    (filePath?: string, explicitLine?: number): number | undefined => {
-      if (explicitLine && explicitLine > 0) return explicitLine;
-      if (!filePath) return undefined;
-      const norm = normalizePosixPath(filePath);
-      let bestLine: number | undefined;
-      let bestBroken = false;
-      for (const u of run.units) {
-        for (const c of u.blastRadius) {
-          if (normalizePosixPath(c.filePath) !== norm || c.line <= 0) continue;
-          const broken = Boolean(c.compilerBroken);
-          if (
-            bestLine === undefined ||
-            (broken && !bestBroken) ||
-            (broken === bestBroken && c.line < bestLine)
-          ) {
-            bestLine = c.line;
-            bestBroken = broken;
-          }
-        }
-      }
-      if (bestLine !== undefined) return bestLine;
-      const node = effectiveGraph?.nodes.find((n) => normalizePosixPath(n.filePath) === norm);
-      return node?.line && node.line > 0 ? node.line : undefined;
-    },
-    [run.units, effectiveGraph?.nodes]
-  );
-
   const handleSearchKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       if (e.key === 'Escape') {
@@ -3089,14 +2700,14 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
         }
         return;
       }
-      if (e.key === 'Enter' && activeMode === 'architecture' && searchMatchedNodes.length > 0) {
+      if (e.key === 'Enter' && searchMatchedNodes.length > 0) {
         e.preventDefault();
         const first = searchMatchedNodes[0];
         setSelectedNodeId(first.id);
         scrollNodeIntoView(first.id);
       }
     },
-    [activeMode, searchQuery, searchMatchedNodes, scrollNodeIntoView]
+    [searchQuery, searchMatchedNodes, scrollNodeIntoView]
   );
 
   const handleNodeDoubleClick = useCallback(
@@ -3125,48 +2736,13 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     [onJumpToFile, onOpenInEditor, onPeekExternalFile, onSelectUnit]
   );
 
-  const handleOpenEntity = useCallback(
-    (opts: {
-      filePath?: string;
-      unitId?: string;
-      line?: number;
-      label: string;
-      isExternal?: boolean;
-      subtitle?: string;
-    }) => {
-      if (opts.isExternal && opts.filePath) {
-        if (onPeekExternalFile) {
-          onPeekExternalFile(
-            opts.filePath,
-            opts.line ?? 1,
-            opts.label,
-            opts.subtitle ?? 'File ngoài PR bị ảnh hưởng'
-          );
-          return;
-        }
-        if (onOpenInEditor) {
-          onOpenInEditor(opts.filePath, opts.line ?? 1);
-          return;
-        }
-      }
-      if (opts.unitId) {
-        onSelectUnit(opts.unitId);
-      } else if (opts.filePath) {
-        onJumpToFile(opts.filePath);
-      }
-    },
-    [onJumpToFile, onOpenInEditor, onPeekExternalFile, onSelectUnit]
-  );
-
   // ---------------------------------------------------------------------------
   // Export Actions: Copy Mermaid, Xuất HTML, Tải PNG
   // ---------------------------------------------------------------------------
   const activeMermaid = useMemo(() => {
     if (!effectiveBundle) return effectiveGraph?.mermaid ?? '';
-    if (activeMode === 'sequence') return effectiveBundle.sequence.mermaid;
-    if (activeMode === 'before-after') return effectiveBundle.beforeAfter.mermaid;
     return effectiveBundle.architecture.mermaid;
-  }, [activeMode, effectiveBundle, effectiveGraph?.mermaid]);
+  }, [effectiveBundle, effectiveGraph?.mermaid]);
 
   const handleCopyMermaid = useCallback(async () => {
     if (!activeMermaid) return;
@@ -3209,17 +2785,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       }
 
       if (!htmlContent) {
-        const archSvgMarkup =
-          activeMode === 'architecture' && archSvgRef.current
-            ? resolveCssVariablesInSvg(archSvgRef.current).markup
-            : null;
-        const seqSvgMarkup =
-          activeMode === 'sequence' && seqSvgRef.current
-            ? resolveCssVariablesInSvg(seqSvgRef.current).markup
-            : null;
+        const archSvgMarkup = archSvgRef.current
+          ? resolveCssVariablesInSvg(archSvgRef.current).markup
+          : null;
         htmlContent = buildFallbackInteractiveHtml(run, effectiveBundle, {
-          archSvgMarkup,
-          seqSvgMarkup
+          archSvgMarkup
         });
       }
 
@@ -3235,12 +2805,12 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     } finally {
       setExportingHtml(false);
     }
-  }, [activeMode, effectiveBundle, exportingHtml, run]);
+  }, [effectiveBundle, exportingHtml, run]);
 
-  // Clear stale PNG export error when switching modes or filters
+  // Clear stale PNG export error when switching filters
   useEffect(() => {
     setPngExportError(null);
-  }, [activeMode, filterMode, seqFilterMode]);
+  }, [filterMode]);
 
   const handleExportPng = useCallback(async () => {
     if (!effectiveBundle || exportingPng) return;
@@ -3258,47 +2828,17 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       const backdropHex = isLight ? '#f8fafc' : '#0c0e14';
       const footerTextHex = isLight ? '#475569' : '#94a3b8';
 
-      let svgMarkup: string;
-      let svgW: number;
-      let svgH: number;
-
-      if (activeMode === 'architecture') {
-        if (visibleNodes.length === 0 || layout.lanes.length === 0 || !archSvgRef.current) {
-          setPngExportError(
-            'Không có node nào hiển thị trên sơ đồ Kiến trúc để xuất PNG (hãy đổi hoặc bỏ bộ lọc).'
-          );
-          scheduleClearPngError();
-          return;
-        }
-        const resolved = resolveCssVariablesInSvg(archSvgRef.current);
-        svgMarkup = resolved.markup;
-        svgW = resolved.width;
-        svgH = resolved.height;
-      } else if (activeMode === 'sequence') {
-        if (sequenceData.steps.length === 0 || !seqSvgRef.current) {
-          setPngExportError(
-            'Không có bước Sequence nào hiển thị để xuất PNG (hãy đổi hoặc bỏ bộ lọc).'
-          );
-          scheduleClearPngError();
-          return;
-        }
-        const resolved = resolveCssVariablesInSvg(seqSvgRef.current);
-        svgMarkup = resolved.markup;
-        svgW = resolved.width;
-        svgH = resolved.height;
-      } else {
-        if (beforeAfterItems.length === 0) {
-          setPngExportError(
-            'Không có mục thay đổi nào hiển thị để xuất PNG (hãy đổi hoặc bỏ bộ lọc).'
-          );
-          scheduleClearPngError();
-          return;
-        }
-        const card = buildBeforeAfterShareSvg(effectiveBundle, beforeAfterItems, isLight);
-        svgMarkup = card.markup;
-        svgW = card.width;
-        svgH = card.height;
+      if (visibleNodes.length === 0 || layout.lanes.length === 0 || !archSvgRef.current) {
+        setPngExportError(
+          'Không có node nào hiển thị trên sơ đồ Kiến trúc để xuất PNG (hãy đổi hoặc bỏ bộ lọc).'
+        );
+        scheduleClearPngError();
+        return;
       }
+      const resolved = resolveCssVariablesInSvg(archSvgRef.current);
+      const svgMarkup = resolved.markup;
+      const svgW = resolved.width;
+      const svgH = resolved.height;
 
       const pad = 28;
       const footerH = 32;
@@ -3326,14 +2866,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
           // Crisp share-card attribution footer
           ctx.fillStyle = footerTextHex;
           ctx.font = '600 11px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
-          const modeTitle =
-            activeMode === 'architecture'
-              ? 'Kiến trúc & Blast Radius'
-              : activeMode === 'sequence'
-                ? 'Luồng Sequence'
-                : 'Trước ↔ Sau PR';
           ctx.fillText(
-            `PrismReview · Archify Pro Studio · ${modeTitle} · ${run.pr.number ? `PR #${run.pr.number}` : run.repoName}`,
+            `PrismReview · Archify Pro Studio · Kiến trúc & Blast Radius · ${run.pr.number ? `PR #${run.pr.number}` : run.repoName}`,
             pad,
             totalH - 14
           );
@@ -3344,7 +2878,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             totalH - 14
           );
 
-          const filename = `archify-${activeMode}-${(run.repoName || 'prism').replace(/[^a-zA-Z0-9-_]/g, '_')}-${run.pr.number ? `pr-${run.pr.number}` : run.id.slice(0, 8)}.png`;
+          const filename = `archify-architecture-${(run.repoName || 'prism').replace(/[^a-zA-Z0-9-_]/g, '_')}-${run.pr.number ? `pr-${run.pr.number}` : run.id.slice(0, 8)}.png`;
 
           canvas.toBlob((blob) => {
             if (blob) {
@@ -3380,16 +2914,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     } finally {
       setExportingPng(false);
     }
-  }, [
-    activeMode,
-    beforeAfterItems,
-    effectiveBundle,
-    exportingPng,
-    layout.lanes.length,
-    run,
-    sequenceData.steps.length,
-    visibleNodes.length
-  ]);
+  }, [effectiveBundle, exportingPng, layout.lanes.length, run, visibleNodes.length]);
 
   const stats = effectiveGraph?.stats as ArchitectureGraphStatsMeta | undefined;
   const circularCount = stats?.circularCycleCount ?? stats?.circularEdgeCount ?? 0;
@@ -3412,10 +2937,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
           <Loader2 className="h-5 w-5 animate-spin" />
         </div>
         <div className="text-xs font-semibold text-[var(--text-primary)]">
-          Đang phân tích Archify Pro Multi-Diagram...
+          Đang phân tích Sơ đồ Kiến trúc &amp; Blast Radius...
         </div>
         <p className="max-w-sm text-[11px] text-[var(--text-muted)]">
-          Đang dựng 6 swimlane phụ thuộc, luồng Sequence tương tác và đối chiếu Trước ↔ Sau PR.
+          Đang dựng sơ đồ phụ thuộc theo tầng và vùng ảnh hưởng ngoài PR.
         </p>
       </div>
     );
@@ -3432,32 +2957,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       </div>
     );
   }
-
-  const modeButtons: Array<{
-    id: ArchifyDiagramKind;
-    label: string;
-    icon: React.ReactNode;
-    count: number;
-  }> = [
-    {
-      id: 'architecture',
-      label: 'Kiến trúc & Blast Radius',
-      icon: <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />,
-      count: stats?.totalNodes ?? 0
-    },
-    {
-      id: 'sequence',
-      label: 'Luồng Sequence',
-      icon: <Workflow className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />,
-      count: sequenceData.allStepCount
-    },
-    {
-      id: 'before-after',
-      label: 'Trước ↔ Sau PR',
-      icon: <GitCompareArrows className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />,
-      count: effectiveBundle?.beforeAfter.items.length ?? 0
-    }
-  ];
 
   const filterButtons: Array<{
     id: GraphFilterMode;
@@ -3503,55 +3002,21 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
   const scaledW = Math.round(layout.totalWidth * zoomScale);
   const scaledH = Math.round(layout.totalHeight * zoomScale);
-
-  const seqScaledW = Math.round(sequenceData.totalWidth * seqZoomScale);
-  const seqScaledH = Math.round(sequenceData.totalHeight * seqZoomScale);
-
-  const baSummary = effectiveBundle?.beforeAfter.summary ?? {
-    added: 0,
-    modified: 0,
-    removed: 0,
-    brokenExternal: 0,
-    circularPairs: 0
-  };
-  const baCircularFileCount = (effectiveBundle?.beforeAfter.items ?? []).filter(
-    (i) => i.status === 'circular'
-  ).length;
   const isExportBusy = exportingHtml || exportingPng;
 
   return (
     <div className="flex flex-col gap-1.5">
-      {/* Row 1 (Studio Header): 3-Mode Diagram Switcher + Quality Badge + Compact Export Menu */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-[var(--bg-elevated)]/80 px-2 py-1.5">
-        {/* 3-Mode Segmented Pills */}
-        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-canvas)]/70 p-0.5">
-          {modeButtons.map((m) => {
-            const active = activeMode === m.id;
-            return (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setActiveMode(m.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-all ${
-                  active
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {m.icon}
-                <span>{m.label}</span>
-                <span
-                  className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
-                    active
-                      ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
-                      : 'bg-[var(--bg-surface)]/70 text-[var(--text-muted)]'
-                  }`}
-                >
-                  {m.count}
-                </span>
-              </button>
-            );
-          })}
+      {/* Row 1 (Studio Header): Architecture & Blast Radius Title + Quality Badge + Compact Export Menu */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-[var(--bg-elevated)]/80 px-2.5 py-1.5">
+        <div
+          data-ui-guide="archify-view-modes"
+          className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]"
+        >
+          <Network className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+          <span>Kiến trúc &amp; Blast Radius</span>
+          <span className="rounded-full bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-[var(--text-secondary)]">
+            {stats?.totalNodes ?? 0}
+          </span>
         </div>
 
         {/* Right Side: Archify Layout Quality Badge + 1-Click Export Toolbar */}
@@ -3829,7 +3294,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       {exportedPng ? 'Đã tải PNG' : 'Tải PNG'}
                     </span>
                     <span className="block text-[10px] text-[var(--text-muted)]">
-                      Ảnh 2x Retina của chế độ hiện tại
+                      Ảnh 2x Retina của sơ đồ kiến trúc
                     </span>
                   </span>
                 </button>
@@ -3856,7 +3321,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                       {copiedMermaid ? 'Đã copy Mermaid' : 'Copy Mermaid'}
                     </span>
                     <span className="block text-[10px] text-[var(--text-muted)]">
-                      Mã Mermaid của chế độ đang mở
+                      Mã Mermaid của sơ đồ kiến trúc
                     </span>
                   </span>
                 </button>
@@ -3887,10 +3352,27 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
       )}
 
       {/* ===================================================================== */}
-      {/* MODE 1: ARCHITECTURE & BLAST RADIUS (6-SWIMLANE SVG + SEARCH + TRACER) */}
+      {/* ARCHITECTURE & BLAST RADIUS (6-SWIMLANE SVG + SEARCH + TRACER)        */}
       {/* ===================================================================== */}
-      {activeMode === 'architecture' && (
-        <>
+      <>
+          {autoFocusedLargePr && filterMode === 'risk-focus' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-violet-500/10 px-3 py-1.5 text-[11px] text-violet-800 dark:text-violet-200">
+              <span>
+                PR lớn (<strong className="font-mono">{stats?.totalNodes ?? 0}</strong> node) — đang tự lọc gọn các điểm rủi ro &amp; vùng ảnh hưởng.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoFocusedLargePr(false);
+                  setFilterMode('all');
+                }}
+                className="rounded-lg bg-violet-500/16 px-2 py-0.5 text-[10.5px] font-semibold transition-colors hover:bg-violet-500/24"
+              >
+                Xem tất cả ({stats?.totalNodes ?? 0})
+              </button>
+            </div>
+          )}
+
           {/* Row 2 (Unified Controls Bar): Compact Filters + Search + Path Tracer + Zoom */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/75 px-2 py-1.5">
             <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-canvas)]/60 p-0.5">
@@ -3901,7 +3383,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     key={btn.id}
                     type="button"
                     title={btn.title}
-                    onClick={() => setFilterMode(btn.id)}
+                    onClick={() => {
+                      setAutoFocusedLargePr(false);
+                      setFilterMode(btn.id);
+                    }}
                     className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-all ${
                       active
                         ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
@@ -5279,1414 +4764,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             </div>
           )}
         </>
-      )}
-
-      {/* ===================================================================== */}
-      {/* MODE 2: INTERACTIVE SEQUENCE / DATA FLOW SVG DIAGRAM                  */}
-      {/* ===================================================================== */}
-      {activeMode === 'sequence' && (
-        <>
-          {/* Sequence Filter + Zoom Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/75 px-2 py-1.5">
-            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-canvas)]/60 p-0.5">
-              {(
-                [
-                  { id: 'all', label: 'Tất cả bước', count: sequenceData.allStepCount },
-                  {
-                    id: 'issues',
-                    label: 'Vỡ & Circular',
-                    count: sequenceData.brokenCount + sequenceData.circularCount,
-                    accent:
-                      sequenceData.brokenCount + sequenceData.circularCount > 0
-                        ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
-                        : undefined
-                  },
-                  {
-                    id: 'http',
-                    label: 'HTTP / API',
-                    count: sequenceData.httpCount,
-                    accent:
-                      sequenceData.httpCount > 0
-                        ? 'bg-sky-500/16 text-sky-700 dark:text-sky-300'
-                        : undefined
-                  },
-                  {
-                    id: 'signal',
-                    label: 'Signal / State',
-                    count: sequenceData.signalCount,
-                    accent:
-                      sequenceData.signalCount > 0
-                        ? 'bg-cyan-500/16 text-cyan-700 dark:text-cyan-300'
-                        : undefined
-                  }
-                ] as const
-              ).map((tab) => {
-                const active = seqFilterMode === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setSeqFilterMode(tab.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-all ${
-                      active
-                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    <span
-                      className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
-                        'accent' in tab && tab.accent
-                          ? tab.accent
-                          : active
-                            ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
-                            : 'bg-[var(--bg-surface)]/70 text-[var(--text-muted)]'
-                      }`}
-                    >
-                      {tab.count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--bg-canvas)]/65 p-0.5">
-                {zoomButtons.map((zb) => {
-                  const active = seqZoomMode === zb.id;
-                  return (
-                    <button
-                      key={zb.id}
-                      type="button"
-                      onClick={() => setSeqZoomMode(zb.id)}
-                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold transition-all tabular-nums ${
-                        active
-                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      {zb.id === 'fit' && <Maximize2 className="h-2.5 w-2.5" />}
-                      {zb.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          {/* Sequence Role Legend */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/75 px-2.5 py-1.5 text-[10.5px]">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(Object.keys(SEQUENCE_ROLE_META) as ArchifySequenceParticipant['role'][]).map(
-                (role) => (
-                  <span
-                    key={role}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-semibold ${SEQUENCE_ROLE_META[role].pillClass}`}
-                  >
-                    <span
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: SEQUENCE_ROLE_META[role].accentHex }}
-                    />
-                    {SEQUENCE_ROLE_META[role].label}
-                  </span>
-                )
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-3 text-[var(--text-secondary)]">
-              <span className="inline-flex items-center gap-1.5">
-                <svg width="24" height="10" aria-hidden="true">
-                  <line
-                    x1="1"
-                    y1="5"
-                    x2="18"
-                    y2="5"
-                    stroke="#f43f5e"
-                    strokeWidth="2"
-                    strokeDasharray="4 2.5"
-                  />
-                  <path d="M18 2 L23 8 M23 2 L18 8" stroke="#f43f5e" strokeWidth="1.8" />
-                </svg>
-                <span className="text-rose-700 dark:text-rose-300">Vỡ (-x)</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <svg width="20" height="10" aria-hidden="true">
-                  <line
-                    x1="1"
-                    y1="5"
-                    x2="19"
-                    y2="5"
-                    stroke="#0ea5e9"
-                    strokeWidth="2"
-                  />
-                </svg>
-                <span className="text-sky-700 dark:text-sky-300">HTTP / API</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <svg width="20" height="10" aria-hidden="true">
-                  <line
-                    x1="1"
-                    y1="5"
-                    x2="19"
-                    y2="5"
-                    stroke="#06b6d4"
-                    strokeWidth="2"
-                    strokeDasharray="3 3"
-                  />
-                </svg>
-                <span className="text-cyan-700 dark:text-cyan-300">Signal</span>
-              </span>
-            </div>
-          </div>
-
-          {/* Sequence SVG Canvas */}
-          {sequenceData.participants.length === 0 || sequenceData.steps.length === 0 ? (
-            <div className="flex min-h-[300px] flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-canvas)]/70 p-8 text-center">
-              <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--bg-surface)] text-[var(--text-muted)] shadow-xs">
-                <Workflow className="h-4.5 w-4.5" />
-              </div>
-              <div className="text-xs font-semibold text-[var(--text-primary)]">
-                Không có bước Sequence nào khớp bộ lọc
-              </div>
-              <p className="max-w-sm text-[11px] text-[var(--text-muted)]">
-                {seqFilterMode !== 'all'
-                  ? 'Thử chuyển lại bộ lọc "Tất cả bước" để xem toàn bộ luồng gọi trong PR.'
-                  : 'PR này chứa các file độc lập chưa có chuỗi gọi hàm liên module rõ ràng.'}
-              </p>
-              {seqFilterMode !== 'all' && (
-                <button
-                  type="button"
-                  onClick={() => setSeqFilterMode('all')}
-                  className="mt-1 rounded-xl bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]"
-                >
-                  Xem tất cả ({sequenceData.allStepCount} bước)
-                </button>
-              )}
-            </div>
-          ) : (
-            <div
-              ref={scrollContainerRef}
-              onMouseDown={handleCanvasMouseDown}
-              onClick={(e) => {
-                if (panStateRef.current.moved) {
-                  panStateRef.current.moved = false;
-                  return;
-                }
-                const target = e.target as HTMLElement | SVGElement;
-                if (!target.closest('[data-graph-node="true"]')) {
-                  setSelectedStepId(null);
-                  setSelectedParticipantId(null);
-                }
-              }}
-              className={`relative max-h-[66vh] min-h-[400px] w-full overflow-auto rounded-2xl bg-[var(--bg-canvas)]/75 select-none ${
-                isPanning ? 'cursor-grabbing' : 'cursor-grab'
-              }`}
-            >
-              <div
-                className="relative"
-                style={{
-                  width: `${Math.max(seqScaledW, viewportWidth - 2)}px`,
-                  height: `${Math.max(seqScaledH, 340)}px`,
-                  display: 'flex',
-                  justifyContent: seqScaledW < viewportWidth - 2 ? 'center' : 'flex-start',
-                  alignItems: 'flex-start'
-                }}
-              >
-                <svg
-                  ref={seqSvgRef}
-                  width={seqScaledW}
-                  height={seqScaledH}
-                  viewBox={`0 0 ${sequenceData.totalWidth} ${sequenceData.totalHeight}`}
-                  className="block shrink-0 text-[var(--text-primary)]"
-                  style={{
-                    contain: 'layout style paint'
-                  }}
-                  role="img"
-                  aria-label="Sơ đồ luồng Sequence tương tác"
-                >
-                  <defs>
-                    <pattern
-                      id="prism-seq-dots"
-                      width="20"
-                      height="20"
-                      patternUnits="userSpaceOnUse"
-                    >
-                      <circle cx="2" cy="2" r="1" fill="currentColor" fillOpacity="0.06" />
-                    </pattern>
-
-                    <marker
-                      id="seq-arrow-call"
-                      viewBox="0 0 10 10"
-                      refX="8.5"
-                      refY="5"
-                      markerWidth="7"
-                      markerHeight="7"
-                      orient="auto"
-                    >
-                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#8b5cf6" />
-                    </marker>
-
-                    <marker
-                      id="seq-arrow-http"
-                      viewBox="0 0 10 10"
-                      refX="8.5"
-                      refY="5"
-                      markerWidth="7"
-                      markerHeight="7"
-                      orient="auto"
-                    >
-                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0ea5e9" />
-                    </marker>
-
-                    <marker
-                      id="seq-arrow-signal"
-                      viewBox="0 0 10 10"
-                      refX="8.5"
-                      refY="5"
-                      markerWidth="7"
-                      markerHeight="7"
-                      orient="auto"
-                    >
-                      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#06b6d4" />
-                    </marker>
-
-                    <marker
-                      id="seq-arrow-circular"
-                      viewBox="0 0 10 10"
-                      refX="8.5"
-                      refY="5"
-                      markerWidth="7.5"
-                      markerHeight="7.5"
-                      orient="auto-start-reverse"
-                    >
-                      <path d="M 1 1.2 L 9 5 L 1 8.8 z" fill="#fb7185" />
-                    </marker>
-
-                    {/* Red -x cross marker for broken TS2554 sequence steps (fixed px size so pill never collides) */}
-                    <marker
-                      id="seq-broken-x"
-                      viewBox="0 0 12 12"
-                      refX="6"
-                      refY="6"
-                      markerWidth="14"
-                      markerHeight="14"
-                      markerUnits="userSpaceOnUse"
-                      orient="auto"
-                    >
-                      <path
-                        d="M 2 2 L 10 10 M 10 2 L 2 10"
-                        stroke="#f43f5e"
-                        strokeWidth="2.3"
-                        strokeLinecap="round"
-                      />
-                    </marker>
-                  </defs>
-
-                  <rect
-                    x="0"
-                    y="0"
-                    width={sequenceData.totalWidth}
-                    height={sequenceData.totalHeight}
-                    fill="url(#prism-seq-dots)"
-                  />
-
-                  {/* Layer 1: Participant Vertical Lifelines & Subtle Column Tints */}
-                  {sequenceData.participants.map((p) => {
-                    const pos = sequenceData.colPositions.get(p.id)!;
-                    const roleMeta = SEQUENCE_ROLE_META[p.role];
-                    const activeStep = sequenceData.steps.find(
-                      (s) => s.id === (hoveredStepId ?? selectedStepId)
-                    );
-                    const activeParticipantId = hoveredParticipantId ?? selectedParticipantId;
-                    const isParticipantHighlighted =
-                      activeParticipantId === p.id ||
-                      activeStep?.fromId === p.id ||
-                      activeStep?.toId === p.id;
-                    const lifelineTop = SEQ_PAD_Y + SEQ_HEADER_H + 6;
-                    const lifelineBottom = sequenceData.totalHeight - 30;
-
-                    return (
-                      <g key={`life-${p.id}`}>
-                        {/* Subtle swimlane vertical wash */}
-                        <rect
-                          x={pos.x}
-                          y={SEQ_PAD_Y}
-                          width={SEQ_COL_W}
-                          height={sequenceData.totalHeight - SEQ_PAD_Y - 22}
-                          rx="16"
-                          fill={roleMeta.accentHex}
-                          fillOpacity={isParticipantHighlighted ? 0.075 : 0.025}
-                          className="prism-graph-edge"
-                        />
-                        {/* Vertical dashed lifeline */}
-                        <line
-                          x1={pos.cx}
-                          y1={lifelineTop}
-                          x2={pos.cx}
-                          y2={lifelineBottom}
-                          stroke={roleMeta.accentHex}
-                          strokeWidth={isParticipantHighlighted ? 2.2 : 1.5}
-                          strokeOpacity={isParticipantHighlighted ? 0.72 : isLight ? 0.22 : 0.28}
-                          strokeDasharray="5 5"
-                          className={`prism-graph-edge ${isParticipantHighlighted ? 'prism-graph-edge-flow' : ''}`}
-                        />
-                      </g>
-                    );
-                  })}
-
-                  {/* Layer 2: Participant Header Cards */}
-                  {sequenceData.participants.map((p) => {
-                    const pos = sequenceData.colPositions.get(p.id)!;
-                    const roleMeta = SEQUENCE_ROLE_META[p.role];
-                    const isSelected = selectedParticipantId === p.id;
-                    const isHoveredP = hoveredParticipantId === p.id;
-                    const riskHex = RISK_HEX[p.riskTier];
-
-                    return (
-                      <g
-                        key={`hdr-${p.id}`}
-                        data-graph-node="true"
-                        data-active={isHoveredP || isSelected ? 'true' : undefined}
-                        transform={`translate(${pos.x}, ${SEQ_PAD_Y})`}
-                        className="prism-graph-node"
-                        style={{ cursor: 'pointer' }}
-                        onMouseEnter={() => setHoveredParticipantId(p.id)}
-                        onMouseLeave={() =>
-                          setHoveredParticipantId((cur) => (cur === p.id ? null : cur))
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedStepId(null);
-                          setSelectedParticipantId(p.id);
-                        }}
-                      >
-                        <g className="prism-graph-node-inner">
-                        <title>{`${p.label}\n${p.filePath ?? p.sublabel}`}</title>
-                        <rect
-                          x="0"
-                          y="3"
-                          width={SEQ_COL_W}
-                          height={SEQ_HEADER_H}
-                          rx="13"
-                          fill="#000000"
-                          fillOpacity={isHoveredP || isSelected ? '0.2' : '0.12'}
-                          pointerEvents="none"
-                        />
-                        <rect
-                          x="0"
-                          y="0"
-                          width={SEQ_COL_W}
-                          height={SEQ_HEADER_H}
-                          rx="13"
-                          fill="var(--bg-surface)"
-                          stroke={isSelected || isHoveredP ? roleMeta.accentHex : 'currentColor'}
-                          strokeOpacity={isSelected ? 0.92 : isHoveredP ? 0.7 : 0.08}
-                          strokeWidth={isSelected ? 2 : isHoveredP ? 1.6 : 1}
-                          className="prism-graph-node-card"
-                        />
-                        {/* Top role tint wash */}
-                        <rect
-                          x="0"
-                          y="0"
-                          width={SEQ_COL_W}
-                          height="24"
-                          rx="13"
-                          fill={roleMeta.tintHex}
-                        />
-                        {/* Role dot & badge */}
-                        <circle cx="13" cy="12" r="3.5" fill={roleMeta.accentHex} />
-                        <text
-                          x="22"
-                          y="15.5"
-                          fontSize="9.5"
-                          fontWeight="700"
-                          fill={getRoleTextColor(p.role, svgPalette)}
-                        >
-                          {roleMeta.label}
-                        </text>
-                        {/* Risk indicator dot top-right */}
-                        <circle cx={SEQ_COL_W - 12} cy="12" r="3.2" fill={riskHex} />
-
-                        {/* Participant label */}
-                        <text
-                          x={SEQ_COL_W / 2}
-                          y="40"
-                          textAnchor="middle"
-                          fontSize="11.2"
-                          fontWeight="700"
-                          fill="var(--text-primary)"
-                        >
-                          {truncateText(p.label, 19)}
-                        </text>
-                        <text
-                          x={SEQ_COL_W / 2}
-                          y="53"
-                          textAnchor="middle"
-                          fontSize="9.2"
-                          fontFamily="JetBrains Mono, ui-monospace, monospace"
-                          fill="var(--text-muted)"
-                        >
-                          {truncateText(p.sublabel || fileBasename(p.filePath ?? ''), 22)}
-                        </text>
-                        </g>
-                      </g>
-                    );
-                  })}
-
-                  {/* Layer 3: Ordered Horizontal Sequence Steps */}
-                  {sequenceData.steps.map((step, idx) => {
-                    const fromPos = sequenceData.colPositions.get(step.fromId)!;
-                    const toPos = sequenceData.colPositions.get(step.toId)!;
-                    const y = SEQ_FIRST_STEP_Y + idx * SEQ_STEP_H;
-
-                    const isSelected = selectedStepId === step.id;
-                    const isHovered = hoveredStepId === step.id;
-                    const activeParticipantFocus = hoveredParticipantId ?? selectedParticipantId;
-                    const isFocusedParticipant =
-                      activeParticipantFocus !== null &&
-                      (step.fromId === activeParticipantFocus ||
-                        step.toId === activeParticipantFocus);
-                    const hasFocus =
-                      selectedStepId !== null ||
-                      hoveredStepId !== null ||
-                      activeParticipantFocus !== null;
-                    const isHighlighted = isSelected || isHovered || isFocusedParticipant;
-                    const isDimmed = hasFocus && !isHighlighted;
-
-                    const kindMeta = SEQUENCE_STEP_KIND_META[step.kind];
-                    const strokeColor = kindMeta.colorHex;
-                    const pillFgColor = getStepKindTextColor(step.kind, svgPalette);
-                    const isBroken = step.kind === 'broken';
-                    const isCircular = step.kind === 'circular';
-                    const isSelfCall = step.fromId === step.toId;
-
-                    const markerEnd = isBroken
-                      ? 'url(#seq-broken-x)'
-                      : isCircular
-                        ? 'url(#seq-arrow-circular)'
-                        : step.kind === 'http'
-                          ? 'url(#seq-arrow-http)'
-                          : step.kind === 'signal'
-                            ? 'url(#seq-arrow-signal)'
-                            : 'url(#seq-arrow-call)';
-
-                    const dashArray = isBroken
-                      ? '6 4'
-                      : isCircular
-                        ? '7 4'
-                        : step.kind === 'signal'
-                          ? '4 3'
-                          : undefined;
-
-                    const dir = toPos.cx > fromPos.cx ? 1 : -1;
-                    const startPad = 12;
-                    // Reserve extra clearance before the red `×` marker so short broken-step pills never overlap it
-                    const endPad = isBroken ? 34 : 18;
-                    const safeLeft = dir > 0 ? fromPos.cx + startPad : toPos.cx + endPad;
-                    const safeRight = dir > 0 ? toPos.cx - endPad : fromPos.cx - startPad;
-                    const safeWidth = Math.max(76, safeRight - safeLeft);
-
-                    const maxSpanPx = isSelfCall ? 176 : Math.min(260, safeWidth);
-                    const maxLabelChars = Math.max(
-                      10,
-                      Math.min(30, Math.floor((maxSpanPx - 18) / 6.2))
-                    );
-                    const rawLabel = step.diagnosticCode
-                      ? truncateText(`${step.diagnosticCode} · ${step.label}`, maxLabelChars)
-                      : truncateText(step.label, maxLabelChars);
-                    const pillW = Math.min(
-                      maxSpanPx,
-                      Math.max(72, Math.ceil(rawLabel.length * 6.2 + 18))
-                    );
-                    const pillH = 20;
-
-                    if (isSelfCall) {
-                      const loopW = 54;
-                      const loopH = 26;
-                      const pathD = `M ${fromPos.cx} ${y - 6} H ${fromPos.cx + loopW} V ${y + loopH - 6} H ${fromPos.cx + 8}`;
-                      const pillX = fromPos.cx + loopW + 8;
-
-                      return (
-                        <g
-                          key={step.id}
-                          data-graph-node="true"
-                          opacity={isDimmed ? 0.22 : 1}
-                          style={{ cursor: 'pointer' }}
-                          onMouseEnter={() => setHoveredStepId(step.id)}
-                          onMouseLeave={() =>
-                            setHoveredStepId((cur) => (cur === step.id ? null : cur))
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedParticipantId(null);
-                            setSelectedStepId(step.id);
-                          }}
-                        >
-                          {(isBroken || isCircular) && !isDimmed && (
-                            <path
-                              d={pathD}
-                              fill="none"
-                              stroke={strokeColor}
-                              strokeWidth={6}
-                              strokeOpacity={0.18}
-                              pointerEvents="none"
-                            />
-                          )}
-                          <path
-                            d={pathD}
-                            fill="none"
-                            stroke={strokeColor}
-                            strokeWidth={isHighlighted ? 2.6 : 2}
-                            strokeDasharray={isHighlighted ? (dashArray ?? '6 4') : dashArray}
-                            markerEnd={markerEnd}
-                            className={`prism-graph-edge ${isHighlighted ? 'prism-graph-edge-flow' : ''}`}
-                          />
-                          {isHighlighted && (
-                            <circle r="2.8" fill={strokeColor} pointerEvents="none">
-                              <animateMotion dur="1.15s" repeatCount="indefinite" path={pathD} />
-                            </circle>
-                          )}
-                          <circle cx={fromPos.cx} cy={y - 6} r="10" fill={strokeColor} />
-                          <text
-                            x={fromPos.cx}
-                            y={y - 2.5}
-                            textAnchor="middle"
-                            fontSize="9.5"
-                            fontWeight="700"
-                            fontFamily="JetBrains Mono, ui-monospace, monospace"
-                            fill="#ffffff"
-                          >
-                            {step.order}
-                          </text>
-                          <rect
-                            x={pillX}
-                            y={y - 4}
-                            width={pillW}
-                            height={pillH}
-                            rx="10.5"
-                            fill="var(--bg-surface)"
-                          />
-                          <rect
-                            x={pillX}
-                            y={y - 4}
-                            width={pillW}
-                            height={pillH}
-                            rx="10.5"
-                            fill={strokeColor}
-                            fillOpacity={isBroken ? 0.9 : 0.16}
-                          />
-                          <text
-                            x={pillX + pillW / 2}
-                            y={y + 9.5}
-                            textAnchor="middle"
-                            fontSize="9.8"
-                            fontWeight="700"
-                            fontFamily="JetBrains Mono, ui-monospace, monospace"
-                            fill={isBroken ? '#ffffff' : pillFgColor}
-                          >
-                            {rawLabel}
-                          </text>
-                        </g>
-                      );
-                    }
-
-                    const startX = fromPos.cx + dir * 6;
-                    const endX = toPos.cx - dir * (isBroken ? 12 : 8);
-                    const pillCenterX = (safeLeft + safeRight) / 2;
-                    const badgeCircleX = startX + dir * 16;
-                    const hitMinX = Math.min(fromPos.cx, toPos.cx) - 8;
-                    const hitWidth = Math.abs(toPos.cx - fromPos.cx) + 16;
-
-                    return (
-                      <g
-                        key={step.id}
-                        data-graph-node="true"
-                        opacity={isDimmed ? 0.2 : 1}
-                        style={{ cursor: 'pointer' }}
-                        onMouseEnter={() => setHoveredStepId(step.id)}
-                        onMouseLeave={() =>
-                          setHoveredStepId((cur) => (cur === step.id ? null : cur))
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedParticipantId(null);
-                          setSelectedStepId(step.id);
-                        }}
-                      >
-                        <title>{`#${step.order} ${step.label}${step.detail ? `\n${step.detail}` : ''}`}</title>
-
-                        {/* Generous invisible click target */}
-                        <rect
-                          x={hitMinX}
-                          y={y - 38}
-                          width={hitWidth}
-                          height={52}
-                          rx="10"
-                          fill={strokeColor}
-                          fillOpacity={isSelected ? 0.07 : isHovered ? 0.045 : 0}
-                        />
-
-                        {/* Lifeline activation nubs */}
-                        <rect
-                          x={fromPos.cx - 4}
-                          y={y - 10}
-                          width="8"
-                          height="20"
-                          rx="4"
-                          fill={strokeColor}
-                          fillOpacity="0.3"
-                        />
-                        <rect
-                          x={toPos.cx - 4}
-                          y={y - 10}
-                          width="8"
-                          height="20"
-                          rx="4"
-                          fill={strokeColor}
-                          fillOpacity={isBroken ? 0.45 : 0.25}
-                        />
-
-                        {/* Horizontal Sequence Arrow */}
-                        {(isBroken || isCircular || isHighlighted) && !isDimmed && (
-                          <line
-                            x1={startX}
-                            y1={y}
-                            x2={endX}
-                            y2={y}
-                            stroke={strokeColor}
-                            strokeWidth={6.5}
-                            strokeOpacity={0.2}
-                            strokeLinecap="round"
-                            pointerEvents="none"
-                            className="prism-graph-edge prism-graph-halo-pulse"
-                          />
-                        )}
-                        <line
-                          x1={startX}
-                          y1={y}
-                          x2={endX}
-                          y2={y}
-                          stroke={strokeColor}
-                          strokeWidth={isHighlighted ? 2.6 : isBroken || isCircular ? 2.2 : 1.85}
-                          strokeDasharray={isHighlighted ? (dashArray ?? '7 5') : dashArray}
-                          strokeLinecap="round"
-                          markerEnd={markerEnd}
-                          className={`prism-graph-edge ${isHighlighted ? 'prism-graph-edge-flow' : ''}`}
-                        />
-                        {isHighlighted && (
-                          <g pointerEvents="none">
-                            <circle r="5.5" fill={strokeColor} fillOpacity="0.24">
-                              <animateMotion
-                                dur="1.15s"
-                                repeatCount="indefinite"
-                                path={`M ${startX} ${y} L ${endX} ${y}`}
-                              />
-                            </circle>
-                            <circle r="2.6" fill={strokeColor}>
-                              <animateMotion
-                                dur="1.15s"
-                                repeatCount="indefinite"
-                                path={`M ${startX} ${y} L ${endX} ${y}`}
-                              />
-                            </circle>
-                          </g>
-                        )}
-
-                        {/* Numbered step circle */}
-                        {isSelected && (
-                          <circle
-                            cx={badgeCircleX}
-                            cy={y + 2}
-                            r="11"
-                            fill="#000000"
-                            fillOpacity="0.18"
-                            pointerEvents="none"
-                          />
-                        )}
-                        <circle cx={badgeCircleX} cy={y} r="10" fill={strokeColor} />
-                        <text
-                          x={badgeCircleX}
-                          y={y + 3.4}
-                          textAnchor="middle"
-                          fontSize="9.5"
-                          fontWeight="700"
-                          fontFamily="JetBrains Mono, ui-monospace, monospace"
-                          fill="#ffffff"
-                        >
-                          {step.order}
-                        </text>
-
-                        {/* Crisp Method/API Pill Label positioned safely above the step circle (6px vertical clearance) */}
-                        <rect
-                          x={pillCenterX - pillW / 2}
-                          y={y - 36}
-                          width={pillW}
-                          height={pillH}
-                          rx="10"
-                          fill="var(--bg-surface)"
-                        />
-                        <rect
-                          x={pillCenterX - pillW / 2}
-                          y={y - 36}
-                          width={pillW}
-                          height={pillH}
-                          rx="10"
-                          fill={strokeColor}
-                          fillOpacity={isBroken || isCircular ? 0.92 : 0.16}
-                        />
-                        <text
-                          x={pillCenterX}
-                          y={y - 22.5}
-                          textAnchor="middle"
-                          fontSize="9.8"
-                          fontWeight="700"
-                          fontFamily="JetBrains Mono, ui-monospace, monospace"
-                          fill={isBroken || isCircular ? '#ffffff' : pillFgColor}
-                        >
-                          {rawLabel}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </svg>
-              </div>
-            </div>
-          )}
-
-          {/* Sequence Bottom Detail Bar (Selected Step or Participant) */}
-          {selectedSequenceStep ? (
-            <div className="prism-card animate-fade-slide-up flex flex-wrap items-start justify-between gap-3 rounded-2xl p-3.5">
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span
-                    className="inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[10px] font-bold text-white"
-                    style={{
-                      backgroundColor:
-                        SEQUENCE_STEP_KIND_META[selectedSequenceStep.step.kind].colorHex
-                    }}
-                  >
-                    {selectedSequenceStep.step.order}
-                  </span>
-                  <span className="text-xs font-semibold text-[var(--text-primary)]">
-                    {selectedSequenceStep.step.label}
-                  </span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                      SEQUENCE_STEP_KIND_META[selectedSequenceStep.step.kind].pillClass
-                    }`}
-                  >
-                    {SEQUENCE_STEP_KIND_META[selectedSequenceStep.step.kind].label}
-                  </span>
-                  {selectedSequenceStep.step.diagnosticCode && (
-                    <span className="rounded-full bg-rose-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-700 dark:text-rose-300">
-                      {selectedSequenceStep.step.diagnosticCode}
-                    </span>
-                  )}
-                </div>
-
-                {selectedSequenceStep.from && selectedSequenceStep.to && (
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span
-                      className={`rounded-lg px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
-                        SEQUENCE_ROLE_META[selectedSequenceStep.from.role].pillClass
-                      }`}
-                    >
-                      {selectedSequenceStep.from.label}
-                    </span>
-                    <ArrowRight className="h-3 w-3 text-[var(--text-muted)]" />
-                    <span
-                      className={`rounded-lg px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
-                        SEQUENCE_ROLE_META[selectedSequenceStep.to.role].pillClass
-                      }`}
-                    >
-                      {selectedSequenceStep.to.label}
-                    </span>
-                  </div>
-                )}
-
-                {selectedSequenceStep.step.detail && (
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                    {selectedSequenceStep.step.detail}
-                  </p>
-                )}
-
-                {(selectedSequenceStep.step.filePath ||
-                  selectedSequenceStep.from?.filePath ||
-                  selectedSequenceStep.to?.filePath) && (
-                  <div className="mt-1 flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                    <FileCode2 className="h-3 w-3 shrink-0" />
-                    <span className="truncate select-text">
-                      {selectedSequenceStep.step.filePath ??
-                        selectedSequenceStep.to?.filePath ??
-                        selectedSequenceStep.from?.filePath}
-                      {selectedSequenceStep.step.line
-                        ? `:${selectedSequenceStep.step.line}`
-                        : ''}
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                {(() => {
-                  const externalParticipant =
-                    selectedSequenceStep.from?.role === 'external'
-                      ? selectedSequenceStep.from
-                      : selectedSequenceStep.to?.role === 'external'
-                        ? selectedSequenceStep.to
-                        : null;
-                  const stepFileNorm = selectedSequenceStep.step.filePath
-                    ? normalizePosixPath(selectedSequenceStep.step.filePath)
-                    : undefined;
-                  const stepFileInPr = stepFileNorm
-                    ? run.units.some((u) =>
-                        u.files.some((f) => normalizePosixPath(f.path) === stepFileNorm)
-                      )
-                    : false;
-                  const targetIsExternal = Boolean(
-                    externalParticipant && (!stepFileNorm || !stepFileInPr)
-                  );
-                  const targetFile = targetIsExternal
-                    ? (selectedSequenceStep.step.filePath ?? externalParticipant?.filePath)
-                    : (selectedSequenceStep.step.filePath ??
-                        selectedSequenceStep.from?.filePath ??
-                        selectedSequenceStep.to?.filePath);
-                  const targetLine = resolveEntityLine(
-                    targetFile,
-                    selectedSequenceStep.step.line
-                  );
-                  const targetUnit = targetIsExternal
-                    ? undefined
-                    : (selectedSequenceStep.from?.unitId ?? selectedSequenceStep.to?.unitId);
-                  return (
-                    <>
-                      {(targetUnit || targetFile) && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleOpenEntity({
-                              filePath: targetFile,
-                              unitId: targetUnit,
-                              line: targetLine,
-                              label: externalParticipant?.label ?? selectedSequenceStep.step.label,
-                              isExternal: targetIsExternal,
-                              subtitle: selectedSequenceStep.step.diagnosticCode
-                                ? `Sequence · ${selectedSequenceStep.step.diagnosticCode}`
-                                : 'Sequence caller ngoài PR'
-                            })
-                          }
-                          className={
-                            targetIsExternal
-                              ? 'inline-flex items-center gap-1.5 rounded-xl bg-rose-500/18 px-3 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 dark:text-rose-300'
-                              : 'prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold'
-                          }
-                        >
-                          {targetIsExternal ? (
-                            <>
-                              <Eye className="h-3.5 w-3.5" />
-                              <span>Xem code (Peek)</span>
-                            </>
-                          ) : (
-                            <>
-                              <Code2 className="h-3.5 w-3.5" />
-                              <span>Mở trong Diff</span>
-                            </>
-                          )}
-                        </button>
-                      )}
-                      {onOpenInEditor && targetFile && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenInEditor(targetFile, targetLine ?? 1)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                          <span>Mở trong {editorLabel || 'Editor'}</span>
-                        </button>
-                      )}
-                    </>
-                  );
-                })()}
-
-                <button
-                  type="button"
-                  onClick={() => setSelectedStepId(null)}
-                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-          ) : selectedSequenceParticipant ? (
-            <div className="prism-card animate-fade-slide-up flex flex-wrap items-start justify-between gap-3 rounded-2xl p-3.5">
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                      SEQUENCE_ROLE_META[selectedSequenceParticipant.participant.role].pillClass
-                    }`}
-                  >
-                    {SEQUENCE_ROLE_META[selectedSequenceParticipant.participant.role].label}
-                  </span>
-                  <span className="text-xs font-semibold text-[var(--text-primary)]">
-                    {selectedSequenceParticipant.participant.label}
-                  </span>
-                  <span className="rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] tabular-nums">
-                    {selectedSequenceParticipant.relatedSteps.length} tương tác
-                  </span>
-                </div>
-                {selectedSequenceParticipant.participant.filePath && (
-                  <div className="mt-1 flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                    <FileCode2 className="h-3 w-3 shrink-0" />
-                    <span className="truncate select-text">
-                      {selectedSequenceParticipant.participant.filePath}
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                {(selectedSequenceParticipant.participant.unitId ||
-                  selectedSequenceParticipant.participant.filePath) && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleOpenEntity({
-                        filePath: selectedSequenceParticipant.participant.filePath,
-                        unitId: selectedSequenceParticipant.participant.unitId,
-                        line: resolveEntityLine(selectedSequenceParticipant.participant.filePath),
-                        label: selectedSequenceParticipant.participant.label,
-                        isExternal: selectedSequenceParticipant.participant.role === 'external'
-                      })
-                    }
-                    className={
-                      selectedSequenceParticipant.participant.role === 'external'
-                        ? 'inline-flex items-center gap-1.5 rounded-xl bg-rose-500/18 px-3 py-1.5 text-[11px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/26 dark:text-rose-300'
-                        : 'prism-btn-glow inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold'
-                    }
-                  >
-                    {selectedSequenceParticipant.participant.role === 'external' ? (
-                      <>
-                        <Eye className="h-3.5 w-3.5" />
-                        <span>Xem code (Peek)</span>
-                      </>
-                    ) : (
-                      <>
-                        <Code2 className="h-3.5 w-3.5" />
-                        <span>Mở trong Diff</span>
-                      </>
-                    )}
-                  </button>
-                )}
-                {onOpenInEditor && selectedSequenceParticipant.participant.filePath && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onOpenInEditor(
-                        selectedSequenceParticipant.participant.filePath!,
-                        resolveEntityLine(selectedSequenceParticipant.participant.filePath) ?? 1
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                    <span>Mở trong {editorLabel || 'Editor'}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setSelectedParticipantId(null)}
-                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/65 px-3 py-2 text-[11px] text-[var(--text-muted)]">
-              <span className="inline-flex items-center gap-1.5">
-                <Workflow className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />
-                Click bất kỳ bước mũi tên hoặc thẻ participant nào để xem chi tiết luồng &amp; nhảy thẳng tới Diff / Editor
-              </span>
-              <span className="font-mono text-[10px]">
-                {sequenceData.participants.length} thành phần · {sequenceData.steps.length} bước
-              </span>
-            </div>
-          )}
-        </>
-      )}
-
-      {/* ===================================================================== */}
-      {/* MODE 3: BEFORE ↔ AFTER PR SIDE-BY-SIDE COMPARISON STUDIO              */}
-      {/* ===================================================================== */}
-      {activeMode === 'before-after' && (
-        <div className="flex flex-col gap-2">
-          {/* Summary KPI Strip */}
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <button
-              type="button"
-              onClick={() =>
-                setBeforeAfterFilter((cur) => (cur === 'added' ? 'all' : 'added'))
-              }
-              className={`flex flex-col items-start gap-0.5 rounded-2xl px-3 py-2 text-left transition-all ${
-                beforeAfterFilter === 'added'
-                  ? 'bg-emerald-500/22 shadow-xs'
-                  : 'bg-emerald-500/12 hover:bg-emerald-500/18'
-              }`}
-            >
-              <span className="font-mono text-base font-bold text-emerald-700 tabular-nums dark:text-emerald-300">
-                +{baSummary.added}
-              </span>
-              <span className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-200">
-                Thêm mới
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                setBeforeAfterFilter((cur) => (cur === 'modified' ? 'all' : 'modified'))
-              }
-              className={`flex flex-col items-start gap-0.5 rounded-2xl px-3 py-2 text-left transition-all ${
-                beforeAfterFilter === 'modified'
-                  ? 'bg-violet-500/22 shadow-xs'
-                  : 'bg-violet-500/12 hover:bg-violet-500/18'
-              }`}
-            >
-              <div className="flex items-baseline gap-2">
-                <span className="font-mono text-base font-bold text-violet-700 tabular-nums dark:text-violet-300">
-                  ~{baSummary.modified}
-                </span>
-                {baSummary.removed > 0 && (
-                  <span className="font-mono text-[10.5px] font-semibold text-[var(--text-muted)] tabular-nums">
-                    (-{baSummary.removed} xóa)
-                  </span>
-                )}
-              </div>
-              <span className="text-[11px] font-semibold text-violet-800 dark:text-violet-200">
-                Sửa đổi
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                setBeforeAfterFilter((cur) =>
-                  cur === 'broken-external' ? 'all' : 'broken-external'
-                )
-              }
-              className={`flex flex-col items-start gap-0.5 rounded-2xl px-3 py-2 text-left transition-all ${
-                beforeAfterFilter === 'broken-external'
-                  ? 'bg-rose-500/24 shadow-xs'
-                  : 'bg-rose-500/12 hover:bg-rose-500/18'
-              }`}
-            >
-              <span className="font-mono text-base font-bold text-rose-700 tabular-nums dark:text-rose-300">
-                ⚠ {baSummary.brokenExternal}
-              </span>
-              <span className="text-[11px] font-semibold text-rose-800 dark:text-rose-200">
-                Vỡ ngoài PR
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                setBeforeAfterFilter((cur) => (cur === 'circular' ? 'all' : 'circular'))
-              }
-              title={
-                baCircularFileCount > 0
-                  ? `${baSummary.circularPairs} vòng lặp phụ thuộc liên quan đến ${baCircularFileCount} file/module`
-                  : 'Không có vòng lặp phụ thuộc'
-              }
-              className={`flex flex-col items-start gap-0.5 rounded-2xl px-3 py-2 text-left transition-all ${
-                beforeAfterFilter === 'circular'
-                  ? 'bg-amber-500/24 shadow-xs'
-                  : 'bg-amber-500/12 hover:bg-amber-500/18'
-              }`}
-            >
-              <div className="flex items-baseline gap-2">
-                <span className="font-mono text-base font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                  ↻ {baSummary.circularPairs}
-                </span>
-                {baCircularFileCount > 0 && (
-                  <span className="font-mono text-[10.5px] font-semibold text-amber-700/80 tabular-nums dark:text-amber-300/80">
-                    ({baCircularFileCount} file)
-                  </span>
-                )}
-              </div>
-              <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-200">
-                Vòng lặp Circular
-              </span>
-            </button>
-          </div>
-
-          {/* Filter Pills + Quick Search */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/75 px-2 py-1.5">
-            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-canvas)]/60 p-0.5">
-              {(
-                [
-                  {
-                    id: 'all' as const,
-                    label: 'Tất cả',
-                    count: effectiveBundle?.beforeAfter.items.length ?? 0
-                  },
-                  {
-                    id: 'broken-external' as const,
-                    label: 'Vỡ ngoài PR',
-                    count: baSummary.brokenExternal,
-                    accent:
-                      baSummary.brokenExternal > 0
-                        ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
-                        : undefined
-                  },
-                  {
-                    id: 'circular' as const,
-                    label: 'File Circular',
-                    count: baCircularFileCount,
-                    title: `${baSummary.circularPairs} vòng lặp liên quan đến ${baCircularFileCount} file/module`,
-                    accent:
-                      baCircularFileCount > 0 || baSummary.circularPairs > 0
-                        ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
-                        : undefined
-                  },
-                  {
-                    id: 'added' as const,
-                    label: 'Thêm mới',
-                    count: baSummary.added,
-                    accent:
-                      baSummary.added > 0
-                        ? 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300'
-                        : undefined
-                  },
-                  {
-                    id: 'modified' as const,
-                    label: 'Sửa đổi',
-                    count: baSummary.modified
-                  },
-                  ...(baSummary.removed > 0
-                    ? [
-                        {
-                          id: 'removed' as const,
-                          label: 'Đã xóa',
-                          count: baSummary.removed
-                        }
-                      ]
-                    : [])
-                ] as Array<{
-                  id: BeforeAfterFilterMode;
-                  label: string;
-                  count: number;
-                  accent?: string;
-                  title?: string;
-                }>
-              ).map((pill) => {
-                const active = beforeAfterFilter === pill.id;
-                return (
-                  <button
-                    key={pill.id}
-                    type="button"
-                    title={pill.title}
-                    onClick={() => setBeforeAfterFilter(pill.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-all ${
-                      active
-                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <span>{pill.label}</span>
-                    <span
-                      className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
-                        pill.accent ??
-                        (active
-                          ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
-                          : 'bg-[var(--bg-surface)]/70 text-[var(--text-muted)]')
-                      }`}
-                    >
-                      {pill.count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex items-center gap-1.5 rounded-lg bg-[var(--bg-canvas)]/65 px-2 py-1 focus-within:bg-[var(--bg-surface)] focus-within:shadow-xs">
-              <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                onKeyDown={handleSearchKeyDown}
-                placeholder="Lọc theo module / file..."
-                className="w-40 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:w-52"
-              />
-              {normalizedSearch && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  className="rounded-md p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* 2-Column Side-by-Side Comparison Cards */}
-          {beforeAfterItems.length === 0 ? (
-            <div className="flex min-h-[260px] flex-col items-center justify-center gap-2 rounded-2xl bg-[var(--bg-canvas)]/70 p-8 text-center">
-              <GitCompareArrows className="h-6 w-6 text-[var(--text-muted)]" />
-              <div className="text-xs font-semibold text-[var(--text-primary)]">
-                Không có mục đối chiếu nào khớp bộ lọc hiện tại
-              </div>
-              {beforeAfterFilter !== 'all' && (
-                <button
-                  type="button"
-                  onClick={() => setBeforeAfterFilter('all')}
-                  className="mt-1 rounded-xl bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]"
-                >
-                  Xem tất cả thay đổi
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="flex max-h-[54vh] flex-col gap-2.5 overflow-y-auto pr-0.5">
-              {beforeAfterItems.map((item) => {
-                const statusMeta = BEFORE_AFTER_STATUS_META[item.status];
-                const chapterMeta = LANE_META[item.chapter] ?? LANE_META['config-tests'];
-                const itemLine = resolveEntityLine(
-                  item.filePath,
-                  (item as BeforeAfterItemWithLine).line
-                );
-
-                return (
-                  <div
-                    key={item.id}
-                    className="prism-card flex flex-col gap-2.5 rounded-2xl p-3.5"
-                  >
-                    {/* Card Header */}
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${statusMeta.pillClass}`}
-                        >
-                          {statusMeta.label}
-                        </span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${chapterMeta.pillClass}`}
-                        >
-                          {chapterMeta.shortTitle}
-                        </span>
-                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                          {item.label}
-                        </span>
-                        <span className="hidden truncate font-mono text-[10.5px] text-[var(--text-muted)] sm:inline">
-                          {item.filePath}
-                        </span>
-                      </div>
-
-                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                        {(item.deltaLines.added > 0 || item.deltaLines.removed > 0) && (
-                          <span className="rounded-lg bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums">
-                            <span className="text-emerald-700 dark:text-emerald-400">
-                              +{item.deltaLines.added}
-                            </span>{' '}
-                            <span className="text-rose-700 dark:text-rose-400">
-                              -{item.deltaLines.removed}
-                            </span>
-                          </span>
-                        )}
-                        {item.findingCount > 0 && (
-                          <span className="rounded-full bg-amber-500/16 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                            {item.findingCount} cảnh báo
-                          </span>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleOpenEntity({
-                              filePath: item.filePath,
-                              unitId: item.unitId,
-                              line: itemLine,
-                              label: item.label,
-                              isExternal: item.isExternal || item.status === 'broken-external',
-                              subtitle: `Trước ↔ Sau PR · ${statusMeta.label}`
-                            })
-                          }
-                          className={
-                            item.isExternal || item.status === 'broken-external'
-                              ? 'inline-flex items-center gap-1 rounded-xl bg-rose-500/16 px-2.5 py-1 text-[10.5px] font-semibold text-rose-700 transition-colors hover:bg-rose-500/24 dark:text-rose-300'
-                              : 'inline-flex items-center gap-1 rounded-xl bg-violet-500/14 px-2.5 py-1 text-[10.5px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300'
-                          }
-                        >
-                          {item.isExternal || item.status === 'broken-external' ? (
-                            <>
-                              <Eye className="h-3 w-3" />
-                              <span>Peek</span>
-                            </>
-                          ) : (
-                            <>
-                              <Code2 className="h-3 w-3" />
-                              <span>Mở Diff</span>
-                            </>
-                          )}
-                        </button>
-
-                        {onOpenInEditor && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenInEditor(item.filePath, itemLine ?? 1)}
-                            className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                          >
-                            <ExternalLink className="h-3 w-3 text-violet-600 dark:text-violet-300" />
-                            <span>Mở Editor</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Side-by-Side Before -> After Panels */}
-                    <div className="grid grid-cols-1 items-center gap-2 md:grid-cols-[1fr_auto_1fr]">
-                      {/* Left: Trước PR */}
-                      <div className="h-full rounded-xl bg-[var(--bg-elevated)]/80 px-3 py-2.5">
-                        <div className="mb-1 flex items-center justify-between text-[10px] font-bold tracking-wide text-[var(--text-muted)] uppercase">
-                          <span>Trước PR</span>
-                          <span className="font-mono font-normal normal-case">
-                            {run.pr.baseRef}
-                          </span>
-                        </div>
-                        <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                          {item.beforeSummary}
-                        </p>
-                      </div>
-
-                      {/* Center Arrow */}
-                      <div className="flex items-center justify-center">
-                        <span
-                          className={`flex h-7 w-7 items-center justify-center rounded-full ${statusMeta.arrowClass}`}
-                        >
-                          <ArrowRight className="h-3.5 w-3.5 rotate-90 md:rotate-0" />
-                        </span>
-                      </div>
-
-                      {/* Right: Sau PR */}
-                      <div className={`h-full rounded-xl px-3 py-2.5 ${statusMeta.afterPanelClass}`}>
-                        <div className="mb-1 flex items-center justify-between text-[10px] font-bold tracking-wide uppercase opacity-80">
-                          <span>Sau PR</span>
-                          <span className="font-mono font-normal normal-case">
-                            {run.pr.headRef}
-                          </span>
-                        </div>
-                        <p className="text-[11.5px] leading-relaxed">{item.afterSummary}</p>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 };

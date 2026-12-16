@@ -18,6 +18,18 @@ import type {
 } from '@prism/shared';
 import { parseGitHubSlugFromRemote } from './github.js';
 import {
+  buildGhAuthEnv,
+  forgetGhAccountForRepo,
+  getCachedGhAccountForRepo,
+  getGhTokenForAccount,
+  isGhAuthOrNotFoundError,
+  listGhAccounts,
+  normalizeGhHost,
+  rememberGhAccountForRepo,
+  resolveGhRepoAuth,
+  runWithGhRepoAuth,
+} from './gh-auth.js';
+import {
   detectWorkspaceCommandPresets,
   type WorkspaceRunnerManager,
 } from './workspace-runner.js';
@@ -217,7 +229,7 @@ function assertSafeRef(rawRef: string, label: string): string {
 async function execCmd(
   cmd: string,
   args: string[],
-  opts: { cwd?: string; timeoutMs?: number; maxBuffer?: number } = {},
+  opts: { cwd?: string; timeoutMs?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv } = {},
 ): Promise<ExecResult> {
   // Always enable Git longpaths support so Windows/deep enterprise repos (>260 char paths)
   // never fail with "Filename too long" during worktree checkout, status, diff, or removal.
@@ -227,6 +239,11 @@ async function execCmd(
       : args;
   const timeoutMs = opts.timeoutMs ?? GIT_DEFAULT_TIMEOUT_MS;
   const maxBuffer = opts.maxBuffer ?? 20 * 1024 * 1024;
+  const effectiveEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(opts.env ?? {}),
+    GIT_TERMINAL_PROMPT: '0',
+  };
   // Use process-group-isolated spawn for long git/gh network commands so a timeout kills
   // git-remote-https / index-pack grandchildren cleanly instead of leaving orphans.
   if (timeoutMs >= 60_000) {
@@ -236,10 +253,7 @@ async function execCmd(
         detached: process.platform !== 'win32',
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: '0',
-        },
+        env: effectiveEnv,
       });
       const outChunks: Buffer[] = [];
       const errChunks: Buffer[] = [];
@@ -309,10 +323,7 @@ async function execCmd(
       timeout: timeoutMs,
       maxBuffer,
       windowsHide: true,
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: '0',
-      },
+      env: effectiveEnv,
     });
     return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
   } catch (err: unknown) {
@@ -325,34 +336,149 @@ async function execCmd(
   }
 }
 
+function buildGhGitCredArgs(rawHost?: string): string[] {
+  const host = normalizeGhHost(rawHost);
+  return [
+    '-c',
+    'credential.helper=',
+    '-c',
+    `credential.https://${host}.helper=`,
+    '-c',
+    `credential.https://${host}.username=`,
+    '-c',
+    'credential.helper=!gh auth git-credential',
+  ];
+}
+
+function isGitAuthOrNotFoundError(stderr: string): boolean {
+  return /authentication|could not read username|could not read password|repository not found|403|401|terminal prompts disabled/i.test(
+    stderr,
+  );
+}
+
 async function execGitRemote(
   args: string[],
-  opts: { cwd?: string; timeoutMs?: number; useGhCredFallback?: boolean } = {},
+  opts: {
+    cwd?: string;
+    timeoutMs?: number;
+    useGhCredFallback?: boolean;
+    githubSlug?: string;
+    host?: string;
+    ghEnv?: NodeJS.ProcessEnv;
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ): Promise<ExecResult> {
+  // Run repo-less remote commands (ls-remote, clone) from a neutral directory outside the
+  // engine's own git repo so unrelated `.git/config` or `includeIf` credential rules never leak.
+  const effectiveCwd = opts.cwd ?? (args[0] === '-C' ? undefined : os.tmpdir());
+  const host = normalizeGhHost(opts.host);
+  const ghCredArgs = buildGhGitCredArgs(host);
   const baseArgs = ['-c', 'protocol.ext.allow=never', ...args];
-  const res = await execCmd('git', baseArgs, opts);
+  const triedLogins = new Set<string>();
+
+  if (opts.ghEnv) {
+    const explicitRes = await execCmd(
+      'git',
+      ['-c', 'protocol.ext.allow=never', ...ghCredArgs, ...args],
+      {
+        cwd: effectiveCwd,
+        timeoutMs: opts.timeoutMs,
+        env: { ...(opts.env ?? {}), ...opts.ghEnv },
+      },
+    );
+    if (explicitRes.ok || !isGitAuthOrNotFoundError(explicitRes.stderr)) {
+      return explicitRes;
+    }
+  }
+
+  if (opts.useGhCredFallback && opts.githubSlug && !opts.ghEnv) {
+    const cachedLogin = getCachedGhAccountForRepo(opts.githubSlug, host);
+    if (cachedLogin) {
+      const cachedToken = await getGhTokenForAccount(host, cachedLogin);
+      if (cachedToken) {
+        triedLogins.add(cachedLogin.toLowerCase());
+        const cachedEnv = buildGhAuthEnv(host, cachedToken);
+        const cachedRes = await execCmd(
+          'git',
+          ['-c', 'protocol.ext.allow=never', ...ghCredArgs, ...args],
+          {
+            cwd: effectiveCwd,
+            timeoutMs: opts.timeoutMs,
+            env: { ...(opts.env ?? {}), ...(cachedEnv ?? {}) },
+          },
+        );
+        if (cachedRes.ok) {
+          return cachedRes;
+        }
+        if (!isGitAuthOrNotFoundError(cachedRes.stderr)) {
+          return cachedRes;
+        }
+        forgetGhAccountForRepo(opts.githubSlug, host);
+      }
+    }
+  }
+
+  const res = await execCmd('git', baseArgs, {
+    cwd: effectiveCwd,
+    timeoutMs: opts.timeoutMs,
+    env: opts.env,
+  });
   if (res.ok || !opts.useGhCredFallback) {
     return res;
   }
-  // Retry once with GitHub CLI git-credential helper (clearing system keychain helper first so multi-account gh auth works!)
-  const authFailed = /authentication|could not read username|repository not found|403|401|terminal prompts disabled/i.test(
-    res.stderr,
-  );
-  if (!authFailed) return res;
+  if (!isGitAuthOrNotFoundError(res.stderr)) return res;
+
+  // Retry once with active GitHub CLI git-credential helper (clearing system keychain + host-specific helpers/usernames)
   const ghRetry = await execCmd(
     'git',
-    [
-      '-c',
-      'protocol.ext.allow=never',
-      '-c',
-      'credential.helper=',
-      '-c',
-      'credential.helper=!gh auth git-credential',
-      ...args,
-    ],
-    opts,
+    ['-c', 'protocol.ext.allow=never', ...ghCredArgs, ...args],
+    {
+      cwd: effectiveCwd,
+      timeoutMs: opts.timeoutMs,
+      env: opts.env,
+    },
   );
-  return ghRetry.ok ? ghRetry : res;
+  if (ghRetry.ok) {
+    return ghRetry;
+  }
+
+  // Multi-account fallback: try other logged-in `gh` accounts for this GitHub host
+  if (opts.githubSlug) {
+    const accounts = await listGhAccounts(host);
+    const hasExplicitEnvToken = Boolean(
+      process.env.GH_TOKEN || process.env.GITHUB_TOKEN || process.env.GH_ENTERPRISE_TOKEN,
+    );
+    if (!hasExplicitEnvToken) {
+      const activeAcc = accounts.find((a) => a.active);
+      if (activeAcc) {
+        triedLogins.add(activeAcc.login.toLowerCase());
+      }
+    }
+    for (const acc of accounts) {
+      const lower = acc.login.toLowerCase();
+      if (triedLogins.has(lower)) continue;
+      triedLogins.add(lower);
+
+      const token = await getGhTokenForAccount(host, acc.login);
+      if (!token) continue;
+      const accEnv = buildGhAuthEnv(host, token);
+      const accRetry = await execCmd(
+        'git',
+        ['-c', 'protocol.ext.allow=never', ...ghCredArgs, ...args],
+        {
+          cwd: effectiveCwd,
+          timeoutMs: opts.timeoutMs,
+          env: { ...(opts.env ?? {}), ...(accEnv ?? {}) },
+        },
+      );
+      if (accRetry.ok) {
+        rememberGhAccountForRepo(opts.githubSlug, host, acc.login);
+        return accRetry;
+      }
+    }
+  }
+
+  return res;
 }
 
 /**
@@ -781,47 +907,80 @@ export async function inspectRemoteRepo(
   const mirrorId = makeMirrorId(parsed);
   const expectedMirrorPath = path.join(getMirrorsDir(), `${mirrorId}.git`);
 
-  const [ghListRes, ghSingleRes, lsRemoteRes, mirrorCached, registry] = await Promise.all([
+  const [ghListWrapped, ghSingleWrapped, initialLsRemoteRes, mirrorCached, registry] = await Promise.all([
     parsed.githubSlug
-      ? execCmd(
-          'gh',
-          [
-            'pr',
-            'list',
-            '--repo',
-            parsed.githubSlug,
-            '--state',
-            'open',
-            '--limit',
-            '30',
-            '--json',
-            'number,title,author,baseRefName,headRefName,headRefOid,url,state,additions,deletions,changedFiles,updatedAt,labels',
-          ],
-          { timeoutMs: GH_TIMEOUT_MS },
-        )
-      : Promise.resolve<ExecResult>({ ok: false, stdout: '', stderr: '' }),
+      ? runWithGhRepoAuth({
+          githubSlug: parsed.githubSlug,
+          host: parsed.host,
+          runner: (env) =>
+            execCmd(
+              'gh',
+              [
+                'pr',
+                'list',
+                '--repo',
+                parsed.githubSlug!,
+                '--state',
+                'open',
+                '--limit',
+                '30',
+                '--json',
+                'number,title,author,baseRefName,headRefName,headRefOid,url,state,additions,deletions,changedFiles,updatedAt,labels',
+              ],
+              { cwd: os.tmpdir(), timeoutMs: GH_TIMEOUT_MS, env },
+            ),
+        })
+      : Promise.resolve({ result: { ok: false, stdout: '', stderr: '' } as ExecResult, account: undefined, token: undefined }),
     parsed.githubSlug && typeof parsed.requestedPrNumber === 'number'
-      ? execCmd(
-          'gh',
-          [
-            'pr',
-            'view',
-            String(parsed.requestedPrNumber),
-            '--repo',
-            parsed.githubSlug,
-            '--json',
-            'number,title,author,baseRefName,headRefName,headRefOid,url,state,additions,deletions,changedFiles,updatedAt,labels',
-          ],
-          { timeoutMs: GH_TIMEOUT_MS },
-        )
-      : Promise.resolve<ExecResult>({ ok: false, stdout: '', stderr: '' }),
+      ? runWithGhRepoAuth({
+          githubSlug: parsed.githubSlug,
+          host: parsed.host,
+          runner: (env) =>
+            execCmd(
+              'gh',
+              [
+                'pr',
+                'view',
+                String(parsed.requestedPrNumber),
+                '--repo',
+                parsed.githubSlug!,
+                '--json',
+                'number,title,author,baseRefName,headRefName,headRefOid,url,state,additions,deletions,changedFiles,updatedAt,labels',
+              ],
+              { cwd: os.tmpdir(), timeoutMs: GH_TIMEOUT_MS, env },
+            ),
+        })
+      : Promise.resolve({ result: { ok: false, stdout: '', stderr: '' } as ExecResult, account: undefined, token: undefined }),
     execGitRemote(['ls-remote', '--symref', '--heads', parsed.remoteUrl], {
       timeoutMs: GIT_DEFAULT_TIMEOUT_MS,
       useGhCredFallback: Boolean(parsed.githubSlug),
+      githubSlug: parsed.githubSlug,
+      host: parsed.host,
     }),
     pathExists(expectedMirrorPath),
     readRegistry(),
   ]);
+
+  const ghListRes = ghListWrapped.result;
+  const ghSingleRes = ghSingleWrapped.result;
+  let lsRemoteRes = initialLsRemoteRes;
+  const resolvedGhToken = ghListWrapped.token ?? ghSingleWrapped.token;
+  const resolvedGhEnv = resolvedGhToken ? buildGhAuthEnv(parsed.host, resolvedGhToken) : undefined;
+  let effectiveRemoteUrl = parsed.remoteUrl;
+
+  // If HTTPS ls-remote failed for a GitHub repo (even after multi-account gh fallback),
+  // try non-interactive SSH fallback (useful for SSH-only org setups).
+  if (!lsRemoteRes.ok && parsed.githubSlug && parsed.remoteUrl.startsWith('https://')) {
+    const sshUrl = `git@${parsed.host}:${parsed.githubSlug}.git`;
+    const sshLs = await execGitRemote(['ls-remote', '--symref', '--heads', sshUrl], {
+      timeoutMs: GIT_DEFAULT_TIMEOUT_MS,
+      env: { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' },
+    });
+    if (sshLs.ok) {
+      lsRemoteRes = sshLs;
+      effectiveRemoteUrl = sshUrl;
+    }
+  }
 
   let defaultBranch = 'main';
   const branches: string[] = [];
@@ -845,16 +1004,30 @@ export async function inspectRemoteRepo(
     }
   } else if (parsed.githubSlug) {
     // Fallback for private GitHub repos where git ls-remote auth differs from gh CLI session
-    const [repoMetaRes, branchesApiRes] = await Promise.all([
-      execCmd('gh', ['api', `repos/${parsed.githubSlug}`, '--jq', '.default_branch'], {
-        timeoutMs: GH_TIMEOUT_MS,
+    const [repoMetaWrapped, branchesApiWrapped] = await Promise.all([
+      runWithGhRepoAuth({
+        githubSlug: parsed.githubSlug,
+        host: parsed.host,
+        runner: (env) =>
+          execCmd('gh', ['api', `repos/${parsed.githubSlug!}`, '--jq', '.default_branch'], {
+            cwd: os.tmpdir(),
+            timeoutMs: GH_TIMEOUT_MS,
+            env: env ?? resolvedGhEnv,
+          }),
       }),
-      execCmd(
-        'gh',
-        ['api', `repos/${parsed.githubSlug}/branches?per_page=100`, '--jq', '.[].name'],
-        { timeoutMs: GH_TIMEOUT_MS },
-      ),
+      runWithGhRepoAuth({
+        githubSlug: parsed.githubSlug,
+        host: parsed.host,
+        runner: (env) =>
+          execCmd(
+            'gh',
+            ['api', `repos/${parsed.githubSlug!}/branches?per_page=100`, '--jq', '.[].name'],
+            { cwd: os.tmpdir(), timeoutMs: GH_TIMEOUT_MS, env: env ?? resolvedGhEnv },
+          ),
+      }),
     ]);
+    const repoMetaRes = repoMetaWrapped.result;
+    const branchesApiRes = branchesApiWrapped.result;
     if (repoMetaRes.ok && repoMetaRes.stdout.trim()) {
       defaultBranch = repoMetaRes.stdout.trim();
     }
@@ -899,9 +1072,18 @@ export async function inspectRemoteRepo(
   }
 
   // If BOTH gh and git ls-remote failed, surface a clear error
-  if (!lsRemoteRes.ok && prs.length === 0) {
+  if (!lsRemoteRes.ok && prs.length === 0 && branches.length === 0) {
     const detail = (lsRemoteRes.stderr || ghListRes.stderr || 'Không thể kết nối tới repository.').trim();
-    throw new Error(`Không thể đọc repository "${parsed.remoteUrl}": ${detail}`);
+    let authHint = '';
+    if (parsed.githubSlug && isGhAuthOrNotFoundError(detail, ghListRes.stderr)) {
+      const accounts = await listGhAccounts(parsed.host);
+      if (accounts.length > 0) {
+        authHint = ` (Đã thử tài khoản GitHub CLI: ${accounts.map((a) => a.login).join(', ')}. Hãy kiểm tra quyền truy cập repo hoặc chạy \`gh auth login\` với tài khoản có quyền.)`;
+      } else {
+        authHint = ' (Repo private cần đăng nhập `gh auth login` hoặc cấu hình SSH key có quyền truy cập.)';
+      }
+    }
+    throw new Error(`Không thể đọc repository "${parsed.remoteUrl}": ${detail}${authHint}`);
   }
 
   let warning: string | undefined;
@@ -943,7 +1125,7 @@ export async function inspectRemoteRepo(
 
   return {
     repoName: parsed.repoName,
-    remoteUrl: parsed.remoteUrl,
+    remoteUrl: effectiveRemoteUrl,
     ...(parsed.githubSlug ? { githubSlug: parsed.githubSlug } : {}),
     host: parsed.host,
     defaultBranch,
@@ -957,14 +1139,19 @@ export async function inspectRemoteRepo(
   };
 }
 
-async function ensureBareMirror(parsed: ParsedRemoteRepoInput): Promise<StoredMirrorRecord> {
+async function ensureBareMirror(
+  parsed: ParsedRemoteRepoInput,
+  ghEnv?: NodeJS.ProcessEnv,
+): Promise<StoredMirrorRecord> {
   const mirrorId = makeMirrorId(parsed);
   const mirrorsDir = getMirrorsDir();
   const mirrorPath = path.join(mirrorsDir, `${mirrorId}.git`);
+  const normalizedHost = normalizeGhHost(parsed.host);
 
   return withKeyLock(inFlightMirrorLocks, mirrorId, async () => {
     await fs.mkdir(mirrorsDir, { recursive: true });
     const exists = await pathExists(path.join(mirrorPath, 'HEAD'));
+    let effectiveOriginUrl = parsed.remoteUrl;
 
     if (!exists) {
       // Remove any broken partial directory before cloning
@@ -978,11 +1165,17 @@ async function ensureBareMirror(parsed: ParsedRemoteRepoInput): Promise<StoredMi
 
       // Prefer `gh repo clone` for HTTPS GitHub URLs so `gh auth login` works seamlessly for private repos
       if (parsed.githubSlug && parsed.remoteUrl.startsWith('https://')) {
-        const ghClone = await execCmd(
-          'gh',
-          ['repo', 'clone', parsed.githubSlug, mirrorPath, '--', '--bare', '--no-tags', ...partialFlags],
-          { timeoutMs: GIT_CLONE_TIMEOUT_MS },
-        );
+        const ghCloneWrapped = await runWithGhRepoAuth({
+          githubSlug: parsed.githubSlug,
+          host: parsed.host,
+          runner: (env) =>
+            execCmd(
+              'gh',
+              ['repo', 'clone', parsed.githubSlug!, mirrorPath, '--', '--bare', '--no-tags', ...partialFlags],
+              { cwd: os.tmpdir(), timeoutMs: GIT_CLONE_TIMEOUT_MS, env: env ?? ghEnv },
+            ),
+        });
+        const ghClone = ghCloneWrapped.result;
         if (ghClone.ok && (await pathExists(path.join(mirrorPath, 'HEAD')))) {
           cloned = true;
         } else {
@@ -997,6 +1190,9 @@ async function ensureBareMirror(parsed: ParsedRemoteRepoInput): Promise<StoredMi
           {
             timeoutMs: GIT_CLONE_TIMEOUT_MS,
             useGhCredFallback: Boolean(parsed.githubSlug),
+            githubSlug: parsed.githubSlug,
+            host: parsed.host,
+            ghEnv,
           },
         );
         // Fall back to standard bare clone if remote server doesn't advertise partial clone filter
@@ -1007,8 +1203,27 @@ async function ensureBareMirror(parsed: ParsedRemoteRepoInput): Promise<StoredMi
             {
               timeoutMs: GIT_CLONE_TIMEOUT_MS,
               useGhCredFallback: Boolean(parsed.githubSlug),
+              githubSlug: parsed.githubSlug,
+              host: parsed.host,
+              ghEnv,
             },
           );
+        }
+        // Fallback to non-interactive SSH clone for GitHub private repos on SSH-only setups
+        if (!gitClone.ok && parsed.githubSlug && parsed.remoteUrl.startsWith('https://') && isGitAuthOrNotFoundError(gitClone.stderr)) {
+          await fs.rm(mirrorPath, { recursive: true, force: true }).catch(() => {});
+          const sshUrl = `git@${parsed.host}:${parsed.githubSlug}.git`;
+          const sshClone = await execGitRemote(
+            ['clone', '--bare', '--no-tags', ...partialFlags, sshUrl, mirrorPath],
+            {
+              timeoutMs: GIT_CLONE_TIMEOUT_MS,
+              env: { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' },
+            },
+          );
+          if (sshClone.ok && (await pathExists(path.join(mirrorPath, 'HEAD')))) {
+            gitClone = sshClone;
+            effectiveOriginUrl = sshUrl;
+          }
         }
         if (!gitClone.ok) {
           await fs.rm(mirrorPath, { recursive: true, force: true }).catch(() => {});
@@ -1020,7 +1235,7 @@ async function ensureBareMirror(parsed: ParsedRemoteRepoInput): Promise<StoredMi
 
       // Ensure origin remote URL, fetch refspec, longpaths, and scoped gh credential helper (for promisor blob fetches on private GitHub repos)
       await execCmd('git', ['-C', mirrorPath, 'config', 'core.longpaths', 'true']);
-      await execCmd('git', ['-C', mirrorPath, 'config', 'remote.origin.url', parsed.remoteUrl]);
+      await execCmd('git', ['-C', mirrorPath, 'config', 'remote.origin.url', effectiveOriginUrl]);
       await execCmd('git', [
         '-C',
         mirrorPath,
@@ -1028,9 +1243,13 @@ async function ensureBareMirror(parsed: ParsedRemoteRepoInput): Promise<StoredMi
         'remote.origin.fetch',
         '+refs/heads/*:refs/remotes/origin/*',
       ]);
-      if (parsed.githubSlug && parsed.remoteUrl.startsWith('https://')) {
+      if (parsed.githubSlug && effectiveOriginUrl.startsWith('https://')) {
         await execCmd('git', ['-C', mirrorPath, 'config', '--unset-all', 'credential.helper']);
         await execCmd('git', ['-C', mirrorPath, 'config', '--add', 'credential.helper', '']);
+        await execCmd('git', ['-C', mirrorPath, 'config', '--unset-all', `credential.https://${normalizedHost}.helper`]);
+        await execCmd('git', ['-C', mirrorPath, 'config', '--add', `credential.https://${normalizedHost}.helper`, '']);
+        await execCmd('git', ['-C', mirrorPath, 'config', '--unset-all', `credential.https://${normalizedHost}.username`]);
+        await execCmd('git', ['-C', mirrorPath, 'config', '--add', `credential.https://${normalizedHost}.username`, '']);
         await execCmd('git', [
           '-C',
           mirrorPath,
@@ -1041,8 +1260,20 @@ async function ensureBareMirror(parsed: ParsedRemoteRepoInput): Promise<StoredMi
         ]);
       }
     } else {
-      // Keep origin URL up-to-date
-      await execCmd('git', ['-C', mirrorPath, 'config', 'remote.origin.url', parsed.remoteUrl]);
+      // Keep origin URL up-to-date (preserve SSH fallback origin if already configured)
+      const currentOrigin = await execCmd('git', ['-C', mirrorPath, 'config', '--get', 'remote.origin.url']);
+      const existingUrl = currentOrigin.ok ? currentOrigin.stdout.trim() : '';
+      if (existingUrl.startsWith('git@') && parsed.remoteUrl.startsWith('https://')) {
+        effectiveOriginUrl = existingUrl;
+      } else {
+        await execCmd('git', ['-C', mirrorPath, 'config', 'remote.origin.url', effectiveOriginUrl]);
+      }
+      if (parsed.githubSlug && effectiveOriginUrl.startsWith('https://')) {
+        await execCmd('git', ['-C', mirrorPath, 'config', '--unset-all', `credential.https://${normalizedHost}.helper`]);
+        await execCmd('git', ['-C', mirrorPath, 'config', '--add', `credential.https://${normalizedHost}.helper`, '']);
+        await execCmd('git', ['-C', mirrorPath, 'config', '--unset-all', `credential.https://${normalizedHost}.username`]);
+        await execCmd('git', ['-C', mirrorPath, 'config', '--add', `credential.https://${normalizedHost}.username`, '']);
+      }
     }
 
     const now = new Date().toISOString();
@@ -1051,7 +1282,7 @@ async function ensureBareMirror(parsed: ParsedRemoteRepoInput): Promise<StoredMi
     const mirrorRecord: StoredMirrorRecord = {
       id: mirrorId,
       repoName: parsed.repoName,
-      remoteUrl: parsed.remoteUrl,
+      remoteUrl: effectiveOriginUrl,
       ...(parsed.githubSlug ? { githubSlug: parsed.githubSlug } : {}),
       mirrorPath,
       createdAt: existingIdx >= 0 ? reg.mirrors[existingIdx].createdAt : now,
@@ -1110,6 +1341,8 @@ export async function prepareIsolatedPrWorkspace(
   let baseRef = req.baseRef?.trim() ? assertSafeRef(req.baseRef, 'baseRef') : undefined;
   let headRef = req.headRef?.trim() ? assertSafeRef(req.headRef, 'headRef') : undefined;
   let isGitLab = false;
+  let remoteHost = 'github.com';
+  let resolvedGhEnv: NodeJS.ProcessEnv | undefined;
 
   if (rawRemoteUrl) {
     kind = 'remote-pr';
@@ -1124,22 +1357,37 @@ export async function prepareIsolatedPrWorkspace(
     remoteUrl = parsed.remoteUrl;
     githubSlug = parsed.githubSlug;
     isGitLab = Boolean(parsed.isGitLab);
+    remoteHost = parsed.host;
+
+    if (githubSlug) {
+      const resolvedAuth = await resolveGhRepoAuth(githubSlug, remoteHost);
+      resolvedGhEnv = resolvedAuth.env;
+    }
 
     // Fetch PR metadata via gh if reviewing a GitHub PR and refs/title are missing
     if (githubSlug && typeof prNumber === 'number' && (!baseRef || !headRef || !prTitle)) {
-      const ghMeta = await execCmd(
-        'gh',
-        [
-          'pr',
-          'view',
-          String(prNumber),
-          '--repo',
-          githubSlug,
-          '--json',
-          'number,title,baseRefName,headRefName',
-        ],
-        { timeoutMs: GH_TIMEOUT_MS },
-      );
+      const ghMetaWrapped = await runWithGhRepoAuth({
+        githubSlug,
+        host: remoteHost,
+        runner: (env) =>
+          execCmd(
+            'gh',
+            [
+              'pr',
+              'view',
+              String(prNumber),
+              '--repo',
+              githubSlug!,
+              '--json',
+              'number,title,baseRefName,headRefName',
+            ],
+            { cwd: os.tmpdir(), timeoutMs: GH_TIMEOUT_MS, env: env ?? resolvedGhEnv },
+          ),
+      });
+      if (!resolvedGhEnv && ghMetaWrapped.token) {
+        resolvedGhEnv = buildGhAuthEnv(remoteHost, ghMetaWrapped.token);
+      }
+      const ghMeta = ghMetaWrapped.result;
       if (ghMeta.ok && ghMeta.stdout.trim()) {
         try {
           const m = JSON.parse(ghMeta.stdout) as {
@@ -1156,7 +1404,7 @@ export async function prepareIsolatedPrWorkspace(
       }
     }
 
-    mirrorRecord = await ensureBareMirror(parsed);
+    mirrorRecord = await ensureBareMirror(parsed, resolvedGhEnv);
     gitOwnerDir = mirrorRecord.mirrorPath;
   } else {
     kind = 'local-pr';
@@ -1188,6 +1436,12 @@ export async function prepareIsolatedPrWorkspace(
   // Fetch required refs into mirror (or local repo's remote-tracking refs without touching local checkout)
   let headSha: string | null = null;
   const useGhCredFallback = Boolean(githubSlug);
+  const remoteGitAuthOpts = {
+    useGhCredFallback,
+    githubSlug,
+    host: remoteHost,
+    ghEnv: resolvedGhEnv,
+  };
 
   if (typeof prNumber === 'number') {
     const prRefName = `refs/prism/pr-${prNumber}`;
@@ -1196,18 +1450,18 @@ export async function prepareIsolatedPrWorkspace(
     // Fetch PR head ref (works even for cross-fork PRs!)
     const fetchPrRes = await execGitRemote(
       ['-C', gitOwnerDir, 'fetch', '--no-tags', 'origin', `+${remotePrRef}:${prRefName}`],
-      { timeoutMs: GIT_CLONE_TIMEOUT_MS, useGhCredFallback },
+      { timeoutMs: GIT_CLONE_TIMEOUT_MS, ...remoteGitAuthOpts },
     );
 
     // Also fetch baseRef into remote-tracking namespace (and mirror local branch if bare)
     await execGitRemote(
       ['-C', gitOwnerDir, 'fetch', '--no-tags', 'origin', `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`],
-      { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, useGhCredFallback },
+      { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, ...remoteGitAuthOpts },
     );
     if (kind === 'remote-pr') {
       await execGitRemote(
         ['-C', gitOwnerDir, 'fetch', '--no-tags', 'origin', `+refs/heads/${baseRef}:refs/heads/${baseRef}`],
-        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, useGhCredFallback },
+        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, ...remoteGitAuthOpts },
       ).catch(() => {});
     }
 
@@ -1215,7 +1469,7 @@ export async function prepareIsolatedPrWorkspace(
     if (!fetchPrRes.ok && headRef && headRef !== `pr-${prNumber}`) {
       await execGitRemote(
         ['-C', gitOwnerDir, 'fetch', '--no-tags', 'origin', `+refs/heads/${headRef}:refs/remotes/origin/${headRef}`],
-        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, useGhCredFallback },
+        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, ...remoteGitAuthOpts },
       );
     }
 
@@ -1236,19 +1490,19 @@ export async function prepareIsolatedPrWorkspace(
     if (kind === 'remote-pr') {
       const fetchHead = await execGitRemote(
         ['-C', gitOwnerDir, 'fetch', '--no-tags', 'origin', `+refs/heads/${headRef}:refs/remotes/origin/${headRef}`],
-        { timeoutMs: GIT_CLONE_TIMEOUT_MS, useGhCredFallback },
+        { timeoutMs: GIT_CLONE_TIMEOUT_MS, ...remoteGitAuthOpts },
       );
       await execGitRemote(
         ['-C', gitOwnerDir, 'fetch', '--no-tags', 'origin', `+refs/heads/${headRef}:refs/heads/${headRef}`],
-        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, useGhCredFallback },
+        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, ...remoteGitAuthOpts },
       ).catch(() => {});
       await execGitRemote(
         ['-C', gitOwnerDir, 'fetch', '--no-tags', 'origin', `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`],
-        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, useGhCredFallback },
+        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, ...remoteGitAuthOpts },
       );
       await execGitRemote(
         ['-C', gitOwnerDir, 'fetch', '--no-tags', 'origin', `+refs/heads/${baseRef}:refs/heads/${baseRef}`],
-        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, useGhCredFallback },
+        { timeoutMs: GIT_DEFAULT_TIMEOUT_MS, ...remoteGitAuthOpts },
       ).catch(() => {});
 
       headSha = await resolveCommitInGitDir(gitOwnerDir, [
@@ -1311,7 +1565,7 @@ export async function prepareIsolatedPrWorkspace(
           const checkoutRes = await execCmd(
             'git',
             ['-C', workspacePath, 'checkout', '--detach', '--force', headSha],
-            { timeoutMs: GIT_CLONE_TIMEOUT_MS },
+            { timeoutMs: GIT_CLONE_TIMEOUT_MS, env: resolvedGhEnv },
           );
           if (checkoutRes.ok) {
             reused = true;
@@ -1329,7 +1583,7 @@ export async function prepareIsolatedPrWorkspace(
       let addRes = await execCmd(
         'git',
         ['-C', gitOwnerDir, 'worktree', 'add', '--force', '--detach', workspacePath, headSha],
-        { timeoutMs: GIT_CLONE_TIMEOUT_MS },
+        { timeoutMs: GIT_CLONE_TIMEOUT_MS, env: resolvedGhEnv },
       );
 
       if (!addRes.ok) {
@@ -1348,7 +1602,7 @@ export async function prepareIsolatedPrWorkspace(
             const retryRes = await execCmd(
               'git',
               ['-C', gitOwnerDir, 'worktree', 'add', '--force', '--detach', fallbackPath, headSha],
-              { timeoutMs: GIT_CLONE_TIMEOUT_MS },
+              { timeoutMs: GIT_CLONE_TIMEOUT_MS, env: resolvedGhEnv },
             );
             if (retryRes.ok) {
               workspacePath = fallbackPath;

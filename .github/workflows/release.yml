@@ -24,7 +24,7 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon (arm64)
-            runner: macos-15
+            runner: macos-26
             platform: darwin
             arch: arm64
             target: aarch64-apple-darwin

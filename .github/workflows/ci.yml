@@ -24,7 +24,7 @@ jobs:
       matrix:
         include:
           - os_label: macOS arm64
-            runner: macos-15
+            runner: macos-26
             run_e2e: true
           - os_label: Windows x64
             runner: windows-latest

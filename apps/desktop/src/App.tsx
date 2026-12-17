@@ -86,6 +86,15 @@ import {
   type ReviewFilterTab
 } from './utils/format';
 import {
+  matchesFindingDecisionFilter,
+  resolveNextFindingStep
+} from './utils/findingNavigation';
+import {
+  canDisableRuleForProject,
+  disableRuleForProjectInRepo,
+  type DisableRuleForProjectResult
+} from '@prism/shared';
+import {
   AUTO_UPDATE_INITIAL_DELAY_MS,
   AUTO_UPDATE_INTERVAL_MS,
   CURRENT_APP_VERSION,
@@ -118,10 +127,8 @@ import {
 import { DiffWorkspace } from './components/DiffWorkspace';
 import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
 import { ToastHost, type ToastAction, type ToastItem } from './components/ToastHost';
-import { UiGuideOverlay } from './components/UiGuideOverlay';
 import { ActionConfirmModal, type ActionConfirmModalProps } from './components/ActionConfirmModal';
 import type { CommandPaletteMode } from './components/CommandPalette';
-import type { GuideHubDemoTarget, GuideHubTab } from './components/ShortcutsHelpModal';
 import type { VerificationStudioTab } from './components/VerificationStudioModal';
 
 // Code-split modals with zero-Suspense-throttle idle preloading:
@@ -170,11 +177,6 @@ const prBriefingLazy = createPrefetchableLazy(() =>
 const shortcutsHelpLazy = createPrefetchableLazy(() =>
   import('./components/ShortcutsHelpModal').then((m) => ({ default: m.ShortcutsHelpModal }))
 );
-const interactiveTourLazy = createPrefetchableLazy(() =>
-  import('./components/InteractiveTourOverlay').then((m) => ({
-    default: m.InteractiveTourOverlay
-  }))
-);
 const verificationStudioLazy = createPrefetchableLazy(() =>
   import('./components/VerificationStudioModal').then((m) => ({
     default: m.VerificationStudioModal
@@ -185,11 +187,6 @@ const aiBudgetLazy = createPrefetchableLazy(() =>
     default: m.AiBudgetModal
   }))
 );
-const crossExamLazy = createPrefetchableLazy(() =>
-  import('./components/CrossExamModal').then((m) => ({
-    default: m.CrossExamModal
-  }))
-);
 const prHealerLazy = createPrefetchableLazy(() =>
   import('./components/PrHealerModal').then((m) => ({
     default: m.PrHealerModal
@@ -198,21 +195,6 @@ const prHealerLazy = createPrefetchableLazy(() =>
 const autopilotLazy = createPrefetchableLazy(() =>
   import('./components/AutopilotModal').then((m) => ({
     default: m.AutopilotModal
-  }))
-);
-const teamMemoryLazy = createPrefetchableLazy(() =>
-  import('./components/TeamMemoryModal').then((m) => ({
-    default: m.TeamMemoryModal
-  }))
-);
-const prWalkthroughLazy = createPrefetchableLazy(() =>
-  import('./components/PrWalkthroughModal').then((m) => ({
-    default: m.PrWalkthroughModal
-  }))
-);
-const companionPairingLazy = createPrefetchableLazy(() =>
-  import('./components/CompanionPairingModal').then((m) => ({
-    default: m.CompanionPairingModal
   }))
 );
 const appUpdateModalLazy = createPrefetchableLazy(() =>
@@ -232,15 +214,10 @@ const CommandPalette = commandPaletteLazy.Component;
 const CodePeekModal = codePeekLazy.Component;
 const PrBriefingModal = prBriefingLazy.Component;
 const ShortcutsHelpModal = shortcutsHelpLazy.Component;
-const InteractiveTourOverlay = interactiveTourLazy.Component;
 const VerificationStudioModal = verificationStudioLazy.Component;
 const AiBudgetModal = aiBudgetLazy.Component;
-const CrossExamModal = crossExamLazy.Component;
 const PrHealerModal = prHealerLazy.Component;
 const AutopilotModal = autopilotLazy.Component;
-const TeamMemoryModal = teamMemoryLazy.Component;
-const PrWalkthroughModal = prWalkthroughLazy.Component;
-const CompanionPairingModal = companionPairingLazy.Component;
 const AppUpdateModal = appUpdateModalLazy.Component;
 const IsolatedWorkspaceModal = isolatedWorkspaceModalLazy.Component;
 
@@ -250,7 +227,23 @@ const SIDEBAR_WIDTH_KEY = 'prism-sidebar-width';
 const INSPECTOR_WIDTH_KEY = 'prism-inspector-width';
 const EDITOR_PREF_KEY = 'prism.editor';
 const PROVIDER_PREF_KEY = 'prism.provider';
-const ONBOARDING_STATUS_KEY = 'prism-onboarding-v1';
+const ONLY_PENDING_PREF_KEY = 'prism-only-pending-findings';
+
+function loadOnlyPendingPref(): boolean {
+  try {
+    return localStorage.getItem(ONLY_PENDING_PREF_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveOnlyPendingPref(value: boolean): void {
+  try {
+    localStorage.setItem(ONLY_PENDING_PREF_KEY, String(value));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function isReviewProvider(value: unknown): value is ReviewProvider {
   return (
@@ -273,6 +266,7 @@ interface PersistedRunState {
   reviewedUnitIds: string[];
   diffViewMode: 'unified' | 'split' | 'cards';
   focusMode: boolean;
+  onlyPendingFindings?: boolean;
   groupMode?: SidebarGroupMode;
 }
 
@@ -496,6 +490,9 @@ function loadRunState(runId: string): Partial<PersistedRunState> | null {
     if (typeof obj.focusMode === 'boolean') {
       clean.focusMode = obj.focusMode;
     }
+    if (typeof obj.onlyPendingFindings === 'boolean') {
+      clean.onlyPendingFindings = obj.onlyPendingFindings;
+    }
     if (isSidebarGroupMode(obj.groupMode)) {
       clean.groupMode = obj.groupMode;
     }
@@ -574,6 +571,7 @@ function pickSmartFileForUnit(
       : unit.files;
   const matching = findings.filter(
     (f) =>
+      !f.shadow &&
       f.unitId === unit.id &&
       matchesFilterTab(f, tab) &&
       matchesSeverityFilter(f, selectedSeverities)
@@ -685,7 +683,6 @@ export const App: React.FC = () => {
     Map<string, { scope?: SuppressionScope; reason?: string }>
   >(new Map());
   const resizeCleanupRef = useRef<(() => void) | null>(null);
-  const pendingGuideModalRef = useRef<GuideHubDemoTarget | null>(null);
 
   // Keep refs synced for async SSE callbacks
   dismissedRunningOverlayRef.current = dismissedRunningOverlay;
@@ -703,13 +700,17 @@ export const App: React.FC = () => {
     WITH_FINDINGS_STATUS_PRESET
   );
   const [selectedSeverities, setSelectedSeverities] = useState<FindingSeverity[]>([]);
+  const [onlyPendingFindings, setOnlyPendingFindings] = useState<boolean>(() =>
+    loadOnlyPendingPref()
+  );
+  const [pinnedUnitId, setPinnedUnitId] = useState<string | null>(null);
   const [hideReviewed, setHideReviewed] = useState(false);
   const [onlyChangedSincePrevRun, setOnlyChangedSincePrevRun] = useState(false);
   const [reviewedUnitIds, setReviewedUnitIds] = useState<Set<string>>(() => new Set());
   const [showReviewQueue, setShowReviewQueue] = useState(false);
   const bulkViewedUndoRef = useRef<Set<string> | null>(null);
   const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split' | 'cards'>('unified');
-  const [focusMode, setFocusMode] = useState(true);
+  const [focusMode, setFocusMode] = useState(false);
   const [cardsCollapsed, setCardsCollapsed] = useState(false);
   const [highlightLineRequest, setHighlightLineRequest] = useState<{
     filePath: string;
@@ -786,25 +787,9 @@ export const App: React.FC = () => {
   const prevVerificationOpenRef = useRef(false);
   const lastSelfHealingRunIdRef = useRef<string | null>(null);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
-  const [guideHubTab, setGuideHubTab] = useState<GuideHubTab>('quickstart');
-  const [guideHubQuery, setGuideHubQuery] = useState('');
-  const [uiXRayActive, setUiXRayActive] = useState(false);
-  const [detailedHintsEnabled, setDetailedHintsEnabled] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('prism-detailed-hints') !== '0';
-    } catch {
-      return true;
-    }
-  });
   const [aiBudgetOpen, setAiBudgetOpen] = useState(false);
   const [aiBudgetInitialTab, setAiBudgetInitialTab] = useState<'overview' | 'accounts'>('overview');
   const [aiBudgetStatus, setAiBudgetStatus] = useState<AiBudgetStatusResponse | null>(null);
-
-  // Next-Gen WOW Suite Modals (Features #1, #2, #4, #5, #7)
-  const [crossExamOpen, setCrossExamOpen] = useState(false);
-  const [crossExamReport, setCrossExamReport] = useState<CrossExamReport | null>(null);
-  const [crossExamRunning, setCrossExamRunning] = useState(false);
-  const [crossExamError, setCrossExamError] = useState<string | null>(null);
 
   const [prHealerOpen, setPrHealerOpen] = useState(false);
   const [prHealerSession, setPrHealerSession] = useState<PrHealerSession | null>(null);
@@ -819,27 +804,6 @@ export const App: React.FC = () => {
   const [autopilotLoading, setAutopilotLoading] = useState(false);
   const [autopilotPolling, setAutopilotPolling] = useState(false);
 
-  const [teamMemoryOpen, setTeamMemoryOpen] = useState(false);
-  const [teamMemoryProfile, setTeamMemoryProfile] = useState<TeamMemoryProfile | null>(null);
-  const teamMemoryLoadSeqRef = useRef(0);
-  const [teamMemoryLearning, setTeamMemoryLearning] = useState(false);
-  const [teamMemorySaving, setTeamMemorySaving] = useState(false);
-  const [teamMemoryError, setTeamMemoryError] = useState<string | null>(null);
-
-  const [walkthroughOpen, setWalkthroughOpen] = useState(false);
-  const [walkthroughBundle, setWalkthroughBundle] = useState<PrWalkthroughBundle | null>(null);
-  const [walkthroughSlopRadar, setWalkthroughSlopRadar] = useState<AiSlopRadarReport | null>(null);
-  const [walkthroughLoading, setWalkthroughLoading] = useState(false);
-  const [walkthroughError, setWalkthroughError] = useState<string | null>(null);
-  const [tourOpen, setTourOpen] = useState(false);
-  const [tourStepIndex, setTourStepIndex] = useState(0);
-  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
-    try {
-      return Boolean(localStorage.getItem(ONBOARDING_STATUS_KEY));
-    } catch {
-      return false;
-    }
-  });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [appVersion, setAppVersion] = useState<string>(CURRENT_APP_VERSION);
   const [updateState, setUpdateState] = useState<AppUpdateBannerState>({
@@ -860,13 +824,6 @@ export const App: React.FC = () => {
   const stickyUpdateModalMounted = useStickyMount(updateModalOpen && Boolean(updateState.update));
   const updateCheckInFlightRef = useRef(false);
   const checkingUpdate = updateState.phase === 'checking';
-  const [companionPairingOpen, setCompanionPairingOpen] = useState(false);
-  const [companionStatus, setCompanionStatus] = useState<CompanionStatusResponse | null>(null);
-  const [recentlyPairedDevice, setRecentlyPairedDevice] = useState<CompanionPairedDevice | null>(
-    null
-  );
-  const companionPairingOpenRef = useRef(false);
-  companionPairingOpenRef.current = companionPairingOpen;
 
   // WOW #1: Apply Local Fix & Safe Undo state
   const [appliedPatches, setAppliedPatches] = useState<Record<string, AppliedLocalPatchSummary>>({});
@@ -900,8 +857,6 @@ export const App: React.FC = () => {
   const activeRunRef = useRef<ReviewRun | null>(null);
   const selectedCategoriesRef = useRef<ReviewCategoryFilter[]>(selectedCategories);
   const selectedSeveritiesRef = useRef<FindingSeverity[]>(selectedSeverities);
-  const tourOpenRef = useRef(tourOpen);
-  const tourStepIndexRef = useRef(tourStepIndex);
 
   liveWatchActiveRef.current = liveWatchActive;
   liveWatchRefreshingRef.current = liveWatchRefreshing;
@@ -912,8 +867,6 @@ export const App: React.FC = () => {
   activeRunRef.current = activeRun;
   selectedCategoriesRef.current = selectedCategories;
   selectedSeveritiesRef.current = selectedSeverities;
-  tourOpenRef.current = tourOpen;
-  tourStepIndexRef.current = tourStepIndex;
 
   const syncRepoPath = useCallback((nextPath: string) => {
     const trimmed = nextPath.trim();
@@ -1028,79 +981,6 @@ export const App: React.FC = () => {
     }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
-
-  // Subscribe to real-time Remote Companion Bridge events (pairing notifications + live mobile triage sync)
-  useEffect(() => {
-    let active = true;
-
-    void apiClient
-      .getCompanionStatus()
-      .then((initial) => {
-        if (active) setCompanionStatus(initial);
-      })
-      .catch(() => {});
-
-    const formatDecisionVerb = (decision?: FindingDecision) => {
-      if (decision === 'accepted') return 'đã chấp nhận 1 lỗi';
-      if (decision === 'dismissed') return 'đã bỏ qua 1 lỗi';
-      if (decision === 'false-positive') return 'đã đánh dấu dương tính giả 1 lỗi';
-      if (decision === 'pending') return 'đã đặt lại trạng thái 1 lỗi';
-      return 'đã cập nhật 1 lỗi';
-    };
-
-    const unsub = apiClient.subscribeCompanionEvents((ev) => {
-      if (!active) return;
-      setCompanionStatus(ev.status);
-
-      if (ev.type === 'device_paired') {
-        setRecentlyPairedDevice(ev.device);
-        const modeLabel =
-          ev.device.permissionMode === 'triage-only' ? 'Chỉ Triage' : 'Toàn quyền';
-        const ipPart = ev.device.remoteIp ? ` · ${ev.device.remoteIp}` : '';
-        notify(
-          'success',
-          `Đã ghép đôi ${ev.device.deviceName}!`,
-          `${ev.device.platform.toUpperCase()}${ipPart} · Chế độ ${modeLabel}`,
-          {
-            durationMs: 6500,
-            action: !companionPairingOpenRef.current
-              ? {
-                  label: 'Quản lý',
-                  onClick: () => setCompanionPairingOpen(true)
-                }
-              : undefined
-          }
-        );
-      } else if (ev.type === 'device_activity') {
-        const desc =
-          ev.action === 'finding_updated'
-            ? `${ev.device.deviceName} ${formatDecisionVerb(ev.decision)}`
-            : ev.action === 'findings_batch_updated'
-              ? `${ev.device.deviceName} đã cập nhật ${ev.count ?? 1} lỗi`
-              : ev.action === 'finding_created'
-                ? `${ev.device.deviceName} vừa thêm một nhận xét mới`
-                : `${ev.device.deviceName} vừa xuất Draft Review lên GitHub`;
-        notify('info', 'Đồng bộ từ Mobile Companion', desc, { durationMs: 3600 });
-
-        if (ev.runId && activeRunRef.current?.id === ev.runId) {
-          void apiClient
-            .getRun(ev.runId)
-            .then((freshRun) => {
-              if (!active || activeRunRef.current?.id !== ev.runId) return;
-              apiClient.invalidateRunCaches(ev.runId!);
-              setWalkthroughBundle(null);
-              setActiveRun(freshRun);
-            })
-            .catch(() => {});
-        }
-      }
-    });
-
-    return () => {
-      active = false;
-      unsub();
-    };
-  }, [notify]);
 
   useEffect(() => {
     let active = true;
@@ -1448,7 +1328,9 @@ export const App: React.FC = () => {
     setSelectedCategories(restoredCategories);
     setReviewedUnitIds(new Set(saved?.reviewedUnitIds ?? run.reviewCompletion?.reviewProgress?.reviewedUnitIds ?? []));
     setDiffViewMode(saved?.diffViewMode ?? 'unified');
-    setFocusMode(saved?.focusMode ?? true);
+    setFocusMode(saved?.focusMode ?? false);
+    setOnlyPendingFindings(saved?.onlyPendingFindings ?? loadOnlyPendingPref());
+    setPinnedUnitId(null);
     if (isSidebarGroupMode(saved?.groupMode)) {
       setGroupMode(saved.groupMode);
     }
@@ -1529,29 +1411,6 @@ export const App: React.FC = () => {
         void refreshRuns();
         void refreshAiBudgetStatus();
 
-        const pendingModal = pendingGuideModalRef.current;
-        if (pendingModal) {
-          pendingGuideModalRef.current = null;
-          if (pendingModal === 'archify') {
-            setBriefingInitialTab('graph');
-            setWorkspacePage('briefing');
-          } else if (pendingModal === 'verification-e2e') {
-            setVerificationMounted(true);
-            setVerificationInitialTab('e2e');
-            setWorkspacePage('verification');
-          } else if (pendingModal === 'verification-heal') {
-            setVerificationMounted(true);
-            setVerificationInitialTab('self-healing');
-            setWorkspacePage('verification');
-          } else if (pendingModal === 'verification-visual') {
-            setVerificationMounted(true);
-            setVerificationInitialTab('visual-diff');
-            setWorkspacePage('verification');
-          } else if (pendingModal === 'export') {
-            setExportModal({ open: true, tab: 'github' });
-          }
-        }
-
         if (fromStream) {
           if (updatedRun.aiUsage?.budgetNotice) {
             notify(
@@ -1586,10 +1445,6 @@ export const App: React.FC = () => {
         setScanProgress(null);
         setPendingScanMeta(null);
         setDismissedRunningOverlay(false);
-        pendingGuideModalRef.current = null;
-        if (tourOpenRef.current) {
-          setTourOpen(false);
-        }
         void refreshRuns();
         if (fromStream) {
           setActiveRun(null);
@@ -1598,10 +1453,6 @@ export const App: React.FC = () => {
       } else if (updatedRun.status === 'failed') {
         setPendingScanMeta(null);
         setDismissedRunningOverlay(false);
-        pendingGuideModalRef.current = null;
-        if (tourOpenRef.current) {
-          setTourOpen(false);
-        }
         if (fromStream) {
           notify('error', 'Phiên review thất bại', updatedRun.error);
         }
@@ -2004,24 +1855,22 @@ export const App: React.FC = () => {
       setSidebarSearch('');
       setShowReviewQueue(false);
       bulkViewedUndoRef.current = null;
-      const savedUnitId = activeRun ? loadRunState(activeRun.id)?.selectedUnitId ?? null : null;
+      const savedRunState = activeRun ? loadRunState(activeRun.id) : null;
+      const savedUnitId = savedRunState?.selectedUnitId ?? null;
       const validSavedUnitId =
         savedUnitId && activeRun?.units.some((u) => u.id === savedUnitId) ? savedUnitId : null;
       setSelectedStatuses(getDefaultSidebarStatusFilters(activeRun, validSavedUnitId));
       setSelectedSeverities([]);
+      setOnlyPendingFindings(savedRunState?.onlyPendingFindings ?? loadOnlyPendingPref());
+      setPinnedUnitId(null);
       setHideReviewed(false);
       setOnlyChangedSincePrevRun(false);
       setHighlightLineRequest(null);
       setRepoUpdateNotice(null);
     }
-    setCrossExamReport(activeRun?.crossExamReport ?? null);
-    setCrossExamError(null);
     setPrHealerSession(null);
     setPrHealerError(null);
     setPrHealerAppliedBackup(null);
-    setWalkthroughBundle(null);
-    setWalkthroughSlopRadar(activeRun?.slopRadar ?? null);
-    setWalkthroughError(null);
   }, [activeRun?.id]);
 
   // Cleanup SSE, Live Watch streams, and active pane resize listeners on unmount
@@ -2105,13 +1954,9 @@ export const App: React.FC = () => {
       void exportActionLazy.preload().catch(() => {});
       void codePeekLazy.preload().catch(() => {});
       void shortcutsHelpLazy.preload().catch(() => {});
-      void interactiveTourLazy.preload().catch(() => {});
       void aiBudgetLazy.preload().catch(() => {});
-      void crossExamLazy.preload().catch(() => {});
       void prHealerLazy.preload().catch(() => {});
       void autopilotLazy.preload().catch(() => {});
-      void teamMemoryLazy.preload().catch(() => {});
-      void prWalkthroughLazy.preload().catch(() => {});
       void apiClient.getArchifyBundle(activeRunId).catch(() => {});
       void apiClient.generateTestPlan(activeRunId).catch(() => {});
       void apiClient.getMcpConfig().catch(() => {});
@@ -2144,6 +1989,7 @@ export const App: React.FC = () => {
       reviewedUnitIds: Array.from(reviewedUnitIds),
       diffViewMode,
       focusMode,
+      onlyPendingFindings,
       groupMode
     };
     if (pendingRunStateSaveRef.current) {
@@ -2170,6 +2016,7 @@ export const App: React.FC = () => {
     reviewedUnitIds,
     diffViewMode,
     focusMode,
+    onlyPendingFindings,
     groupMode
   ]);
 
@@ -2442,10 +2289,6 @@ export const App: React.FC = () => {
         if (startSeq !== runSessionSeqRef.current) return;
         setScanProgress(null);
         setPendingScanMeta(null);
-        pendingGuideModalRef.current = null;
-        if (tourOpenRef.current) {
-          setTourOpen(false);
-        }
         notify(
           'error',
           'Không thể chạy Demo PR',
@@ -3035,7 +2878,6 @@ export const App: React.FC = () => {
       activeRun?.status === 'running' ? activeRun.id : scanProgress?.runId ?? null;
 
     // Optimistic instant UI teardown: never freeze the scan overlay waiting for a busy engine
-    pendingGuideModalRef.current = null;
     setStartingRun(false);
     setRescanning(false);
     setPendingTaskConfirm(null);
@@ -3044,9 +2886,7 @@ export const App: React.FC = () => {
     setPendingScanMeta(null);
     setDismissedRunningOverlay(false);
     setWorkspacePage('review');
-    setCrossExamOpen(false);
     setPrHealerOpen(false);
-    setWalkthroughOpen(false);
     setBrokenSelectorCount(0);
     lastSelfHealingRunIdRef.current = null;
     if (zenModeRef.current) {
@@ -3122,7 +2962,6 @@ export const App: React.FC = () => {
       window.clearTimeout(liveWatchDebounceRef.current);
       liveWatchDebounceRef.current = null;
     }
-    pendingGuideModalRef.current = null;
     setLaunchpadInbox(false);
     setCompletionDialog(null);
     setStartingRun(false);
@@ -3133,15 +2972,14 @@ export const App: React.FC = () => {
     setPendingScanMeta(null);
     setDismissedRunningOverlay(false);
     setWorkspacePage('review');
-    setCrossExamOpen(false);
     setPrHealerOpen(false);
-    setWalkthroughOpen(false);
     setBrokenSelectorCount(0);
     lastSelfHealingRunIdRef.current = null;
     setSidebarSearch('');
     setSelectedCategories([]);
     setSelectedStatuses(WITH_FINDINGS_STATUS_PRESET);
     setSelectedSeverities([]);
+    setPinnedUnitId(null);
     setHideReviewed(false);
     setOnlyChangedSincePrevRun(false);
     if (zenModeRef.current) {
@@ -3372,14 +3210,22 @@ export const App: React.FC = () => {
       .filter((u) => {
         const count = findingsMap.get(u.id) ?? 0;
         const pendingCount = pendingFindingsMap.get(u.id) ?? 0;
+        const isPinnedCurrent =
+          pinnedUnitId !== null && u.id === pinnedUnitId && u.id === selectedUnitId;
+        if (onlyPendingFindings && !isPinnedCurrent && pendingCount === 0) {
+          return false;
+        }
         if (
+          !isPinnedCurrent &&
           !includesClean &&
           (selectedSeverities.length > 0 || selectedCategories.length > 0) &&
           count === 0
         ) {
           return false;
         }
-        if (!matchesSidebarStatuses(count, pendingCount, selectedStatuses)) return false;
+        if (!isPinnedCurrent && !matchesSidebarStatuses(count, pendingCount, selectedStatuses)) {
+          return false;
+        }
         if (hideReviewed && reviewedUnitIds.has(u.id)) return false;
         if (
           onlyChangedSincePrevRun &&
@@ -3439,11 +3285,40 @@ export const App: React.FC = () => {
     deferredSidebarSearch,
     selectedStatuses,
     selectedSeverities,
+    onlyPendingFindings,
+    pinnedUnitId,
+    selectedUnitId,
     hideReviewed,
     onlyChangedSincePrevRun,
     changedFilesSincePrevSet,
     reviewedUnitIds,
     groupMode
+  ]);
+
+  // Pending findings reachable across the current filter scope (used by DiffWorkspace stepper & banners)
+  const totalPendingInScope = useMemo(() => {
+    if (!activeRun) return 0;
+    const reachableUnitIds = new Set(visibleOrderedUnits.map((u) => u.id));
+    if (selectedUnitId) reachableUnitIds.add(selectedUnitId);
+    const filterByChanged = onlyChangedSincePrevRun && changedFilesSincePrevSet.size > 0;
+    let count = 0;
+    for (const f of activeRun.findings) {
+      if (f.shadow || f.decision !== 'pending') continue;
+      if (!reachableUnitIds.has(f.unitId)) continue;
+      if (!matchesFilterTab(f, selectedCategories)) continue;
+      if (!matchesSeverityFilter(f, selectedSeverities)) continue;
+      if (filterByChanged && !changedFilesSincePrevSet.has(f.filePath)) continue;
+      count++;
+    }
+    return count;
+  }, [
+    activeRun,
+    visibleOrderedUnits,
+    selectedUnitId,
+    selectedCategories,
+    selectedSeverities,
+    onlyChangedSincePrevRun,
+    changedFilesSincePrevSet
   ]);
 
   // Deterministic sorted findings for active file (excludes shadow findings from auto-focus & n/p/a/d hotkeys)
@@ -3456,10 +3331,18 @@ export const App: React.FC = () => {
           f.unitId === selectedUnitId &&
           f.filePath === effectiveFilePath &&
           matchesFilterTab(f, selectedCategories) &&
-          matchesSeverityFilter(f, selectedSeverities)
+          matchesSeverityFilter(f, selectedSeverities) &&
+          matchesFindingDecisionFilter(f, onlyPendingFindings)
       )
       .sort(sortFindingsDeterministic);
-  }, [activeRun, selectedUnitId, effectiveFilePath, selectedCategories, selectedSeverities]);
+  }, [
+    activeRun,
+    selectedUnitId,
+    effectiveFilePath,
+    selectedCategories,
+    selectedSeverities,
+    onlyPendingFindings
+  ]);
   activeFileFindingsRef.current = activeFileFindings;
 
   // Auto-fallback to first visible unit when selected unit is missing or filtered out
@@ -3523,6 +3406,7 @@ export const App: React.FC = () => {
   const handleChangeSelectedCategories = useCallback(
     (nextCategories: ReviewCategoryFilter[]) => {
       const normalized = normalizeCategorySelection(nextCategories);
+      setPinnedUnitId(null);
       setSelectedCategories(normalized);
       if (normalized.length > 0) {
         setSelectedStatuses((cur) =>
@@ -3553,6 +3437,9 @@ export const App: React.FC = () => {
 
   const handleSelectUnit = useCallback(
     (unitId: string, filePath?: string) => {
+      if (unitId !== selectedUnitIdRef.current) {
+        setPinnedUnitId(null);
+      }
       setSelectedUnitId(unitId);
       if (filePath) {
         setSelectedFilePath(filePath);
@@ -3593,6 +3480,10 @@ export const App: React.FC = () => {
           }
           if (sidebarSearch.trim()) setSidebarSearch('');
           if (hideReviewed && reviewedUnitIds.has(unitId)) setHideReviewed(false);
+          if (onlyPendingFindings) {
+            setOnlyPendingFindings(false);
+            saveOnlyPendingPref(false);
+          }
           if (selectedStatuses.length > 0) setSelectedStatuses([]);
           if (selectedSeverities.length > 0) setSelectedSeverities([]);
           if (selectedCategories.length > 0) setSelectedCategories([]);
@@ -3615,6 +3506,7 @@ export const App: React.FC = () => {
       reviewQueueUnits,
       sidebarSearch,
       hideReviewed,
+      onlyPendingFindings,
       reviewedUnitIds,
       selectedStatuses,
       selectedSeverities,
@@ -3696,151 +3588,129 @@ export const App: React.FC = () => {
     [reviewedUnitIds, visibleOrderedUnits, showReviewQueue, pendingReviewFinding, requiredReviewUnits, handleSelectUnit, notify]
   );
 
-  // Cross-file & Cross-unit `n` / `p` finding navigation!
+  const handleSetOnlyPendingFindings = useCallback(
+    (next: boolean) => {
+      setPinnedUnitId(null);
+      setOnlyPendingFindings(next);
+      saveOnlyPendingPref(next);
+      if (next) {
+        setShowReviewQueue(false);
+        setSelectedStatuses((cur) => {
+          if (cur.length > 0 && !cur.includes('pending')) {
+            return WITH_FINDINGS_STATUS_PRESET;
+          }
+          return cur;
+        });
+        if (activeRun && selectedUnit) {
+          const smartFile = pickSmartFileForUnit(
+            selectedUnit,
+            activeRun.findings,
+            selectedCategories,
+            selectedSeverities,
+            onlyChangedSincePrevRun ? changedFilesSincePrevSet : null
+          );
+          if (smartFile) setSelectedFilePath(smartFile);
+        }
+      }
+    },
+    [
+      activeRun,
+      selectedUnit,
+      selectedCategories,
+      selectedSeverities,
+      onlyChangedSincePrevRun,
+      changedFilesSincePrevSet
+    ]
+  );
+
+  const handleToggleOnlyPendingFindings = useCallback(() => {
+    handleSetOnlyPendingFindings(!onlyPendingFindings);
+  }, [handleSetOnlyPendingFindings, onlyPendingFindings]);
+
+  // Smart cross-file & cross-unit `n` / `p` finding navigation (always skips already-resolved / same-rule findings first!)
   const handleStepFinding = useCallback(
     (direction: 1 | -1) => {
-      if (!activeRun || !selectedUnit) return;
+      if (!activeRun) return;
 
-      const curIdx = activeFileFindings.findIndex((f) => f.id === focusedFindingId);
-      const nextInFileIdx = curIdx + direction;
+      const stepResult = resolveNextFindingStep({
+        direction,
+        findings: activeRun.findings,
+        visibleOrderedUnits,
+        currentUnit: effectiveSelectedUnit ?? selectedUnit,
+        currentFilePath: effectiveFilePath,
+        focusedFindingId,
+        selectedCategories,
+        selectedSeverities,
+        onlyPendingFindings,
+        changedFilesSet:
+          onlyChangedSincePrevRun && changedFilesSincePrevSet.size > 0
+            ? changedFilesSincePrevSet
+            : null
+      });
 
-      // 1. Stay inside current file if within bounds
-      if (
-        activeFileFindings.length > 0 &&
-        curIdx >= 0 &&
-        nextInFileIdx >= 0 &&
-        nextInFileIdx < activeFileFindings.length
-      ) {
-        setFocusedFindingId(activeFileFindings[nextInFileIdx].id);
+      if (stepResult.kind === 'found') {
+        if (stepResult.switchedUnit) {
+          setPinnedUnitId(null);
+          setSelectedUnitId(stepResult.unitId);
+          setSelectedFilePath(stepResult.filePath);
+          setFocusedFindingId(stepResult.findingId);
+          notify('info', `Chuyển sang ${stepResult.unitName}`, stepResult.filePath, {
+            durationMs: 2200,
+            replaceKey: 'step-finding-nav'
+          });
+        } else if (stepResult.switchedFile) {
+          setSelectedFilePath(stepResult.filePath);
+          setFocusedFindingId(stepResult.findingId);
+          notify('info', `Chuyển sang ${fileBasename(stepResult.filePath)}`, stepResult.filePath, {
+            durationMs: 1800,
+            replaceKey: 'step-finding-nav'
+          });
+        } else {
+          setFocusedFindingId(stepResult.findingId);
+        }
         return;
       }
 
-      // 2. If no finding focused yet in current file, focus first/last
-      if (activeFileFindings.length > 0 && curIdx < 0) {
-        setFocusedFindingId(
-          direction === 1
-            ? activeFileFindings[0].id
-            : activeFileFindings[activeFileFindings.length - 1].id
+      if (stepResult.kind === 'only-pending-remaining') {
+        setFocusedFindingId(stepResult.findingId);
+        notify(
+          'info',
+          'Đây là lỗi chưa xử lý duy nhất còn lại',
+          'Xử lý lỗi này để hoàn tất phạm vi lọc hiện tại.',
+          { durationMs: 2200, replaceKey: 'step-finding-nav' }
         );
         return;
       }
 
-      // 3. Jump to next/previous file with matching findings inside the SAME unit
-      const activeUnitFiles = effectiveSelectedUnit?.files ?? selectedUnit.files;
-      const curFileIdx = activeUnitFiles.findIndex((f) => f.path === effectiveFilePath);
-      const fileCount = activeUnitFiles.length;
-      if (fileCount > 1 && curFileIdx >= 0) {
-        const candidateFiles =
-          direction === 1
-            ? activeUnitFiles.slice(curFileIdx + 1)
-            : [...activeUnitFiles.slice(0, curFileIdx)].reverse();
-
-        for (const file of candidateFiles) {
-          const matches = activeRun.findings
-            .filter(
-              (f) =>
-                !f.shadow &&
-                f.unitId === selectedUnit.id &&
-                f.filePath === file.path &&
-                matchesFilterTab(f, selectedCategories) &&
-                matchesSeverityFilter(f, selectedSeverities)
-            )
-            .sort(sortFindingsDeterministic);
-          if (matches.length > 0) {
-            setSelectedFilePath(file.path);
-            setFocusedFindingId(direction === 1 ? matches[0].id : matches[matches.length - 1].id);
-            return;
-          }
-        }
-      }
-
-      // 4. Jump to next/previous unit in visibleOrderedUnits with findings (preferring pending)
-      if (visibleOrderedUnits.length > 1 && selectedUnitIndex >= 0) {
-        const orderedCandidates =
-          direction === 1
-            ? [
-                ...visibleOrderedUnits.slice(selectedUnitIndex + 1),
-                ...visibleOrderedUnits.slice(0, selectedUnitIndex)
-              ]
-            : [
-                ...[...visibleOrderedUnits.slice(0, selectedUnitIndex)].reverse(),
-                ...[...visibleOrderedUnits.slice(selectedUnitIndex + 1)].reverse()
-              ];
-
-        const activeChangedSet =
-          onlyChangedSincePrevRun && changedFilesSincePrevSet.size > 0
-            ? changedFilesSincePrevSet
-            : null;
-
-        const findUnitTarget = (requirePending: boolean) => {
-          for (const candidateUnit of orderedCandidates) {
-            const unitMatches = activeRun.findings.filter(
-              (f) =>
-                !f.shadow &&
-                f.unitId === candidateUnit.id &&
-                (!activeChangedSet || activeChangedSet.has(f.filePath)) &&
-                matchesFilterTab(f, selectedCategories) &&
-                matchesSeverityFilter(f, selectedSeverities) &&
-                (!requirePending || f.decision === 'pending')
-            );
-            if (unitMatches.length === 0) continue;
-            const smartFile =
-              pickSmartFileForUnit(
-                candidateUnit,
-                activeRun.findings,
-                selectedCategories,
-                selectedSeverities,
-                activeChangedSet
-              ) ?? unitMatches[0].filePath;
-            const fileMatches = activeRun.findings
-              .filter(
-                (f) =>
-                  !f.shadow &&
-                  f.unitId === candidateUnit.id &&
-                  f.filePath === smartFile &&
-                  matchesFilterTab(f, selectedCategories) &&
-                  matchesSeverityFilter(f, selectedSeverities)
-              )
-              .sort(sortFindingsDeterministic);
-            const chosen =
-              (requirePending ? fileMatches.find((f) => f.decision === 'pending') : undefined) ??
-              (direction === 1 ? fileMatches[0] : fileMatches[fileMatches.length - 1]);
-            if (chosen) {
-              setSelectedUnitId(candidateUnit.id);
-              setSelectedFilePath(smartFile);
-              setFocusedFindingId(chosen.id);
-              notify('info', `Chuyển sang ${candidateUnit.name}`, smartFile, { durationMs: 2200 });
-              return true;
+      if (stepResult.kind === 'all-resolved') {
+        notify(
+          'success',
+          'Đã xử lý hết lỗi trong phạm vi lọc',
+          'Bấm “Hiện tất cả” nếu muốn xem lại các lỗi đã xử lý.',
+          {
+            durationMs: 3600,
+            replaceKey: 'step-finding-nav',
+            action: {
+              label: 'Hiện tất cả',
+              onClick: () => handleSetOnlyPendingFindings(false)
             }
           }
-          return false;
-        };
-
-        if (findUnitTarget(true) || findUnitTarget(false)) {
-          return;
-        }
-      }
-
-      // 5. Fallback wrap inside current file
-      if (activeFileFindings.length > 0) {
-        const wrapped =
-          (curIdx + direction + activeFileFindings.length) % activeFileFindings.length;
-        setFocusedFindingId(activeFileFindings[wrapped].id);
+        );
       }
     },
     [
       activeRun,
       selectedUnit,
       effectiveSelectedUnit,
-      activeFileFindings,
       focusedFindingId,
       effectiveFilePath,
       selectedCategories,
       selectedSeverities,
+      onlyPendingFindings,
       onlyChangedSincePrevRun,
       changedFilesSincePrevSet,
       visibleOrderedUnits,
-      selectedUnitIndex,
+      handleSetOnlyPendingFindings,
       notify
     ]
   );
@@ -3891,6 +3761,9 @@ export const App: React.FC = () => {
 
       // Auto-advance focus to next pending finding when triaging a finding out of 'pending'
       if (patch.decision && patch.decision !== 'pending') {
+        if (existing && existing.unitId === selectedUnitIdRef.current) {
+          setPinnedUnitId(existing.unitId);
+        }
         const curFindings = activeFileFindingsRef.current;
         const curIdx = curFindings.findIndex((f) => f.id === findingId);
         if (curIdx >= 0) {
@@ -3984,7 +3857,6 @@ export const App: React.FC = () => {
             const rawUpdated = await apiClient.updateFinding(runId, findingId, patch);
             const { summary: returnedSummary, ...updatedFinding } = rawUpdated;
             apiClient.invalidateRunCaches(runId);
-            setWalkthroughBundle(null);
 
             // Out-of-order guard: ignore stale response if user already triggered a newer mutation
             if (findingMutationSeqRef.current.get(findingId) !== seq) return;
@@ -4079,7 +3951,6 @@ export const App: React.FC = () => {
         const mutationEpoch = ++runMutationEpochRef.current;
         const res = await apiClient.createManualFinding(runId, req);
         apiClient.invalidateRunCaches(runId);
-        setWalkthroughBundle(null);
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
           const targetUnit = prev.units.find((u) => u.id === req.unitId);
@@ -4142,7 +4013,6 @@ export const App: React.FC = () => {
         const mutationEpoch = ++runMutationEpochRef.current;
         const res = await apiClient.deleteManualFinding(runId, findingId);
         apiClient.invalidateRunCaches(runId);
-        setWalkthroughBundle(null);
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
           const targetUnit = target ? prev.units.find((u) => u.id === target.unitId) : undefined;
@@ -4218,7 +4088,6 @@ export const App: React.FC = () => {
           failedBatches?: number;
         };
         apiClient.invalidateRunCaches(runId);
-        setWalkthroughBundle(null);
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
           const addedCount = res.addedFindings.filter((f) => !f.shadow).length;
@@ -4376,6 +4245,13 @@ export const App: React.FC = () => {
       const mutationEpoch = ++runMutationEpochRef.current;
 
       setBatchBusy(true);
+      if (
+        decision !== 'pending' &&
+        selectedUnitIdRef.current &&
+        targets.some((t) => t.unitId === selectedUnitIdRef.current)
+      ) {
+        setPinnedUnitId(selectedUnitIdRef.current);
+      }
       setActiveRun((prev) => {
         if (!prev || prev.id !== runId) return prev;
         const nextFindings = prev.findings.map((f) =>
@@ -4408,7 +4284,6 @@ export const App: React.FC = () => {
       try {
         const res = await apiClient.batchUpdateFindings(runId, updates);
         apiClient.invalidateRunCaches(runId);
-        setWalkthroughBundle(null);
         const updatedMap = new Map(res.updated.map((u) => [u.id, u]));
         setActiveRun((prev) => {
           if (!prev || prev.id !== runId) return prev;
@@ -4453,7 +4328,6 @@ export const App: React.FC = () => {
                 try {
                   const undoRes = await apiClient.batchUpdateFindings(runId, undoSnapshot);
                   apiClient.invalidateRunCaches(runId);
-                  setWalkthroughBundle(null);
                   const revertedMap = new Map(undoRes.updated.map((u) => [u.id, u]));
                   setActiveRun((prev) => {
                     if (!prev || prev.id !== runId) return prev;
@@ -4675,6 +4549,254 @@ export const App: React.FC = () => {
     [activeRun, runBatchDecision]
   );
 
+  const handleDisableRuleForProject = useCallback(
+    async (finding: Finding) => {
+      const currentRun = activeRunRef.current;
+      if (!currentRun) return;
+      if (!canDisableRuleForProject(finding)) {
+        notify(
+          'info',
+          'Rule này không hỗ trợ tắt toàn dự án',
+          'Các nhóm tổng quát như ai-logic hoặc security nên xử lý từng trường hợp bằng Báo sai theo dòng/file.'
+        );
+        return;
+      }
+
+      const targetRepoPath = (currentRun.repoPath || repoPath || '').trim();
+      if (!targetRepoPath) {
+        notify('error', 'Không xác định được thư mục dự án để lưu cấu hình rule.');
+        return;
+      }
+
+      const runId = currentRun.id;
+      const ruleId = finding.ruleId.trim();
+      const targets = currentRun.findings.filter(
+        (f) =>
+          !f.shadow &&
+          f.ruleId === ruleId &&
+          (f.decision === 'pending' || (f.id === finding.id && f.decision !== 'dismissed'))
+      );
+
+      setBatchBusy(true);
+      let persistedResult: DisableRuleForProjectResult | null = null;
+      const targetIds = new Set(targets.map((t) => t.id));
+      const undoSnapshot: BatchFindingUpdateItem[] = targets.map((t) => ({
+        findingId: t.id,
+        decision: t.decision
+      }));
+      const updates: BatchFindingUpdateItem[] = targets.map((t) => ({
+        findingId: t.id,
+        decision: 'dismissed'
+      }));
+      const batchSeqById = new Map<string, number>();
+      let mutationEpoch = 0;
+
+      try {
+        persistedResult = await disableRuleForProjectInRepo(targetRepoPath, ruleId, apiClient);
+
+        if (targets.length > 0) {
+          for (const id of targetIds) {
+            const nextSeq = (findingMutationSeqRef.current.get(id) ?? 0) + 1;
+            findingMutationSeqRef.current.set(id, nextSeq);
+            batchSeqById.set(id, nextSeq);
+          }
+          mutationEpoch = ++runMutationEpochRef.current;
+
+          if (
+            selectedUnitIdRef.current &&
+            targets.some((t) => t.unitId === selectedUnitIdRef.current)
+          ) {
+            setPinnedUnitId(selectedUnitIdRef.current);
+          }
+
+          setActiveRun((prev) => {
+            if (!prev || prev.id !== runId) return prev;
+            const nextFindings = prev.findings.map((f) =>
+              targetIds.has(f.id) ? { ...f, decision: 'dismissed' as FindingDecision } : f
+            );
+            const revCount = prev.units.filter(
+              (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+            ).length;
+            return {
+              ...prev,
+              summary: recomputeRunSummaryLocal(prev.summary, nextFindings, revCount),
+              findings: nextFindings
+            };
+          });
+
+          const curFocused = focusedFindingIdRef.current;
+          if (curFocused && targetIds.has(curFocused)) {
+            const curFindings = activeFileFindingsRef.current;
+            const curIdx = curFindings.findIndex((f) => f.id === curFocused);
+            const nextPending =
+              (curIdx >= 0
+                ? curFindings
+                    .slice(curIdx + 1)
+                    .find((f) => !targetIds.has(f.id) && f.decision === 'pending')
+                : undefined) ??
+              curFindings.find((f) => !targetIds.has(f.id) && f.decision === 'pending');
+            if (nextPending) {
+              focusedFindingIdRef.current = nextPending.id;
+              setFocusedFindingId(nextPending.id);
+            }
+          }
+
+          const res = await apiClient.batchUpdateFindings(runId, updates);
+          apiClient.invalidateRunCaches(runId);
+          const updatedMap = new Map(res.updated.map((u) => [u.id, u]));
+          setActiveRun((prev) => {
+            if (!prev || prev.id !== runId) return prev;
+            let skippedAny = false;
+            const nextFindings = prev.findings.map((f) => {
+              const expectedSeq = batchSeqById.get(f.id);
+              if (expectedSeq !== undefined && findingMutationSeqRef.current.get(f.id) !== expectedSeq) {
+                skippedAny = true;
+                return f;
+              }
+              return updatedMap.get(f.id) ?? f;
+            });
+            const revCount = prev.units.filter(
+              (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+            ).length;
+            return {
+              ...prev,
+              summary:
+                skippedAny || runMutationEpochRef.current !== mutationEpoch
+                  ? recomputeRunSummaryLocal(res.summary, nextFindings, revCount)
+                  : res.summary,
+              findings: nextFindings
+            };
+          });
+        }
+
+        const storageHint =
+          persistedResult.mode === 'rule'
+            ? '.review-rules/rules.json'
+            : '.review-rules/suppressions.json';
+        const description =
+          targets.length > 0
+            ? `Đã bỏ qua ${targets.length} lỗi ở PR này và lưu vào ${storageHint}. Có thể bật lại trong Rule Studio.`
+            : `Các lần quét sau sẽ bỏ qua rule này (lưu trong ${storageHint}). Có thể bật lại trong Rule Studio.`;
+
+        const finalPersisted = persistedResult;
+        const canUndo = finalPersisted.changed || undoSnapshot.length > 0;
+        notify(
+          'success',
+          `Đã tắt rule “${ruleId}” cho dự án`,
+          description,
+          canUndo
+            ? {
+                durationMs: 7000,
+                action: {
+                  label: 'Hoàn tác',
+                  onClick: () => {
+                    void (async () => {
+                      setBatchBusy(true);
+                      try {
+                        if (finalPersisted.changed) {
+                          await finalPersisted.undo();
+                        }
+                        if (activeRunRef.current?.id === runId && undoSnapshot.length > 0) {
+                          const undoSeqById = new Map<string, number>();
+                          for (const item of undoSnapshot) {
+                            const nextSeq =
+                              (findingMutationSeqRef.current.get(item.findingId) ?? 0) + 1;
+                            findingMutationSeqRef.current.set(item.findingId, nextSeq);
+                            undoSeqById.set(item.findingId, nextSeq);
+                          }
+                          const undoEpoch = ++runMutationEpochRef.current;
+                          const undoRes = await apiClient.batchUpdateFindings(runId, undoSnapshot);
+                          apiClient.invalidateRunCaches(runId);
+                          const revertedMap = new Map(undoRes.updated.map((u) => [u.id, u]));
+                          setActiveRun((prev) => {
+                            if (!prev || prev.id !== runId) return prev;
+                            let skippedUndo = false;
+                            const nextFindings = prev.findings.map((f) => {
+                              const exp = undoSeqById.get(f.id);
+                              if (
+                                exp !== undefined &&
+                                findingMutationSeqRef.current.get(f.id) !== exp
+                              ) {
+                                skippedUndo = true;
+                                return f;
+                              }
+                              return revertedMap.get(f.id) ?? f;
+                            });
+                            const revCount = prev.units.filter(
+                              (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+                            ).length;
+                            return {
+                              ...prev,
+                              summary:
+                                skippedUndo || runMutationEpochRef.current !== undoEpoch
+                                  ? recomputeRunSummaryLocal(undoRes.summary, nextFindings, revCount)
+                                  : undoRes.summary,
+                              findings: nextFindings
+                            };
+                          });
+                        }
+                        notify(
+                          'info',
+                          `Đã bật lại rule “${ruleId}”`,
+                          undoSnapshot.length > 0
+                            ? `Đã khôi phục ${undoSnapshot.length} nhận xét trong PR hiện tại.`
+                            : undefined
+                        );
+                      } catch (undoErr) {
+                        notify(
+                          'error',
+                          'Hoàn tác tắt rule thất bại',
+                          undoErr instanceof Error ? undoErr.message : undefined
+                        );
+                      } finally {
+                        setBatchBusy(false);
+                      }
+                    })();
+                  }
+                }
+              }
+            : undefined
+        );
+      } catch (err) {
+        if (persistedResult?.changed) {
+          await persistedResult.undo().catch(() => {});
+        }
+        if (batchSeqById.size > 0) {
+          const revertMap = new Map(undoSnapshot.map((u) => [u.findingId, u.decision!]));
+          setActiveRun((prev) => {
+            if (!prev || prev.id !== runId) return prev;
+            const nextFindings = prev.findings.map((f) => {
+              const expectedSeq = batchSeqById.get(f.id);
+              if (
+                expectedSeq !== undefined &&
+                findingMutationSeqRef.current.get(f.id) !== expectedSeq
+              ) {
+                return f;
+              }
+              return revertMap.has(f.id) ? { ...f, decision: revertMap.get(f.id)! } : f;
+            });
+            const revCount = prev.units.filter(
+              (u) => !(u.riskTier === 'noise' || u.files.every((file) => file.isNoise))
+            ).length;
+            return {
+              ...prev,
+              summary: recomputeRunSummaryLocal(prev.summary, nextFindings, revCount),
+              findings: nextFindings
+            };
+          });
+        }
+        notify(
+          'error',
+          `Không thể tắt rule “${ruleId}” cho dự án`,
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setBatchBusy(false);
+      }
+    },
+    [repoPath, notify]
+  );
+
   const handleJumpToFile = useCallback(
     (filePath: string, findingId?: string, line?: number) => {
       if (!activeRun) return;
@@ -4689,6 +4811,10 @@ export const App: React.FC = () => {
       if (findingId) {
         const targetFinding = activeRun.findings.find((f) => f.id === findingId);
         if (targetFinding) {
+          if (onlyPendingFindings && targetFinding.decision !== 'pending') {
+            setOnlyPendingFindings(false);
+            saveOnlyPendingPref(false);
+          }
           if (!matchesFilterTab(targetFinding, selectedCategories)) {
             setSelectedCategories([]);
           }
@@ -4719,6 +4845,7 @@ export const App: React.FC = () => {
       activeRun,
       selectedCategories,
       selectedSeverities,
+      onlyPendingFindings,
       onlyChangedSincePrevRun,
       changedFilesSincePrevSet,
       handleNavigateToUnit
@@ -4837,8 +4964,13 @@ export const App: React.FC = () => {
 
   const handleChangeSelectedStatuses = useCallback((next: SidebarStatusKey[]) => {
     const normalized = normalizeSidebarStatuses(next);
+    setPinnedUnitId(null);
     setShowReviewQueue(false);
     setSelectedStatuses(normalized);
+    if (normalized.length > 0 && !normalized.includes('pending')) {
+      setOnlyPendingFindings(false);
+      saveOnlyPendingPref(false);
+    }
     if (normalized.length === 1 && normalized[0] === 'clean') {
       setSelectedSeverities([]);
       setSelectedCategories([]);
@@ -4846,6 +4978,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handleChangeSelectedSeverities = useCallback((next: FindingSeverity[]) => {
+    setPinnedUnitId(null);
     setSelectedSeverities(next);
     if (next.length > 0) {
       setSelectedStatuses((cur) =>
@@ -4855,16 +4988,20 @@ export const App: React.FC = () => {
   }, []);
 
   const handleToggleHideReviewed = useCallback(() => {
+    setPinnedUnitId(null);
     setShowReviewQueue(false);
     setHideReviewed((v) => !v);
   }, []);
 
   const handleResetSidebarFilters = useCallback(() => {
+    setPinnedUnitId(null);
     setShowReviewQueue(false);
     setSidebarSearch('');
     setSelectedCategories([]);
     setSelectedStatuses([]);
     setSelectedSeverities([]);
+    setOnlyPendingFindings(false);
+    saveOnlyPendingPref(false);
     setHideReviewed(false);
     setOnlyChangedSincePrevRun(false);
   }, []);
@@ -4878,6 +5015,7 @@ export const App: React.FC = () => {
   }, [showReviewQueue, cockpitTier, handleResetSidebarFilters]);
 
   const handleToggleOnlyChangedSincePrevRun = useCallback(() => {
+    setPinnedUnitId(null);
     setOnlyChangedSincePrevRun((v) => !v);
   }, []);
 
@@ -5103,6 +5241,10 @@ export const App: React.FC = () => {
       label: 'Tiếp tục review',
       disabled: !needsReview,
       onClick: () => {
+        if (workspacePage === 'review' && pendingReviewFinding && focusedFindingId === pendingReviewFinding.id) {
+          handleStepFinding(1);
+          return;
+        }
         if (pendingReviewFinding) {
           handleJumpToFile(pendingReviewFinding.filePath, pendingReviewFinding.id, pendingReviewFinding.line);
         } else if (reviewQueueUnits[0]) {
@@ -5166,78 +5308,8 @@ export const App: React.FC = () => {
     setWorkspacePage('verification');
   }, []);
 
-  // Next-Gen WOW Suite Modal Openers & Handlers (Features #1, #2, #4, #5, #7)
-  const effectiveTeamMemoryRepoPath = activeRun?.repoPath || repoPath || recentRepos[0] || '';
-
-  const handleOpenCrossExam = useCallback(() => {
-    const currentRun = activeRunRef.current;
-    if (!currentRun) return;
-    setCrossExamError(null);
-    setCrossExamOpen(true);
-    if (!crossExamReport && !currentRun.crossExamReport) {
-      void apiClient
-        .getCrossExam(currentRun.id)
-        .then((res) => {
-          if (activeRunIdRef.current === currentRun.id && res.report) {
-            setCrossExamReport(res.report);
-          }
-        })
-        .catch(() => {
-          // ignore if no saved report exists yet
-        });
-    }
-  }, [crossExamReport]);
-
-  const handleRunCrossExam = useCallback(
-    async (req: CrossExamRequest) => {
-      const currentRun = activeRunRef.current;
-      if (!currentRun || crossExamRunning) return;
-      setCrossExamRunning(true);
-      setCrossExamError(null);
-      try {
-        const res = await apiClient.runCrossExam(currentRun.id, req);
-        if (activeRunIdRef.current === currentRun.id) {
-          setCrossExamReport(res.report);
-          if (res.run) {
-            apiClient.invalidateRunCaches(res.run.id);
-            setActiveRun(res.run);
-          }
-        }
-        void refreshAiBudgetStatus();
-        notify(
-          'success',
-          'Hoàn tất Phản biện chéo AI (Claude ↔ Codex)',
-          `Xác thực kép ${res.report.summary.consensus} · Tranh luận ${res.report.summary.disputed} · Bác bỏ ${res.report.summary.refuted}`
-        );
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Không thể chạy phiên phản biện chéo AI';
-        setCrossExamError(msg);
-        notify('error', 'Phản biện chéo AI thất bại', msg);
-      } finally {
-        setCrossExamRunning(false);
-      }
-    },
-    [crossExamRunning, notify, refreshAiBudgetStatus]
-  );
-
-  const handleCrossExamApplyDecision = useCallback(
-    async (findingId: string, decision: FindingDecision) => {
-      await handleUpdateFinding(findingId, { decision });
-    },
-    [handleUpdateFinding]
-  );
-
   const handleJumpToFindingFromCard = useCallback(
     (finding: Finding) => {
-      handleJumpToFile(finding.filePath, finding.id, finding.line);
-    },
-    [handleJumpToFile]
-  );
-
-  const handleCrossExamJumpToFinding = useCallback(
-    (finding: Finding) => {
-      setCrossExamOpen(false);
       handleJumpToFile(finding.filePath, finding.id, finding.line);
     },
     [handleJumpToFile]
@@ -5503,231 +5575,8 @@ export const App: React.FC = () => {
     [attachToRun, autopilotStatus?.events]
   );
 
-  const handleOpenTeamMemory = useCallback(() => {
-    const targetPath = activeRunRef.current?.repoPath || repoPath || recentRepos[0] || '';
-    const seq = ++teamMemoryLoadSeqRef.current;
-    setTeamMemoryError(null);
-    setTeamMemoryOpen(true);
-    if (!targetPath) {
-      setTeamMemoryProfile(null);
-      return;
-    }
-    setTeamMemoryProfile((prev) => (prev?.repoPath === targetPath ? prev : null));
-    void apiClient
-      .getTeamMemory(targetPath)
-      .then((res) => {
-        if (seq !== teamMemoryLoadSeqRef.current) return;
-        setTeamMemoryProfile(res.profile);
-      })
-      .catch(() => {
-        if (seq !== teamMemoryLoadSeqRef.current) return;
-        setTeamMemoryProfile(null);
-      });
-  }, [repoPath, recentRepos]);
-
-  const handleLearnTeamMemory = useCallback(
-    async (req: TeamMemoryLearnRequest) => {
-      if (teamMemoryLearning) return;
-      const seq = ++teamMemoryLoadSeqRef.current;
-      setTeamMemoryLearning(true);
-      setTeamMemoryError(null);
-      try {
-        const profile = await apiClient.learnTeamMemory(req);
-        if (seq === teamMemoryLoadSeqRef.current) {
-          setTeamMemoryProfile(profile);
-        }
-        notify(
-          'success',
-          'Đã học xong Bộ nhớ Review của Team',
-          `Quét ${profile.scannedPrCount} PR · tìm thấy ${profile.patterns.length} mẫu lặp lại & ${profile.boundaries.length} biên giới kiến trúc.`
-        );
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Không thể học lịch sử PR của repository này';
-        setTeamMemoryError(msg);
-        notify('error', 'Quét Team Review Memory thất bại', msg);
-      } finally {
-        setTeamMemoryLearning(false);
-      }
-    },
-    [teamMemoryLearning, notify]
-  );
-
-  const handleSaveTeamMemory = useCallback(
-    async (patternIds: string[], boundaryIds: string[]) => {
-      const targetPath = effectiveTeamMemoryRepoPath || teamMemoryProfile?.repoPath || '';
-      if (!targetPath || teamMemorySaving) return;
-      setTeamMemorySaving(true);
-      setTeamMemoryError(null);
-      try {
-        const res = await apiClient.saveTeamMemoryRules(targetPath, patternIds, boundaryIds);
-        if (res.profile) {
-          setTeamMemoryProfile(res.profile);
-        }
-        notify(
-          'success',
-          `Đã lưu ${res.savedRulesCount} rule & ${res.savedBoundariesCount} biên giới kiến trúc`,
-          res.rulesFilePath
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Không thể lưu quy tắc Team Memory';
-        setTeamMemoryError(msg);
-        notify('error', 'Lưu quy tắc Team Memory thất bại', msg);
-      } finally {
-        setTeamMemorySaving(false);
-      }
-    },
-    [effectiveTeamMemoryRepoPath, teamMemoryProfile?.repoPath, teamMemorySaving, notify]
-  );
-
-  const fetchPrWalkthrough = useCallback(
-    async (runId: string, forceRefresh = false) => {
-      setWalkthroughLoading(true);
-      setWalkthroughError(null);
-      try {
-        const res = await apiClient.getPrWalkthrough(runId, forceRefresh);
-        if (activeRunIdRef.current === runId) {
-          setWalkthroughBundle(res.walkthrough);
-          setWalkthroughSlopRadar(res.slopRadar);
-          setActiveRun((prev) =>
-            prev && prev.id === runId ? { ...prev, slopRadar: res.slopRadar } : prev
-          );
-        }
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Không thể tổng hợp PR Walkthrough 60s & AI Slop Radar';
-        if (activeRunIdRef.current === runId) {
-          setWalkthroughError(msg);
-        }
-        notify('error', 'Tải PR Walkthrough 60s thất bại', msg);
-      } finally {
-        setWalkthroughLoading(false);
-      }
-    },
-    [notify]
-  );
-
-  const handleOpenWalkthrough = useCallback(() => {
-    const currentRun = activeRunRef.current;
-    if (!currentRun) return;
-    setWalkthroughError(null);
-    setWalkthroughOpen(true);
-    if (!walkthroughBundle || walkthroughBundle.runId !== currentRun.id) {
-      void fetchPrWalkthrough(currentRun.id);
-    }
-  }, [walkthroughBundle, fetchPrWalkthrough]);
-
-  const handleRefreshWalkthrough = useCallback(() => {
-    const currentRun = activeRunRef.current;
-    if (!currentRun) return;
-    void fetchPrWalkthrough(currentRun.id, true);
-  }, [fetchPrWalkthrough]);
-
-  const handleOpenGuideHub = useCallback(
-    (tab: GuideHubTab = 'quickstart', searchQuery = '') => {
-      setUiXRayActive(false);
-      setGuideHubTab(tab);
-      setGuideHubQuery(searchQuery);
-      setShortcutsHelpOpen(true);
-    },
-    []
-  );
-
-  const handleToggleUiXRay = useCallback(() => {
-    setUiXRayActive((prev) => {
-      const next = !prev;
-      if (next) {
-        setShortcutsHelpOpen(false);
-        setCommandState((c) => (c.open ? { ...c, open: false } : c));
-      }
-      return next;
-    });
-  }, []);
-
-  const handleToggleDetailedHints = useCallback(() => {
-    setDetailedHintsEnabled((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('prism-detailed-hints', next ? '1' : '0');
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
-  }, []);
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('prism-xray-active', uiXRayActive);
-    return () => {
-      document.documentElement.classList.remove('prism-xray-active');
-    };
-  }, [uiXRayActive]);
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('prism-detailed-hints', detailedHintsEnabled);
-    return () => {
-      document.documentElement.classList.remove('prism-detailed-hints');
-    };
-  }, [detailedHintsEnabled]);
-
-  const handleDismissOnboarding = useCallback(() => {
-    setOnboardingDismissed(true);
-    try {
-      localStorage.setItem(ONBOARDING_STATUS_KEY, 'dismissed');
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
-
-  const handleStartTour = useCallback((startStep = 0) => {
-    // Close any open modal so the spotlight tour has a clean stage
-    setShortcutsHelpOpen(false);
-    setAiBudgetOpen(false);
-    setCrossExamOpen(false);
-    setPrHealerOpen(false);
-    setAutopilotOpen(false);
-    setTeamMemoryOpen(false);
-    setWalkthroughOpen(false);
-    setCommandState((prev) => (prev.open ? { ...prev, open: false } : prev));
-    setWorkspacePage('review');
-    setRuleStudioOpen(false);
-    setExportModal((prev) => (prev.open ? { ...prev, open: false } : prev));
-    setCodePeek((prev) => (prev.open ? { ...prev, open: false } : prev));
-    void interactiveTourLazy.preload().catch(() => {});
-    setTourStepIndex(startStep);
-    setTourOpen(true);
-  }, []);
-
-  const handleCloseTour = useCallback(
-    (completed: boolean) => {
-      setTourOpen(false);
-      setOnboardingDismissed(true);
-      try {
-        localStorage.setItem(ONBOARDING_STATUS_KEY, completed ? 'completed' : 'dismissed');
-      } catch {
-        // ignore storage errors
-      }
-      if (completed) {
-        notify(
-          'success',
-          'Đã hoàn tất Tour hướng dẫn 6 bước',
-          'Bạn luôn có thể mở lại Trung tâm Hướng dẫn hoặc Tour từ nút ? trên thanh tiêu đề.'
-        );
-      }
-    },
-    [notify]
-  );
-
-  const handleStartDemoForTour = useCallback(() => {
-    if (tourStepIndexRef.current < 1) {
-      setTourStepIndex(1);
-    }
-    void handleStartDemo('ast-only');
-  }, [handleStartDemo]);
-
-  const handleEnsureCockpitPanesVisible = useCallback(() => {
-    setZenMode(false);
-    setShowSidebar(true);
+  const handleOpenShortcutsHelp = useCallback(() => {
+    setShortcutsHelpOpen(true);
   }, []);
 
   const handleVerificationNotify = useCallback(
@@ -5823,7 +5672,6 @@ export const App: React.FC = () => {
       try {
         const mutationEpoch = ++runMutationEpochRef.current;
         const res = await apiClient.applyLocalFix(runId, finding.id, { markAccepted: true });
-        setWalkthroughBundle(null);
         if (activeRunIdRef.current === runId) {
           setAppliedPatches((prev) => ({ ...prev, [finding.id]: res.patch }));
         }
@@ -6501,8 +6349,6 @@ export const App: React.FC = () => {
       // Vietnamese Telex / IME composition safety
       if (e.isComposing || e.keyCode === 229) return;
 
-      const tourBlocking = tourOpen && !showScanOverlay;
-
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         const hasBlockingDialog =
           Boolean(pendingTaskConfirm) ||
@@ -6510,18 +6356,14 @@ export const App: React.FC = () => {
           Boolean(
             !commandState.open && document.querySelector('[role="dialog"][aria-modal="true"]')
           );
-        if (tourBlocking || showScanOverlay || hasBlockingDialog) return;
+        if (showScanOverlay || hasBlockingDialog) return;
         e.preventDefault();
         setCommandState((prev) => {
           if (prev.open) return { ...prev, open: false };
           setShortcutsHelpOpen(false);
-          setCompanionPairingOpen(false);
           setAiBudgetOpen(false);
-          setCrossExamOpen(false);
           setPrHealerOpen(false);
           setAutopilotOpen(false);
-          setTeamMemoryOpen(false);
-          setWalkthroughOpen(false);
           setRuleStudioOpen(false);
           setExportModal((m) => (m.open ? { ...m, open: false } : m));
           setCodePeek((m) => (m.open ? { ...m, open: false } : m));
@@ -6537,18 +6379,14 @@ export const App: React.FC = () => {
           Boolean(
             !commandState.open && document.querySelector('[role="dialog"][aria-modal="true"]')
           );
-        if (tourBlocking || showScanOverlay || !activeRun || hasBlockingDialog) return;
+        if (showScanOverlay || !activeRun || hasBlockingDialog) return;
         e.preventDefault();
         setCommandState((prev) => {
           if (prev.open && prev.mode === 'diff') return { ...prev, open: false };
           setShortcutsHelpOpen(false);
-          setCompanionPairingOpen(false);
           setAiBudgetOpen(false);
-          setCrossExamOpen(false);
           setPrHealerOpen(false);
           setAutopilotOpen(false);
-          setTeamMemoryOpen(false);
-          setWalkthroughOpen(false);
           setRuleStudioOpen(false);
           setExportModal((m) => (m.open ? { ...m, open: false } : m));
           setCodePeek((m) => (m.open ? { ...m, open: false } : m));
@@ -6557,33 +6395,18 @@ export const App: React.FC = () => {
         return;
       }
 
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === '?' || e.key === '/')) {
-        if (tourBlocking || showScanOverlay) return;
-        e.preventDefault();
-        handleToggleUiXRay();
-        return;
-      }
-
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
         let handled = true;
-        if (uiXRayActive) setUiXRayActive(false);
-        else if (tourBlocking) handleCloseTour(false);
-        else if (pendingTaskConfirm) setPendingTaskConfirm(null);
+        if (pendingTaskConfirm) setPendingTaskConfirm(null);
         else if (workspaceSandboxId) setWorkspaceSandboxId(null);
         else if (updateModalOpen) {
           if (updateStateRef.current.phase !== 'installing') {
             setUpdateModalOpen(false);
           }
-        } else if (companionPairingOpen) {
-          setCompanionPairingOpen(false);
-          setRecentlyPairedDevice(null);
         } else if (codePeek.open) setCodePeek((prev) => ({ ...prev, open: false }));
-        else if (teamMemoryOpen) setTeamMemoryOpen(false);
-        else if (crossExamOpen) setCrossExamOpen(false);
         else if (prHealerOpen) setPrHealerOpen(false);
         else if (autopilotOpen) setAutopilotOpen(false);
-        else if (walkthroughOpen) setWalkthroughOpen(false);
         else if (aiBudgetOpen) setAiBudgetOpen(false);
         else if (shortcutsHelpOpen) setShortcutsHelpOpen(false);
         else if (commandState.open) setCommandState((prev) => ({ ...prev, open: false }));
@@ -6597,8 +6420,6 @@ export const App: React.FC = () => {
         if (handled) e.preventDefault();
         return;
       }
-
-      if (tourBlocking) return;
 
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -6614,26 +6435,22 @@ export const App: React.FC = () => {
         Boolean(pendingTaskConfirm) ||
         Boolean(workspaceSandboxId) ||
         updateModalOpen ||
-        companionPairingOpen ||
         commandState.open ||
         ruleStudioOpen ||
         exportModal.open ||
         codePeek.open ||
         aiBudgetOpen ||
-        crossExamOpen ||
         prHealerOpen ||
         autopilotOpen ||
-        teamMemoryOpen ||
-        walkthroughOpen ||
         Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
 
-      // `?` opens Guide Hub anywhere (when no floating overlay modal or scan overlay is open)
+      // `?` opens keyboard shortcuts anywhere (when no floating overlay modal or scan overlay is open)
       if (e.key === '?' && !hasFloatingModal) {
         e.preventDefault();
         if (shortcutsHelpOpen) {
           setShortcutsHelpOpen(false);
         } else {
-          handleOpenGuideHub(activeRun ? 'shortcuts' : 'quickstart');
+          handleOpenShortcutsHelp();
         }
         return;
       }
@@ -6714,6 +6531,12 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (k === 'u') {
+        e.preventDefault();
+        handleToggleOnlyPendingFindings();
+        return;
+      }
+
       if (k === 'c') {
         e.preventDefault();
         setCardsCollapsed((v) => !v);
@@ -6769,22 +6592,18 @@ export const App: React.FC = () => {
     briefingOpen,
     codePeek.open,
     commandState.open,
-    companionPairingOpen,
-    crossExamOpen,
     exportModal.open,
     handleChangeTab,
     pendingTaskConfirm,
     workspaceSandboxId,
-    uiXRayActive,
-    handleToggleUiXRay,
-    handleCloseTour,
     handleOpenArchitectureGraph,
     handleOpenCurrentInEditor,
-    handleOpenGuideHub,
+    handleOpenShortcutsHelp,
     handleOpenVerificationStudio,
     handleStepFinding,
     handleStepUnit,
     handleToggleInspector,
+    handleToggleOnlyPendingFindings,
     handleToggleSidebar,
     handleToggleUnitReviewed,
     handleToggleZenMode,
@@ -6795,16 +6614,10 @@ export const App: React.FC = () => {
     selectedUnitId,
     shortcutsHelpOpen,
     showScanOverlay,
-    teamMemoryOpen,
     updateModalOpen,
-    tourOpen,
-    verificationOpen,
-    walkthroughOpen
+    verificationOpen
   ]);
 
-  const effectiveCrossExamReport = crossExamReport ?? activeRun?.crossExamReport ?? null;
-  const effectiveSlopScore =
-    walkthroughSlopRadar?.overallSlopScore ?? activeRun?.slopRadar?.overallSlopScore ?? null;
   const autopilotEnabled = Boolean(autopilotStatus?.config?.enabled);
   const autopilotUnread = autopilotStatus?.unreadCount ?? 0;
 
@@ -6904,13 +6717,7 @@ export const App: React.FC = () => {
         onOpenCommandPalette={() => {
           if (!showScanOverlay) setCommandState({ open: true, mode: 'all' });
         }}
-        onOpenShortcutsHelp={() => handleOpenGuideHub('quickstart')}
-        onOpenUiDictionary={() => handleOpenGuideHub('dictionary')}
-        uiXRayActive={uiXRayActive}
-        onToggleUiXRay={handleToggleUiXRay}
-        detailedHintsEnabled={detailedHintsEnabled}
-        onToggleDetailedHints={handleToggleDetailedHints}
-        onStartTour={() => handleStartTour(0)}
+        onOpenShortcutsHelp={handleOpenShortcutsHelp}
         onOpenExportModal={() => handleOpenExport('github')}
         onOpenFixPrompt={() => handleOpenExport('prompt')}
         activeWorkspacePage={workspacePage}
@@ -6939,26 +6746,7 @@ export const App: React.FC = () => {
         aiBudgetStatus={aiBudgetStatus}
         onOpenAiBudget={handleOpenAiBudget}
         onOpenAiModels={handleOpenAiModels}
-        onOpenCrossExam={handleOpenCrossExam}
-        crossExamConsensusCount={effectiveCrossExamReport?.summary.consensus ?? 0}
-        crossExamMode={
-          !effectiveCrossExamReport
-            ? null
-            : effectiveCrossExamReport.mode === 'deterministic-fallback' ||
-                effectiveCrossExamReport.defenseProvider === 'deterministic'
-              ? 'deterministic-fallback'
-              : effectiveCrossExamReport.verdicts.length > 0 &&
-                  effectiveCrossExamReport.verdicts.every(
-                    (v) =>
-                      v.status === 'single-model' || v.prosecutorProvider === v.defenseProvider
-                  )
-                ? 'single-model'
-                : 'live-cli'
-        }
         onOpenPrHealer={handleOpenPrHealer}
-        onOpenWalkthrough={handleOpenWalkthrough}
-        slopScore={effectiveSlopScore}
-        onOpenTeamMemory={handleOpenTeamMemory}
         onOpenAutopilot={handleOpenAutopilot}
         autopilotEnabled={autopilotEnabled}
         autopilotUnread={autopilotUnread}
@@ -6968,16 +6756,6 @@ export const App: React.FC = () => {
         onOpenUpdateModal={handleOpenUpdateModal}
         appVersion={appVersion}
         onCopyDiagnostics={() => void handleCopyDiagnostics()}
-        onOpenCompanionPairing={() => setCompanionPairingOpen(true)}
-        companionRunning={Boolean(companionStatus?.running)}
-        companionDeviceCount={companionStatus?.devices.length ?? 0}
-        companionDeviceSummary={
-          companionStatus && companionStatus.devices.length > 0
-            ? `Mobile Companion (${companionStatus.devices.length}): ${companionStatus.devices
-                .map((d) => `${d.deviceName}${d.remoteIp ? ` (${d.remoteIp})` : ''}`)
-                .join(', ')}`
-            : undefined
-        }
         onOpenIsolatedWorkspace={() => {
           if (activeRun?.isolatedWorkspace?.id) {
             void handleOpenActiveRunIsolatedWorkspace();
@@ -7080,16 +6858,8 @@ export const App: React.FC = () => {
           onDeleteRun={(id) => void handleDeleteRun(id)}
           onNotify={notify}
           starting={startingRun}
-          showOnboardingBanner={!onboardingDismissed}
-          onStartTour={() => handleStartTour(0)}
-          onOpenGuideHub={() => handleOpenGuideHub('quickstart')}
-          onDismissOnboarding={handleDismissOnboarding}
           aiBudgetStatus={aiBudgetStatus}
           onOpenAiBudget={handleOpenAiBudget}
-          autopilotEnabled={autopilotEnabled}
-          autopilotUnread={autopilotUnread}
-          onOpenAutopilot={handleOpenAutopilot}
-          onOpenTeamMemory={handleOpenTeamMemory}
         />
         </motion.div>
       ) : (
@@ -7142,8 +6912,6 @@ export const App: React.FC = () => {
             brokenSelectorCount={brokenSelectorCount}
             usdToVndRate={aiBudgetStatus?.settings.usdToVndRate}
             onOpenAiBudget={handleOpenAiBudget}
-            onOpenWalkthrough={handleOpenWalkthrough}
-            onOpenCrossExam={handleOpenCrossExam}
             onOpenPrHealer={handleOpenPrHealer}
           />
 
@@ -7177,6 +6945,8 @@ export const App: React.FC = () => {
                   onChangeSelectedStatuses={handleChangeSelectedStatuses}
                   selectedSeverities={selectedSeverities}
                   onChangeSelectedSeverities={handleChangeSelectedSeverities}
+                  onlyPendingFindings={onlyPendingFindings}
+                  onToggleOnlyPendingFindings={handleToggleOnlyPendingFindings}
                   hideReviewed={hideReviewed}
                   onToggleHideReviewed={handleToggleHideReviewed}
                   changedFilesCount={changedFilesSincePrevSet.size}
@@ -7212,6 +6982,9 @@ export const App: React.FC = () => {
               githubComments={activeRun.githubComments}
               activeTab={selectedCategories}
               selectedSeverities={selectedSeverities}
+              onlyPendingFindings={onlyPendingFindings}
+              onToggleOnlyPendingFindings={handleToggleOnlyPendingFindings}
+              totalPendingInScope={totalPendingInScope}
               focusedFindingId={focusedFindingId}
               onFocusFinding={setFocusedFindingId}
               onJumpToFinding={handleJumpToFindingFromCard}
@@ -7251,6 +7024,7 @@ export const App: React.FC = () => {
               onCreateManualFinding={handleCreateManualFinding}
               onDeleteManualFinding={handleDeleteManualFinding}
               onBatchUpdateRule={handleBatchUpdateRule}
+              onDisableRuleForProject={handleDisableRuleForProject}
               onAcceptFilePending={handleAcceptFilePending}
               onDismissFilePending={handleDismissFilePending}
               onCreateRuleFromFinding={handleCreateRuleFromFinding}
@@ -7264,7 +7038,6 @@ export const App: React.FC = () => {
               onOpenInEditor={handleOpenInEditor}
               editorLabel={editorLabel}
               onOpenAiBudget={handleOpenAiBudget}
-              onOpenCrossExam={handleOpenCrossExam}
               onOpenPrHealer={handleOpenPrHealer}
               completionNotice={completionNotice}
             />
@@ -7302,7 +7075,6 @@ export const App: React.FC = () => {
                   onUndoLocalPatch={handleUndoLocalPatch}
                   onOpenInEditor={handleOpenInEditor}
                   editorLabel={editorLabel}
-                  onOpenCrossExam={handleOpenCrossExam}
                   onOpenPrHealer={handleOpenPrHealer}
                 />
               </>
@@ -7340,6 +7112,8 @@ export const App: React.FC = () => {
                   onChangeSelectedStatuses={handleChangeSelectedStatuses}
                   selectedSeverities={selectedSeverities}
                   onChangeSelectedSeverities={handleChangeSelectedSeverities}
+                  onlyPendingFindings={onlyPendingFindings}
+                  onToggleOnlyPendingFindings={handleToggleOnlyPendingFindings}
                   hideReviewed={hideReviewed}
                   onToggleHideReviewed={handleToggleHideReviewed}
                   changedFilesCount={changedFilesSincePrevSet.size}
@@ -7378,7 +7152,6 @@ export const App: React.FC = () => {
                   onUndoLocalPatch={handleUndoLocalPatch}
                   onOpenInEditor={handleOpenInEditor}
                   editorLabel={editorLabel}
-                  onOpenCrossExam={handleOpenCrossExam}
                   onOpenPrHealer={handleOpenPrHealer}
                 />
               </div>
@@ -7536,20 +7309,13 @@ export const App: React.FC = () => {
             onOpenBriefing={handleOpenBriefingOverview}
             onOpenArchitectureGraph={handleOpenArchitectureGraph}
             onOpenVerificationStudio={handleOpenVerificationStudio}
-            onOpenCrossExam={handleOpenCrossExam}
             onOpenPrHealer={handleOpenPrHealer}
             onOpenAutopilot={handleOpenAutopilot}
-            onOpenTeamMemory={handleOpenTeamMemory}
-            onOpenWalkthrough={handleOpenWalkthrough}
             onToggleLiveWatch={isLiveWatchSupported ? handleToggleLiveWatch : undefined}
             liveWatchActive={liveWatchActive}
             onOpenCurrentInEditor={handleOpenCurrentInEditor}
             editorLabel={editorLabel}
-            onOpenShortcutsHelp={() => handleOpenGuideHub('quickstart')}
-            onOpenUiDictionary={() => handleOpenGuideHub('dictionary')}
-            uiXRayActive={uiXRayActive}
-            onToggleUiXRay={handleToggleUiXRay}
-            onStartTour={() => handleStartTour(0)}
+            onOpenShortcutsHelp={handleOpenShortcutsHelp}
             onOpenRuleStudio={() => {
               setRuleStudioDraft({});
               setRuleStudioOpen(true);
@@ -7570,50 +7336,7 @@ export const App: React.FC = () => {
         {shortcutsHelpOpen && (
           <ShortcutsHelpModal
             open={shortcutsHelpOpen}
-            initialTab={guideHubTab}
-            initialDictionaryQuery={guideHubQuery}
-            hasActiveRun={Boolean(activeRun)}
-            detailedHintsEnabled={detailedHintsEnabled}
-            onToggleDetailedHints={handleToggleDetailedHints}
-            onStartXRay={() => setUiXRayActive(true)}
             onClose={() => setShortcutsHelpOpen(false)}
-            onStartTour={() => handleStartTour(0)}
-            onStartDemo={(openAfterDemo) => {
-              pendingGuideModalRef.current = openAfterDemo ?? null;
-              void handleStartDemo('ast-only');
-            }}
-            onGoHome={handleGoHome}
-            onOpenCommandPalette={() => {
-          if (!showScanOverlay) setCommandState({ open: true, mode: 'all' });
-        }}
-            onOpenArchitectureGraph={handleOpenArchitectureGraph}
-            onOpenVerificationStudio={handleOpenVerificationStudio}
-            onOpenRuleStudio={() => {
-              setRuleStudioDraft({});
-              setRuleStudioOpen(true);
-            }}
-            onOpenAiBudget={handleOpenAiBudget}
-            onOpenExportModal={() => setExportModal({ open: true, tab: 'github' })}
-          />
-        )}
-
-        {tourOpen && !showScanOverlay && (
-          <InteractiveTourOverlay
-            open={tourOpen}
-            stepIndex={tourStepIndex}
-            onChangeStep={setTourStepIndex}
-            onClose={handleCloseTour}
-            hasActiveRun={Boolean(activeRun)}
-            startingDemo={startingRun}
-            onStartDemoForTour={handleStartDemoForTour}
-            onEnsureCockpitPanesVisible={handleEnsureCockpitPanesVisible}
-            onOpenGuideHub={handleOpenGuideHub}
-            onOpenArchitectureGraph={handleOpenArchitectureGraph}
-            onOpenVerificationStudio={handleOpenVerificationStudio}
-            onOpenRuleStudio={() => {
-              setRuleStudioDraft({});
-              setRuleStudioOpen(true);
-            }}
           />
         )}
 
@@ -7645,20 +7368,6 @@ export const App: React.FC = () => {
             }}
             onSelfHealingChanged={(remaining) => setBrokenSelectorCount(remaining)}
             onNotify={handleVerificationNotify}
-          />
-        )}
-
-        {crossExamOpen && activeRun && (
-          <CrossExamModal
-            isOpen={crossExamOpen}
-            run={activeRun}
-            report={effectiveCrossExamReport}
-            running={crossExamRunning}
-            error={crossExamError}
-            onClose={() => setCrossExamOpen(false)}
-            onRunCrossExam={handleRunCrossExam}
-            onApplyDecision={handleCrossExamApplyDecision}
-            onJumpToFinding={handleCrossExamJumpToFinding}
           />
         )}
 
@@ -7694,50 +7403,6 @@ export const App: React.FC = () => {
             onPollNow={handlePollAutopilotNow}
             onMarkAllRead={handleMarkAllAutopilotRead}
             onOpenRun={handleOpenRunFromAutopilot}
-          />
-        )}
-
-        {teamMemoryOpen && (
-          <TeamMemoryModal
-            isOpen={teamMemoryOpen}
-            repoPath={effectiveTeamMemoryRepoPath}
-            profile={teamMemoryProfile}
-            learning={teamMemoryLearning}
-            saving={teamMemorySaving}
-            error={teamMemoryError}
-            onClose={() => setTeamMemoryOpen(false)}
-            onLearnMemory={handleLearnTeamMemory}
-            onSaveSelected={handleSaveTeamMemory}
-          />
-        )}
-
-        {walkthroughOpen && activeRun && (
-          <PrWalkthroughModal
-            isOpen={walkthroughOpen}
-            run={activeRun}
-            bundle={walkthroughBundle}
-            slopRadar={walkthroughSlopRadar ?? activeRun.slopRadar ?? null}
-            loading={walkthroughLoading}
-            error={walkthroughError}
-            onClose={() => setWalkthroughOpen(false)}
-            onRefresh={handleRefreshWalkthrough}
-            onJumpToUnit={(unitId) => handleNavigateToUnit(unitId)}
-            onJumpToFile={(filePath, line) => handleJumpToFile(filePath, undefined, line)}
-            onPeekExternalFile={handlePeekFile}
-          />
-        )}
-
-        {companionPairingOpen && (
-          <CompanionPairingModal
-            isOpen={companionPairingOpen}
-            onClose={() => {
-              setCompanionPairingOpen(false);
-              setRecentlyPairedDevice(null);
-            }}
-            liveStatus={companionStatus}
-            recentlyPairedDevice={recentlyPairedDevice}
-            onStatusChange={setCompanionStatus}
-            onNotify={notify}
           />
         )}
 
@@ -7995,14 +7660,6 @@ export const App: React.FC = () => {
           />
         );
       })()}
-
-      {/* Interactive UI X-Ray Mode + Global Rich Hover Hints */}
-      <UiGuideOverlay
-        xrayActive={uiXRayActive}
-        detailedHintsEnabled={detailedHintsEnabled}
-        onExitXRay={() => setUiXRayActive(false)}
-        onOpenDictionary={(q) => handleOpenGuideHub('dictionary', q ?? '')}
-      />
 
       {/* Bottom-Right macOS HUD Toasts (with Undo Action Support) */}
       <ToastHost toasts={toasts} onDismiss={dismissToast} />

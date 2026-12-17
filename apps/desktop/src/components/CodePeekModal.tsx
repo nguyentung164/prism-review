@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Copy,
   ExternalLink,
@@ -10,7 +12,7 @@ import {
 import type { FileSliceResponse } from '@prism/shared';
 import { apiClient, openExternalUrl } from '../api/client';
 import { fileBasename } from '../utils/format';
-import { detectLanguage, tokenizeLine } from '../utils/syntax';
+import { detectLanguage, tokenizeLines } from '../utils/syntax';
 
 interface CodePeekModalProps {
   open: boolean;
@@ -44,8 +46,10 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
   }) => {
     const [slice, setSlice] = useState<FileSliceResponse | null>(null);
     const [loading, setLoading] = useState(false);
+    const [expanding, setExpanding] = useState<'up' | 'down' | null>(null);
     const [error, setError] = useState<string | null>(null);
     const highlightRowRef = useRef<HTMLDivElement | null>(null);
+    const didInitialScrollRef = useRef(false);
 
     useEffect(() => {
       if (!open || !filePath) return;
@@ -56,12 +60,13 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
         return;
       }
       let cancelled = false;
+      didInitialScrollRef.current = false;
       setLoading(true);
       setError(null);
       setSlice(null);
 
       void apiClient
-        .getFileSlice(repoPath, filePath, Math.max(1, line), 15, { runId, headRef })
+        .getFileSlice(repoPath, filePath, Math.max(1, line), 20, { runId, headRef })
         .then((res) => {
           if (!cancelled) setSlice(res);
         })
@@ -81,8 +86,52 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
       };
     }, [open, repoPath, runId, headRef, filePath, line]);
 
+    const handleExpandDirection = async (direction: 'up' | 'down') => {
+      if (!slice || !filePath || expanding) return;
+      const step = 25;
+      const targetCenter =
+        direction === 'up'
+          ? Math.max(1, slice.startLine - Math.ceil(step / 2))
+          : Math.min(slice.totalLines, slice.endLine + Math.ceil(step / 2));
+      setExpanding(direction);
+      try {
+        const more = await apiClient.getFileSlice(repoPath, filePath, targetCenter, step, {
+          runId,
+          headRef
+        });
+        setSlice((prev) => {
+          if (!prev) return more;
+          const byLine = new Map<number, FileSliceResponse['lines'][number]>();
+          for (const l of prev.lines) byLine.set(l.lineNumber, l);
+          for (const l of more.lines) {
+            if (!byLine.has(l.lineNumber)) {
+              byLine.set(l.lineNumber, {
+                ...l,
+                isHighlight: l.lineNumber === prev.highlightLine
+              });
+            }
+          }
+          const mergedLines = Array.from(byLine.values()).sort(
+            (a, b) => a.lineNumber - b.lineNumber
+          );
+          return {
+            ...prev,
+            startLine: mergedLines[0]?.lineNumber ?? prev.startLine,
+            endLine: mergedLines[mergedLines.length - 1]?.lineNumber ?? prev.endLine,
+            totalLines: Math.max(prev.totalLines, more.totalLines),
+            lines: mergedLines
+          };
+        });
+      } catch {
+        // ignore transient expansion error
+      } finally {
+        setExpanding(null);
+      }
+    };
+
     useEffect(() => {
-      if (!open || !slice) return;
+      if (!open || !slice || didInitialScrollRef.current) return;
+      didInitialScrollRef.current = true;
       const raf = window.requestAnimationFrame(() => {
         highlightRowRef.current?.scrollIntoView({ block: 'center', behavior: 'instant' });
       });
@@ -92,9 +141,13 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
     const tokenizedLines = useMemo(() => {
       if (!slice) return [];
       const lang = detectLanguage(slice.filePath);
-      return slice.lines.map((l) => ({
+      const tokenRows = tokenizeLines(
+        slice.lines.map((l) => l.content),
+        lang
+      );
+      return slice.lines.map((l, idx) => ({
         ...l,
-        tokens: tokenizeLine(l.content, lang)
+        tokens: tokenRows[idx] ?? []
       }));
     }, [slice]);
 
@@ -229,6 +282,19 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
               </div>
             ) : slice ? (
               <div className="min-w-max py-2 font-mono text-[12px] leading-[1.65]">
+                {slice.startLine > 1 && (
+                  <button
+                    type="button"
+                    disabled={expanding !== null}
+                    onClick={() => void handleExpandDirection('up')}
+                    className="mb-1 flex w-full items-center justify-center gap-1.5 bg-[var(--bg-elevated)]/60 py-1 font-sans text-[11px] font-medium text-sky-600 transition-colors hover:bg-sky-500/12 disabled:opacity-50 dark:text-sky-300"
+                  >
+                    <ChevronUp className="h-3.5 w-3.5" />
+                    {expanding === 'up'
+                      ? 'Đang mở thêm dòng trên...'
+                      : `Mở thêm 25 dòng phía trên (còn ${slice.startLine - 1} dòng)`}
+                  </button>
+                )}
                 {tokenizedLines.map((row) => (
                   <div
                     key={row.lineNumber}
@@ -261,6 +327,19 @@ export const CodePeekModal: React.FC<CodePeekModalProps> = React.memo(
                     </code>
                   </div>
                 ))}
+                {slice.endLine < slice.totalLines && (
+                  <button
+                    type="button"
+                    disabled={expanding !== null}
+                    onClick={() => void handleExpandDirection('down')}
+                    className="mt-1 flex w-full items-center justify-center gap-1.5 bg-[var(--bg-elevated)]/60 py-1 font-sans text-[11px] font-medium text-sky-600 transition-colors hover:bg-sky-500/12 disabled:opacity-50 dark:text-sky-300"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                    {expanding === 'down'
+                      ? 'Đang mở thêm dòng dưới...'
+                      : `Mở thêm 25 dòng phía dưới (còn ${slice.totalLines - slice.endLine} dòng)`}
+                  </button>
+                )}
               </div>
             ) : null}
           </div>

@@ -965,28 +965,16 @@ export class OrderListComponent {
     }
   }, 30_000);
 
-  it('serves Triple Power Suites (Archify Pro, Local TestSprite + MCP Server, Autify Self-Healing & Pixelmatch Visual Diff) E2E', async () => {
+  it('serves Core Power Suites (Archify Graph, Live Playwright Verification, MCP Server & Self-Healing) E2E', async () => {
     const handle = await startServer(0, db);
     try {
-      // 1. Archify Pro — Multi-Diagram Bundle & Standalone Interactive HTML Export
+      // 1. Archify Architecture Graph Bundle
       const archifyRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/archify`);
       expect(archifyRes.status).toBe(200);
       const archify = (await archifyRes.json()) as ArchifyDiagramBundle;
       expect(archify.runId).toBe(completedRun.id);
       expect(archify.architecture.nodes.length).toBeGreaterThan(0);
-      expect(archify.sequence.participants.length).toBeGreaterThanOrEqual(3);
-      expect(archify.sequence.steps.length).toBeGreaterThanOrEqual(3);
-      expect(archify.beforeAfter.items.length).toBeGreaterThanOrEqual(5);
       expect(archify.validation.score).toBeGreaterThan(0);
-
-      const archifyExportRes = await fetch(
-        `${handle.url}/api/runs/${completedRun.id}/archify/export-html`
-      );
-      expect(archifyExportRes.status).toBe(200);
-      const archifyExport = (await archifyExportRes.json()) as ArchifyExportHtmlResponse;
-      expect(archifyExport.html).toContain('<!DOCTYPE html>');
-      expect(archifyExport.sizeBytes).toBeGreaterThan(10_000);
-      expect(archifyExport.filename.endsWith('.html')).toBe(true);
 
       // 2. Local TestSprite — PR Test Plan + Real Headless Chromium Verification (Sandbox Mode)
       const testPlanRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/test-plan`, {
@@ -1023,7 +1011,7 @@ export class OrderListComponent {
       const mcpConfigRes = await fetch(`${handle.url}/api/mcp/config`);
       expect(mcpConfigRes.status).toBe(200);
       const mcpConfig = (await mcpConfigRes.json()) as McpConfigResponse;
-      expect(mcpConfig.tools).toHaveLength(9);
+      expect(mcpConfig.tools).toHaveLength(8);
       expect(mcpConfig.claudeCodeJson.trim().length).toBeGreaterThan(0);
       expect(mcpConfig.cursorJson.trim().length).toBeGreaterThan(0);
       expect(mcpConfig.codexToml.trim().length).toBeGreaterThan(0);
@@ -1055,7 +1043,7 @@ export class OrderListComponent {
       };
       expect(toolsListResp.jsonrpc).toBe('2.0');
       expect(toolsListResp.id).toBe(2);
-      expect(toolsListResp.result?.tools).toHaveLength(9);
+      expect(toolsListResp.result?.tools).toHaveLength(8);
 
       // 4. Autify Self-Healing — Detect Broken Selectors in e2e/checkout.e2e.spec.ts + Atomic Patch & Safe Undo
       const selfHealRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/self-healing`);
@@ -1123,22 +1111,6 @@ export class OrderListComponent {
           fs.writeFileSync(specAbsPath, originalSpecContent, 'utf8');
         }
       }
-
-      // 5. Autify Visual Regression — Real Headless Chromium + Pixelmatch
-      const visualDiffRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/visual-diff`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ theme: 'dark' })
-      });
-      expect(visualDiffRes.status).toBe(200);
-      const visualDiff = (await visualDiffRes.json()) as VisualRegressionReport;
-      expect(visualDiff.entries.length).toBeGreaterThanOrEqual(1);
-      const firstEntry = visualDiff.entries[0]!;
-      expect(firstEntry.beforeDataUrl.startsWith('data:image/png;base64,')).toBe(true);
-      expect(firstEntry.afterDataUrl.startsWith('data:image/png;base64,')).toBe(true);
-      expect(firstEntry.diffDataUrl.startsWith('data:image/png;base64,')).toBe(true);
-      expect(typeof firstEntry.diffPercent).toBe('number');
-      expect(firstEntry.diffPercent).toBeGreaterThanOrEqual(0);
     } finally {
       await handle.close();
     }

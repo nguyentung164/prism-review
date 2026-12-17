@@ -110,16 +110,8 @@ interface WelcomeSetupProps {
   onDeleteRun: (runId: string) => void;
   onNotify: (kind: 'success' | 'error' | 'info', title: string, description?: string) => void;
   starting: boolean;
-  showOnboardingBanner?: boolean;
-  onStartTour?: () => void;
-  onOpenGuideHub?: () => void;
-  onDismissOnboarding?: () => void;
   aiBudgetStatus?: AiBudgetStatusResponse | null;
   onOpenAiBudget?: () => void;
-  autopilotEnabled?: boolean;
-  autopilotUnread?: number;
-  onOpenAutopilot?: () => void;
-  onOpenTeamMemory?: () => void;
 }
 
 const CLI_SETUP_COMMANDS: Record<
@@ -207,10 +199,6 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
   onDeleteRun,
   onNotify,
   starting,
-  showOnboardingBanner = false,
-  onStartTour,
-  onOpenGuideHub,
-  onDismissOnboarding,
   aiBudgetStatus,
   onOpenAiBudget
 }) => {
@@ -1472,55 +1460,6 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
             })()}
           </div>
         </header>
-
-        {/* Subtle First-Run Onboarding Strip (dismissible, ~42px tall, zero modal takeover) */}
-        {showOnboardingBanner && onStartTour && (
-          <div className="flex shrink-0 items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-surface)] px-3.5 py-2 shadow-[var(--shadow-card)] sm:px-4 sm:py-2.5">
-            <div className="flex min-w-0 flex-1 items-center gap-2.5">
-              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/20 via-indigo-500/18 to-cyan-500/20 text-violet-700 dark:text-violet-300">
-                <Sparkles className="h-3.5 w-3.5" />
-              </div>
-              <div className="min-w-0 truncate text-xs">
-                <span className="font-semibold text-[var(--text-primary)]">
-                  Mới dùng PrismReview?
-                </span>{' '}
-                <span className="text-[var(--text-secondary)]">
-                  Khám phá trọn vẹn quy trình review PR 129 file, Archify &amp; TestSprite trong 60 giây.
-                </span>
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={onStartTour}
-                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-violet-500/16 px-3 text-[11.5px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 dark:text-violet-200"
-              >
-                <Play className="h-3 w-3 fill-current" />
-                <span className="whitespace-nowrap">Bắt đầu Tour 6 bước</span>
-              </button>
-              {onOpenGuideHub && (
-                <button
-                  type="button"
-                  onClick={onOpenGuideHub}
-                  className="hidden h-7 items-center gap-1 rounded-full bg-[var(--bg-surface-2)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:inline-flex"
-                >
-                  <span className="whitespace-nowrap">Xem Cẩm nang</span>
-                </button>
-              )}
-              {onDismissOnboarding && (
-                <button
-                  type="button"
-                  onClick={onDismissOnboarding}
-                  aria-label="Ẩn gợi ý hướng dẫn"
-                  title="Ẩn gợi ý này (luôn mở lại được từ nút ?)"
-                  className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-          </div>
-        )}
 
         {/* Primary 2-Column Fluid Workspace (fills full viewport height at >=lg, stacks cleanly without overlap below lg) */}
         <div className="flex flex-col lg:min-h-0 lg:flex-1">
@@ -2831,7 +2770,11 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                   onClick={() => {
                     setBrowseHint(null);
                     setPathInput(readyPathToLoad);
-                    onLoadRepo(readyPathToLoad);
+                    if (looksLikeRemoteRepoUrl(readyPathToLoad)) {
+                      void handleInspectRemoteUrl(readyPathToLoad);
+                    } else {
+                      onLoadRepo(readyPathToLoad);
+                    }
                   }}
                   className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-violet-500/16 px-4 py-2 text-xs font-semibold text-violet-700 transition-colors hover:bg-violet-500/24 disabled:cursor-not-allowed disabled:opacity-45 dark:text-violet-300"
                 >

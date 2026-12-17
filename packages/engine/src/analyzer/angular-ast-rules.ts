@@ -877,16 +877,135 @@ function collectOrderedPipeOperators(
   return ordered;
 }
 
-function hasSafeUnsubscribePipe(
-  subscribeCall: ts.CallExpression,
+function hasTrailingHigherOrderOrRepeatingOp(receiver: ts.Expression): {
+  hasHigherOrder: boolean;
+  baseExpr: ts.Expression;
+} {
+  let cur: ts.Expression = unwrapTsExpression(receiver);
+  let hasHigherOrder = false;
+  while (
+    ts.isCallExpression(cur) &&
+    ts.isPropertyAccessExpression(cur.expression) &&
+    cur.expression.name.text === 'pipe'
+  ) {
+    for (const arg of cur.arguments) {
+      const u = unwrapTsExpression(arg);
+      if (ts.isCallExpression(u)) {
+        const opName = getDirectCalleeName(u.expression);
+        if (opName && HIGHER_ORDER_OR_REPEATING_OPERATORS.has(opName)) {
+          hasHigherOrder = true;
+        }
+      }
+    }
+    cur = unwrapTsExpression(cur.expression.expression);
+  }
+  return { hasHigherOrder, baseExpr: cur };
+}
+
+function resolveThisMethodReturns(
+  methodName: string,
+  cls: ts.ClassDeclaration,
+  sf: ts.SourceFile,
+  currentNormPath: string,
+  resolveBaseClass?: BaseClassResolver,
+  depth = 0,
+): {
+  returns: ts.Expression[];
+  ownerCls: ts.ClassDeclaration;
+  ownerSf: ts.SourceFile;
+  ownerPath: string;
+  methodScope: ts.Node;
+} | null {
+  for (const member of cls.members) {
+    let body: ts.Node | undefined;
+    if (
+      ts.isMethodDeclaration(member) &&
+      (ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)) &&
+      member.name.text === methodName &&
+      member.body
+    ) {
+      body = member.body;
+    } else if (
+      ts.isPropertyDeclaration(member) &&
+      (ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)) &&
+      member.name.text === methodName &&
+      member.initializer
+    ) {
+      const init = unwrapTsExpression(member.initializer);
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+        body = init.body;
+      }
+    }
+
+    if (body) {
+      if (!ts.isBlock(body)) {
+        return {
+          returns: [body as ts.Expression],
+          ownerCls: cls,
+          ownerSf: sf,
+          ownerPath: currentNormPath,
+          methodScope: member,
+        };
+      }
+      const returns: ts.Expression[] = [];
+      let hasEmptyReturn = false;
+      const collectReturns = (n: ts.Node): void => {
+        if (ts.isFunctionLike(n)) return;
+        if (ts.isReturnStatement(n)) {
+          if (n.expression) {
+            returns.push(n.expression);
+          } else {
+            hasEmptyReturn = true;
+          }
+          return;
+        }
+        ts.forEachChild(n, collectReturns);
+      };
+      for (const stmt of body.statements) {
+        collectReturns(stmt);
+      }
+      if (returns.length === 0 || hasEmptyReturn) return null;
+      return {
+        returns,
+        ownerCls: cls,
+        ownerSf: sf,
+        ownerPath: currentNormPath,
+        methodScope: member,
+      };
+    }
+  }
+
+  if (depth < 3 && resolveBaseClass && classHasExtendsClause(cls)) {
+    const base = resolveBaseClass(cls, sf, currentNormPath);
+    if (base) {
+      return resolveThisMethodReturns(
+        methodName,
+        base.cls,
+        base.sf,
+        base.filePath,
+        resolveBaseClass,
+        depth + 1,
+      );
+    }
+  }
+  return null;
+}
+
+function hasSafeUnsubscribePipeForExpr(
+  receiver: ts.Expression,
+  scopeNode: ts.Node | undefined,
+  contextNode: ts.Node,
   sf: ts.SourceFile,
   enclosingCls: ts.ClassDeclaration | undefined,
   currentNormPath: string,
   resolveBaseClass?: BaseClassResolver,
+  extraCleanupCtx?: {
+    cls: ts.ClassDeclaration;
+    sf: ts.SourceFile;
+    filePath: string;
+  },
+  subclassesByBaseName?: Map<string, ResolvedBaseClass[]>,
 ): boolean {
-  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return false;
-  const receiver = subscribeCall.expression.expression;
-  const scopeNode = findEnclosingFunctionLike(subscribeCall);
   const orderedOps = collectOrderedPipeOperators(receiver, scopeNode, enclosingCls);
   if (orderedOps.length === 0) return false;
 
@@ -934,16 +1053,30 @@ function hasSafeUnsubscribePipe(
                 currentNormPath,
                 resolveBaseClass,
                 /* requireSubjectNext */ true,
+                0,
+                subclassesByBaseName,
               ) ||
+              (extraCleanupCtx !== undefined &&
+                extraCleanupCtx.cls !== enclosingCls &&
+                classHasUnsubscribeForTargetInNgOnDestroy(
+                  extraCleanupCtx.cls,
+                  target,
+                  extraCleanupCtx.sf,
+                  extraCleanupCtx.filePath,
+                  resolveBaseClass,
+                  /* requireSubjectNext */ true,
+                  0,
+                  subclassesByBaseName,
+                )) ||
               isCleanedUpByDestroyRefOnDestroy(
-                subscribeCall,
+                contextNode,
                 target,
                 enclosingCls,
                 sf,
                 /* requireSubjectNext */ true,
               ) ||
               isCleanedUpByEffectOnCleanup(
-                subscribeCall,
+                contextNode,
                 target,
                 /* requireSubjectNext */ true,
               );
@@ -952,14 +1085,27 @@ function hasSafeUnsubscribePipe(
             const base = resolveBaseClass?.(enclosingCls, sf, currentNormPath);
             if (base) {
               const target: SubscriptionTarget = { kind: 'member', name: subjectProp };
-              isSafeOp = classHasUnsubscribeForTargetInNgOnDestroy(
-                base.cls,
-                target,
-                base.sf,
-                base.filePath,
-                resolveBaseClass,
-                /* requireSubjectNext */ true,
-              );
+              isSafeOp =
+                classHasUnsubscribeForTargetInNgOnDestroy(
+                  base.cls,
+                  target,
+                  base.sf,
+                  base.filePath,
+                  resolveBaseClass,
+                  /* requireSubjectNext */ true,
+                  0,
+                  subclassesByBaseName,
+                ) ||
+                classHasUnsubscribeForTargetInNgOnDestroy(
+                  enclosingCls,
+                  target,
+                  sf,
+                  currentNormPath,
+                  resolveBaseClass,
+                  /* requireSubjectNext */ true,
+                  0,
+                  subclassesByBaseName,
+                );
             } else {
               isSafeOp = true;
             }
@@ -968,7 +1114,7 @@ function hasSafeUnsubscribePipe(
           }
         } else if (ts.isIdentifier(subjectExpr)) {
           // Local `const dead$ = new Subject<void>()` must actually emit `.next()` somewhere in scope!
-          const localScope = findScopeDeclaringLocal(subscribeCall, subjectExpr.text) ?? scopeNode;
+          const localScope = findScopeDeclaringLocal(contextNode, subjectExpr.text) ?? scopeNode;
           if (isLocalSubjectConstructedInScope(subjectExpr.text, localScope)) {
             isSafeOp = Boolean(
               localScope &&
@@ -1021,6 +1167,138 @@ function hasSafeUnsubscribePipe(
   return false;
 }
 
+function hasUnsafeTrailingOpAfterSafePipe(
+  subscribeCall: ts.CallExpression,
+  enclosingCls: ts.ClassDeclaration | undefined,
+): boolean {
+  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return false;
+  const receiver = subscribeCall.expression.expression;
+  const scopeNode = findEnclosingFunctionLike(subscribeCall);
+  const orderedOps = collectOrderedPipeOperators(receiver, scopeNode, enclosingCls);
+  for (let i = 0; i < orderedOps.length; i++) {
+    const opName = getDirectCalleeName(orderedOps[i].expression);
+    if (
+      opName &&
+      (SAFE_UNSUBSCRIBE_PIPE_OPERATORS.has(opName) || opName === 'take')
+    ) {
+      for (let j = i + 1; j < orderedOps.length; j++) {
+        const laterName = getDirectCalleeName(orderedOps[j].expression);
+        if (laterName && HIGHER_ORDER_OR_REPEATING_OPERATORS.has(laterName)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function hasSafeUnsubscribePipe(
+  subscribeCall: ts.CallExpression,
+  sf: ts.SourceFile,
+  enclosingCls: ts.ClassDeclaration | undefined,
+  currentNormPath: string,
+  resolveBaseClass?: BaseClassResolver,
+  subclassesByBaseName?: Map<string, ResolvedBaseClass[]>,
+): boolean {
+  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return false;
+  const receiver = subscribeCall.expression.expression;
+  const scopeNode = findEnclosingFunctionLike(subscribeCall);
+  return hasSafeUnsubscribePipeForExpr(
+    receiver,
+    scopeNode,
+    subscribeCall,
+    sf,
+    enclosingCls,
+    currentNormPath,
+    resolveBaseClass,
+    undefined,
+    subclassesByBaseName,
+  );
+}
+
+function isHelperMethodCallSafeOrFinite(
+  receiver: ts.Expression,
+  scopeNode: ts.Node | undefined,
+  sf: ts.SourceFile,
+  enclosingCls: ts.ClassDeclaration | undefined,
+  currentNormPath: string,
+  resolveBaseClass?: BaseClassResolver,
+  subclassesByBaseName?: Map<string, ResolvedBaseClass[]>,
+  depth = 0,
+): boolean {
+  if (!enclosingCls || depth >= 2) return false;
+  const { hasHigherOrder, baseExpr } = hasTrailingHigherOrderOrRepeatingOp(receiver);
+  if (hasHigherOrder) return false;
+
+  let callExpr: ts.Expression = baseExpr;
+  if (!ts.isCallExpression(callExpr)) {
+    const resolvedVar = resolveLocalObservableInitializer(callExpr, scopeNode, enclosingCls, callExpr.pos);
+    if (!resolvedVar) return false;
+    const innerPipe = hasTrailingHigherOrderOrRepeatingOp(resolvedVar.expr);
+    if (innerPipe.hasHigherOrder) return false;
+    callExpr = innerPipe.baseExpr;
+  }
+
+  if (
+    !ts.isCallExpression(callExpr) ||
+    !ts.isPropertyAccessExpression(callExpr.expression) ||
+    callExpr.expression.expression.kind !== ts.SyntaxKind.ThisKeyword
+  ) {
+    return false;
+  }
+
+  const methodName = callExpr.expression.name.text;
+  const resolved = resolveThisMethodReturns(
+    methodName,
+    enclosingCls,
+    sf,
+    currentNormPath,
+    resolveBaseClass,
+  );
+  if (!resolved || resolved.returns.length === 0) return false;
+
+  const extraCleanupCtx = { cls: enclosingCls, sf, filePath: currentNormPath };
+  return resolved.returns.every((retExpr) => {
+    const unwrapped = unwrapTsExpression(retExpr);
+    if (
+      isKnownFiniteObservableExpr(
+        unwrapped,
+        resolved.ownerSf,
+        resolved.methodScope,
+        resolved.ownerCls,
+        depth + 1,
+      )
+    ) {
+      return true;
+    }
+    if (
+      hasSafeUnsubscribePipeForExpr(
+        unwrapped,
+        resolved.methodScope,
+        unwrapped,
+        resolved.ownerSf,
+        resolved.ownerCls,
+        resolved.ownerPath,
+        resolveBaseClass,
+        extraCleanupCtx,
+        subclassesByBaseName,
+      )
+    ) {
+      return true;
+    }
+    return isHelperMethodCallSafeOrFinite(
+      unwrapped,
+      resolved.methodScope,
+      resolved.ownerSf,
+      resolved.ownerCls,
+      resolved.ownerPath,
+      resolveBaseClass,
+      subclassesByBaseName,
+      depth + 1,
+    );
+  });
+}
+
 function isKnownFiniteObservableExpr(
   expr: ts.Expression,
   sf: ts.SourceFile,
@@ -1058,15 +1336,27 @@ function isKnownFiniteObservableExpr(
 
   const exprText = cur.getText(sf).trim();
 
+  // `EMPTY` completes immediately without emitting
+  if (exprText === 'EMPTY') {
+    return true;
+  }
+
   // Direct HttpClient calls (`this.http.*`, `this._http.*`, `this.httpClient.*`, `this._httpClient.*`, `httpClient.*`)
   if (/^(?:this\.)?(?:_?http|_?httpClient)\.[a-zA-Z_$]\w*\s*(?:<[\s\S]*?>)?\s*\(/.test(exprText)) {
     return true;
   }
 
-  // Known finite creation / Promise / Material Dialog & SnackBar observables
+  // Known finite creation / Promise / Material, PrimeNG, CDK & NgZorro Dialog / Confirm / SnackBar observables
   if (
     /^(?:of|firstValueFrom|lastValueFrom)\s*(?:<[\s\S]*?>)?\s*\(/.test(exprText) ||
-    /\.(?:afterClosed|afterDismissed)\s*\(/.test(exprText)
+    /\.(?:afterClosed|afterDismissed|afterOpened|beforeClosed|onAction)\s*\(/.test(exprText) ||
+    /\.onClose(?:\s*\(\s*\))?$/.test(exprText) ||
+    /(?:^|\.)(?:_?(?:confirm|confirmation|dialog|modal|alert|message)(?:Service|Dialog|Modal)?)\.(?:confirm|confirmDiscard|confirmDelete|openConfirm|askConfirm)\s*(?:<[\s\S]*?>)?\s*\(/i.test(
+      exprText,
+    ) ||
+    /^this\.(?:confirm|confirmDiscard|confirmDelete|openConfirm)\s*(?:<[\s\S]*?>)?\s*\(/i.test(
+      exprText,
+    )
   ) {
     return true;
   }
@@ -1115,9 +1405,213 @@ function isKnownFiniteObservable(
   );
 }
 
+type ObservableStreamKind = 'infinite' | 'likely-oneshot' | 'unknown';
+
+const INFINITE_CREATOR_RE = /^(?:interval|fromEvent|fromEventPattern|webSocket)\s*(?:<[\s\S]*?>)?\s*\(/;
+const INFINITE_PROP_RE =
+  /\.(?:valueChanges|statusChanges|events|params|queryParams|paramMap|queryParamMap|data|fragment|url|changes)$|\.asObservable\s*\(\s*\)$/;
+const INFINITE_METHOD_RE =
+  /^(?:observe|select|watch|listen|stream|subscribeTo|poll|connect|on[A-Z])/;
+const SERVICE_RECEIVER_RE =
+  /(?:^|\.)_?(?:[a-zA-Z0-9_]*(?:Service|Api|Client|Http|Rest|Backend|Gateway|Repository|Repo|Flow|Uploader|Loader|Downloader|Scanner|Printer|Storage|Auth|Session)|api|http|s3|graphql|apollo|guidedFlow)$/i;
+const ONESHOT_METHOD_RE =
+  /^(?:get|post|put|patch|delete|remove|fetch|load|find|search|list|query|read|show|create|add|insert|save|store|update|edit|upsert|submit|send|apply|approve|reject|cancel|close|start|stop|advance|execute|run|trigger|refresh|reload|sync|export|import|upload|download|print|issue|scan|resolve|check|verify|validate|invalidate|calculate|compute|preview|open|confirm)/i;
+
+function classifyObservableStream(
+  subscribeCall: ts.CallExpression,
+  sf: ts.SourceFile,
+  enclosingCls: ts.ClassDeclaration | undefined,
+  dna?: RepoDNA,
+): ObservableStreamKind {
+  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return 'unknown';
+
+  // Misordered safe pipe (e.g. `takeUntilDestroyed` BEFORE `switchMap`) is always high-risk leak
+  if (hasUnsafeTrailingOpAfterSafePipe(subscribeCall, enclosingCls)) {
+    return 'infinite';
+  }
+
+  const scopeNode = findEnclosingFunctionLike(subscribeCall);
+  let cur: ts.Expression = unwrapTsExpression(subscribeCall.expression.expression);
+  let hasRepeatingOp = false;
+
+  while (
+    ts.isCallExpression(cur) &&
+    ts.isPropertyAccessExpression(cur.expression) &&
+    cur.expression.name.text === 'pipe'
+  ) {
+    for (const arg of cur.arguments) {
+      const u = unwrapTsExpression(arg);
+      if (ts.isCallExpression(u)) {
+        const opName = getDirectCalleeName(u.expression);
+        if (opName === 'repeat' || opName === 'repeatWhen' || opName === 'expand') {
+          hasRepeatingOp = true;
+        }
+      }
+    }
+    cur = unwrapTsExpression(cur.expression.expression);
+  }
+  if (hasRepeatingOp) return 'infinite';
+
+  for (let depth = 0; depth < 2; depth++) {
+    const resolved = resolveLocalObservableInitializer(cur, scopeNode, enclosingCls, cur.pos);
+    if (!resolved) break;
+    cur = unwrapTsExpression(resolved.expr);
+    while (
+      ts.isCallExpression(cur) &&
+      ts.isPropertyAccessExpression(cur.expression) &&
+      cur.expression.name.text === 'pipe'
+    ) {
+      cur = unwrapTsExpression(cur.expression.expression);
+    }
+  }
+
+  const exprText = cur.getText(sf).trim();
+
+  // Proven infinite creators & streams
+  if (
+    exprText === 'NEVER' ||
+    INFINITE_CREATOR_RE.test(exprText) ||
+    INFINITE_PROP_RE.test(exprText)
+  ) {
+    return 'infinite';
+  }
+
+  // Periodic timer(delay, period)
+  if (
+    ts.isCallExpression(cur) &&
+    getDirectCalleeName(cur.expression) === 'timer' &&
+    cur.arguments.length >= 2
+  ) {
+    return 'infinite';
+  }
+
+  // Constructed Subject/BehaviorSubject/ReplaySubject or `$`-suffixed stream property/identifier
+  if (
+    ts.isNewExpression(cur) &&
+    /^(?:Subject|BehaviorSubject|ReplaySubject)$/.test(getDirectCalleeName(cur.expression) ?? '')
+  ) {
+    return 'infinite';
+  }
+  if (
+    (ts.isIdentifier(cur) && cur.text.endsWith('$')) ||
+    (ts.isPropertyAccessExpression(cur) && cur.name.text.endsWith('$'))
+  ) {
+    return 'infinite';
+  }
+
+  // Method call on receiver (`this.fooService.getItems()`, `api.get()`, etc.)
+  if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+    const methodName = cur.expression.name.text;
+    const recvText = cur.expression.expression.getText(sf).trim();
+    if (INFINITE_METHOD_RE.test(methodName) || methodName.endsWith('$')) {
+      return 'infinite';
+    }
+    const baseApi = dna?.goldenPatterns.baseApiServiceName;
+    const matchesBaseApi = Boolean(
+      baseApi && new RegExp(`(?:^|\\.)${escapeRegExp(baseApi)}$`, 'i').test(recvText),
+    );
+    if (
+      matchesBaseApi ||
+      SERVICE_RECEIVER_RE.test(recvText) ||
+      ONESHOT_METHOD_RE.test(methodName)
+    ) {
+      return 'likely-oneshot';
+    }
+  }
+
+  return 'unknown';
+}
+
+function shouldPreferTakeUntilDestroySubject(
+  enclosingCls: ts.ClassDeclaration | undefined,
+  sf: ts.SourceFile,
+  dna?: RepoDNA,
+): boolean {
+  if (
+    dna?.goldenPatterns.angularMajorVersion !== undefined &&
+    dna.goldenPatterns.angularMajorVersion < 16
+  ) {
+    return true;
+  }
+
+  if (enclosingCls) {
+    // If class already has DestroyRef / destroyRef, prefer takeUntilDestroyed
+    let hasDestroyRef = false;
+    let hasDestroySubject = false;
+    for (const m of enclosingCls.members) {
+      if (
+        ts.isPropertyDeclaration(m) &&
+        (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name))
+      ) {
+        const name = m.name.text;
+        const typeText = m.type?.getText(sf) ?? '';
+        const initText = m.initializer?.getText(sf) ?? '';
+        if (
+          /destroyRef/i.test(name) ||
+          /\bDestroyRef\b/.test(typeText) ||
+          /\binject\s*\(\s*DestroyRef\s*\)/.test(initText)
+        ) {
+          hasDestroyRef = true;
+        }
+        if (/^(?:_?destroy|destroyed|closed|ngUnsubscribe|unsub)\$$/i.test(name)) {
+          hasDestroySubject = true;
+        }
+      }
+      if (ts.isConstructorDeclaration(m)) {
+        for (const p of m.parameters) {
+          const pName = ts.isIdentifier(p.name) ? p.name.text : '';
+          const pType = p.type?.getText(sf) ?? '';
+          if (/destroyRef/i.test(pName) || /\bDestroyRef\b/.test(pType)) {
+            hasDestroyRef = true;
+          }
+        }
+      }
+    }
+    if (hasDestroyRef) return false;
+    if (hasDestroySubject) return true;
+
+    // Check explicit `@Component({ standalone: false })`
+    const decs = ts.canHaveDecorators(enclosingCls) ? ts.getDecorators(enclosingCls) ?? [] : [];
+    for (const dec of decs) {
+      if (ts.isCallExpression(dec.expression) && dec.expression.arguments[0]) {
+        const arg = dec.expression.arguments[0];
+        if (ts.isObjectLiteralExpression(arg)) {
+          for (const prop of arg.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+              const key = prop.name.getText(sf).replace(/^['"]|['"]$/g, '');
+              if (key === 'standalone' && prop.initializer.kind === ts.SyntaxKind.FalseKeyword) {
+                return true;
+              }
+              if (key === 'standalone' && prop.initializer.kind === ts.SyntaxKind.TrueKeyword) {
+                return false;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const implementsOnDestroy = Boolean(
+      enclosingCls.heritageClauses?.some(
+        (hc) =>
+          hc.token === ts.SyntaxKind.ImplementsKeyword &&
+          hc.types.some((t) => t.expression.getText(sf) === 'OnDestroy'),
+      ),
+    );
+    if (implementsOnDestroy) return true;
+  }
+
+  if (dna?.goldenPatterns.diStyle === 'constructor') {
+    return true;
+  }
+  return false;
+}
+
 interface SubscriptionTarget {
-  kind: 'member' | 'local';
+  kind: 'member' | 'local' | 'owner-member';
   name: string;
+  /** Root receiver text for chained bags (`owner` in `owner.subscriptions.add(...)` or `this.ctx` in `this.ctx.subs.add(...)`) */
+  ownerExpr?: string;
   /** When a local variable `const sub = ...` is added to `this.subs.add(sub)`, preserve both */
   localAlias?: string;
 }
@@ -1174,12 +1668,72 @@ function findScopeDeclaringLocal(node: ts.Node, localName: string): ts.Node | un
   return undefined;
 }
 
+function isIdentifierThisAlias(identName: string, scopeNode: ts.Node | undefined): boolean {
+  if (!scopeNode) return false;
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      n.name.text === identName &&
+      n.initializer &&
+      unwrapTsExpression(n.initializer).kind === ts.SyntaxKind.ThisKeyword
+    ) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(scopeNode);
+  return found;
+}
+
+function isIdentifierFunctionParameter(identName: string, node: ts.Node): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur) {
+    if (ts.isFunctionLike(cur)) {
+      if (cur.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === identName)) {
+        return true;
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function resolveBagContainerTarget(
+  container: ts.Expression,
+  scopeNode: ts.Node | undefined,
+): { kind: 'member' | 'local' | 'owner-member'; name: string; ownerExpr?: string } | null {
+  const u = unwrapTsExpression(container);
+  if (ts.isPropertyAccessExpression(u)) {
+    const base = unwrapTsExpression(u.expression);
+    if (base.kind === ts.SyntaxKind.ThisKeyword) {
+      return { kind: 'member', name: u.name.text };
+    }
+    if (ts.isIdentifier(base)) {
+      if (isIdentifierThisAlias(base.text, scopeNode)) {
+        return { kind: 'member', name: u.name.text };
+      }
+      return { kind: 'owner-member', name: u.name.text, ownerExpr: base.text };
+    }
+    if (ts.isPropertyAccessExpression(base) && base.expression.kind === ts.SyntaxKind.ThisKeyword) {
+      return { kind: 'owner-member', name: u.name.text, ownerExpr: `this.${base.name.text}` };
+    }
+  }
+  if (ts.isIdentifier(u)) {
+    return { kind: 'local', name: u.text };
+  }
+  return null;
+}
+
 function findBagReceivingLocalSub(
   localName: string,
   scopeNode: ts.Node | undefined,
-): { kind: 'member' | 'local'; name: string } | null {
+): { kind: 'member' | 'local' | 'owner-member'; name: string; ownerExpr?: string } | null {
   if (!scopeNode) return null;
-  let bag: { kind: 'member' | 'local'; name: string } | null = null;
+  let bag: { kind: 'member' | 'local' | 'owner-member'; name: string; ownerExpr?: string } | null = null;
   const visit = (n: ts.Node): void => {
     if (bag) return;
     if (
@@ -1188,16 +1742,9 @@ function findBagReceivingLocalSub(
       (n.expression.name.text === 'add' || n.expression.name.text === 'push') &&
       n.arguments.some((a) => ts.isIdentifier(a) && a.text === localName)
     ) {
-      const container = unwrapTsExpression(n.expression.expression);
-      if (
-        ts.isPropertyAccessExpression(container) &&
-        container.expression.kind === ts.SyntaxKind.ThisKeyword
-      ) {
-        bag = { kind: 'member', name: container.name.text };
-        return;
-      }
-      if (ts.isIdentifier(container)) {
-        bag = { kind: 'local', name: container.text };
+      const resolved = resolveBagContainerTarget(n.expression.expression, scopeNode);
+      if (resolved) {
+        bag = resolved;
         return;
       }
     }
@@ -1267,16 +1814,18 @@ function extractSubscriptionTarget(
     }
   }
 
-  // this.sub = obs$.subscribe(...) or sub = obs$.subscribe(...)
+  // this.sub = obs$.subscribe(...), owner.sub = obs$.subscribe(...), or sub = obs$.subscribe(...)
   if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-    const lhs = parent.left;
-    if (ts.isPropertyAccessExpression(lhs) && lhs.expression.kind === ts.SyntaxKind.ThisKeyword) {
-      return { kind: 'member', name: lhs.name.text };
+    const scopeNode = findEnclosingFunctionLike(subscribeCall);
+    const lhs = unwrapTsExpression(parent.left);
+    if (ts.isPropertyAccessExpression(lhs)) {
+      const resolved = resolveBagContainerTarget(lhs, scopeNode);
+      if (resolved) return resolved;
     }
     if (ts.isIdentifier(lhs)) {
-      const bag = findBagReceivingLocalSub(lhs.text, findEnclosingFunctionLike(subscribeCall));
+      const bag = findBagReceivingLocalSub(lhs.text, scopeNode);
       return bag
-        ? { kind: bag.kind, name: bag.name, localAlias: lhs.text }
+        ? { kind: bag.kind, name: bag.name, ownerExpr: bag.ownerExpr, localAlias: lhs.text }
         : { kind: 'local', name: lhs.text };
     }
     return null;
@@ -1287,26 +1836,17 @@ function extractSubscriptionTarget(
     const localName = parent.name.text;
     const bag = findBagReceivingLocalSub(localName, findEnclosingFunctionLike(subscribeCall));
     return bag
-      ? { kind: bag.kind, name: bag.name, localAlias: localName }
+      ? { kind: bag.kind, name: bag.name, ownerExpr: bag.ownerExpr, localAlias: localName }
       : { kind: 'local', name: localName };
   }
 
-  // this.subs.add(obs$.subscribe(...)) or subs.add(obs$.subscribe(...)) or this.subscriptions.push(...)
+  // this.subs.add(obs$.subscribe(...)), owner.subscriptions.add(...), subs.add(...), this.subscriptions.push(...)
   if (
     ts.isCallExpression(parent) &&
     ts.isPropertyAccessExpression(parent.expression) &&
     (parent.expression.name.text === 'add' || parent.expression.name.text === 'push')
   ) {
-    const container = parent.expression.expression;
-    if (
-      ts.isPropertyAccessExpression(container) &&
-      container.expression.kind === ts.SyntaxKind.ThisKeyword
-    ) {
-      return { kind: 'member', name: container.name.text };
-    }
-    if (ts.isIdentifier(container)) {
-      return { kind: 'local', name: container.text };
-    }
+    return resolveBagContainerTarget(parent.expression.expression, findEnclosingFunctionLike(subscribeCall));
   }
 
   return null;
@@ -1552,6 +2092,42 @@ function collectThisMethodCalls(root: ts.Node): string[] {
   return called;
 }
 
+function collectInheritedHelperMethodBodies(
+  cls: ts.ClassDeclaration,
+  sf: ts.SourceFile,
+  currentNormPath?: string,
+  resolveBaseClass?: BaseClassResolver,
+  maxDepth = 3,
+): Map<string, ts.Node> {
+  const merged = new Map<string, ts.Node>();
+  const chain: Array<{ cls: ts.ClassDeclaration; sf: ts.SourceFile }> = [{ cls, sf }];
+  let curCls = cls;
+  let curSf = sf;
+  let curPath = currentNormPath;
+  for (let d = 0; d < maxDepth; d++) {
+    if (!resolveBaseClass || !curPath || !classHasExtendsClause(curCls)) break;
+    const base = resolveBaseClass(curCls, curSf, curPath);
+    if (!base) break;
+    chain.push({ cls: base.cls, sf: base.sf });
+    curCls = base.cls;
+    curSf = base.sf;
+    curPath = base.filePath;
+  }
+  // Apply ancestors first so child overrides take precedence while inherited helpers remain visible
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const map = collectClassHelperMethodBodies(chain[i].cls, chain[i].sf);
+    for (const [k, v] of map) {
+      merged.set(k, v);
+    }
+  }
+  return merged;
+}
+
+function classIsAbstract(cls: ts.ClassDeclaration): boolean {
+  const mods = ts.canHaveModifiers(cls) ? ts.getModifiers(cls) : undefined;
+  return Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.AbstractKeyword));
+}
+
 function classHasUnsubscribeForTargetInNgOnDestroy(
   cls: ts.ClassDeclaration,
   target: SubscriptionTarget,
@@ -1560,16 +2136,18 @@ function classHasUnsubscribeForTargetInNgOnDestroy(
   resolveBaseClass?: BaseClassResolver,
   acceptSingleSubjectTrigger = false,
   depth = 0,
+  subclassesByBaseName?: Map<string, ResolvedBaseClass[]>,
 ): boolean {
   // Local variables cannot be referenced from ngOnDestroy()
   if (target.kind !== 'member') return false;
 
   const names = new Set<string>([target.name]);
-  const helperBodies = collectClassHelperMethodBodies(cls, sf);
-  const ngOnDestroyBody = helperBodies.get('ngOnDestroy');
+  const ownHelpers = collectClassHelperMethodBodies(cls, sf);
+  const allHelpers = collectInheritedHelperMethodBodies(cls, sf, currentNormPath, resolveBaseClass);
+  const ngOnDestroyBody = ownHelpers.get('ngOnDestroy');
 
   if (ngOnDestroyBody) {
-    // BFS over ngOnDestroy and any helper methods called via `this.cleanup()` (up to depth 4)
+    // BFS over ngOnDestroy and any helper methods called via `this.cleanup()` (including inherited helpers, up to depth 4)
     const queue: Array<{ body: ts.Node; level: number }> = [{ body: ngOnDestroyBody, level: 0 }];
     const visitedHelpers = new Set<string>(['ngOnDestroy']);
 
@@ -1582,7 +2160,7 @@ function classHasUnsubscribeForTargetInNgOnDestroy(
         for (const helperName of collectThisMethodCalls(body)) {
           if (visitedHelpers.has(helperName)) continue;
           visitedHelpers.add(helperName);
-          const helperBody = helperBodies.get(helperName);
+          const helperBody = allHelpers.get(helperName);
           if (helperBody) {
             queue.push({ body: helperBody, level: level + 1 });
           }
@@ -1595,15 +2173,136 @@ function classHasUnsubscribeForTargetInNgOnDestroy(
   if (depth < 3 && resolveBaseClass && currentNormPath && classHasExtendsClause(cls)) {
     const base = resolveBaseClass(cls, sf, currentNormPath);
     if (base) {
-      return classHasUnsubscribeForTargetInNgOnDestroy(
-        base.cls,
-        target,
-        base.sf,
-        base.filePath,
-        resolveBaseClass,
-        acceptSingleSubjectTrigger,
-        depth + 1,
+      if (
+        classHasUnsubscribeForTargetInNgOnDestroy(
+          base.cls,
+          target,
+          base.sf,
+          base.filePath,
+          resolveBaseClass,
+          acceptSingleSubjectTrigger,
+          depth + 1,
+          subclassesByBaseName,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // For abstract base classes (`*.base.ts`) that defer `ngOnDestroy` to concrete subclasses (e.g. desktop/mobile split):
+  // verify concrete subclass(es) extending this base class actually unsubscribe the member in `ngOnDestroy()`.
+  if (
+    depth === 0 &&
+    !ngOnDestroyBody &&
+    classIsAbstract(cls) &&
+    cls.name &&
+    subclassesByBaseName
+  ) {
+    const subs = subclassesByBaseName.get(cls.name.text);
+    if (subs && subs.length > 0) {
+      const anyCleaned = subs.some((sub) =>
+        classHasUnsubscribeForTargetInNgOnDestroy(
+          sub.cls,
+          target,
+          sub.sf,
+          sub.filePath,
+          resolveBaseClass,
+          acceptSingleSubjectTrigger,
+          1,
+        ),
       );
+      if (anyCleaned) return true;
+    }
+  }
+
+  return false;
+}
+
+function isOwnerMemberTargetCleanedUp(
+  subscribeCall: ts.CallExpression,
+  target: SubscriptionTarget | null,
+  enclosingCls: ts.ClassDeclaration | undefined,
+  sf: ts.SourceFile,
+  currentNormPath: string,
+  componentAliases: Set<string>,
+  directiveAliases: Set<string>,
+  resolveBaseClass?: BaseClassResolver,
+  subclassesByBaseName?: Map<string, ResolvedBaseClass[]>,
+): boolean {
+  if (!target || target.kind !== 'owner-member' || !target.ownerExpr) return false;
+
+  // Case 1: `this.ctx.subs.add(...)` — verify ngOnDestroy cleans up `this.ctx` or `this.ctx.subs`
+  if (target.ownerExpr.startsWith('this.') && enclosingCls) {
+    const holderName = target.ownerExpr.slice('this.'.length);
+    const allHelpers = collectInheritedHelperMethodBodies(
+      enclosingCls,
+      sf,
+      currentNormPath,
+      resolveBaseClass,
+    );
+    const ngOnDestroyBody = allHelpers.get('ngOnDestroy');
+    if (ngOnDestroyBody) {
+      const destroyText = ngOnDestroyBody.getText(sf);
+      const escapedHolder = escapeRegExp(holderName);
+      const escapedProp = escapeRegExp(target.name);
+      if (
+        new RegExp(
+          `this\\.${escapedHolder}(?:\\?\\.|\\.)${escapedProp}(?:\\?\\.|\\.)unsubscribe\\s*\\(|this\\.${escapedHolder}(?:\\?\\.|\\.)(?:unsubscribe|dispose|destroy|cleanup|close)\\s*\\(`,
+        ).test(destroyText)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Case 2: `owner.subscriptions.add(...)` inside a helper function/method taking `owner` as parameter
+  // Verify `owner` is a parameter (not an untracked local object) AND the owning Component/Directive class
+  // in this file actually unsubscribes `this.<target.name>` in `ngOnDestroy()`.
+  if (!isIdentifierFunctionParameter(target.ownerExpr, subscribeCall)) {
+    return false;
+  }
+
+  const memberTarget: SubscriptionTarget = { kind: 'member', name: target.name };
+  if (
+    enclosingCls &&
+    classHasUnsubscribeForTargetInNgOnDestroy(
+      enclosingCls,
+      memberTarget,
+      sf,
+      currentNormPath,
+      resolveBaseClass,
+      false,
+      0,
+      subclassesByBaseName,
+    )
+  ) {
+    return true;
+  }
+
+  // Helper function outside class body in the same `.component.ts` / `.directive.ts` file:
+  // check the Component/Directive class declared in the same SourceFile.
+  for (const stmt of sf.statements) {
+    if (
+      ts.isClassDeclaration(stmt) &&
+      (hasComponentDecorator(stmt, sf, componentAliases) ||
+        hasDirectiveDecorator(stmt, sf, directiveAliases))
+    ) {
+      if (
+        classHasUnsubscribeForTargetInNgOnDestroy(
+          stmt,
+          memberTarget,
+          sf,
+          currentNormPath,
+          resolveBaseClass,
+          false,
+          0,
+          subclassesByBaseName,
+        )
+      ) {
+        return true;
+      }
     }
   }
 
@@ -1682,7 +2381,7 @@ function isDestroyRefOnDestroyCall(
 }
 
 function isCleanedUpByEffectOnCleanup(
-  subscribeCall: ts.CallExpression,
+  subscribeCall: ts.Node,
   target: SubscriptionTarget | null,
   requireSubjectNext = false,
 ): boolean {
@@ -1749,7 +2448,7 @@ function isCleanedUpByEffectOnCleanup(
 }
 
 function isCleanedUpByDestroyRefOnDestroy(
-  subscribeCall: ts.CallExpression,
+  subscribeCall: ts.Node,
   target: SubscriptionTarget | null,
   enclosingCls: ts.ClassDeclaration | undefined,
   sf: ts.SourceFile,
@@ -2411,6 +3110,8 @@ interface ComponentTsMeta {
   signalNames: Set<string>;
   sanitizedMemberNames: Set<string>;
   primitiveArrayNames: Set<string>;
+  staticArrayNames: Set<string>;
+  standaloneFlag?: 'standalone' | 'ngmodule';
 }
 
 const PRIMITIVE_ARRAY_TYPE_RE =
@@ -2423,8 +3124,39 @@ function isTsPrimitiveLiteral(expr: ts.Expression): boolean {
     ts.isNoSubstitutionTemplateLiteral(u) ||
     ts.isNumericLiteral(u) ||
     u.kind === ts.SyntaxKind.TrueKeyword ||
-    u.kind === ts.SyntaxKind.FalseKeyword
+    u.kind === ts.SyntaxKind.FalseKeyword ||
+    u.kind === ts.SyntaxKind.NullKeyword
   );
+}
+
+function isTsStaticLiteralValue(expr: ts.Expression, depth = 0): boolean {
+  if (depth > 2) return false;
+  const u = unwrapTsExpression(expr);
+  if (isTsPrimitiveLiteral(u)) return true;
+  if (ts.isObjectLiteralExpression(u)) {
+    return u.properties.every(
+      (p) =>
+        ts.isPropertyAssignment(p) && isTsStaticLiteralValue(p.initializer, depth + 1),
+    );
+  }
+  if (ts.isArrayLiteralExpression(u)) {
+    return u.elements.every((el) => !ts.isSpreadElement(el) && isTsStaticLiteralValue(el, depth + 1));
+  }
+  return false;
+}
+
+function isTsSmallStaticArrayExpr(expr: ts.Expression, hasReadonlyModifier: boolean): boolean {
+  const isAsConst =
+    ts.isAsExpression(expr) &&
+    ts.isTypeReferenceNode(expr.type) &&
+    ts.isIdentifier(expr.type.typeName) &&
+    expr.type.typeName.text === 'const';
+  if (!hasReadonlyModifier && !isAsConst) return false;
+  const u = unwrapTsExpression(expr);
+  if (ts.isArrayLiteralExpression(u) && u.elements.length > 0 && u.elements.length <= 12) {
+    return u.elements.every((el) => !ts.isSpreadElement(el) && isTsStaticLiteralValue(el));
+  }
+  return false;
 }
 
 function isTsPrimitiveArrayExpr(expr: ts.Expression, sf: ts.SourceFile): boolean {
@@ -2432,8 +3164,14 @@ function isTsPrimitiveArrayExpr(expr: ts.Expression, sf: ts.SourceFile): boolean
   if (ts.isArrayLiteralExpression(u) && u.elements.length > 0) {
     return u.elements.every((el) => !ts.isSpreadElement(el) && isTsPrimitiveLiteral(el));
   }
+  if (ts.isNewExpression(u) && ts.isIdentifier(u.expression) && u.expression.text === 'Array') {
+    return true;
+  }
   if (ts.isCallExpression(u)) {
     const calleeName = getDirectCalleeName(u.expression);
+    if (calleeName === 'Array') {
+      return true;
+    }
     if (calleeName === 'signal') {
       if (u.typeArguments?.[0] && PRIMITIVE_ARRAY_TYPE_RE.test(u.typeArguments[0].getText(sf))) {
         return true;
@@ -2446,6 +3184,13 @@ function isTsPrimitiveArrayExpr(expr: ts.Expression, sf: ts.SourceFile): boolean
       ts.isPropertyAccessExpression(u.expression) &&
       u.expression.expression.getText(sf) === 'Array' &&
       u.expression.name.text === 'from'
+    ) {
+      return true;
+    }
+    if (
+      ts.isPropertyAccessExpression(u.expression) &&
+      u.expression.name.text === 'fill' &&
+      isTsPrimitiveArrayExpr(u.expression.expression, sf)
     ) {
       return true;
     }
@@ -2462,7 +3207,9 @@ function collectComponentTsMeta(
   const sanitizedMemberNames = new Set<string>();
   const taintedMemberNames = new Set<string>();
   const primitiveArrayNames = new Set<string>();
-  if (!tsInfo) return { signalNames, sanitizedMemberNames, primitiveArrayNames };
+  const staticArrayNames = new Set<string>();
+  let standaloneFlag: 'standalone' | 'ngmodule' | undefined;
+  if (!tsInfo) return { signalNames, sanitizedMemberNames, primitiveArrayNames, staticArrayNames };
 
   const SIGNAL_CREATORS = new Set([
     'signal',
@@ -2653,11 +3400,18 @@ function collectComponentTsMeta(
 
           if (node.initializer) {
             const init = unwrapTsExpression(node.initializer);
+            const hasReadonlyMod = Boolean(
+              (ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined)?.some(
+                (m) => m.kind === ts.SyntaxKind.ReadonlyKeyword,
+              ),
+            );
             if (isLikelySignalInitializer(init)) {
               signalNames.add(propName);
             }
             if (isTsPrimitiveArrayExpr(init, sf)) {
               primitiveArrayNames.add(propName);
+            } else if (isTsSmallStaticArrayExpr(node.initializer, hasReadonlyMod)) {
+              staticArrayNames.add(propName);
             }
             if (!hasInputDec && isSanitizedTsValue(init, node, sf, 0, 'html', ownerCls)) {
               if (!taintedMemberNames.has(propName)) {
@@ -2842,8 +3596,36 @@ function collectComponentTsMeta(
   };
 
   const sf = getOrParseSourceFile(tsInfo.path, tsInfo.content, sourceFileCache);
+  // Inspect @Component decorator on this file to detect explicit standalone vs NgModule
+  const compAliases = getComponentDecoratorAliases(sf);
+  for (const stmt of sf.statements) {
+    if (!ts.isClassDeclaration(stmt) || !hasComponentDecorator(stmt, sf, compAliases)) continue;
+    const decs = ts.canHaveDecorators(stmt) ? ts.getDecorators(stmt) ?? [] : [];
+    for (const dec of decs) {
+      if (!isComponentDecorator(dec, sf, compAliases) || !ts.isCallExpression(dec.expression)) continue;
+      const arg = dec.expression.arguments[0];
+      if (!arg || !ts.isObjectLiteralExpression(arg)) continue;
+      let sawImports = false;
+      for (const prop of arg.properties) {
+        if (!ts.isPropertyAssignment(prop)) continue;
+        const key = prop.name.getText(sf).replace(/^['"]|['"]$/g, '');
+        if (key === 'standalone') {
+          if (prop.initializer.kind === ts.SyntaxKind.FalseKeyword) {
+            standaloneFlag = 'ngmodule';
+          } else if (prop.initializer.kind === ts.SyntaxKind.TrueKeyword) {
+            standaloneFlag = 'standalone';
+          }
+        } else if (key === 'imports') {
+          sawImports = true;
+        }
+      }
+      if (!standaloneFlag && sawImports) {
+        standaloneFlag = 'standalone';
+      }
+    }
+  }
   collectFromFile(tsInfo.path, sf, undefined, 0);
-  return { signalNames, sanitizedMemberNames, primitiveArrayNames };
+  return { signalNames, sanitizedMemberNames, primitiveArrayNames, staticArrayNames, standaloneFlag };
 }
 
 function buildLineStarts(text: string): number[] {
@@ -3046,6 +3828,18 @@ function isStaticPrimitiveExpression(ast: AST): boolean {
     return isStaticPrimitiveExpression(inner.left) && isStaticPrimitiveExpression(inner.right);
   }
   return false;
+}
+
+function isSingleElementRemountArray(ast: AST): boolean {
+  const inner = unwrapAst(ast);
+  return inner instanceof LiteralArray && inner.expressions.length <= 1;
+}
+
+function isStaticConfigArray(ast: AST, staticArrayNames?: Set<string>): boolean {
+  if (!staticArrayNames || staticArrayNames.size === 0) return false;
+  const inner = unwrapAst(ast);
+  const memberName = extractSimpleTemplateMemberName(inner);
+  return Boolean(memberName && staticArrayNames.has(memberName));
 }
 
 function isPrimitiveLiteralArray(ast: AST, primitiveArrayNames?: Set<string>): boolean {
@@ -3624,13 +4418,26 @@ export function runAngularAstRules(
     const candidatePaths: string[] = [];
     if (importSpec) {
       const strippedSpec = importSpec.replace(/\.(?:[cm]?js|ts)$/i, '');
+      const srcIdx = currentNormPath.indexOf('/src/');
+      const appPrefix = srcIdx >= 0 ? currentNormPath.slice(0, srcIdx + 1) : '';
       if (importSpec.startsWith('.')) {
         const resolvedBase = path.posix.normalize(
           path.posix.join(path.posix.dirname(currentNormPath), strippedSpec),
         );
         candidatePaths.push(`${resolvedBase}.ts`, `${resolvedBase}/index.ts`);
       } else if (/^@(?:shared|core|app|features)\//i.test(strippedSpec)) {
-        const mapped = strippedSpec.replace(/^@app\//i, 'src/app/').replace(/^@(shared|core|features)\//i, 'src/app/$1/');
+        const mapped = strippedSpec
+          .replace(/^@app\//i, 'src/app/')
+          .replace(/^@(shared|core|features)\//i, 'src/app/$1/');
+        if (appPrefix) {
+          candidatePaths.push(`${appPrefix}${mapped}.ts`, `${appPrefix}${mapped}/index.ts`);
+        }
+        candidatePaths.push(`${mapped}.ts`, `${mapped}/index.ts`);
+      } else if (/^(?:src\/|app\/)/i.test(strippedSpec)) {
+        const mapped = strippedSpec.startsWith('app/') ? `src/${strippedSpec}` : strippedSpec;
+        if (appPrefix) {
+          candidatePaths.push(`${appPrefix}${mapped}.ts`, `${appPrefix}${mapped}/index.ts`);
+        }
         candidatePaths.push(`${mapped}.ts`, `${mapped}/index.ts`);
       }
     }
@@ -3680,6 +4487,33 @@ export function runAngularAstRules(
     return null;
   };
 
+  // Precompute concrete subclasses by base class name across PR `.ts` files
+  // so abstract `*.base.ts` classes whose subclasses clean up inherited subscriptions in `ngOnDestroy` are recognized.
+  const subclassesByBaseName = new Map<string, ResolvedBaseClass[]>();
+  for (const [fPath, fDiff] of filesByPath) {
+    if (!fPath.endsWith('.ts') || /\.(spec|test)\.ts$/i.test(fPath) || !fDiff.newContent) continue;
+    if (!/\bextends\s+[A-Za-z_$]\w*/.test(fDiff.newContent)) continue;
+    const subSf = getOrParseSourceFile(fPath, fDiff.newContent, sourceFileCache);
+    for (const stmt of subSf.statements) {
+      if (!ts.isClassDeclaration(stmt)) continue;
+      const extClause = stmt.heritageClauses?.find(
+        (hc) => hc.token === ts.SyntaxKind.ExtendsKeyword,
+      );
+      const firstType = extClause?.types[0];
+      if (!firstType) continue;
+      const baseExpr = unwrapTsExpression(firstType.expression);
+      const baseName = ts.isIdentifier(baseExpr)
+        ? baseExpr.text
+        : ts.isPropertyAccessExpression(baseExpr)
+          ? baseExpr.name.text
+          : null;
+      if (!baseName) continue;
+      const arr = subclassesByBaseName.get(baseName) ?? [];
+      arr.push({ cls: stmt, sf: subSf, filePath: fPath });
+      subclassesByBaseName.set(baseName, arr);
+    }
+  }
+
   const ruleApplies = (ruleId: string, normPath: string): ReviewRule | undefined => {
     const rule = enabledRules.get(ruleId);
     if (!rule) return undefined;
@@ -3715,6 +4549,8 @@ export function runAngularAstRules(
     signalNames: Set<string>;
     sanitizedMemberNames?: Set<string>;
     primitiveArrayNames?: Set<string>;
+    staticArrayNames?: Set<string>;
+    standaloneFlag?: 'standalone' | 'ngmodule';
     tplMethodRule?: ReviewRule;
     forTrackRule?: ReviewRule;
     xssRule?: ReviewRule;
@@ -3729,11 +4565,27 @@ export function runAngularAstRules(
       signalNames,
       sanitizedMemberNames,
       primitiveArrayNames,
+      staticArrayNames,
+      standaloneFlag,
       tplMethodRule,
       forTrackRule,
       xssRule,
     } = opts;
     if (!tplMethodRule && !forTrackRule && !xssRule) return;
+
+    const preferTrackByOnly =
+      standaloneFlag === 'ngmodule' ||
+      (standaloneFlag !== 'standalone' && dna.goldenPatterns.controlFlowStyle === 'structural-star');
+    const ngForTrackRate = dna.goldenPatterns.ngForTrackByUsageRate;
+    const lowTrackByBaseline =
+      typeof ngForTrackRate === 'number' && ngForTrackRate < 0.25;
+    const ngForEffectiveSeverity: Finding['severity'] =
+      forTrackRule && lowTrackByBaseline && forTrackRule.severity === 'medium'
+        ? 'low'
+        : (forTrackRule?.severity ?? 'medium');
+    const ngForSuggestion = preferTrackByOnly
+      ? 'Thêm `trackBy: trackById` vào `*ngFor` và khai báo hàm `trackById(_index: number, item: T)` trả về khóa định danh duy nhất (tránh dùng `trackByIndex` cho danh sách động hoặc dùng để remount DOM).'
+      : 'Chuyển sang `@for (item of items; track item.id)` hoặc thêm `trackBy: trackById` vào `*ngFor`.';
 
     const templateLineStarts = buildLineStarts(templateContent);
     const toFileLine = (absOffset: number): number =>
@@ -4051,39 +4903,58 @@ export function runAngularAstRules(
                   template.inputs.some((inp) => inp.name === 'ngForTrackBy');
 
                 if (!hasTrackBy) {
-                  const attrStartLine = ngForAttr.sourceSpan.start.line + 1 + baseLineOffset;
-                  const attrEndLine = ngForAttr.sourceSpan.end.line + 1 + baseLineOffset;
-                  const tplStartLine = template.sourceSpan.start.line + 1 + baseLineOffset;
-                  const touchedLine =
-                    rangeHasAddedLine(attrStartLine, attrEndLine) ??
-                    (addedLines.has(tplStartLine) ? tplStartLine : null);
+                  // Inspect the iterated collection expression (`ngForOf`)
+                  const ngForOfBound =
+                    template.templateAttrs.find(
+                      (attr): attr is TmplAstBoundAttribute =>
+                        attr instanceof TmplAstBoundAttribute && attr.name === 'ngForOf',
+                    ) ?? template.inputs.find((inp) => inp.name === 'ngForOf');
 
-                  if (touchedLine !== null) {
-                    pushFinding(
-                      {
-                        id: `ast-ngfor-track-${runId}-${normPath}-${touchedLine}`,
-                        runId,
-                        unitId,
-                        filePath: normPath,
-                        line: touchedLine,
-                        side: 'RIGHT',
-                        category: forTrackRule.category,
-                        severity: forTrackRule.severity,
-                        source: 'ast-100',
-                        ruleId: forTrackRule.id,
-                        ruleName: forTrackRule.name,
-                        title: 'Directive `*ngFor` thiếu hàm `trackBy`',
-                        message:
-                          'Sử dụng `*ngFor` không có `trackBy` khiến Angular hủy và tạo lại toàn bộ DOM node mỗi khi mảng dữ liệu cập nhật.',
-                        suggestion:
-                          'Chuyển sang `@for (item of items; track item.id)` hoặc thêm `trackBy: trackById` vào `*ngFor`.',
-                        codeSnippet: snippetAt(contentLines, touchedLine),
-                        decision: 'pending',
-                        verified: true,
-                        confidence: 1.0,
-                      },
-                      forTrackRule,
-                    );
+                  // Skip intentional single-element remount literals (`*ngFor="let k of [tableRenderVersions[tab]]"`):
+                  // adding `trackByIndex` breaks forced DOM teardown/remount and causes runtime bugs!
+                  // Also skip static primitive arrays and small readonly static UI config arrays.
+                  const isSafeNoTrackList =
+                    ngForOfBound !== undefined &&
+                    (isSingleElementRemountArray(ngForOfBound.value) ||
+                      isPrimitiveLiteralArray(ngForOfBound.value, primitiveArrayNames) ||
+                      isStaticConfigArray(ngForOfBound.value, staticArrayNames));
+
+                  if (!isSafeNoTrackList) {
+                    const attrStartLine = ngForAttr.sourceSpan.start.line + 1 + baseLineOffset;
+                    const attrEndLine = ngForAttr.sourceSpan.end.line + 1 + baseLineOffset;
+                    const tplStartLine = template.sourceSpan.start.line + 1 + baseLineOffset;
+                    const touchedLine =
+                      rangeHasAddedLine(attrStartLine, attrEndLine) ??
+                      (addedLines.has(tplStartLine) ? tplStartLine : null);
+
+                    if (touchedLine !== null) {
+                      const baselineNote = lowTrackByBaseline
+                        ? ` (Baseline repo hiện mới dùng \`trackBy\` ở ${Math.round((ngForTrackRate ?? 0) * 100)}% vòng lặp \`*ngFor\` — ưu tiên bổ sung cho danh sách dữ liệu động lớn hoặc có input tương tác.)`
+                        : '';
+                      pushFinding(
+                        {
+                          id: `ast-ngfor-track-${runId}-${normPath}-${touchedLine}`,
+                          runId,
+                          unitId,
+                          filePath: normPath,
+                          line: touchedLine,
+                          side: 'RIGHT',
+                          category: forTrackRule.category,
+                          severity: ngForEffectiveSeverity,
+                          source: 'ast-100',
+                          ruleId: forTrackRule.id,
+                          ruleName: forTrackRule.name,
+                          title: 'Directive `*ngFor` thiếu hàm `trackBy`',
+                          message: `Sử dụng \`*ngFor\` không có \`trackBy\` khiến Angular hủy và tạo lại DOM node mỗi khi mảng dữ liệu thay đổi tham chiếu.${baselineNote}`,
+                          suggestion: ngForSuggestion,
+                          codeSnippet: snippetAt(contentLines, touchedLine),
+                          decision: 'pending',
+                          verified: true,
+                          confidence: 1.0,
+                        },
+                        forTrackRule,
+                      );
+                    }
                   }
                 }
               }
@@ -4135,30 +5006,36 @@ export function runAngularAstRules(
         }
 
         if (forTrackRule) {
-          if (/\*ngFor\s*=\s*["'][^"']*["']/.test(text) && !/trackBy\s*:/.test(text)) {
-            pushFinding(
-              {
-                id: `ast-ngfor-track-${runId}-${normPath}-${ln}`,
-                runId,
-                unitId,
-                filePath: normPath,
-                line: ln,
-                side: 'RIGHT',
-                category: forTrackRule.category,
-                severity: forTrackRule.severity,
-                source: 'ast-100',
-                ruleId: forTrackRule.id,
-                ruleName: forTrackRule.name,
-                title: 'Directive `*ngFor` thiếu `trackBy`',
-                message: 'Vòng lặp `*ngFor` thiếu `trackBy` gây re-create DOM không cần thiết.',
-                suggestion: 'Chuyển sang `@for (...; track item.id)` hoặc thêm `trackBy`.',
-                codeSnippet: text.trim(),
-                decision: 'pending',
-                verified: true,
-                confidence: 1.0,
-              },
-              forTrackRule,
-            );
+          const ngForMatch = text.match(/\*ngFor\s*=\s*["']([^"']*)["']/);
+          if (ngForMatch && !/trackBy\s*:/.test(text)) {
+            const ngForExpr = ngForMatch[1] ?? '';
+            // Skip single-element remount array literals like `of [tableRenderVersions[tab]]`
+            const isSingleElemLiteral = /\bof\s+\[[^\],]+\]\s*(?:;|$)/.test(ngForExpr);
+            if (!isSingleElemLiteral) {
+              pushFinding(
+                {
+                  id: `ast-ngfor-track-${runId}-${normPath}-${ln}`,
+                  runId,
+                  unitId,
+                  filePath: normPath,
+                  line: ln,
+                  side: 'RIGHT',
+                  category: forTrackRule.category,
+                  severity: ngForEffectiveSeverity,
+                  source: 'ast-100',
+                  ruleId: forTrackRule.id,
+                  ruleName: forTrackRule.name,
+                  title: 'Directive `*ngFor` thiếu `trackBy`',
+                  message: 'Vòng lặp `*ngFor` thiếu `trackBy` gây re-create DOM không cần thiết.',
+                  suggestion: ngForSuggestion,
+                  codeSnippet: text.trim(),
+                  decision: 'pending',
+                  verified: true,
+                  confidence: 1.0,
+                },
+                forTrackRule,
+              );
+            }
           } else if (/@for\s*\([^)]*;\s*track\s*\(?\s*\$index\s*\)?\s*\)/.test(text)) {
             pushFinding(
               {
@@ -5026,6 +5903,13 @@ export function runAngularAstRules(
 
             // ng-nested-subscribe
             if (nestedSubRule && subscribeStack.length > 0 && addedLines.has(subLine)) {
+              const outerSub = subscribeStack[subscribeStack.length - 1];
+              const outerCls = findEnclosingClass(outerSub);
+              const outerKind = classifyObservableStream(outerSub, sf, outerCls, dna);
+              const nestedSeverity: Finding['severity'] =
+                outerKind === 'infinite' && nestedSubRule.severity === 'medium'
+                  ? 'high'
+                  : nestedSubRule.severity;
               pushFinding(
                 {
                   id: `ast-nested-sub-${runId}-${normPath}-${subLine}`,
@@ -5035,15 +5919,17 @@ export function runAngularAstRules(
                   line: subLine,
                   side: 'RIGHT',
                   category: nestedSubRule.category,
-                  severity: nestedSubRule.severity,
+                  severity: nestedSeverity,
                   source: 'ast-100',
                   ruleId: nestedSubRule.id,
                   ruleName: nestedSubRule.name,
                   title: 'Nested .subscribe() bên trong callback của .subscribe()',
                   message:
-                    'Lồng `.subscribe()` bên trong `.subscribe()` dễ gây race condition, memory leak và khó kiểm soát thứ tự hủy stream.',
+                    outerKind === 'infinite'
+                      ? 'Lồng `.subscribe()` bên trong stream liên tục gây race condition và tích lũy subscription rò rỉ sau mỗi lần outer stream phát giá trị.'
+                      : 'Lồng `.subscribe()` bên trong `.subscribe()` làm code phân mảnh, khó kiểm soát lỗi và hủy stream thống nhất.',
                   suggestion:
-                    'Chuyển sang RxJS higher-order operator như `switchMap`, `concatMap`, `exhaustMap` hoặc `mergeMap` trong `.pipe(...)`.',
+                    'Làm phẳng bằng RxJS higher-order operator như `switchMap`, `concatMap`, `exhaustMap` hoặc `mergeMap` trong `.pipe(...)` (kết hợp `filter(Boolean)` nếu cần chặn kết quả hủy confirm).',
                   codeSnippet: snippetAt(contentLines, subLine),
                   decision: 'pending',
                   verified: true,
@@ -5095,18 +5981,45 @@ export function runAngularAstRules(
                     enclosingCls,
                     normPath,
                     resolveBaseClass,
+                    subclassesByBaseName,
                   );
-                  const subTarget = extractSubscriptionTarget(node);
-                  const safeNgOnDestroy =
-                    enclosingCls !== undefined &&
-                    subTarget !== null &&
-                    classHasUnsubscribeForTargetInNgOnDestroy(
-                      enclosingCls,
-                      subTarget,
+                  const safeHelperMethod =
+                    !finiteObs &&
+                    !safePipe &&
+                    isHelperMethodCallSafeOrFinite(
+                      node.expression.expression,
+                      findEnclosingFunctionLike(node),
                       sf,
+                      enclosingCls,
                       normPath,
                       resolveBaseClass,
+                      subclassesByBaseName,
                     );
+                  const subTarget = extractSubscriptionTarget(node);
+                  const safeNgOnDestroy =
+                    subTarget !== null &&
+                    ((enclosingCls !== undefined &&
+                      classHasUnsubscribeForTargetInNgOnDestroy(
+                        enclosingCls,
+                        subTarget,
+                        sf,
+                        normPath,
+                        resolveBaseClass,
+                        false,
+                        0,
+                        subclassesByBaseName,
+                      )) ||
+                      isOwnerMemberTargetCleanedUp(
+                        node,
+                        subTarget,
+                        enclosingCls,
+                        sf,
+                        normPath,
+                        componentAliases,
+                        directiveAliases,
+                        resolveBaseClass,
+                        subclassesByBaseName,
+                      ));
                   const safeDestroyRef = isCleanedUpByDestroyRefOnDestroy(
                     node,
                     subTarget,
@@ -5115,7 +6028,32 @@ export function runAngularAstRules(
                   );
                   const safeEffectCleanup = isCleanedUpByEffectOnCleanup(node, subTarget);
 
-                  if (!finiteObs && !safePipe && !safeNgOnDestroy && !safeDestroyRef && !safeEffectCleanup) {
+                  if (
+                    !finiteObs &&
+                    !safePipe &&
+                    !safeHelperMethod &&
+                    !safeNgOnDestroy &&
+                    !safeDestroyRef &&
+                    !safeEffectCleanup
+                  ) {
+                    const streamKind = classifyObservableStream(node, sf, enclosingCls, dna);
+                    const preferDestroySubject = shouldPreferTakeUntilDestroySubject(
+                      enclosingCls,
+                      sf,
+                      dna,
+                    );
+                    const isLikelyOneShot = streamKind === 'likely-oneshot';
+                    const effectiveSeverity: Finding['severity'] =
+                      isLikelyOneShot &&
+                      (subscribeLeakRule.severity === 'critical' ||
+                        subscribeLeakRule.severity === 'high')
+                        ? 'medium'
+                        : subscribeLeakRule.severity;
+
+                    const leakSuggestion = preferDestroySubject
+                      ? 'Bổ sung `.pipe(takeUntil(this.destroy$))` (phát `this.destroy$.next(); this.destroy$.complete()` trong `ngOnDestroy()`) hoặc dùng `async` pipe.'
+                      : 'Bổ sung `.pipe(takeUntilDestroyed(this.destroyRef))` (hoặc `async` pipe / `toSignal()`) trước `.subscribe()`.';
+
                     pushFinding(
                       {
                         id: `ast-sub-leak-${runId}-${normPath}-${leakAnchorLine}`,
@@ -5125,15 +6063,17 @@ export function runAngularAstRules(
                         line: leakAnchorLine,
                         side: 'RIGHT',
                         category: subscribeLeakRule.category,
-                        severity: subscribeLeakRule.severity,
+                        severity: effectiveSeverity,
                         source: 'ast-100',
                         ruleId: subscribeLeakRule.id,
                         ruleName: subscribeLeakRule.name,
-                        title: 'RxJS .subscribe() không có cơ chế hủy subscription (Memory Leak)',
-                        message:
-                          'Lời gọi `.subscribe()` trong Component/Directive không đi kèm `takeUntilDestroyed()`, `takeUntil()`, `first()`, `take(1)` hoặc hủy subscription trong `ngOnDestroy()`.',
-                        suggestion:
-                          'Bổ sung `.pipe(takeUntilDestroyed(this.destroyRef))` (hoặc `async` pipe / `toSignal()`) trước `.subscribe()`.',
+                        title: isLikelyOneShot
+                          ? 'RxJS .subscribe() gọi service nên gắn hủy theo vòng đời component'
+                          : 'RxJS .subscribe() không có cơ chế hủy subscription (Memory Leak)',
+                        message: isLikelyOneShot
+                          ? 'Lời gọi `.subscribe()` trên observable từ service (thường là one-shot HTTP) không gắn cơ chế hủy theo vòng đời component. Tuy ít gây memory leak vô hạn, callback vẫn có thể chạy sau khi component destroy (lỗi state hoặc rò rỉ tài nguyên như Blob URL). Lưu ý: nếu đây là mutation cần hoàn tất phía server dù user rời trang, cân nhắc tách sang service.'
+                          : 'Lời gọi `.subscribe()` trong Component/Directive không đi kèm `takeUntilDestroyed()`, `takeUntil()`, `first()`, `take(1)` hoặc hủy subscription trong `ngOnDestroy()`.',
+                        suggestion: leakSuggestion,
                         codeSnippet: snippetAt(contentLines, leakAnchorLine),
                         decision: 'pending',
                         verified: true,
@@ -5367,6 +6307,8 @@ export function runAngularAstRules(
               signalNames: inlineMeta.signalNames,
               sanitizedMemberNames: inlineMeta.sanitizedMemberNames,
               primitiveArrayNames: inlineMeta.primitiveArrayNames,
+              staticArrayNames: inlineMeta.staticArrayNames,
+              standaloneFlag: inlineMeta.standaloneFlag,
               tplMethodRule: inlineMethodRule,
               forTrackRule: inlineForRule,
               xssRule: inlineXssRule,
@@ -5593,6 +6535,8 @@ export function runAngularAstRules(
           signalNames: tsMeta.signalNames,
           sanitizedMemberNames: tsMeta.sanitizedMemberNames,
           primitiveArrayNames: tsMeta.primitiveArrayNames,
+          staticArrayNames: tsMeta.staticArrayNames,
+          standaloneFlag: tsMeta.standaloneFlag,
           tplMethodRule,
           forTrackRule,
           xssRule,

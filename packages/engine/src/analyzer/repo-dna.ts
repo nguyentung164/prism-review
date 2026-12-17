@@ -54,13 +54,28 @@ const SKIP_DIRS = new Set([
   'out',
   'generated',
   'tmp',
+  'temp',
   '.cache',
   'e2e',
   'cypress',
   'playwright',
   '__tests__',
   '__mocks__',
+  '__snapshots__',
+  'snapshots',
   'fixtures',
+  'docs',
+  'doc',
+  'work-items',
+  'evidence',
+  'archive',
+  'archived',
+  'archives',
+  'logs',
+  'vendor',
+  'test-results',
+  'playwright-report',
+  'storybook-static',
 ]);
 
 export function splitIdentifierTokens(name: string): string[] {
@@ -74,8 +89,12 @@ export function splitIdentifierTokens(name: string): string[] {
 
 export function isSharedPath(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, '/').toLowerCase();
-  // Exclude E2E/test/fixture folders and feature-private folders (`features/*/models/`, `features/*/constants/`, etc.)
-  if (/(^|\/)(e2e|cypress|playwright|__tests__|__mocks__|fixtures)(\/|$)/.test(norm)) {
+  // Exclude docs/evidence/archive/test/fixture folders and feature-private folders (`features/*/models/`, `modules/*/constants/`, etc.)
+  if (
+    /(^|\/)(docs?|work-items|evidence|archives?|archived|snapshots|__snapshots__|e2e|cypress|playwright|__tests__|__mocks__|fixtures|logs|temp|vendor)(\/|$)/.test(
+      norm,
+    )
+  ) {
     return false;
   }
   if (/(^|\/)(features|pages|modules)\/[^/]+\//.test(norm)) {
@@ -936,7 +955,7 @@ async function walkRepoFiles(
       if (total >= maxFiles) return;
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+        if (SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith('.')) continue;
         await walk(fullPath);
       } else if (entry.isFile()) {
         const lower = entry.name.toLowerCase();
@@ -1022,21 +1041,46 @@ function buildFolderRules(
 }
 
 async function detectAngularMajorVersion(resolvedRoot: string): Promise<number | null> {
-  try {
-    const raw = await fs.readFile(path.join(resolvedRoot, 'package.json'), 'utf8');
-    const pkg = JSON.parse(raw) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-    };
-    const ver = pkg.dependencies?.['@angular/core'] ?? pkg.devDependencies?.['@angular/core'];
-    if (typeof ver === 'string') {
-      const m = ver.match(/(\d+)/);
-      if (m) return Number.parseInt(m[1], 10);
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: resolvedRoot, depth: 0 }];
+  while (queue.length > 0) {
+    const { dir, depth } = queue.shift()!;
+    try {
+      const raw = await fs.readFile(path.join(dir, 'package.json'), 'utf8');
+      const parsed = parseAngularMajorFromPackageJson(raw);
+      if (parsed !== null) return parsed;
+    } catch {
+      // ignore missing/unreadable package.json at this level
     }
-  } catch {
-    // ignore unreadable package.json
+    if (depth >= 3) continue;
+    try {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name.toLowerCase())) continue;
+        queue.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+      }
+    } catch {
+      // ignore unreadable directory
+    }
   }
   return null;
+}
+
+function countNgForTrackByUsage(rawTemplate: string): { total: number; withTrackBy: number } {
+  if (!rawTemplate.includes('ngFor')) return { total: 0, withTrackBy: 0 };
+  const stripped = rawTemplate.replace(/<!--[\s\S]*?-->/g, ' ');
+  let total = 0;
+  let withTrackBy = 0;
+  const re = /\*ngFor\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stripped)) !== null) {
+    const expr = m[1] ?? m[2] ?? '';
+    total++;
+    if (/\btrackBy\s*:/.test(expr)) {
+      withTrackBy++;
+    }
+  }
+  return { total, withTrackBy };
 }
 
 const EXCLUDED_SHARED_CONSTANTS_DIR_RE =
@@ -1149,7 +1193,7 @@ function isIncludedDnaPath(relPath: string, excludeSet?: Set<string>): 'ts' | 'h
   const segments = norm.split('/');
   for (let i = 0; i < segments.length - 1; i++) {
     const seg = segments[i];
-    if (SKIP_DIRS.has(seg) || seg.startsWith('.')) return null;
+    if (SKIP_DIRS.has(seg.toLowerCase()) || seg.startsWith('.')) return null;
   }
   const lower = (segments[segments.length - 1] ?? '').toLowerCase();
   if (
@@ -1274,7 +1318,7 @@ async function loadDnaFilesFromGitRef(
 ): Promise<{
   tsEntries: Array<{ relPath: string; content: string }>;
   htmlEntries: Array<{ relPath: string; content: string }>;
-  packageJsonContent?: string;
+  packageJsonContents: string[];
 } | null> {
   throwIfDnaAborted(signal);
   let treeRaw: string;
@@ -1293,7 +1337,7 @@ async function loadDnaFilesFromGitRef(
 
   const tsMeta: Array<{ relPath: string; sha: string }> = [];
   const htmlMeta: Array<{ relPath: string; sha: string }> = [];
-  let pkgMeta: { relPath: string; sha: string } | null = null;
+  const pkgMetas: Array<{ relPath: string; sha: string; depth: number }> = [];
   let total = 0;
 
   for (const record of treeRaw.split('\0')) {
@@ -1306,8 +1350,15 @@ async function loadDnaFilesFromGitRef(
     const relPath = record.slice(tabIdx + 1).replace(/\\/g, '/');
     if (type !== 'blob' || !sha) continue;
 
-    if (relPath === 'package.json') {
-      pkgMeta = { relPath, sha };
+    if (relPath === 'package.json' || relPath.endsWith('/package.json')) {
+      const segs = relPath.split('/');
+      const depth = segs.length - 1;
+      const skipped = segs
+        .slice(0, -1)
+        .some((seg) => seg.startsWith('.') || SKIP_DIRS.has(seg.toLowerCase()));
+      if (!skipped && depth <= 3 && pkgMetas.length < 16) {
+        pkgMetas.push({ relPath, sha, depth });
+      }
       continue;
     }
     if (total >= maxFiles) continue;
@@ -1321,7 +1372,8 @@ async function loadDnaFilesFromGitRef(
     }
   }
 
-  const allToRead = [...tsMeta, ...htmlMeta, ...(pkgMeta ? [pkgMeta] : [])];
+  pkgMetas.sort((a, b) => a.depth - b.depth || a.relPath.localeCompare(b.relPath));
+  const allToRead = [...tsMeta, ...htmlMeta, ...pkgMetas];
   const contentMap = await readGitBlobsBatch(resolvedRoot, allToRead, signal);
   throwIfDnaAborted(signal);
 
@@ -1360,11 +1412,16 @@ async function loadDnaFilesFromGitRef(
     const content = contentMap.get(m.relPath);
     if (content !== undefined) htmlEntries.push({ relPath: m.relPath, content });
   }
+  const packageJsonContents: string[] = [];
+  for (const m of pkgMetas) {
+    const content = contentMap.get(m.relPath);
+    if (content !== undefined) packageJsonContents.push(content);
+  }
 
   return {
     tsEntries,
     htmlEntries,
-    packageJsonContent: pkgMeta ? contentMap.get(pkgMeta.relPath) : undefined,
+    packageJsonContents,
   };
 }
 
@@ -1415,9 +1472,16 @@ export async function scanRepoDNA(
   if (fromGit) {
     tsEntries = fromGit.tsEntries;
     htmlEntries = fromGit.htmlEntries;
-    angularMajor =
-      parseAngularMajorFromPackageJson(fromGit.packageJsonContent) ??
-      (await detectAngularMajorVersion(resolvedRoot));
+    for (const pkgRaw of fromGit.packageJsonContents) {
+      const major = parseAngularMajorFromPackageJson(pkgRaw);
+      if (major !== null) {
+        angularMajor = major;
+        break;
+      }
+    }
+    if (angularMajor === null) {
+      angularMajor = await detectAngularMajorVersion(resolvedRoot);
+    }
   } else {
     const [{ tsFiles, htmlFiles }, diskAngularMajor] = await Promise.all([
       walkRepoFiles(resolvedRoot, MAX_SCAN_FILES),
@@ -1474,6 +1538,8 @@ export async function scanRepoDNA(
   let modernControlFlowCount = 0;
   let legacyControlFlowCount = 0;
   let standaloneCount = 0;
+  let ngForTotalCount = 0;
+  let ngForWithTrackByCount = 0;
 
   const baseApiCandidates = new Map<string, number>();
 
@@ -1546,6 +1612,9 @@ export async function scanRepoDNA(
             const cfLines = findTemplateControlFlowLines(meta.inlineTemplate);
             if (cfLines.modernLines.length > 0) fileInlineModernCf = true;
             if (cfLines.legacyLines.length > 0) fileInlineLegacyCf = true;
+            const trackStats = countNgForTrackByUsage(meta.inlineTemplate);
+            ngForTotalCount += trackStats.total;
+            ngForWithTrackByCount += trackStats.withTrackBy;
           }
         } else if ((meta.kind === 'service' || isAbstract) && node.name) {
           const clsName = node.name.text;
@@ -1635,6 +1704,9 @@ export async function scanRepoDNA(
     const cfLines = findTemplateControlFlowLines(content);
     if (cfLines.modernLines.length > 0) modernControlFlowCount++;
     if (cfLines.legacyLines.length > 0) legacyControlFlowCount++;
+    const trackStats = countNgForTrackByUsage(content);
+    ngForTotalCount += trackStats.total;
+    ngForWithTrackByCount += trackStats.withTrackBy;
   }
   throwIfDnaAborted(signal);
 
@@ -1676,6 +1748,10 @@ export async function scanRepoDNA(
       'standalone',
       'ngmodule',
     ),
+    ...(angularMajor !== null ? { angularMajorVersion: angularMajor } : {}),
+    ...(ngForTotalCount >= 10
+      ? { ngForTrackByUsageRate: Number((ngForWithTrackByCount / ngForTotalCount).toFixed(3)) }
+      : {}),
     baseApiServiceName,
     sharedConstantsDirs,
     sharedUtilsDirs,

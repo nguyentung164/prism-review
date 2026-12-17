@@ -65,7 +65,7 @@ interface CompiledRulePayload {
     globs: string[];
     excludeGlobs?: string[];
     pattern?: string;
-    astGrepLanguage?: 'typescript' | 'tsx' | 'html' | 'css';
+    astGrepLanguage?: 'typescript' | 'javascript' | 'tsx' | 'html' | 'css';
     fixPattern?: string;
     allowedPaths?: string[];
     disallowedPaths?: string[];
@@ -720,41 +720,154 @@ export function isBacktickTokenExplicitlyForbidden(token: string, text: string):
   );
 }
 
+type DetectedTargetStack = {
+  stack:
+    | 'java'
+    | 'kotlin'
+    | 'python'
+    | 'go'
+    | 'rust'
+    | 'dart'
+    | 'csharp'
+    | 'php'
+    | 'react'
+    | 'javascript'
+    | 'angular'
+    | 'generic';
+  defaultGlobs: string[];
+  astGrepSupported: boolean;
+};
+
+const NON_AST_GREP_GLOB_EXT_RE =
+  /\.(?:java|kt|kts|py|pyi|go|rs|dart|rb|php|cs|cpp|cc|c|h|hpp|swift|scala|sql|sh|yaml|yml|toml|xml|gradle|groovy|tf|proto)$/i;
+
+function globsExcludeAstGrepLanguages(globs: string[]): boolean {
+  const positive = globs.filter((g) => g && !g.startsWith('!'));
+  if (positive.length === 0) return false;
+  return positive.every((g) => NON_AST_GREP_GLOB_EXT_RE.test(g.trim()));
+}
+
+function detectTargetStackFromText(text: string, sampleCode?: string): DetectedTargetStack {
+  const combined = `${text}\n${sampleCode ?? ''}`;
+  if (
+    /\b(?:java|spring\s*boot|spring|@RestController|@Transactional|@Autowired|@Repository|RuntimeException|WarningException|GlobalExceptionHandler|BigDecimal|Optional<|ArrayList|HashMap|jakarta\.|javax\.)\b|\.java\b/i.test(
+      combined
+    )
+  ) {
+    return { stack: 'java', defaultGlobs: ['**/*.java'], astGrepSupported: false };
+  }
+  if (/\b(?:kotlin|suspend\s+fun|data\s+class|kotlinx\.)\b|\.kts?\b/i.test(combined)) {
+    return { stack: 'kotlin', defaultGlobs: ['**/*.kt', '**/*.kts'], astGrepSupported: false };
+  }
+  if (
+    /\b(?:python|fastapi|django|flask|pydantic|pytest|sqlalchemy|uvicorn|asyncio)\b|\.py\b/i.test(
+      combined
+    )
+  ) {
+    return { stack: 'python', defaultGlobs: ['**/*.py'], astGrepSupported: false };
+  }
+  if (/\b(?:golang|goroutine|context\.Context|fmt\.Errorf|gin\.Context)\b|\.go\b/i.test(combined)) {
+    return { stack: 'go', defaultGlobs: ['**/*.go'], astGrepSupported: false };
+  }
+  if (/\b(?:rust|cargo|tokio|serde|unwrap\(\)|expect\()\b|\.rs\b/i.test(combined)) {
+    return { stack: 'rust', defaultGlobs: ['**/*.rs'], astGrepSupported: false };
+  }
+  if (
+    /\b(?:flutter|dart|StatelessWidget|StatefulWidget|BuildContext|Riverpod|Bloc)\b|\.dart\b/i.test(
+      combined
+    )
+  ) {
+    return { stack: 'dart', defaultGlobs: ['**/*.dart'], astGrepSupported: false };
+  }
+  if (/\b(?:csharp|c#|dotnet|asp\.net|entity\s*framework|IActionResult|DbContext)\b|\.cs\b/i.test(combined)) {
+    return { stack: 'csharp', defaultGlobs: ['**/*.cs'], astGrepSupported: false };
+  }
+  if (/\b(?:php|laravel|symfony|eloquent|composer)\b|\.php\b/i.test(combined)) {
+    return { stack: 'php', defaultGlobs: ['**/*.php'], astGrepSupported: false };
+  }
+  if (
+    /\b(?:react|next\.?js|useEffect|useState|useMemo|useCallback|useRef|jsx|tsx)\b|\.(?:tsx|jsx)\b/i.test(
+      combined
+    )
+  ) {
+    return {
+      stack: 'react',
+      defaultGlobs: ['**/*.tsx', '**/*.jsx', '**/*.ts', '**/*.js', '!**/*.test.*', '!**/*.spec.*'],
+      astGrepSupported: true
+    };
+  }
+  if (
+    /\b(?:angular|ngmodule|ngoninit|ngondestroy|onpush|takeuntil|takeuntildestroyed|httpclient|@component|@injectable|standalone\s*:\s*(?:true|false)|\*ngfor|\*ngif|@for|@if)\b/i.test(
+      combined
+    )
+  ) {
+    return {
+      stack: 'angular',
+      defaultGlobs: ['**/*.ts', '!**/*.spec.ts'],
+      astGrepSupported: true
+    };
+  }
+  if (/\bjavascript\b|\.(?:mjs|cjs|js)\b/i.test(combined) && !/\btypescript\b|\.ts\b/i.test(combined)) {
+    return {
+      stack: 'javascript',
+      defaultGlobs: ['**/*.js', '**/*.mjs', '**/*.cjs', '!**/*.test.*', '!**/*.spec.*'],
+      astGrepSupported: true
+    };
+  }
+  return {
+    stack: 'generic',
+    defaultGlobs: ['**/*.ts', '!**/*.spec.ts'],
+    astGrepSupported: true
+  };
+}
+
 export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleResponse {
   const text = req.naturalLanguage.trim();
   const lower = text.toLowerCase();
+  const detectedStack = detectTargetStackFromText(text, req.sampleCode);
 
-  // Detect file globs from phrasing
+  // Detect file globs from phrasing (respecting non-JS/TS stacks like Java, Python, Go, Dart, etc.)
   const globs: string[] = [];
-  if (
-    /\b(html|template|@if|@for|ngif|ngfor|innerhtml|button|submit|disabled|form)\b/i.test(lower) ||
-    /(?:^|[\s,.;:!?()[\]{}"'`])nút(?=$|[\s,.;:!?()[\]{}"'`])/iu.test(lower)
-  ) {
-    globs.push('**/*.component.html');
-  }
-  if (/\b(scss|css|style|hex|color|màu)\b/i.test(lower)) {
-    globs.push('**/*.scss');
-  }
+  if (!detectedStack.astGrepSupported) {
+    globs.push(...detectedStack.defaultGlobs);
+  } else {
+    if (
+      /\b(html|template|@if|@for|ngif|ngfor|innerhtml|button|submit|disabled|form)\b/i.test(lower) ||
+      /(?:^|[\s,.;:!?()[\]{}"'`])nút(?=$|[\s,.;:!?()[\]{}"'`])/iu.test(lower)
+    ) {
+      globs.push(detectedStack.stack === 'angular' ? '**/*.component.html' : '**/*.html');
+    }
+    if (/\b(scss|css|style|hex|color|màu)\b/i.test(lower)) {
+      globs.push('**/*.scss', '**/*.css');
+    }
 
-  const mentionsComponent = /\b(component|onpush|lifecycle)\b/i.test(lower);
-  const mentionsService = /\bservice\b/i.test(lower);
-  const targetsComponent =
-    mentionsComponent &&
-    (/(?:trong|in|tại|at)\s+(?:các\s+)?component/i.test(lower) ||
-      /\bcomponent\b[^,.;]*(?:không|cấm|never|must not|forbid|avoid|should not)/i.test(lower) ||
-      (/\bhttpclient\b/i.test(lower) && !mentionsService));
+    const mentionsComponent = /\b(component|onpush|lifecycle)\b/i.test(lower);
+    const mentionsService = /\bservice\b/i.test(lower);
+    const targetsComponent =
+      mentionsComponent &&
+      (/(?:trong|in|tại|at)\s+(?:các\s+)?component/i.test(lower) ||
+        /\bcomponent\b[^,.;]*(?:không|cấm|never|must not|forbid|avoid|should not)/i.test(lower) ||
+        (/\bhttpclient\b/i.test(lower) && !mentionsService));
 
-  if (mentionsComponent) {
-    globs.push('**/*.component.ts');
-  }
-  if (/\b(service|api|http|httpclient|endpoint)\b/i.test(lower) && (!targetsComponent || mentionsService)) {
-    globs.push('**/*.service.ts');
-  }
-  if (/\b(route|guard|interceptor|auth)\b/i.test(lower)) {
-    globs.push('**/*route*.ts', '**/*guard*.ts', '**/*interceptor*.ts');
-  }
-  if (globs.length === 0) {
-    globs.push('**/*.ts', '!**/*.spec.ts');
+    if (mentionsComponent) {
+      if (detectedStack.stack === 'react') {
+        globs.push('**/*.tsx', '**/*.jsx');
+      } else {
+        globs.push('**/*.component.ts');
+      }
+    }
+    if (
+      /\b(service|api|http|httpclient|endpoint)\b/i.test(lower) &&
+      (!targetsComponent || mentionsService)
+    ) {
+      globs.push(detectedStack.stack === 'angular' ? '**/*.service.ts' : '**/*.ts');
+    }
+    if (/\b(route|guard|interceptor|auth)\b/i.test(lower)) {
+      globs.push('**/*route*.ts', '**/*guard*.ts', '**/*interceptor*.ts');
+    }
+    if (globs.length === 0) {
+      globs.push(...detectedStack.defaultGlobs);
+    }
   }
 
   // Detect severity
@@ -847,8 +960,12 @@ export function compileRuleHeuristically(req: CompileRuleRequest): CompileRuleRe
   let badExample: string | undefined;
   let explanation: string;
 
-  const astGrepTemplate = AST_GREP_HEURISTIC_TEMPLATES.find((t) => t.test(text, lower));
-  const knownHit = knownTokenMatchers.find((m) => m.test.test(text));
+  const astGrepTemplate = detectedStack.astGrepSupported
+    ? AST_GREP_HEURISTIC_TEMPLATES.find((t) => t.test(text, lower))
+    : undefined;
+  const knownHit = detectedStack.astGrepSupported
+    ? knownTokenMatchers.find((m) => m.test.test(text))
+    : undefined;
   const pathHints = extractStructurePaths(text);
   const mandatesStandaloneFalse =
     /\bstandalone\s*:\s*false\b/i.test(text) && /\b(ngmodule|standalone)\b/i.test(lower);
@@ -1012,27 +1129,35 @@ export async function compileNaturalLanguageRule(
     return compileRuleHeuristically(req);
   }
 
+  const detectedStack = detectTargetStackFromText(req.naturalLanguage, req.sampleCode);
   const systemPrompt = [
-    'You are PrismReview Rule Compiler for Angular & TypeScript teams.',
+    'You are PrismReview Rule Compiler for multi-language engineering teams (TypeScript, JavaScript, Angular, React, Node.js, Java, Kotlin, Python, Go, Rust, Dart/Flutter, C#, PHP, etc.).',
     'Convert a team lead natural-language rule (Vietnamese or English) into a structured ReviewRule JSON matching the schema.',
     'Decision policy:',
-    '- FIRST prefer `engine: "ast-grep"` for structural TypeScript, TSX, HTML, or CSS code patterns (function/method calls, API usage, Angular `effect()`, `new BehaviorSubject(...)`, `localStorage.setItem(...)`, `console.log(...)`, DOM calls, etc.).',
-    '  - Set `astGrepLanguage` to `"typescript"`, `"tsx"`, `"html"`, or `"css"`.',
-    '  - Write real ast-grep structural `pattern` syntax with uppercase metavariables: `$VAR` for a single AST node, `$$$ARGS` for zero-or-more nodes (e.g. `localStorage.setItem($KEY, $VAL)`, `setInterval($$$ARGS)`, `effect(() => { $$$BEFORE $SIG.set($$$VAL) $$$AFTER })`).',
+    '- FIRST prefer `engine: "ast-grep"` ONLY for structural TypeScript, JavaScript, TSX/JSX, HTML, or CSS code patterns (function/method calls, API usage, React hooks, Angular `effect()`, `new BehaviorSubject(...)`, `localStorage.setItem(...)`, `console.log(...)`, DOM calls, etc.).',
+    '  - Set `astGrepLanguage` to `"typescript"`, `"javascript"`, `"tsx"`, `"html"`, or `"css"`.',
+    '  - NEVER select `engine: "ast-grep"` for non-web languages (Java, Kotlin, Python, Go, Rust, Dart, C#, PHP, SQL, etc.) because the embedded ast-grep parser only supports TS/JS/TSX/HTML/CSS — use `"ast-regex"`, `"structure"`, or `"ai-scoped"` instead.',
+    '  - Write real ast-grep structural `pattern` syntax with uppercase metavariables: `$VAR` for a single AST node, `$$$ARGS` for zero-or-more nodes (e.g. `localStorage.setItem($KEY, $VAL)`, `setInterval($$$ARGS)`).',
     '  - You may separate multiple structural variants with ` || ` (e.g. `new BehaviorSubject($$$ARGS) || new BehaviorSubject<$T>($$$ARGS)`).',
-    '  - When the user specifies a direct drop-in replacement API/service, also populate `fixPattern` reusing the exact metavariables from `pattern` (e.g. `this.storageService.set($KEY, $VAL)`) for automatic 1-click GitHub suggestions.',
-    '- Use `engine: "ast-regex"` with a clean, safe JavaScript RegExp `pattern` (NO nested quantifiers / ReDoS, NO match-all `.*`) ONLY for simple lexical/import/naming checks that do not need structural AST matching.',
+    '  - When the user specifies a direct drop-in replacement API/service, also populate `fixPattern` reusing the exact metavariables from `pattern` (e.g. `storageService.set($KEY, $VAL)`) for automatic 1-click GitHub suggestions.',
+    '- Use `engine: "ast-regex"` with a clean, safe JavaScript RegExp `pattern` (NO nested quantifiers / ReDoS, NO match-all `.*`) for simple lexical/import/naming checks across ANY language (including Java, Python, Go, Kotlin, Dart, etc.).',
     '- Use `engine: "structure"` for folder placement / file naming conventions, and ALWAYS populate `allowedPaths` and/or `disallowedPaths` globs (e.g. `**/shared/constants/**`, `**/features/**`), plus optional `pattern` if checking a specific declaration.',
     '- Use `engine: "ai-scoped"` with focused technical `triggers` (ASCII API/symbol keywords only, no stop words) and `promptInstruction` ONLY when semantic understanding is required.',
-    '- Populate `excludeGlobs` when spec/test/legacy files should be excluded.',
-    '- Provide realistic Angular `goodExample` and `badExample` snippets.',
+    '- Set `globs` accurately to match the actual language/stack of the rule (e.g. `**/*.java`, `**/*.py`, `**/*.go`, `**/*.tsx`, `**/*.ts`, `**/*.html`).',
+    '- Populate `excludeGlobs` when spec/test/legacy/exception files or folders should be excluded.',
+    '- Provide realistic `goodExample` and `badExample` snippets in the exact language and framework targeted by the rule.',
     '- Rule `id` must be lowercase kebab-case starting with `custom-`.'
   ].join('\n');
 
   const userPrompt = [
     `Natural language rule: "${req.naturalLanguage.trim()}"`,
+    detectedStack.stack !== 'generic'
+      ? `Detected target stack hint: ${detectedStack.stack} (suggested globs: ${detectedStack.defaultGlobs.join(', ')}; ast-grep supported: ${detectedStack.astGrepSupported ? 'yes' : 'no — use ast-regex, structure, or ai-scoped'})`
+      : '',
     req.sampleCode ? `\nSample code provided by user:\n\`\`\`\n${req.sampleCode}\n\`\`\`` : ''
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   try {
     const budgetStatus = db?.getAiBudgetStatus();
@@ -1158,8 +1283,20 @@ export async function compileNaturalLanguageRule(
         : undefined;
     let safetyNote = '';
 
+    const rawGlobs =
+      Array.isArray(payload.rule.globs) && payload.rule.globs.length > 0
+        ? payload.rule.globs
+        : detectedStack.defaultGlobs;
+
     if (engine === 'ast-grep') {
-      if (!pattern) {
+      if (!detectedStack.astGrepSupported || globsExcludeAstGrepLanguages(rawGlobs)) {
+        engine = 'ai-scoped';
+        pattern = undefined;
+        astGrepLanguage = undefined;
+        fixPattern = undefined;
+        safetyNote =
+          ' (Target language is outside embedded ast-grep grammars; converted to ai-scoped.)';
+      } else if (!pattern) {
         engine = 'ai-scoped';
         astGrepLanguage = undefined;
         fixPattern = undefined;
@@ -1220,10 +1357,7 @@ export async function compileNaturalLanguageRule(
       engine,
       category: payload.rule.category,
       severity: payload.rule.severity,
-      globs:
-        Array.isArray(payload.rule.globs) && payload.rule.globs.length > 0
-          ? payload.rule.globs
-          : ['**/*.ts'],
+      globs: rawGlobs,
       ...(excludeGlobs ? { excludeGlobs } : {}),
       ...(pattern ? { pattern } : {}),
       ...(astGrepLanguage ? { astGrepLanguage } : {}),
@@ -1288,7 +1422,7 @@ interface BatchCompiledRuleItem {
   category: FindingCategory;
   severity: 'critical' | 'high' | 'medium' | 'low';
   pattern?: string;
-  astGrepLanguage?: 'typescript' | 'tsx' | 'html' | 'css';
+  astGrepLanguage?: 'typescript' | 'javascript' | 'tsx' | 'html' | 'css';
   triggers?: string[];
   promptInstruction?: string;
 }
@@ -1322,7 +1456,7 @@ export const BATCH_COMPILE_RULES_SCHEMA = {
           pattern: { type: 'string' },
           astGrepLanguage: {
             type: 'string',
-            enum: ['typescript', 'tsx', 'html', 'css']
+            enum: ['typescript', 'javascript', 'tsx', 'html', 'css']
           },
           triggers: { type: 'array', items: { type: 'string' } },
           promptInstruction: { type: 'string' }
@@ -1343,9 +1477,12 @@ function sanitizeBatchCompiledItem(
   let pattern = item.pattern?.trim() || undefined;
   let astGrepLanguage: ReviewRule['astGrepLanguage'] = item.astGrepLanguage;
 
+  const detectedStack = detectTargetStackFromText(naturalLanguage);
+
   if (engine === 'ast-grep') {
-    if (!pattern) {
+    if (!detectedStack.astGrepSupported || !pattern) {
       engine = 'ai-scoped';
+      pattern = undefined;
       astGrepLanguage = undefined;
     } else {
       astGrepLanguage = astGrepLanguage ?? 'typescript';
@@ -1430,7 +1567,7 @@ export async function compileNaturalLanguageRulesBatch(
     'Rules:',
     '- Return ONE entry per input `index` inside `rules`.',
     '- `name`: ultra-concise (<= 60 chars) in the same language as the directive.',
-    '- `engine`: "ast-grep" ONLY for TS/TSX/HTML/CSS AST patterns with `$VAR`/`$$$ARGS`; "ast-regex" ONLY for short ReDoS-safe token bans; otherwise "ai-scoped".',
+    '- `engine`: "ast-grep" ONLY for TS/JS/TSX/HTML/CSS AST patterns with `$VAR`/`$$$ARGS` (NEVER for Java/Python/Go/Kotlin/Dart/etc.); "ast-regex" ONLY for short ReDoS-safe token bans; otherwise "ai-scoped".',
     '- `triggers`: 1-4 concise ASCII technical keywords.',
     '- `promptInstruction`: 1 crisp sentence (<= 140 chars) for "ai-scoped" rules, or null for AST/regex rules.',
     '- Do NOT inspect files or run commands.'

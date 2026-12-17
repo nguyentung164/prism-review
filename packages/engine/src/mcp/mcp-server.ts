@@ -6,33 +6,28 @@ import { fileURLToPath } from 'node:url';
 import util from 'node:util';
 import { Minimatch } from 'minimatch';
 import type {
-  ArchifyBeforeAfterItem,
   ArchifyDiagramBundle,
   ArchifyDiagramKind,
-  ArchifySequenceParticipant,
-  ArchifySequenceStep,
-  ArchitectureGraph,
-  DetectedPrRoute,
   Finding,
   FindingSeverity,
   McpConfigResponse,
   McpToolInfo,
   PrRuntimeVerificationRun,
-  PrTestCase,
   PrTestPlan,
   ReviewProvider,
   ReviewRun,
   RunPrVerificationRequest,
-  SelfHealingProposal,
   SelfHealingReport,
   WorkingTreeMode,
 } from '@prism/shared';
 import { buildArchitectureGraph } from '../analyzer/architecture-graph.js';
+import { buildArchifyBundle } from '../analyzer/archify-engine.js';
 import { ReviewPipelineManager } from '../pipeline.js';
 import { loadEffectiveRules } from '../rules/loader.js';
 import { applyFindingFixToLocalFile, undoLocalPatch } from '../rules/local-patch.js';
 import { closeDb, getDb, type PrismDatabase } from '../storage/db.js';
-import { generateIntentDrivenTestPlan } from '../testing/prd-intent-planner.js';
+import { generatePrTestPlan } from '../testing/pr-test-planner.js';
+import { analyzePrSelfHealing } from '../testing/self-healer.js';
 import { exportPlaywrightSpecToRepo } from '../testing/spec-exporter.js';
 
 // ============================================================================
@@ -41,7 +36,7 @@ import { exportPlaywrightSpecToRepo } from '../testing/spec-exporter.js';
 
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 const MCP_SERVER_NAME = 'prism-review';
-const MCP_SERVER_VERSION = '0.1.0';
+const MCP_SERVER_VERSION = '0.1.11';
 
 const JSON_RPC_PARSE_ERROR = -32700;
 const JSON_RPC_INVALID_REQUEST = -32600;
@@ -117,7 +112,7 @@ interface McpToolCallResult {
 }
 
 // ============================================================================
-// Tool Catalog (9 PrismReview Closed-Loop MCP Tools)
+// Tool Catalog (8 PrismReview Closed-Loop MCP Tools)
 // ============================================================================
 
 export const PRISM_MCP_TOOLS: McpToolInfo[] = [
@@ -164,15 +159,9 @@ export const PRISM_MCP_TOOLS: McpToolInfo[] = [
     category: 'review',
   },
   {
-    name: 'prism_verify_business_flow',
-    description:
-      'Run PRD/Intent-driven business-flow E2E verification + Regression Memory + optional authenticated Playwright session & Backend API security/contract checks in one closed-loop call.',
-    category: 'testsprite',
-  },
-  {
     name: 'prism_export_playwright_spec',
     description:
-      'Export a standalone, vendor-free @playwright/test .spec.ts regression file (with healed selectors and optional API contract tests) directly into the Git repository.',
+      'Export a standalone, vendor-free @playwright/test .spec.ts regression file (with healed selectors) directly into the Git repository.',
     category: 'testsprite',
   },
 ];
@@ -428,26 +417,6 @@ const MCP_TOOL_DEFINITIONS: McpToolSchema[] = [
           default: false,
           description: 'Force revert even if the file changed externally after the patch was applied.',
         },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'prism_verify_business_flow',
-    description: TOOL_DESCRIPTIONS.get('prism_verify_business_flow')!,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        runId: { type: 'string', description: 'PrismReview run ID.' },
-        repoPath: { type: 'string', description: 'Repository path used to locate the latest review run if runId is omitted.' },
-        baseUrl: { type: 'string', description: 'Live local frontend dev server URL (e.g. http://localhost:4200).' },
-        prdMarkdown: { type: 'string', description: 'PRD, Jira ticket, or acceptance criteria markdown.' },
-        authProfileId: { type: 'string', description: 'Optional saved encrypted auth session profile ID.' },
-        includeBackendApi: { type: 'boolean', default: true, description: 'Include Backend API functional, auth & negative payload checks.' },
-        apiBaseUrl: { type: 'string', description: 'Optional separate backend API base URL.' },
-        bearerToken: { type: 'string', description: 'Optional Bearer token for Backend API happy-path checks.' },
-        enableSelfHealing: { type: 'boolean', default: true },
-        includeScreenshots: { type: 'boolean', default: false },
       },
       additionalProperties: false,
     },
@@ -849,459 +818,6 @@ function formatReviewRunForAgent(
   };
 }
 
-// ============================================================================
-// Standalone Deterministic Fallbacks (when Wave 2 extensions are omitted)
-// ============================================================================
-
-function sanitizeMermaidText(raw: string, maxLen = 48): string {
-  const cleaned = raw
-    .replace(/["`<>]/g, '')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return 'Item';
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
-}
-
-function laneToSequenceRole(
-  lane: ArchitectureGraph['nodes'][number]['lane'],
-): ArchifySequenceParticipant['role'] {
-  switch (lane) {
-    case 'ui-components':
-      return 'ui';
-    case 'routing-auth':
-      return 'route';
-    case 'core-services':
-      return 'service';
-    case 'contracts':
-      return 'state';
-    case 'external':
-      return 'external';
-    default:
-      return 'service';
-  }
-}
-
-function buildFallbackArchifyBundle(run: ReviewRun): ArchifyDiagramBundle {
-  const architecture = run.architectureGraph ?? buildArchitectureGraph(run);
-
-  // 1. Sequence Flow derived deterministically from architecture graph
-  const participants: ArchifySequenceParticipant[] = architecture.nodes.slice(0, 10).map((n) => ({
-    id: n.id.replace(/[^a-zA-Z0-9_]/g, '_'),
-    label: n.label,
-    sublabel: n.sublabel,
-    role: laneToSequenceRole(n.lane),
-    filePath: n.filePath,
-    unitId: n.unitId,
-    riskTier: n.riskTier,
-  }));
-
-  const participantIdByNodeId = new Map<string, string>();
-  architecture.nodes.slice(0, 10).forEach((n, idx) => {
-    participantIdByNodeId.set(n.id, participants[idx].id);
-  });
-
-  const steps: ArchifySequenceStep[] = [];
-  let order = 1;
-  for (const edge of architecture.edges) {
-    const fromId = participantIdByNodeId.get(edge.source);
-    const toId = participantIdByNodeId.get(edge.target);
-    if (!fromId || !toId) continue;
-    const kind: ArchifySequenceStep['kind'] =
-      edge.kind === 'circular'
-        ? 'circular'
-        : edge.kind === 'blast-radius' && edge.diagnosticCode
-          ? 'broken'
-          : 'call';
-    steps.push({
-      id: `step-${order}`,
-      order,
-      fromId,
-      toId,
-      label: edge.label ?? edge.kind,
-      kind,
-      ...(edge.diagnosticCode ? { diagnosticCode: edge.diagnosticCode } : {}),
-    });
-    order++;
-    if (steps.length >= 20) break;
-  }
-
-  const seqLines: string[] = ['sequenceDiagram'];
-  if (participants.length === 0) {
-    seqLines.push('  participant PR as PR Diff');
-    seqLines.push('  Note over PR: No reviewable architectural participants');
-  } else {
-    for (const p of participants) {
-      seqLines.push(`  participant ${p.id} as ${sanitizeMermaidText(p.label, 36)}`);
-    }
-    for (const step of steps) {
-      const arrow = step.kind === 'broken' || step.kind === 'circular' ? '--x' : '->>';
-      seqLines.push(`  ${step.fromId}${arrow}${step.toId}: ${sanitizeMermaidText(step.label, 42)}`);
-    }
-  }
-
-  // 2. Before/After impact items derived from units & external blast radius
-  const items: ArchifyBeforeAfterItem[] = [];
-  let added = 0;
-  let modified = 0;
-  let removed = 0;
-  let brokenExternal = 0;
-
-  for (const unit of run.units) {
-    if (unit.riskTier === 'noise') continue;
-    const allAdded = unit.files.length > 0 && unit.files.every((f) => f.status === 'added');
-    const allDeleted = unit.files.length > 0 && unit.files.every((f) => f.status === 'deleted');
-    const status: ArchifyBeforeAfterItem['status'] = allAdded
-      ? 'added'
-      : allDeleted
-        ? 'removed'
-        : 'modified';
-    if (status === 'added') added++;
-    else if (status === 'removed') removed++;
-    else modified++;
-
-    items.push({
-      id: unit.id,
-      label: unit.name,
-      sublabel: unit.featureCluster || unit.basePath,
-      status,
-      chapter: unit.readingChapter ?? 'ui-components',
-      filePath: unit.files[0]?.path ?? unit.basePath,
-      unitId: unit.id,
-      beforeSummary: status === 'added' ? 'Not present before PR' : `-${unit.totalDeletions} lines`,
-      afterSummary:
-        status === 'removed'
-          ? 'Removed in PR'
-          : `+${unit.totalAdditions} lines (${unit.findingCounts.total} findings)`,
-      deltaLines: { added: unit.totalAdditions, removed: unit.totalDeletions },
-      findingCount: unit.findingCounts.total,
-    });
-  }
-
-  for (const node of architecture.nodes) {
-    if (node.isExternal && node.compilerErrorCount > 0) {
-      brokenExternal++;
-      items.push({
-        id: node.id,
-        label: node.label,
-        sublabel: node.sublabel,
-        status: 'broken-external',
-        chapter: 'external',
-        filePath: node.filePath,
-        beforeSummary: 'Compiled cleanly before PR',
-        afterSummary: `${node.compilerErrorCount} compiler error(s) in external caller`,
-        deltaLines: { added: 0, removed: 0 },
-        findingCount: node.compilerErrorCount,
-        isExternal: true,
-      });
-    }
-  }
-
-  const circularPairs =
-    (architecture.stats as { circularCycleCount?: number }).circularCycleCount ??
-    architecture.stats.circularEdgeCount;
-  const baLines: string[] = [
-    'flowchart TB',
-    '  subgraph before_state["Before PR"]',
-    `    b_units["${modified + removed} existing unit(s)"]`,
-    '  end',
-    '  subgraph after_state["After PR"]',
-    `    a_added["+${added} added / ${modified} modified / -${removed} removed"]`,
-    ...(brokenExternal > 0
-      ? [`    a_broken["${brokenExternal} broken external caller(s)"]`]
-      : []),
-    ...(circularPairs > 0 ? [`    a_circ["${circularPairs} circular dependency edge(s)"]`] : []),
-    '  end',
-    '  b_units --> a_added',
-  ];
-
-  const edgeCrossingsEstimate = Math.max(
-    0,
-    Math.floor(Math.max(0, architecture.edges.length - architecture.nodes.length) / 2),
-  );
-  const validationScore = Math.max(60, 100 - edgeCrossingsEstimate * 3);
-
-  return {
-    generatedAt: new Date().toISOString(),
-    runId: run.id,
-    prTitle: run.pr.title,
-    repoName: run.repoName,
-    architecture,
-    sequence: {
-      participants,
-      steps,
-      mermaid: seqLines.join('\n'),
-    },
-    beforeAfter: {
-      items: items.slice(0, 40),
-      summary: {
-        added,
-        modified,
-        removed,
-        brokenExternal,
-        circularPairs,
-      },
-      mermaid: baLines.join('\n'),
-    },
-    validation: {
-      valid: true,
-      score: validationScore,
-      edgeCrossingsEstimate,
-      labelOverlapCount: 0,
-      issues: [],
-    },
-  };
-}
-
-function inferRouteFromUnitPath(filePath: string): string {
-  const norm = filePath.replace(/\\/g, '/');
-  const featureMatch = norm.match(/(?:features|pages|views|modules|routes)\/([a-zA-Z0-9_-]+)/i);
-  if (featureMatch?.[1]) {
-    return `/${featureMatch[1].toLowerCase()}`;
-  }
-  return '/';
-}
-
-function buildFallbackPrTestPlan(run: ReviewRun, baseUrl = 'http://localhost:4200'): PrTestPlan {
-  const allFiles = run.units.flatMap((u) => u.files);
-  const hasAngular = allFiles.some(
-    (f) =>
-      f.role === 'component-ts' ||
-      f.role === 'component-html' ||
-      f.path.endsWith('.component.ts') ||
-      f.path.endsWith('.routes.ts'),
-  );
-  const hasReact = allFiles.some((f) => /\.(?:tsx|jsx)$/i.test(f.path));
-  const hasVue = allFiles.some((f) => f.path.endsWith('.vue'));
-  const detectedFramework: PrTestPlan['detectedFramework'] = hasAngular
-    ? 'angular'
-    : hasReact
-      ? 'react'
-      : hasVue
-        ? 'vue'
-        : 'generic';
-
-  const routeMap = new Map<string, DetectedPrRoute>();
-  for (const unit of run.units) {
-    if (unit.riskTier === 'noise') continue;
-    const primaryPath = unit.files[0]?.path ?? unit.basePath;
-    const routePath = inferRouteFromUnitPath(primaryPath);
-    if (!routeMap.has(routePath)) {
-      routeMap.set(routePath, {
-        path: routePath,
-        componentName: unit.name,
-        filePath: primaryPath,
-        changedInPr: true,
-      });
-    }
-  }
-  if (routeMap.size === 0) {
-    routeMap.set('/', { path: '/', filePath: '', changedInPr: false });
-  }
-
-  const detectedRoutes = Array.from(routeMap.values()).slice(0, 12);
-  const testCases: PrTestCase[] = detectedRoutes.slice(0, 8).map((route, idx) => {
-    const relatedUnit = run.units.find(
-      (u) => (u.files[0]?.path ?? u.basePath) === route.filePath,
-    );
-    const relatedFindingIds = relatedUnit
-      ? run.findings.filter((f) => f.unitId === relatedUnit.id).map((f) => f.id)
-      : [];
-    const targetUrl = `${baseUrl.replace(/\/+$/, '')}${route.path}`;
-    const caseId = `tc-${idx + 1}`;
-    const title = `Route smoke & console health: ${route.path}`;
-
-    const playwrightCode = [
-      `test(${JSON.stringify(title)}, async ({ page }) => {`,
-      `  const consoleErrors: string[] = [];`,
-      `  const pageErrors: string[] = [];`,
-      `  page.on('console', (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });`,
-      `  page.on('pageerror', (err) => pageErrors.push(err.message));`,
-      `  const response = await page.goto(${JSON.stringify(targetUrl)}, { waitUntil: 'networkidle' });`,
-      `  expect(response?.status() ?? 200).toBeLessThan(500);`,
-      `  await expect(page.locator('body')).toBeVisible();`,
-      `  expect(consoleErrors).toEqual([]);`,
-      `  expect(pageErrors).toEqual([]);`,
-      `});`,
-    ].join('\n');
-
-    return {
-      id: caseId,
-      title,
-      description: `Verifies ${route.componentName ?? route.path} renders without 5xx responses, console errors, or uncaught exceptions.`,
-      category: 'route-smoke',
-      priority:
-        relatedUnit?.riskTier === 'critical'
-          ? 'critical'
-          : relatedUnit?.riskTier === 'high'
-            ? 'high'
-            : 'medium',
-      routePath: route.path,
-      sourceUnitId: relatedUnit?.id,
-      sourceFilePath: route.filePath,
-      relatedFindingIds,
-      steps: [
-        { action: 'goto', value: targetUrl, label: `Navigate to ${route.path}` },
-        { action: 'assert', selector: 'body', label: 'Verify page renders cleanly' },
-      ],
-      assertions: [
-        { kind: 'visible', target: 'body', description: 'Root document body is visible' },
-        { kind: 'no-5xx', description: 'No HTTP 5xx server responses' },
-        { kind: 'no-console-error', description: 'No console.error output' },
-        { kind: 'no-page-error', description: 'No uncaught runtime exceptions' },
-      ],
-      playwrightCode,
-    };
-  });
-
-  const fullPlaywrightSpec = [
-    `import { test, expect } from '@playwright/test';`,
-    '',
-    `// Auto-generated PrismReview PR Test Plan for ${run.pr.title} (${run.id})`,
-    ...testCases.flatMap((tc) => ['', tc.playwrightCode]),
-    '',
-  ].join('\n');
-
-  return {
-    id: `plan-${crypto.randomBytes(4).toString('hex')}`,
-    runId: run.id,
-    repoPath: run.repoPath,
-    generatedAt: new Date().toISOString(),
-    baseUrl,
-    detectedFramework,
-    detectedRoutes,
-    testCases,
-    fullPlaywrightSpec,
-  };
-}
-
-function buildFallbackSelfHealingReport(run: ReviewRun, specGlob?: string): SelfHealingReport {
-  const renamedTestIds = new Map<
-    string,
-    { nextId: string; templateFile: string; templateLine: number }
-  >();
-
-  // Detect removed -> added data-testid pairs within the same diff hunk of HTML/TS templates
-  const testIdRe = /\bdata-testid\s*=\s*["']([^"']+)["']/g;
-  for (const unit of run.units) {
-    for (const file of unit.files) {
-      if (!/\.(?:html|tsx|jsx|ts|vue)$/i.test(file.path) || /\.spec\./i.test(file.path)) continue;
-      for (const hunk of file.hunks) {
-        const removed: string[] = [];
-        const added: Array<{ id: string; line: number }> = [];
-        for (const dl of hunk.lines) {
-          testIdRe.lastIndex = 0;
-          let m: RegExpExecArray | null;
-          while ((m = testIdRe.exec(dl.content)) !== null) {
-            if (dl.type === 'del') removed.push(m[1]);
-            else if (dl.type === 'add') added.push({ id: m[1], line: dl.newLineNumber ?? 1 });
-          }
-        }
-        const addedIds = new Set(added.map((a) => a.id));
-        const removedOnly = removed.filter((id) => !addedIds.has(id));
-        const removedSet = new Set(removed);
-        const addedOnly = added.filter((a) => !removedSet.has(a.id));
-
-        const pairCount = Math.min(removedOnly.length, addedOnly.length);
-        for (let i = 0; i < pairCount; i++) {
-          renamedTestIds.set(removedOnly[i], {
-            nextId: addedOnly[i].id,
-            templateFile: file.path,
-            templateLine: addedOnly[i].line,
-          });
-        }
-      }
-    }
-  }
-
-  // Collect candidate .spec.ts files from the PR diff and bounded workspace walk
-  const specFiles = new Set<string>();
-  for (const unit of run.units) {
-    for (const f of unit.files) {
-      if (/\.(?:spec|e2e-spec|test)\.[jt]sx?$/i.test(f.path)) {
-        specFiles.add(f.path);
-      }
-    }
-  }
-
-  const walkForSpecs = (dir: string, depth: number): void => {
-    if (depth > 5 || specFiles.size >= 80) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (specFiles.size >= 80) break;
-      if (
-        entry.name === 'node_modules' ||
-        entry.name === '.git' ||
-        entry.name === 'dist' ||
-        entry.name === 'coverage'
-      ) {
-        continue;
-      }
-      const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walkForSpecs(abs, depth + 1);
-      } else if (entry.isFile() && /\.(?:spec|e2e-spec)\.[jt]sx?$/i.test(entry.name)) {
-        const rel = path.relative(run.repoPath, abs).split(path.sep).join('/');
-        if (!specGlob || rel.includes(specGlob)) {
-          specFiles.add(rel);
-        }
-      }
-    }
-  };
-
-  if (renamedTestIds.size > 0 && fs.existsSync(run.repoPath)) {
-    walkForSpecs(run.repoPath, 0);
-  }
-
-  const proposals: SelfHealingProposal[] = [];
-  for (const relSpec of specFiles) {
-    if (specGlob && !relSpec.includes(specGlob)) continue;
-    const absSpec = path.resolve(run.repoPath, relSpec);
-    let content: string;
-    try {
-      content = fs.readFileSync(absSpec, 'utf8');
-    } catch {
-      continue;
-    }
-    const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const lineText = lines[i];
-      for (const [oldId, replacement] of renamedTestIds.entries()) {
-        if (!lineText.includes(oldId)) continue;
-        const afterLine = lineText.split(oldId).join(replacement.nextId);
-        proposals.push({
-          id: `heal-${crypto.randomBytes(4).toString('hex')}`,
-          specFilePath: relSpec,
-          specLine: i + 1,
-          originalSelector: `[data-testid="${oldId}"]`,
-          healedSelector: `[data-testid="${replacement.nextId}"]`,
-          strategy: 'pr-diff-rename',
-          confidence: 0.92,
-          reason: `Template ${replacement.templateFile}:${replacement.templateLine} renamed data-testid "${oldId}" -> "${replacement.nextId}" in this PR.`,
-          sourceTemplateFile: replacement.templateFile,
-          sourceTemplateLine: replacement.templateLine,
-          beforeSpecLine: lineText,
-          afterSpecLine: afterLine,
-          canAutoPatch: true,
-        });
-      }
-    }
-  }
-
-  return {
-    generatedAt: new Date().toISOString(),
-    runId: run.id,
-    scannedSpecFiles: specFiles.size,
-    brokenSelectorsFound: proposals.length,
-    proposals,
-  };
-}
-
 function compactVerificationRunForMcp(
   result: PrRuntimeVerificationRun,
   includeScreenshots: boolean,
@@ -1414,7 +930,7 @@ async function executeMcpTool(
       const run = await resolveReviewRun(args, extensions);
       const bundle = extensions?.buildArchifyBundle
         ? await extensions.buildArchifyBundle(run)
-        : buildFallbackArchifyBundle(run);
+        : buildArchifyBundle(run);
 
       const requestedKindsRaw = Array.isArray(args.diagrams) ? args.diagrams : null;
       const requestedKinds = requestedKindsRaw
@@ -1448,7 +964,7 @@ async function executeMcpTool(
       if (extensions?.generatePrTestPlan) {
         return await extensions.generatePrTestPlan(run, { baseUrl });
       }
-      return buildFallbackPrTestPlan(run, baseUrl);
+      return generatePrTestPlan(run, { baseUrl });
     }
 
     case 'prism_run_e2e_verify': {
@@ -1485,15 +1001,9 @@ async function executeMcpTool(
         ...(apiBaseUrl ? { apiBaseUrl } : {}),
       };
 
-      const plan = prdMarkdown
-        ? await generateIntentDrivenTestPlan(run, {
-            baseUrl: baseUrl ?? 'http://localhost:4200',
-            prdMarkdown,
-            includeRegressionMemory: true,
-          })
-        : extensions?.generatePrTestPlan
-          ? await extensions.generatePrTestPlan(run, { baseUrl: baseUrl ?? 'http://localhost:4200' })
-          : buildFallbackPrTestPlan(run, baseUrl ?? 'http://localhost:4200');
+      const plan = extensions?.generatePrTestPlan
+        ? await extensions.generatePrTestPlan(run, { baseUrl: baseUrl ?? 'http://localhost:4200' })
+        : generatePrTestPlan(run, { baseUrl: baseUrl ?? 'http://localhost:4200' });
 
       if (extensions?.runPrRuntimeVerification) {
         const verified = await extensions.runPrRuntimeVerification(run, verifyReq, plan);
@@ -1538,54 +1048,6 @@ async function executeMcpTool(
       return fallbackRun;
     }
 
-    case 'prism_verify_business_flow': {
-      const run = await resolveReviewRun(args, extensions);
-      const baseUrl = readOptionalString(args, 'baseUrl');
-      const prdMarkdown = readOptionalString(args, 'prdMarkdown');
-      const authProfileId = readOptionalString(args, 'authProfileId');
-      const includeBackendApi = readOptionalBoolean(args, 'includeBackendApi') ?? true;
-      const apiBaseUrl = readOptionalString(args, 'apiBaseUrl');
-      const bearerToken = readOptionalString(args, 'bearerToken');
-      const enableSelfHealing = readOptionalBoolean(args, 'enableSelfHealing') ?? true;
-      const includeScreenshots = readOptionalBoolean(args, 'includeScreenshots') ?? false;
-
-      const plan = await generateIntentDrivenTestPlan(run, {
-        baseUrl: baseUrl ?? 'http://localhost:4200',
-        prdMarkdown,
-        includeRegressionMemory: true,
-      });
-
-      const verifyReq: RunPrVerificationRequest = {
-        ...(baseUrl ? { baseUrl } : {}),
-        enableSelfHealing,
-        ...(authProfileId ? { authProfileId } : {}),
-        ...(prdMarkdown ? { prdMarkdown } : {}),
-        includeBackendApi,
-        ...(apiBaseUrl ? { apiBaseUrl } : {}),
-        ...(bearerToken ? { bearerToken } : {}),
-      };
-
-      if (extensions?.runPrRuntimeVerification) {
-        const verified = await extensions.runPrRuntimeVerification(run, verifyReq, plan);
-        cacheMcpVerification(run.id, {
-          verification: verified,
-          baseUrl,
-          prdMarkdown,
-        });
-        return {
-          standardizedPrd: plan.standardizedPrd,
-          regressionCaseCount: plan.regressionCaseCount ?? 0,
-          verification: compactVerificationRunForMcp(verified, includeScreenshots),
-        };
-      }
-      return {
-        standardizedPrd: plan.standardizedPrd,
-        regressionCaseCount: plan.regressionCaseCount ?? 0,
-        testPlan: plan,
-        note: 'Playwright runtime verifier extension is not wired; returning intent-driven PrTestPlan.',
-      };
-    }
-
     case 'prism_export_playwright_spec': {
       const run = await resolveReviewRun(args, extensions);
       const outputPath = readOptionalString(args, 'outputPath');
@@ -1595,10 +1057,8 @@ async function executeMcpTool(
       const cached = mcpVerificationCache.get(run.id);
       const baseUrl = readOptionalString(args, 'baseUrl') ?? cached?.baseUrl;
       const prdMarkdown = readOptionalString(args, 'prdMarkdown') ?? cached?.prdMarkdown;
-      const plan = await generateIntentDrivenTestPlan(run, {
+      const plan = generatePrTestPlan(run, {
         ...(baseUrl ? { baseUrl } : {}),
-        ...(prdMarkdown ? { prdMarkdown } : {}),
-        includeRegressionMemory: true,
       });
       return await exportPlaywrightSpecToRepo(run, plan, {
         outputPath,
@@ -1614,17 +1074,16 @@ async function executeMcpTool(
     case 'prism_self_heal_selectors': {
       const run = await resolveReviewRun(args, extensions);
       const specGlob = readOptionalString(args, 'specGlob');
-      if (extensions?.analyzeSelfHealing) {
-        const report = await extensions.analyzeSelfHealing(run, specGlob ? { specGlob } : undefined);
-        if (!specGlob) return report;
-        const filtered = report.proposals.filter((p) => matchesSpecGlobFilter(p.specFilePath, specGlob));
-        return {
-          ...report,
-          brokenSelectorsFound: filtered.length,
-          proposals: filtered,
-        };
-      }
-      return buildFallbackSelfHealingReport(run, specGlob);
+      const report = extensions?.analyzeSelfHealing
+        ? await extensions.analyzeSelfHealing(run, specGlob ? { specGlob } : undefined)
+        : await analyzePrSelfHealing(run, specGlob ? { specGlob } : undefined);
+      if (!specGlob) return report;
+      const filtered = report.proposals.filter((p) => matchesSpecGlobFilter(p.specFilePath, specGlob));
+      return {
+        ...report,
+        brokenSelectorsFound: filtered.length,
+        proposals: filtered,
+      };
     }
 
     case 'prism_apply_local_fix': {

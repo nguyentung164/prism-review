@@ -312,35 +312,59 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
   }
   lines.push('');
 
-  // Optional Repo Blueprint & Golden Patterns block
+  // Optional Repo Blueprint & Golden Patterns block (only show Angular axes when the repo actually uses Angular!)
   if (opts.includeRepoBlueprint && run.repoDnaSummary) {
     const gp = run.repoDnaSummary.goldenPatterns;
-    lines.push(isVi ? '## 0. Chuẩn kiến trúc của Repo (Golden Patterns)' : '## 0. Repository Golden Patterns & Blueprint');
-    lines.push('');
-    lines.push(`- **Dependency Injection:** \`${gp.diStyle}\``);
-    lines.push(`- **State Management:** \`${gp.stateStyle}\``);
-    lines.push(`- **Angular Template Control Flow:** \`${gp.controlFlowStyle}\``);
-    lines.push(`- **ChangeDetection default:** \`${gp.changeDetectionDefault}\``);
-    lines.push(`- **Component style:** \`${gp.componentStyle}\``);
-    if (gp.baseApiServiceName) {
-      lines.push(`- **Base API Service:** \`${gp.baseApiServiceName}\``);
-    }
-    if (gp.sharedConstantsDirs.length > 0) {
+    const stats = gp.stats;
+    const hasAngularSignals =
+      stats.totalComponents > 0 ||
+      stats.injectCount + stats.constructorCount > 0 ||
+      stats.modernControlFlowCount + stats.legacyControlFlowCount > 0 ||
+      gp.angularMajorVersion !== undefined;
+    const hasAnyBlueprintInfo =
+      hasAngularSignals ||
+      Boolean(gp.baseApiServiceName) ||
+      gp.sharedConstantsDirs.length > 0 ||
+      gp.sharedUtilsDirs.length > 0 ||
+      gp.sharedModelsDirs.length > 0;
+
+    if (hasAnyBlueprintInfo) {
       lines.push(
-        `- **${isVi ? 'Thư mục Constants chung' : 'Shared Constants dirs'}:** ${gp.sharedConstantsDirs.map((d) => `\`${d}\``).join(', ')}`
+        isVi
+          ? '## 0. Chuẩn kiến trúc của Repo (Golden Patterns)'
+          : '## 0. Repository Golden Patterns & Blueprint',
       );
+      lines.push('');
+      if (hasAngularSignals) {
+        if (gp.angularMajorVersion !== undefined) {
+          lines.push(`- **Angular version:** \`v${gp.angularMajorVersion}\``);
+        }
+        lines.push(`- **Dependency Injection:** \`${gp.diStyle}\``);
+        lines.push(`- **State Management:** \`${gp.stateStyle}\``);
+        lines.push(`- **Angular Template Control Flow:** \`${gp.controlFlowStyle}\``);
+        lines.push(`- **ChangeDetection default:** \`${gp.changeDetectionDefault}\``);
+        lines.push(`- **Component style:** \`${gp.componentStyle}\``);
+      }
+      if (gp.baseApiServiceName) {
+        lines.push(`- **Base API Service:** \`${gp.baseApiServiceName}\``);
+      }
+      if (gp.sharedConstantsDirs.length > 0) {
+        lines.push(
+          `- **${isVi ? 'Thư mục Constants chung' : 'Shared Constants dirs'}:** ${gp.sharedConstantsDirs.map((d) => `\`${d}\``).join(', ')}`,
+        );
+      }
+      if (gp.sharedUtilsDirs.length > 0) {
+        lines.push(
+          `- **${isVi ? 'Thư mục Utils/Helpers chung' : 'Shared Utils dirs'}:** ${gp.sharedUtilsDirs.map((d) => `\`${d}\``).join(', ')}`,
+        );
+      }
+      if (gp.sharedModelsDirs.length > 0) {
+        lines.push(
+          `- **${isVi ? 'Thư mục Models/Types chung' : 'Shared Models dirs'}:** ${gp.sharedModelsDirs.map((d) => `\`${d}\``).join(', ')}`,
+        );
+      }
+      lines.push('');
     }
-    if (gp.sharedUtilsDirs.length > 0) {
-      lines.push(
-        `- **${isVi ? 'Thư mục Utils/Helpers chung' : 'Shared Utils dirs'}:** ${gp.sharedUtilsDirs.map((d) => `\`${d}\``).join(', ')}`
-      );
-    }
-    if (gp.sharedModelsDirs.length > 0) {
-      lines.push(
-        `- **${isVi ? 'Thư mục Models/Types chung' : 'Shared Models dirs'}:** ${gp.sharedModelsDirs.map((d) => `\`${d}\``).join(', ')}`
-      );
-    }
-    lines.push('');
   }
 
   // Section 1: Duplicate files/constants/helpers
@@ -377,8 +401,14 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
               `   - **Giá trị trùng:** ${dm.overlappingValues.slice(0, 8).map((v) => formatInlineCode(v)).join(', ')}`,
             );
           }
+          const sharedConstDir = run.repoDnaSummary?.goldenPatterns.sharedConstantsDirs[0];
+          const sharedTargetHint = sharedConstDir
+            ? formatInlineCode(`${sharedConstDir}/`)
+            : '`shared/` / `core/`';
           lines.push(
-            `   - **Hành động:** Xóa/gỡ ${formatInlineCode(dm.newSymbol)} trong ${formatInlineCode(dm.newFilePath)} và import lại ${formatInlineCode(dm.existingAsset.name)} từ ${formatInlineCode(dm.existingAsset.filePath)}.`,
+            dm.existingAsset.isSharedLocation
+              ? `   - **Hành động:** Xóa/gỡ ${formatInlineCode(dm.newSymbol)} trong ${formatInlineCode(dm.newFilePath)} và import lại ${formatInlineCode(dm.existingAsset.name)} từ ${formatInlineCode(dm.existingAsset.filePath)}.`
+              : `   - **Hành động:** Không import chéo trực tiếp từ feature ${formatInlineCode(dm.existingAsset.filePath)}. Nếu cần dùng chung, tách ${formatInlineCode(dm.existingAsset.name)} lên ${sharedTargetHint} cho cả hai nơi cùng import; nếu giữ phạm vi cục bộ, có thể bỏ qua.`,
           );
         } else {
           lines.push(
@@ -389,8 +419,14 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
               `   - **Overlapping values:** ${dm.overlappingValues.slice(0, 8).map((v) => formatInlineCode(v)).join(', ')}`,
             );
           }
+          const sharedConstDir = run.repoDnaSummary?.goldenPatterns.sharedConstantsDirs[0];
+          const sharedTargetHint = sharedConstDir
+            ? formatInlineCode(`${sharedConstDir}/`)
+            : '`shared/` / `core/`';
           lines.push(
-            `   - **Action:** Remove ${formatInlineCode(dm.newSymbol)} from ${formatInlineCode(dm.newFilePath)} and import ${formatInlineCode(dm.existingAsset.name)} from ${formatInlineCode(dm.existingAsset.filePath)}.`,
+            dm.existingAsset.isSharedLocation
+              ? `   - **Action:** Remove ${formatInlineCode(dm.newSymbol)} from ${formatInlineCode(dm.newFilePath)} and import ${formatInlineCode(dm.existingAsset.name)} from ${formatInlineCode(dm.existingAsset.filePath)}.`
+              : `   - **Action:** Avoid cross-feature importing directly from ${formatInlineCode(dm.existingAsset.filePath)}. Lift ${formatInlineCode(dm.existingAsset.name)} to ${sharedTargetHint} to share cleanly, or keep local if intentionally scoped.`,
           );
         }
       } else {
@@ -507,19 +543,89 @@ export function generateFixPrompt(run: ReviewRun, opts: FixPromptOptions): FixPr
     lines.push('');
   }
 
-  // Verification checklist
-  lines.push(isVi ? '## 4. Checklist kiểm tra trước khi push lại' : '## 4. Pre-Push Verification Checklist');
+  // Verification checklist — dynamically aligned with the repo's actual Golden Patterns & selected findings!
+  lines.push(
+    isVi ? '## 4. Checklist kiểm tra trước khi push lại' : '## 4. Pre-Push Verification Checklist',
+  );
   lines.push('');
+
+  const gp = run.repoDnaSummary?.goldenPatterns;
+  const hasTsFiles = Array.from(uniqueFiles).some((p) => /\.[cm]?[jt]sx?$/i.test(p));
+  const hasRxjsIssues = findings.some(
+    (f) => f.ruleId === 'ng-rxjs-subscribe-leak' || f.ruleId === 'ng-nested-subscribe',
+  );
+  const hasSecurityIssues = findings.some((f) => f.category === 'security');
+  const hasAnyOrConsole = findings.some(
+    (f) => f.ruleId === 'ts-explicit-any-or-ignore' || f.ruleId === 'ts-console-log',
+  );
+
+  const consistencyParts: string[] = [];
+  if (gp && structureAndConsistency.length > 0) {
+    if (gp.diStyle === 'inject') consistencyParts.push('DI (`inject()`)');
+    else if (gp.diStyle === 'constructor') consistencyParts.push('DI (`constructor`)');
+    if (gp.stateStyle === 'signals') consistencyParts.push('State (`Signals`)');
+    else if (gp.stateStyle === 'rxjs') consistencyParts.push('State (`RxJS`)');
+    if (gp.controlFlowStyle === 'modern-at') consistencyParts.push('Control Flow (`@if/@for`)');
+    else if (gp.controlFlowStyle === 'structural-star') {
+      consistencyParts.push('Control Flow (`*ngIf/*ngFor`)');
+    }
+    if (gp.changeDetectionDefault === 'OnPush') {
+      consistencyParts.push('`ChangeDetectionStrategy.OnPush`');
+    } else if (gp.changeDetectionDefault === 'Default') {
+      consistencyParts.push('`ChangeDetectionStrategy.Default`');
+    }
+  }
+
   if (isVi) {
-    lines.push('- [ ] Đã xóa hết file constant/helper trùng và cập nhật lại toàn bộ import sang thư mục chung.');
-    lines.push('- [ ] Đã đồng nhất DI (`inject()`), State, Control Flow (`@if/@for`) và `ChangeDetectionStrategy.OnPush` trên các file vừa sửa.');
-    lines.push('- [ ] Không còn `.subscribe()` bị leak, `any`, `console.log`, hoặc `[innerHTML]` chưa sanitize.');
-    lines.push('- [ ] Đã chạy typecheck (`tsc --noEmit`), build và unit test pass 100%.');
+    if (duplicateFindings.length > 0) {
+      lines.push(
+        '- [ ] Đã rà soát các constant/helper trùng lặp và tách/import từ thư mục dùng chung (không import chéo nội bộ giữa các feature).',
+      );
+    }
+    if (structureAndConsistency.length > 0) {
+      lines.push(
+        consistencyParts.length > 0
+          ? `- [ ] Đã đồng nhất ${consistencyParts.join(', ')} theo đúng chuẩn từng vùng kiến trúc của repo (giữ nguyên ngoại lệ hợp lệ giữa vùng standalone và NgModule nếu có).`
+          : '- [ ] Đã giữ đúng cấu trúc thư mục và quy ước kiến trúc nhất quán trong từng vùng của repo.',
+      );
+    }
+    if (hasRxjsIssues || hasSecurityIssues || hasAnyOrConsole) {
+      const checks: string[] = [];
+      if (hasRxjsIssues) checks.push('stream `.subscribe()` được dọn dẹp đúng vòng đời');
+      if (hasSecurityIssues) checks.push('không còn lỗ hổng bảo mật / XSS / SQLi / thiếu auth');
+      if (hasAnyOrConsole) checks.push('không còn `any` / `console.log` thừa');
+      lines.push(`- [ ] Đã xác minh: ${checks.join(', ')}.`);
+    }
+    lines.push(
+      hasTsFiles
+        ? '- [ ] Đã chạy typecheck (`tsc --noEmit`), build và unit test pass 100%.'
+        : '- [ ] Đã chạy kiểm tra biên dịch/lint, build và unit test pass 100%.',
+    );
   } else {
-    lines.push('- [ ] Removed all duplicate constant/helper files and replaced with shared imports.');
-    lines.push('- [ ] Aligned DI, state management, template control flow, and `ChangeDetectionStrategy.OnPush` across modified files.');
-    lines.push('- [ ] Verified zero leaked `.subscribe()` calls, `any`, `console.log`, or unsanitized `[innerHTML]`.');
-    lines.push('- [ ] Ran typecheck (`tsc --noEmit`), build, and unit tests with all checks passing.');
+    if (duplicateFindings.length > 0) {
+      lines.push(
+        '- [ ] Resolved duplicate constants/helpers via shared directories without introducing cross-feature private imports.',
+      );
+    }
+    if (structureAndConsistency.length > 0) {
+      lines.push(
+        consistencyParts.length > 0
+          ? `- [ ] Aligned ${consistencyParts.join(', ')} consistently within each architectural zone of the repository.`
+          : '- [ ] Verified folder structure and architectural conventions across modified files.',
+      );
+    }
+    if (hasRxjsIssues || hasSecurityIssues || hasAnyOrConsole) {
+      const checks: string[] = [];
+      if (hasRxjsIssues) checks.push('all long-lived `.subscribe()` streams cleaned up');
+      if (hasSecurityIssues) checks.push('zero security/XSS/SQLi/auth-boundary issues');
+      if (hasAnyOrConsole) checks.push('no leftover `any` or debug `console.log`');
+      lines.push(`- [ ] Verified: ${checks.join(', ')}.`);
+    }
+    lines.push(
+      hasTsFiles
+        ? '- [ ] Ran typecheck (`tsc --noEmit`), build, and unit tests with all checks passing.'
+        : '- [ ] Ran lint/compiler checks, build, and unit tests with all checks passing.',
+    );
   }
 
   return {

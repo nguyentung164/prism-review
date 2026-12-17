@@ -64,20 +64,15 @@ import {
   type VisualRegressionRequest
 } from '@prism/shared';
 import { estimateUnitsAiCost } from './ai/batch-reviewer.js';
-import { applyCrossExamToRun, runCrossExamination } from './ai/cross-exam.js';
 import { generateFixPrompt } from './ai/fix-prompt.js';
 import { createEmptyAiUsage, estimateQuickAiCost, mergeAiUsage, resolveReviewModels } from './ai/pricing.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
-import { analyzeAiSlopRadar, collectPrCommitTouchCounts } from './analyzer/ai-slop-radar.js';
 import { validateAstGrepPattern } from './analyzer/ast-grep-runner.js';
-import { analyzeFullStackMonorepo } from './analyzer/fullstack-bridge.js';
 import {
   buildArchifyBundle,
   buildArchitectureGraph,
-  exportArchifyStandaloneHtml,
   scanRepoDNA
 } from './analyzer/index.js';
-import { buildPrWalkthrough } from './analyzer/pr-walkthrough.js';
 import { AutopilotDaemon, createPipelinePreScanner } from './autopilot/autopilot-daemon.js';
 import {
   cleanupAllIsolatedWorkspaces,
@@ -107,10 +102,7 @@ import {
   type WorkingTreeWatcherHandle
 } from './git/index.js';
 import { getReviewCompletionTarget } from './git/github.js';
-import { CompanionBridgeManager, isAllowedCompanionOrigin } from './companion/companion-bridge.js';
-import { detectMcpClientStatuses, installMcpForClient } from './mcp/mcp-installer.js';
 import { getMcpConfigSnippet } from './mcp/mcp-server.js';
-import { runBackendApiVerification } from './testing/api-runner.js';
 import {
   captureAuthProfileInteractive,
   deleteAuthProfile,
@@ -118,9 +110,6 @@ import {
   listAuthProfiles,
   loadAuthStorageState
 } from './testing/auth-profiles.js';
-import { runLocalVerificationBenchmark } from './testing/benchmark-runner.js';
-import { generateIntentDrivenTestPlan } from './testing/prd-intent-planner.js';
-import { deleteRegressionMemoryEntry, listRegressionMemory } from './testing/regression-memory.js';
 import { exportPlaywrightSpecToRepo } from './testing/spec-exporter.js';
 import {
   applyVerificationHealLoopPatches,
@@ -149,11 +138,6 @@ import {
   importRepoRules,
   loadRepoGuidelinesBundle
 } from './rules/repo-guidelines.js';
-import {
-  learnTeamReviewMemory,
-  loadTeamMemoryProfile,
-  saveTeamMemoryRulesToRepo
-} from './rules/team-memory.js';
 import { getDb, type PrismDatabase } from './storage/db.js';
 import { runPrRuntimeVerification } from './testing/playwright-runner.js';
 import {
@@ -166,7 +150,6 @@ import {
 } from './testing/pr-healer.js';
 import { generatePrTestPlan } from './testing/pr-test-planner.js';
 import { analyzePrSelfHealing, applySelfHealingProposal } from './testing/self-healer.js';
-import { runVisualRegressionDiff } from './testing/visual-diff.js';
 
 const gzipAsync = promisify(zlib.gzip);
 const execFileAsync = promisify(execFileCb);
@@ -226,6 +209,10 @@ class BadRequestError extends HttpError {
 const STATIC_ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:1420',
   'http://localhost:1420',
+  'http://127.0.0.1:5173',
+  'http://localhost:5173',
+  'http://127.0.0.1:5174',
+  'http://localhost:5174',
   'http://127.0.0.1:47891',
   'http://localhost:47891',
   'tauri://localhost',
@@ -234,32 +221,47 @@ const STATIC_ALLOWED_ORIGINS = new Set([
 ]);
 
 const ALLOWED_LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const ALLOWED_DEV_LOOPBACK_PORTS = new Set(['1420', '5173', '5174', '47891']);
 
-function isAllowedOrigin(origin: string): boolean {
+function getExtraAllowedOriginsFromEnv(): Set<string> {
+  const raw = process.env.PRISM_ALLOWED_ORIGINS ?? '';
+  const extra = new Set<string>();
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (trimmed) extra.add(trimmed);
+  }
+  return extra;
+}
+
+function isAllowedOrigin(origin: string, serverPort?: number): boolean {
   const trimmed = origin.trim();
   if (!trimmed) return false;
   if (STATIC_ALLOWED_ORIGINS.has(trimmed)) return true;
+  if (getExtraAllowedOriginsFromEnv().has(trimmed)) return true;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:') return false;
     if (!ALLOWED_LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase())) return false;
     if (parsed.username || parsed.password) return false;
     if (parsed.pathname !== '/' || parsed.search || parsed.hash) return false;
-    return true;
+    const effectivePort = parsed.port || '80';
+    if (ALLOWED_DEV_LOOPBACK_PORTS.has(effectivePort)) return true;
+    if (serverPort && serverPort > 0 && effectivePort === String(serverPort)) return true;
+    return false;
   } catch {
     return false;
   }
 }
 
-function getAllowedRequestOrigin(req?: IncomingMessage): string | undefined {
+function getAllowedRequestOrigin(req?: IncomingMessage, serverPort?: number): string | undefined {
   const rawOrigin = typeof req?.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
   if (!rawOrigin) return undefined;
-  return isAllowedOrigin(rawOrigin) ? rawOrigin : undefined;
+  return isAllowedOrigin(rawOrigin, serverPort) ? rawOrigin : undefined;
 }
 
-function setCorsHeaders(res: ServerResponse, req?: IncomingMessage): void {
+function setCorsHeaders(res: ServerResponse, req?: IncomingMessage, serverPort?: number): void {
   res.setHeader('Vary', 'Origin');
-  const allowedOrigin = getAllowedRequestOrigin(req);
+  const allowedOrigin = getAllowedRequestOrigin(req, serverPort);
   if (allowedOrigin) {
     res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
@@ -298,7 +300,8 @@ function isEngineSseQueryTokenRoute(method: string, normalizedPathname: string):
     normalizedPathname === '/api/companion/stream' ||
     normalizedPathname === '/api/watch/working-tree' ||
     normalizedPathname.startsWith('/api/watch/') ||
-    /^\/api\/runs\/[^/]+\/stream$/.test(normalizedPathname)
+    /^\/api\/runs\/[^/]+\/stream$/.test(normalizedPathname) ||
+    /^\/api\/workspaces\/[^/]+\/stream$/.test(normalizedPathname)
   );
 }
 
@@ -981,15 +984,12 @@ export interface PrismServerHandle {
   db: PrismDatabase;
   pipeline: ReviewPipelineManager;
   autopilot: AutopilotDaemon;
-  companionBridge: CompanionBridgeManager;
   close: () => Promise<void>;
 }
 
 export interface CreatePrismServerOptions {
   port?: number;
   autopilotConfigPath?: string;
-  companionStatePath?: string;
-  companionPort?: number;
   enableOsNotifications?: boolean;
   authToken?: string;
 }
@@ -1019,7 +1019,6 @@ export function createPrismServer(
   server: http.Server;
   pipeline: ReviewPipelineManager;
   autopilot: AutopilotDaemon;
-  companionBridge: CompanionBridgeManager;
   workspaceRunner: WorkspaceRunnerManager;
 } {
   const pipeline = new ReviewPipelineManager(db);
@@ -1032,15 +1031,7 @@ export function createPrismServer(
           `prism-autopilot-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`
         )
       : undefined;
-  const tempCompanionStatePath =
-    !options.companionStatePath && isEphemeral
-      ? path.join(
-          os.tmpdir(),
-          `prism-companion-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`
-        )
-      : undefined;
   const autopilotConfigPath = options.autopilotConfigPath ?? tempAutopilotConfigPath;
-  const companionStatePath = options.companionStatePath ?? tempCompanionStatePath;
   const enableOsNotifications =
     options.enableOsNotifications ??
     (process.platform === 'darwin' &&
@@ -1069,12 +1060,38 @@ export function createPrismServer(
     staleArchGraphRuns.add(runId);
     staleSlopRadarRuns.add(runId);
   };
+  const safePatchRunArtifact = (
+    runId: string,
+    mutate: (latestRun: ReviewRun) => void
+  ): boolean => {
+    if (pipeline.isRunDeleted(runId)) return false;
+    const latest = db.getRun(runId);
+    if (!latest) return false;
+    mutate(latest);
+    db.saveRun(latest);
+    return true;
+  };
+  const setBoundedVerificationEntry = (
+    runId: string,
+    entry: {
+      verification?: PrRuntimeVerificationRun;
+      apiReport?: BackendApiVerificationReport;
+      prdMarkdown?: string;
+      baseUrl?: string;
+    }
+  ): void => {
+    latestVerificationByRun.delete(runId);
+    latestVerificationByRun.set(runId, entry);
+    while (latestVerificationByRun.size > 20) {
+      const oldestKey = latestVerificationByRun.keys().next().value;
+      if (!oldestKey) break;
+      latestVerificationByRun.delete(oldestKey);
+    }
+  };
   const expectedAuthToken =
     (options.authToken ?? process.env.PRISM_ENGINE_TOKEN ?? '').trim() || undefined;
   let cachedEnv: { status: EnvironmentStatus; at: number } | null = null;
   let pendingLaunchTarget: { target: LaunchTarget; storedAt: number } | null = null;
-
-  let companionBridge!: CompanionBridgeManager;
 
   const isKnownReviewedRepo = async (realRepo: string): Promise<boolean> => {
     const candidates = new Set<string>();
@@ -1096,68 +1113,25 @@ export function createPrismServer(
     return false;
   };
 
-  const trackRunLifecycleNotifications = (
-    runId: string,
-    companionDevice: CompanionPairedDevice | null
-  ): void => {
-    companionBridge.broadcastToMobile({
-      type: 'runs_changed',
-      runId,
-      ts: Date.now()
-    });
-    if (companionDevice) {
-      companionBridge.notifyDeviceActivity(companionDevice, 'run_started', { runId });
-    }
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      unsubDone();
-      companionBridge.broadcastToMobile({
-        type: 'runs_changed',
-        runId,
-        ts: Date.now()
-      });
-      if (companionDevice) {
-        companionBridge.notifyDeviceActivity(companionDevice, 'run_completed', { runId });
-      }
-    };
-    const unsubDone = pipeline.subscribe(
-      runId,
-      (ev) => {
-        if (ev.stage === 'completed' || ev.stage === 'error' || ev.stage === 'paused-rate-limit') {
-          finish();
-        }
-      },
-      (updatedRun) => {
-        if (updatedRun.status !== 'running') {
-          finish();
-        }
-      }
-    );
-    const currentStatus = db.getRunStatus(runId);
-    if (currentStatus && currentStatus !== 'running') {
-      finish();
-    }
-  };
-
   const handleRequest = async (
     req: IncomingMessage,
-    res: ServerResponse,
-    companionDevice: CompanionPairedDevice | null
+    res: ServerResponse
   ): Promise<void> => {
     const replyJson = (statusCode: number, data: unknown) => sendJson(res, statusCode, data, req);
     const replyError = (statusCode: number, message: string) =>
       sendError(res, statusCode, message, req);
 
     try {
-      const isCompanion = companionDevice !== null;
+      const isCompanion = false;
+      const addrObj = server.address();
+      const activeServerPort =
+        typeof addrObj === 'object' && addrObj ? addrObj.port : options.port;
       if (!isCompanion) {
         // Strict Origin allowlist guard: reject any cross-origin request from untrusted origins with 403 (no CORS header).
         // Requests with NO Origin header (curl/CLI/tests/same-origin) remain allowed.
         const rawOrigin =
           typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
-        if (rawOrigin !== undefined && !isAllowedOrigin(rawOrigin)) {
+        if (rawOrigin !== undefined && !isAllowedOrigin(rawOrigin, activeServerPort)) {
           res.statusCode = 403;
           res.setHeader('Vary', 'Origin');
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -1170,7 +1144,7 @@ export function createPrismServer(
           return;
         }
 
-        setCorsHeaders(res, req);
+        setCorsHeaders(res, req, activeServerPort);
       }
 
       const method = (req.method ?? 'GET').toUpperCase();
@@ -1273,95 +1247,6 @@ export function createPrismServer(
         return;
       }
 
-      // ── Remote Companion Bridge Admin Routes (Desktop loopback ONLY) ───
-      if (!isCompanion && pathname.startsWith('/api/companion')) {
-        if (method === 'GET' && pathname === '/api/companion/stream') {
-          const allowedOrigin = getAllowedRequestOrigin(req);
-          res.writeHead(200, {
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-            Connection: 'keep-alive',
-            Vary: 'Origin',
-            'X-Accel-Buffering': 'no',
-            ...(allowedOrigin
-              ? {
-                  'Access-Control-Allow-Origin': allowedOrigin,
-                  'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-                  'Access-Control-Allow-Headers':
-                    'Content-Type, Authorization, X-Requested-With, X-Prism-Token'
-                }
-              : {})
-          });
-          res.flushHeaders?.();
-
-          const sendEvent = (eventName: string, payload: unknown) => {
-            if (res.writableEnded || res.destroyed) return;
-            res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
-          };
-          sendEvent('snapshot', { type: 'snapshot', status: companionBridge.getStatus() });
-          const unsubscribe = companionBridge.subscribe((ev) => {
-            sendEvent(ev.type, ev);
-          });
-          const heartbeat = setInterval(() => {
-            if (res.writableEnded || res.destroyed) {
-              clearInterval(heartbeat);
-              return;
-            }
-            res.write(': ping\n\n');
-          }, 25_000);
-          req.on('close', () => {
-            clearInterval(heartbeat);
-            unsubscribe();
-          });
-          return;
-        }
-        if (method === 'GET' && pathname === '/api/companion/status') {
-          await replyJson(200, companionBridge.getStatus());
-          return;
-        }
-        if (method === 'POST' && pathname === '/api/companion/enable') {
-          const body = await readJsonBody<{
-            port?: number;
-            permissionMode?: CompanionPermissionMode;
-          }>(req);
-          const status = await companionBridge.enable({
-            port: typeof body.port === 'number' ? body.port : undefined,
-            permissionMode: body.permissionMode
-          });
-          await replyJson(200, status);
-          return;
-        }
-        if (method === 'POST' && pathname === '/api/companion/disable') {
-          const status = await companionBridge.disable();
-          await replyJson(200, status);
-          return;
-        }
-        if (method === 'POST' && pathname === '/api/companion/pairing-code') {
-          const body = await readJsonBody<{
-            permissionMode?: CompanionPermissionMode;
-            ttlSeconds?: number;
-          }>(req);
-          const offer = await companionBridge.createPairingOffer({
-            permissionMode: body.permissionMode,
-            ttlSeconds: body.ttlSeconds
-          });
-          await replyJson(200, offer);
-          return;
-        }
-        if (method === 'DELETE' && pathname === '/api/companion/devices') {
-          const revokedCount = companionBridge.revokeAllDevices();
-          await replyJson(200, { revokedCount, status: companionBridge.getStatus() });
-          return;
-        }
-        const deviceMatch = pathname.match(/^\/api\/companion\/devices\/([^/]+)$/);
-        if (method === 'DELETE' && deviceMatch) {
-          const deviceId = safeDecodeParam(deviceMatch[1]);
-          const revoked = companionBridge.revokeDevice(deviceId);
-          await replyJson(200, { revoked, status: companionBridge.getStatus() });
-          return;
-        }
-      }
-
       // ── GET /api/health ────────────────────────────────────────────────
       if (method === 'GET' && pathname === '/api/health') {
         const refresh = url.searchParams.get('refresh') === '1';
@@ -1422,6 +1307,10 @@ export function createPrismServer(
 
       // ── POST /api/repo/delete-branch { repoPath, branch, force?, checkoutBase? } ──
       if (method === 'POST' && pathname === '/api/repo/delete-branch') {
+        if (isCompanion) {
+          await replyError(403, 'Branch deletion is restricted to Desktop.');
+          return;
+        }
         const body = await readJsonBody<DeleteLocalBranchRequest>(req);
         if (!body?.repoPath || !body?.branch) {
           await replyError(400, 'Thiếu repoPath hoặc branch');
@@ -1721,9 +1610,18 @@ export function createPrismServer(
 
       // ── GET /api/rules/discover?repoPath=...&extraFile=... ─────────────
       if (method === 'GET' && pathname === '/api/rules/discover') {
+        if (isCompanion) {
+          await replyError(403, 'Rule discovery is restricted to Desktop.');
+          return;
+        }
         const repoPath = url.searchParams.get('repoPath');
         if (!repoPath) {
           await replyError(400, 'Query parameter repoPath is required');
+          return;
+        }
+        const validated = await validateGitRepoPath(repoPath);
+        if (!validated.ok) {
+          await replyError(validated.statusCode, validated.error);
           return;
         }
         const extraFiles = url.searchParams
@@ -1731,7 +1629,7 @@ export function createPrismServer(
           .map((s) => s.trim())
           .filter(Boolean);
         const discovered = await discoverRepoInstructions(
-          repoPath,
+          validated.realRepoPath,
           extraFiles.length > 0 ? extraFiles : undefined
         );
         await replyJson(200, discovered);
@@ -1788,13 +1686,6 @@ export function createPrismServer(
 
       // ── Remote Repo & Isolated PR Workspaces (Desktop loopback only) ───
       if (pathname === '/api/workspaces' || pathname.startsWith('/api/workspaces/')) {
-        if (companionDevice) {
-          await replyError(
-            403,
-            'Quản lý thư mục PR cô lập và chạy lệnh local chỉ khả dụng trên ứng dụng Desktop.'
-          );
-          return;
-        }
 
         // POST /api/workspaces/remote/inspect
         if (method === 'POST' && pathname === '/api/workspaces/remote/inspect') {
@@ -1908,6 +1799,10 @@ export function createPrismServer(
         // POST /api/workspaces/:workspaceId/run
         const wsRunMatch = pathname.match(/^\/api\/workspaces\/([^/]+)\/run$/);
         if (method === 'POST' && wsRunMatch) {
+          if (isCompanion) {
+            await replyError(403, 'Running workspace shell commands is restricted to Desktop.');
+            return;
+          }
           const workspaceId = safeDecodeParam(wsRunMatch[1]);
           const ws = await getIsolatedWorkspaceById(workspaceId, workspaceRunner, {
             includeSize: false,
@@ -1981,17 +1876,24 @@ export function createPrismServer(
             writeEvent(ev.type, ev);
           });
           const heartbeat = setInterval(() => {
-            if (!res.writableEnded && !res.destroyed) {
-              res.write(': keepalive\n\n');
+            if (res.writableEnded || res.destroyed) {
+              cleanup();
+              return;
             }
+            res.write(': keepalive\n\n');
           }, 15_000);
+          heartbeat.unref?.();
           const cleanup = () => {
             clearInterval(heartbeat);
             unsub();
             activeWatchCleanups.delete(cleanup);
+            if (!res.writableEnded && !res.destroyed) {
+              res.end();
+            }
           };
           activeWatchCleanups.add(cleanup);
           req.on('close', cleanup);
+          res.on('close', cleanup);
           return;
         }
 
@@ -2181,6 +2083,10 @@ export function createPrismServer(
 
       // ── POST /api/rules { repoPath, rule } ─────────────────────────────
       if (method === 'POST' && pathname === '/api/rules') {
+        if (isCompanion) {
+          await replyError(403, 'Modifying project rules is restricted to Desktop.');
+          return;
+        }
         const body = await readJsonBody<{ repoPath?: string; rule?: ReviewRule }>(req);
         if (!body.repoPath || !body.rule) {
           await replyError(400, 'repoPath and rule are required');
@@ -2727,31 +2633,8 @@ export function createPrismServer(
         return;
       }
 
-      // ── GET /api/mcp/status & POST /api/mcp/install (1-Click IDE MCP) ──
-      if (!isCompanion && method === 'GET' && pathname === '/api/mcp/status') {
-        await replyJson(200, { targets: detectMcpClientStatuses() });
-        return;
-      }
-      if (!isCompanion && method === 'POST' && pathname === '/api/mcp/install') {
-        const body = await readJsonBody<{ client?: string }>(req);
-        const validClients = new Set(['cursor', 'claude-code', 'codex', 'windsurf', 'vscode']);
-        if (!body?.client || !validClients.has(body.client)) {
-          await replyError(400, 'Invalid client: must be cursor, claude-code, codex, windsurf, or vscode');
-          return;
-        }
-        try {
-          const result = installMcpForClient(
-            body.client as 'cursor' | 'claude-code' | 'codex' | 'windsurf' | 'vscode'
-          );
-          await replyJson(200, result);
-        } catch (err) {
-          await replyError(400, err instanceof Error ? err.message : String(err));
-        }
-        return;
-      }
-
-      // ── Verification v2 Global Routes (Dev Servers, Auth Profiles, Regression, Benchmark) ──
-      if (!isCompanion && pathname.startsWith('/api/verification/')) {
+      // ── Verification Global Routes (Dev Servers, Auth Profiles, Heal Loop Apply/Undo) ──
+      if (pathname.startsWith('/api/verification/')) {
         if (method === 'GET' && pathname === '/api/verification/dev-servers') {
           const servers = await detectRunningDevServers();
           await replyJson(200, { servers });
@@ -2816,32 +2699,6 @@ export function createPrismServer(
           await replyJson(200, { deleted });
           return;
         }
-        if (method === 'GET' && pathname === '/api/verification/regression-memory') {
-          const rawRepoPath = url.searchParams.get('repoPath')?.trim() || undefined;
-          const canonicalRepo = rawRepoPath
-            ? await canonicalizeRepoPathForLookup(rawRepoPath)
-            : undefined;
-          const entries = listRegressionMemory(canonicalRepo);
-          await replyJson(200, { entries });
-          return;
-        }
-        const delRegMatch = pathname.match(/^\/api\/verification\/regression-memory\/([^/]+)$/);
-        if (method === 'DELETE' && delRegMatch) {
-          const entryId = safeDecodeParam(delRegMatch[1]);
-          const deleted = deleteRegressionMemoryEntry(entryId);
-          if (!deleted) {
-            await replyError(404, `Regression memory entry ${entryId} not found`);
-            return;
-          }
-          await replyJson(200, { deleted: true, id: entryId });
-          return;
-        }
-        if (method === 'POST' && pathname === '/api/verification/benchmark') {
-          const body = await readJsonBody<{ repoPath?: string }>(req);
-          const report = await runLocalVerificationBenchmark(body?.repoPath || process.cwd());
-          await replyJson(200, report);
-          return;
-        }
         const applyLoopMatch = pathname.match(/^\/api\/verification\/heal-loop\/([^/]+)\/apply$/);
         if (method === 'POST' && applyLoopMatch) {
           const loopId = safeDecodeParam(applyLoopMatch[1]);
@@ -2882,6 +2739,10 @@ export function createPrismServer(
 
       // ── POST /api/open-in-editor ───────────────────────────────────────
       if (method === 'POST' && pathname === '/api/open-in-editor') {
+        if (isCompanion) {
+          await replyError(403, 'Opening local IDE is restricted to Desktop.');
+          return;
+        }
         const body = await readJsonBody<Partial<OpenInEditorRequest>>(req);
         if (
           typeof body.repoPath !== 'string' ||
@@ -2948,11 +2809,7 @@ export function createPrismServer(
         }
         const resolvedRepoPath = validated.realRepoPath;
 
-        const allowedOrigin = isCompanion
-          ? typeof req.headers.origin === 'string' && isAllowedCompanionOrigin(req.headers.origin)
-            ? req.headers.origin.trim()
-            : undefined
-          : getAllowedRequestOrigin(req);
+        const allowedOrigin = getAllowedRequestOrigin(req, activeServerPort);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -2963,7 +2820,7 @@ export function createPrismServer(
                 'Access-Control-Allow-Origin': allowedOrigin,
                 'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
                 'Access-Control-Allow-Headers':
-                  'Content-Type, Authorization, X-Requested-With, X-Prism-Token, X-Prism-Companion-Token'
+                  'Content-Type, Authorization, X-Requested-With, X-Prism-Token'
               }
             : {})
         });
@@ -3107,10 +2964,6 @@ export function createPrismServer(
         let preparedWorkspaceDetail: Awaited<ReturnType<typeof getIsolatedWorkspaceById>> | undefined;
 
         if (!body.resumeRunId && (hasRemoteUrl || hasWorkspaceId || (body.isolateWorkspace && !body.workingTreeMode))) {
-          if (companionDevice) {
-            await replyError(403, 'Creating isolated workspaces is only available on Desktop loopback');
-            return;
-          }
           if (hasWorkspaceId) {
             const ws = await getIsolatedWorkspaceById(body.workspaceId!.trim(), workspaceRunner, {
               includeSize: false,
@@ -3218,7 +3071,6 @@ export function createPrismServer(
         }
         staleArchGraphRuns.delete(result.runId);
         staleSlopRadarRuns.delete(result.runId);
-        trackRunLifecycleNotifications(result.runId, companionDevice);
         await replyJson(200, {
           ...result,
           repoPath: validatedRepo.realRepoPath,
@@ -3256,7 +3108,6 @@ export function createPrismServer(
           codexModel: body.codexModel,
           smartScope: true
         });
-        trackRunLifecycleNotifications(runId, companionDevice);
         await replyJson(200, { runId, repoPath: demo.repoPath });
         return;
       }
@@ -3271,11 +3122,7 @@ export function createPrismServer(
           return;
         }
 
-        const allowedOrigin = isCompanion
-          ? typeof req.headers.origin === 'string' && isAllowedCompanionOrigin(req.headers.origin)
-            ? req.headers.origin.trim()
-            : undefined
-          : getAllowedRequestOrigin(req);
+        const allowedOrigin = getAllowedRequestOrigin(req, activeServerPort);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -3286,7 +3133,7 @@ export function createPrismServer(
                 'Access-Control-Allow-Origin': allowedOrigin,
                 'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
                 'Access-Control-Allow-Headers':
-                  'Content-Type, Authorization, X-Requested-With, X-Prism-Token, X-Prism-Companion-Token'
+                  'Content-Type, Authorization, X-Requested-With, X-Prism-Token'
               }
             : {})
         });
@@ -3367,16 +3214,6 @@ export function createPrismServer(
       if (method === 'POST' && cancelMatch) {
         const runId = safeDecodeParam(cancelMatch[1]);
         const ok = pipeline.cancelRun(runId) || db.cancelStaleRunningRun(runId);
-        if (ok) {
-          companionBridge.broadcastToMobile({
-            type: 'runs_changed',
-            runId,
-            ts: Date.now()
-          });
-          if (companionDevice) {
-            companionBridge.notifyDeviceActivity(companionDevice, 'run_cancelled', { runId });
-          }
-        }
         await replyJson(200, { ok });
         return;
       }
@@ -3400,11 +3237,6 @@ export function createPrismServer(
             customFocus: body.customFocus
           });
           invalidateRunDerivedCaches(runId);
-          companionBridge.broadcastToMobile({
-            type: 'finding_updated',
-            runId,
-            ts: Date.now()
-          });
           await replyJson(200, result);
         } catch (err) {
           const status = (err as { statusCode?: number })?.statusCode;
@@ -3492,18 +3324,6 @@ export function createPrismServer(
         invalidateRunDerivedCaches(runId);
 
         const resp: CreateManualFindingResponse = { finding, summary };
-        if (companionDevice) {
-          companionBridge.notifyDeviceActivity(companionDevice, 'finding_created', {
-            runId,
-            findingId: finding.id
-          });
-        }
-        companionBridge.broadcastToMobile({
-          type: 'finding_updated',
-          runId,
-          findingId: finding.id,
-          ts: Date.now()
-        });
         await replyJson(200, resp);
         return;
       }
@@ -3567,12 +3387,8 @@ export function createPrismServer(
         }
 
         // Batch auto-save / exact-ID undo FalsePositiveSuppression in .review-rules/suppressions.json
-        // In Companion triage-only mode, NEVER write or mutate local files on host disk (SQLite only).
-        const isCompanionTriageOnly =
-          companionDevice !== null &&
-          companionBridge.getEffectivePermissionMode(companionDevice) === 'triage-only';
         const repoPath = db.getRunRepoPath(runId);
-        if (repoPath && !isCompanionTriageOnly) {
+        if (repoPath) {
           const updatedById = new Map(result.updated.map((f) => [f.id, f]));
           const supInputs: Array<{ findingId: string; supId: string; input: SuppressionInput }> = [];
           for (const item of body.updates) {
@@ -3623,18 +3439,6 @@ export function createPrismServer(
             }
           }
         }
-
-        if (companionDevice) {
-          companionBridge.notifyDeviceActivity(companionDevice, 'findings_batch_updated', {
-            runId,
-            count: result.updated.length
-          });
-        }
-        companionBridge.broadcastToMobile({
-          type: 'finding_updated',
-          runId,
-          ts: Date.now()
-        });
 
         await replyJson(200, result);
         return;
@@ -3694,21 +3498,6 @@ export function createPrismServer(
           }
         }
 
-        if (companionDevice) {
-          companionBridge.notifyDeviceActivity(companionDevice, 'finding_updated', {
-            runId,
-            findingId,
-            decision: responseFinding.decision
-          });
-        }
-        companionBridge.broadcastToMobile({
-          type: 'finding_updated',
-          runId,
-          findingId,
-          decision: responseFinding.decision,
-          ts: Date.now()
-        });
-
         const resp: ApplyLocalFixResponse = {
           patch,
           finding: responseFinding,
@@ -3729,19 +3518,6 @@ export function createPrismServer(
           return;
         }
         invalidateRunDerivedCaches(runId);
-        if (companionDevice) {
-          companionBridge.notifyDeviceActivity(companionDevice, 'finding_deleted', {
-            runId,
-            findingId
-          });
-        }
-        companionBridge.broadcastToMobile({
-          type: 'finding_updated',
-          runId,
-          findingId,
-          reason: 'finding_deleted',
-          ts: Date.now()
-        } as CompanionMobileSyncEvent);
         const resp: DeleteManualFindingResponse = { deletedId: findingId, summary };
         await replyJson(200, resp);
         return;
@@ -3787,16 +3563,12 @@ export function createPrismServer(
         }
         const prevSuppressionId = db.getFindingSuppressionId(runId, findingId);
         const repoPath = db.getRunRepoPath(runId);
-        const isCompanionTriageOnly =
-          companionDevice !== null &&
-          companionBridge.getEffectivePermissionMode(companionDevice) === 'triage-only';
 
         let createdSuppressionId: string | null = null;
         let preloadedFindingForSup: Finding | undefined;
 
         // Write FalsePositiveSuppression to disk BEFORE committing DB decision so a disk error never desyncs SQLite.
-        // In Companion triage-only mode, NEVER write .review-rules/suppressions.json to disk (SQLite decision only).
-        if (body.decision === 'false-positive' && repoPath && !isCompanionTriageOnly) {
+        if (body.decision === 'false-positive' && repoPath) {
           if (prevSuppressionId) {
             deleteSuppression(repoPath, prevSuppressionId);
           }
@@ -3823,9 +3595,9 @@ export function createPrismServer(
         const updatedPair = db.updateFindingDecisionWithSummary(runId, findingId, {
           decision: body.decision,
           editedMessage: body.editedMessage,
-          ...(body.decision === 'false-positive' && !isCompanionTriageOnly
+          ...(body.decision === 'false-positive'
             ? { suppressionId: createdSuppressionId }
-            : body.decision !== undefined && prevDecision === 'false-positive' && !isCompanionTriageOnly
+            : body.decision !== undefined && prevDecision === 'false-positive'
               ? { suppressionId: null }
               : {})
         });
@@ -3843,7 +3615,6 @@ export function createPrismServer(
         // On Undo away from false-positive, delete ONLY the exact suppression created for this finding
         if (
           repoPath &&
-          !isCompanionTriageOnly &&
           body.decision !== undefined &&
           body.decision !== 'false-positive' &&
           prevDecision === 'false-positive'
@@ -3854,21 +3625,6 @@ export function createPrismServer(
             removeLegacyLineSuppressionOnly(repoPath, updatedPair.finding);
           }
         }
-
-        if (companionDevice) {
-          companionBridge.notifyDeviceActivity(companionDevice, 'finding_updated', {
-            runId,
-            findingId,
-            decision: body.decision
-          });
-        }
-        companionBridge.broadcastToMobile({
-          type: 'finding_updated',
-          runId,
-          findingId,
-          decision: body.decision,
-          ts: Date.now()
-        });
 
         // Return both `{ finding, summary, suppressionId? }` and backward-compatible top-level Finding fields
         await replyJson(200, {
@@ -3903,13 +3659,6 @@ export function createPrismServer(
         /^\/api\/runs\/([^/]+)\/github-pending-review\/(\d+)$/
       );
       if (method === 'DELETE' && deletePendingReviewMatch) {
-        if (
-          companionDevice &&
-          companionBridge.getEffectivePermissionMode(companionDevice) === 'triage-only'
-        ) {
-          await replyError(403, 'Companion device in triage-only mode cannot delete GitHub reviews.');
-          return;
-        }
         const runId = safeDecodeParam(deletePendingReviewMatch[1]);
         const reviewId = Number(deletePendingReviewMatch[2]);
         const run = db.getRun(runId);
@@ -3931,10 +3680,6 @@ export function createPrismServer(
 
       const completionMatch = pathname.match(/^\/api\/runs\/([^/]+)\/review-completion$/);
       if (completionMatch && (method === 'GET' || method === 'POST')) {
-        if (companionDevice) {
-          await replyError(403, 'Review completion is available in PrismReview Desktop.');
-          return;
-        }
         const runId = safeDecodeParam(completionMatch[1]);
         const run = db.getRun(runId);
         if (!run) {
@@ -4086,11 +3831,7 @@ export function createPrismServer(
         const existingComments = liveComments ?? run.githubComments ?? [];
         const allPrFiles = run.units.flatMap((u) => u.files);
 
-        const effectivePublishMode =
-          companionDevice &&
-          companionBridge.getEffectivePermissionMode(companionDevice) === 'triage-only'
-            ? 'pending-draft'
-            : (body.mode ?? 'pending-draft');
+        const effectivePublishMode = body.mode ?? 'pending-draft';
 
         const publishResult = await publishGitHubReview(
           run.repoPath,
@@ -4121,10 +3862,6 @@ export function createPrismServer(
               db.saveRun(latestRun);
             }
           }
-        }
-
-        if (companionDevice && publishResult.success) {
-          companionBridge.notifyDeviceActivity(companionDevice, 'github_published', { runId });
         }
 
         await replyJson(200, publishResult);
@@ -4177,39 +3914,12 @@ export function createPrismServer(
         }
         const graph = buildArchitectureGraph(hydrated.run);
         if (canRebuildGraph || !run.architectureGraph) {
-          run.architectureGraph = graph;
-          db.saveRun(run);
+          safePatchRunArtifact(runId, (latest) => {
+            latest.architectureGraph = graph;
+          });
         }
         staleArchGraphRuns.delete(runId);
         await replyJson(200, graph);
-        return;
-      }
-
-      // ── GET /api/runs/:runId/archify/export-html ───────────────────────
-      // MUST be checked BEFORE /api/runs/:runId/archify
-      const archifyExportMatch = pathname.match(/^\/api\/runs\/([^/]+)\/archify\/export-html$/);
-      if (method === 'GET' && archifyExportMatch) {
-        const runId = safeDecodeParam(archifyExportMatch[1]);
-        const run = db.getRun(runId);
-        if (!run) {
-          await replyError(404, `Run ${runId} not found`);
-          return;
-        }
-        const hydrated = await hydrateRunFileContentsWithStatus(run);
-        const canRebuildGraph =
-          hydrated.repoAvailable && (hydrated.hydratableCount === 0 || hydrated.hydratedCount > 0);
-        if (url.searchParams.get('refresh') === '1' || staleArchGraphRuns.has(runId)) {
-          if (canRebuildGraph || !run.architectureGraph) {
-            const freshGraph = buildArchitectureGraph(hydrated.run);
-            hydrated.run.architectureGraph = freshGraph;
-            run.architectureGraph = freshGraph;
-            db.saveRun(run);
-          }
-          staleArchGraphRuns.delete(runId);
-        }
-        const bundle = buildArchifyBundle(hydrated.run);
-        const exported = exportArchifyStandaloneHtml(bundle);
-        await replyJson(200, exported);
         return;
       }
 
@@ -4229,8 +3939,9 @@ export function createPrismServer(
           if (canRebuildGraph || !run.architectureGraph) {
             const freshGraph = buildArchitectureGraph(hydrated.run);
             hydrated.run.architectureGraph = freshGraph;
-            run.architectureGraph = freshGraph;
-            db.saveRun(run);
+            safePatchRunArtifact(runId, (latest) => {
+              latest.architectureGraph = freshGraph;
+            });
           }
           staleArchGraphRuns.delete(runId);
         }
@@ -4274,32 +3985,7 @@ export function createPrismServer(
             authHeaders: body?.authHeaders,
             targetUrl: body?.apiBaseUrl?.trim() || body?.baseUrl?.trim()
           });
-          let plan = body?.prdMarkdown?.trim()
-            ? await generateIntentDrivenTestPlan(run, {
-                baseUrl: body.baseUrl,
-                prdMarkdown: body.prdMarkdown,
-                includeRegressionMemory: true,
-                db
-              })
-            : generatePrTestPlan(run, { baseUrl: body?.baseUrl });
-          // If caller passed testCaseIds targeting inferred PRD or regression-memory cases without prdMarkdown,
-          // automatically switch to intent-driven plan so verify-runtime does not return 0/0 passed.
-          if (
-            !body?.prdMarkdown?.trim() &&
-            Array.isArray(body?.testCaseIds) &&
-            body.testCaseIds.length > 0
-          ) {
-            const planIds = new Set(plan.testCases.map((tc) => tc.id));
-            if (body.testCaseIds.some((id) => !planIds.has(id))) {
-              const cachedPrd = latestVerificationByRun.get(runId)?.prdMarkdown;
-              plan = await generateIntentDrivenTestPlan(run, {
-                baseUrl: body?.baseUrl,
-                prdMarkdown: cachedPrd,
-                includeRegressionMemory: true,
-                db
-              });
-            }
-          }
+          const plan = generatePrTestPlan(run, { baseUrl: body?.baseUrl });
           const verifyReq: RunPrVerificationRequest = {
             ...(body ?? {}),
             ...(resolvedAuth.authProfileId ? { authProfileId: resolvedAuth.authProfileId } : {}),
@@ -4307,7 +3993,7 @@ export function createPrismServer(
           };
           const result = await runPrRuntimeVerification(run, plan, verifyReq);
           const prevVerify = latestVerificationByRun.get(runId);
-          latestVerificationByRun.set(runId, {
+          setBoundedVerificationEntry(runId, {
             ...prevVerify,
             verification: result,
             ...(result.apiReport ? { apiReport: result.apiReport } : {}),
@@ -4324,95 +4010,9 @@ export function createPrismServer(
         return;
       }
 
-      // ── POST /api/runs/:runId/prd-plan ─────────────────────────────────
-      const prdPlanMatch = pathname.match(/^\/api\/runs\/([^/]+)\/prd-plan$/);
-      if (!isCompanion && method === 'POST' && prdPlanMatch) {
-        const runId = safeDecodeParam(prdPlanMatch[1]);
-        const run = db.getRun(runId);
-        if (!run) {
-          await replyError(404, `Run ${runId} not found`);
-          return;
-        }
-        const body = await readJsonBody<{
-          baseUrl?: string;
-          prdMarkdown?: string;
-          useAi?: boolean;
-          provider?: 'claude-cli' | 'codex-cli';
-          includeRegressionMemory?: boolean;
-        }>(req);
-        const plan = await generateIntentDrivenTestPlan(run, { ...(body ?? {}), db });
-        const prevVerify = latestVerificationByRun.get(runId);
-        latestVerificationByRun.set(runId, {
-          ...prevVerify,
-          ...(body?.prdMarkdown?.trim() ? { prdMarkdown: body.prdMarkdown } : {}),
-          ...(body?.baseUrl?.trim() ? { baseUrl: body.baseUrl } : {})
-        });
-        await replyJson(200, plan);
-        return;
-      }
-
-      // ── POST /api/runs/:runId/api-verify ───────────────────────────────
-      const apiVerifyMatch = pathname.match(/^\/api\/runs\/([^/]+)\/api-verify$/);
-      if (!isCompanion && method === 'POST' && apiVerifyMatch) {
-        const runId = safeDecodeParam(apiVerifyMatch[1]);
-        const run = db.getRun(runId);
-        if (!run) {
-          await replyError(404, `Run ${runId} not found`);
-          return;
-        }
-        const body = await readJsonBody<{
-          apiBaseUrl?: string;
-          authProfileId?: string;
-          bearerToken?: string;
-          cookieHeader?: string;
-          authHeaders?: Record<string, string>;
-        }>(req);
-        if (!body?.apiBaseUrl?.trim()) {
-          await replyError(400, 'apiBaseUrl is required');
-          return;
-        }
-        try {
-          new URL(body.apiBaseUrl.trim());
-        } catch {
-          await replyError(400, `Invalid apiBaseUrl: ${body.apiBaseUrl}`);
-          return;
-        }
-        try {
-          const resolvedAuth = await resolveVerificationAuth({
-            authProfileId: body.authProfileId,
-            bearerToken: body.bearerToken,
-            cookieHeader: body.cookieHeader,
-            authHeaders: body.authHeaders,
-            targetUrl: body.apiBaseUrl.trim()
-          });
-
-          // Pass storageState cookies into api-runner for per-endpoint RFC 6265 filtering
-          // (Path=/api -> /api/orders, rejects expires=0 & IP-suffix .0.0.1, enforces Secure)
-          const report = await runBackendApiVerification(run, {
-            apiBaseUrl: body.apiBaseUrl.trim(),
-            storageStateCookies: resolvedAuth.storageStateCookies,
-            cookieHeader: resolvedAuth.cookieHeader,
-            bearerToken: resolvedAuth.bearerToken,
-            authHeaders: resolvedAuth.authHeaders
-          });
-          const prevVerify = latestVerificationByRun.get(runId);
-          latestVerificationByRun.set(runId, {
-            ...prevVerify,
-            apiReport: report
-          });
-          await replyJson(200, report);
-        } catch (err) {
-          await replyError(
-            extractErrorStatusCode(err, 400),
-            err instanceof Error ? err.message : String(err)
-          );
-        }
-        return;
-      }
-
       // ── POST /api/runs/:runId/heal-loop ────────────────────────────────
       const healLoopMatch = pathname.match(/^\/api\/runs\/([^/]+)\/heal-loop$/);
-      if (!isCompanion && method === 'POST' && healLoopMatch) {
+      if (method === 'POST' && healLoopMatch) {
         const runId = safeDecodeParam(healLoopMatch[1]);
         const run = db.getRun(runId);
         if (!run) {
@@ -4448,18 +4048,12 @@ export function createPrismServer(
             },
             {
               db,
-              generatePlan: (r, baseUrl, prdMarkdown) =>
-                generateIntentDrivenTestPlan(r, {
-                  baseUrl,
-                  prdMarkdown,
-                  includeRegressionMemory: true,
-                  db
-                })
+              generatePlan: (r, baseUrl) => generatePrTestPlan(r, { baseUrl })
             }
           );
           if (result.finalVerification || body?.prdMarkdown?.trim() || body?.baseUrl?.trim()) {
             const prevVerify = latestVerificationByRun.get(runId);
-            latestVerificationByRun.set(runId, {
+            setBoundedVerificationEntry(runId, {
               ...prevVerify,
               ...(result.finalVerification ? { verification: result.finalVerification } : {}),
               ...(result.finalVerification?.apiReport
@@ -4513,11 +4107,8 @@ export function createPrismServer(
             body?.baseUrl ??
             effectiveVerification?.baseUrl ??
             cachedVerify?.baseUrl;
-          const plan = await generateIntentDrivenTestPlan(run, {
-            baseUrl: effectiveBaseUrl,
-            prdMarkdown: effectivePrdMarkdown,
-            includeRegressionMemory: true,
-            db
+          const plan = generatePrTestPlan(run, {
+            baseUrl: effectiveBaseUrl
           });
           const exported = await exportPlaywrightSpecToRepo(run, plan, {
             outputPath: body?.outputPath,
@@ -4541,6 +4132,10 @@ export function createPrismServer(
       // MUST be checked BEFORE /api/runs/:runId/self-healing
       const selfHealApplyMatch = pathname.match(/^\/api\/runs\/([^/]+)\/self-healing\/apply$/);
       if (method === 'POST' && selfHealApplyMatch) {
+        if (isCompanion) {
+          await replyError(403, 'Applying self-healing patches is restricted to Desktop.');
+          return;
+        }
         const runId = safeDecodeParam(selfHealApplyMatch[1]);
         const run = db.getRun(runId);
         if (!run) {
@@ -4674,178 +4269,14 @@ export function createPrismServer(
         return;
       }
 
-      // ── POST /api/runs/:runId/visual-diff ──────────────────────────────
-      const visualDiffMatch = pathname.match(/^\/api\/runs\/([^/]+)\/visual-diff$/);
-      if (method === 'POST' && visualDiffMatch) {
-        const runId = safeDecodeParam(visualDiffMatch[1]);
-        const run = db.getRun(runId);
-        if (!run) {
-          await replyError(404, `Run ${runId} not found`);
-          return;
-        }
-        const body = await readJsonBody<VisualRegressionRequest>(req);
-        const report = await runVisualRegressionDiff(run, body);
-        await replyJson(200, report);
-        return;
-      }
-
-      // ── Feature #1: Multi-Model Cross-Examination Council ──────────────
-      // POST /api/runs/:id/cross-exam & GET /api/runs/:id/cross-exam
-      const crossExamMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cross-exam$/);
-      if (crossExamMatch && (method === 'POST' || method === 'GET')) {
-        const runId = safeDecodeParam(crossExamMatch[1]);
-        const run = db.getRun(runId);
-        if (!run) {
-          await replyError(404, `Run ${runId} not found`);
-          return;
-        }
-        if (method === 'GET') {
-          await replyJson(200, { report: run.crossExamReport ?? null });
-          return;
-        }
-        const body = await readJsonBody<
-          Omit<CrossExamRequest, 'defenseProvider'> & {
-            defenseProvider?: CrossExamRequest['defenseProvider'] | 'deterministic';
-            provider?: ReviewProvider | 'deterministic';
-          }
-        >(req);
-        if (
-          body.findingIds !== undefined &&
-          (!Array.isArray(body.findingIds) ||
-            body.findingIds.some((id) => typeof id !== 'string'))
-        ) {
-          await replyError(400, 'findingIds must be an array of strings when provided');
-          return;
-        }
-        if (
-          body.defenseProvider !== undefined &&
-          body.defenseProvider !== 'claude-cli' &&
-          body.defenseProvider !== 'codex-cli' &&
-          body.defenseProvider !== 'auto' &&
-          body.defenseProvider !== 'deterministic'
-        ) {
-          await replyError(
-            400,
-            'defenseProvider must be one of claude-cli, codex-cli, auto, or deterministic'
-          );
-          return;
-        }
-        if (
-          body.maxFindings !== undefined &&
-          (typeof body.maxFindings !== 'number' ||
-            !Number.isFinite(body.maxFindings) ||
-            body.maxFindings < 1)
-        ) {
-          await replyError(400, 'maxFindings must be a positive number when provided');
-          return;
-        }
-        if (body.claudeModel !== undefined && !isValidAiModelId(body.claudeModel)) {
-          await replyError(400, 'claudeModel must be a valid model identifier');
-          return;
-        }
-        if (body.codexModel !== undefined && !isValidAiModelId(body.codexModel)) {
-          await replyError(400, 'codexModel must be a valid model identifier');
-          return;
-        }
-        const forceDeterministic =
-          body.defenseProvider === 'deterministic' ||
-          body.provider === 'ast-only' ||
-          body.provider === 'deterministic' ||
-          (run.provider === 'ast-only' &&
-            body.defenseProvider !== 'claude-cli' &&
-            body.defenseProvider !== 'codex-cli');
-        const normalizedRequest: CrossExamRequest = {
-          ...(body.findingIds !== undefined ? { findingIds: body.findingIds } : {}),
-          ...(body.maxFindings !== undefined ? { maxFindings: body.maxFindings } : {}),
-          ...(body.claudeModel !== undefined ? { claudeModel: body.claudeModel } : {}),
-          ...(body.codexModel !== undefined ? { codexModel: body.codexModel } : {}),
-          defenseProvider:
-            body.defenseProvider === 'deterministic' ? 'auto' : body.defenseProvider
-        };
-        const report = await runCrossExamination({
-          run,
-          request: normalizedRequest,
-          db,
-          ...(forceDeterministic
-            ? { environmentOverride: { claudeInstalled: false, codexInstalled: false } }
-            : {})
-        });
-
-        // Reload fresh run from SQLite so concurrent triage decisions & manual findings are NEVER clobbered!
-        // Also never resurrect a run that was concurrently deleted while Cross-Exam executed.
-        const latestRun = db.getRun(runId);
-        if (!latestRun) {
-          await replyError(404, `Run ${runId} no longer exists`);
-          return;
-        }
-        let updatedRun = applyCrossExamToRun(latestRun, report);
-
-        // Merge Cross-Exam AI spend & tokens into run.aiUsage so Run Budget matches SQLite ledger
-        if (
-          (report.costUsd > 0 || report.tokensUsed > 0) &&
-          report.defenseProvider !== 'deterministic'
-        ) {
-          const crossExamUsage = createEmptyAiUsage();
-          crossExamUsage.inputTokens = Math.max(0, Math.round(report.tokensUsed));
-          crossExamUsage.costUsd = Number(Math.max(0, report.costUsd).toFixed(6));
-          crossExamUsage.liveBatches = report.mode === 'live-cli' ? 1 : 0;
-
-          let attributedClaudeTokens = 0;
-          let attributedClaudeCost = 0;
-          let attributedCodexTokens = 0;
-          let attributedCodexCost = 0;
-          for (const v of report.verdicts) {
-            if (v.defenseProvider === 'claude-cli') {
-              attributedClaudeTokens += Math.max(0, v.tokensUsed ?? 0);
-              attributedClaudeCost += Math.max(0, v.costUsd ?? 0);
-            } else if (v.defenseProvider === 'codex-cli') {
-              attributedCodexTokens += Math.max(0, v.tokensUsed ?? 0);
-              attributedCodexCost += Math.max(0, v.costUsd ?? 0);
-            }
-          }
-          if (attributedClaudeCost > 0 || attributedCodexCost > 0 || attributedClaudeTokens > 0 || attributedCodexTokens > 0) {
-            if (attributedClaudeCost > 0 || attributedClaudeTokens > 0) {
-              crossExamUsage.byProvider.claude.inputTokens = Math.round(attributedClaudeTokens);
-              crossExamUsage.byProvider.claude.costUsd = Number(attributedClaudeCost.toFixed(6));
-              crossExamUsage.byProvider.claude.batches = 1;
-            }
-            if (attributedCodexCost > 0 || attributedCodexTokens > 0) {
-              crossExamUsage.byProvider.codex.inputTokens = Math.round(attributedCodexTokens);
-              crossExamUsage.byProvider.codex.costUsd = Number(attributedCodexCost.toFixed(6));
-              crossExamUsage.byProvider.codex.batches = 1;
-            }
-          } else {
-            const pKey = report.defenseProvider === 'codex-cli' ? 'codex' : 'claude';
-            crossExamUsage.byProvider[pKey].inputTokens = crossExamUsage.inputTokens;
-            crossExamUsage.byProvider[pKey].costUsd = crossExamUsage.costUsd;
-            crossExamUsage.byProvider[pKey].batches = 1;
-          }
-
-          updatedRun = {
-            ...updatedRun,
-            aiUsage: mergeAiUsage(latestRun.aiUsage, crossExamUsage)
-          };
-        }
-
-        db.saveRun(updatedRun);
-        invalidateRunDerivedCaches(runId);
-        const persistedRun = db.getRun(runId) ?? updatedRun;
-        if (companionDevice) {
-          companionBridge.notifyDeviceActivity(companionDevice, 'cross_exam_completed', { runId });
-        }
-        companionBridge.broadcastToMobile({
-          type: 'finding_updated',
-          runId,
-          ts: Date.now()
-        });
-        await replyJson(200, { report, run: persistedRun });
-        return;
-      }
-
-      // ── Feature #2: Autonomous PR Healer ───────────────────────────────
+      // ── Autonomous PR Healer ───────────────────────────────────────────
       // POST /api/runs/:id/healer/start
       const healerStartMatch = pathname.match(/^\/api\/runs\/([^/]+)\/healer\/start$/);
       if (method === 'POST' && healerStartMatch) {
+        if (isCompanion) {
+          await replyError(403, 'PR Healer is restricted to Desktop.');
+          return;
+        }
         const runId = safeDecodeParam(healerStartMatch[1]);
         const run = db.getRun(runId);
         if (!run) {
@@ -5144,15 +4575,8 @@ export function createPrismServer(
 
       // POST /api/autopilot/events/read-all (checked BEFORE /api/autopilot/events/:eventId/read)
       if (method === 'POST' && pathname === '/api/autopilot/events/read-all') {
-        const marked = autopilot.markAllRead();
+        autopilot.markAllRead();
         const status = autopilot.getStatus();
-        if (marked === 0) {
-          companionBridge.broadcastToMobile({
-            type: 'autopilot_updated',
-            unreadCount: status.unreadCount,
-            ts: Date.now()
-          });
-        }
         await replyJson(200, status);
         return;
       }
@@ -5161,250 +4585,9 @@ export function createPrismServer(
       const autopilotEventReadMatch = pathname.match(/^\/api\/autopilot\/events\/([^/]+)\/read$/);
       if (method === 'POST' && autopilotEventReadMatch) {
         const eventId = safeDecodeParam(autopilotEventReadMatch[1]);
-        const prevUnread = autopilot.getStatus().unreadCount;
         autopilot.markEventRead(eventId);
         const status = autopilot.getStatus();
-        if (status.unreadCount === prevUnread) {
-          companionBridge.broadcastToMobile({
-            type: 'autopilot_updated',
-            unreadCount: status.unreadCount,
-            ts: Date.now()
-          });
-        }
         await replyJson(200, status);
-        return;
-      }
-
-      // ── Feature #5: Team Review Memory ─────────────────────────────────
-      // GET /api/team-memory?repoPath=...
-      if (method === 'GET' && pathname === '/api/team-memory') {
-        const repoPath = url.searchParams.get('repoPath');
-        if (!repoPath) {
-          await replyError(400, 'Query parameter repoPath is required');
-          return;
-        }
-        const validated = await validateWritableRepoDir(repoPath);
-        if (!validated.ok) {
-          await replyError(validated.statusCode, validated.error);
-          return;
-        }
-        const profile = await loadTeamMemoryProfile(validated.realRepoPath);
-        await replyJson(200, { profile });
-        return;
-      }
-
-      // POST /api/team-memory/learn
-      if (method === 'POST' && pathname === '/api/team-memory/learn') {
-        const body = await readJsonBody<Partial<TeamMemoryLearnRequest>>(req);
-        if (!body.repoPath) {
-          await replyError(400, 'repoPath is required');
-          return;
-        }
-        if (
-          body.maxPrs !== undefined &&
-          (typeof body.maxPrs !== 'number' ||
-            !Number.isFinite(body.maxPrs) ||
-            body.maxPrs < 1 ||
-            body.maxPrs > 100)
-        ) {
-          await replyError(400, 'maxPrs must be a finite number between 1 and 100');
-          return;
-        }
-        if (
-          body.includeLocalHistoryFallback !== undefined &&
-          typeof body.includeLocalHistoryFallback !== 'boolean'
-        ) {
-          await replyError(400, 'includeLocalHistoryFallback must be a boolean when provided');
-          return;
-        }
-        const validated = await validateWritableRepoDir(body.repoPath);
-        if (!validated.ok) {
-          await replyError(validated.statusCode, validated.error);
-          return;
-        }
-        const profile = await learnTeamReviewMemory({
-          repoPath: validated.realRepoPath,
-          maxPrs: body.maxPrs,
-          includeLocalHistoryFallback: body.includeLocalHistoryFallback
-        });
-        await replyJson(200, profile);
-        return;
-      }
-
-      // POST /api/team-memory/save-rules
-      if (method === 'POST' && pathname === '/api/team-memory/save-rules') {
-        const body = await readJsonBody<{
-          repoPath?: string;
-          patternIds?: string[];
-          boundaryIds?: string[];
-        }>(req);
-        if (!body.repoPath) {
-          await replyError(400, 'repoPath is required');
-          return;
-        }
-        if (
-          !Array.isArray(body.patternIds) ||
-          body.patternIds.some((id) => typeof id !== 'string')
-        ) {
-          await replyError(400, 'patternIds array is required');
-          return;
-        }
-        if (
-          body.boundaryIds !== undefined &&
-          (!Array.isArray(body.boundaryIds) ||
-            body.boundaryIds.some((id) => typeof id !== 'string'))
-        ) {
-          await replyError(400, 'boundaryIds must be an array of strings when provided');
-          return;
-        }
-        const validated = await validateWritableRepoDir(body.repoPath);
-        if (!validated.ok) {
-          await replyError(validated.statusCode, validated.error);
-          return;
-        }
-        try {
-          const result = await saveTeamMemoryRulesToRepo(
-            validated.realRepoPath,
-            body.patternIds,
-            body.boundaryIds
-          );
-          const profile = await loadTeamMemoryProfile(validated.realRepoPath);
-          await replyJson(200, { ...result, profile });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.toLowerCase().includes('no team review memory profile found')) {
-            await replyError(404, msg);
-          } else {
-            await replyError(400, msg);
-          }
-        }
-        return;
-      }
-
-      // ── Feature #6: Full-Stack Monorepo Report ─────────────────────────
-      // GET /api/runs/:id/fullstack
-      const fullstackMatch = pathname.match(/^\/api\/runs\/([^/]+)\/fullstack$/);
-      if (method === 'GET' && fullstackMatch) {
-        const runId = safeDecodeParam(fullstackMatch[1]);
-        const run = db.getRun(runId);
-        if (!run) {
-          await replyError(404, `Run ${runId} not found`);
-          return;
-        }
-        if (run.fullstackReport && url.searchParams.get('refresh') !== '1') {
-          await replyJson(200, run.fullstackReport);
-          return;
-        }
-        const hydratedRun = await hydrateRunFileContentsFromDisk(run);
-        const allFiles = hydratedRun.units.flatMap((u) => u.files);
-        const unitIdByFile = new Map<string, string>();
-        for (const unit of hydratedRun.units) {
-          for (const file of unit.files) {
-            unitIdByFile.set(file.path, unit.id);
-          }
-        }
-        const { report } = analyzeFullStackMonorepo(allFiles, run.id, unitIdByFile, run.repoPath);
-        run.fullstackReport = report;
-        db.saveRun(run);
-        await replyJson(200, report);
-        return;
-      }
-
-      // ── Feature #7: 60s PR Walkthrough & AI Slop Radar ─────────────────
-      // GET /api/runs/:id/walkthrough
-      const walkthroughMatch = pathname.match(/^\/api\/runs\/([^/]+)\/walkthrough$/);
-      if (method === 'GET' && walkthroughMatch) {
-        const runId = safeDecodeParam(walkthroughMatch[1]);
-        const run = db.getRun(runId);
-        if (!run) {
-          await replyError(404, `Run ${runId} not found`);
-          return;
-        }
-        const forceRefresh = url.searchParams.get('refresh') === '1';
-        const needSlop = !run.slopRadar || forceRefresh || staleSlopRadarRuns.has(runId);
-        const needArch = forceRefresh || staleArchGraphRuns.has(runId);
-        const hydrated =
-          needSlop || needArch ? await hydrateRunFileContentsWithStatus(run) : null;
-        const canRecomputeFromSource = hydrated
-          ? hydrated.repoAvailable &&
-            (hydrated.hydratableCount === 0 || hydrated.hydratedCount > 0)
-          : false;
-
-        let slopRadar = run.slopRadar;
-        if (needSlop && hydrated) {
-          if (canRecomputeFromSource) {
-            const slopBaseRef = run.pr?.baseRef;
-            const slopHeadRef = run.headCommitSha || run.pr?.headRef;
-            const commitTouchCounts =
-              run.pr?.source !== 'working-tree' && slopBaseRef && slopHeadRef
-                ? await collectPrCommitTouchCounts(run.repoPath, slopBaseRef, slopHeadRef).catch(
-                    (): Record<string, number> => ({})
-                  )
-                : {};
-            slopRadar = analyzeAiSlopRadar(hydrated.run, { commitTouchCounts });
-            run.slopRadar = slopRadar;
-            hydrated.run.slopRadar = slopRadar;
-            db.saveRun(run);
-            staleSlopRadarRuns.delete(runId);
-          } else if (!slopRadar) {
-            // Compute best-effort in-memory fallback without overwriting any valid persisted slopRadar
-            slopRadar = analyzeAiSlopRadar(hydrated.run);
-          } else {
-            staleSlopRadarRuns.delete(runId);
-          }
-        }
-        if (needArch && hydrated) {
-          if (canRecomputeFromSource) {
-            const freshGraph = buildArchitectureGraph(hydrated.run);
-            run.architectureGraph = freshGraph;
-            hydrated.run.architectureGraph = freshGraph;
-            db.saveRun(run);
-          }
-          staleArchGraphRuns.delete(runId);
-        }
-        const walkthrough = buildPrWalkthrough(hydrated?.run ?? run, { slopRadar });
-        await replyJson(200, { walkthrough, slopRadar });
-        return;
-      }
-
-      // GET /api/runs/:id/slop-radar
-      const slopRadarMatch = pathname.match(/^\/api\/runs\/([^/]+)\/slop-radar$/);
-      if (method === 'GET' && slopRadarMatch) {
-        const runId = safeDecodeParam(slopRadarMatch[1]);
-        const run = db.getRun(runId);
-        if (!run) {
-          await replyError(404, `Run ${runId} not found`);
-          return;
-        }
-        const forceRefresh =
-          url.searchParams.get('refresh') === '1' || staleSlopRadarRuns.has(runId);
-        let slopRadar = run.slopRadar;
-        if (!slopRadar || forceRefresh) {
-          const hydrated = await hydrateRunFileContentsWithStatus(run);
-          const canRecomputeFromSource =
-            hydrated.repoAvailable &&
-            (hydrated.hydratableCount === 0 || hydrated.hydratedCount > 0);
-          if (canRecomputeFromSource) {
-            const slopBaseRef = run.pr?.baseRef;
-            const slopHeadRef = run.headCommitSha || run.pr?.headRef;
-            const commitTouchCounts =
-              run.pr?.source !== 'working-tree' && slopBaseRef && slopHeadRef
-                ? await collectPrCommitTouchCounts(run.repoPath, slopBaseRef, slopHeadRef).catch(
-                    (): Record<string, number> => ({})
-                  )
-                : {};
-            slopRadar = analyzeAiSlopRadar(hydrated.run, { commitTouchCounts });
-            run.slopRadar = slopRadar;
-            db.saveRun(run);
-            staleSlopRadarRuns.delete(runId);
-          } else if (!slopRadar) {
-            slopRadar = analyzeAiSlopRadar(hydrated.run);
-          } else {
-            // Preserve existing persisted slopRadar when repoPath is missing/unreadable
-            staleSlopRadarRuns.delete(runId);
-          }
-        }
-        await replyJson(200, slopRadar);
         return;
       }
 
@@ -5428,17 +4611,6 @@ export function createPrismServer(
           staleArchGraphRuns.delete(runId);
           staleSlopRadarRuns.delete(runId);
           latestVerificationByRun.delete(runId);
-          if (deleted) {
-            if (companionDevice) {
-              companionBridge.notifyDeviceActivity(companionDevice, 'run_deleted', { runId });
-            }
-            companionBridge.broadcastToMobile({
-              type: 'runs_changed',
-              runId,
-              reason: 'run_deleted',
-              ts: Date.now()
-            } as CompanionMobileSyncEvent);
-          }
           await replyJson(200, { deleted });
           return;
         }
@@ -5461,43 +4633,23 @@ export function createPrismServer(
     }
   };
 
-  companionBridge = new CompanionBridgeManager({
-    statePath: companionStatePath,
-    initialPort: options.companionPort,
-    apiHandler: handleRequest
-  });
-
-  const onAutopilotStatusChanged = (apStatus: AutopilotStatusResponse) => {
-    companionBridge.broadcastToMobile({
-      type: 'autopilot_updated',
-      unreadCount: apStatus.unreadCount,
-      ts: Date.now()
-    });
-  };
-  autopilot.on('status-changed', onAutopilotStatusChanged);
-
   const server = http.createServer((req, res) => {
-    void handleRequest(req, res, null);
+    void handleRequest(req, res);
   });
 
   serverWatchCleanups.set(server, activeWatchCleanups);
   server.on('close', () => {
-    autopilot.off('status-changed', onAutopilotStatusChanged);
     autopilot.stop();
     void workspaceRunner.stopAll().catch(() => {});
-    void companionBridge.close();
     if (tempAutopilotConfigPath) {
       void fs.unlink(tempAutopilotConfigPath).catch(() => {});
-    }
-    if (tempCompanionStatePath) {
-      void fs.unlink(tempCompanionStatePath).catch(() => {});
     }
     for (const cleanup of [...activeWatchCleanups]) {
       cleanup();
     }
   });
 
-  return { server, pipeline, autopilot, companionBridge, workspaceRunner };
+  return { server, pipeline, autopilot, workspaceRunner };
 }
 
 export async function startServer(
@@ -5512,7 +4664,7 @@ export async function startServer(
     );
   }
   const isEphemeral = port === 0 || isTempDbPath(db.dbPath);
-  const { server, pipeline, autopilot, companionBridge, workspaceRunner } = createPrismServer(db, {
+  const { server, pipeline, autopilot, workspaceRunner } = createPrismServer(db, {
     port,
     enableOsNotifications: process.platform === 'darwin' && port !== 0 && !isEphemeral,
     ...serverOptions
@@ -5520,12 +4672,6 @@ export async function startServer(
 
   if (autopilot.getStatus().config.enabled && !autopilot.getStatus().running) {
     autopilot.start();
-  }
-
-  if (!isEphemeral && (companionBridge.getStatus().enabled || process.env.PRISM_COMPANION_ENABLED === '1')) {
-    await companionBridge.enable().catch((err: unknown) => {
-      console.warn('[PrismReview Companion] Failed to auto-start remote bridge:', err);
-    });
   }
 
   await new Promise<void>((resolve, reject) => {
@@ -5540,6 +4686,31 @@ export async function startServer(
   const actualPort = typeof address === 'object' && address ? address.port : port;
   const url = `http://127.0.0.1:${actualPort}`;
 
+  const activeToken =
+    (serverOptions?.authToken ?? process.env.PRISM_ENGINE_TOKEN ?? '').trim() || undefined;
+  const sessionFilePath = !isEphemeral
+    ? path.join(os.homedir(), '.prism-review', 'engine-session.json')
+    : null;
+  if (sessionFilePath && activeToken) {
+    try {
+      fsSync.mkdirSync(path.dirname(sessionFilePath), { recursive: true, mode: 0o700 });
+      fsSync.writeFileSync(
+        sessionFilePath,
+        JSON.stringify({ pid: process.pid, port: actualPort, token: activeToken, startedAt: new Date().toISOString() }),
+        { encoding: 'utf8', mode: 0o600 }
+      );
+      if (process.platform !== 'win32') {
+        try {
+          fsSync.chmodSync(sessionFilePath, 0o600);
+        } catch {
+          // ignore chmod error
+        }
+      }
+    } catch {
+      // non-fatal session token hint
+    }
+  }
+
   console.log(`[PrismReview Engine] Listening on ${url} (DB: ${db.dbPath})`);
 
   return {
@@ -5549,9 +4720,19 @@ export async function startServer(
     db,
     pipeline,
     autopilot,
-    companionBridge,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        if (sessionFilePath && activeToken) {
+          try {
+            const raw = fsSync.readFileSync(sessionFilePath, 'utf8');
+            const parsed = JSON.parse(raw) as { pid?: number };
+            if (parsed.pid === process.pid) {
+              fsSync.unlinkSync(sessionFilePath);
+            }
+          } catch {
+            // ignore missing/stale session file
+          }
+        }
         autopilot.stop();
         const cleanups = serverWatchCleanups.get(server);
         if (cleanups) {
@@ -5559,10 +4740,7 @@ export async function startServer(
             cleanup();
           }
         }
-        void Promise.allSettled([
-          workspaceRunner.stopAll(),
-          companionBridge.close()
-        ]).finally(() => {
+        void Promise.allSettled([workspaceRunner.stopAll()]).finally(() => {
             server.close((err) => (err ? reject(err) : resolve()));
             // Release keep-alive & SSE sockets immediately so shutdown / Windows updates
             // never hang waiting for idle TCP connections.

@@ -51,16 +51,12 @@ import type {
   RuntimeDiagnosticEvent,
   SelfHealingProposal,
   SelfHealingReport,
-  SelfHealingStrategy,
-  VisualDiffEntry,
-  VisualRegressionReport
+  SelfHealingStrategy
 } from '@prism/shared';
 import { apiClient } from '../api/client';
-import { McpOneClickInstaller } from './McpOneClickInstaller';
-import { VerificationPowerPanel } from './VerificationPowerPanel';
 import { SlidingTabIndicator } from './motion/PrismMotion';
 
-export type VerificationStudioTab = 'e2e' | 'self-healing' | 'visual-diff' | 'mcp';
+export type VerificationStudioTab = 'e2e' | 'self-healing' | 'mcp';
 
 export interface VerificationStudioModalProps {
   open: boolean;
@@ -86,10 +82,6 @@ export interface VerificationStudioModalProps {
 }
 
 type VerificationRunWithFallback = PrRuntimeVerificationRun & {
-  fallbackReason?: string;
-  unreachable?: boolean;
-};
-type VisualReportWithFallback = VisualRegressionReport & {
   fallbackReason?: string;
   unreachable?: boolean;
 };
@@ -264,27 +256,6 @@ const FRAMEWORK_LABEL: Record<PrTestPlan['detectedFramework'], string> = {
   generic: 'Web App'
 };
 
-const VISUAL_STATUS_META: Record<
-  VisualDiffEntry['status'],
-  { label: string; dotClass: string; badgeClass: string }
-> = {
-  identical: {
-    label: 'Giống hệt',
-    dotClass: 'bg-emerald-500',
-    badgeClass: 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
-  },
-  'minor-shift': {
-    label: 'Khác biệt nhỏ',
-    dotClass: 'bg-amber-500',
-    badgeClass: 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
-  },
-  'regression-alert': {
-    label: 'Cảnh báo vỡ layout',
-    dotClass: 'bg-rose-500',
-    badgeClass: 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
-  }
-};
-
 function normalizeConfidence(value: number): number {
   const raw = value <= 1 ? value * 100 : value;
   return Math.max(0, Math.min(100, Math.round(raw)));
@@ -332,17 +303,12 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   onNotify
 }) => {
   const [activeTab, setActiveTab] = useState<VerificationStudioTab>(initialTab);
-  const [showLabsTabs, setShowLabsTabs] = useState<boolean>(
-    initialTab === 'self-healing' || initialTab === 'visual-diff'
-  );
   const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
 
   // Per-run caches (bounded LRU for base64 screenshot payloads to prevent RAM leaks)
   const testPlanCacheRef = useRef<Map<string, PrTestPlan>>(new Map());
   const verificationCacheRef = useRef<Map<string, VerificationRunWithFallback>>(new Map());
   const selfHealingCacheRef = useRef<Map<string, SelfHealingReport>>(new Map());
-  const visualReportCacheRef = useRef<Map<string, VisualReportWithFallback>>(new Map());
-  const visualAutoTriggeredRef = useRef<Set<string>>(new Set());
   const mcpConfigCacheRef = useRef<McpConfigResponse | null>(null);
 
   // Request sequence & run/repo tracking guards to prevent cross-run races when modal stays mounted
@@ -353,7 +319,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const prevRunIdRef = useRef<string | null>(runId);
   const prevRepoPathRef = useRef<string | null>(repoPath);
   const e2eReqSeqRef = useRef(0);
-  const visualReqSeqRef = useRef(0);
   const healingReqSeqRef = useRef(0);
   const planReqSeqRef = useRef(0);
   const mcpReqSeqRef = useRef(0);
@@ -372,11 +337,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     () => initialLiveUrl?.trim() ? 'live' : 'sandbox'
   );
   const isLiveTarget = e2eTarget === 'live';
-  const [selectedAuthProfileId, setSelectedAuthProfileId] = useState<string | null>(null);
-  const [prdMarkdown, setPrdMarkdown] = useState('');
-  const [includeBackendApi, setIncludeBackendApi] = useState(false);
-  const [apiBaseUrl, setApiBaseUrl] = useState('');
-  const [enableSelfHealing, setEnableSelfHealing] = useState(true);
+  const [enableSelfHealing] = useState(true);
   const [runningE2e, setRunningE2e] = useState(false);
   const [runningSingleTestId, setRunningSingleTestId] = useState<string | null>(null);
   const [verification, setVerification] = useState<VerificationRunWithFallback | null>(null);
@@ -403,36 +364,14 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   const [patchingAll, setPatchingAll] = useState(false);
   const [undoingIds, setUndoingIds] = useState<Record<string, boolean>>({});
 
-  // Tab 3 — Visual Regression Before/After Split Slider state
-  const [visualReport, setVisualReport] = useState<VisualReportWithFallback | null>(null);
-  const [loadingVisual, setLoadingVisual] = useState(false);
-  const [visualError, setVisualError] = useState<string | null>(null);
-  const [visualBaseUrl, setVisualBaseUrl] = useState('');
-  const [visualHeadUrl, setVisualHeadUrl] = useState(() => initialLiveUrl?.trim() ?? '');
-
   useEffect(() => {
     const trimmed = initialLiveUrl?.trim();
     if (!trimmed) return;
     setDevServerUrl(trimmed);
     setE2eTarget('live');
-    setVisualHeadUrl(trimmed);
   }, [initialLiveUrl]);
-  const [showVisualUrls, setShowVisualUrls] = useState(false);
-  const [visualTheme, setVisualTheme] = useState<'dark' | 'light'>(theme);
-  const [selectedVisualId, setSelectedVisualId] = useState<string | null>(null);
-  const [visualMode, setVisualMode] = useState<VisualViewMode>('slider');
-  const [sliderPos, setSliderPos] = useState<number>(42);
-  const sliderContainerRef = useRef<HTMLDivElement | null>(null);
-  const sliderClipRef = useRef<HTMLDivElement | null>(null);
-  const sliderDividerRef = useRef<HTMLDivElement | null>(null);
-  const sliderHandleRef = useRef<HTMLDivElement | null>(null);
-  const sliderPctLabelRef = useRef<HTMLSpanElement | null>(null);
-  const sliderRangeRef = useRef<HTMLInputElement | null>(null);
-  const sliderDraggingRef = useRef<boolean>(false);
-  const sliderRectRef = useRef<DOMRect | null>(null);
-  const sliderLivePosRef = useRef<number>(42);
 
-  // Tab 4 — MCP Server state
+  // Tab 3 — MCP Server state
   const [mcpConfig, setMcpConfig] = useState<McpConfigResponse | null>(() => initialPrefetchedMcp);
   const [loadingMcp, setLoadingMcp] = useState(false);
   const [mcpError, setMcpError] = useState<string | null>(null);
@@ -448,41 +387,12 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     return set;
   }, [run]);
 
-  const visualCacheKey = useCallback(
-    (targetRunId: string, targetTheme: 'dark' | 'light') => `${targetRunId}::${targetTheme}`,
-    []
-  );
-
-  // Interactive split slider — direct DOM updates on a leaf <span> (zero React child TextNodes)
-  // so 60 FPS pointer dragging never clobbers React Fiber text reconciliation.
-  const applySliderDomPosition = useCallback((pct: number) => {
-    const clamped = Math.max(0, Math.min(100, pct));
-    sliderLivePosRef.current = clamped;
-    if (sliderClipRef.current) {
-      sliderClipRef.current.style.clipPath = `inset(0 ${100 - clamped}% 0 0)`;
-    }
-    if (sliderDividerRef.current) {
-      sliderDividerRef.current.style.left = `${clamped}%`;
-    }
-    const beforePct = Math.round(clamped);
-    const afterPct = 100 - beforePct;
-    if (sliderPctLabelRef.current) {
-      sliderPctLabelRef.current.textContent = `Kéo thanh giữa · Trước ${beforePct}% / Sau ${afterPct}%`;
-    }
-    if (sliderRangeRef.current) {
-      sliderRangeRef.current.value = String(beforePct);
-    }
-  }, []);
-
   // Reset repo-scoped URL inputs when switching to a different repository
   useEffect(() => {
     if (prevRepoPathRef.current !== repoPath) {
       prevRepoPathRef.current = repoPath;
       setDevServerUrl(initialLiveUrl?.trim() ?? '');
       setE2eTarget(initialLiveUrl?.trim() ? 'live' : 'sandbox');
-      setVisualBaseUrl('');
-      setVisualHeadUrl(initialLiveUrl?.trim() ?? '');
-      setShowVisualUrls(false);
     }
   }, [repoPath, initialLiveUrl]);
 
@@ -491,7 +401,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     if (prevRunIdRef.current !== runId) {
       prevRunIdRef.current = runId;
       e2eReqSeqRef.current += 1;
-      visualReqSeqRef.current += 1;
       healingReqSeqRef.current += 1;
       planReqSeqRef.current += 1;
       setSelectedRouteFilter(null);
@@ -505,7 +414,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       setUndoingIds({});
       setRunningE2e(false);
       setRunningSingleTestId(null);
-      setLoadingVisual(false);
       setLoadingPlan(false);
       setLoadingSelfHealing(false);
     }
@@ -535,32 +443,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
   useEffect(() => {
     if (!open) return;
     setActiveTab(initialTab);
-    if (initialTab === 'self-healing' || initialTab === 'visual-diff') {
-      setShowLabsTabs(true);
-    }
     setLightbox(null);
   }, [open, initialTab, tabRequestSeq]);
-
-  // Sync visual diff theme independently so theme/run switches never snap activeTab back
-  useEffect(() => {
-    if (!open) return;
-    if (runId) {
-      const cachedForTheme =
-        visualReportCacheRef.current.get(visualCacheKey(runId, theme)) ??
-        visualReportCacheRef.current.get(visualCacheKey(runId, visualTheme));
-      setVisualTheme(cachedForTheme?.entries[0]?.theme ?? theme);
-    } else {
-      setVisualTheme(theme);
-    }
-  }, [open, theme, runId, visualCacheKey]);
-
-  const handleToggleLabsTabs = useCallback(() => {
-    const next = !showLabsTabs;
-    setShowLabsTabs(next);
-    if (!next && (activeTab === 'self-healing' || activeTab === 'visual-diff')) {
-      setActiveTab('e2e');
-    }
-  }, [showLabsTabs, activeTab]);
 
   // ESC closes lightbox first, then modal — in embedded page mode, let App.tsx close stacked overlay modals before returning to Code Diff
   useEffect(() => {
@@ -652,7 +536,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       setTestPlan(null);
       setVerification(null);
       setSelfHealingReport(null);
-      setVisualReport(null);
       setLoadingPlan(false);
       setLoadingSelfHealing(false);
       return () => {
@@ -663,23 +546,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       };
     }
 
-    // Restore cached runtime verification & visual diff for this runId
+    // Restore cached runtime verification for this runId
     const cachedVerification = verificationCacheRef.current.get(originRunId) ?? null;
     setVerification(cachedVerification);
     setE2eError(null);
-
-    const cachedVisual =
-      visualReportCacheRef.current.get(visualCacheKey(originRunId, theme)) ??
-      visualReportCacheRef.current.get(visualCacheKey(originRunId, theme === 'dark' ? 'light' : 'dark')) ??
-      null;
-    setVisualReport(cachedVisual);
-    setSelectedVisualId(cachedVisual?.entries[0]?.id ?? null);
-    if (cachedVisual?.entries[0]?.theme) {
-      setVisualTheme(cachedVisual.entries[0].theme);
-    }
-    sliderLivePosRef.current = 42;
-    setSliderPos(42);
-    setVisualError(null);
 
     // Tab 1: Auto-fetch PR Test Plan (cached per runId + idle prefetch cache)
     const cachedPlan = testPlanCacheRef.current.get(originRunId) ?? apiClient.peekTestPlan(originRunId);
@@ -789,100 +659,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       setLoadingSelfHealing(false);
       setLoadingMcp(false);
     };
-  }, [open, runId, theme, visualCacheKey]);
-
-  const handleRunVisualRegression = useCallback(
-    async (overrideTheme?: 'dark' | 'light', opts?: { forceSandbox?: boolean }) => {
-      if (!runId) return;
-      const originRunId = runId;
-      const targetTheme = overrideTheme ?? visualTheme;
-      const reqSeq = ++visualReqSeqRef.current;
-      setLoadingVisual(true);
-      setVisualError(null);
-      try {
-        const detectedRoutes = testPlan?.detectedRoutes.map((r) => r.path).filter(Boolean);
-        const report = (await apiClient.runVisualRegression(originRunId, {
-          baseUrl: opts?.forceSandbox ? undefined : visualBaseUrl.trim() || undefined,
-          headUrl: opts?.forceSandbox ? undefined : visualHeadUrl.trim() || undefined,
-          routes: detectedRoutes && detectedRoutes.length > 0 ? detectedRoutes : undefined,
-          theme: targetTheme
-        })) as VisualReportWithFallback;
-        setBoundedCache(
-          visualReportCacheRef.current,
-          visualCacheKey(originRunId, targetTheme),
-          report
-        );
-        if (activeRunIdRef.current !== originRunId || visualReqSeqRef.current !== reqSeq) {
-          return;
-        }
-        setVisualReport(report);
-        setSelectedVisualId(report.entries[0]?.id ?? null);
-        applySliderDomPosition(42);
-        setSliderPos(42);
-        if (report.fallbackReason) {
-          onNotify?.({
-            kind: 'info',
-            title: 'Chuyển sang PR Sandbox',
-            description: report.fallbackReason
-          });
-        }
-      } catch (err) {
-        if (activeRunIdRef.current !== originRunId || visualReqSeqRef.current !== reqSeq) {
-          return;
-        }
-        const msg =
-          err instanceof Error ? err.message : 'Không thể chụp và so sánh Visual Diff';
-        setVisualError(msg);
-        onNotify?.({
-          kind: 'error',
-          title: 'Chụp Visual Diff thất bại',
-          description: msg
-        });
-      } finally {
-        if (visualReqSeqRef.current === reqSeq) {
-          setLoadingVisual(false);
-        }
-      }
-    },
-    [
-      runId,
-      visualBaseUrl,
-      visualHeadUrl,
-      visualTheme,
-      testPlan,
-      onNotify,
-      applySliderDomPosition,
-      visualCacheKey
-    ]
-  );
-
-  // Auto-trigger 1 initial Chromium Sandbox Visual Diff the first time user opens Tab 3
-  useEffect(() => {
-    if (!open || !runId || activeTab !== 'visual-diff') return;
-    const key = visualCacheKey(runId, visualTheme);
-    if (visualReportCacheRef.current.has(key)) return;
-    if (visualAutoTriggeredRef.current.has(key)) return;
-    visualAutoTriggeredRef.current.add(key);
-    void handleRunVisualRegression(visualTheme);
-  }, [open, runId, activeTab, visualTheme, handleRunVisualRegression, visualCacheKey]);
-
-  const handleVisualThemeSwitch = useCallback(
-    (nextTheme: 'dark' | 'light') => {
-      setVisualTheme(nextTheme);
-      if (!runId || nextTheme === visualTheme) return;
-      const key = visualCacheKey(runId, nextTheme);
-      const cached = visualReportCacheRef.current.get(key);
-      if (cached) {
-        setVisualReport(cached);
-        setSelectedVisualId(cached.entries[0]?.id ?? null);
-        setVisualError(null);
-      } else {
-        visualAutoTriggeredRef.current.add(key);
-        void handleRunVisualRegression(nextTheme);
-      }
-    },
-    [runId, visualTheme, visualCacheKey, handleRunVisualRegression]
-  );
+  }, [open, runId]);
 
   const handleRunE2e = async (testCaseIds?: string[], opts?: { forceSandbox?: boolean }) => {
     if (!runId || runningE2e) return;
@@ -902,10 +679,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       const result = (await apiClient.runRuntimeVerification(originRunId, {
         baseUrl: requestBaseUrl,
         enableSelfHealing,
-        ...(selectedAuthProfileId ? { authProfileId: selectedAuthProfileId } : {}),
-        ...(prdMarkdown.trim() ? { prdMarkdown: prdMarkdown.trim() } : {}),
-        ...(includeBackendApi ? { includeBackendApi: true } : {}),
-        ...(apiBaseUrl.trim() ? { apiBaseUrl: apiBaseUrl.trim() } : {}),
         ...(testCaseIds && testCaseIds.length > 0 ? { testCaseIds } : {})
       })) as VerificationRunWithFallback;
 
@@ -1172,60 +945,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     }
   };
 
-  const updateSliderFromClientX = useCallback(
-    (clientX: number, cachedRect?: DOMRect | null) => {
-      const rect = cachedRect ?? sliderContainerRef.current?.getBoundingClientRect() ?? null;
-      if (!rect || rect.width <= 0) return;
-      const pct = ((clientX - rect.left) / rect.width) * 100;
-      applySliderDomPosition(pct);
-    },
-    [applySliderDomPosition]
-  );
-
-  const handleSliderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
-    sliderDraggingRef.current = true;
-    const rect = sliderContainerRef.current?.getBoundingClientRect() ?? null;
-    sliderRectRef.current = rect;
-    if (sliderHandleRef.current) {
-      sliderHandleRef.current.classList.remove('scale-100');
-      sliderHandleRef.current.classList.add('scale-110');
-    }
-    updateSliderFromClientX(e.clientX, rect);
-  };
-
-  const handleSliderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!sliderDraggingRef.current) return;
-    updateSliderFromClientX(e.clientX, sliderRectRef.current);
-  };
-
-  const handleSliderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    if (!sliderDraggingRef.current) return;
-    sliderDraggingRef.current = false;
-    sliderRectRef.current = null;
-    if (sliderHandleRef.current) {
-      sliderHandleRef.current.classList.remove('scale-110');
-      sliderHandleRef.current.classList.add('scale-100');
-    }
-    setSliderPos(sliderLivePosRef.current);
-  };
-
-  const handleSliderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    let next: number | null = null;
-    if (e.key === 'ArrowLeft') next = Math.max(0, Math.round(sliderPos) - (e.shiftKey ? 10 : 2));
-    else if (e.key === 'ArrowRight') next = Math.min(100, Math.round(sliderPos) + (e.shiftKey ? 10 : 2));
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = 100;
-    if (next !== null) {
-      e.preventDefault();
-      applySliderDomPosition(next);
-      setSliderPos(next);
-    }
-  };
-
   // Derived data
   const resultByTestCaseId = useMemo(() => {
     const map = new Map<string, PrTestCaseResult>();
@@ -1271,22 +990,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     if (!selectedTestCase) return null;
     return resultByTestCaseId.get(selectedTestCase.id) ?? null;
   }, [selectedTestCase, resultByTestCaseId]);
-
-  const activeVisualEntry = useMemo(() => {
-    if (!visualReport || visualReport.entries.length === 0) return null;
-    return (
-      visualReport.entries.find((e) => e.id === selectedVisualId) ??
-      visualReport.entries[0] ??
-      null
-    );
-  }, [visualReport, selectedVisualId]);
-
-  // Synchronize leaf slider DOM elements whenever sliderPos, mode, or selected visual entry changes
-  useLayoutEffect(() => {
-    if (open && activeTab === 'visual-diff' && visualMode === 'slider' && activeVisualEntry) {
-      applySliderDomPosition(sliderPos);
-    }
-  }, [open, activeTab, visualMode, activeVisualEntry, sliderPos, applySliderDomPosition]);
 
   // Merge static PR self-healing proposals with runtime-discovered healed selectors from Tab 1 (S1-C6-13)
   const mergedSelfHealingProposals = useMemo(() => {
@@ -1472,18 +1175,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     };
   }, [selfHealingReport, mergedSelfHealingProposals.length, remainingBrokenCount]);
 
-  const visualBadge = useMemo(() => {
-    if (!visualReport) return null;
-    const maxPct = visualReport.summary.maxDiffPercent;
-    const tone =
-      visualReport.summary.regressionAlerts > 0
-        ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
-        : visualReport.summary.minorShift > 0
-          ? 'bg-amber-500/16 text-amber-700 dark:text-amber-300'
-          : 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300';
-    return { text: `${maxPct.toFixed(1)}%`, tone };
-  }, [visualReport]);
-
   if (!open) return null;
 
   const liveUrlPreview = normalizeDisplayLiveUrl(devServerUrl);
@@ -1501,20 +1192,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         /live url|econnrefused|timeout|không kết nối|unreachable/i.test(e2eError ?? ''))
   );
   const isLiveE2eScreenshot = verification?.browserInfo.mode === 'chromium-live';
-
-  const visualViewportW =
-    activeVisualEntry && activeVisualEntry.viewport.width > 0
-      ? activeVisualEntry.viewport.width
-      : 1120;
-  const visualViewportH =
-    activeVisualEntry && activeVisualEntry.viewport.height > 0
-      ? activeVisualEntry.viewport.height
-      : 680;
-  const visualSliderMaxH = 400;
-  const visualSliderMaxW = Math.round((visualSliderMaxH * visualViewportW) / visualViewportH);
-  const visualDiffMaxH =
-    activeVisualEntry && activeVisualEntry.changedRegions.length > 0 ? 360 : 400;
-  const visualDiffMaxW = Math.round((visualDiffMaxH * visualViewportW) / visualViewportH);
 
   const studioSurface = (
     <>
@@ -1537,63 +1214,23 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               badgeClass={e2eBadge?.tone}
             />
             <StudioTabBtn
+              active={activeTab === 'self-healing'}
+              onClick={() => setActiveTab('self-healing')}
+              icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
+              label="Autify · Tự chữa Selector"
+              shortLabel="Autify"
+              badgeText={selfHealingBadge?.text}
+              badgeClass={selfHealingBadge?.tone}
+            />
+            <StudioTabBtn
               active={activeTab === 'mcp'}
               onClick={() => setActiveTab('mcp')}
               icon={<Cpu className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />}
               label="MCP Server · Vòng lặp AI"
               shortLabel="MCP"
-              badgeText={`${mcpConfig?.tools.length ?? 9} tools`}
+              badgeText={`${mcpConfig?.tools.length ?? 8} tools`}
               badgeClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
             />
-            {showLabsTabs && (
-              <>
-                <StudioTabBtn
-                  active={activeTab === 'self-healing'}
-                  onClick={() => setActiveTab('self-healing')}
-                  icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
-                  label="Autify · Tự chữa Selector"
-                  shortLabel="Autify"
-                  badgeText={selfHealingBadge?.text}
-                  badgeClass={selfHealingBadge?.tone}
-                />
-                <StudioTabBtn
-                  active={activeTab === 'visual-diff'}
-                  onClick={() => setActiveTab('visual-diff')}
-                  icon={
-                    <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
-                  }
-                  label="Visual Diff · Trước ↔ Sau"
-                  shortLabel="Visual Diff"
-                  badgeText={visualBadge?.text}
-                  badgeClass={visualBadge?.tone}
-                />
-              </>
-            )}
-            <button
-              type="button"
-              onClick={handleToggleLabsTabs}
-              title={
-                showLabsTabs
-                  ? 'Ẩn các tab thử nghiệm Labs (Tự chữa Selector & Visual Diff)'
-                  : remainingBrokenCount > 0
-                    ? `Mở rộng Labs — phát hiện ${remainingBrokenCount} selector .spec cần tự chữa`
-                    : 'Mở rộng tab thử nghiệm Labs (Tự chữa Selector & Visual Diff)'
-              }
-              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition-colors ${
-                showLabsTabs
-                  ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
-                  : remainingBrokenCount > 0
-                    ? 'bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <span>{showLabsTabs ? 'Ẩn Labs' : 'Labs (2)'}</span>
-              {!showLabsTabs && remainingBrokenCount > 0 && (
-                <span className="rounded-full bg-rose-500/20 px-1.5 py-0.2 text-[9.5px] font-bold tabular-nums text-rose-700 dark:text-rose-200">
-                  {remainingBrokenCount}
-                </span>
-              )}
-            </button>
           </div>
 
           {verification && (
@@ -1646,7 +1283,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                       <span>{run.pr.title}</span>
                     </>
                   ) : (
-                    'Local TestSprite · Autify Self-Healing · Pixelmatch Visual Diff · MCP Closed-Loop'
+                    'TestSprite E2E · Autify Self-Healing · MCP Closed-Loop'
                   )}
                 </p>
               </div>
@@ -1700,60 +1337,21 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               badgeClass={e2eBadge?.tone}
             />
             <StudioTabBtn
+              active={activeTab === 'self-healing'}
+              onClick={() => setActiveTab('self-healing')}
+              icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
+              label="Autify · Tự chữa Selector"
+              badgeText={selfHealingBadge?.text}
+              badgeClass={selfHealingBadge?.tone}
+            />
+            <StudioTabBtn
               active={activeTab === 'mcp'}
               onClick={() => setActiveTab('mcp')}
               icon={<Cpu className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />}
               label="MCP Server · Vòng lặp AI"
-              badgeText={`${mcpConfig?.tools.length ?? 9} tools`}
+              badgeText={`${mcpConfig?.tools.length ?? 8} tools`}
               badgeClass="bg-sky-500/14 text-sky-700 dark:text-sky-300"
             />
-            {showLabsTabs && (
-              <>
-                <StudioTabBtn
-                  active={activeTab === 'self-healing'}
-                  onClick={() => setActiveTab('self-healing')}
-                  icon={<Wand2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />}
-                  label="Autify · Tự chữa Selector"
-                  badgeText={selfHealingBadge?.text}
-                  badgeClass={selfHealingBadge?.tone}
-                />
-                <StudioTabBtn
-                  active={activeTab === 'visual-diff'}
-                  onClick={() => setActiveTab('visual-diff')}
-                  icon={
-                    <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
-                  }
-                  label="Visual Diff · Trước ↔ Sau"
-                  badgeText={visualBadge?.text}
-                  badgeClass={visualBadge?.tone}
-                />
-              </>
-            )}
-            <button
-              type="button"
-              onClick={handleToggleLabsTabs}
-              title={
-                showLabsTabs
-                  ? 'Ẩn các tab thử nghiệm Labs (Tự chữa Selector & Visual Diff)'
-                  : remainingBrokenCount > 0
-                    ? `Mở rộng Labs — phát hiện ${remainingBrokenCount} selector .spec cần tự chữa`
-                    : 'Mở rộng tab thử nghiệm Labs (Tự chữa Selector & Visual Diff)'
-              }
-              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition-colors ${
-                showLabsTabs
-                  ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
-                  : remainingBrokenCount > 0
-                    ? 'bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <span>{showLabsTabs ? 'Ẩn Labs' : 'Labs (2)'}</span>
-              {!showLabsTabs && remainingBrokenCount > 0 && (
-                <span className="rounded-full bg-rose-500/20 px-1.5 py-0.2 text-[9.5px] font-bold tabular-nums text-rose-700 dark:text-rose-200">
-                  {remainingBrokenCount}
-                </span>
-              )}
-            </button>
           </div>
         </>
       )}
@@ -1769,8 +1367,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                 Chưa có phiên Review PR nào đang mở
               </p>
               <p className="max-w-md text-xs text-[var(--text-muted)]">
-                Hãy chạy một phiên review PR để mở khóa Local TestSprite E2E, Autify Self-Healing và
-                Pixelmatch Visual Diff. Bạn vẫn có thể xem cấu hình MCP Server ở tab bên cạnh.
+                Hãy chạy một phiên review PR để mở khóa TestSprite E2E và Autify Self-Healing. Bạn
+                vẫn có thể xem cấu hình MCP Server ở tab bên cạnh.
               </p>
             </div>
           ) : (
@@ -1881,55 +1479,6 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         </button>
                       </div>
                     </div>
-
-                    {run && (
-                      <VerificationPowerPanel
-                        run={run}
-                        isLiveTarget={isLiveTarget}
-                        liveBaseUrl={isLiveTarget ? devServerUrl : ''}
-                        onSelectBaseUrl={setDevServerUrl}
-                        failedVerification={!verificationHasError && verification?.status === 'failed' ? verification : undefined}
-                        runningE2e={runningE2e}
-                        enableSelfHealing={enableSelfHealing}
-                        onToggleSelfHealing={() => setEnableSelfHealing((v) => !v)}
-                        selectedAuthProfileId={selectedAuthProfileId}
-                        onSelectAuthProfileId={setSelectedAuthProfileId}
-                        prdMarkdown={prdMarkdown}
-                        onChangePrdMarkdown={setPrdMarkdown}
-                        includeBackendApi={includeBackendApi}
-                        onToggleIncludeBackendApi={setIncludeBackendApi}
-                        apiBaseUrl={apiBaseUrl}
-                        onChangeApiBaseUrl={setApiBaseUrl}
-                        onRunSandboxFallback={() => void handleRunE2e(undefined, { forceSandbox: true })}
-                        onPlanGenerated={(plan) => {
-                          setTestPlan(plan);
-                          setSelectedTestCaseId(plan.testCases[0]?.id ?? null);
-                          if (runId) testPlanCacheRef.current.set(runId, plan);
-                        }}
-                        onVerificationUpdated={(nextVerification) => {
-                          const typedNext = nextVerification as VerificationRunWithFallback;
-                          setVerification(typedNext);
-                          const isFailureState =
-                            typedNext.status === 'error' ||
-                            Boolean(typedNext.error) ||
-                            Boolean(typedNext.unreachable);
-                          if (isFailureState) {
-                            if (runId) verificationCacheRef.current.delete(runId);
-                            setE2eError(typedNext.error ?? null);
-                          } else {
-                            if (runId) {
-                              setBoundedCache(
-                                verificationCacheRef.current,
-                                runId,
-                                typedNext
-                              );
-                            }
-                            setE2eError(null);
-                          }
-                        }}
-                        onNotify={onNotify}
-                      />
-                    )}
                   </section>
 
                   {/* Zone 2: Calm Route Filter & Playwright Spec Strip (sits directly above Test Case list) */}
@@ -3261,588 +2810,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               )}
 
               {/* =================================================================
-               * TAB 3: VISUAL REGRESSION BEFORE/AFTER SPLIT SLIDER
-               * ================================================================= */}
-              {activeTab === 'visual-diff' && (
-                <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3 sm:px-4 sm:py-3">
-                  {/* Top Capture Control Bar */}
-                  <div className="flex flex-col gap-2 rounded-2xl bg-[var(--bg-surface)]/90 px-3 py-2 shadow-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowVisualUrls((v) => !v)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)]/85 px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
-                        >
-                          {showVisualUrls ? (
-                            <ChevronDown className="h-3.5 w-3.5" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          )}
-                          <Globe className="h-3.5 w-3.5" />
-                          <span>Base / Head URL (tùy chọn)</span>
-                        </button>
-
-                        {/* Dark / Light Theme Segmented Pill */}
-                        <div className="inline-flex items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/85 p-1">
-                          <button
-                            type="button"
-                            disabled={loadingVisual}
-                            onClick={() => handleVisualThemeSwitch('dark')}
-                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
-                              visualTheme === 'dark'
-                                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                                : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                            }`}
-                          >
-                            <Moon className="h-3 w-3" />
-                            <span>Dark</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={loadingVisual}
-                            onClick={() => handleVisualThemeSwitch('light')}
-                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
-                              visualTheme === 'light'
-                                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                                : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                            }`}
-                          >
-                            <Sun className="h-3 w-3" />
-                            <span>Light</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        disabled={loadingVisual || !runId}
-                        onClick={() => void handleRunVisualRegression()}
-                        className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
-                      >
-                        {loadingVisual ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Camera className="h-3.5 w-3.5" />
-                        )}
-                        <span>
-                          {loadingVisual
-                            ? 'Đang chụp Chromium & so sánh pixel...'
-                            : 'Chụp & So sánh Pixel (Chromium)'}
-                        </span>
-                      </button>
-                    </div>
-
-                    {showVisualUrls && (
-                      <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-2">
-                        <input
-                          type="text"
-                          value={visualBaseUrl}
-                          onChange={(e) => setVisualBaseUrl(e.target.value)}
-                          placeholder="Base URL (Trước PR) — vd: http://localhost:4200"
-                          className="rounded-xl bg-[var(--bg-surface-2)]/85 px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
-                        />
-                        <input
-                          type="text"
-                          value={visualHeadUrl}
-                          onChange={(e) => setVisualHeadUrl(e.target.value)}
-                          placeholder="Head URL (Sau PR) — vd: http://localhost:4201"
-                          className="rounded-xl bg-[var(--bg-surface-2)]/85 px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:bg-[var(--bg-surface-2)] focus:outline-none"
-                        />
-                      </div>
-                    )}
-                  </div>
-
-                  {visualError && (
-                    <div
-                      role="alert"
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-500/14 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
-                        <AlertTriangle className="h-4 w-4 shrink-0" />
-                        <span>{visualError}</span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {(visualBaseUrl.trim() || visualHeadUrl.trim()) && (
-                          <button
-                            type="button"
-                            disabled={loadingVisual}
-                            onClick={() =>
-                              void handleRunVisualRegression(undefined, { forceSandbox: true })
-                            }
-                            className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-sky-700 shadow-xs transition-colors hover:bg-[var(--bg-surface-2)] disabled:opacity-50 dark:text-sky-300"
-                          >
-                            Chạy PR Sandbox
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void handleRunVisualRegression()}
-                          className="rounded-lg bg-rose-500/18 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/28"
-                        >
-                          Chụp lại
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {visualReport?.fallbackReason && (
-                    <div className="flex items-center gap-2 rounded-xl bg-amber-500/14 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200">
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                      <span>{visualReport.fallbackReason}</span>
-                    </div>
-                  )}
-
-                  {loadingVisual && !visualReport ? (
-                    <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-2xl bg-[var(--bg-surface)]/70 py-16 text-center">
-                      <Loader2 className="h-7 w-7 animate-spin text-violet-600 dark:text-violet-300" />
-                      <p className="text-xs font-semibold text-[var(--text-primary)]">
-                        Đang dựng bản xem trước Trước PR &amp; Sau PR trên Chromium thật...
-                      </p>
-                      <p className="text-[11px] text-[var(--text-muted)]">
-                        Pixelmatch đang tính độ lệch từng điểm ảnh và khoanh vùng thay đổi layout
-                      </p>
-                    </div>
-                  ) : visualReport && activeVisualEntry ? (
-                    <>
-                      {/* View Selector Pills + Mode Switcher */}
-                      <div className="flex flex-wrap items-center justify-between gap-2.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {visualReport.entries.map((entry) => {
-                            const selected = entry.id === activeVisualEntry.id;
-                            const st = VISUAL_STATUS_META[entry.status];
-                            return (
-                              <button
-                                key={entry.id}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedVisualId(entry.id);
-                                  applySliderDomPosition(42);
-                                  setSliderPos(42);
-                                }}
-                                className={`inline-flex items-center gap-2 rounded-xl px-3 py-1.5 text-xs font-medium transition-all ${
-                                  selected
-                                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                                    : 'bg-[var(--bg-surface-2)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]/75'
-                                }`}
-                              >
-                                <span className={`h-2 w-2 rounded-full ${st.dotClass}`} />
-                                <span>{entry.label}</span>
-                                <span
-                                  className={`rounded-full px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums ${st.badgeClass}`}
-                                >
-                                  {entry.diffPercent.toFixed(2)}%
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-
-                        {/* 3-Mode Switcher */}
-                        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-[var(--bg-surface-2)]/80 p-1">
-                          <VisualModeBtn
-                            active={visualMode === 'slider'}
-                            onClick={() => setVisualMode('slider')}
-                            icon={<SplitSquareHorizontal className="h-3.5 w-3.5" />}
-                            label="Kéo so sánh (Before ↔ After)"
-                          />
-                          <VisualModeBtn
-                            active={visualMode === 'diff'}
-                            onClick={() => setVisualMode('diff')}
-                            icon={<ScanEye className="h-3.5 w-3.5" />}
-                            label="Bản đồ Pixel Diff (Pixelmatch)"
-                          />
-                          <VisualModeBtn
-                            active={visualMode === 'side-by-side'}
-                            onClick={() => setVisualMode('side-by-side')}
-                            icon={<Columns2 className="h-3.5 w-3.5" />}
-                            label="Song song (Side-by-Side)"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Main Visual Stage */}
-                      <div className="rounded-2xl bg-[var(--bg-surface)] p-3 shadow-sm">
-                        {visualMode === 'slider' && (
-                          <div className="flex flex-col gap-2">
-                            {/* Always-Visible Orientation Header — leaf span ref avoids React DOM clobbering */}
-                            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
-                              <div className="flex items-center gap-1.5">
-                                <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/14 px-2.5 py-0.5 font-semibold text-amber-700 dark:text-amber-300">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                                  Trước PR (Baseline)
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLightbox({
-                                      src: activeVisualEntry.beforeDataUrl,
-                                      title: `Trước PR — ${activeVisualEntry.label}`,
-                                      subtitle: `${visualReport.mode === 'live-url' ? 'Live Server' : 'PR Sandbox'} · ${activeVisualEntry.routePath}`
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                                  title="Phóng to ảnh Trước PR"
-                                >
-                                  <Maximize2 className="h-2.5 w-2.5" />
-                                </button>
-                              </div>
-                              <span
-                                ref={sliderPctLabelRef}
-                                className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums"
-                              />
-                              <div className="flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLightbox({
-                                      src: activeVisualEntry.afterDataUrl,
-                                      title: `Sau PR — ${activeVisualEntry.label}`,
-                                      subtitle: `${visualReport.mode === 'live-url' ? 'Live Server' : 'PR Sandbox'} · ${activeVisualEntry.routePath}`
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                                  title="Phóng to ảnh Sau PR"
-                                >
-                                  <Maximize2 className="h-2.5 w-2.5" />
-                                </button>
-                                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/14 px-2.5 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
-                                  Sau PR (Head)
-                                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                                </span>
-                              </div>
-                            </div>
-
-                            <div
-                              ref={sliderContainerRef}
-                              tabIndex={0}
-                              role="slider"
-                              aria-label="So sánh Trước PR và Sau PR"
-                              aria-valuemin={0}
-                              aria-valuemax={100}
-                              aria-valuenow={Math.round(sliderPos)}
-                              onKeyDown={handleSliderKeyDown}
-                              onPointerDown={handleSliderPointerDown}
-                              onPointerMove={handleSliderPointerMove}
-                              onPointerUp={handleSliderPointerUp}
-                              onPointerCancel={handleSliderPointerUp}
-                              className="relative mx-auto w-full shrink-0 cursor-ew-resize select-none overflow-hidden rounded-xl bg-[var(--bg-code)] shadow-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
-                              style={{
-                                touchAction: 'none',
-                                aspectRatio: `${visualViewportW} / ${visualViewportH}`,
-                                maxWidth: `${visualSliderMaxW}px`,
-                                maxHeight: `${visualSliderMaxH}px`
-                              }}
-                            >
-                              {/* Base layer: Sau PR (After) */}
-                              <img
-                                src={activeVisualEntry.afterDataUrl}
-                                alt="Sau PR"
-                                draggable={false}
-                                className="pointer-events-none absolute inset-0 block h-full w-full object-contain"
-                              />
-
-                              {/* Clipped overlay: Trước PR (Before) */}
-                              <div
-                                ref={sliderClipRef}
-                                className="pointer-events-none absolute inset-0"
-                                style={{
-                                  clipPath: `inset(0 ${100 - sliderPos}% 0 0)`,
-                                  willChange: 'clip-path'
-                                }}
-                              >
-                                <img
-                                  src={activeVisualEntry.beforeDataUrl}
-                                  alt="Trước PR"
-                                  draggable={false}
-                                  className="block h-full w-full object-contain"
-                                />
-                              </div>
-
-                              {/* Vertical Luminous Hairline Divider + Draggable Handle */}
-                              <div
-                                ref={sliderDividerRef}
-                                className="pointer-events-none absolute top-0 bottom-0 z-10"
-                                style={{ left: `${sliderPos}%`, willChange: 'left' }}
-                              >
-                                <div className="h-full w-0.5 -translate-x-1/2 bg-gradient-to-b from-violet-600 via-violet-500 to-cyan-500 shadow-[0_0_12px_rgba(79,70,229,0.75)] dark:from-violet-400 dark:via-white dark:to-cyan-400 dark:shadow-[0_0_16px_rgba(139,92,246,0.95)]" />
-                                <div
-                                  ref={sliderHandleRef}
-                                  className="scale-100 absolute top-1/2 left-0 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-[var(--bg-surface)] text-violet-700 shadow-lg ring-1 ring-slate-900/15 transition-transform dark:text-violet-300 dark:ring-white/25"
-                                >
-                                  <MoveHorizontal className="h-4.5 w-4.5" />
-                                </div>
-                              </div>
-                            </div>
-
-                            {/* Accessible Range Control + Quick Snap Pills (thumb moves 1:1 with canvas divider) */}
-                            <div className="flex flex-wrap items-center gap-3 rounded-xl bg-[var(--bg-surface-2)]/65 px-3 py-1.5">
-                              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                                Vị trí chia
-                              </span>
-                              <input
-                                ref={sliderRangeRef}
-                                type="range"
-                                min={0}
-                                max={100}
-                                step={1}
-                                value={Math.round(sliderPos)}
-                                onChange={(e) => {
-                                  const nextSplitPos = Number(e.target.value);
-                                  applySliderDomPosition(nextSplitPos);
-                                  setSliderPos(nextSplitPos);
-                                }}
-                                aria-label="Thanh kéo vị trí thanh chia Trước PR và Sau PR"
-                                className="h-1.5 flex-1 cursor-pointer accent-violet-600 dark:accent-violet-400"
-                              />
-                              <div className="flex items-center gap-1">
-                                {(
-                                  [
-                                    {
-                                      splitPos: 100,
-                                      label: 'Chỉ Trước PR',
-                                      title: 'Hiển thị 100% Trước PR (Baseline)'
-                                    },
-                                    {
-                                      splitPos: 50,
-                                      label: '50 / 50',
-                                      title: 'Chia đôi 50/50 Trước & Sau PR'
-                                    },
-                                    {
-                                      splitPos: 0,
-                                      label: 'Chỉ Sau PR',
-                                      title: 'Hiển thị 100% Sau PR (Head)'
-                                    }
-                                  ] as const
-                                ).map((preset) => (
-                                  <button
-                                    key={preset.splitPos}
-                                    type="button"
-                                    title={preset.title}
-                                    onClick={() => {
-                                      applySliderDomPosition(preset.splitPos);
-                                      setSliderPos(preset.splitPos);
-                                    }}
-                                    className={`rounded-lg px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
-                                      Math.round(sliderPos) === preset.splitPos
-                                        ? 'bg-violet-500/18 text-violet-700 dark:text-violet-300'
-                                        : 'bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                                    }`}
-                                  >
-                                    {preset.label}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          </div>
-                        )}
-
-                        {visualMode === 'diff' && (
-                          <div className="flex flex-col gap-2.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setLightbox({
-                                  src: activeVisualEntry.diffDataUrl,
-                                  title: `Bản đồ Pixel Diff — ${activeVisualEntry.label}`,
-                                  subtitle: `${activeVisualEntry.diffPercent.toFixed(2)}% lệch (${activeVisualEntry.diffPixels.toLocaleString()} px)`
-                                })
-                              }
-                              className="group relative mx-auto block w-full shrink-0 overflow-hidden rounded-xl bg-[var(--bg-code)] text-left shadow-xs"
-                              style={{
-                                aspectRatio: `${visualViewportW} / ${visualViewportH}`,
-                                maxWidth: `${visualDiffMaxW}px`,
-                                maxHeight: `${visualDiffMaxH}px`
-                              }}
-                            >
-                              <img
-                                src={activeVisualEntry.diffDataUrl}
-                                alt={`Pixelmatch diff: ${activeVisualEntry.label}`}
-                                className="absolute inset-0 block h-full w-full object-contain"
-                              />
-                              <div className="pointer-events-none absolute bottom-3 left-3 inline-flex items-center gap-1.5 rounded-full bg-slate-950/72 px-3 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur-md">
-                                <Layers className="h-3 w-3 text-rose-400" />
-                                Pixelmatch Heatmap ({activeVisualEntry.diffPercent.toFixed(2)}%)
-                              </div>
-                              <div className="pointer-events-none absolute right-3 bottom-3 inline-flex items-center gap-1.5 rounded-full bg-slate-950/72 px-3 py-1 text-[10.5px] font-semibold text-white opacity-0 shadow-sm backdrop-blur-md transition-opacity group-hover:opacity-100">
-                                <Maximize2 className="h-3 w-3" />
-                                Phóng to
-                              </div>
-                            </button>
-
-                            {/* Changed Regions Bounding-Box Legend */}
-                            {activeVisualEntry.changedRegions.length > 0 && (
-                              <div className="flex flex-col gap-1.5 rounded-xl bg-[var(--bg-surface-2)]/60 p-2.5">
-                                <span className="text-[11px] font-semibold text-[var(--text-primary)]">
-                                  Các vùng thay đổi phát hiện bởi Pixelmatch (
-                                  {activeVisualEntry.changedRegions.length})
-                                </span>
-                                <div className="flex flex-wrap gap-1.5">
-                                  {activeVisualEntry.changedRegions.map((reg, idx) => (
-                                    <span
-                                      key={`${idx}-${reg.label}`}
-                                      className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/14 px-2.5 py-0.5 text-[11px] text-rose-700 dark:text-rose-300"
-                                    >
-                                      <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
-                                      <span className="font-medium">{reg.label}</span>
-                                      <span className="font-mono text-[10px] opacity-80">
-                                        ({reg.x},{reg.y} · {reg.width}×{reg.height})
-                                      </span>
-                                    </span>
-                                  ))}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {visualMode === 'side-by-side' && (
-                          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                            <div className="flex flex-col gap-1.5">
-                              <div className="flex items-center justify-between">
-                                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                                  <span className="h-2 w-2 rounded-full bg-amber-500" />
-                                  Trước PR
-                                </span>
-                                <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                                  Base
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setLightbox({
-                                    src: activeVisualEntry.beforeDataUrl,
-                                    title: `Trước PR — ${activeVisualEntry.label}`
-                                  })
-                                }
-                                className="overflow-hidden rounded-xl bg-[var(--bg-code)]"
-                              >
-                                <img
-                                  src={activeVisualEntry.beforeDataUrl}
-                                  alt="Trước PR"
-                                  className="mx-auto block max-h-[380px] w-full object-contain"
-                                />
-                              </button>
-                            </div>
-
-                            <div className="flex flex-col gap-1.5">
-                              <div className="flex items-center justify-between">
-                                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                                  <span className="h-2 w-2 rounded-full bg-violet-500" />
-                                  Sau PR
-                                </span>
-                                <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                                  Head
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setLightbox({
-                                    src: activeVisualEntry.afterDataUrl,
-                                    title: `Sau PR — ${activeVisualEntry.label}`
-                                  })
-                                }
-                                className="overflow-hidden rounded-xl bg-[var(--bg-code)]"
-                              >
-                                <img
-                                  src={activeVisualEntry.afterDataUrl}
-                                  alt="Sau PR"
-                                  className="mx-auto block max-h-[380px] w-full object-contain"
-                                />
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Bottom Metrics Strip */}
-                      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[var(--bg-surface)]/90 px-3.5 py-2 shadow-xs">
-                        <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                          <span
-                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${VISUAL_STATUS_META[activeVisualEntry.status].badgeClass}`}
-                          >
-                            <span
-                              className={`h-1.5 w-1.5 rounded-full ${VISUAL_STATUS_META[activeVisualEntry.status].dotClass}`}
-                            />
-                            {VISUAL_STATUS_META[activeVisualEntry.status].label}
-                          </span>
-
-                          <span className="rounded-full bg-[var(--bg-surface-2)] px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)]">
-                            {activeVisualEntry.diffPercent.toFixed(2)}% khác biệt
-                          </span>
-
-                          <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
-                            {activeVisualEntry.diffPixels.toLocaleString()} /{' '}
-                            {activeVisualEntry.totalPixels.toLocaleString()} px
-                          </span>
-
-                          <span className="rounded-full bg-[var(--bg-surface-2)]/80 px-2.5 py-1 font-mono text-[10.5px] text-[var(--text-muted)]">
-                            {activeVisualEntry.viewport.width} × {activeVisualEntry.viewport.height}
-                          </span>
-
-                          <span className="rounded-full bg-sky-500/12 px-2.5 py-1 text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
-                            {visualReport.mode === 'live-url' ? 'Live Server' : 'PR Sandbox (Mô phỏng)'}
-                          </span>
-                        </div>
-
-                        {activeVisualEntry.sourceFilePath && (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {onOpenInEditor && (
-                              <button
-                                type="button"
-                                onClick={() => onOpenInEditor(activeVisualEntry.sourceFilePath!)}
-                                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105"
-                              >
-                                <ExternalLink className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-                                <span>Mở trong {editorLabel || 'Editor'}</span>
-                              </button>
-                            )}
-                            {onJumpToFile && prFilePathSet.has(activeVisualEntry.sourceFilePath) && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onJumpToFile(activeVisualEntry.sourceFilePath!);
-                                  onClose();
-                                }}
-                                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface-2)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:brightness-105"
-                              >
-                                <Eye className="h-3.5 w-3.5 text-sky-600 dark:text-sky-300" />
-                                <span>Xem Diff</span>
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </>
-                  ) : (
-                    <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-2xl bg-[var(--bg-surface)]/70 py-14 text-center">
-                      <SplitSquareHorizontal className="h-7 w-7 text-[var(--text-muted)]" />
-                      <p className="text-xs font-semibold text-[var(--text-primary)]">
-                        Sẵn sàng chụp &amp; so sánh Visual Diff Trước ↔ Sau PR
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => void handleRunVisualRegression()}
-                        className="prism-btn-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
-                      >
-                        <Camera className="h-3.5 w-3.5" />
-                        <span>Chụp &amp; So sánh Pixel (Chromium)</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* =================================================================
-               * TAB 4: PRISMREVIEW MCP SERVER CLOSED-LOOP AI
+               * TAB 3: PRISMREVIEW MCP SERVER CLOSED-LOOP AI
                * ================================================================= */}
               {activeTab === 'mcp' && (
                 <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 sm:p-5">
-                  {/* 1-Click MCP IDE Auto-Installer (Cursor / Claude Code / Codex / Windsurf / VS Code) */}
-                  <McpOneClickInstaller onNotify={onNotify} />
-
                   {/* Visual 4-Step Closed-Loop Pipeline Banner */}
                   <div className="prism-aura shrink-0 rounded-2xl bg-[var(--bg-surface)]/95 p-3.5 shadow-xs">
                     <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">

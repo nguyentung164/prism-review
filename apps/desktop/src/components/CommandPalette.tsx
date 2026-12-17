@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpenCheck,
-  Brain,
   CheckCheck,
   Code2,
   Columns2,
@@ -18,11 +17,8 @@ import {
   Network,
   PanelLeft,
   PanelRight,
-  Play,
   Plug,
   Radio,
-  Scale,
-  ScanEye,
   Search,
   Send,
   Sparkles,
@@ -74,10 +70,6 @@ interface CommandPaletteProps {
   onDismissTabPending?: (categories: ReviewCategoryFilter[]) => void;
   onOpenBriefing: () => void;
   onOpenShortcutsHelp: () => void;
-  onOpenUiDictionary?: () => void;
-  uiXRayActive?: boolean;
-  onToggleUiXRay?: () => void;
-  onStartTour?: () => void;
   onOpenRuleStudio: () => void;
   onOpenAiBudget?: () => void;
   onOpenExport: (tab: 'github' | 'prompt') => void;
@@ -95,11 +87,8 @@ interface CommandPaletteProps {
   liveWatchActive?: boolean;
   onOpenCurrentInEditor?: () => void;
   editorLabel?: string;
-  onOpenCrossExam?: () => void;
   onOpenPrHealer?: () => void;
   onOpenAutopilot?: () => void;
-  onOpenTeamMemory?: () => void;
-  onOpenWalkthrough?: () => void;
 }
 
 function renderHighlightedSnippet(snippet: string, query: string): React.ReactNode {
@@ -135,10 +124,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onDismissTabPending,
   onOpenBriefing,
   onOpenShortcutsHelp,
-  onOpenUiDictionary,
-  uiXRayActive = false,
-  onToggleUiXRay,
-  onStartTour,
   onOpenRuleStudio,
   onOpenAiBudget,
   onOpenExport,
@@ -156,11 +141,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   liveWatchActive = false,
   onOpenCurrentInEditor,
   editorLabel,
-  onOpenCrossExam,
   onOpenPrHealer,
-  onOpenAutopilot,
-  onOpenTeamMemory,
-  onOpenWalkthrough
+  onOpenAutopilot
 }) => {
   const [mode, setMode] = useState<CommandPaletteMode>(initialMode);
   const [query, setQuery] = useState('');
@@ -207,6 +189,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, [open, initialMode, run, mode]);
 
   const items = useMemo<CommandItem[]>(() => {
+    if (!open) return [];
     const q = query.trim().toLowerCase();
 
     // FEATURE 4: In-PR Diff Content Search (<10ms across all diff hunks)
@@ -267,19 +250,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             }
           ]
         : []),
-      ...(onOpenTeamMemory
-        ? [
-            {
-              id: 'act-team-memory',
-              group: 'Hành động nhanh',
-              label: 'Team Review Memory — Học từ lịch sử PR',
-              hint: 'Bộ nhớ',
-              searchText: 'team dna memory lich su pr 100 pr',
-              icon: <Brain className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
-              run: onOpenTeamMemory
-            }
-          ]
-        : []),
       ...(onOpenAiBudget
         ? [
             {
@@ -296,53 +266,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'act-help',
         group: 'Hành động nhanh',
-        label: 'Trung tâm Hướng dẫn, Lộ trình & Phím tắt',
+        label: 'Bảng Phím tắt điều khiển nhanh',
         hint: 'Phím ?',
-        searchText: 'help shortcuts guide hub huong dan phim tat',
+        searchText: 'help shortcuts phim tat huong dan',
         icon: <HelpCircle className="h-3.5 w-3.5 text-sky-700 dark:text-sky-300" />,
         run: onOpenShortcutsHelp
       },
-      ...(onOpenUiDictionary
-        ? [
-            {
-              id: 'act-ui-dictionary',
-              group: 'Hành động nhanh',
-              label: 'Từ điển Nút bấm, Badge & Icon',
-              hint: 'Từ điển',
-              searchText: 'badge icon button y nghia giai thich tu dien nut bam',
-              icon: <ScanEye className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
-              run: onOpenUiDictionary
-            }
-          ]
-        : []),
-      ...(onToggleUiXRay
-        ? [
-            {
-              id: 'act-ui-xray',
-              group: 'Hành động nhanh',
-              label: uiXRayActive
-                ? 'Tắt chế độ Soi giao diện'
-                : 'Bật chế độ Soi giao diện trực tiếp trên màn hình',
-              hint: '⌘⇧/',
-              searchText: 'xray ui x-ray soi giao dien inspect whats this giai thich nut',
-              icon: <ScanEye className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
-              run: onToggleUiXRay
-            }
-          ]
-        : []),
-      ...(onStartTour
-        ? [
-            {
-              id: 'act-tour',
-              group: 'Hành động nhanh',
-              label: 'Chạy Tour hướng dẫn tương tác (6 bước)',
-              hint: '60 giây',
-              searchText: 'tour onboarding huong dan',
-              icon: <Sparkles className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
-              run: onStartTour
-            }
-          ]
-        : []),
       {
         id: 'act-theme',
         group: 'Hành động nhanh',
@@ -384,19 +313,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         }
       ];
 
-      if (onOpenCrossExam) {
-        runActions.push({
-          id: 'act-cross-exam',
-          group: 'Hành động nhanh',
-          label: 'Hội đồng Thẩm phán AI (Claude ↔ Codex)',
-          hint: 'Thẩm phán',
-          usesAi: true,
-          searchText: 'cross-exam cross exam judge tham phan ai',
-          icon: <Scale className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
-          run: onOpenCrossExam
-        });
-      }
-
       if (onOpenPrHealer) {
         runActions.push({
           id: 'act-pr-healer',
@@ -407,18 +323,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           searchText: 'worktree healer tu chua lanh pr patch',
           icon: <Wrench className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />,
           run: onOpenPrHealer
-        });
-      }
-
-      if (onOpenWalkthrough) {
-        runActions.push({
-          id: 'act-pr-walkthrough',
-          group: 'Hành động nhanh',
-          label: 'Trình chiếu PR 60s & AI Slop Radar',
-          hint: 'Trình chiếu',
-          searchText: 'walkthrough 60s slop radar trinh chieu',
-          icon: <Play className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />,
-          run: onOpenWalkthrough
         });
       }
 
@@ -454,15 +358,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             searchText: 'autify self-healing selector spec',
             icon: <Wand2 className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />,
             run: () => onOpenVerificationStudio('self-healing')
-          },
-          {
-            id: 'act-verification-visual-diff',
-            group: 'Hành động nhanh',
-            label: 'Visual Diff · So sánh giao diện Trước ↔ Sau',
-            hint: 'Visual',
-            searchText: 'visual diff screenshot truoc sau pixel',
-            icon: <ScanEye className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />,
-            run: () => onOpenVerificationStudio('visual-diff')
           },
           {
             id: 'act-verification-mcp',
@@ -661,10 +556,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         }));
 
       if (!q) {
-        // Balanced empty-query view: top quick actions + filter tabs + top priority Units
-        const quickActions = actions.filter((a) => a.group === 'Hành động nhanh').slice(0, 14);
+        // Balanced empty-query view: all quick actions + filter tabs + top priority Units
+        const quickActions = actions.filter((a) => a.group === 'Hành động nhanh');
         const tabItems = actions.filter((a) => a.group === 'Bộ lọc Review');
-        return [...quickActions, ...tabItems, ...unitItems.slice(0, 10)];
+        return [...quickActions, ...tabItems, ...unitItems.slice(0, 12)];
       }
 
       actions.push(...unitItems);
@@ -682,6 +577,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       )
       .slice(0, 30);
   }, [
+    open,
     mode,
     run,
     query,
@@ -695,10 +591,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onDismissTabPending,
     onOpenBriefing,
     onOpenShortcutsHelp,
-    onOpenUiDictionary,
-    uiXRayActive,
-    onToggleUiXRay,
-    onStartTour,
     onOpenRuleStudio,
     onOpenAiBudget,
     onOpenExport,
@@ -716,11 +608,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     liveWatchActive,
     onOpenCurrentInEditor,
     editorLabel,
-    onOpenCrossExam,
     onOpenPrHealer,
-    onOpenAutopilot,
-    onOpenTeamMemory,
-    onOpenWalkthrough
+    onOpenAutopilot
   ]);
 
   useEffect(() => {

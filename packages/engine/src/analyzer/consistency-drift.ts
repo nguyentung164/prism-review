@@ -1,3 +1,4 @@
+import path from 'node:path';
 import ts from 'typescript';
 import type {
   ConsistencyMetric,
@@ -25,6 +26,12 @@ interface StyleOccurrence {
   inComponentClass?: boolean;
   /** True when this control-flow occurrence comes from an inline `@Component({ template })` in a `.ts` file */
   isInlineTemplate?: boolean;
+  /** True when the file/template belongs to a standalone Angular component or standalone feature zone */
+  isStandaloneZone?: boolean;
+  /** True when the class is an abstract base class (e.g. `abstract class ...Base`) */
+  isAbstractBaseClass?: boolean;
+  /** Optional target override for standalone files that mix modern + legacy in the same file */
+  preferredTargetLabel?: string;
 }
 
 interface MixedPairOccurrence {
@@ -34,6 +41,100 @@ interface MixedPairOccurrence {
   aSnippet?: string;
   bSnippet?: string;
   isInlineTemplate?: boolean;
+  isStandaloneZone?: boolean;
+  isAbstractBaseClass?: boolean;
+}
+
+const GENERIC_NON_FEATURE_DIRS = new Set([
+  '',
+  '.',
+  'src',
+  'app',
+  'shared',
+  'core',
+  'common',
+  'modules',
+  'features',
+  'pages',
+  'components',
+  'services',
+  'layout',
+  'frontend',
+  'client',
+  'web',
+]);
+
+function detectStandaloneInfoForSourceFile(
+  sf: ts.SourceFile,
+  filePath: string,
+  angular19DefaultStandalone: boolean,
+): {
+  status: 'standalone' | 'ngmodule' | null;
+  templateUrls: string[];
+} {
+  let hasStandalone = false;
+  let hasNgModule = false;
+  const templateUrls: string[] = [];
+  const normDir = path.posix.dirname(filePath.replace(/\\/g, '/').replace(/^\.\//, ''));
+
+  const inspect = (node: ts.Node): void => {
+    if (ts.isClassDeclaration(node) && ts.canHaveDecorators(node)) {
+      for (const dec of ts.getDecorators(node) ?? []) {
+        if (!ts.isCallExpression(dec.expression)) continue;
+        const decExpr = dec.expression.expression;
+        const decName = ts.isIdentifier(decExpr)
+          ? decExpr.text
+          : ts.isPropertyAccessExpression(decExpr)
+            ? decExpr.name.text
+            : decExpr.getText(sf);
+        if (decName !== 'Component' && decName !== 'Directive' && decName !== 'Pipe') continue;
+        const arg = dec.expression.arguments[0];
+        if (!arg || !ts.isObjectLiteralExpression(arg)) continue;
+
+        let explicitStandalone: boolean | null = null;
+        let hasImportsProp = false;
+        for (const prop of arg.properties) {
+          const propName =
+            ts.isPropertyAssignment(prop)
+              ? prop.name.getText(sf).replace(/^['"]|['"]$/g, '')
+              : ts.isShorthandPropertyAssignment(prop)
+                ? prop.name.text
+                : '';
+          if (propName === 'standalone' && ts.isPropertyAssignment(prop)) {
+            const init = unwrapTsExpr(prop.initializer);
+            if (init.kind === ts.SyntaxKind.TrueKeyword) explicitStandalone = true;
+            else if (init.kind === ts.SyntaxKind.FalseKeyword) explicitStandalone = false;
+          } else if (propName === 'imports') {
+            hasImportsProp = true;
+          } else if (
+            decName === 'Component' &&
+            propName === 'templateUrl' &&
+            ts.isPropertyAssignment(prop)
+          ) {
+            const init = unwrapTsExpr(prop.initializer);
+            if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) {
+              const resolved = path.posix.normalize(
+                normDir === '.' ? init.text : path.posix.join(normDir, init.text),
+              );
+              templateUrls.push(resolved);
+            }
+          }
+        }
+
+        const isStandalone =
+          explicitStandalone !== null
+            ? explicitStandalone
+            : hasImportsProp || angular19DefaultStandalone;
+        if (isStandalone) hasStandalone = true;
+        else hasNgModule = true;
+      }
+    }
+    ts.forEachChild(node, inspect);
+  };
+  inspect(sf);
+
+  const status = hasStandalone && !hasNgModule ? 'standalone' : hasNgModule ? 'ngmodule' : null;
+  return { status, templateUrls };
 }
 
 const ANGULAR_CLASS_DECORATORS = new Set(['Component', 'Injectable', 'Directive', 'Pipe']);
@@ -296,6 +397,10 @@ function createDriftMetricAndFindings(opts: {
   bOccurrences: StyleOccurrence[];
   canonicalLabel: string;
   hasClearRepoBaseline: boolean;
+  /** True when the repo has >=5 baseline samples AND genuinely uses both styles (mixed baseline) */
+  isEstablishedMixedRepo?: boolean;
+  /** Optional filter to exempt valid cross-zone occurrences (e.g. modern standalone inside an NgModule repo) */
+  isExemptOutlier?: (occ: StyleOccurrence) => boolean;
   repoBaseline: string;
   suggestionTemplate: (outlierLabel: string, canonicalLabel: string) => string;
   runId: string;
@@ -343,7 +448,10 @@ function createDriftMetricAndFindings(opts: {
     opts.canonicalLabel,
   );
 
-  const outliers = opts.canonicalLabel === opts.aLabel ? scopedB : scopedA;
+  const rawOutliers = opts.canonicalLabel === opts.aLabel ? scopedB : scopedA;
+  const outliers = opts.isExemptOutlier
+    ? rawOutliers.filter((o) => o.isMixedInFile || !opts.isExemptOutlier!(o))
+    : rawOutliers;
   const outlierLabel = opts.canonicalLabel === opts.aLabel ? opts.bLabel : opts.aLabel;
 
   // Include intra-file mixed occurrences as outliers even when repo baseline is `'mixed'` (S1-C4-18)
@@ -353,8 +461,10 @@ function createDriftMetricAndFindings(opts: {
   const mixedInOutliers = outliers.filter((o) => o.isMixedInFile);
 
   const hasIntraPrSplit = scopedA.length > 0 && scopedB.length > 0;
+  // When a repo has an ESTABLISHED mixed baseline (>=5 samples with neither style dominant),
+  // only flag files that mix both styles within the SAME file — never invent a mandatory single style!
   const effectiveOutliers =
-    opts.hasClearRepoBaseline || hasIntraPrSplit
+    opts.hasClearRepoBaseline || (hasIntraPrSplit && !opts.isEstablishedMixedRepo)
       ? [...outliers, ...mixedInCanonical]
       : [...mixedInOutliers, ...mixedInCanonical];
 
@@ -374,31 +484,36 @@ function createDriftMetricAndFindings(opts: {
     };
   }
 
-  const buildFindingForOccurrence = (o: StyleOccurrence): Finding => ({
-    id: `drift-${opts.id}-${opts.runId}-${o.filePath}-${o.line}`,
-    runId: opts.runId,
-    unitId: opts.unitByFile.get(o.filePath) ?? o.filePath,
-    filePath: o.filePath,
-    line: o.line,
-    side: 'RIGHT',
-    category: 'consistency',
-    severity: opts.rule?.severity ?? 'medium',
-    source: 'ast-100',
-    ruleId: opts.ruleId,
-    ruleName: opts.rule?.name ?? opts.ruleName,
-    title: o.isMixedInFile
-      ? `Lệch chuẩn ${opts.name}: trộn cả hai phong cách trong cùng một file`
-      : `Lệch chuẩn ${opts.name}: dùng ${outlierLabel} thay vì ${opts.canonicalLabel}`,
-    message: o.isMixedInFile
-      ? `File đang trộn lẫn cả \`${opts.aLabel}\` và \`${opts.bLabel}\` trong cùng một file (Repo baseline: ${opts.repoBaseline}). Nên chuẩn hóa về một phong cách \`${opts.canonicalLabel}\`.`
-      : `File đang dùng \`${outlierLabel}\` trong khi chuẩn của dự án/PR là \`${opts.canonicalLabel}\` (Repo baseline: ${opts.repoBaseline}). Sự thiếu đồng nhất này thường xuất hiện khi code qua nhiều phiên làm việc khác nhau.`,
-    suggestion: opts.suggestionTemplate(outlierLabel, opts.canonicalLabel),
-    codeSnippet: o.snippet,
-    decision: 'pending',
-    verified: true,
-    confidence: 1.0,
-    ...(opts.rule?.mode === 'shadow' ? { shadow: true } : {}),
-  });
+  const buildFindingForOccurrence = (o: StyleOccurrence): Finding => {
+    const targetLabel = o.preferredTargetLabel ?? opts.canonicalLabel;
+    return {
+      id: `drift-${opts.id}-${opts.runId}-${o.filePath}-${o.line}`,
+      runId: opts.runId,
+      unitId: opts.unitByFile.get(o.filePath) ?? o.filePath,
+      filePath: o.filePath,
+      line: o.line,
+      side: 'RIGHT',
+      category: 'consistency',
+      severity: opts.rule?.severity ?? 'medium',
+      source: 'ast-100',
+      ruleId: opts.ruleId,
+      ruleName: opts.rule?.name ?? opts.ruleName,
+      title: o.isMixedInFile
+        ? `Lệch chuẩn ${opts.name}: trộn cả hai phong cách trong cùng một file`
+        : `Lệch chuẩn ${opts.name}: dùng ${outlierLabel} thay vì ${targetLabel}`,
+      message: o.isMixedInFile
+        ? o.preferredTargetLabel && o.preferredTargetLabel !== opts.canonicalLabel
+          ? `File thuộc vùng standalone nhưng đang trộn lẫn cả \`${opts.aLabel}\` và \`${opts.bLabel}\` trong cùng một file. Nên đồng nhất về \`${targetLabel}\` trong vùng standalone.`
+          : `File đang trộn lẫn cả \`${opts.aLabel}\` và \`${opts.bLabel}\` trong cùng một file (Repo baseline: ${opts.repoBaseline}). Nên chuẩn hóa về một phong cách \`${targetLabel}\`.`
+        : `File đang dùng \`${outlierLabel}\` trong khi chuẩn của dự án/PR là \`${targetLabel}\` (Repo baseline: ${opts.repoBaseline}). Sự thiếu đồng nhất này thường xuất hiện khi code qua nhiều phiên làm việc khác nhau.`,
+      suggestion: opts.suggestionTemplate(outlierLabel, targetLabel),
+      codeSnippet: o.snippet,
+      decision: 'pending',
+      verified: true,
+      confidence: 1.0,
+      ...(opts.rule?.mode === 'shadow' ? { shadow: true } : {}),
+    };
+  };
 
   // Reconcile inline ignores (`prism-ignore-next-line` / `prism-ignore-file`) BEFORE computing
   // `metric.outlierFiles` and `metric.driftScore` so ignored lines never inflate drift metrics!
@@ -470,6 +585,72 @@ export function analyzeConsistencyDrift(
   const httpDirect: StyleOccurrence[] = [];
 
   const baseApiName = gp.baseApiServiceName;
+  const angular19DefaultStandalone =
+    gp.angularMajorVersion !== undefined && gp.angularMajorVersion >= 19;
+
+  // Pre-pass: detect standalone vs NgModule components, their paired HTML templates, and standalone subtrees
+  // purely from source structure (works for ANY Angular project without hardcoding folder names!).
+  const fileStandaloneStatus = new Map<string, 'standalone' | 'ngmodule'>();
+  const templateStandaloneStatus = new Map<string, 'standalone' | 'ngmodule'>();
+  const standaloneDirCounts = new Map<string, number>();
+  const ngModuleDirSet = new Set<string>();
+
+  const recordDirStatus = (filePath: string, status: 'standalone' | 'ngmodule'): void => {
+    const dir = path.posix.dirname(filePath);
+    const parts = dir.split('/').filter(Boolean);
+    // Record the component's directory and up to 2 ancestor feature directories (excluding generic roots)
+    for (let len = parts.length; len >= Math.max(1, parts.length - 2); len--) {
+      const candidate = parts.slice(0, len).join('/');
+      const leaf = parts[len - 1]?.toLowerCase() ?? '';
+      if (GENERIC_NON_FEATURE_DIRS.has(leaf)) continue;
+      if (status === 'standalone') {
+        standaloneDirCounts.set(candidate, (standaloneDirCounts.get(candidate) ?? 0) + 1);
+      } else {
+        ngModuleDirSet.add(candidate);
+      }
+    }
+  };
+
+  for (const file of files) {
+    if (file.status === 'deleted' || file.isNoise || file.isBinary || !file.newContent) continue;
+    const norm = file.path.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!norm.endsWith('.ts') || norm.endsWith('.spec.ts') || norm.endsWith('.test.ts')) continue;
+    const sf = getOrParseSourceFile(file.path, file.newContent, sourceFileCache);
+    const info = detectStandaloneInfoForSourceFile(sf, norm, angular19DefaultStandalone);
+    if (info.status) {
+      fileStandaloneStatus.set(norm, info.status);
+      recordDirStatus(norm, info.status);
+      for (const tplPath of info.templateUrls) {
+        templateStandaloneStatus.set(tplPath, info.status);
+      }
+      if (norm.endsWith('.component.ts')) {
+        const siblingHtml = norm.replace(/\.component\.ts$/i, '.component.html');
+        if (!templateStandaloneStatus.has(siblingHtml)) {
+          templateStandaloneStatus.set(siblingHtml, info.status);
+        }
+      }
+    }
+  }
+
+  const standaloneSubtrees = new Set<string>();
+  for (const [dir, count] of standaloneDirCounts.entries()) {
+    if (count >= 2 && !ngModuleDirSet.has(dir)) {
+      standaloneSubtrees.add(dir);
+    }
+  }
+
+  const isPathInStandaloneZone = (rawPath: string): boolean => {
+    const norm = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const explicit = fileStandaloneStatus.get(norm) ?? templateStandaloneStatus.get(norm);
+    if (explicit === 'standalone') return true;
+    if (explicit === 'ngmodule') return false;
+    for (const root of standaloneSubtrees) {
+      if (norm === root || norm.startsWith(`${root}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const findTouchedControlFlowInTemplate = (
     file: ParsedFileDiff,
@@ -504,6 +685,7 @@ export function analyzeConsistencyDrift(
     modernLine: number | null,
     legacyLine: number | null,
     isInlineTemplate = false,
+    isStandaloneZone = false,
   ): void => {
     if (legacyLine !== null && modernLine !== null) {
       cfMixed.push({
@@ -513,6 +695,7 @@ export function analyzeConsistencyDrift(
         aSnippet: getSnippet(rawContentLines, modernLine),
         bSnippet: getSnippet(rawContentLines, legacyLine),
         ...(isInlineTemplate ? { isInlineTemplate: true } : {}),
+        ...(isStandaloneZone ? { isStandaloneZone: true } : {}),
       });
     } else if (legacyLine !== null) {
       cfLegacy.push({
@@ -520,6 +703,7 @@ export function analyzeConsistencyDrift(
         line: legacyLine,
         snippet: getSnippet(rawContentLines, legacyLine),
         ...(isInlineTemplate ? { isInlineTemplate: true } : {}),
+        ...(isStandaloneZone ? { isStandaloneZone: true } : {}),
       });
     } else if (modernLine !== null) {
       cfModern.push({
@@ -527,6 +711,7 @@ export function analyzeConsistencyDrift(
         line: modernLine,
         snippet: getSnippet(rawContentLines, modernLine),
         ...(isInlineTemplate ? { isInlineTemplate: true } : {}),
+        ...(isStandaloneZone ? { isStandaloneZone: true } : {}),
       });
     }
   };
@@ -536,6 +721,7 @@ export function analyzeConsistencyDrift(
     if (!file.newContent) continue;
 
     const addedLines = getAddedLineSet(file);
+    const fileInStandaloneZone = isPathInStandaloneZone(file.path);
 
     // HTML templates -> control flow drift via `@angular/compiler` (ignores comments, text, attributes!)
     if (file.path.endsWith('.html')) {
@@ -546,7 +732,14 @@ export function analyzeConsistencyDrift(
         file.newContent,
         0,
       );
-      recordControlFlowForFile(file.path, rawLines, modernLine, legacyLine, false);
+      recordControlFlowForFile(
+        file.path,
+        rawLines,
+        modernLine,
+        legacyLine,
+        false,
+        fileInStandaloneZone,
+      );
       continue;
     }
 
@@ -574,6 +767,8 @@ export function analyzeConsistencyDrift(
     let directHttpLine: number | null = null;
     let directHttpInComponent = false;
     let isBaseApiOrInterceptor = /\.interceptor\.ts$/i.test(file.path);
+    let fileHasAbstractBaseClass = /\.base\.ts$/i.test(file.path);
+    let fileHasComponentClass = false;
     let inlineModernLine: number | null = null;
     let inlineLegacyLine: number | null = null;
     let fileHasAngularContext = sf.statements.some(
@@ -610,9 +805,11 @@ export function analyzeConsistencyDrift(
         const isAngularClass = angularDecorators.size > 0;
         if (isAngularClass) fileHasAngularContext = true;
         const isComponent = angularDecorators.has('Component');
+        if (isComponent) fileHasComponentClass = true;
         const isAbstract =
           ts.canHaveModifiers(node) &&
           Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AbstractKeyword));
+        if (isAbstract) fileHasAbstractBaseClass = true;
 
         if (
           (baseApiName && clsName === baseApiName) ||
@@ -889,9 +1086,11 @@ export function analyzeConsistencyDrift(
         const touchedLine = findFirstTouchedLineInRange(file, addedLines, range.start, range.end);
         if (touchedLine !== null) {
           const exprText = node.expression.getText(sf);
-          // Only flag BehaviorSubject / ReplaySubject as stateful RxJS drift;
-          // do NOT flag plain `new Subject()` (valid event trigger/destroy$ in Angular 19 — S1-C4-19).
-          if (exprText === 'BehaviorSubject' || exprText === 'ReplaySubject') {
+          // Flag BehaviorSubject as stateful RxJS drift; only flag ReplaySubject inside @Component classes
+          // (in services, ReplaySubject is typically an async multicast/dedupe stream that signal() cannot replace!).
+          if (exprText === 'BehaviorSubject') {
+            subjectLine ??= touchedLine;
+          } else if (exprText === 'ReplaySubject' && fileHasComponentClass) {
             subjectLine ??= touchedLine;
           }
         }
@@ -904,14 +1103,33 @@ export function analyzeConsistencyDrift(
 
     // Record inline template control-flow ONCE per TS file (prevents duplicate entries for multi-component files!)
     if (inlineModernLine !== null || inlineLegacyLine !== null) {
-      recordControlFlowForFile(file.path, contentLines, inlineModernLine, inlineLegacyLine, true);
+      recordControlFlowForFile(
+        file.path,
+        contentLines,
+        inlineModernLine,
+        inlineLegacyLine,
+        true,
+        fileInStandaloneZone,
+      );
     }
 
     // Record DI style
     if (ctorDiLine !== null && injectLine === null) {
-      diCtor.push({ filePath: file.path, line: ctorDiLine, snippet: getSnippet(contentLines, ctorDiLine) });
+      diCtor.push({
+        filePath: file.path,
+        line: ctorDiLine,
+        snippet: getSnippet(contentLines, ctorDiLine),
+        ...(fileInStandaloneZone ? { isStandaloneZone: true } : {}),
+        ...(fileHasAbstractBaseClass ? { isAbstractBaseClass: true } : {}),
+      });
     } else if (injectLine !== null && ctorDiLine === null) {
-      diInject.push({ filePath: file.path, line: injectLine, snippet: getSnippet(contentLines, injectLine) });
+      diInject.push({
+        filePath: file.path,
+        line: injectLine,
+        snippet: getSnippet(contentLines, injectLine),
+        ...(fileInStandaloneZone ? { isStandaloneZone: true } : {}),
+        ...(fileHasAbstractBaseClass ? { isAbstractBaseClass: true } : {}),
+      });
     } else if (injectLine !== null && ctorDiLine !== null) {
       diMixed.push({
         filePath: file.path,
@@ -919,6 +1137,8 @@ export function analyzeConsistencyDrift(
         bLine: ctorDiLine,
         aSnippet: getSnippet(contentLines, injectLine),
         bSnippet: getSnippet(contentLines, ctorDiLine),
+        ...(fileInStandaloneZone ? { isStandaloneZone: true } : {}),
+        ...(fileHasAbstractBaseClass ? { isAbstractBaseClass: true } : {}),
       });
     }
 
@@ -939,9 +1159,19 @@ export function analyzeConsistencyDrift(
 
     // Record Change Detection
     if (defaultCdLine !== null) {
-      cdDefault.push({ filePath: file.path, line: defaultCdLine, snippet: getSnippet(contentLines, defaultCdLine) });
+      cdDefault.push({
+        filePath: file.path,
+        line: defaultCdLine,
+        snippet: getSnippet(contentLines, defaultCdLine),
+        ...(fileInStandaloneZone ? { isStandaloneZone: true } : {}),
+      });
     } else if (onPushLine !== null) {
-      cdOnPush.push({ filePath: file.path, line: onPushLine, snippet: getSnippet(contentLines, onPushLine) });
+      cdOnPush.push({
+        filePath: file.path,
+        line: onPushLine,
+        snippet: getSnippet(contentLines, onPushLine),
+        ...(fileInStandaloneZone ? { isStandaloneZone: true } : {}),
+      });
     }
 
     // Record HTTP Layer (exclude BaseApiService / HttpInterceptor / HttpInterceptorFn definitions themselves)
@@ -970,20 +1200,28 @@ export function analyzeConsistencyDrift(
   const astDirectHttpRule = ruleById.get('ng-component-direct-http');
 
   // Helper to place intra-file mixed occurrences into the NON-canonical bucket so variants & driftScore never contradict!
+  // For standalone files inside a legacy repo, align mixed files toward the modern pattern (`aLabel`) instead of downgrading.
   const assignMixedToNonCanonical = (
     mixedList: MixedPairOccurrence[],
     canonicalIsA: boolean,
     aBucket: StyleOccurrence[],
     bBucket: StyleOccurrence[],
+    standalonePrefersA?: string,
   ): void => {
     for (const m of mixedList) {
-      if (canonicalIsA) {
+      const targetIsA = canonicalIsA || Boolean(standalonePrefersA && m.isStandaloneZone);
+      const preferredTargetLabel =
+        standalonePrefersA && m.isStandaloneZone && !canonicalIsA ? standalonePrefersA : undefined;
+      if (targetIsA) {
         bBucket.push({
           filePath: m.filePath,
           line: m.bLine,
           snippet: m.bSnippet,
           isMixedInFile: true,
           ...(m.isInlineTemplate ? { isInlineTemplate: true } : {}),
+          ...(m.isStandaloneZone ? { isStandaloneZone: true } : {}),
+          ...(m.isAbstractBaseClass ? { isAbstractBaseClass: true } : {}),
+          ...(preferredTargetLabel ? { preferredTargetLabel } : {}),
         });
       } else {
         aBucket.push({
@@ -992,6 +1230,8 @@ export function analyzeConsistencyDrift(
           snippet: m.aSnippet,
           isMixedInFile: true,
           ...(m.isInlineTemplate ? { isInlineTemplate: true } : {}),
+          ...(m.isStandaloneZone ? { isStandaloneZone: true } : {}),
+          ...(m.isAbstractBaseClass ? { isAbstractBaseClass: true } : {}),
         });
       }
     }
@@ -1006,7 +1246,7 @@ export function analyzeConsistencyDrift(
         : diInject.length >= diCtor.length
           ? 'inject()'
           : 'constructor DI';
-  assignMixedToNonCanonical(diMixed, diCanonical === 'inject()', diInject, diCtor);
+  assignMixedToNonCanonical(diMixed, diCanonical === 'inject()', diInject, diCtor, 'inject()');
   const diBaselineTotal = stats.injectCount + stats.constructorCount;
   const diResult = createDriftMetricAndFindings({
     id: 'di-style',
@@ -1020,6 +1260,12 @@ export function analyzeConsistencyDrift(
     bOccurrences: diCtor,
     canonicalLabel: diCanonical,
     hasClearRepoBaseline: gp.diStyle !== 'mixed',
+    isEstablishedMixedRepo: gp.diStyle === 'mixed' && diBaselineTotal >= 5,
+    // In a legacy constructor-DI repo, pure `inject()` inside standalone components/zones or abstract base classes is valid!
+    isExemptOutlier:
+      diCanonical === 'constructor DI'
+        ? (occ) => Boolean(occ.isStandaloneZone || occ.isAbstractBaseClass)
+        : undefined,
     repoBaseline:
       gp.diStyle === 'mixed'
         ? diBaselineTotal < 5
@@ -1028,7 +1274,7 @@ export function analyzeConsistencyDrift(
         : `${gp.diStyle === 'inject' ? 'inject()' : 'constructor DI'} (${stats.injectCount} inject / ${stats.constructorCount} constructor)`,
     suggestionTemplate: (_outlier, canonical) =>
       canonical === 'inject()'
-        ? 'Chuyển các dependency trong `constructor(...)` sang hàm `private readonly svc = inject(MyService);` để đồng nhất với repo.'
+        ? 'Chuyển các dependency trong `constructor(...)` sang hàm `private readonly svc = inject(MyService);` để đồng nhất.'
         : 'Chuyển các lời gọi `inject(...)` sang `constructor(private readonly svc: MyService)` để đồng nhất với repo.',
     runId,
     unitByFile,
@@ -1054,13 +1300,14 @@ export function analyzeConsistencyDrift(
     ruleId: 'drift-state-style',
     ruleName: 'Không đồng nhất quản lý state (Signals vs BehaviorSubject)',
     name: 'Quản lý State',
-    description: 'So sánh việc quản lý state bằng Angular Signals với RxJS BehaviorSubject/ReplaySubject.',
+    description: 'So sánh việc quản lý state bằng Angular Signals với RxJS BehaviorSubject.',
     aLabel: 'Signals',
     aOccurrences: stateSignals,
     bLabel: 'BehaviorSubject / Subject',
     bOccurrences: stateRxjs,
     canonicalLabel: stateCanonical,
     hasClearRepoBaseline: gp.stateStyle !== 'mixed',
+    isEstablishedMixedRepo: gp.stateStyle === 'mixed' && stateBaselineTotal >= 5,
     repoBaseline:
       gp.stateStyle === 'mixed'
         ? stateBaselineTotal < 5
@@ -1069,7 +1316,7 @@ export function analyzeConsistencyDrift(
         : `${gp.stateStyle === 'signals' ? 'Signals' : 'RxJS Subject'} (${stats.signalsCount} Signals / ${stats.behaviorSubjectCount} Subject)`,
     suggestionTemplate: (_outlier, canonical) =>
       canonical === 'Signals'
-        ? 'Chuyển state cục bộ từ `BehaviorSubject`/`ReplaySubject` sang `signal()` và `computed()` để đồng nhất với kiến trúc Signals của dự án.'
+        ? 'Chuyển state cục bộ từ `BehaviorSubject` sang `signal()` và `computed()` để đồng nhất với kiến trúc Signals của dự án.'
         : 'Cân nhắc đồng nhất cách quản lý state theo chuẩn RxJS của dự án.',
     runId,
     unitByFile,
@@ -1088,7 +1335,7 @@ export function analyzeConsistencyDrift(
         : cfModern.length >= cfLegacy.length
           ? '@if / @for'
           : '*ngIf / *ngFor';
-  assignMixedToNonCanonical(cfMixed, cfCanonical === '@if / @for', cfModern, cfLegacy);
+  assignMixedToNonCanonical(cfMixed, cfCanonical === '@if / @for', cfModern, cfLegacy, '@if / @for');
   const cfBaselineTotal = stats.modernControlFlowCount + stats.legacyControlFlowCount;
   const cfResult = createDriftMetricAndFindings({
     id: 'control-flow',
@@ -1102,6 +1349,10 @@ export function analyzeConsistencyDrift(
     bOccurrences: cfLegacy,
     canonicalLabel: cfCanonical,
     hasClearRepoBaseline: gp.controlFlowStyle !== 'mixed',
+    isEstablishedMixedRepo: gp.controlFlowStyle === 'mixed' && cfBaselineTotal >= 5,
+    // Standalone templates consistently using modern @if/@for/@switch should not be forced back to *ngIf/*ngFor!
+    isExemptOutlier:
+      cfCanonical === '*ngIf / *ngFor' ? (occ) => Boolean(occ.isStandaloneZone) : undefined,
     repoBaseline:
       gp.controlFlowStyle === 'mixed'
         ? cfBaselineTotal < 5
@@ -1141,6 +1392,10 @@ export function analyzeConsistencyDrift(
     bOccurrences: cdDefault,
     canonicalLabel: cdCanonical,
     hasClearRepoBaseline: gp.changeDetectionDefault !== 'mixed',
+    isEstablishedMixedRepo: gp.changeDetectionDefault === 'mixed' && stats.totalComponents >= 5,
+    // Standalone components adopting OnPush inside a legacy Default repo are an intentional improvement, not drift!
+    isExemptOutlier:
+      cdCanonical === 'Default' ? (occ) => Boolean(occ.isStandaloneZone) : undefined,
     repoBaseline:
       stats.totalComponents >= 5
         ? `${stats.onPushCount}/${stats.totalComponents} component dùng OnPush`

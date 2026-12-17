@@ -84,7 +84,7 @@ jobs:
         run: |
           node -e '
             const fs = require("node:fs");
-            for (const file of ["apps/desktop/dist/index.html", "apps/companion/dist/index.html"]) {
+            for (const file of ["apps/desktop/dist/index.html"]) {
               const html = fs.readFileSync(file, "utf8");
               if (html.includes("fonts.googleapis.com")) {
                 throw new Error(`${file} still references Google Fonts CDN!`);
@@ -93,25 +93,23 @@ jobs:
                 throw new Error(`${file} contains an inline <script> tag!`);
               }
             }
-            console.log("Verified: 0 CDN fonts, 0 inline scripts across desktop & companion.");
+            console.log("Verified: 0 CDN fonts, 0 inline scripts across desktop.");
           '
 
       - name: Run unit & security tests
         shell: bash
         run: pnpm test
 
-      - name: Check Tauri Rust backends (Desktop & Companion)
+      - name: Check Tauri Rust backend (Desktop)
         shell: bash
         run: |
           mkdir -p apps/desktop/src-tauri/resources/engine
           cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
-          cargo check --manifest-path apps/companion/src-tauri/Cargo.toml
 
-      - name: Run Desktop & Mobile Companion UI E2E smoke tests
+      - name: Run Desktop UI E2E smoke tests
         if: matrix.run_e2e == true
         shell: bash
         env:
           CI: 'true'
         run: |
           pnpm test:e2e
-          pnpm test:e2e:companion

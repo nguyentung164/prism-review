@@ -44,8 +44,6 @@ import {
   runHygieneAnalysis,
   scanRepoDNA
 } from './analyzer/index.js';
-import { analyzeAiSlopRadar, collectPrCommitTouchCounts } from './analyzer/ai-slop-radar.js';
-import { analyzeFullStackMonorepo } from './analyzer/fullstack-bridge.js';
 import { runFullStackAstRules } from './analyzer/fullstack-rules.js';
 import {
   buildReviewBatches,
@@ -72,7 +70,6 @@ import {
   stripInlineIgnoredFindings
 } from './rules/loader.js';
 import { loadRepoGuidelinesBundle } from './rules/repo-guidelines.js';
-import { loadTeamMemoryProfile, matchFindingsWithTeamMemory } from './rules/team-memory.js';
 import { computeHealthScore, type PrismDatabase } from './storage/db.js';
 
 const execFileAsync = promisify(execFileCb);
@@ -562,6 +559,10 @@ export class ReviewPipelineManager extends EventEmitter {
 
   public isRunning(runId: string): boolean {
     return this.activeControllers.has(runId);
+  }
+
+  public isRunDeleted(runId: string): boolean {
+    return this.deletedRunIds.has(runId);
   }
 
   public markRunDeleted(runId: string): void {
@@ -1353,7 +1354,8 @@ export class ReviewPipelineManager extends EventEmitter {
 
       // Group into Angular Triplets + Blast Radius (async git grep) + Compiler Ground-Truth
       const { units, clusters } = groupIntoAngularUnits(parsedFiles);
-      const effectiveHeadRef = pr.source === 'working-tree' ? undefined : pr.headRef;
+      const effectiveHeadRef =
+        pr.source === 'working-tree' ? undefined : (headCommitSha || pr.headRef);
       const blastMap = await computeBlastRadius(repoPath, units, sourceFileCache, effectiveHeadRef);
       checkCancelled();
 
@@ -1448,18 +1450,38 @@ export class ReviewPipelineManager extends EventEmitter {
         timestamp: new Date().toISOString()
       });
 
-      const astFindings = runAngularAstRules(
-        parsedFiles,
-        rules,
-        dna,
-        runId,
-        unitByFile,
-        sourceFileCache,
-        repoPath
-      );
+      let astFindings: Finding[] = [];
+      try {
+        astFindings = runAngularAstRules(
+          parsedFiles,
+          rules,
+          dna,
+          runId,
+          unitByFile,
+          sourceFileCache,
+          repoPath
+        );
+      } catch (err) {
+        console.warn('[PrismReview Pipeline] runAngularAstRules failed (isolated):', err);
+      }
       const [astGrepFindings, hygieneFindings] = await Promise.all([
-        runAstGrepRules(parsedFiles, rules, runId, unitByFile),
-        runHygieneAnalysis(parsedFiles, dna, rules, runId, unitByFile, repoPath, sourceFileCache)
+        runAstGrepRules(parsedFiles, rules, runId, unitByFile, dna).catch((err) => {
+          console.warn('[PrismReview Pipeline] runAstGrepRules failed (isolated):', err);
+          return [] as Finding[];
+        }),
+        runHygieneAnalysis(
+          parsedFiles,
+          dna,
+          rules,
+          runId,
+          unitByFile,
+          repoPath,
+          sourceFileCache,
+          effectiveHeadRef
+        ).catch((err) => {
+          console.warn('[PrismReview Pipeline] runHygieneAnalysis failed (isolated):', err);
+          return [] as Finding[];
+        })
       ]);
       checkCancelled();
 
@@ -1477,14 +1499,19 @@ export class ReviewPipelineManager extends EventEmitter {
         timestamp: new Date().toISOString()
       });
 
-      const dupResult = detectDuplicateAssets(
-        parsedFiles,
-        dna,
-        runId,
-        unitByFile,
-        sourceFileCache,
-        rules
-      );
+      let dupResult: ReturnType<typeof detectDuplicateAssets> = { matches: [], findings: [] };
+      try {
+        dupResult = detectDuplicateAssets(
+          parsedFiles,
+          dna,
+          runId,
+          unitByFile,
+          sourceFileCache,
+          rules
+        );
+      } catch (err) {
+        console.warn('[PrismReview Pipeline] detectDuplicateAssets failed (isolated):', err);
+      }
       const duplicateFindings = dupResult.findings.filter((f) => isRuleEnabled(f.ruleId, rules));
       checkCancelled();
 
@@ -1503,45 +1530,44 @@ export class ReviewPipelineManager extends EventEmitter {
         timestamp: new Date().toISOString()
       });
 
-      const consistencyResult = analyzeConsistencyDrift(
-        parsedFiles,
-        dna,
-        runId,
-        unitByFile,
-        sourceFileCache,
-        rules
-      );
+      let consistencyResult: ReturnType<typeof analyzeConsistencyDrift> = {
+        metrics: [],
+        findings: []
+      };
+      try {
+        consistencyResult = analyzeConsistencyDrift(
+          parsedFiles,
+          dna,
+          runId,
+          unitByFile,
+          sourceFileCache,
+          rules
+        );
+      } catch (err) {
+        console.warn('[PrismReview Pipeline] analyzeConsistencyDrift failed (isolated):', err);
+      }
       const consistencyMetrics = consistencyResult.metrics;
       const consistencyFindings = consistencyResult.findings.filter((f) =>
         isRuleEnabled(f.ruleId, rules)
       );
       checkCancelled();
 
-      // Feature #6 (Full-Stack Monorepo): multi-stack AST rules + FE<->BE contract bridge
-      // Runs BEFORE stripNewContentFromRun and BEFORE buildArchitectureGraphSafe so Archify draws FE<->BE bridges.
+      // Multi-stack AST rules (React / Next.js / NestJS / Express / SQL / N+1)
       const activeRules = rules.filter((r) => r.enabled);
-      const fullStackFindings = runFullStackAstRules(
-        parsedFiles,
-        runId,
-        unitByFile,
-        activeRules,
-        repoPath
-      )
-        .filter((f) => isRuleEnabled(f.ruleId, rules))
-        .map((f) => applyRuleOverrides(f, rules));
-      const { report: fullstackReport, contractFindings: rawContractFindings } = (
-        analyzeFullStackMonorepo as (
-          files: ParsedFileDiff[],
-          runId: string,
-          unitIdByFile: Map<string, string>,
-          repoPath?: string,
-          rules?: ReviewRule[]
-        ) => ReturnType<typeof analyzeFullStackMonorepo>
-      )(parsedFiles, runId, unitByFile, repoPath, activeRules);
-      const contractFindings = rawContractFindings
-        .filter((f) => isRuleEnabled(f.ruleId, rules))
-        .map((f) => applyRuleOverrides(f, rules));
-      run.fullstackReport = fullstackReport;
+      let fullStackFindings: Finding[] = [];
+      try {
+        fullStackFindings = runFullStackAstRules(
+          parsedFiles,
+          runId,
+          unitByFile,
+          activeRules,
+          repoPath
+        )
+          .filter((f) => isRuleEnabled(f.ruleId, rules))
+          .map((f) => applyRuleOverrides(f, rules));
+      } catch (err) {
+        console.warn('[PrismReview Pipeline] runFullStackAstRules failed (isolated):', err);
+      }
 
       const deterministicRawFindings = applySuppressions(
         stripInlineIgnoredFindings(
@@ -1550,7 +1576,6 @@ export class ReviewPipelineManager extends EventEmitter {
             ...astGrepFindings,
             ...hygieneFindings,
             ...fullStackFindings,
-            ...contractFindings,
             ...duplicateFindings,
             ...consistencyFindings
           ]),
@@ -1561,36 +1586,6 @@ export class ReviewPipelineManager extends EventEmitter {
       const keptDuplicateMatches: DuplicateMatch[] = deterministicRawFindings
         .filter((f) => f.category === 'duplicate' && f.shadow !== true && f.duplicateMatch)
         .map((f) => f.duplicateMatch!);
-
-      // Feature #5 (Team Review Memory) & Feature #7 (AI Slop Radar commit churn) — non-blocking
-      const slopBaseRef = run.pr.baseRef || req.baseRef;
-      const slopHeadRef = headCommitSha || run.pr.headRef || req.headRef;
-      const [teamProfile, commitTouchCounts] = await Promise.all([
-        loadTeamMemoryProfile(repoPath).catch((): TeamMemoryProfile | null => null),
-        !isWorkingTree && slopBaseRef && slopHeadRef
-          ? collectPrCommitTouchCounts(repoPath, slopBaseRef, slopHeadRef).catch(
-              (): Record<string, number> => ({})
-            )
-          : Promise.resolve<Record<string, number>>({})
-      ]);
-      checkCancelled();
-
-      const applyTeamMemoryToRun = (): void => {
-        if (!teamProfile) return;
-        try {
-          run.teamMemoryHints = matchFindingsWithTeamMemory(run.findings, teamProfile);
-        } catch {
-          // non-blocking team memory matching
-        }
-      };
-
-      const computeSlopRadarForRun = (): void => {
-        try {
-          run.slopRadar = analyzeAiSlopRadar(run, { commitTouchCounts });
-        } catch {
-          // non-blocking AI slop radar
-        }
-      };
 
       // Incremental Re-Review Delta + True Round-2 Diff + Carry-Over Human Comments
       const previousRun = this.db.getLatestCompletedRunForPr(repoPath, run.pr.id, runId);
@@ -1685,8 +1680,7 @@ export class ReviewPipelineManager extends EventEmitter {
 
       checkCancelled();
       if (req.provider !== 'ast-only') {
-        applyTeamMemoryToRun();
-        computeSlopRadarForRun();
+        // Persisted completed deterministic run
         run.architectureGraph = buildArchitectureGraphSafe(run);
         const persistedDeterministic = this.persistRun(run);
         // Streaming Review: emit partial run-updated before AI batches start so Desktop enters cockpit immediately
@@ -2072,8 +2066,7 @@ export class ReviewPipelineManager extends EventEmitter {
           run.error =
             rateLimitError ??
             'Subscription rate limit reached. Click Resume once quota resets.';
-          applyTeamMemoryToRun();
-          computeSlopRadarForRun();
+          // Persisted paused-rate-limit run
           run.architectureGraph = buildArchitectureGraphSafe(run);
           const persistedPaused = this.persistRun(run);
           this.emitProgress({
@@ -2122,7 +2115,6 @@ export class ReviewPipelineManager extends EventEmitter {
       );
 
       run.findings = finalFindings;
-      applyTeamMemoryToRun();
       run.summary = attachFindingCountsAndSummary(
         parsedFiles,
         units,
@@ -2133,7 +2125,6 @@ export class ReviewPipelineManager extends EventEmitter {
       run.status = 'completed';
       run.completedAt = new Date().toISOString();
       run.error = undefined;
-      computeSlopRadarForRun();
       run.architectureGraph = buildArchitectureGraphSafe(run);
       checkCancelled();
       const persistedDone = this.persistRun(run);

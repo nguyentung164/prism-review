@@ -28,7 +28,6 @@ export interface RichMergeReadinessGate extends MergeReadinessGate {
  *  - WARN (non-blocking, visible for Tech Lead judgment):
  *      4. Open GitHub PR threads (or "Chưa đồng bộ" when sync failed — never false-green "0 thread mở")
  *      5. High/Critical Repo DNA duplicate assets
- *      6. High AI Slop Radar score (when slopRadar is present)
  */
 export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
   const activeFindings = (run.findings ?? []).filter((f) => !f.shadow);
@@ -125,12 +124,14 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
   }
 
   // 3. Critical FE<->BE contract drift (blocking if present in fullstackReport & not dismissed)
+  const normKey = (filePath: string, line: number): string =>
+    `${filePath.replace(/\\/g, '/')}:${line}`;
   const dismissedBridgeFiles = new Set<string>();
   let criticalContractDriftFindings = 0;
   for (const f of activeFindings) {
     if (f.ruleId !== 'fullstack-api-contract-drift') continue;
     if (f.decision === 'dismissed' || f.decision === 'false-positive') {
-      dismissedBridgeFiles.add(`${f.filePath}:${f.line}`);
+      dismissedBridgeFiles.add(normKey(f.filePath, f.line));
       continue;
     }
     if (f.severity === 'critical') {
@@ -140,7 +141,7 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
   const reportCriticalBridges = (run.fullstackReport?.bridges ?? []).filter((b) => {
     const hasCritDrift = b.status !== 'matched' && b.severity === 'critical';
     if (!hasCritDrift) return false;
-    const key = `${b.frontendCall.filePath}:${b.frontendCall.line}`;
+    const key = normKey(b.frontendCall.filePath, b.frontendCall.line);
     return !dismissedBridgeFiles.has(key);
   }).length;
   const criticalContractDrifts = Math.max(criticalContractDriftFindings, reportCriticalBridges);
@@ -247,15 +248,16 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
     },
   ];
 
-  // Optional non-blocking AI Slop warning when high-ai-slop is detected
-  if (run.slopRadar && run.slopRadar.verdict === 'high-ai-slop') {
+  // Surface High-severity unresolved findings as an explicit non-blocking check so the banner
+  // never shows yellow "review-carefully" while all check cards below look green.
+  if (highUnresolved > 0) {
     checks.push({
-      id: 'ai-slop',
-      label: 'AI Slop Radar',
+      id: 'high-pending',
+      label: 'Lỗi High chưa xử lý',
       passed: false,
       blocking: false,
-      count: run.slopRadar.overallSlopScore,
-      detail: `AI Slop cao (${run.slopRadar.overallSlopScore}/100)`,
+      count: highUnresolved,
+      detail: `${highUnresolved} lỗi High cần xem kỹ`,
       status: 'warn',
     });
   }

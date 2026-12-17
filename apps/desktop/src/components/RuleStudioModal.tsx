@@ -165,7 +165,7 @@ const EDITABLE_ENGINES: Array<{
   }
 ];
 
-const AST_GREP_LANGUAGES: AstGrepLanguage[] = ['typescript', 'tsx', 'html', 'css'];
+const AST_GREP_LANGUAGES: AstGrepLanguage[] = ['typescript', 'javascript', 'tsx', 'html', 'css'];
 
 function parseCommaList(input: string): string[] {
   return input

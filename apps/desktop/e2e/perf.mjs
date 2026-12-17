@@ -553,6 +553,7 @@ async function main() {
         NODE_NO_WARNINGS: '1',
         PRISM_PORT: String(enginePort),
         PRISM_DB_PATH: dbPath,
+        PRISM_ALLOWED_ORIGINS: webUrl,
         PRISM_ENGINE_TOKEN: '',
       },
       stdio: ['ignore', 'pipe', 'pipe'],

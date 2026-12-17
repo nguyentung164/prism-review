@@ -4,15 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type {
-  AiSlopRadarReport,
   ApplyHealerPatchResponse,
   AutopilotStatusResponse,
-  CrossExamReport,
-  FullStackMonorepoReport,
   PrHealerSession,
-  PrWalkthroughBundle,
-  ReviewRun,
-  TeamMemoryProfile
+  ReviewRun
 } from '@prism/shared';
 import { PrismDatabase, startServer, type PrismServerHandle } from '../index.js';
 
@@ -180,57 +175,10 @@ describe('PrismReview WOW Suite REST API & Pipeline Integration', () => {
     await fs.rm(repoInfo.repoPath, { recursive: true, force: true }).catch(() => {});
   });
 
-  it('populates fullstackReport & slopRadar automatically during ReviewPipelineManager execution', () => {
+  it('completes ReviewPipelineManager execution with deterministic AST findings', () => {
     expect(completedRun.status).toBe('completed');
-    expect(completedRun.fullstackReport).toBeDefined();
-    expect(completedRun.fullstackReport?.detectedStacks).toEqual(
-      expect.arrayContaining(['angular', 'nestjs'])
-    );
-    expect(completedRun.fullstackReport?.bridges.length).toBeGreaterThanOrEqual(1);
-    expect(completedRun.fullstackReport?.contractDriftCount).toBeGreaterThanOrEqual(1);
-
-    // Contract drift finding should be merged into run.findings
-    expect(completedRun.findings.some((f) => f.ruleId === 'fullstack-api-contract-drift')).toBe(
-      true
-    );
-
-    // AI Slop Radar should detect the silent empty catch block
-    expect(completedRun.slopRadar).toBeDefined();
-    expect(completedRun.slopRadar?.stats.silentCatches).toBeGreaterThanOrEqual(1);
-    expect(completedRun.slopRadar?.signals.some((s) => s.kind === 'silent-catch-swallow')).toBe(
-      true
-    );
+    expect(completedRun.findings.some((f) => f.ruleId === 'ts-console-log')).toBe(true);
   });
-
-  it('supports Cross-Exam REST round-trip: GET -> POST -> GET', async () => {
-    const initialRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/cross-exam`);
-    expect(initialRes.status).toBe(200);
-    const initialBody = (await initialRes.json()) as { report: CrossExamReport | null };
-    expect(initialBody.report).toBeNull();
-
-    const postRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/cross-exam`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        defenseProvider: 'auto',
-        maxFindings: 5
-      })
-    });
-    expect(postRes.status).toBe(200);
-    const postBody = (await postRes.json()) as { report: CrossExamReport; run: ReviewRun };
-    expect(postBody.report.runId).toBe(completedRun.id);
-    expect(postBody.report.verdicts.length).toBeGreaterThan(0);
-    expect(postBody.run.crossExamReport?.id).toBe(postBody.report.id);
-
-    const examinedId = postBody.report.verdicts[0].findingId;
-    const updatedFinding = postBody.run.findings.find((f) => f.id === examinedId);
-    expect(updatedFinding?.crossExam?.findingId).toBe(examinedId);
-
-    const afterRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/cross-exam`);
-    expect(afterRes.status).toBe(200);
-    const afterBody = (await afterRes.json()) as { report: CrossExamReport | null };
-    expect(afterBody.report?.id).toBe(postBody.report.id);
-  }, 20_000);
 
   it('supports Autonomous PR Healer REST lifecycle: start -> list -> get -> apply -> undo -> discard', async () => {
     const consoleFinding = completedRun.findings.find((f) => f.ruleId === 'ts-console-log');
@@ -394,119 +342,15 @@ describe('PrismReview WOW Suite REST API & Pipeline Integration', () => {
     expect(afterDel.config.repos).toHaveLength(0);
   });
 
-  it('supports Team Review Memory REST lifecycle and attaches teamMemoryHints on subsequent pipeline scans', async () => {
-    // Reject filesystem root '/'
-    const rootRes = await fetch(`${handle.url}/api/team-memory/learn`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repoPath: '/' })
-    });
-    expect(rootRes.status).toBe(400);
-
-    // Initially null
-    const beforeRes = await fetch(
-      `${handle.url}/api/team-memory?repoPath=${encodeURIComponent(repoInfo.repoPath)}`
-    );
-    expect(beforeRes.status).toBe(200);
-    const beforeBody = (await beforeRes.json()) as { profile: TeamMemoryProfile | null };
-    expect(beforeBody.profile).toBeNull();
-
-    // Learn via local fallback
-    const learnRes = await fetch(`${handle.url}/api/team-memory/learn`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        repoPath: repoInfo.repoPath,
-        maxPrs: 10,
-        includeLocalHistoryFallback: true
-      })
-    });
-    expect(learnRes.status).toBe(200);
-    const learnedProfile = (await learnRes.json()) as TeamMemoryProfile;
-    expect(learnedProfile.repoPath).toBeTruthy();
-    expect(Array.isArray(learnedProfile.patterns)).toBe(true);
-
-    // GET now returns saved profile
-    const getRes = await fetch(
-      `${handle.url}/api/team-memory?repoPath=${encodeURIComponent(repoInfo.repoPath)}`
-    );
-    expect(getRes.status).toBe(200);
-    const getBody = (await getRes.json()) as { profile: TeamMemoryProfile | null };
-    expect(getBody.profile?.id).toBe(learnedProfile.id);
-
-    // Save selected patterns to .review-rules/rules.json
-    const patternIds = learnedProfile.patterns.slice(0, 2).map((p) => p.id);
-    const saveRes = await fetch(`${handle.url}/api/team-memory/save-rules`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        repoPath: repoInfo.repoPath,
-        patternIds
-      })
-    });
-    expect(saveRes.status).toBe(200);
-    const saveBody = (await saveRes.json()) as {
-      savedRulesCount: number;
-      savedBoundariesCount: number;
-      rulesFilePath: string;
-      profile: TeamMemoryProfile | null;
-    };
-    expect(saveBody.rulesFilePath).toContain('.review-rules');
-    expect(saveBody.profile?.id).toBe(learnedProfile.id);
-
-    // Re-run pipeline now that .review-rules/team-dna.json exists -> verify run.teamMemoryHints is populated
-    const runWithMemory = await handle.pipeline.runReviewAndWait({
-      repoPath: repoInfo.repoPath,
-      baseRef: repoInfo.baseRef,
-      headRef: repoInfo.headRef,
-      provider: 'ast-only',
-      smartScope: true
-    });
-    expect(Array.isArray(runWithMemory.teamMemoryHints)).toBe(true);
-  });
-
-  it('serves GET /fullstack, GET /slop-radar, and GET /walkthrough for a run', async () => {
-    const fsRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/fullstack`);
-    expect(fsRes.status).toBe(200);
-    const fsReport = (await fsRes.json()) as FullStackMonorepoReport;
-    expect(fsReport.detectedStacks).toEqual(expect.arrayContaining(['angular', 'nestjs']));
-    expect(fsReport.bridges.length).toBeGreaterThanOrEqual(1);
-
-    const slopRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/slop-radar`);
-    expect(slopRes.status).toBe(200);
-    const slopReport = (await slopRes.json()) as AiSlopRadarReport;
-    expect(slopReport.overallSlopScore).toBeGreaterThanOrEqual(0);
-    expect(slopReport.stats.silentCatches).toBeGreaterThanOrEqual(1);
-
-    const walkRes = await fetch(`${handle.url}/api/runs/${completedRun.id}/walkthrough`);
-    expect(walkRes.status).toBe(200);
-    const walkBody = (await walkRes.json()) as {
-      walkthrough: PrWalkthroughBundle;
-      slopRadar: AiSlopRadarReport;
-    };
-    expect(walkBody.walkthrough.runId).toBe(completedRun.id);
-    expect(walkBody.walkthrough.chapters).toHaveLength(5);
-    expect(walkBody.walkthrough.totalDurationSeconds).toBe(60);
-    expect(walkBody.walkthrough.standaloneHtml).toContain('<!DOCTYPE html>');
-    expect(walkBody.slopRadar.overallSlopScore).toBe(slopReport.overallSlopScore);
-  });
-
-  it('enforces strict Origin allowlist (403) on all new WOW Suite endpoints', async () => {
+  it('enforces strict Origin allowlist (403) on PR Healer and Autopilot endpoints', async () => {
     const evilHeaders = {
       Origin: 'https://evil.example.com',
       'Content-Type': 'application/json'
     };
 
     const checks = await Promise.all([
-      fetch(`${handle.url}/api/runs/${completedRun.id}/cross-exam`, { headers: evilHeaders }),
       fetch(`${handle.url}/api/runs/${completedRun.id}/healer/sessions`, { headers: evilHeaders }),
-      fetch(`${handle.url}/api/autopilot/status`, { headers: evilHeaders }),
-      fetch(`${handle.url}/api/team-memory?repoPath=${encodeURIComponent(repoInfo.repoPath)}`, {
-        headers: evilHeaders
-      }),
-      fetch(`${handle.url}/api/runs/${completedRun.id}/fullstack`, { headers: evilHeaders }),
-      fetch(`${handle.url}/api/runs/${completedRun.id}/walkthrough`, { headers: evilHeaders }),
-      fetch(`${handle.url}/api/runs/${completedRun.id}/slop-radar`, { headers: evilHeaders })
+      fetch(`${handle.url}/api/autopilot/status`, { headers: evilHeaders })
     ]);
 
     for (const res of checks) {

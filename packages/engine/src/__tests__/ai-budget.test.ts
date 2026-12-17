@@ -65,10 +65,31 @@ describe('AI Token Optimization, Cost Estimation & Account Quota Manager', () =>
       expect(claudeEst.costVnd).toBe(Math.round(claudeEst.costUsd * defaults.usdToVndRate));
       expect(claudeEst.savingsPercent).toBeGreaterThanOrEqual(50);
 
-      // Strict per-run limit triggers fallback-ast blocking guard
+      // Subscription billingMode is NOT blocked by USD caps (only token limits apply)
       db.saveAiBudgetSettings({
         maxPerRunUsd: 0.01,
         onLimitAction: 'fallback-ast'
+      });
+      const subGuard = evaluateBudgetGuard(
+        db.getAiBudgetStatus(),
+        claudeEst.costUsd,
+        claudeEst.totalTokens,
+        'claude-cli'
+      );
+      expect(subGuard.exceedsPerRunLimit).toBe(false);
+      expect(subGuard.wouldBlock).toBe(false);
+
+      // Strict per-run USD limit triggers fallback-ast blocking guard for API billing mode
+      db.saveAiBudgetSettings({
+        maxPerRunUsd: 0.01,
+        onLimitAction: 'fallback-ast',
+        accounts: {
+          claude: {
+            ...defaults.accounts.claude,
+            billingMode: 'api'
+          },
+          codex: defaults.accounts.codex
+        }
       });
       const tightStatus = db.getAiBudgetStatus();
       const guard = evaluateBudgetGuard(

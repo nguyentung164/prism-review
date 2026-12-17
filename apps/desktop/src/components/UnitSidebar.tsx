@@ -285,6 +285,8 @@ interface UnitSidebarProps {
   onChangeSelectedStatuses: (next: SidebarStatusKey[]) => void;
   selectedSeverities: FindingSeverity[];
   onChangeSelectedSeverities: (next: FindingSeverity[]) => void;
+  onlyPendingFindings?: boolean;
+  onToggleOnlyPendingFindings?: () => void;
   hideReviewed: boolean;
   onToggleHideReviewed: () => void;
   changedFilesCount: number;
@@ -321,6 +323,8 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     onChangeSelectedStatuses,
     selectedSeverities,
     onChangeSelectedSeverities,
+    onlyPendingFindings = false,
+    onToggleOnlyPendingFindings,
     hideReviewed,
     onToggleHideReviewed,
     changedFilesCount,
@@ -511,12 +515,39 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         onlyChangedSincePrevRun && Boolean(changedFilesSet && changedFilesSet.size > 0);
       for (const f of findings) {
         if (f.shadow) continue;
+        if (onlyPendingFindings && f.decision !== 'pending') continue;
         if (!matchesFilterTab(f, selectedCategories)) continue;
         if (filterByChanged && !changedFilesSet!.has(f.filePath)) continue;
         counts[f.severity]++;
       }
       return { severityCounts: counts };
-    }, [findings, selectedCategories, onlyChangedSincePrevRun, changedFilesSet]);
+    }, [
+      findings,
+      selectedCategories,
+      onlyPendingFindings,
+      onlyChangedSincePrevRun,
+      changedFilesSet
+    ]);
+
+    const totalPendingFindingsCount = useMemo(() => {
+      const filterByChanged =
+        onlyChangedSincePrevRun && Boolean(changedFilesSet && changedFilesSet.size > 0);
+      let count = 0;
+      for (const f of findings) {
+        if (f.shadow || f.decision !== 'pending') continue;
+        if (!matchesFilterTab(f, selectedCategories)) continue;
+        if (!matchesSelectedSeverities(f, selectedSeverities)) continue;
+        if (filterByChanged && !changedFilesSet!.has(f.filePath)) continue;
+        count++;
+      }
+      return count;
+    }, [
+      findings,
+      selectedCategories,
+      selectedSeverities,
+      onlyChangedSincePrevRun,
+      changedFilesSet
+    ]);
 
     const highestSelectedSeverity: FindingSeverity | null = useMemo(() => {
       for (const sev of SEVERITY_FILTER_ORDER) {
@@ -619,6 +650,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
     const activeExtraFilterCount =
       (isCategoryFiltered ? 1 : 0) +
       (isSeverityFiltered ? 1 : 0) +
+      (onlyPendingFindings ? 1 : 0) +
       (hideReviewed ? 1 : 0) +
       (isStatusNonDefault || isReviewQueue ? 1 : 0);
     const hasAnyMenuFilter = !isStatusAll || activeExtraFilterCount > 0;
@@ -660,6 +692,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
           .join(', ')}`
       );
     }
+    if (onlyPendingFindings) filterTooltipParts.push('Chỉ lỗi chưa xử lý');
     if (hideReviewed) filterTooltipParts.push('Ẩn đã xem');
     const filterButtonTooltip = `Bộ lọc hợp nhất (${filterTooltipParts.join(' · ')})`;
 
@@ -667,6 +700,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
       if (isCategoryFiltered) onChangeSelectedCategories([]);
       if (selectedSeverities.length > 0) onChangeSelectedSeverities([]);
       if (isStatusNonDefault || isReviewQueue) onChangeSelectedStatuses(defaultStatusFilters);
+      if (onlyPendingFindings && onToggleOnlyPendingFindings) onToggleOnlyPendingFindings();
       if (hideReviewed) onToggleHideReviewed();
     };
 
@@ -1335,6 +1369,47 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                       })}
                     </div>
 
+                    {/* Pending-only findings toggle (syncs across Sidebar + Diff + Cards) */}
+                    {onToggleOnlyPendingFindings && (
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={onlyPendingFindings}
+                        onClick={onToggleOnlyPendingFindings}
+                        title="Chỉ hiện lỗi chưa review — ẩn các lỗi đã chấp nhận/bỏ qua kể cả xử lý chung rule (phím u)"
+                        className={`mt-1 flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
+                          onlyPendingFindings
+                            ? 'bg-amber-500/14 font-semibold text-amber-800 dark:text-amber-300'
+                            : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" />
+                          <span className="truncate">Chỉ lỗi chưa xử lý</span>
+                          <span className="font-mono text-[10px] font-normal text-[var(--text-muted)] tabular-nums">
+                            ({totalPendingFindingsCount})
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          <kbd className="rounded bg-[var(--bg-surface-2)] px-1 font-mono text-[9.5px] font-normal text-[var(--text-muted)]">
+                            u
+                          </kbd>
+                          <span
+                            aria-hidden="true"
+                            className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                              onlyPendingFindings ? 'bg-amber-500' : 'bg-[var(--bg-surface-2)]'
+                            }`}
+                          >
+                            <span
+                              className={`h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                                onlyPendingFindings ? 'translate-x-3.5' : 'translate-x-0.5'
+                              }`}
+                            />
+                          </span>
+                        </span>
+                      </button>
+                    )}
+
                     {/* Hide Reviewed toggle */}
                     <button
                       type="button"
@@ -1403,6 +1478,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
             isSeverityFiltered ||
             isStatusNonDefault ||
             isReviewQueue ||
+            onlyPendingFindings ||
             hideReviewed ||
             changedFilesCount > 0) && (
             <div
@@ -1495,6 +1571,19 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                 </button>
               )}
 
+              {onlyPendingFindings && onToggleOnlyPendingFindings && (
+                <button
+                  type="button"
+                  onClick={onToggleOnlyPendingFindings}
+                  title="Đang lọc chỉ hiện lỗi chưa xử lý (phím u) — bấm để hiện tất cả"
+                  className="inline-flex h-[22px] items-center gap-1 rounded-md bg-amber-500/14 px-1.5 text-[10px] font-semibold text-amber-800 transition-opacity hover:opacity-80 dark:text-amber-300"
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                  <span className="whitespace-nowrap">Chưa xử lý</span>
+                  <X className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                </button>
+              )}
+
               {hideReviewed && (
                 <button
                   type="button"
@@ -1532,17 +1621,32 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
           {orderedUnits.length === 0 ? (
             <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
               <p className="text-xs font-medium text-[var(--text-secondary)]">
-                {reviewQueueCount === 0 ? 'Đã xử lý hết nhóm cần xem' : 'Không có mục nào khớp bộ lọc'}
+                {reviewQueueCount === 0
+                  ? 'Đã xử lý hết nhóm cần xem'
+                  : onlyPendingFindings &&
+                      !search &&
+                      !isCategoryFiltered &&
+                      !isSeverityFiltered &&
+                      !hideReviewed
+                    ? 'Đã xử lý hết lỗi chờ review'
+                    : 'Không có mục nào khớp bộ lọc'}
               </p>
               {reviewQueueCount !== 0 && (
                 <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                  Thử đổi trạng thái trong bộ lọc, tắt “Ẩn đã xem” hoặc xóa từ khóa tìm kiếm.
+                  {onlyPendingFindings &&
+                  !search &&
+                  !isCategoryFiltered &&
+                  !isSeverityFiltered &&
+                  !hideReviewed
+                    ? 'Tắt “Chỉ lỗi chưa xử lý” (phím u) để xem lại các nhóm đã xử lý hoặc sạch lỗi.'
+                    : 'Thử đổi trạng thái trong bộ lọc, tắt “Ẩn đã xem” hoặc xóa từ khóa tìm kiếm.'}
                 </p>
               )}
               {(Boolean(search) ||
                 !isStatusAll ||
                 isCategoryFiltered ||
                 isSeverityFiltered ||
+                onlyPendingFindings ||
                 hideReviewed ||
                 onlyChangedSincePrevRun ||
                 Boolean(onResetFilters)) && (
@@ -1556,6 +1660,9 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
                       if (isCategoryFiltered) onChangeSelectedCategories([]);
                       if (!isStatusAll) onChangeSelectedStatuses([]);
                       if (isSeverityFiltered) onChangeSelectedSeverities([]);
+                      if (onlyPendingFindings && onToggleOnlyPendingFindings) {
+                        onToggleOnlyPendingFindings();
+                      }
                       if (hideReviewed) onToggleHideReviewed();
                       if (onlyChangedSincePrevRun) onToggleOnlyChangedSincePrevRun();
                     }

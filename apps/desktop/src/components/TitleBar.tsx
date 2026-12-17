@@ -105,12 +105,6 @@ interface TitleBarProps {
   onOpenRuleStudio: () => void;
   onOpenCommandPalette: () => void;
   onOpenShortcutsHelp: () => void;
-  onOpenUiDictionary?: () => void;
-  uiXRayActive?: boolean;
-  onToggleUiXRay?: () => void;
-  detailedHintsEnabled?: boolean;
-  onToggleDetailedHints?: () => void;
-  onStartTour?: () => void;
   onOpenExportModal: () => void;
   onOpenFixPrompt: () => void;
   activeWorkspacePage?: WorkspacePage;
@@ -131,13 +125,7 @@ interface TitleBarProps {
   aiBudgetStatus?: AiBudgetStatusResponse | null;
   onOpenAiBudget?: () => void;
   onOpenAiModels?: () => void;
-  onOpenCrossExam?: () => void;
-  crossExamConsensusCount?: number;
-  crossExamMode?: 'live-cli' | 'deterministic-fallback' | 'single-model' | null;
   onOpenPrHealer?: () => void;
-  onOpenWalkthrough?: () => void;
-  slopScore?: number | null;
-  onOpenTeamMemory?: () => void;
   onOpenAutopilot?: () => void;
   autopilotEnabled?: boolean;
   autopilotUnread?: number;
@@ -147,10 +135,6 @@ interface TitleBarProps {
   onOpenUpdateModal?: () => void;
   appVersion?: string;
   onCopyDiagnostics?: () => void;
-  onOpenCompanionPairing?: () => void;
-  companionRunning?: boolean;
-  companionDeviceCount?: number;
-  companionDeviceSummary?: string;
   onOpenIsolatedWorkspace?: () => void;
   isolatedWorkspaceLiveUrl?: string | null;
   isolatingActiveRun?: boolean;
@@ -253,12 +237,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenRuleStudio,
     onOpenCommandPalette,
     onOpenShortcutsHelp,
-    onOpenUiDictionary,
-    uiXRayActive = false,
-    onToggleUiXRay,
-    detailedHintsEnabled = true,
-    onToggleDetailedHints,
-    onStartTour,
     onOpenExportModal,
     onOpenFixPrompt,
     activeWorkspacePage = 'review',
@@ -279,11 +257,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     aiBudgetStatus,
     onOpenAiBudget,
     onOpenAiModels,
-    onOpenCrossExam,
-    crossExamConsensusCount = 0,
-    crossExamMode = null,
     onOpenPrHealer,
-    onOpenTeamMemory,
     onOpenAutopilot,
     autopilotEnabled = false,
     autopilotUnread = 0,
@@ -293,10 +267,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenUpdateModal,
     appVersion,
     onCopyDiagnostics,
-    onOpenCompanionPairing,
-    companionRunning = false,
-    companionDeviceCount = 0,
-    companionDeviceSummary,
     onOpenIsolatedWorkspace,
     isolatedWorkspaceLiveUrl = null,
     isolatingActiveRun = false,
@@ -442,9 +412,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
 
     useEffect(() => setReviewExtrasOpen(false), [activeRun?.id]);
 
-    const hasAiStudioMenu = Boolean(
-      onOpenCrossExam || onOpenPrHealer || onOpenTeamMemory || onOpenAutopilot
-    );
+    const hasAiStudioMenu = Boolean(onOpenPrHealer || onOpenAutopilot);
 
     const installedEditors = editors ? editors.filter((e) => e.installed) : [];
     const effectiveSelectedEditor = selectedEditor ?? installedEditors[0]?.id;
@@ -911,51 +879,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       className="prism-modal absolute left-0 top-9 z-50 flex w-80 flex-col gap-1 rounded-2xl p-1.5 shadow-xl"
                     >
                         <div className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                          Mở rộng · Labs (AI nâng cao)
+                          Công cụ tự động hóa
                         </div>
-
-                        {onOpenCrossExam && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setAiStudioOpen(false);
-                              onOpenCrossExam();
-                            }}
-                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
-                          >
-                            <span className="flex min-w-0 items-center gap-2.5">
-                              <Scale className="h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />
-                              <span className="min-w-0">
-                                <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
-                                  <span className="truncate">Hội đồng Thẩm phán (Claude ↔ Codex)</span>
-                                  <AiBadge size="xs" />
-                                </span>
-                                <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
-                                  Phản biện chéo chống báo sai
-                                </span>
-                              </span>
-                            </span>
-                            {crossExamConsensusCount > 0 && (
-                              <span
-                                className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
-                                  crossExamMode === 'deterministic-fallback'
-                                    ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                                    : crossExamMode === 'single-model'
-                                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                }`}
-                              >
-                                {crossExamConsensusCount} ·{' '}
-                                {crossExamMode === 'deterministic-fallback'
-                                  ? 'Tĩnh'
-                                  : crossExamMode === 'single-model'
-                                    ? '1/1'
-                                    : '2/2'}
-                              </span>
-                            )}
-                          </button>
-                        )}
 
                         {onOpenPrHealer && (
                           <button
@@ -976,30 +901,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                                 </span>
                                 <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
                                   Sửa lỗi &amp; kiểm tra tsc trong nhánh cô lập
-                                </span>
-                              </span>
-                            </span>
-                          </button>
-                        )}
-
-                        {onOpenTeamMemory && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setAiStudioOpen(false);
-                              onOpenTeamMemory();
-                            }}
-                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
-                          >
-                            <span className="flex min-w-0 items-center gap-2.5">
-                              <Brain className="h-4 w-4 shrink-0 text-violet-700 dark:text-violet-300" />
-                              <span className="min-w-0">
-                                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
-                                  Team Review Memory (Học từ PR cũ)
-                                </span>
-                                <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
-                                  Rút ra quy tắc &amp; biên giới từ lịch sử PR
                                 </span>
                               </span>
                             </span>
@@ -1316,27 +1217,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 </PrismTooltip>
               )}
 
-              {onOpenTeamMemory && (
-                <PrismTooltip
-                  label="Team Review Memory"
-                  description="Học quy tắc & biên giới kiến trúc từ lịch sử PR cũ"
-                  guideId="titlebar-team-memory"
-                >
-                  <button
-                    type="button"
-                    data-ui-guide="titlebar-team-memory"
-                    onClick={onOpenTeamMemory}
-                    aria-label="Team Review Memory"
-                    className={`flex h-7 items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] ${
-                      showLaunchpadShortcutLabels ? 'px-2.5' : 'w-7'
-                    }`}
-                  >
-                    <Brain className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
-                    {showLaunchpadShortcutLabels && <span>Team Memory</span>}
-                  </button>
-                </PrismTooltip>
-              )}
-
               <PrismTooltip
                 label="Rule Studio"
                 description="Quản lý & biên dịch Rule từ tiếng Việt sang CLAUDE.md / ast-grep"
@@ -1459,45 +1339,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               );
             })()}
 
-          {/* Live Remote Companion Indicator Pill (shown when Bridge is active or mobile devices paired) */}
-          {onOpenCompanionPairing && (companionRunning || companionDeviceCount > 0) && (
-            <PrismTooltip
-              label="Mobile Companion"
-              description={
-                companionDeviceSummary ||
-                (companionDeviceCount > 0
-                  ? `${companionDeviceCount} thiết bị di động đã ghép đôi với PrismReview`
-                  : 'Remote Companion Bridge đang bật — bấm để xem mã QR ghép đôi')
-              }
-            >
-              <button
-                type="button"
-                onClick={onOpenCompanionPairing}
-                aria-label="Mobile Companion"
-                className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium transition-colors ${
-                  companionDeviceCount > 0
-                    ? 'bg-emerald-500/14 text-emerald-800 hover:bg-emerald-500/22 dark:text-emerald-200'
-                    : 'bg-violet-500/14 text-violet-800 hover:bg-violet-500/22 dark:text-violet-200'
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    companionDeviceCount > 0
-                      ? 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.85)]'
-                      : 'bg-violet-500'
-                  }`}
-                />
-                <Smartphone className="h-3.5 w-3.5 shrink-0" />
-                {companionDeviceCount > 0 && (
-                  <span className="font-mono text-[10.5px] font-bold tabular-nums">
-                    {companionDeviceCount}
-                  </span>
-                )}
-              </button>
-            </PrismTooltip>
-          )}
-
-          {/* 1. Compact Command Palette & Direct Guide Hub Triggers */}
+          {/* 1. Compact Command Palette & Keyboard Shortcuts Triggers */}
           <PrismTooltip
             label="Bảng lệnh nhanh"
             description="Tìm nhanh lệnh, chuyển trang hoặc tìm trong Code Diff (⌘⇧F)"
@@ -1518,37 +1360,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </button>
           </PrismTooltip>
 
-          {onToggleUiXRay && (showXRayShortcut || uiXRayActive) && (
-            <PrismTooltip
-              label={uiXRayActive ? 'Thoát chế độ Soi giao diện' : 'Soi nút & Badge (UI X-Ray)'}
-              description="Rê chuột hoặc bấm nút/badge bất kỳ để xem giải thích mà không bấm nhầm"
-              shortcut="⌘⇧/"
-              guideId="titlebar-xray-toggle"
-            >
-              <button
-                type="button"
-                data-ui-guide="titlebar-xray-toggle"
-                data-ui-xray-hud="true"
-                onClick={onToggleUiXRay}
-                aria-pressed={uiXRayActive}
-                aria-label={
-                  uiXRayActive ? 'Thoát chế độ Soi giao diện' : 'Bật chế độ Soi nút & Badge (UI X-Ray)'
-                }
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-                  uiXRayActive
-                    ? 'bg-violet-600 text-white shadow-xs hover:bg-violet-500'
-                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-violet-700 dark:hover:text-violet-300'
-                }`}
-              >
-                <ScanEye className="h-3.5 w-3.5" />
-              </button>
-            </PrismTooltip>
-          )}
-
           {showHelpShortcut && (
             <PrismTooltip
-              label="Trung tâm Hướng dẫn & Từ điển UI"
-              description="Lộ trình 5 phút, Từ điển Nút/Badge/Icon & Phím tắt"
+              label="Bảng phím tắt"
+              description="Xem các phím tắt điều hướng và review nhanh"
               shortcut="?"
               guideId="titlebar-guide-hub"
             >
@@ -1558,7 +1373,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                 data-ui-guide="titlebar-guide-hub"
                 onClick={onOpenShortcutsHelp}
                 className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-violet-700 dark:hover:text-violet-300"
-                aria-label="Mở Trung tâm Hướng dẫn và Phím tắt"
+                aria-label="Mở Bảng Phím tắt"
               >
                 <HelpCircle className="h-3.5 w-3.5" />
               </button>
@@ -1859,84 +1674,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       </button>
                     )}
 
-                    {onToggleDetailedHints && (
-                      <button
-                        type="button"
-                        onClick={onToggleDetailedHints}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <Sparkles
-                            className={`h-3.5 w-3.5 shrink-0 ${
-                              detailedHintsEnabled
-                                ? 'text-emerald-700 dark:text-emerald-300'
-                                : 'text-[var(--text-muted)]'
-                            }`}
-                          />
-                          <span className="truncate font-medium text-[var(--text-primary)]">
-                            Gợi ý chi tiết khi rê chuột
-                          </span>
-                        </span>
-                        <span
-                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                            detailedHintsEnabled
-                              ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
-                          }`}
-                        >
-                          {detailedHintsEnabled ? 'Đang bật' : 'Đang tắt'}
-                        </span>
-                      </button>
-                    )}
-
-                    {onToggleUiXRay && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSettingsOpen(false);
-                          onToggleUiXRay();
-                        }}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <ScanEye className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
-                          <span className="truncate font-medium text-[var(--text-primary)]">
-                            Soi nút &amp; Badge (UI X-Ray)
-                          </span>
-                        </span>
-                        {uiXRayActive ? (
-                          <span className="shrink-0 rounded-full bg-violet-500/18 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
-                            Đang bật
-                          </span>
-                        ) : (
-                          <kbd className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                            ⌘⇧/
-                          </kbd>
-                        )}
-                      </button>
-                    )}
-
-                    {onOpenUiDictionary && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onOpenUiDictionary();
-                          setSettingsOpen(false);
-                        }}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <HelpCircle className="h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" />
-                          <span className="truncate font-medium text-[var(--text-primary)]">
-                            Từ điển Nút, Badge &amp; Icon
-                          </span>
-                        </span>
-                        <span className="shrink-0 rounded-md bg-cyan-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
-                          Tra cứu
-                        </span>
-                      </button>
-                    )}
-
                     <button
                       type="button"
                       onClick={() => {
@@ -1948,39 +1685,18 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       <span className="flex min-w-0 items-center gap-2">
                         <HelpCircle className="h-3.5 w-3.5 shrink-0 text-sky-700 dark:text-sky-300" />
                         <span className="truncate font-medium text-[var(--text-primary)]">
-                          Hướng dẫn &amp; Phím tắt
+                          Bảng Phím tắt
                         </span>
                       </span>
                       <kbd className="shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                         ?
                       </kbd>
                     </button>
-
-                    {onStartTour && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onStartTour();
-                          setSettingsOpen(false);
-                        }}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <Network className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
-                          <span className="truncate font-medium text-[var(--text-primary)]">
-                            Tour tương tác 6 bước
-                          </span>
-                        </span>
-                        <span className="shrink-0 rounded-md bg-violet-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
-                          60s
-                        </span>
-                      </button>
-                    )}
                   </div>
                 </div>
 
-                {/* Section 5: Hệ thống, Mobile Companion & Chẩn đoán */}
-                {(onCheckUpdate || onCopyDiagnostics || onOpenCompanionPairing) && (
+                {/* Section 5: Hệ thống & Chẩn đoán */}
+                {(onCheckUpdate || onCopyDiagnostics) && (
                   <div className="rounded-xl bg-[var(--bg-canvas)]/65 p-1.5">
                     <div className="flex items-center justify-between px-1.5 pb-1 pt-0.5">
                       <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -1991,38 +1707,6 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                       </span>
                     </div>
                     <div className="space-y-0.5">
-                      {onOpenCompanionPairing && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onOpenCompanionPairing();
-                            setSettingsOpen(false);
-                          }}
-                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <span className="flex min-w-0 items-center gap-2">
-                            <Smartphone className="h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
-                            <span className="truncate font-medium text-[var(--text-primary)]">
-                              Ghép đôi Mobile (iOS / Android)
-                            </span>
-                          </span>
-                          <span
-                            className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
-                              companionDeviceCount > 0
-                                ? 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300'
-                                : companionRunning
-                                  ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
-                                  : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
-                            }`}
-                          >
-                            {companionDeviceCount > 0
-                              ? `${companionDeviceCount} thiết bị`
-                              : companionRunning
-                                ? 'Đang bật'
-                                : 'QR'}
-                          </span>
-                        </button>
-                      )}
                       {(onCheckUpdate || onOpenUpdateModal) && (() => {
                         const activeUpdate = updateState?.update ?? null;
                         const phase = updateState?.phase ?? 'idle';

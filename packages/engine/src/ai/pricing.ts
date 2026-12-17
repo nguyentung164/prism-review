@@ -929,13 +929,22 @@ export function evaluateBudgetGuard(
   }
 
   const { settings, monthUsage, todayUsage } = status;
+  const usesClaude = provider === 'claude-cli' || provider === 'both';
+  const usesCodex = provider === 'codex-cli' || provider === 'both';
+  const claudeUsesApiBilling = usesClaude && settings.accounts.claude.billingMode === 'api';
+  const codexUsesApiBilling = usesCodex && settings.accounts.codex.billingMode === 'api';
+  const anyApiBilling = claudeUsesApiBilling || codexUsesApiBilling;
+
+  // USD caps only apply to API-billed providers; flat-rate Subscription plans (Claude Pro/Max, ChatGPT Plus/Pro)
+  // are guarded by token quotas instead so subscribers are never falsely downgraded to AST-only.
   const totalRunCostUsd = runSpentSoFarUsd + projectedCostUsd;
   const exceedsPerRunLimit =
-    settings.maxPerRunUsd > 0 && totalRunCostUsd >= settings.maxPerRunUsd;
+    anyApiBilling && settings.maxPerRunUsd > 0 && totalRunCostUsd >= settings.maxPerRunUsd;
   const exceedsGlobalDailyLimit =
     settings.dailyTokenLimit > 0 &&
     todayUsage.totalTokens + projectedTokens >= settings.dailyTokenLimit;
   const exceedsGlobalMonthlyLimit =
+    anyApiBilling &&
     settings.monthlyLimitUsd > 0 &&
     monthUsage.costUsd + projectedCostUsd >= settings.monthlyLimitUsd;
 
@@ -965,12 +974,12 @@ export function evaluateBudgetGuard(
       : projectedTokens;
 
   const accountClaudeMonthlyExceeds =
-    (provider === 'claude-cli' || provider === 'both') &&
+    claudeUsesApiBilling &&
     settings.accounts.claude.monthlyLimitUsd > 0 &&
     monthUsage.claudeCostUsd + claudeAddedCost >= settings.accounts.claude.monthlyLimitUsd;
 
   const accountCodexMonthlyExceeds =
-    (provider === 'codex-cli' || provider === 'both') &&
+    codexUsesApiBilling &&
     settings.accounts.codex.monthlyLimitUsd > 0 &&
     monthUsage.codexCostUsd + codexAddedCost >= settings.accounts.codex.monthlyLimitUsd;
 

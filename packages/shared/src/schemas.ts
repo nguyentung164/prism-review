@@ -121,7 +121,7 @@ export const COMPILE_RULE_SCHEMA = {
         pattern: { type: 'string' },
         astGrepLanguage: {
           type: 'string',
-          enum: ['typescript', 'tsx', 'html', 'css']
+          enum: ['typescript', 'tsx', 'javascript', 'html', 'css']
         },
         fixPattern: { type: 'string' },
         allowedPaths: {

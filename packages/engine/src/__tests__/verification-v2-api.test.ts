@@ -5,12 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type {
-  BackendApiVerificationReport,
   ExportPlaywrightSpecResponse,
-  McpInstallTargetStatus,
   PrTestPlan,
-  ReviewRun,
-  VerificationBenchmarkReport
+  ReviewRun
 } from '@prism/shared';
 import { PrismDatabase, startServer, type PrismServerHandle } from '../index.js';
 import { handleMcpJsonRpcRequest, PRISM_MCP_TOOLS } from '../mcp/mcp-server.js';
@@ -142,10 +139,10 @@ describe('Verification Engine v2 — REST API & MCP 9-Tool Integration', () => {
     'Content-Type': 'application/json'
   });
 
-  it('exposes all 9 MCP tools including prism_verify_business_flow and prism_export_playwright_spec', async () => {
-    expect(PRISM_MCP_TOOLS).toHaveLength(9);
+  it('exposes all 8 lean MCP tools including prism_run_e2e_verify and prism_export_playwright_spec', async () => {
+    expect(PRISM_MCP_TOOLS).toHaveLength(8);
     const names = PRISM_MCP_TOOLS.map((t) => t.name);
-    expect(names).toContain('prism_verify_business_flow');
+    expect(names).toContain('prism_run_e2e_verify');
     expect(names).toContain('prism_export_playwright_spec');
 
     const rpc = await handleMcpJsonRpcRequest(
@@ -154,23 +151,10 @@ describe('Verification Engine v2 — REST API & MCP 9-Tool Integration', () => {
     );
     expect(rpc).toBeTruthy();
     const tools = (rpc as { result?: { tools?: Array<{ name: string }> } }).result?.tools ?? [];
-    expect(tools).toHaveLength(9);
+    expect(tools).toHaveLength(8);
   });
 
-  it('serves /api/mcp/status, /api/verification/dev-servers, /auth-profiles, /regression-memory, and /benchmark', async () => {
-    const mcpRes = await fetch(`http://127.0.0.1:${server.port}/api/mcp/status`, {
-      headers: authHeaders()
-    });
-    expect(mcpRes.status).toBe(200);
-    const mcpData = (await mcpRes.json()) as { targets: McpInstallTargetStatus[] };
-    expect(mcpData.targets.map((t) => t.client)).toEqual([
-      'cursor',
-      'claude-code',
-      'codex',
-      'windsurf',
-      'vscode'
-    ]);
-
+  it('serves /api/verification/dev-servers and /api/verification/auth-profiles', async () => {
     const dsRes = await fetch(`http://127.0.0.1:${server.port}/api/verification/dev-servers`, {
       headers: authHeaders()
     });
@@ -182,68 +166,27 @@ describe('Verification Engine v2 — REST API & MCP 9-Tool Integration', () => {
       headers: authHeaders()
     });
     expect(apRes.status).toBe(200);
-
-    const rmRes = await fetch(`http://127.0.0.1:${server.port}/api/verification/regression-memory`, {
-      headers: authHeaders()
-    });
-    expect(rmRes.status).toBe(200);
-
-    const benchRes = await fetch(`http://127.0.0.1:${server.port}/api/verification/benchmark`, {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({ repoPath })
-    });
-    expect(benchRes.status).toBe(200);
-    const bench = (await benchRes.json()) as VerificationBenchmarkReport;
-    expect(bench.cases.length).toBeGreaterThanOrEqual(4);
-    expect(bench.avgFinalPassRate).toBeGreaterThanOrEqual(bench.avgBaselinePassRate);
-    expect(bench.deltaPct).toBeGreaterThan(0);
   });
 
-  it('generates PRD intent test plan, executes backend API verification, and exports Playwright .spec.ts over HTTP & MCP', async () => {
-    const prdMarkdown = `# Order Checkout PRD
-## Features
-- Submit Order
-  - Route: /orders
-  - Endpoint: POST /api/orders
-  - Acceptance:
-    - User submits SKU and receives 200 created
-    - Missing auth returns 401
-`;
-
-    // 1. PRD Plan over HTTP
-    const planRes = await fetch(`http://127.0.0.1:${server.port}/api/runs/${runId}/prd-plan`, {
+  it('generates PR test plan and exports Playwright .spec.ts over HTTP & MCP', async () => {
+    // 1. PR Test Plan over HTTP
+    const planRes = await fetch(`http://127.0.0.1:${server.port}/api/runs/${runId}/test-plan`, {
       method: 'POST',
       headers: authHeaders(),
-      body: JSON.stringify({ prdMarkdown, baseUrl: apiMockBaseUrl })
+      body: JSON.stringify({ baseUrl: apiMockBaseUrl })
     });
     expect(planRes.status).toBe(200);
     const plan = (await planRes.json()) as PrTestPlan;
-    expect(plan.standardizedPrd?.features.length).toBeGreaterThan(0);
     expect(plan.testCases.length).toBeGreaterThan(0);
 
-    // 2. Backend API Verification over HTTP against real local mock server
-    const apiRes = await fetch(`http://127.0.0.1:${server.port}/api/runs/${runId}/api-verify`, {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({
-        apiBaseUrl: apiMockBaseUrl,
-        authHeaders: { Authorization: 'Bearer test-token' }
-      })
-    });
-    expect(apiRes.status).toBe(200);
-    const apiReport = (await apiRes.json()) as BackendApiVerificationReport;
-    expect(apiReport.totals.total).toBeGreaterThan(0);
-    expect(apiReport.agentFeedbackPrompt.length).toBeGreaterThan(0);
-
-    // 3. Export Playwright .spec.ts over HTTP
+    // 2. Export Playwright .spec.ts over HTTP
     const exportRes = await fetch(`http://127.0.0.1:${server.port}/api/runs/${runId}/export-spec`, {
       method: 'POST',
       headers: authHeaders(),
       body: JSON.stringify({
         outputPath: 'e2e/prism-orders.spec.ts',
         overwrite: true,
-        includeApiTests: true
+        includeApiTests: false
       })
     });
     expect(exportRes.status).toBe(200);
@@ -255,7 +198,7 @@ describe('Verification Engine v2 — REST API & MCP 9-Tool Integration', () => {
     expect(diskContent).toContain('@playwright/test');
     expect(diskContent).toContain('test.describe');
 
-    // 4. Verify MCP prism_export_playwright_spec tool via JSON-RPC 2.0
+    // 3. Verify MCP prism_export_playwright_spec tool via JSON-RPC 2.0
     const mcpExport = await handleMcpJsonRpcRequest(
       {
         jsonrpc: '2.0',

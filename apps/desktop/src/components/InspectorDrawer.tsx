@@ -124,7 +124,6 @@ interface InspectorDrawerProps {
   onUndoLocalPatch?: (patchId: string, findingId: string) => void;
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
-  onOpenCrossExam?: () => void;
   onOpenPrHealer?: () => void;
   isOverlay?: boolean;
   onCloseOverlay?: () => void;
@@ -149,7 +148,6 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     onUndoLocalPatch,
     onOpenInEditor,
     editorLabel,
-    onOpenCrossExam,
     onOpenPrHealer,
     isOverlay = false,
     onCloseOverlay
@@ -168,7 +166,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
     const brokenExternalCallers = run.compilerCheck?.brokenExternalCallers ?? 0;
     const contextualAlert = useMemo(() => {
       if (brokenExternalCallers <= 0 && pendingCriticalCount <= 0) return null;
-      if (!onOpenPrHealer && !onOpenCrossExam) return null;
+      if (!onOpenPrHealer) return null;
 
       if (brokenExternalCallers > 0 && onOpenPrHealer) {
         return {
@@ -183,19 +181,6 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
         };
       }
 
-      if (pendingCriticalCount > 0 && onOpenCrossExam) {
-        return {
-          text:
-            brokenExternalCallers > 0
-              ? `${pendingCriticalCount} Critical · ${brokenExternalCallers} vỡ build`
-              : `${pendingCriticalCount} lỗi Critical chờ xử lý`,
-          actionLabel: 'Thẩm định →',
-          onAction: onOpenCrossExam,
-          tooltip:
-            'Mở Hội đồng Thẩm phán AI (Claude × Codex) để thẩm định sâu các lỗi Critical đang chờ xử lý'
-        };
-      }
-
       if (onOpenPrHealer) {
         return {
           text: `${pendingCriticalCount} lỗi Critical chờ xử lý`,
@@ -206,18 +191,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
         };
       }
 
-      if (onOpenCrossExam) {
-        return {
-          text: `${brokenExternalCallers} caller vỡ build`,
-          actionLabel: 'Thẩm định →',
-          onAction: onOpenCrossExam,
-          tooltip:
-            'Mở Hội đồng Thẩm phán AI (Claude × Codex) để thẩm định sâu các lỗi đang chờ xử lý'
-        };
-      }
-
       return null;
-    }, [brokenExternalCallers, pendingCriticalCount, onOpenPrHealer, onOpenCrossExam]);
+    }, [brokenExternalCallers, pendingCriticalCount, onOpenPrHealer]);
 
     // Reconcile Inspector "Trùng lặp" tab with SummaryBar Tab 2 (Repo DNA duplicates + hygiene copy-paste blocks)
     const copyPasteFindings = useMemo(

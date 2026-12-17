@@ -33,9 +33,11 @@ html.dark {
   --accent-cyan: #22d3ee;
 
   --diff-add-bg: rgba(16, 185, 129, 0.11);
+  --diff-add-word: rgba(16, 185, 129, 0.34);
   --diff-add-gutter: rgba(16, 185, 129, 0.19);
   --diff-add-text: #6ee7b7;
   --diff-del-bg: rgba(244, 63, 94, 0.11);
+  --diff-del-word: rgba(244, 63, 94, 0.34);
   --diff-del-gutter: rgba(244, 63, 94, 0.19);
   --diff-del-text: #fda4af;
   --diff-hunk-bg: rgba(56, 189, 248, 0.07);
@@ -84,9 +86,11 @@ html.light {
   --accent-cyan: #0891b2;
 
   --diff-add-bg: rgba(16, 185, 129, 0.11);
+  --diff-add-word: rgba(16, 185, 129, 0.28);
   --diff-add-gutter: rgba(16, 185, 129, 0.2);
   --diff-add-text: #047857;
   --diff-del-bg: rgba(244, 63, 94, 0.1);
+  --diff-del-word: rgba(244, 63, 94, 0.26);
   --diff-del-gutter: rgba(244, 63, 94, 0.18);
   --diff-del-text: #be123c;
   --diff-hunk-bg: rgba(14, 165, 233, 0.08);
@@ -303,6 +307,14 @@ pre,
   .diff-line-del {
     background: var(--diff-del-bg);
   }
+  .diff-word-add {
+    background: var(--diff-add-word);
+    border-radius: 2px;
+  }
+  .diff-word-del {
+    background: var(--diff-del-word);
+    border-radius: 2px;
+  }
   .diff-gutter-add {
     background: var(--diff-add-gutter);
     color: var(--diff-add-text);
@@ -314,6 +326,13 @@ pre,
   .diff-hunk-row {
     background: var(--diff-hunk-bg);
     color: var(--diff-hunk-text);
+  }
+  .split-code-scroll {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .split-code-scroll::-webkit-scrollbar {
+    display: none;
   }
 
   /* Pane drag resize handle */

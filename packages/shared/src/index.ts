@@ -6,4 +6,5 @@ export * from './ai-model.js';
 export * from './merge-readiness.js';
 export * from './review-progress.js';
 export * from './updater.js';
+export * from './project-rule-actions.js';
 

@@ -1549,8 +1549,8 @@ async function runWorktreeCompilerSanityCheck(
     };
   } catch (err) {
     return {
-      tscPassed: true,
-      detail: `tsc skipped (${err instanceof Error ? err.message : String(err)})`,
+      tscPassed: false,
+      detail: `tsc failed to execute (${err instanceof Error ? err.message : String(err)})`,
     };
   } finally {
     if (nodeModulesSymlinkPath) {
@@ -1880,6 +1880,30 @@ export async function runVerificationHealLoop(
               ? await fs.readFile(resolved.absolutePath, 'utf8')
               : null;
             if (currentDisk === patch.content) continue;
+            // Safety guard: NEVER overwrite a file whose evidence was truncated (> MAX_EVIDENCE_FILE_CHARS)
+            // or whose AI replacement contains truncation markers / catastrophic line loss.
+            if (currentDisk !== null && currentDisk.length > MAX_EVIDENCE_FILE_CHARS) {
+              iterNotes.push(
+                `Skipped full-file AI overwrite for "${resolved.relativePosixPath}" (${currentDisk.length} chars > ${MAX_EVIDENCE_FILE_CHARS} evidence cap; refusing truncated rewrite).`,
+              );
+              continue;
+            }
+            if (/\/\/\s*\.\.\.\s*\(truncated\)/i.test(patch.content)) {
+              iterNotes.push(
+                `Skipped AI patch for "${resolved.relativePosixPath}" containing truncation placeholder.`,
+              );
+              continue;
+            }
+            if (currentDisk !== null) {
+              const oldLines = currentDisk.split('\n').length;
+              const newLines = patch.content.split('\n').length;
+              if (oldLines >= 30 && newLines < Math.floor(oldLines * 0.5)) {
+                iterNotes.push(
+                  `Skipped AI patch for "${resolved.relativePosixPath}" (suspicious shrinkage: ${oldLines} -> ${newLines} lines).`,
+                );
+                continue;
+              }
+            }
 
             await writeBufferAtomically(
               resolved.absolutePath,

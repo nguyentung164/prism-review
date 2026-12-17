@@ -17,7 +17,6 @@ import {
   buildArchitectureGraph,
   clearLocalPatchesForTests,
   ensureWritableTmpDir,
-  exportArchifyStandaloneHtml,
   generatePrTestPlan,
   parseUnifiedDiff,
   runAngularAstRules,
@@ -334,13 +333,9 @@ describe('PrismReview Audit Regression Suite (P0/P1)', () => {
     expect(graph.stats.circularEdgeCount).toBe(3);
     expect(constNode?.hasCircular).toBe(false);
 
-    // S1-C5-08: Exported HTML must not use `RISK_ORDER[...] || 4` (which demotes critical=0 to 4)
     const run = makeMinimalRun({ units, architectureGraph: graph });
     const bundle = buildArchifyBundle(run);
-    const exported = exportArchifyStandaloneHtml(bundle);
-    expect(typeof exported.html).toBe('string');
-    expect(exported.html.length).toBeGreaterThan(1000);
-    expect(exported.html).not.toMatch(/RISK_ORDER\[[^\]]+\]\s*\|\|\s*4/);
+    expect(bundle.architecture.nodes.length).toBeGreaterThan(0);
   });
 
   it('S1-C4-02: ng-xss-innerhtml catches non-sanitizing pipes while allowing safeHtml pipe', () => {

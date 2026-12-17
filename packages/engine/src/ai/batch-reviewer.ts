@@ -638,7 +638,7 @@ function buildPrompts(
   customFocus?: string,
   repoGuidelines?: string,
   optFlags?: { stripSemanticNoise: boolean; tieredEffort: boolean }
-): { systemPrompt: string; userPrompt: string; strippedSemanticChars: number } {
+): { systemPrompt: string; userPrompt: string; strippedSemanticChars: number; wasTruncated: boolean } {
   const stripSemanticNoise = optFlags?.stripSemanticNoise !== false;
   const tieredEffort = optFlags?.tieredEffort !== false;
   const isLightBatch =
@@ -764,7 +764,7 @@ function buildPrompts(
     );
   }
 
-  // 4. Angular Units & Paired Diffs
+  // 4. Units & Paired Diffs (DIFF-FIRST budgeting so secondary context NEVER truncates code diffs!)
   const unitBlocks: string[] = [];
   let strippedSemanticChars = 0;
   for (const unit of batch.units) {
@@ -798,16 +798,52 @@ function buildPrompts(
     );
   }
 
-  sections.push(unitBlocks.join('\n\n---\n\n'));
+  const diffPayload = unitBlocks.join('\n\n---\n\n');
+  const trimUtf8ToBytes = (text: string, maxBytes: number): string => {
+    if (maxBytes <= 0) return '';
+    if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+    let lo = 0;
+    let hi = text.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return text.slice(0, lo);
+  };
 
-  let userPrompt = sections.join('\n\n');
-  if (Buffer.byteLength(userPrompt, 'utf8') > MAX_BATCH_PROMPT_BYTES) {
-    userPrompt =
-      userPrompt.slice(0, MAX_BATCH_PROMPT_BYTES - 120) +
-      '\n\n... [prompt truncated at 24KB limit; review only the complete lines shown above]';
+  // Reserve budget for diffs first; trim lower-priority context sections before touching diffs.
+  const diffBytes = Buffer.byteLength(diffPayload, 'utf8');
+  const maxContextBytes = Math.max(2048, MAX_BATCH_PROMPT_BYTES - diffBytes - 256);
+  const keptContextSections: string[] = [];
+  let usedContextBytes = 0;
+  for (const sec of sections) {
+    const secBytes = Buffer.byteLength(sec, 'utf8') + 2;
+    if (usedContextBytes + secBytes <= maxContextBytes) {
+      keptContextSections.push(sec);
+      usedContextBytes += secBytes;
+    } else if (maxContextBytes - usedContextBytes > 320) {
+      const remaining = maxContextBytes - usedContextBytes - 64;
+      keptContextSections.push(`${trimUtf8ToBytes(sec, remaining)}\n... [context trimmed to preserve diffs]`);
+      usedContextBytes = maxContextBytes;
+      break;
+    }
   }
 
-  return { systemPrompt, userPrompt, strippedSemanticChars };
+  let userPrompt = [...keptContextSections, diffPayload].filter(Boolean).join('\n\n');
+  let wasTruncated = false;
+  if (Buffer.byteLength(userPrompt, 'utf8') > MAX_BATCH_PROMPT_BYTES) {
+    wasTruncated = true;
+    const suffix =
+      '\n\n... [prompt truncated at 24KB limit; review only the complete lines shown above]';
+    const budget = MAX_BATCH_PROMPT_BYTES - Buffer.byteLength(suffix, 'utf8');
+    userPrompt = trimUtf8ToBytes(userPrompt, budget) + suffix;
+  }
+
+  return { systemPrompt, userPrompt, strippedSemanticChars, wasTruncated };
 }
 
 interface FileLineIndex {
@@ -945,8 +981,8 @@ function isDuplicateFindingInBucket(candidate: Finding, sameFileExisting: Findin
 
     const isGenericRuleId = (id: string) => id === 'ai-logic' || id === 'security';
 
-    // Exact same file+line or same specific ruleId within ±3 lines for AI findings
-    if (lineDist === 0 || (prev.ruleId === candidate.ruleId && !isGenericRuleId(candidate.ruleId))) {
+    // Same specific ruleId within ±3 lines
+    if (prev.ruleId === candidate.ruleId && !isGenericRuleId(candidate.ruleId)) {
       return true;
     }
 
@@ -954,6 +990,15 @@ function isDuplicateFindingInBucket(candidate: Finding, sameFileExisting: Findin
     const prevTokens = new Set(prev.title.toLowerCase().split(/\W+/).filter((w) => w.length > 3));
     const candTokens = candidate.title.toLowerCase().split(/\W+/).filter((w) => w.length > 3);
     const overlap = candTokens.filter((w) => prevTokens.has(w)).length;
+
+    // On exact same line: dedup AI-vs-AI unconditionally; for AI-vs-deterministic, only dedup if same category or overlapping tokens
+    // so e.g. a deterministic `ts-explicit-any` lint warning never suppresses an AI `security` finding on the same line.
+    if (lineDist === 0) {
+      if (!prevDet && !candDet) return true;
+      if (prev.category === candidate.category || overlap >= 1) return true;
+      continue;
+    }
+
     if (overlap >= 2) return true;
   }
   return false;
@@ -1027,12 +1072,14 @@ export function verifyAndConvertAiFindings(
   batch: AiReviewBatch,
   runId: string,
   rules: ReviewRule[],
-  existingFindings: Finding[]
+  existingFindings: Finding[],
+  customFocus?: string
 ): Finding[] {
+  const hasCustomFocus = Boolean(customFocus && customFocus.trim().length > 0);
   const configuredAiRules = rules.filter((r) => r.engine === 'ai-scoped');
   const allAiScopedDisabled =
     configuredAiRules.length > 0 && configuredAiRules.every((r) => !r.enabled);
-  if (allAiScopedDisabled) {
+  if (allAiScopedDisabled && !hasCustomFocus) {
     return [];
   }
 
@@ -1813,7 +1860,7 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
 
         try {
           const relevantRules = selectRelevantRules(batch.units, opts.rules);
-          const { systemPrompt, userPrompt, strippedSemanticChars } = buildPrompts(
+          const { systemPrompt, userPrompt, strippedSemanticChars, wasTruncated } = buildPrompts(
             batch,
             relevantRules,
             opts.dna,
@@ -1867,7 +1914,8 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
             batch,
             opts.runId,
             opts.rules,
-            [...opts.existingFindings, ...collectedFindings]
+            [...opts.existingFindings, ...collectedFindings],
+            opts.customFocus
           );
 
           // Accumulate exact token usage & USD cost equivalent.
@@ -1947,8 +1995,8 @@ export async function runAiBatches(opts: RunAiBatchesOptions): Promise<RunAiBatc
             createdAt: new Date().toISOString()
           });
 
-          // Persist per-unit results into SQLite Diff-Hash Cache ONLY for verified successful batches!
-          if (useCache && batch.units.length > 0 && !opts.signal?.aborted) {
+          // Persist per-unit results into SQLite Diff-Hash Cache ONLY for verified, non-truncated batches!
+          if (useCache && !wasTruncated && batch.units.length > 0 && !opts.signal?.aborted) {
             const perUnitIn = Math.round(callInTotal / batch.units.length);
             const perUnitOut = Math.round(callOut / batch.units.length);
             const perUnitCost = Number((callCostUsd / batch.units.length).toFixed(6));

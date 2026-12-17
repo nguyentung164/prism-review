@@ -935,6 +935,7 @@ function buildDuplicateFinding(
   contentLines: string[],
   tsconfigMappings: TsconfigPathMapping[],
   rule?: ReviewRule,
+  recommendedSharedDir?: string,
 ): Finding {
   const isConstOrEnum = match.newKind === 'constant' || match.newKind === 'enum';
   const ruleId = isConstOrEnum ? 'dna-duplicate-constant' : 'dna-duplicate-helper';
@@ -972,9 +973,17 @@ function buildDuplicateFinding(
 
   const snippet = contentLines[match.newLine - 1]?.trim();
 
+  const sharedHint = recommendedSharedDir ? `\`${recommendedSharedDir}/\`` : '`shared/` hoặc `core/`';
   const suggestion = match.existingAsset.isSharedLocation
     ? `Xóa khai báo \`${match.newSymbol}\` và import lại từ repo chung:\n\`\`\`ts\nimport { ${match.existingAsset.name} } from '${importPath}';\n\`\`\``
-    : `Cân nhắc tái sử dụng \`${match.existingAsset.name}\` từ \`${match.existingAsset.filePath}\` (hoặc tách ra thư mục \`shared/\` dùng chung) thay vì khai báo trùng lặp:\n\`\`\`ts\nimport { ${match.existingAsset.name} } from '${importPath}';\n\`\`\``;
+    : `\`${match.existingAsset.filePath}\` nằm trong thư mục feature riêng (không thuộc \`shared/\` / \`core/\`) — **không nên import chéo trực tiếp giữa 2 feature**. Nếu muốn tái sử dụng, hãy tách \`${match.existingAsset.name}\` lên ${sharedHint} để cả 2 nơi cùng import; nếu phạm vi chỉ dùng nội bộ, giữ tách biệt cũng hợp lý.`;
+
+  const baseSeverity = rule?.severity ?? (isConstOrEnum ? 'high' : 'medium');
+  // Cross-feature duplicate against a private feature file is architectural refactoring, not a High-severity shared-asset violation
+  const effectiveSeverity =
+    !match.existingAsset.isSharedLocation && (baseSeverity === 'critical' || baseSeverity === 'high')
+      ? 'medium'
+      : baseSeverity;
 
   return {
     id: `dup-${runId}-${match.newFilePath}-${match.newLine}-${match.newSymbol}`,
@@ -984,12 +993,14 @@ function buildDuplicateFinding(
     line: match.newLine,
     side: 'RIGHT',
     category: 'duplicate',
-    severity: rule?.severity ?? (isConstOrEnum ? 'high' : 'medium'),
+    severity: effectiveSeverity,
     source: 'repo-dna',
     ruleId,
     ruleName,
     title: `Trùng lặp ${match.newKind} \`${match.newSymbol}\` với \`${match.existingAsset.name}\``,
-    message: `${reasonVi} Hãy tái sử dụng code có sẵn thay vì khai báo trùng lặp.`,
+    message: match.existingAsset.isSharedLocation
+      ? `${reasonVi} Hãy tái sử dụng code có sẵn thay vì khai báo trùng lặp.`
+      : `${reasonVi} Lưu ý: bản hiện có nằm trong feature riêng — cân nhắc đưa lên thư mục dùng chung thay vì import chéo giữa các feature.`,
     suggestion,
     codeSnippet: snippet,
     duplicateMatch: match,
@@ -1302,8 +1313,21 @@ export function detectDuplicateAssets(
           if (!matchesRuleGlobs(normFilePath, dupRule.globs ?? [], dupRule.excludeGlobs)) continue;
         }
         matches.push(bestMatch);
+        const recommendedSharedDir = isConstOrEnum
+          ? dna.goldenPatterns.sharedConstantsDirs[0]
+          : bestMatch.newKind === 'interface' || bestMatch.newKind === 'type'
+            ? dna.goldenPatterns.sharedModelsDirs[0]
+            : dna.goldenPatterns.sharedUtilsDirs[0];
         findings.push(
-          buildDuplicateFinding(bestMatch, runId, unitId, contentLines, tsconfigMappings, dupRule),
+          buildDuplicateFinding(
+            bestMatch,
+            runId,
+            unitId,
+            contentLines,
+            tsconfigMappings,
+            dupRule,
+            recommendedSharedDir,
+          ),
         );
       }
     }

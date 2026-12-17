@@ -32,10 +32,7 @@ import {
 } from 'lucide-react';
 import type {
   AngularUnit,
-  ArchifyBeforeAfterItem,
   ArchifyDiagramBundle,
-  ArchifySequenceParticipant,
-  ArchifySequenceStep,
   ArchifyValidationIssue,
   ArchitectureGraph,
   ArchitectureGraphEdge,
@@ -157,112 +154,6 @@ const ARCH_RISK_ISSUE_CODES = new Set<string>([
   'HIGH_FANOUT_HUB'
 ]);
 
-interface SequenceRoleMeta {
-  label: string;
-  accentHex: string;
-  tintHex: string;
-  pillClass: string;
-  order: number;
-}
-
-const SEQUENCE_ROLE_META: Record<ArchifySequenceParticipant['role'], SequenceRoleMeta> = {
-  route: {
-    label: 'Route',
-    accentHex: '#f59e0b',
-    tintHex: 'rgba(245, 158, 11, 0.14)',
-    pillClass: 'bg-amber-500/16 text-amber-700 dark:text-amber-300',
-    order: 0
-  },
-  ui: {
-    label: 'UI',
-    accentHex: '#10b981',
-    tintHex: 'rgba(16, 185, 129, 0.14)',
-    pillClass: 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300',
-    order: 1
-  },
-  service: {
-    label: 'Service',
-    accentHex: '#8b5cf6',
-    tintHex: 'rgba(139, 92, 246, 0.14)',
-    pillClass: 'bg-violet-500/16 text-violet-700 dark:text-violet-300',
-    order: 2
-  },
-  state: {
-    label: 'State',
-    accentHex: '#06b6d4',
-    tintHex: 'rgba(6, 182, 212, 0.14)',
-    pillClass: 'bg-cyan-500/16 text-cyan-700 dark:text-cyan-300',
-    order: 3
-  },
-  api: {
-    label: 'API',
-    accentHex: '#0ea5e9',
-    tintHex: 'rgba(14, 165, 233, 0.14)',
-    pillClass: 'bg-sky-500/16 text-sky-700 dark:text-sky-300',
-    order: 4
-  },
-  external: {
-    label: 'Ngoài PR',
-    accentHex: '#f43f5e',
-    tintHex: 'rgba(244, 63, 94, 0.16)',
-    pillClass: 'bg-rose-500/16 text-rose-700 dark:text-rose-300',
-    order: 5
-  }
-};
-
-const BEFORE_AFTER_STATUS_META: Record<
-  ArchifyBeforeAfterItem['status'],
-  {
-    label: string;
-    pillClass: string;
-    afterPanelClass: string;
-    arrowClass: string;
-    accentHex: string;
-    order: number;
-  }
-> = {
-  'broken-external': {
-    label: 'Vỡ ngoài PR',
-    pillClass: 'bg-rose-500/18 text-rose-700 dark:text-rose-300',
-    afterPanelClass: 'bg-rose-500/12 text-[var(--text-primary)]',
-    arrowClass: 'bg-rose-500/18 text-rose-700 dark:text-rose-300',
-    accentHex: '#f43f5e',
-    order: 0
-  },
-  circular: {
-    label: 'Circular ↻',
-    pillClass: 'bg-rose-500/16 text-rose-700 dark:text-rose-300',
-    afterPanelClass: 'bg-rose-500/10 text-[var(--text-primary)]',
-    arrowClass: 'bg-rose-500/16 text-rose-700 dark:text-rose-300',
-    accentHex: '#fb7185',
-    order: 1
-  },
-  added: {
-    label: 'Thêm mới',
-    pillClass: 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300',
-    afterPanelClass: 'bg-emerald-500/10 text-[var(--text-primary)]',
-    arrowClass: 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300',
-    accentHex: '#10b981',
-    order: 2
-  },
-  modified: {
-    label: 'Sửa đổi',
-    pillClass: 'bg-amber-500/16 text-amber-700 dark:text-amber-300',
-    afterPanelClass: 'bg-violet-500/10 text-[var(--text-primary)]',
-    arrowClass: 'bg-violet-500/16 text-violet-700 dark:text-violet-300',
-    accentHex: '#8b5cf6',
-    order: 3
-  },
-  removed: {
-    label: 'Đã xóa',
-    pillClass: 'bg-slate-500/16 text-slate-700 dark:text-slate-300',
-    afterPanelClass: 'bg-slate-500/12 text-[var(--text-secondary)]',
-    arrowClass: 'bg-slate-500/16 text-slate-600 dark:text-slate-300',
-    accentHex: '#64748b',
-    order: 4
-  }
-};
-
 // Layout geometry constants (Architecture 6-swimlane SVG)
 const CANVAS_PAD_X = 24;
 const CANVAS_PAD_Y = 20;
@@ -290,25 +181,11 @@ function escapeMermaidLabel(raw: string): string {
   return raw.replace(/"/g, "'").replace(/[\r\n]+/g, ' ');
 }
 
-function escapeMermaidSequenceText(raw: string): string {
-  return raw
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/[;#]/g, ' ')
-    .replace(/:/g, ' ·')
-    .replace(/"/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 type ArchitectureGraphStatsMeta = ArchitectureGraph['stats'] & {
   totalExternalImpactCount?: number;
   omittedExternalNodes?: number;
   brokenExternalCount?: number;
   circularCycleCount?: number;
-};
-
-type BeforeAfterItemWithLine = ArchifyBeforeAfterItem & {
-  line?: number;
 };
 
 interface SvgSemanticPalette {
@@ -377,15 +254,6 @@ function getRiskTextColor(tier: RiskTier, palette: SvgSemanticPalette): string {
   }
 }
 
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function normalizePosixPath(p: string): string {
   const parts = p.replace(/\\/g, '/').split('/');
   const out: string[] = [];
@@ -415,18 +283,6 @@ function isSharedCluster(cluster: string): boolean {
     lower.startsWith('shared/') ||
     lower.startsWith('core/')
   );
-}
-
-function inferSequenceRole(node: ArchitectureGraphNode): ArchifySequenceParticipant['role'] {
-  if (node.isExternal || node.lane === 'external') return 'external';
-  const hint = `${node.label} ${node.sublabel} ${node.filePath}`.toLowerCase();
-  if (node.lane === 'routing-auth' || /route|guard|auth|interceptor/.test(hint)) return 'route';
-  if (node.lane === 'ui-components' || /component|modal|view|page|widget/.test(hint)) return 'ui';
-  if (/store|state|signal|reducer|selector|facade/.test(hint)) return 'state';
-  if (/http|client|api|endpoint|graphql|contract|dto|model/.test(hint) || node.lane === 'contracts') {
-    return 'api';
-  }
-  return 'service';
 }
 
 /**
@@ -917,250 +773,14 @@ export function buildFallbackArchitectureGraph(run: ReviewRun): ArchitectureGrap
 }
 
 /**
- * Deterministic client-side fallback ArchifyDiagramBundle synthesizer so all 3 Archify Pro
- * views (Architecture, Sequence, Before/After) and Layout Validation render immediately
- * without flicker before/if the engine endpoint responds.
+ * Deterministic client-side fallback ArchifyDiagramBundle wrapper around the canonical
+ * Architecture & Blast-Radius graph.
  */
 export function buildFallbackArchifyBundle(
   run: ReviewRun,
   archGraph: ArchitectureGraph
 ): ArchifyDiagramBundle {
-  // 1. Sequence Diagram IR
-  const degreeMap = new Map<string, number>();
-  for (const e of archGraph.edges) {
-    degreeMap.set(e.source, (degreeMap.get(e.source) ?? 0) + 1);
-    degreeMap.set(e.target, (degreeMap.get(e.target) ?? 0) + 1);
-  }
-
-  const topNodes = [...archGraph.nodes]
-    .sort((a, b) => {
-      const aPri =
-        a.compilerErrorCount * 50 +
-        (a.hasCircular ? 35 : 0) +
-        (a.isExternal ? 30 : 0) +
-        (degreeMap.get(a.id) ?? 0) * 12 +
-        a.riskScore;
-      const bPri =
-        b.compilerErrorCount * 50 +
-        (b.hasCircular ? 35 : 0) +
-        (b.isExternal ? 30 : 0) +
-        (degreeMap.get(b.id) ?? 0) * 12 +
-        b.riskScore;
-      return bPri - aPri;
-    })
-    .slice(0, 8);
-
-  const participants: ArchifySequenceParticipant[] = topNodes
-    .map((n) => ({
-      id: n.id,
-      label: n.label,
-      sublabel: n.sublabel,
-      role: inferSequenceRole(n),
-      filePath: n.filePath,
-      unitId: n.unitId,
-      riskTier: n.riskTier
-    }))
-    .sort(
-      (a, b) =>
-        SEQUENCE_ROLE_META[a.role].order - SEQUENCE_ROLE_META[b.role].order ||
-        a.label.localeCompare(b.label)
-    );
-
-  const participantIdSet = new Set(participants.map((p) => p.id));
   const nodeById = new Map(archGraph.nodes.map((n) => [n.id, n]));
-
-  const steps: ArchifySequenceStep[] = [];
-  const orderedEdges = [...archGraph.edges]
-    .filter((e) => participantIdSet.has(e.source) && participantIdSet.has(e.target))
-    .sort((a, b) => {
-      const score = (e: ArchitectureGraphEdge) =>
-        e.kind === 'blast-radius' && e.diagnosticCode
-          ? 0
-          : e.kind === 'circular'
-            ? 1
-            : e.kind === 'blast-radius'
-              ? 2
-              : e.kind === 'cross-feature'
-                ? 3
-                : 4;
-      return score(a) - score(b);
-    });
-
-  orderedEdges.slice(0, 18).forEach((e, idx) => {
-    const srcNode = nodeById.get(e.source);
-    const tgtNode = nodeById.get(e.target);
-    const combinedHint = `${e.label ?? ''} ${srcNode?.label ?? ''} ${tgtNode?.label ?? ''}`.toLowerCase();
-
-    let kind: ArchifySequenceStep['kind'] = 'call';
-    if (e.kind === 'circular') {
-      kind = 'circular';
-    } else if (e.kind === 'blast-radius' && e.diagnosticCode) {
-      kind = 'broken';
-    } else if (/http|api|fetch|get|post|put|delete|client|endpoint/.test(combinedHint)) {
-      kind = 'http';
-    } else if (/signal|store|state|emit|subject|obs/.test(combinedHint)) {
-      kind = 'signal';
-    }
-
-    const stepLabel =
-      e.kind === 'circular'
-        ? 'Circular dependency ↻'
-        : e.label
-          ? e.label
-          : e.kind === 'blast-radius'
-            ? `Gọi tới ${tgtNode?.sampleSymbol || tgtNode?.label || 'caller ngoài PR'}`
-            : e.kind === 'cross-feature'
-              ? 'Import chéo feature'
-              : `uses ${tgtNode?.label ?? 'module'}`;
-
-    const detail =
-      kind === 'broken'
-        ? `Thay đổi tại ${srcNode?.label ?? 'PR'} làm vỡ biên dịch (${e.diagnosticCode}) ở file ngoài PR ${tgtNode?.filePath ?? ''}`
-        : kind === 'circular'
-          ? `Phụ thuộc vòng hai chiều giữa ${srcNode?.label ?? ''} và ${tgtNode?.label ?? ''}`
-          : `Luồng tương tác từ ${srcNode?.label ?? ''} sang ${tgtNode?.label ?? ''}`;
-
-    // Match Engine Sequence direction: for blast-radius edges, external caller invokes PR unit (External -> PR)
-    const isBlastEdge = e.kind === 'blast-radius' && Boolean(tgtNode?.isExternal);
-    steps.push({
-      id: `seq-${idx + 1}-${e.id}`,
-      order: idx + 1,
-      fromId: isBlastEdge ? e.target : e.source,
-      toId: isBlastEdge ? e.source : e.target,
-      label: stepLabel,
-      detail,
-      kind,
-      filePath: isBlastEdge ? tgtNode?.filePath : srcNode?.filePath,
-      line: isBlastEdge ? tgtNode?.line : srcNode?.line,
-      diagnosticCode: e.diagnosticCode
-    });
-  });
-
-  const seqMermaid: string[] = ['sequenceDiagram'];
-  for (const p of participants) {
-    seqMermaid.push(
-      `  participant ${sanitizeMermaidId(p.id)} as "${escapeMermaidLabel(p.label)}"`
-    );
-  }
-  for (const s of steps) {
-    const f = sanitizeMermaidId(s.fromId);
-    const t = sanitizeMermaidId(s.toId);
-    const arrow =
-      s.kind === 'broken' ? '--x' : s.kind === 'circular' ? '-->>' : s.kind === 'signal' ? '-->' : '->>';
-    const lbl = s.diagnosticCode ? `[${s.diagnosticCode}] ${s.label}` : s.label;
-    seqMermaid.push(`  ${f}${arrow}${t}: ${escapeMermaidSequenceText(lbl)}`);
-  }
-
-  // 2. Before ↔ After IR
-  const beforeAfterItems: BeforeAfterItemWithLine[] = [];
-  const unitById = new Map(run.units.map((u) => [u.id, u]));
-
-  for (const node of archGraph.nodes) {
-    if (node.isExternal) {
-      // ONLY tag external callers with actual compiler errors as 'broken-external' (never clean external callers!)
-      if (node.compilerErrorCount <= 0) continue;
-      const brokenEdge = archGraph.edges.find(
-        (e) => e.target === node.id && e.kind === 'blast-radius' && Boolean(e.diagnosticCode)
-      ) ?? archGraph.edges.find((e) => e.target === node.id && e.kind === 'blast-radius');
-      const srcLabel = brokenEdge ? nodeById.get(brokenEdge.source)?.label : undefined;
-      beforeAfterItems.push({
-        id: `ba-${node.id}`,
-        label: node.label,
-        sublabel: node.sublabel,
-        status: 'broken-external',
-        chapter: 'external',
-        filePath: node.filePath,
-        ...(node.line && node.line > 0 ? { line: node.line } : {}),
-        beforeSummary: `Caller ngoài PR gọi ${node.sampleSymbol || srcLabel || 'symbol'} hoạt động bình thường trên ${run.pr.baseRef}.`,
-        afterSummary: `Phát hiện ${node.compilerErrorCount} lỗi biên dịch${brokenEdge?.diagnosticCode ? ` (${brokenEdge.diagnosticCode})` : ''} tại dòng ${node.line ?? 1} do thay đổi trong ${srcLabel || 'PR'}.`,
-        deltaLines: { added: 0, removed: 0 },
-        findingCount: node.compilerErrorCount,
-        isExternal: true
-      });
-      continue;
-    }
-
-    const unit = node.unitId ? unitById.get(node.unitId) : undefined;
-    const allAdded = Boolean(unit && unit.files.length > 0 && unit.files.every((f) => f.status === 'added'));
-    const allDeleted = Boolean(unit && unit.files.length > 0 && unit.files.every((f) => f.status === 'deleted'));
-
-    let status: ArchifyBeforeAfterItem['status'] = 'modified';
-    if (node.hasCircular) {
-      status = 'circular';
-    } else if (allAdded) {
-      status = 'added';
-    } else if (allDeleted) {
-      status = 'removed';
-    }
-
-    const addedLines = unit?.totalAdditions ?? 0;
-    const removedLines = unit?.totalDeletions ?? 0;
-
-    beforeAfterItems.push({
-      id: `ba-${node.id}`,
-      label: node.label,
-      sublabel: node.sublabel,
-      status,
-      chapter: node.lane,
-      filePath: node.filePath,
-      unitId: node.unitId,
-      beforeSummary: allAdded
-        ? `Chưa tồn tại trên nhánh ${run.pr.baseRef}.`
-        : `Module hiện hữu thuộc nhóm ${LANE_META[node.lane].shortTitle} (${node.fileCount} file) trên ${run.pr.baseRef}.`,
-      afterSummary: allDeleted
-        ? `Đã gỡ bỏ khỏi codebase (-${removedLines} dòng).`
-        : node.hasCircular
-          ? `Tạo vòng lặp phụ thuộc Circular (+${addedLines}/-${removedLines} dòng, ${node.findingCount} cảnh báo).`
-          : allAdded
-            ? `Thêm mới ${node.fileCount} file (+${addedLines} dòng)${node.findingCount > 0 ? `, ghi nhận ${node.findingCount} lưu ý review` : ''}.`
-            : `Cập nhật ${node.fileCount} file (+${addedLines}/-${removedLines} dòng)${node.findingCount > 0 ? `, ${node.findingCount} cảnh báo` : ''}${node.hasBlastRadius ? ', có Blast Radius ngoài PR' : ''}.`,
-      deltaLines: { added: addedLines, removed: removedLines },
-      findingCount: node.findingCount,
-      isExternal: false
-    });
-  }
-
-  beforeAfterItems.sort(
-    (a, b) =>
-      BEFORE_AFTER_STATUS_META[a.status].order - BEFORE_AFTER_STATUS_META[b.status].order ||
-      b.findingCount - a.findingCount ||
-      b.deltaLines.added + b.deltaLines.removed - (a.deltaLines.added + a.deltaLines.removed)
-  );
-
-  const fallbackGraphStats = archGraph.stats as ArchitectureGraphStatsMeta;
-  const baSummary = {
-    added: beforeAfterItems.filter((i) => i.status === 'added').length,
-    modified: beforeAfterItems.filter((i) => i.status === 'modified').length,
-    removed: beforeAfterItems.filter((i) => i.status === 'removed').length,
-    brokenExternal: beforeAfterItems.filter((i) => i.status === 'broken-external').length,
-    circularPairs: fallbackGraphStats.circularCycleCount ?? archGraph.stats.circularEdgeCount
-  };
-
-  const baMermaid: string[] = ['flowchart LR'];
-  baMermaid.push(`  subgraph before["Trước PR (${escapeMermaidLabel(run.pr.baseRef)})"]`);
-  for (const item of beforeAfterItems.slice(0, 12)) {
-    const id = `${sanitizeMermaidId(item.id)}_b`;
-    baMermaid.push(
-      `    ${id}["${escapeMermaidLabel(item.status === 'added' ? `(Chưa có) ${item.label}` : item.label)}"]`
-    );
-  }
-  baMermaid.push('  end');
-  baMermaid.push(`  subgraph after["Sau PR (${escapeMermaidLabel(run.pr.headRef)})"]`);
-  for (const item of beforeAfterItems.slice(0, 12)) {
-    const id = `${sanitizeMermaidId(item.id)}_a`;
-    const tag = BEFORE_AFTER_STATUS_META[item.status].label;
-    baMermaid.push(`    ${id}["${escapeMermaidLabel(`${item.label} [${tag}]`)}"]`);
-  }
-  baMermaid.push('  end');
-  for (const item of beforeAfterItems.slice(0, 12)) {
-    const bId = `${sanitizeMermaidId(item.id)}_b`;
-    const aId = `${sanitizeMermaidId(item.id)}_a`;
-    const arrow =
-      item.status === 'broken-external' || item.status === 'circular' ? '-.->|⚠|' : '-->';
-    baMermaid.push(`  ${bId} ${arrow} ${aId}`);
-  }
-
-  // 3. Deterministic Layout Clarity Validation (aligned with engine validateDiagramLayout)
   const laneIndexMap = new Map<ArchitectureGraphLane, number>(
     LANE_ORDER.map((l, idx) => [l, idx])
   );
@@ -1186,10 +806,8 @@ export function buildFallbackArchifyBundle(
     0,
     Math.round(multiLaneSpanEdges * 0.65 + archGraph.stats.circularEdgeCount * 0.5)
   );
-  const labelOverlapCount = 0;
   const issues: ArchifyValidationIssue[] = [];
 
-  // PR architectural insights (kept visible for reviewers, do NOT deduct from Layout Clarity score)
   const circularEdges = archGraph.edges.filter((e) => e.kind === 'circular');
   if (circularEdges.length > 0) {
     const samplePairs = circularEdges
@@ -1223,7 +841,6 @@ export function buildFallbackArchifyBundle(
     });
   }
 
-  // Layout-resolved & actual layout clarity checks
   if (longBlastPills > 0) {
     issues.push({
       code: 'CROSS_LANE_BLAST_RADIUS',
@@ -1241,36 +858,6 @@ export function buildFallbackArchifyBundle(
     });
   }
 
-  const extremeCrossingExcess = Math.max(
-    0,
-    edgeCrossingsEstimate - Math.max(35, Math.round(archGraph.edges.length * 1.4))
-  );
-  const extremeCrossingPenalty =
-    extremeCrossingExcess > 0
-      ? Math.min(20, Math.round(Math.log2(1 + extremeCrossingExcess) * 2.8))
-      : 0;
-  const baseCrossingPenalty =
-    edgeCrossingsEstimate === 0
-      ? 0
-      : Math.min(6, Math.round(Math.log2(1 + edgeCrossingsEstimate) * 1.1));
-  const crossingPenalty = baseCrossingPenalty + extremeCrossingPenalty;
-
-  if (edgeCrossingsEstimate >= 4) {
-    issues.push({
-      code: 'EDGE_CROSSINGS',
-      severity: extremeCrossingPenalty > 0 ? 'warning' : 'info',
-      message: `Ước tính ${edgeCrossingsEstimate} điểm giao cắt cạnh xuyên làn; nhấn vào bất kỳ node nào để kích hoạt Click-to-Trace cô lập luồng.`,
-      resolvedByLayout: false
-    });
-  }
-
-  const overlapPenalty = Math.min(28, labelOverlapCount * 7);
-  const densityPenalty = Math.min(6, Math.max(0, Math.floor((archGraph.nodes.length - 44) / 2)));
-  const score = Math.max(
-    0,
-    Math.min(100, Math.round(100 - crossingPenalty - overlapPenalty - densityPenalty))
-  );
-
   return {
     generatedAt: archGraph.generatedAt,
     runId: run.id,
@@ -1278,20 +865,26 @@ export function buildFallbackArchifyBundle(
     repoName: run.repoName,
     architecture: archGraph,
     sequence: {
-      participants,
-      steps,
-      mermaid: seqMermaid.join('\n')
+      participants: [],
+      steps: [],
+      mermaid: ''
     },
     beforeAfter: {
-      items: beforeAfterItems,
-      summary: baSummary,
-      mermaid: baMermaid.join('\n')
+      items: [],
+      summary: {
+        added: 0,
+        modified: 0,
+        removed: 0,
+        brokenExternal: 0,
+        circularPairs: 0
+      },
+      mermaid: ''
     },
     validation: {
-      valid: score >= 70,
-      score,
+      valid: true,
+      score: 100,
       edgeCrossingsEstimate,
-      labelOverlapCount,
+      labelOverlapCount: 0,
       issues
     }
   };
@@ -1570,75 +1163,6 @@ function resolveCssVariablesInSvg(svgEl: SVGSVGElement): {
   };
 }
 
-function buildFallbackInteractiveHtml(
-  run: ReviewRun,
-  bundle: ArchifyDiagramBundle,
-  svgs: { archSvgMarkup: string | null }
-): string {
-  const title = `PrismReview Archify Pro — ${run.pr.number ? `#${run.pr.number} ` : ''}${run.pr.title}`;
-  const isLight = typeof document !== 'undefined' && document.documentElement.classList.contains('light');
-  const bg = isLight ? '#f1f3f8' : '#08090d';
-  const surface = isLight ? '#ffffff' : '#151822';
-  const elevated = isLight ? '#e7eaf2' : '#0e1017';
-  const text = isLight ? '#0f172a' : '#f1f3f9';
-  const muted = isLight ? '#64748b' : '#8690a8';
-
-  return `<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(title)}</title>
-  <style>
-    * { box-sizing: border-box; }
-    body { margin: 0; padding: 28px; background: ${bg}; color: ${text}; font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif; }
-    .wrap { max-width: 1220px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
-    .hero { background: ${surface}; border-radius: 18px; padding: 20px 24px; box-shadow: 0 12px 32px -12px rgba(0,0,0,0.35); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
-    .tabs { display: inline-flex; gap: 6px; background: ${elevated}; padding: 6px; border-radius: 14px; }
-    .tab { cursor: pointer; padding: 8px 14px; border-radius: 10px; font-size: 13px; font-weight: 600; color: ${muted}; background: transparent; border: none; }
-    .tab.active { background: ${surface}; color: ${text}; box-shadow: 0 2px 8px rgba(0,0,0,0.15); }
-    .panel { display: none; background: ${surface}; border-radius: 18px; padding: 20px; box-shadow: 0 10px 28px -12px rgba(0,0,0,0.28); overflow: auto; }
-    .panel.active { display: block; }
-    .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; }
-    .muted { color: ${muted}; }
-    pre { background: ${elevated}; padding: 14px; border-radius: 12px; overflow: auto; font-size: 12px; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="hero">
-      <div>
-        <div class="mono muted">PrismReview · Archify Pro Studio</div>
-        <h1 style="margin:6px 0 4px;font-size:18px;">${escapeHtml(title)}</h1>
-        <div class="mono muted">${escapeHtml(run.repoName)} · ${escapeHtml(run.pr.headRef)} → ${escapeHtml(run.pr.baseRef)} · Archify Score ${bundle.validation.score}/100</div>
-      </div>
-      <div class="tabs">
-        <button class="tab active" onclick="showTab('arch', this)">Kiến trúc &amp; Blast Radius</button>
-        <button class="tab" onclick="showTab('mmd', this)">Mermaid Source</button>
-      </div>
-    </div>
-
-    <div id="tab-arch" class="panel active">
-      ${svgs.archSvgMarkup ?? '<p class="muted">Xem Mermaid Source để nhúng sơ đồ kiến trúc.</p>'}
-    </div>
-
-    <div id="tab-mmd" class="panel">
-      <h3>Architecture Mermaid</h3>
-      <pre class="mono">${escapeHtml(bundle.architecture.mermaid)}</pre>
-    </div>
-  </div>
-  <script>
-    function showTab(id, btn) {
-      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-      document.getElementById('tab-' + id).classList.add('active');
-      btn.classList.add('active');
-    }
-  </script>
-</body>
-</html>`;
-}
-
 export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   run,
   graph,
@@ -1668,8 +1192,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const [validationOpen, setValidationOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [copiedMermaid, setCopiedMermaid] = useState(false);
-  const [exportingHtml, setExportingHtml] = useState(false);
-  const [exportedHtml, setExportedHtml] = useState(false);
   const [exportingPng, setExportingPng] = useState(false);
   const [exportedPng, setExportedPng] = useState(false);
   const [pngExportError, setPngExportError] = useState<string | null>(null);
@@ -1690,7 +1212,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   const exportPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const copyTimerRef = useRef<number | null>(null);
-  const htmlTimerRef = useRef<number | null>(null);
   const pngTimerRef = useRef<number | null>(null);
 
   const panStateRef = useRef<{
@@ -1814,7 +1335,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      if (htmlTimerRef.current !== null) window.clearTimeout(htmlTimerRef.current);
       if (pngTimerRef.current !== null) window.clearTimeout(pngTimerRef.current);
     };
   }, []);
@@ -2767,46 +2287,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     }, 2200);
   }, [activeMermaid, onCopyMermaid]);
 
-  const handleExportHtml = useCallback(async () => {
-    if (!effectiveBundle || exportingHtml) return;
-    setExportingHtml(true);
-    try {
-      let htmlContent: string | null = null;
-      let filename = `archify-${(run.repoName || 'prism').replace(/[^a-zA-Z0-9-_]/g, '_')}-${run.pr.number ? `pr-${run.pr.number}` : run.id.slice(0, 8)}.html`;
-
-      try {
-        const res = await apiClient.exportArchifyHtml(run.id);
-        if (res?.html) {
-          htmlContent = res.html;
-          if (res.filename) filename = res.filename;
-        }
-      } catch {
-        // Fallback to deterministic client-side interactive HTML export
-      }
-
-      if (!htmlContent) {
-        const archSvgMarkup = archSvgRef.current
-          ? resolveCssVariablesInSvg(archSvgRef.current).markup
-          : null;
-        htmlContent = buildFallbackInteractiveHtml(run, effectiveBundle, {
-          archSvgMarkup
-        });
-      }
-
-      const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
-      triggerBlobDownload(blob, filename);
-
-      setExportedHtml(true);
-      if (htmlTimerRef.current !== null) window.clearTimeout(htmlTimerRef.current);
-      htmlTimerRef.current = window.setTimeout(() => {
-        htmlTimerRef.current = null;
-        setExportedHtml(false);
-      }, 2400);
-    } finally {
-      setExportingHtml(false);
-    }
-  }, [effectiveBundle, exportingHtml, run]);
-
   // Clear stale PNG export error when switching filters
   useEffect(() => {
     setPngExportError(null);
@@ -3002,7 +2482,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
   const scaledW = Math.round(layout.totalWidth * zoomScale);
   const scaledH = Math.round(layout.totalHeight * zoomScale);
-  const isExportBusy = exportingHtml || exportingPng;
+  const isExportBusy = exportingPng;
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -3200,17 +2680,17 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
                 pngExportError
                   ? 'bg-rose-500/18 text-rose-700 dark:text-rose-300'
-                  : exportedHtml || exportedPng || copiedMermaid
+                  : exportedPng || copiedMermaid
                     ? 'bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
                     : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-surface-2)]'
               }`}
-              title="Xuất sơ đồ (HTML độc lập, ảnh PNG 2x, hoặc copy mã Mermaid)"
+              title="Xuất sơ đồ (ảnh PNG 2x hoặc copy mã Mermaid)"
             >
               {isExportBusy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600 dark:text-violet-300" />
               ) : pngExportError ? (
                 <AlertTriangle className="h-3.5 w-3.5" />
-              ) : exportedHtml || exportedPng || copiedMermaid ? (
+              ) : exportedPng || copiedMermaid ? (
                 <Check className="h-3.5 w-3.5" />
               ) : (
                 <Download className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
@@ -3220,13 +2700,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   ? 'Đang xuất...'
                   : pngExportError
                     ? 'Lỗi xuất PNG'
-                    : exportedHtml
-                      ? 'Đã tải HTML'
-                      : exportedPng
-                        ? 'Đã tải PNG'
-                        : copiedMermaid
-                          ? 'Đã copy Mermaid'
-                          : 'Xuất'}
+                    : exportedPng
+                      ? 'Đã tải PNG'
+                      : copiedMermaid
+                        ? 'Đã copy Mermaid'
+                        : 'Xuất'}
               </span>
               <ChevronDown
                 className={`h-3 w-3 opacity-75 transition-transform ${
@@ -3241,35 +2719,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                 aria-label="Tùy chọn xuất sơ đồ Archify"
                 className="prism-modal animate-fade-slide-up absolute right-0 top-full z-30 mt-1.5 flex w-60 flex-col gap-0.5 rounded-2xl p-1.5"
               >
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={!effectiveBundle || exportingHtml}
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    void handleExportHtml();
-                  }}
-                  className="flex items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
-                >
-                  <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/14 text-sky-600 dark:text-sky-400">
-                    {exportingHtml ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : exportedHtml ? (
-                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                    ) : (
-                      <Download className="h-3.5 w-3.5" />
-                    )}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-[11.5px] font-semibold text-[var(--text-primary)]">
-                      {exportedHtml ? 'Đã tải HTML' : 'Xuất HTML'}
-                    </span>
-                    <span className="block text-[10px] text-[var(--text-muted)]">
-                      Báo cáo tương tác .html độc lập
-                    </span>
-                  </span>
-                </button>
-
                 <button
                   type="button"
                   role="menuitem"

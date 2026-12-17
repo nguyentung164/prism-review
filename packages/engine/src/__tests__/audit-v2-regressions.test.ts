@@ -16,7 +16,6 @@ import {
 } from '@prism/shared';
 import {
   PrismDatabase,
-  analyzeFullStackMonorepo,
   analyzeSemanticDiff,
   applyHealerSessionToRepo,
   clearLocalPatchesForTests,
@@ -26,15 +25,10 @@ import {
   runAngularAstRules,
   runAstGrepRules,
   runCompilerCheck,
-  runCrossExamination,
   runFullStackAstRules,
   runPrRuntimeVerification,
   startServer,
 } from '../index.js';
-import {
-  filterStorageStateCookiesForUrl,
-  runBackendApiVerification,
-} from '../testing/api-runner.js';
 import { exportPlaywrightSpecToRepo } from '../testing/spec-exporter.js';
 
 function makeAddedDiffFile(filePath: string, content: string): ParsedFileDiff {
@@ -240,58 +234,6 @@ describe('PrismReview Audit v2 Regression Suite (BUG-C01..C12, HIGH, Q-01..Q-05)
       new Map([[vulnFile.path, 'u2']]),
     ).filter((f) => f.ruleId === 'nestjs-raw-sql-interpolation');
     expect(vulnFindings.length).toBeGreaterThanOrEqual(1);
-  });
-
-  it('BUG-C02: ignores Map/cache .get/.delete and catches same-name FE/BE DTO drift & API version mismatch', () => {
-    const mapFile = makeAddedDiffFile(
-      'apps/web/src/app/cache.service.ts',
-      [
-        `export class CacheService {`,
-        `  private cache = new Map<string, unknown>();`,
-        `  read() { return this.cache.get('/orders'); }`,
-        `  evict() { this.cache.delete('/orders'); }`,
-        `}`,
-      ].join('\n'),
-    );
-    const feFile = makeAddedDiffFile(
-      'apps/web/src/app/products/product.service.ts',
-      [
-        `import { HttpClient } from '@angular/common/http';`,
-        `export interface ProductDto { id: string; price: number; }`,
-        `export class ProductService {`,
-        `  constructor(private http: HttpClient) {}`,
-        `  list() { return this.http.get<ProductDto>('/api/v1/products'); }`,
-        `}`,
-      ].join('\n'),
-    );
-    const beFile = makeAddedDiffFile(
-      'apps/api/src/products/products.controller.ts',
-      [
-        `import { Controller, Get } from '@nestjs/common';`,
-        `export class ProductDto { id!: string; priceCents!: number; }`,
-        `@Controller('api/v2/products')`,
-        `export class ProductsController {`,
-        `  @Get()`,
-        `  list(): ProductDto { return { id: 'p1', priceCents: 1000 }; }`,
-        `}`,
-      ].join('\n'),
-    );
-
-    const result = analyzeFullStackMonorepo(
-      [mapFile, feFile, beFile],
-      'run-c02',
-      new Map([
-        [mapFile.path, 'u-map'],
-        [feFile.path, 'u-fe'],
-        [beFile.path, 'u-be'],
-      ]),
-    );
-
-    expect(result.contractFindings.some((f) => f.filePath === mapFile.path)).toBe(false);
-    const productFindings = result.contractFindings.filter((f) => f.filePath === feFile.path);
-    expect(productFindings.length).toBeGreaterThanOrEqual(1);
-    const combinedText = productFindings.map((f) => `${f.title} ${f.message}`).join('\n');
-    expect(combinedText).toMatch(/price|v1|v2|version/i);
   });
 
   it('BUG-C03 & Q-02: exposes all 9 fullstack rules in DEFAULT_REVIEW_RULES and enforces governance, XSS comment bypass, APP_GUARD & N+1', () => {
@@ -633,56 +575,11 @@ describe('PrismReview Audit v2 Regression Suite (BUG-C01..C12, HIGH, Q-01..Q-05)
     expect(files[0]?.formatOnlyHunkIndices ?? []).toEqual([]);
   });
 
-  it('BUG-C08: deterministic cross-exam does not refute bypassSecurityTrustHtml and marks defenseProvider=deterministic', async () => {
-    const xssFile = makeAddedDiffFile(
-      'src/app/unsafe.component.ts',
-      [
-        `import { Component } from '@angular/core';`,
-        `import { DomSanitizer } from '@angular/platform-browser';`,
-        `@Component({ selector: 'app-unsafe', template: '' })`,
-        `export class UnsafeComponent {`,
-        `  constructor(private sanitizer: DomSanitizer) {}`,
-        `  render(input: string) {`,
-        `    return this.sanitizer.bypassSecurityTrustHtml(input);`,
-        `  }`,
-        `}`,
-      ].join('\n'),
-    );
-    const unit = makeUnit('u-unsafe', 'UnsafeComponent', [xssFile], {
-      kind: 'component-triplet',
-      riskTier: 'critical',
-      riskScore: 95,
-    });
-    const finding = makeFinding({
-      id: 'f-xss-bypass',
-      unitId: 'u-unsafe',
-      ruleId: 'ng-xss-innerhtml',
-      filePath: xssFile.path,
-      line: 7,
-      severity: 'critical',
-      category: 'security',
-    });
-    const run = makeMinimalRun({ units: [unit], findings: [finding] });
-
-    const report = await runCrossExamination({
-      run,
-      environmentOverride: { claudeInstalled: false, codexInstalled: false },
-    });
-
-    expect(report.mode).toBe('deterministic-fallback');
-    expect(report.defenseProvider).toBe('deterministic');
-    expect(report.verdicts).toHaveLength(1);
-    expect(report.verdicts[0]?.defenseProvider).toBe('deterministic');
-    expect(report.verdicts[0]?.status).not.toBe('refuted');
-  });
-
-  it('BUG-C09, BUG-H02, BUG-H03, BUG-H10, BUG-H13 & Q-03: server security, symlink .git block, Host check, SSE revoke, triage-only & budget validation', async () => {
+  it('BUG-C09, BUG-H10 & BUG-H13: server security, symlink .git block, Host check & budget validation', async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-sec-v2-'));
     tempDirs.push(tmp);
     const repoA = path.join(tmp, 'repo-a');
-    const repoB = path.join(tmp, 'repo-b');
     await fs.mkdir(path.join(repoA, 'src'), { recursive: true });
-    await fs.mkdir(path.join(repoB, 'src'), { recursive: true });
     git(repoA, ['init', '-b', 'main']);
     git(repoA, ['config', 'user.email', 't@t.local']);
     git(repoA, ['config', 'user.name', 'T']);
@@ -690,8 +587,6 @@ describe('PrismReview Audit v2 Regression Suite (BUG-C01..C12, HIGH, Q-01..Q-05)
     await fs.symlink(path.join(repoA, '.git/config'), path.join(repoA, 'src/leak.ts'));
     git(repoA, ['add', 'src/index.ts']);
     git(repoA, ['commit', '-m', 'init']);
-
-    await fs.writeFile(path.join(repoB, 'src/secret.ts'), 'export const secret = "top-secret";\n');
 
     const db = new PrismDatabase(path.join(tmp, 'prism.db'));
     const run = makeMinimalRun({
@@ -732,182 +627,9 @@ describe('PrismReview Audit v2 Regression Suite (BUG-C01..C12, HIGH, Q-01..Q-05)
         body: JSON.stringify({ monthlyLimitUsd: -5 }),
       });
       expect(negBudget.status).toBe(400);
-
-      // 4. Enable Companion Bridge in full mode, pair a device, then test security & downgrade to triage-only
-      const enableRes = await fetch(`${server.url}/api/companion/enable`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ permissionMode: 'full', port: 0 }),
-      });
-      expect(enableRes.status).toBe(200);
-      const bridgeStatus = (await enableRes.json()) as { port: number };
-      const bridgeUrl = `http://127.0.0.1:${bridgeStatus.port}`;
-
-      // Untrusted Internet Origin blocked on Companion Bridge with 403 and no ACAO
-      const evilOriginRes = await fetch(`${bridgeUrl}/api/ping`, {
-        headers: { Origin: 'https://evil-attacker.example' },
-      });
-      expect(evilOriginRes.status).toBe(403);
-      expect(evilOriginRes.headers.get('access-control-allow-origin')).toBeNull();
-
-      // Malformed LAN URL on Companion Bridge must return 400 and NEVER crash the Node process
-      const malformedBridgeResp = await new Promise<string>((resolve, reject) => {
-        const sock = net.createConnection({ host: '127.0.0.1', port: bridgeStatus.port }, () => {
-          sock.write(`GET http://[::1 HTTP/1.1\r\nHost: 127.0.0.1:${bridgeStatus.port}\r\nConnection: close\r\n\r\n`);
-        });
-        let data = '';
-        sock.on('data', (chunk) => (data += chunk.toString('utf8')));
-        sock.on('end', () => resolve(data));
-        sock.on('error', reject);
-      });
-      expect(malformedBridgeResp).toMatch(/^HTTP\/1\.1 400 /);
-      expect((await fetch(`${bridgeUrl}/api/ping`)).status).toBe(200);
-
-      // Generate pairing offer & pair device in full mode
-      const offerRes = await fetch(`${server.url}/api/companion/pairing-code`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ permissionMode: 'full' }),
-      });
-      expect(offerRes.status).toBe(200);
-      const offer = (await offerRes.json()) as { code: string; nonce: string };
-
-      const pairRes = await fetch(`${bridgeUrl}/api/companion/pair`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: offer.code, nonce: offer.nonce, deviceName: 'Audit iPhone', platform: 'ios' }),
-      });
-      expect(pairRes.status).toBe(200);
-      const paired = (await pairRes.json()) as { token: string; device: { id: string } };
-      const companionToken = paired.token;
-
-      // Companion cannot read arbitrary unreviewed repoB via file-slice (403)
-      const arbitraryRead = await fetch(
-        `${bridgeUrl}/api/repo/file-slice?repoPath=${encodeURIComponent(repoB)}&filePath=src/secret.ts&line=1`,
-        { headers: { 'X-Prism-Companion-Token': companionToken } },
-      );
-      expect(arbitraryRead.status).toBe(403);
-
-      // Q-03: Downgrade desktop bridge permissionMode to triage-only -> immediately constrains previously paired 'full' device!
-      const downgradeRes = await fetch(`${server.url}/api/companion/enable`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ port: bridgeStatus.port, permissionMode: 'triage-only' }),
-      });
-      expect(downgradeRes.status).toBe(200);
-
-      // Blocked in triage-only: POST /api/runs/:id/cross-exam -> 403
-      const blockedCrossExam = await fetch(`${bridgeUrl}/api/runs/run-sec-v2/cross-exam`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Prism-Companion-Token': companionToken,
-        },
-        body: JSON.stringify({ mode: 'deterministic-fallback' }),
-      });
-      expect(blockedCrossExam.status).toBe(403);
-
-      // Q-03: Marking false-positive in triage-only updates SQLite but does NOT write .review-rules/suppressions.json to disk
-      const fpRes = await fetch(`${bridgeUrl}/api/runs/run-sec-v2/findings/f-sec-1`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Prism-Companion-Token': companionToken,
-        },
-        body: JSON.stringify({ decision: 'false-positive', reason: 'triage-only test' }),
-      });
-      expect(fpRes.status).toBe(200);
-      let suppressionFileExists = false;
-      try {
-        await fs.access(path.join(repoA, '.review-rules/suppressions.json'));
-        suppressionFileExists = true;
-      } catch {
-        suppressionFileExists = false;
-      }
-      expect(suppressionFileExists).toBe(false);
-
-      // BUG-H02: Open live SSE stream, then revokeDevice -> stream MUST close immediately!
-      const sseClosed = new Promise<boolean>((resolve) => {
-        const req = http.get(
-          `${bridgeUrl}/api/companion/live?companionToken=${encodeURIComponent(companionToken)}`,
-          (res) => {
-            expect(res.statusCode).toBe(200);
-            res.once('data', () => {
-              fetch(`${server.url}/api/companion/devices/${paired.device.id}`, {
-                method: 'DELETE',
-              }).catch(() => {});
-            });
-            res.once('end', () => resolve(true));
-            res.once('close', () => resolve(true));
-          },
-        );
-        req.on('error', () => resolve(true));
-      });
-      const closedInTime = await Promise.race([
-        sseClosed,
-        new Promise<boolean>((r) => setTimeout(() => r(false), 3000)),
-      ]);
-      expect(closedInTime).toBe(true);
-
-      const disableRes = await fetch(`${server.url}/api/companion/disable`, { method: 'POST' });
-      expect(disableRes.status).toBe(200);
     } finally {
       await server.close();
       db.close();
-    }
-  });
-
-  it('BUG-C10: filters cross-domain/secure/expired cookies and redacts individual cookie values in responsePreview', async () => {
-    const cookies = [
-      { name: 'session_id', value: 'secret-token-alpha-999', domain: '127.0.0.1', path: '/api', secure: false },
-      { name: 'csrf', value: 'csrf-secret-beta-888', domain: '127.0.0.1', path: '/', secure: false },
-      { name: 'other_site', value: 'should-not-leak-111', domain: 'evil.example.com', path: '/', secure: false },
-      { name: 'https_only', value: 'secure-only-222', domain: '127.0.0.1', path: '/', secure: true },
-      { name: 'expired', value: 'old-expired-333', domain: '127.0.0.1', path: '/', expires: 100 },
-    ];
-
-    const filtered = filterStorageStateCookiesForUrl(cookies, new URL('http://127.0.0.1:4100/api/orders'));
-    expect(filtered.map((c) => c.name)).toEqual(['session_id', 'csrf']);
-
-    const echoServer = http.createServer((req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ echoed: req.headers.cookie ?? '' }));
-    });
-    await new Promise<void>((resolve) => echoServer.listen(0, '127.0.0.1', () => resolve()));
-    const addr = echoServer.address();
-    const echoPort = typeof addr === 'object' && addr ? addr.port : 0;
-
-    try {
-      const apiFile = makeAddedDiffFile(
-        'apps/api/src/orders.controller.ts',
-        [
-          `import { Controller, Get } from '@nestjs/common';`,
-          `@Controller('api/orders')`,
-          `export class OrdersController {`,
-          `  @Get()`,
-          `  list() { return []; }`,
-          `}`,
-        ].join('\n'),
-      );
-      const run = makeMinimalRun({
-        units: [makeUnit('u-api', 'orders.controller.ts', [apiFile])],
-      });
-
-      const report = await runBackendApiVerification(run, {
-        apiBaseUrl: `http://127.0.0.1:${echoPort}`,
-        storageStateCookies: cookies,
-      });
-      const previews = report.results.map((r) => r.responsePreview ?? '').join('\n');
-      expect(previews).not.toContain('secret-token-alpha-999');
-      expect(previews).not.toContain('csrf-secret-beta-888');
-      expect(previews).not.toContain('should-not-leak-111');
-      // Verify path: '/api' cookie WAS actually delivered to /api/orders (redacted in preview!)
-      const happy = report.results.find((r) => r.kind === 'happy-path');
-      expect(happy?.status).toBe('passed');
-      expect(happy?.responsePreview).toContain('session_id=[REDACTED]');
-      expect(happy?.responsePreview).not.toContain('other_site=');
-    } finally {
-      await new Promise<void>((resolve) => echoServer.close(() => resolve()));
     }
   });
 

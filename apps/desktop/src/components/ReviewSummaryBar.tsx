@@ -79,8 +79,6 @@ interface ReviewSummaryBarProps {
   brokenSelectorCount?: number;
   usdToVndRate?: number;
   onOpenAiBudget?: () => void;
-  onOpenWalkthrough?: () => void;
-  onOpenCrossExam?: () => void;
   onOpenPrHealer?: () => void;
 }
 
@@ -128,7 +126,6 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     brokenSelectorCount = 0,
     usdToVndRate = 25_500,
     onOpenAiBudget,
-    onOpenWalkthrough,
     onOpenPrHealer
   }) => {
     const [priorityCollapsed, setPriorityCollapsed] = useState<boolean>(() =>
@@ -236,10 +233,6 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
       deltaSummary && (deltaSummary.fixed > 0 || deltaSummary.added > 0)
     );
 
-    const slopScore = run.slopRadar?.overallSlopScore ?? 0;
-    const showSlopChip = Boolean(run.slopRadar && slopScore >= 25 && onOpenWalkthrough);
-    const contractDriftCount = run.fullstackReport?.contractDriftCount ?? 0;
-    const showContractDriftChip = Boolean(contractDriftCount > 0 && onOpenArchitectureGraph);
     const pendingCriticalCount = run.findings.filter(
       (f) => !f.shadow && f.decision === 'pending' && f.severity === 'critical'
     ).length;
@@ -292,18 +285,6 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
         onClick: () => onOpenArchitectureGraph?.()
       });
     }
-    if (showContractDriftChip) {
-      priorityItems.push({
-        id: 'contract-drift',
-        barLabel: `${contractDriftCount} lệch Contract FE↔BE`,
-        compactBarLabel: `${contractDriftCount} lệch API`,
-        stripLabel: `${contractDriftCount} lệch Contract FE↔BE`,
-        title: 'Mở Sơ đồ Kiến trúc Archify để soi lệch API Contract giữa Frontend và Backend',
-        tone: 'danger',
-        icon: <Unplug className="h-3 w-3 shrink-0" />,
-        onClick: () => onOpenArchitectureGraph?.()
-      });
-    }
     if (showPrHealerChip) {
       priorityItems.push({
         id: 'pr-healer',
@@ -326,18 +307,6 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
         tone: 'warn',
         icon: <Sparkles className="h-3 w-3 shrink-0" />,
         onClick: () => onOpenVerificationStudio?.('self-healing')
-      });
-    }
-    if (showSlopChip && run.slopRadar) {
-      priorityItems.push({
-        id: 'slop-radar',
-        barLabel: `AI Slop ${run.slopRadar.overallSlopScore}/100`,
-        compactBarLabel: `Slop ${run.slopRadar.overallSlopScore}`,
-        stripLabel: `AI Slop ${run.slopRadar.overallSlopScore}/100`,
-        title: 'Mở Trình chiếu PR 60s & AI Slop Radar để kiểm tra chi tiết dấu hiệu AI Slop',
-        tone: slopScore >= 55 ? 'violet' : 'warn',
-        icon: <Radar className="h-3 w-3 shrink-0" />,
-        onClick: () => onOpenWalkthrough?.()
       });
     }
     if (aiUsage?.budgetNotice && onOpenAiBudget) {

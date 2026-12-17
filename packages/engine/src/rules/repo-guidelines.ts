@@ -1003,10 +1003,19 @@ async function collectCandidateSpecs(
 
   await walkMonorepo(repoReal, '', 0);
 
-  // 3. Explicit user-supplied repo-relative markdown files (validated strictly for containment later)
+  // 3. Explicit user-supplied repo-relative markdown/instruction files (strict extension + containment)
   for (const rawExtra of extraFilePaths ?? []) {
     const cleaned = toPosixRelative(rawExtra.trim());
     if (!cleaned || cleaned.includes('\0') || cleaned.startsWith('..')) continue;
+    const lowerExtra = cleaned.toLowerCase();
+    if (
+      !lowerExtra.endsWith('.md') &&
+      !lowerExtra.endsWith('.mdx') &&
+      !lowerExtra.endsWith('.mdc') &&
+      !lowerExtra.endsWith('.txt')
+    ) {
+      continue;
+    }
     addCandidate(cleaned, inferKindForCustomPath(cleaned));
   }
 

@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import type { Lang as SgLang, SgNode, parse as sgParse } from '@ast-grep/napi';
-import type { Finding, ParsedFileDiff, ReviewRule } from '@prism/shared';
+import type { Finding, ParsedFileDiff, RepoDNA, ReviewRule } from '@prism/shared';
 import { matchesRuleGlobs, stripInlineIgnoredFindings } from '../rules/loader.js';
 
 interface AstGrepModule {
@@ -50,15 +50,32 @@ function getAstGrepModule(): AstGrepModule | null {
   }
 }
 
+const UNSUPPORTED_AST_GREP_EXT_RE =
+  /\.(?:java|kt|kts|py|pyi|go|rs|dart|rb|php|cs|cpp|cc|cxx|c|h|hpp|swift|scala|sql|sh|bash|zsh|yaml|yml|json|toml|xml|md|mdx|gradle|groovy|tf|tfvars|proto|vue|svelte)$/i;
+
+export function isSupportedAstGrepFile(filePath?: string): boolean {
+  if (!filePath) return true;
+  return !UNSUPPORTED_AST_GREP_EXT_RE.test(filePath.trim());
+}
+
 export function inferAstGrepLanguageKey(
   explicit?: ReviewRule['astGrepLanguage'],
   filePath?: string,
 ): AstGrepLanguageKey {
-  if (explicit === 'typescript' || explicit === 'tsx' || explicit === 'html' || explicit === 'css') {
+  if (
+    explicit === 'typescript' ||
+    explicit === 'javascript' ||
+    explicit === 'tsx' ||
+    explicit === 'html' ||
+    explicit === 'css'
+  ) {
     return explicit;
   }
   const lower = (filePath ?? '').toLowerCase();
   if (lower.endsWith('.tsx') || lower.endsWith('.jsx')) return 'tsx';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+    return 'javascript';
+  }
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
   if (
     lower.endsWith('.scss') ||
@@ -79,6 +96,8 @@ export function resolveAstGrepLang(
   const key = inferAstGrepLanguageKey(explicit, filePath);
   if (sg) {
     switch (key) {
+      case 'javascript':
+        return sg.Lang.JavaScript;
       case 'tsx':
         return sg.Lang.Tsx;
       case 'html':
@@ -91,6 +110,8 @@ export function resolveAstGrepLang(
     }
   }
   switch (key) {
+    case 'javascript':
+      return 'JavaScript' as SgLang;
     case 'tsx':
       return 'Tsx' as SgLang;
     case 'html':
@@ -192,7 +213,7 @@ function splitMultiPatterns(rawPattern: string): { parts: string[]; hasEmptyBran
  * Inserting newlines around block-level `$$$` metavariables makes tree-sitter parse them as valid statements.
  */
 function normalizeBlockMetaVars(pattern: string, langKey: AstGrepLanguageKey): string {
-  if (langKey !== 'typescript' && langKey !== 'tsx') return pattern;
+  if (langKey !== 'typescript' && langKey !== 'javascript' && langKey !== 'tsx') return pattern;
   if (!pattern.includes('$$$') || !pattern.includes('{')) return pattern;
   return pattern
     .replace(/\{\s*(\$\$\$[A-Z0-9_]*)\s+/g, '{\n$1\n')
@@ -239,6 +260,8 @@ function sampleSourceForLang(langKey: AstGrepLanguageKey): string {
       return '.sample { color: red; }';
     case 'tsx':
       return 'export const Sample = () => <div>ok</div>;';
+    case 'javascript':
+      return 'const __sample = 1;';
     case 'typescript':
     default:
       return 'const __sample = 1;';
@@ -283,7 +306,10 @@ export function validateAstGrepPattern(
       };
     }
 
-    if ((langKey === 'typescript' || langKey === 'tsx') && !hasBalancedDelimiters(part)) {
+    if (
+      (langKey === 'typescript' || langKey === 'javascript' || langKey === 'tsx') &&
+      !hasBalancedDelimiters(part)
+    ) {
       return {
         valid: false,
         error: `ast-grep pattern has unbalanced quotes or delimiters: \`${part}\`.`,
@@ -410,10 +436,14 @@ function getCallMethodName(callNode: SgNode): string | null {
   return m ? m[1] : null;
 }
 
+const EFFECT_SIDE_EFFECT_GUARD_RE =
+  /\b(?:onCleanup|setTimeout|setInterval|clearTimeout|clearInterval|requestAnimationFrame|cancelAnimationFrame|addEventListener|removeEventListener)\s*\(|\bnew\s+(?:ResizeObserver|IntersectionObserver|MutationObserver|AbortController|WebSocket|EventSource)\b|\.(?:scrollIntoView|scrollTo|focus|blur|play|pause|showModal|animate)\s*\(/;
+
 /**
  * Checks whether a matched `.set(...)` / `.update(...)` (including optional chaining `?.set` / `?.update`)
  * node inside an `effect(...)` is a TRUE synchronous signal write (not inside `untracked(...)` or a nested callback
  * like `setTimeout(() => ...)` / `onCleanup(() => ...)` / `ResizeObserver(() => ...)`),
+ * NOT inside a genuine side-effect orchestrator effect (timers, cleanup hooks, observers, DOM animations),
  * and has a single valid argument (excluding 2-arg `Map.set(k, v)`, `HttpHeaders.set(k, v)`,
  * non-function `.update('none')` like Chart.js, and known non-signal receivers).
  */
@@ -442,6 +472,8 @@ function isValidSyncEffectSignalWrite(
   // - Reject if inside `untracked(...)`
   // - Reject if more than 1 function boundary sits between writeNode and `effect(...)`
   //   (the 1 boundary is effect's own callback `effect(() => { ... })`; any inner arrow/fn is an async/cleanup callback).
+  // - Reject if the enclosing `effect(...)` manages genuine async/DOM/observer/cleanup side-effects
+  //   (e.g. `onCleanup`, `setInterval`, `setTimeout`, `requestAnimationFrame`, `ResizeObserver`) — those cannot be replaced by `computed()`.
   let fnBoundaries = 0;
   let cur: SgNode | null = writeNode.parent();
   while (cur) {
@@ -460,7 +492,11 @@ function isValidSyncEffectSignalWrite(
         return false;
       }
       if (fnName === 'effect' || fnName.endsWith('.effect')) {
-        return fnBoundaries <= 1;
+        if (fnBoundaries > 1) return false;
+        if (EFFECT_SIDE_EFFECT_GUARD_RE.test(cur.text())) {
+          return false;
+        }
+        return true;
       }
     }
     cur = cur.parent();
@@ -487,7 +523,8 @@ function matchAstGrepDetailed(
   if (hasEmptyBranch) return [];
 
   const isEffectRule =
-    (langKey === 'typescript' || langKey === 'tsx') && isEffectSignalWriteRulePattern(parts);
+    (langKey === 'typescript' || langKey === 'javascript' || langKey === 'tsx') &&
+    isEffectSignalWriteRulePattern(parts);
 
   const candidatePatterns: string[] = [];
   const seenCandidates = new Set<string>();
@@ -710,6 +747,7 @@ export async function runAstGrepRules(
   rules: ReviewRule[],
   runId: string,
   unitByFile: Map<string, string>,
+  dna?: RepoDNA,
 ): Promise<Finding[]> {
   const astGrepRules = rules.filter(
     (r) => r.enabled && r.engine === 'ast-grep' && Boolean(r.pattern?.trim()),
@@ -720,6 +758,7 @@ export async function runAstGrepRules(
 
   const findings: Finding[] = [];
   const filesByPath = new Map<string, ParsedFileDiff>();
+  const angularMajorVersion = dna?.goldenPatterns.angularMajorVersion;
 
   for (const file of files) {
     const normPath = file.path.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -728,6 +767,8 @@ export async function runAstGrepRules(
 
     if (file.isNoise || file.isBinary || file.status === 'deleted') continue;
     if (typeof file.newContent !== 'string' || file.newContent.length === 0) continue;
+    // Skip non-JS/TS/HTML/CSS files so Java/Python/Go/Dart/etc. are never mis-parsed as TypeScript
+    if (!isSupportedAstGrepFile(normPath)) continue;
 
     const unitId = unitByFile.get(file.path) ?? unitByFile.get(normPath) ?? 'ungrouped';
     const addedLines = getAddedLineSet(file);
@@ -820,6 +861,22 @@ export async function runAstGrepRules(
               ? `Gợi ý sửa theo chuẩn:\n\`\`\`\n${rule.goodExample}\n\`\`\``
               : undefined;
 
+        // Calibrate `ng-effect-signal-write` messaging on Angular 19+ where `NG0600` was removed
+        let message = rule.description;
+        let effectiveSeverity = rule.severity;
+        if (
+          rule.id === 'ng-effect-signal-write' &&
+          angularMajorVersion !== undefined &&
+          angularMajorVersion >= 19
+        ) {
+          if (/NG0600|allowSignalWrites/i.test(message)) {
+            message = `Ghi trực tiếp Signal (.set()/.update()) trong effect() trên Angular ${angularMajorVersion} không còn ném NG0600, nhưng nếu chỉ để đồng bộ trạng thái dẫn xuất nên thay bằng computed() hoặc linkedSignal() để mã nguồn khai báo rõ ràng và tránh chạy effect dư thừa.`;
+          }
+          if (effectiveSeverity === 'high') {
+            effectiveSeverity = 'medium';
+          }
+        }
+
         findings.push({
           id: `ast-grep-${rule.id}-${runId}-${normPath}-${anchorLine}-${emittedForRule}`,
           runId,
@@ -829,12 +886,12 @@ export async function runAstGrepRules(
           ...(anchorEndLine > anchorLine ? { endLine: anchorEndLine } : {}),
           side: 'RIGHT',
           category: rule.category,
-          severity: rule.severity,
+          severity: effectiveSeverity,
           source: 'ast-100',
           ruleId: rule.id,
           ruleName: rule.name,
           title: rule.name,
-          message: rule.description,
+          message,
           ...(suggestion ? { suggestion } : {}),
           codeSnippet,
           evidenceQuote: firstLineEvidence,

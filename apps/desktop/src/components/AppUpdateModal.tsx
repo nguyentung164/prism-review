@@ -154,9 +154,15 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                   v{cleanCurrent} → v{cleanTarget}
                 </span>
                 {update.canAutoInstall ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/14 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      isReadyToRestart || isInstalling
+                        ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-sky-500/14 text-sky-700 dark:text-sky-300'
+                    }`}
+                  >
                     <ShieldCheck className="h-3 w-3" />
-                    {isReadyToRestart || isInstalling ? 'Đã xác thực chữ ký' : 'Chữ ký hợp lệ'}
+                    {isReadyToRestart || isInstalling ? 'Đã xác thực chữ ký' : 'Sẽ xác thực chữ ký khi tải'}
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/14 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">

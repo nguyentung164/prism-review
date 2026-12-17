@@ -245,6 +245,10 @@ export interface GoldenPatternProfile {
   controlFlowStyle: 'modern-at' | 'structural-star' | 'mixed';
   changeDetectionDefault: 'OnPush' | 'Default' | 'mixed';
   componentStyle: 'standalone' | 'ngmodule' | 'mixed';
+  /** Detected major version of @angular/core in root or sub-project package.json, if Angular */
+  angularMajorVersion?: number;
+  /** Fraction (0..1) of *ngFor directives in baseline templates that include trackBy (when >=10 exist) */
+  ngForTrackByUsageRate?: number;
   baseApiServiceName?: string;
   sharedConstantsDirs: string[];
   sharedUtilsDirs: string[];
@@ -400,7 +404,7 @@ export interface ReviewRule {
   /** Optional regex or ast-grep structural pattern for custom deterministic rules */
   pattern?: string;
   /** Target language for engine === 'ast-grep' */
-  astGrepLanguage?: 'typescript' | 'tsx' | 'html' | 'css';
+  astGrepLanguage?: 'typescript' | 'tsx' | 'javascript' | 'html' | 'css';
   /** Optional ast-grep rewrite template for automatic 1-click GitHub suggestions */
   fixPattern?: string;
   /** Deterministic path rules when engine === 'structure' */
@@ -480,6 +484,7 @@ export interface GitHubReviewComment {
   threadId?: string;
   filePath: string;
   line: number;
+  side?: 'LEFT' | 'RIGHT';
   author: string;
   body: string;
   createdAt: string;

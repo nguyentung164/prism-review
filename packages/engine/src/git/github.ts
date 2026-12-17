@@ -216,12 +216,12 @@ async function detectCliTool(
 }
 
 export async function detectEnvironment(): Promise<EnvironmentStatus> {
-  const [ghBase, claude, codex, ollama] = await Promise.all([
+  const [ghBase, claude, codex] = await Promise.all([
     detectCliTool('gh'),
     detectCliTool('claude'),
     detectCliTool('codex'),
-    detectCliTool('ollama'),
   ]);
+  const ollama: CliToolStatus = { installed: false };
 
   const gh: CliToolStatus = { ...ghBase };
   if (gh.installed) {

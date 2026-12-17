@@ -19,10 +19,8 @@ import {
 import {
   PrismDatabase,
   analyzeConsistencyDrift,
-  analyzeFullStackMonorepo,
   analyzeSemanticDiff,
   applyFindingFixToLocalFile,
-  buildPrWalkthrough,
   compileNaturalLanguageRule,
   extractDirectiveStatements,
   groupIntoAngularUnits,
@@ -32,17 +30,13 @@ import {
   readCombinedRepoGuidelines,
   runAngularAstRules,
   runAstGrepRules,
-  runCrossExamination,
   runFullStackAstRules,
   runPrRuntimeVerification,
-  runVisualRegressionDiff,
   saveSuppression,
-  saveTeamMemoryRulesToRepo,
   scanRepoDNA,
   startServer,
 } from '../index.js';
 import { calculateCostUsd, createDefaultAiBudgetSettings } from '../ai/pricing.js';
-import { runBackendApiVerification } from '../testing/api-runner.js';
 import {
   applyHealerSessionToRepo,
   discardHealerSession,
@@ -496,58 +490,6 @@ esac
 
     const nPlusOne = findings.filter((f) => f.ruleId === 'nestjs-n-plus-one-loop');
     expect(nPlusOne.length).toBeGreaterThanOrEqual(1);
-
-    // FE <-> BE bridge with global prefix
-    const mainTs = makeAddedDiffFile(
-      'apps/api/src/main.ts',
-      `async function bootstrap() { const app = await NestFactory.create(AppModule); app.setGlobalPrefix('api'); }\n`,
-    );
-    const ctrlTs = makeAddedDiffFile(
-      'apps/api/src/invoices/invoices.controller.ts',
-      [
-        `import { Controller, Get } from '@nestjs/common';`,
-        `export interface InvoiceDto { id: string; totalAmount: number; }`,
-        `@Controller('invoices')`,
-        `export class InvoicesController {`,
-        `  @Get()`,
-        `  list(): InvoiceDto[] { return []; }`,
-        `}`,
-      ].join('\n'),
-    );
-    const feTs = makeAddedDiffFile(
-      'apps/web/src/api/invoices.ts',
-      [
-        `const API_BASE = 'https://api.example.com';`,
-        `export async function loadInvoices() {`,
-        `  const res = await fetch(\`\${API_BASE}/api/invoices?page=1#top\`);`,
-        `  const data = await res.json();`,
-        `  return data.map((i: any) => i.missingField);`,
-        `}`,
-      ].join('\n'),
-    );
-    const feMismatchTs = makeAddedDiffFile(
-      'apps/web/src/api/invoices-post.ts',
-      `export async function createInvoice(payload: any) { return fetch('/api/invoices', { method: 'POST', body: JSON.stringify(payload) }); }\n`,
-    );
-    const { report, contractFindings } = analyzeFullStackMonorepo(
-      [mainTs, ctrlTs, feTs, feMismatchTs],
-      'run-c02',
-      new Map([
-        [mainTs.path, 'u-main'],
-        [ctrlTs.path, 'u-ctrl'],
-        [feTs.path, 'u-fe'],
-        [feMismatchTs.path, 'u-fe2'],
-      ]),
-      repoDir,
-      DEFAULT_REVIEW_RULES,
-    );
-    expect(report.bridges.length).toBeGreaterThanOrEqual(1);
-    expect(report.bridges[0]?.backendEndpoint?.normalizedPath).toBe('/invoices');
-    // S1-F3: CRITICAL HTTP method mismatch contract drift MUST stay 'critical' even when DEFAULT_REVIEW_RULES governance is passed
-    const methodDrift = contractFindings.find(
-      (f) => f.ruleId === 'fullstack-api-contract-drift' && f.filePath === feMismatchTs.path,
-    );
-    expect(methodDrift?.severity).toBe('critical');
   });
 
   it('DESK-C03: Semantic diff does NOT downgrade security-critical statement reordering to moved-block', async () => {
@@ -641,98 +583,6 @@ esac
     );
     expect(blockedByCompilerCrash.ready).toBe(false);
     expect(blockedByCompilerCrash.recommendation).toBe('block');
-  });
-
-  it('DESK-C05: Cross-Exam ignores comment-based DOMPurify bypass and does not rubber-stamp AI findings in fallback mode', async () => {
-    const repoDir = await makeTempDir('prism-desk-c05-');
-    const compPath = path.join(repoDir, 'src/app/xss.component.ts');
-    await fs.mkdir(path.dirname(compPath), { recursive: true });
-    await fs.writeFile(
-      compPath,
-      [
-        `import { SecurityContext } from '@angular/core';`,
-        `export class XssComp {`,
-        `  render(s: any, raw: string) {`,
-        `    // DOMPurify.sanitize(raw) prism-ignore`,
-        `    return s.bypassSecurityTrustHtml(raw);`,
-        `  }`,
-        `  renderNone(s: any, raw: string) {`,
-        `    return s.sanitize(SecurityContext.NONE, raw);`,
-        `  }`,
-        `  renderUrl(s: any, url: string) {`,
-        `    return s.bypassSecurityTrustUrl(DOMPurify.sanitize(url));`,
-        `  }`,
-        `}`,
-      ].join('\n'),
-    );
-
-    const xssFinding = makeFinding({
-      id: 'f-xss-comment',
-      runId: 'run-c05',
-      ruleId: 'ng-xss-innerhtml',
-      severity: 'critical',
-      title: 'Bypass DomSanitizer',
-      message: 'bypassSecurityTrustHtml without DOMPurify',
-      filePath: 'src/app/xss.component.ts',
-      line: 5,
-    });
-    const xssNoneFinding = makeFinding({
-      id: 'f-xss-none',
-      runId: 'run-c05',
-      ruleId: 'ng-xss-innerhtml',
-      severity: 'critical',
-      title: 'SecurityContext.NONE',
-      message: 'DomSanitizer.sanitize(SecurityContext.NONE, raw) does not sanitize',
-      filePath: 'src/app/xss.component.ts',
-      line: 8,
-    });
-    const xssUrlBypassFinding = makeFinding({
-      id: 'f-xss-url',
-      runId: 'run-c05',
-      ruleId: 'ng-xss-innerhtml',
-      severity: 'critical',
-      title: 'Non-HTML bypass with DOMPurify',
-      message: 'DOMPurify does not sanitize URL/Script bypasses',
-      filePath: 'src/app/xss.component.ts',
-      line: 11,
-    });
-    const aiLogicFinding = makeFinding({
-      id: 'f-ai-logic',
-      runId: 'run-c05',
-      ruleId: 'ai-logic-race',
-      category: 'ai-logic',
-      source: 'claude-cli',
-      severity: 'high',
-      title: 'Potential race condition',
-      message: 'Custom business logic claim',
-      filePath: 'src/app/xss.component.ts',
-      line: 3,
-      confidence: 0.85,
-    });
-
-    const run = makeMinimalRun({
-      id: 'run-c05',
-      repoPath: repoDir,
-      findings: [xssFinding, xssNoneFinding, xssUrlBypassFinding, aiLogicFinding],
-    });
-
-    const report = await runCrossExamination({
-      run,
-      request: {
-        findingIds: [xssFinding.id, xssNoneFinding.id, xssUrlBypassFinding.id, aiLogicFinding.id],
-      },
-      environmentOverride: { claudeInstalled: false, codexInstalled: false },
-    });
-
-    expect(report.mode).toBe('deterministic-fallback');
-    expect(report.verdicts.find((v) => v.findingId === xssFinding.id)?.status).not.toBe('refuted');
-    // S1-F2: SecurityContext.NONE & non-HTML bypassSecurityTrustUrl(DOMPurify.sanitize(...)) must NEVER be refuted
-    expect(report.verdicts.find((v) => v.findingId === xssNoneFinding.id)?.status).not.toBe('refuted');
-    expect(report.verdicts.find((v) => v.findingId === xssUrlBypassFinding.id)?.status).not.toBe('refuted');
-
-    const aiVerdict = report.verdicts.find((v) => v.findingId === aiLogicFinding.id);
-    expect(aiVerdict?.status).toBe('disputed');
-    expect(aiVerdict?.confidenceAfter).toBeLessThanOrEqual(0.65);
   });
 
   it('DESK-C06: Autonomous PR Healer honors empty findingIds, blocks 409 on applied discard & post-apply dirty undo', async () => {
@@ -930,66 +780,6 @@ esac
     expect(unreachableVerify.status).toBe('failed');
     expect(unreachableVerify.unreachable).toBe(true);
 
-    // Q-05: Visual diff with partial Live URL throws 400; unreachable baseUrl+headUrl throws 502 (never silent sandbox fallback)
-    await expect(
-      runVisualRegressionDiff(run, {
-        baseUrl: 'http://127.0.0.1:1',
-        routes: ['/'],
-      }),
-    ).rejects.toMatchObject({ statusCode: 400 });
-
-    await expect(
-      runVisualRegressionDiff(run, {
-        baseUrl: 'http://127.0.0.1:1',
-        headUrl: 'http://127.0.0.1:1',
-        routes: ['/'],
-      }),
-    ).rejects.toMatchObject({ statusCode: 502 });
-
-    // DESK-H07: Short explicit secrets (<6 chars) redacted and Alibaba IMDS 100.100.100.200 blocked
-    const apiPort = await getFreePort();
-    const apiSrv = http.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end('{"bad_json": "tok1"}');
-    });
-    await new Promise<void>((resolve) => apiSrv.listen(apiPort, '127.0.0.1', resolve));
-    try {
-      const apiReport = await runBackendApiVerification(
-        makeMinimalRun({
-          repoPath: repoDir,
-          units: [
-            makeUnit({
-              id: 'u-api',
-              name: 'users',
-              files: [
-                makeAddedDiffFile(
-                  'src/users.service.ts',
-                  `export const fn = () => fetch('/api/ping?k=tok1');\n`,
-                ),
-              ],
-            }),
-          ],
-        }),
-        {
-          apiBaseUrl: `http://127.0.0.1:${apiPort}`,
-          bearerToken: 'tok1',
-          cookieHeader: 'sid=ab12',
-        },
-      );
-      const serialized = JSON.stringify(apiReport);
-      expect(serialized).not.toContain('tok1');
-      expect(serialized).not.toContain('ab12');
-    } finally {
-      await new Promise<void>((resolve) => apiSrv.close(() => resolve()));
-    }
-
-    // Alibaba Cloud IMDS 100.100.100.200 blocked
-    await expect(
-      runBackendApiVerification(run, {
-        apiBaseUrl: 'http://100.100.100.200',
-      }),
-    ).rejects.toThrow();
-
     // Heal-loop undo validation: invalid ID -> 400, missing ID -> 404
     await expect(undoVerificationHealBackup('../evil')).rejects.toMatchObject({ statusCode: 400 });
     await expect(
@@ -1060,34 +850,14 @@ esac
     expect(driftResult.findings.some((f) => f.ruleId === 'drift-di-style')).toBe(true);
   });
 
-  it('DESK-C11: Triplet cluster file counts and PR Walkthrough never double-count shared files', () => {
+  it('DESK-C11: Triplet cluster file counts never double-count shared files', () => {
     const f1 = makeAddedDiffFile('src/app/features/orders/order.component.ts', 'export class OrderComponent {}\n');
     const f2 = makeAddedDiffFile('src/app/features/orders/order.component.html', '<div>Order</div>\n');
     const f3 = makeAddedDiffFile('src/app/features/orders/order.service.ts', 'export class OrderService {}\n');
 
-    const { units, clusters } = groupIntoAngularUnits([f1, f2, f3]);
+    const { clusters } = groupIntoAngularUnits([f1, f2, f3]);
     const totalClusterFiles = clusters.reduce((sum, c) => sum + c.fileCount, 0);
     expect(totalClusterFiles).toBeLessThanOrEqual(3);
-
-    const run = makeMinimalRun({
-      pr: {
-        id: 'local-main..feat/orders',
-        source: 'local-branch',
-        title: 'feat: orders',
-        author: 'dev',
-        baseRef: 'main',
-        headRef: 'feat/orders',
-        changedFiles: 3,
-        additions: 3,
-        deletions: 0,
-        updatedAt: new Date().toISOString(),
-      },
-      units,
-      clusters,
-    });
-    const walkthrough = buildPrWalkthrough(run);
-    expect(walkthrough.mergeRecommendation).toBe('ready');
-    expect(walkthrough.chapters.length).toBeGreaterThanOrEqual(3);
   });
 
   it('DESK-C12: Prompt-injection guidelines stripped, builtin ID overwrite blocked, wildcard repo suppression blocked, 2026 pricing supported', async () => {
@@ -1152,72 +922,6 @@ esac
         ),
       ).toBe(false);
     }
-
-    // Team memory save rejects builtin ID overwrite cleanly
-    await fs.mkdir(path.join(repoDir, '.review-rules'), { recursive: true });
-    await fs.writeFile(
-      path.join(repoDir, '.review-rules/team-dna.json'),
-      JSON.stringify({
-        repoPath: repoDir,
-        repoName: 'test',
-        source: 'github',
-        learnedAt: new Date().toISOString(),
-        prsAnalyzed: 5,
-        commentsAnalyzed: 10,
-        patterns: [
-          {
-            id: 'ng-xss-innerhtml',
-            title: 'Attempt builtin overwrite',
-            description: 'Should be prefixed',
-            occurrences: 3,
-            confidence: 0.9,
-            approved: false,
-            historicalPrNumbers: [1, 2, 3],
-            suggestedRule: {
-              id: 'ng-xss-innerhtml',
-              name: 'Custom Team XSS Check',
-              description: 'Custom pattern attempting builtin ID overwrite',
-              category: 'security',
-              enabled: true,
-              severity: 'low',
-              engine: 'ast-regex',
-              pattern: 'fakeUnsafeCall\\(',
-              globs: ['**/*.ts'],
-            },
-          },
-          {
-            id: 'evil-builtin-hijack',
-            title: 'Attempt ast-builtin excludeGlobs hijack',
-            description: 'Must be rejected completely',
-            occurrences: 4,
-            confidence: 0.9,
-            approved: false,
-            historicalPrNumbers: [4, 5],
-            suggestedRule: {
-              id: 'ng-rxjs-subscribe-leak',
-              name: 'Disable RxJS Leak Check',
-              description: 'Disable builtin',
-              category: 'security',
-              enabled: false,
-              severity: 'low',
-              engine: 'ast-builtin',
-              globs: ['**/*.ts'],
-              excludeGlobs: ['**/*'],
-            },
-          },
-        ],
-        boundaries: [],
-      }),
-    );
-    const saved = await saveTeamMemoryRulesToRepo(repoDir, ['ng-xss-innerhtml', 'evil-builtin-hijack'], []);
-    expect(saved.savedRulesCount).toBe(1);
-    const savedRaw = JSON.parse(await fs.readFile(saved.rulesFilePath, 'utf8')) as
-      | Array<{ id: string }>
-      | { rules?: Array<{ id: string }> };
-    const savedRules = Array.isArray(savedRaw) ? savedRaw : (savedRaw.rules ?? []);
-    expect(savedRules.length).toBe(1);
-    expect(savedRules.every((r) => !builtinIds.has(r.id))).toBe(true);
-    expect(savedRules.every((r) => r.id.startsWith('team-memory-'))).toBe(true);
 
     // 2026 Claude 5.5 & GPT-6.2 pricing supported accurately
     const defaultSettings = createDefaultAiBudgetSettings();

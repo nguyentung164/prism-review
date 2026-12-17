@@ -3,6 +3,26 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.11] - 2026-12-17
+
+Major Core Diff Workspace Upgrade, P0 Security & Reliability Hardening, Pending-Only Review Filter & Smart Next, Analyzer Precision Upgrades, and ~80,000 LOC Streamlining Release.
+
+### Core Diff Review Workspace & Triage UX
+- **Stateful 13+ Language Syntax Highlighter (`syntax.ts`)**: Replaced stateless regex highlighting with a zero-dependency stateful multi-language lexer (TS/TSX/JS/JSX, HTML/Vue/Svelte/XML, CSS/SCSS, JSON, Python, Go, Rust, Java/Kotlin/C#/Swift/Dart, SQL, YAML/TOML, Bash, Dockerfile, Markdown) with isolated old/new diff hunk lexer states (`tokenizeDiffHunkLines`).
+- **Word-Level Intra-Line Diff & Similarity-Aligned Split View (`wordDiff.ts`, `DiffWorkspace.tsx`)**: Highlights exact changed tokens underneath syntax colors in both Unified & Split views, aligns modified line pairs by similarity, synchronizes horizontal scrolling across Split cells, adds GitHub-style hunk gap context expansion, renders syntax-highlighted code suggestions, defaults to full readable diffs (`focusMode = false`), fixes `LEFT`/`RIGHT` GitHub comment and finding anchoring, and adds ±25-line context expansion in `CodePeekModal`.
+- **Pending-Only Filter & Smart Next Navigation (`findingNavigation.ts`, `UnitSidebar.tsx`, `DiffWorkspace.tsx`, `App.tsx`)**: Added persistent `Chưa xử lý` (`onlyPendingFindings`, shortcut `U`) filtering, Smart Next that skips already-resolved findings and jumps directly to the next actionable issue across files/units, and a resolved-file stability guard banner.
+- **Merge Readiness & Launchpad Polish (`merge-readiness.ts`, `CommandPalette.tsx`, `WelcomeSetup.tsx`)**: Added explicit `high-pending` warning check cards aligned with yellow `"Cần Review Kỹ"` status, fixed `CommandPalette` empty-query truncation and closed-state memo work, and fixed Launchpad `"Nạp ngay"` handling for remote repository URLs.
+
+### Analyzer Precision, Multi-Language AST & Rule Studio
+- **Sharper Static Analysis (`angular-ast-rules.ts`, `ast-grep-runner.ts`, `repo-dna.ts`, `duplicate-detector.ts`, `consistency-drift.ts`, `hygiene-analyzer.ts`, `rule-compiler.ts`, `dry-run.ts`, `RuleStudioModal.tsx`)**: Expanded multi-language AST precision, project-level rule disable/restore actions (`project-rule-actions.ts`), cleaner fix prompt formatting (`fix-prompt.ts`), and regression tests (`ast-precision-and-multilang.test.ts`, `project-rule-disable.test.ts`).
+
+### P0 Security & Reliability Hardening
+- **Engine Server, Auth & SQLite (`server.ts`, `db.ts`, `repo-guidelines.ts`, `cli.ts`)**: Tightened CORS `isAllowedOrigin()` to known Prism/Tauri ports or `PRISM_ALLOWED_ORIGINS`, added query-token auth on `/api/workspaces/:id/stream`, guarded `/api/rules/discover` with `validateGitRepoPath`, restricted extra guidelines to `.md/.mdx/.mdc/.txt`, enabled SQLite `busy_timeout=5000` & `foreign_keys=ON`, added `safePatchRunArtifact()` to eliminate stale run resurrection races, bounded verification caches, and added `0600` session token discovery for `prism open` / fail-closed `prism ci`.
+- **Pipeline, AI Batch Reviewer, Pricing, Healer & Tauri Host (`pipeline.ts`, `batch-reviewer.ts`, `pricing.ts`, `pr-healer.ts`, `verify-heal-loop.ts`, `workspace-runner.ts`, `local-patch.ts`, `lib.rs`)**: Passed `effectiveHeadRef` across blast-radius/compiler/hygiene analyzers with stage isolation, enforced UTF-8 byte diff budgeting without truncated cache poisoning, applied USD caps strictly to `billingMode === 'api'` (never blocking flat-rate `subscription` users), blocked PR Healer edits to sensitive files (`package.json`, lockfiles, `.github`, `.env*`, `.git`), guarded against truncated AI full-file overwrites, fixed workspace runner stdout line buffering, and extended Tauri sidecar graceful shutdown wait to 4s.
+
+### Architecture Streamlining (~80,000 LOC Removed)
+- **Focused Desktop & Engine Footprint**: Removed redundant demo/meta-guide overlays (`UiGuideOverlay`, `InteractiveTourOverlay`, `uiGuideCatalog`), Cross-Exam theater, Team Memory, 60s PR Walkthrough & AI Slop Radar, Full-Stack Bridge heuristics, Verification QA bloat (`visual-diff`, `api-runner`, `prd-intent-planner`, `regression-memory`, `benchmark-runner`, `mcp-installer`), Archify HTML SPA bloat, and the Mobile Companion app/bridge — focusing Verification Studio on 3 core tabs (**TestSprite E2E**, **Autify Self-Healing**, **MCP Server · 8 tools**) and shrinking `ShortcutsHelpModal` to a fast 3.6 kB reference modal.
+
 ## [0.1.10] - 2026-12-16
 
 Major Desktop Diff & SQLite History Performance Optimization, Engine/UI Stress Benchmarks, and Real-World Golden Evaluation Suite.

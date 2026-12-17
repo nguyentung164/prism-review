@@ -617,6 +617,7 @@ function tryAstGrepRewrite(
 function extractEmbeddedMarkdownFence(raw: string): string | null {
   const normalized = raw.replace(/\r\n/g, '\n');
   const trimmedLines = normalized.split('\n');
+  const blocks: Array<{ code: string; headingBefore: string }> = [];
   for (let i = 0; i < trimmedLines.length; i++) {
     const m = trimmedLines[i].match(/^[ \t]*(`{3,})[^`]*$/);
     if (!m) continue;
@@ -624,10 +625,33 @@ function extractEmbeddedMarkdownFence(raw: string): string | null {
     const closeRe = new RegExp(`^[ \\t]*${fence}[ \\t]*$`);
     for (let j = i + 1; j < trimmedLines.length; j++) {
       if (closeRe.test(trimmedLines[j])) {
-        return trimmedLines.slice(i + 1, j).join('\n');
+        const headingBefore = trimmedLines
+          .slice(Math.max(0, i - 2), i)
+          .join(' ')
+          .trim()
+          .toLowerCase();
+        blocks.push({
+          code: trimmedLines.slice(i + 1, j).join('\n'),
+          headingBefore
+        });
+        i = j;
+        break;
       }
     }
   }
+  if (blocks.length === 0) return null;
+  if (blocks.length === 1) {
+    if (/\b(?:before|bad|wrong|avoid|sai|trước|không nên)\b/i.test(blocks[0].headingBefore)) {
+      return null;
+    }
+    return blocks[0].code;
+  }
+  const explicitAfter = blocks.find((b) =>
+    /\b(?:after|good|fixed|fix|suggestion|recommended|đúng|sau|nên dùng|sửa thành)\b/i.test(
+      b.headingBefore
+    )
+  );
+  if (explicitAfter) return explicitAfter.code;
   return null;
 }
 

@@ -154,7 +154,38 @@ function normalizePosixRelativePath(raw: string): string {
 }
 
 function hasForbiddenGitSegment(relPosixPath: string): boolean {
-  return relPosixPath.split('/').some((seg) => seg === '.git');
+  return relPosixPath.split('/').some((seg) => seg.toLowerCase() === '.git');
+}
+
+const FORBIDDEN_HEALER_DIRS = new Set(['.git', '.github', '.vscode', '.husky', 'node_modules']);
+const FORBIDDEN_HEALER_BASENAMES = new Set([
+  'package.json',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+  'npm-shrinkwrap.json',
+  '.npmrc',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.gitconfig',
+  '.gitattributes',
+  '.gitignore',
+  '.env',
+]);
+
+function isSafePrHealerTargetPath(relPosixPath: string): boolean {
+  const norm = normalizePosixRelativePath(relPosixPath);
+  if (!norm || hasForbiddenGitSegment(norm)) return false;
+  const segments = norm.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+  for (const seg of segments.slice(0, -1)) {
+    if (FORBIDDEN_HEALER_DIRS.has(seg.toLowerCase())) return false;
+  }
+  const base = segments[segments.length - 1].toLowerCase();
+  if (FORBIDDEN_HEALER_BASENAMES.has(base) || base.startsWith('.env.')) return false;
+  return true;
 }
 
 async function resolveSafePathInRepo(
@@ -1431,6 +1462,9 @@ async function attemptAiCliRepairInWorktree(params: {
     }
     try {
       const resolved = await resolveSafePathInRepo(worktreeReal, edit.filePath, { mustExist: true });
+      if (!isSafePrHealerTargetPath(resolved.relativePosixPath)) {
+        continue;
+      }
       const content = await fs.readFile(resolved.absolutePath, 'utf8');
       const firstIdx = content.indexOf(edit.search);
       if (firstIdx === -1) continue;
@@ -1566,6 +1600,8 @@ async function syncWorkingTreeFilesToWorktree(
           'user.name=PrismHealer',
           '-c',
           'user.email=healer@prism.local',
+          '-c',
+          'commit.gpgsign=false',
           'commit',
           '--no-verify',
           '-m',

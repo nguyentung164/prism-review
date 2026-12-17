@@ -30,7 +30,13 @@ const SKIP_DIRS = new Set([
   'out',
   'generated',
   'tmp',
+  'temp',
   '.cache',
+  'docs',
+  'work-items',
+  'evidence',
+  'archive',
+  'archived',
 ]);
 
 // Unused export detector limits & exemptions
@@ -384,6 +390,122 @@ function countIdentifierOccurrencesInSource(
   return count;
 }
 
+const TYPE_MODEL_FILE_RE =
+  /(?:^|\/)(?:models?|types?|interfaces?|dtos?|contracts?|schemas?)\/|(?:^|\/|\.)(?:models?|types?|interfaces?|dtos?|contracts?|schemas?)\.[cm]?[jt]sx?$/i;
+
+/**
+ * Collects type names referenced anywhere in the public API surface of exported declarations
+ * within the same file (function/method parameters & return types, non-private class fields,
+ * heritage clauses, exported interfaces/type aliases, and generic type arguments on public fields).
+ * Exporting a helper type referenced by a public signature is standard TypeScript (and required
+ * under declaration emit / TS4023) — never flag it as an unused export.
+ */
+function collectExportedSignatureTypeRefs(sf: ts.SourceFile): Set<string> {
+  const refs = new Set<string>();
+  const reExportedLocals = new Set<string>();
+  for (const stmt of sf.statements) {
+    if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.moduleSpecifier &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause)
+    ) {
+      for (const el of stmt.exportClause.elements) {
+        reExportedLocals.add((el.propertyName ?? el.name).text);
+      }
+    }
+  }
+
+  const collectTypeRefs = (node: ts.Node | undefined, selfName?: string): void => {
+    if (!node) return;
+    if (ts.isTypeReferenceNode(node)) {
+      const tn = node.typeName;
+      const rootName = ts.isIdentifier(tn)
+        ? tn.text
+        : ts.isQualifiedName(tn) && ts.isIdentifier(tn.left)
+          ? tn.left.text
+          : null;
+      if (rootName && rootName !== selfName) {
+        refs.add(rootName);
+      }
+    } else if (ts.isExpressionWithTypeArguments(node)) {
+      if (ts.isIdentifier(node.expression) && node.expression.text !== selfName) {
+        refs.add(node.expression.text);
+      }
+    }
+    ts.forEachChild(node, (child) => collectTypeRefs(child, selfName));
+  };
+
+  const collectGenericCallTypeArgs = (expr: ts.Expression | undefined): void => {
+    if (!expr) return;
+    if (ts.isCallExpression(expr) || ts.isNewExpression(expr)) {
+      if (expr.typeArguments) {
+        for (const ta of expr.typeArguments) collectTypeRefs(ta);
+      }
+    }
+  };
+
+  const isStmtExported = (stmt: ts.Statement, name?: string): boolean =>
+    hasModifier(stmt, ts.SyntaxKind.ExportKeyword) || Boolean(name && reExportedLocals.has(name));
+
+  for (const stmt of sf.statements) {
+    if (ts.isInterfaceDeclaration(stmt) && isStmtExported(stmt, stmt.name.text)) {
+      collectTypeRefs(stmt, stmt.name.text);
+    } else if (ts.isTypeAliasDeclaration(stmt) && isStmtExported(stmt, stmt.name.text)) {
+      collectTypeRefs(stmt.type, stmt.name.text);
+      if (stmt.typeParameters) {
+        for (const tp of stmt.typeParameters) collectTypeRefs(tp, stmt.name.text);
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && isStmtExported(stmt, stmt.name?.text)) {
+      for (const p of stmt.parameters) collectTypeRefs(p.type);
+      collectTypeRefs(stmt.type);
+      if (stmt.typeParameters) {
+        for (const tp of stmt.typeParameters) collectTypeRefs(tp);
+      }
+    } else if (ts.isClassDeclaration(stmt) && isStmtExported(stmt, stmt.name?.text)) {
+      if (stmt.heritageClauses) {
+        for (const hc of stmt.heritageClauses) collectTypeRefs(hc);
+      }
+      if (stmt.typeParameters) {
+        for (const tp of stmt.typeParameters) collectTypeRefs(tp);
+      }
+      for (const member of stmt.members) {
+        if (hasModifier(member, ts.SyntaxKind.PrivateKeyword)) continue;
+        if ('name' in member && member.name && ts.isPrivateIdentifier(member.name)) continue;
+        if (ts.isPropertyDeclaration(member)) {
+          collectTypeRefs(member.type);
+          collectGenericCallTypeArgs(member.initializer);
+        } else if (
+          ts.isMethodDeclaration(member) ||
+          ts.isGetAccessorDeclaration(member) ||
+          ts.isSetAccessorDeclaration(member) ||
+          ts.isConstructorDeclaration(member)
+        ) {
+          for (const p of member.parameters) collectTypeRefs(p.type);
+          if ('type' in member) collectTypeRefs(member.type);
+        }
+      }
+    } else if (ts.isVariableStatement(stmt)) {
+      const exportedStmt = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
+      for (const decl of stmt.declarationList.declarations) {
+        const name = ts.isIdentifier(decl.name) ? decl.name.text : undefined;
+        if (!exportedStmt && !(name && reExportedLocals.has(name))) continue;
+        collectTypeRefs(decl.type);
+        collectGenericCallTypeArgs(decl.initializer);
+        if (
+          decl.initializer &&
+          (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
+        ) {
+          for (const p of decl.initializer.parameters) collectTypeRefs(p.type);
+          collectTypeRefs(decl.initializer.type);
+        }
+      }
+    }
+  }
+
+  return refs;
+}
+
 function collectExportCandidates(
   file: ParsedFileDiff,
   normPath: string,
@@ -394,6 +516,8 @@ function collectExportCandidates(
   const lines = file.newContent.split('\n');
   const candidates: ExportCandidate[] = [];
   const seenNames = new Set<string>();
+  const exportedSigTypeRefs = collectExportedSignatureTypeRefs(sf);
+  const isModelTypeFile = TYPE_MODEL_FILE_RE.test(normPath);
 
   // Index top-level local declarations so `export { localFn }` resolves accurate kind & exemptions
   const localDeclKind = new Map<
@@ -448,6 +572,15 @@ function collectExportCandidates(
     const usedInternally =
       countIdentifierOccurrencesInSource(file.newContent!, name, minOccurrencesForInternal) >=
       minOccurrencesForInternal;
+    // Public TypeScript model/signature types that ARE actively used by exported declarations in the same
+    // file (or live in a dedicated `*.model.ts`/`*.types.ts`/`*.dto.ts` file and are used there) are part
+    // of the module's public type contract — only flag truly dead (internally unused) types!
+    if (
+      (kind === 'interface' || kind === 'type') &&
+      (isModelTypeFile || (usedInternally && exportedSigTypeRefs.has(name)))
+    ) {
+      return;
+    }
     candidates.push({
       name,
       kind,

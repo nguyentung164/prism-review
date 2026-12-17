@@ -1,10 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  getUiGuideEntry,
-  UI_GUIDE_IMPACT_META
-} from '../../data/uiGuideCatalog';
-import {
   AnimatePresence,
   motion,
   useReducedMotion,
@@ -442,30 +438,16 @@ export const PrismTooltip: React.FC<PrismTooltipProps> = ({
 
   const computeAndOpen = useCallback(() => {
     if (Date.now() < suppressUntilRef.current) return;
-    if (
-      typeof document !== 'undefined' &&
-      document.documentElement.classList.contains('prism-xray-active')
-    ) {
-      return;
-    }
     const el = anchorRef.current;
     if (!el) return;
     // Never pop a hover tooltip over an active blocking dialog if this anchor is outside it
     const activeDialog = document.querySelector('[role="dialog"][aria-modal="true"]');
     if (activeDialog && !activeDialog.contains(el)) return;
-    const guideEntry =
-      guideId &&
-      typeof document !== 'undefined' &&
-      document.documentElement.classList.contains('prism-detailed-hints')
-        ? getUiGuideEntry(guideId)
-        : undefined;
     const rect = el.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const estHalfW = guideEntry
-      ? 168
-      : Math.min(165, Math.max(70, (description ? 260 : label.length * 7.2) / 2));
-    const estH = guideEntry ? 155 : 72;
+    const estHalfW = Math.min(165, Math.max(70, (description ? 260 : label.length * 7.2) / 2));
+    const estH = 72;
     const centerX = rect.left + rect.width / 2;
     const clampedX = Math.max(estHalfW + 10, Math.min(vw - estHalfW - 10, centerX));
     let resolvedSide = side;
@@ -477,16 +459,10 @@ export const PrismTooltip: React.FC<PrismTooltipProps> = ({
     const y = resolvedSide === 'bottom' ? rect.bottom + 8 : rect.top - 8;
     setCoords({ x: clampedX, y, resolvedSide });
     setOpen(true);
-  }, [description, guideId, label.length, side]);
+  }, [description, label.length, side]);
 
   const scheduleOpen = useCallback(() => {
-    if (
-      disabled ||
-      !label ||
-      Date.now() < suppressUntilRef.current ||
-      (typeof document !== 'undefined' &&
-        document.documentElement.classList.contains('prism-xray-active'))
-    ) {
+    if (disabled || !label || Date.now() < suppressUntilRef.current) {
       return;
     }
     clearTimer();
@@ -529,14 +505,7 @@ export const PrismTooltip: React.FC<PrismTooltipProps> = ({
   useEffect(() => () => clearTimer(), [clearTimer]);
 
   const portalTarget = typeof document !== 'undefined' ? document.body : null;
-  const detailedGuideEntry =
-    open &&
-    guideId &&
-    typeof document !== 'undefined' &&
-    document.documentElement.classList.contains('prism-detailed-hints')
-      ? getUiGuideEntry(guideId)
-      : undefined;
-  const resolvedShortcut = shortcut ?? detailedGuideEntry?.shortcut;
+  const resolvedShortcut = shortcut;
 
   return (
     <span
@@ -598,9 +567,7 @@ export const PrismTooltip: React.FC<PrismTooltipProps> = ({
                       ? { duration: 0.08 }
                       : { duration: 0.14, ease: EASE_OUT_EXPO }
                   }
-                  className={`prism-modal rounded-xl px-2.5 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.28)] ${
-                    detailedGuideEntry ? 'max-w-[330px] px-3 py-2' : 'max-w-[300px]'
-                  }`}
+                  className="prism-modal max-w-[300px] rounded-xl px-2.5 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.28)]"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11.5px] font-semibold leading-snug text-[var(--text-primary)]">
@@ -612,35 +579,10 @@ export const PrismTooltip: React.FC<PrismTooltipProps> = ({
                       </kbd>
                     )}
                   </div>
-                  {(description || detailedGuideEntry?.meaning) && (
+                  {description && (
                     <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
-                      {description || detailedGuideEntry?.meaning}
+                      {description}
                     </p>
-                  )}
-                  {detailedGuideEntry && (
-                    <>
-                      <p className="mt-1.5 rounded-lg bg-[var(--bg-canvas)]/70 px-2 py-1 text-[10.5px] leading-snug text-[var(--text-secondary)]">
-                        <span className="font-semibold text-violet-700 dark:text-violet-300">
-                          {detailedGuideEntry.kind === 'badge' ? '→ Tác dụng: ' : '→ Khi bấm: '}
-                        </span>
-                        {detailedGuideEntry.onClickResult}
-                      </p>
-                      {detailedGuideEntry.impacts.length > 0 && (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                          {detailedGuideEntry.impacts.map((imp) => {
-                            const meta = UI_GUIDE_IMPACT_META[imp];
-                            return (
-                              <span
-                                key={imp}
-                                className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${meta.badgeClass}`}
-                              >
-                                {meta.label}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
                   )}
                 </motion.div>
               </motion.div>

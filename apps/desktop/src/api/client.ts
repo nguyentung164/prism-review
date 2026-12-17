@@ -834,12 +834,6 @@ export const apiClient = {
     return promise;
   },
 
-  exportArchifyHtml(runId: string): Promise<ArchifyExportHtmlResponse> {
-    return request<ArchifyExportHtmlResponse>(
-      `${API_ROUTES.ARCHIFY_EXPORT_HTML}/${encodeURIComponent(runId)}/archify/export-html`
-    );
-  },
-
   generateTestPlan(
     runId: string,
     opts?: { baseUrl?: string; force?: boolean }
@@ -918,19 +912,6 @@ export const apiClient = {
     );
   },
 
-  runVisualRegression(
-    runId: string,
-    req?: VisualRegressionRequest
-  ): Promise<VisualRegressionReport> {
-    return request<VisualRegressionReport>(
-      `${API_ROUTES.VISUAL_DIFF}/${encodeURIComponent(runId)}/visual-diff`,
-      {
-        method: 'POST',
-        body: JSON.stringify(req ?? {})
-      }
-    );
-  },
-
   getAiBudgetStatus(): Promise<AiBudgetStatusResponse> {
     return request<AiBudgetStatusResponse>(API_ROUTES.AI_BUDGET);
   },
@@ -997,27 +978,7 @@ export const apiClient = {
     });
   },
 
-  // Feature #1 — Multi-Model Cross-Examination Council (Claude <-> Codex)
-  runCrossExam(
-    runId: string,
-    req: CrossExamRequest
-  ): Promise<{ report: CrossExamReport; run: ReviewRun }> {
-    return request<{ report: CrossExamReport; run: ReviewRun }>(
-      `/api/runs/${encodeURIComponent(runId)}/cross-exam`,
-      {
-        method: 'POST',
-        body: JSON.stringify(req)
-      }
-    );
-  },
-
-  getCrossExam(runId: string): Promise<{ report: CrossExamReport | null }> {
-    return request<{ report: CrossExamReport | null }>(
-      `/api/runs/${encodeURIComponent(runId)}/cross-exam`
-    );
-  },
-
-  // Feature #2 — Autonomous PR Healer (Isolated Git Worktree)
+  // Autonomous PR Healer (Isolated Git Worktree)
   startPrHealer(runId: string, req: PrHealerRequest): Promise<PrHealerSession> {
     return request<PrHealerSession>(
       `/api/runs/${encodeURIComponent(runId)}/healer/start`,
@@ -1118,120 +1079,6 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify({})
       }
-    );
-  },
-
-  // Remote Companion Bridge (iOS / iPadOS / Android PWA & Native Thin Client)
-  getCompanionStatus(): Promise<CompanionStatusResponse> {
-    return request<CompanionStatusResponse>('/api/companion/status');
-  },
-
-  enableCompanion(opts?: {
-    port?: number;
-    permissionMode?: CompanionPermissionMode;
-  }): Promise<CompanionStatusResponse> {
-    return request<CompanionStatusResponse>('/api/companion/enable', {
-      method: 'POST',
-      body: JSON.stringify(opts ?? {})
-    });
-  },
-
-  disableCompanion(): Promise<CompanionStatusResponse> {
-    return request<CompanionStatusResponse>('/api/companion/disable', {
-      method: 'POST',
-      body: JSON.stringify({})
-    });
-  },
-
-  createCompanionPairingCode(opts?: {
-    permissionMode?: CompanionPermissionMode;
-    ttlSeconds?: number;
-  }): Promise<CompanionPairingOffer> {
-    return request<CompanionPairingOffer>('/api/companion/pairing-code', {
-      method: 'POST',
-      body: JSON.stringify(opts ?? {})
-    });
-  },
-
-  revokeCompanionDevice(
-    deviceId: string
-  ): Promise<{ revoked: boolean; status: CompanionStatusResponse }> {
-    return request<{ revoked: boolean; status: CompanionStatusResponse }>(
-      `/api/companion/devices/${encodeURIComponent(deviceId)}`,
-      { method: 'DELETE' }
-    );
-  },
-
-  revokeAllCompanionDevices(): Promise<{
-    revokedCount: number;
-    status: CompanionStatusResponse;
-  }> {
-    return request<{ revokedCount: number; status: CompanionStatusResponse }>(
-      '/api/companion/devices',
-      { method: 'DELETE' }
-    );
-  },
-
-  // Feature #5 — Team Review Memory
-  getTeamMemory(repoPath: string): Promise<{ profile: TeamMemoryProfile | null }> {
-    return request<{ profile: TeamMemoryProfile | null }>(
-      `/api/team-memory?repoPath=${encodeURIComponent(repoPath)}`
-    );
-  },
-
-  learnTeamMemory(req: TeamMemoryLearnRequest): Promise<TeamMemoryProfile> {
-    return request<TeamMemoryProfile>('/api/team-memory/learn', {
-      method: 'POST',
-      body: JSON.stringify(req)
-    });
-  },
-
-  saveTeamMemoryRules(
-    repoPath: string,
-    patternIds: string[],
-    boundaryIds?: string[]
-  ): Promise<{
-    savedRulesCount: number;
-    savedBoundariesCount: number;
-    rulesFilePath: string;
-    profile: TeamMemoryProfile | null;
-  }> {
-    return request<{
-      savedRulesCount: number;
-      savedBoundariesCount: number;
-      rulesFilePath: string;
-      profile: TeamMemoryProfile | null;
-    }>('/api/team-memory/save-rules', {
-      method: 'POST',
-      body: JSON.stringify({
-        repoPath,
-        patternIds,
-        ...(boundaryIds !== undefined ? { boundaryIds } : {})
-      })
-    });
-  },
-
-  // Feature #6 & #7 — Full-Stack Monorepo, 60s PR Walkthrough & AI Slop Radar
-  getFullStackReport(runId: string): Promise<FullStackMonorepoReport> {
-    return request<FullStackMonorepoReport>(
-      `/api/runs/${encodeURIComponent(runId)}/fullstack`
-    );
-  },
-
-  getPrWalkthrough(
-    runId: string,
-    forceRefresh = false
-  ): Promise<{ walkthrough: PrWalkthroughBundle; slopRadar: AiSlopRadarReport }> {
-    return request<{ walkthrough: PrWalkthroughBundle; slopRadar: AiSlopRadarReport }>(
-      `/api/runs/${encodeURIComponent(runId)}/walkthrough${encodeQuery({
-        refresh: forceRefresh ? '1' : undefined
-      })}`
-    );
-  },
-
-  getAiSlopRadar(runId: string): Promise<AiSlopRadarReport> {
-    return request<AiSlopRadarReport>(
-      `/api/runs/${encodeURIComponent(runId)}/slop-radar`
     );
   },
 
@@ -1340,11 +1187,7 @@ export const apiClient = {
     return subscribeWorkspaceStream(workspaceId, handlers);
   },
 
-  subscribeCompanionEvents(onEvent: (event: CompanionRealtimeEvent) => void): () => void {
-    return subscribeCompanionEvents(onEvent);
-  },
-
-  // Verification Engine v2 — Auth Profiles, Dev Servers, PRD Intent Plan, Backend API, Heal Loop, Export & 1-Click MCP
+  // Verification Engine — Dev Servers, Auth Profiles, Heal Loop & Playwright Spec Export
   detectDevServers(): Promise<{ servers: DetectedDevServer[] }> {
     return request<{ servers: DetectedDevServer[] }>('/api/verification/dev-servers');
   },
@@ -1368,29 +1211,6 @@ export const apiClient = {
     return request<{ deleted: boolean }>(
       `/api/verification/auth-profiles/${encodeURIComponent(profileId)}`,
       { method: 'DELETE' }
-    );
-  },
-
-  generateIntentTestPlan(
-    runId: string,
-    payload: GenerateIntentTestPlanRequest
-  ): Promise<PrTestPlan> {
-    return request<PrTestPlan>(`/api/runs/${encodeURIComponent(runId)}/prd-plan`, {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    });
-  },
-
-  runBackendApiVerification(
-    runId: string,
-    payload: { apiBaseUrl: string; authProfileId?: string; bearerToken?: string }
-  ): Promise<BackendApiVerificationReport> {
-    return request<BackendApiVerificationReport>(
-      `/api/runs/${encodeURIComponent(runId)}/api-verify`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload)
-      }
     );
   },
 
@@ -1440,37 +1260,6 @@ export const apiClient = {
         body: JSON.stringify(payload)
       }
     );
-  },
-
-  listRegressionMemory(repoPath: string): Promise<{ entries: RegressionMemoryEntry[] }> {
-    return request<{ entries: RegressionMemoryEntry[] }>(
-      `/api/verification/regression-memory?repoPath=${encodeURIComponent(repoPath)}`
-    );
-  },
-
-  deleteRegressionMemoryEntry(id: string): Promise<{ deleted: boolean; id: string }> {
-    return request<{ deleted: boolean; id: string }>(
-      `/api/verification/regression-memory/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
-    );
-  },
-
-  runVerificationBenchmark(repoPath: string): Promise<VerificationBenchmarkReport> {
-    return request<VerificationBenchmarkReport>('/api/verification/benchmark', {
-      method: 'POST',
-      body: JSON.stringify({ repoPath })
-    });
-  },
-
-  getMcpInstallStatuses(): Promise<{ targets: McpInstallTargetStatus[] }> {
-    return request<{ targets: McpInstallTargetStatus[] }>('/api/mcp/status');
-  },
-
-  installMcpClient(client: McpClientId): Promise<McpInstallResponse> {
-    return request<McpInstallResponse>('/api/mcp/install', {
-      method: 'POST',
-      body: JSON.stringify({ client })
-    });
   }
 };
 
@@ -1749,94 +1538,6 @@ export function subscribeWorkingTreeWatch(
 
   return () => {
     closed = true;
-    if (es) {
-      es.close();
-      es = null;
-    }
-  };
-}
-
-/**
- * Subscribe to real-time Remote Companion SSE stream `/api/companion/stream`
- * for instant device pairing notifications, live device list updates, and mobile triage sync.
- */
-export function subscribeCompanionEvents(
-  onEvent: (event: CompanionRealtimeEvent) => void
-): () => void {
-  let closed = false;
-  let es: EventSource | null = null;
-  let retryTimer: number | null = null;
-  let retryDelayMs = 1500;
-
-  const parseAndEmit = (ev: Event) => {
-    if (closed) return;
-    const raw = (ev as MessageEvent<string>).data;
-    if (typeof raw !== 'string' || !raw) return;
-    try {
-      const parsed = JSON.parse(raw) as CompanionRealtimeEvent;
-      if (parsed && typeof parsed === 'object' && 'type' in parsed) {
-        onEvent(parsed);
-      }
-    } catch {
-      // ignore malformed payloads
-    }
-  };
-
-  const scheduleReconnect = () => {
-    if (closed || retryTimer !== null) return;
-    retryTimer = window.setTimeout(() => {
-      retryTimer = null;
-      retryDelayMs = Math.min(retryDelayMs * 1.5, 10_000);
-      void openStream();
-    }, retryDelayMs);
-  };
-
-  const openStream = async () => {
-    if (closed) return;
-    try {
-      await assertTauriEngineTrusted();
-    } catch {
-      return;
-    }
-    const token = await getEngineAuthToken();
-    if (closed) return;
-    const base = `${ENGINE_URL}/api/companion/stream`;
-    const authedUrl = token ? `${base}?token=${encodeURIComponent(token)}` : base;
-    try {
-      es?.close();
-      es = new EventSource(authedUrl);
-      es.onopen = () => {
-        retryDelayMs = 1500;
-      };
-      for (const name of [
-        'snapshot',
-        'device_paired',
-        'device_revoked',
-        'device_activity',
-        'status_changed'
-      ]) {
-        es.addEventListener(name, parseAndEmit);
-      }
-      es.onmessage = parseAndEmit;
-      es.onerror = () => {
-        if (closed) return;
-        es?.close();
-        es = null;
-        scheduleReconnect();
-      };
-    } catch {
-      scheduleReconnect();
-    }
-  };
-
-  void openStream();
-
-  return () => {
-    closed = true;
-    if (retryTimer !== null) {
-      window.clearTimeout(retryTimer);
-      retryTimer = null;
-    }
     if (es) {
       es.close();
       es = null;

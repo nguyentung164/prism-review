@@ -74,7 +74,13 @@ import type {
   SuppressionScope
 } from '@prism/shared';
 import { apiClient, openExternalUrl } from '../api/client';
-import { detectLanguage, tokenizeLine, type SyntaxToken } from '../utils/syntax';
+import {
+  detectLanguage,
+  tokenizeDiffHunkLines,
+  tokenizeLines,
+  type SyntaxToken
+} from '../utils/syntax';
+import { alignDiffBlock, overlayHighlightRanges } from '../utils/wordDiff';
 import {
   buildImportSuggestion,
   CATEGORY_LABEL,
@@ -94,6 +100,8 @@ import {
   SUPPRESSION_SCOPE_META,
   type ReviewCategorySelection
 } from '../utils/format';
+import { matchesFindingDecisionFilter } from '../utils/findingNavigation';
+import { canDisableRuleForProject } from '@prism/shared';
 
 // ============================================================================
 // Constants & Helpers
@@ -347,6 +355,58 @@ function makeMovedBlockToggleKey(
   return `${filePath}:moved:${blockIdx}:${side}`;
 }
 
+/**
+ * Tokenizes a hunk with stateful multi-line highlighting AND overlays word-level diff ranges
+ * onto contiguous del/add blocks for Unified view.
+ */
+function buildUnifiedTokensWithWordDiff(
+  lines: DiffLine[],
+  baseTokenRows: SyntaxToken[][]
+): SyntaxToken[][] {
+  const result = baseTokenRows.slice();
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].type === 'context') {
+      i++;
+      continue;
+    }
+    const delStart = i;
+    const delTexts: string[] = [];
+    while (i < lines.length && lines[i].type === 'del') {
+      delTexts.push(lines[i].content);
+      i++;
+    }
+    const addStart = i;
+    const addTexts: string[] = [];
+    while (i < lines.length && lines[i].type === 'add') {
+      addTexts.push(lines[i].content);
+      i++;
+    }
+    if (delTexts.length > 0 && addTexts.length > 0) {
+      const aligned = alignDiffBlock(delTexts, addTexts);
+      for (const pair of aligned) {
+        if (pair.delIdx !== null && pair.oldRanges.length > 0) {
+          const idx = delStart + pair.delIdx;
+          result[idx] = overlayHighlightRanges(
+            result[idx] ?? [],
+            pair.oldRanges,
+            'diff-word-del'
+          );
+        }
+        if (pair.addIdx !== null && pair.newRanges.length > 0) {
+          const idx = addStart + pair.addIdx;
+          result[idx] = overlayHighlightRanges(
+            result[idx] ?? [],
+            pair.newRanges,
+            'diff-word-add'
+          );
+        }
+      }
+    }
+  }
+  return result;
+}
+
 function buildSplitRows(lines: DiffLine[], tokenRows: SyntaxToken[][]): SplitRow[] {
   const rows: SplitRow[] = [];
   let i = 0;
@@ -381,10 +441,31 @@ function buildSplitRows(lines: DiffLine[], tokenRows: SyntaxToken[][]): SplitRow
         adds.push({ line: lines[i], tokens: tokenRows[i] ?? [] });
         i++;
       }
-      const pairCount = Math.max(dels.length, adds.length);
-      for (let p = 0; p < pairCount; p++) {
-        const l = dels[p] ?? null;
-        const r = adds[p] ?? null;
+      const aligned = alignDiffBlock(
+        dels.map((d) => d.line.content),
+        adds.map((a) => a.line.content)
+      );
+      for (const pair of aligned) {
+        const lRaw = pair.delIdx !== null ? dels[pair.delIdx] : null;
+        const rRaw = pair.addIdx !== null ? adds[pair.addIdx] : null;
+        const l = lRaw
+          ? {
+              line: lRaw.line,
+              tokens:
+                pair.oldRanges.length > 0
+                  ? overlayHighlightRanges(lRaw.tokens, pair.oldRanges, 'diff-word-del')
+                  : lRaw.tokens
+            }
+          : null;
+        const r = rRaw
+          ? {
+              line: rRaw.line,
+              tokens:
+                pair.newRanges.length > 0
+                  ? overlayHighlightRanges(rRaw.tokens, pair.newRanges, 'diff-word-add')
+                  : rRaw.tokens
+            }
+          : null;
         const anchorKeys: string[] = [];
         const lineNumbers: number[] = [];
         if (r && r.line.newLineNumber !== null) {
@@ -402,8 +483,9 @@ function buildSplitRows(lines: DiffLine[], tokenRows: SyntaxToken[][]): SplitRow
   return rows;
 }
 
-// Module-level WeakMap cache so revisiting files or switching filter tabs is O(1)
+// Module-level WeakMap caches so revisiting files or switching views is O(1)
 const tokenizedHunksCache = new WeakMap<ParsedFileDiff, SyntaxToken[][][]>();
+const unifiedWordDiffTokensCache = new WeakMap<ParsedFileDiff, SyntaxToken[][][]>();
 
 function isRecordEmpty(rec: Record<string, boolean>): boolean {
   for (const _ in rec) return false;
@@ -427,6 +509,9 @@ export interface DiffWorkspaceProps {
   githubComments?: GitHubReviewComment[];
   activeTab: ReviewCategorySelection;
   selectedSeverities: FindingSeverity[];
+  onlyPendingFindings?: boolean;
+  onToggleOnlyPendingFindings?: () => void;
+  totalPendingInScope?: number;
   focusedFindingId: string | null;
   onFocusFinding: (id: string) => void;
   onJumpToFinding?: (finding: Finding) => void;
@@ -476,6 +561,7 @@ export interface DiffWorkspaceProps {
   onCreateManualFinding: (req: CreateManualFindingRequest) => Promise<void>;
   onDeleteManualFinding: (findingId: string) => Promise<void>;
   onBatchUpdateRule: (ruleId: string, decision: FindingDecision) => void;
+  onDisableRuleForProject?: (finding: Finding) => void;
   onAcceptFilePending: (filePath: string) => void;
   onDismissFilePending: (filePath: string) => void;
   onCreateRuleFromFinding: (finding: Finding) => void;
@@ -489,7 +575,6 @@ export interface DiffWorkspaceProps {
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
   onOpenAiBudget?: () => void;
-  onOpenCrossExam?: () => void;
   onOpenPrHealer?: () => void;
   completionNotice?: {
     title: string;
@@ -511,6 +596,9 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     githubComments,
     activeTab,
     selectedSeverities,
+    onlyPendingFindings = false,
+    onToggleOnlyPendingFindings,
+    totalPendingInScope = 0,
     focusedFindingId,
     onFocusFinding,
     onJumpToFinding,
@@ -543,6 +631,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     onCreateManualFinding,
     onDeleteManualFinding,
     onBatchUpdateRule,
+    onDisableRuleForProject,
     onAcceptFilePending,
     onDismissFilePending,
     onCreateRuleFromFinding,
@@ -556,7 +645,6 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     onOpenInEditor,
     editorLabel,
     onOpenAiBudget,
-    onOpenCrossExam,
     onOpenPrHealer,
     completionNotice
   }) => {
@@ -609,6 +697,74 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
     const [expandedMovedBlocks, setExpandedMovedBlocks] = useState<Record<string, boolean>>({});
     const [tempHighlightLine, setTempHighlightLine] = useState<number | null>(null);
     const [visibleLineCap, setVisibleLineCap] = useState<number>(INITIAL_LINE_CAP);
+    // On-demand expanded context lines fetched between hunks via /api/file-slice
+    const [expandedContextMap, setExpandedContextMap] = useState<
+      Record<string, Array<{ line: DiffLine; tokens: SyntaxToken[] }>>
+    >({});
+    const [loadingContextGapKey, setLoadingContextGapKey] = useState<string | null>(null);
+
+    const handleExpandHunkGap = useCallback(
+      async (
+        gapKey: string,
+        filePath: string,
+        startNewLine: number,
+        endNewLine: number,
+        oldNewDelta: number
+      ) => {
+        if (!repoPath.trim() || loadingContextGapKey === gapKey || endNewLine < startNewLine) return;
+        setLoadingContextGapKey(gapKey);
+        try {
+          const span = endNewLine - startNewLine + 1;
+          const centerLine = Math.floor((startNewLine + endNewLine) / 2);
+          const radius = Math.min(200, Math.ceil(span / 2) + 2);
+          const slice = await apiClient.getFileSlice(repoPath, filePath, centerLine, radius, {
+            runId
+          });
+          const filtered = slice.lines.filter(
+            (l) => l.lineNumber >= startNewLine && l.lineNumber <= endNewLine
+          );
+          const lang = detectLanguage(filePath);
+          const tokenRows = tokenizeLines(
+            filtered.map((l) => l.content),
+            lang
+          );
+          const expandedRows = filtered.map((l, idx) => ({
+            line: {
+              type: 'context' as const,
+              content: l.content,
+              newLineNumber: l.lineNumber,
+              oldLineNumber: Math.max(1, l.lineNumber + oldNewDelta)
+            },
+            tokens: tokenRows[idx] ?? []
+          }));
+          setExpandedContextMap((prev) => ({
+            ...prev,
+            [gapKey]: expandedRows
+          }));
+        } catch {
+          // ignore if file unavailable on disk/ref
+        } finally {
+          setLoadingContextGapKey((cur) => (cur === gapKey ? null : cur));
+        }
+      },
+      [repoPath, runId, loadingContextGapKey]
+    );
+
+    // Synchronize horizontal scroll across all split cells on the same side (no per-row drift)
+    const splitSyncLockRef = useRef(false);
+    const handleSyncSplitScroll = useCallback((side: 'left' | 'right', scrollLeft: number) => {
+      if (splitSyncLockRef.current || !scrollContainerRef.current) return;
+      splitSyncLockRef.current = true;
+      const nodes = scrollContainerRef.current.querySelectorAll<HTMLElement>(
+        `[data-split-scroll-side="${side}"]`
+      );
+      for (let idx = 0; idx < nodes.length; idx++) {
+        if (nodes[idx].scrollLeft !== scrollLeft) {
+          nodes[idx].scrollLeft = scrollLeft;
+        }
+      }
+      splitSyncLockRef.current = false;
+    }, []);
 
     const semanticDiffEnabled = semanticDiffProp ?? internalSemanticDiff;
     const handleToggleSemanticDiff = useCallback(() => {
@@ -781,18 +937,28 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       );
     }, [activeFile, movedBlocks, semanticDiffEnabled, expandedMovedBlocks]);
 
-    // Pre-tokenize ALL lines of activeFile ONCE per ParsedFileDiff (WeakMap-cached across revisits!)
+    // Pre-tokenize ALL lines of activeFile ONCE per ParsedFileDiff using stateful multi-line lexer
     const tokenizedHunks = useMemo<SyntaxToken[][][]>(() => {
       if (!activeFile) return [];
       const cached = tokenizedHunksCache.get(activeFile);
       if (cached) return cached;
       const lang = detectLanguage(activeFile.path);
-      const computed = activeFile.hunks.map((hunk) =>
-        hunk.lines.map((line) => tokenizeLine(line.content, lang))
-      );
+      const computed = activeFile.hunks.map((hunk) => tokenizeDiffHunkLines(hunk.lines, lang));
       tokenizedHunksCache.set(activeFile, computed);
       return computed;
     }, [activeFile]);
+
+    // Unified view tokens with intra-line word-level diff highlights (WeakMap-cached)
+    const unifiedWordDiffTokens = useMemo<SyntaxToken[][][]>(() => {
+      if (!activeFile || diffViewMode === 'split' || diffViewMode === 'cards') return [];
+      const cached = unifiedWordDiffTokensCache.get(activeFile);
+      if (cached) return cached;
+      const computed = activeFile.hunks.map((hunk, hIdx) =>
+        buildUnifiedTokensWithWordDiff(hunk.lines, tokenizedHunks[hIdx] ?? [])
+      );
+      unifiedWordDiffTokensCache.set(activeFile, computed);
+      return computed;
+    }, [activeFile, tokenizedHunks, diffViewMode]);
 
     const isTooNarrowForSplit = viewportWidth > 0 && viewportWidth < 680;
     const handleToggleCardCode = useCallback((findingId: string) => {
@@ -817,7 +983,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return map;
     }, [allUnits, unit]);
 
-    const allTabFindings = useMemo(
+    const allTabMatchingFindings = useMemo(
       () =>
         findings
           .filter((f) => {
@@ -827,6 +993,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
           })
           .sort(sortFindingsDeterministic),
       [findings, activeTab, selectedSeverities]
+    );
+
+    const allTabFindings = useMemo(
+      () =>
+        onlyPendingFindings
+          ? allTabMatchingFindings.filter((f) => matchesFindingDecisionFilter(f, true))
+          : allTabMatchingFindings,
+      [allTabMatchingFindings, onlyPendingFindings]
     );
 
     const effectiveDiffViewMode: DiffViewMode =
@@ -879,7 +1053,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       return { pendingByRuleId: pendingMap, findingsByRuleId: allMap };
     }, [findings]);
 
-    const unitFindings = useMemo(() => {
+    const allUnitMatchingFindings = useMemo(() => {
       if (!unit) return [];
       return findings.filter((f) => {
         if (f.unitId !== unit.id || !matchesFilterTab(f, activeTab)) return false;
@@ -888,6 +1062,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       });
     }, [unit, findings, activeTab, selectedSeverities]);
 
+    const unitFindings = useMemo(
+      () =>
+        onlyPendingFindings
+          ? allUnitMatchingFindings.filter((f) => matchesFindingDecisionFilter(f, true))
+          : allUnitMatchingFindings,
+      [allUnitMatchingFindings, onlyPendingFindings]
+    );
+
     const sortedUnitFindings = useMemo(
       () => [...unitFindings].sort(sortFindingsDeterministic),
       [unitFindings]
@@ -895,7 +1077,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
 
     const fileStatsMap = useMemo(() => {
       const map = new Map<string, { total: number; pending: number }>();
-      for (const f of unitFindings) {
+      for (const f of allUnitMatchingFindings) {
         if (f.shadow) continue;
         const cur = map.get(f.filePath) ?? { total: 0, pending: 0 };
         cur.total++;
@@ -903,19 +1085,33 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
         map.set(f.filePath, cur);
       }
       return map;
-    }, [unitFindings]);
+    }, [allUnitMatchingFindings]);
 
-    const fileFindings = useMemo(() => {
+    const allFileMatchingFindings = useMemo(() => {
       if (!activeFile) return [];
-      return unitFindings
+      return allUnitMatchingFindings
         .filter((f) => f.filePath === activeFile.path)
         .sort(sortFindingsDeterministic);
-    }, [unitFindings, activeFile]);
+    }, [allUnitMatchingFindings, activeFile]);
+
+    const fileFindings = useMemo(() => {
+      if (!onlyPendingFindings) return allFileMatchingFindings;
+      return allFileMatchingFindings.filter((f) => matchesFindingDecisionFilter(f, true));
+    }, [allFileMatchingFindings, onlyPendingFindings]);
+
+    const fileTotalCount = useMemo(
+      () => allFileMatchingFindings.filter((f) => !f.shadow).length,
+      [allFileMatchingFindings]
+    );
 
     const filePendingCount = useMemo(
-      () => fileFindings.filter((f) => !f.shadow && f.decision === 'pending').length,
-      [fileFindings]
+      () => allFileMatchingFindings.filter((f) => !f.shadow && f.decision === 'pending').length,
+      [allFileMatchingFindings]
     );
+
+    const fileResolvedHiddenCount = onlyPendingFindings
+      ? Math.max(0, fileTotalCount - filePendingCount)
+      : 0;
 
     const focusedIndex = useMemo(() => {
       if (!focusedFindingId || fileFindings.length === 0) return -1;
@@ -981,17 +1177,14 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       }
 
       for (const c of fileThreads) {
-        const rightKey = `R:${c.line}`;
-        const leftKey = `L:${c.line}`;
-        if (c.line > 0 && validKeys.has(rightKey)) {
-          const arr = byKey.get(rightKey) ?? [];
+        const preferredSide: 'LEFT' | 'RIGHT' = c.side === 'LEFT' ? 'LEFT' : 'RIGHT';
+        const preferredKey = `${preferredSide === 'LEFT' ? 'L' : 'R'}:${c.line}`;
+        if (c.line > 0 && validKeys.has(preferredKey)) {
+          const arr = byKey.get(preferredKey) ?? [];
           arr.push(c);
-          byKey.set(rightKey, arr);
-        } else if (c.line > 0 && validKeys.has(leftKey)) {
-          const arr = byKey.get(leftKey) ?? [];
-          arr.push(c);
-          byKey.set(leftKey, arr);
+          byKey.set(preferredKey, arr);
         } else {
+          // Never cross-anchor RIGHT threads onto LEFT line numbers (causes shifted threads)
           top.push(c);
         }
       }
@@ -1199,7 +1392,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
       unit.files.length > 1 &&
       (unit.files.length > 4 ||
         (cardsCollapsed && fileFindings.length > 0 && viewportWidth > 0 && viewportWidth < 920) ||
-        (viewportWidth > 0 && viewportWidth < 760));
+        (viewportWidth > 0 && viewportWidth < 860));
     const showDiffViewModeLabels = viewportWidth <= 0 || viewportWidth >= 980;
     const riskTierViLabel =
       unit.riskTier === 'critical'
@@ -1467,6 +1660,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   onUpdate={onUpdateFinding}
                   onDeleteManual={onDeleteManualFinding}
                   onBatchUpdateRule={onBatchUpdateRule}
+                  onDisableRuleForProject={onDisableRuleForProject}
                   onPeekFile={onPeekFile}
                   onCreateRule={onCreateRuleFromFinding}
                   onCopySuccess={onCopySuccess}
@@ -1479,7 +1673,6 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   onUndoLocalPatch={onUndoLocalPatch}
                   onOpenInEditor={onOpenInEditor}
                   editorLabel={editorLabel}
-                  onOpenCrossExam={onOpenCrossExam}
                   onOpenPrHealer={onOpenPrHealer}
                 />
               );
@@ -2073,49 +2266,131 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               useSplitFileAndToolbarRows ? 'w-full justify-between' : ''
             }`}
           >
-            {/* Left Cluster: Finding Stepper (< Lỗi 1/3 >) + File Split Bulk Action (Chấp nhận N | ▾) + Hidden Cards Reminder */}
+            {/* Left Cluster: Finding Stepper (< Lỗi 1/3 >) + Pending-Only Filter Pill + File Split Bulk Action + Hidden Cards Reminder */}
             <div className="flex items-center gap-1.5">
-              {fileFindings.length > 0 && (
-                <div
-                  data-ui-guide="diff-finding-stepper"
-                  className="inline-flex h-7 items-center rounded-lg bg-[var(--bg-surface)] px-0.5 text-[11px] ring-1 ring-inset ring-slate-900/[0.06] dark:ring-white/[0.06]"
-                  title={
-                    filePendingCount > 0
-                      ? `Chuyển giữa các lỗi trong file: Lỗi ${focusedIndex >= 0 ? focusedIndex + 1 : 1}/${fileFindings.length} (${filePendingCount} chờ xử lý · Phím p / n)`
-                      : `Chuyển giữa các lỗi trong file: Lỗi ${focusedIndex >= 0 ? focusedIndex + 1 : 1}/${fileFindings.length} (đã xử lý hết · Phím p / n)`
-                  }
-                >
-                  <button
-                    type="button"
-                    onClick={() => onStepFinding(-1)}
-                    aria-label="Lỗi trước"
-                    title="Lỗi trước trong file (Phím p)"
-                    className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" />
-                  </button>
-                  <span className="whitespace-nowrap px-1 font-mono text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
-                    {!isUltraCompactToolbar && (
-                      <span className="mr-1 font-sans text-[10.5px] text-[var(--text-muted)]">
-                        Lỗi
-                      </span>
+              {(() => {
+                const fileDoneWithPendingElsewhere =
+                  filePendingCount === 0 && totalPendingInScope > 0;
+                const showStepper = fileFindings.length > 0 || totalPendingInScope > 0;
+                const showOnlyPendingPill =
+                  Boolean(onToggleOnlyPendingFindings) &&
+                  (fileTotalCount > 0 ||
+                    totalPendingInScope > 0 ||
+                    allTabMatchingFindings.length > 0 ||
+                    onlyPendingFindings);
+                return (
+                  <>
+                    {showStepper && (
+                      <div
+                        data-ui-guide="diff-finding-stepper"
+                        className="inline-flex h-7 items-center rounded-lg bg-[var(--bg-surface)] px-0.5 text-[11px] ring-1 ring-inset ring-slate-900/[0.06] dark:ring-white/[0.06]"
+                        title={
+                          fileDoneWithPendingElsewhere
+                            ? `File này không còn lỗi chưa xử lý — bấm < / > hoặc phím p / n để nhảy thẳng tới lỗi chưa xử lý tiếp theo ở file/nhóm khác (còn ${totalPendingInScope} lỗi chờ)`
+                            : filePendingCount > 0
+                              ? onlyPendingFindings
+                                ? `Lỗi chưa xử lý ${focusedIndex >= 0 ? focusedIndex + 1 : 1}/${fileFindings.length}${fileResolvedHiddenCount > 0 ? ` (đang ẩn ${fileResolvedHiddenCount} lỗi đã xử lý)` : ''} · Phím p / n`
+                                : `Lỗi ${focusedIndex >= 0 ? focusedIndex + 1 : 1}/${fileFindings.length} (${filePendingCount} chưa xử lý — Phím p / n tự bỏ qua lỗi đã xử lý)`
+                              : `Lỗi ${focusedIndex >= 0 ? focusedIndex + 1 : 1}/${fileFindings.length} (đã xử lý hết · Phím p / n)`
+                        }
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onStepFinding(-1)}
+                          aria-label="Lỗi trước"
+                          title={
+                            fileDoneWithPendingElsewhere
+                              ? 'Sang lỗi chưa xử lý trước đó ở file/nhóm khác (Phím p)'
+                              : 'Lỗi chưa xử lý trước đó (Phím p)'
+                          }
+                          className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" />
+                        </button>
+                        {fileDoneWithPendingElsewhere ? (
+                          <span className="inline-flex items-center gap-1 whitespace-nowrap px-1.5 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                            <Check className="h-3 w-3 shrink-0 stroke-[2.75]" />
+                            <span>{isUltraCompactToolbar ? '0 chờ' : 'Xong file'}</span>
+                          </span>
+                        ) : (
+                          <span className="whitespace-nowrap px-1 font-mono text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
+                            {!isUltraCompactToolbar && (
+                              <span className="mr-1 font-sans text-[10.5px] text-[var(--text-muted)]">
+                                {onlyPendingFindings ? 'Chờ' : 'Lỗi'}
+                              </span>
+                            )}
+                            {focusedIndex >= 0 ? focusedIndex + 1 : 1}/{fileFindings.length}
+                            {!onlyPendingFindings &&
+                            useSplitFileAndToolbarRows &&
+                            !isNarrowDiffPane &&
+                            filePendingCount > 0 &&
+                            filePendingCount < fileFindings.length
+                              ? ` (${filePendingCount} chờ)`
+                              : ''}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onStepFinding(1)}
+                          aria-label="Lỗi tiếp theo"
+                          title={
+                            fileDoneWithPendingElsewhere
+                              ? `Sang lỗi chưa xử lý tiếp theo ở file/nhóm khác (còn ${totalPendingInScope} lỗi · Phím n)`
+                              : 'Lỗi chưa xử lý tiếp theo — tự bỏ qua lỗi đã xử lý (Phím n)'
+                          }
+                          className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                            fileDoneWithPendingElsewhere
+                              ? 'text-amber-700 hover:bg-amber-500/16 dark:text-amber-300'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     )}
-                    {focusedIndex >= 0 ? focusedIndex + 1 : 1}/{fileFindings.length}
-                    {useSplitFileAndToolbarRows && !isNarrowDiffPane && filePendingCount > 0
-                      ? ` (${filePendingCount} chờ)`
-                      : ''}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onStepFinding(1)}
-                    aria-label="Lỗi tiếp theo"
-                    title="Lỗi tiếp theo trong file (Phím n)"
-                    className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  >
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
+
+                    {showOnlyPendingPill && onToggleOnlyPendingFindings && (
+                      <button
+                        type="button"
+                        data-ui-guide="diff-only-pending-toggle"
+                        data-testid="diff-only-pending-toggle"
+                        aria-pressed={onlyPendingFindings}
+                        aria-label={
+                          onlyPendingFindings
+                            ? 'Đang lọc chỉ lỗi chưa xử lý — bấm để hiện tất cả'
+                            : 'Lọc chỉ lỗi chưa xử lý'
+                        }
+                        onClick={onToggleOnlyPendingFindings}
+                        title={
+                          onlyPendingFindings
+                            ? `Đang lọc chỉ hiện lỗi chưa review${fileResolvedHiddenCount > 0 ? ` (đang ẩn ${fileResolvedHiddenCount} lỗi đã xử lý trong file này)` : ''} — bấm để hiện tất cả (Phím u)`
+                            : 'Chỉ hiện các lỗi chưa review — ẩn lỗi đã chấp nhận / bỏ qua / báo sai (Phím u)'
+                        }
+                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium ring-1 ring-inset transition-colors ${
+                          onlyPendingFindings
+                            ? 'bg-amber-500/16 font-semibold text-amber-800 ring-amber-500/30 hover:bg-amber-500/24 dark:bg-amber-500/18 dark:text-amber-300 dark:ring-amber-400/30'
+                            : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] ring-slate-900/[0.06] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] dark:ring-white/[0.06]'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            onlyPendingFindings ? 'bg-amber-500' : 'bg-amber-500/65'
+                          }`}
+                        />
+                        <span className="whitespace-nowrap">
+                          {isUltraCompactToolbar ? 'Chờ' : 'Chưa xử lý'}
+                        </span>
+                        {onlyPendingFindings && fileResolvedHiddenCount > 0 && !isNarrowDiffPane && (
+                          <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[9.5px] font-semibold leading-none tabular-nums dark:bg-amber-400/20">
+                            ẩn {fileResolvedHiddenCount}
+                          </span>
+                        )}
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
 
               {filePendingCount >= 2 && (
                 <div ref={fileBulkMenuRef} className="relative">
@@ -2212,7 +2487,12 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
               )}
             </div>
 
-            {!useSplitFileAndToolbarRows && (fileFindings.length > 0 || filePendingCount >= 2) && (
+            {!useSplitFileAndToolbarRows &&
+              (fileFindings.length > 0 ||
+                totalPendingInScope > 0 ||
+                fileTotalCount > 0 ||
+                onlyPendingFindings ||
+                filePendingCount >= 2) && (
               <span
                 aria-hidden="true"
                 className="h-4 w-px shrink-0 bg-slate-900/10 dark:bg-white/10"
@@ -2619,6 +2899,15 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 : cardsScope === 'unit'
                   ? sortedUnitFindings
                   : fileFindings;
+            const totalInCardsScope =
+              cardsScope === 'pr'
+                ? allTabMatchingFindings.length
+                : cardsScope === 'unit'
+                  ? allUnitMatchingFindings.length
+                  : allFileMatchingFindings.length;
+            const hiddenResolvedInCardsScope = onlyPendingFindings
+              ? Math.max(0, totalInCardsScope - visibleCards.length)
+              : 0;
             const allCodeExpanded =
               visibleCards.length > 0 &&
               visibleCards.every((f) => Boolean(expandedCardCodeIds[f.id]));
@@ -2652,6 +2941,26 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         {label}
                       </button>
                     ))}
+                    {onToggleOnlyPendingFindings && (
+                      <button
+                        type="button"
+                        aria-pressed={onlyPendingFindings}
+                        onClick={onToggleOnlyPendingFindings}
+                        title={
+                          onlyPendingFindings
+                            ? 'Đang chỉ hiện lỗi chưa xử lý — bấm để xem cả lỗi đã xử lý (Phím u)'
+                            : 'Lọc chỉ hiện lỗi chưa xử lý (Phím u)'
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                          onlyPendingFindings
+                            ? 'bg-amber-500/18 font-semibold text-amber-800 dark:text-amber-300'
+                            : 'bg-[var(--bg-surface-2)]/70 text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                        <span>Chỉ chưa xử lý</span>
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -2688,20 +2997,36 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   <div className="flex flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-surface)]/70 px-6 py-10 text-center">
                     <CheckCircle2 className="h-6 w-6 text-emerald-600 dark:text-emerald-400" />
                     <div className="text-xs font-semibold text-[var(--text-primary)]">
-                      {cardsScope === 'file'
-                        ? 'File này không có lỗi nào khớp bộ lọc hiện tại.'
-                        : cardsScope === 'unit'
-                          ? 'Nhóm này không có lỗi nào khớp bộ lọc hiện tại.'
-                          : 'Toàn bộ PR không có lỗi nào khớp bộ lọc hiện tại.'}
+                      {hiddenResolvedInCardsScope > 0
+                        ? cardsScope === 'file'
+                          ? `File này đã xử lý xong toàn bộ ${hiddenResolvedInCardsScope} lỗi.`
+                          : cardsScope === 'unit'
+                            ? `Nhóm này đã xử lý xong toàn bộ ${hiddenResolvedInCardsScope} lỗi.`
+                            : `Toàn bộ PR đã xử lý xong toàn bộ ${hiddenResolvedInCardsScope} lỗi.`
+                        : cardsScope === 'file'
+                          ? 'File này không có lỗi nào khớp bộ lọc hiện tại.'
+                          : cardsScope === 'unit'
+                            ? 'Nhóm này không có lỗi nào khớp bộ lọc hiện tại.'
+                            : 'Toàn bộ PR không có lỗi nào khớp bộ lọc hiện tại.'}
                     </div>
                     <div className="flex flex-wrap items-center justify-center gap-2">
+                      {cardsScope === 'file' && totalPendingInScope > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onStepFinding(1)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
+                        >
+                          <span>Sang lỗi chưa xử lý tiếp theo</span>
+                          <ArrowRight className="h-3 w-3" />
+                        </button>
+                      )}
                       {cardsScope === 'file' && sortedUnitFindings.length > 0 && (
                         <button
                           type="button"
                           onClick={() => setCardsScope('unit')}
                           className="rounded-lg bg-violet-500/16 px-3 py-1 text-[11px] font-semibold text-violet-700 hover:bg-violet-500/24 dark:text-violet-200"
                         >
-                          Xem {sortedUnitFindings.length} lỗi trong nhóm này
+                          Xem {sortedUnitFindings.length} lỗi {onlyPendingFindings ? 'chưa xử lý ' : ''}trong nhóm này
                         </button>
                       )}
                       {cardsScope !== 'pr' && allTabFindings.length > 0 && (
@@ -2710,7 +3035,16 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                           onClick={() => setCardsScope('pr')}
                           className="rounded-lg bg-violet-500/16 px-3 py-1 text-[11px] font-semibold text-violet-700 hover:bg-violet-500/24 dark:text-violet-200"
                         >
-                          Xem tất cả {allTabFindings.length} lỗi toàn PR
+                          Xem tất cả {allTabFindings.length} lỗi {onlyPendingFindings ? 'chưa xử lý ' : ''}toàn PR
+                        </button>
+                      )}
+                      {hiddenResolvedInCardsScope > 0 && onToggleOnlyPendingFindings && (
+                        <button
+                          type="button"
+                          onClick={onToggleOnlyPendingFindings}
+                          className="rounded-lg bg-[var(--bg-surface-2)] px-3 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                          Hiện {hiddenResolvedInCardsScope} lỗi đã xử lý
                         </button>
                       )}
                       <button
@@ -2744,6 +3078,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         onUpdate={onUpdateFinding}
                         onDeleteManual={onDeleteManualFinding}
                         onBatchUpdateRule={onBatchUpdateRule}
+                        onDisableRuleForProject={onDisableRuleForProject}
                         onPeekFile={onPeekFile}
                         onCreateRule={onCreateRuleFromFinding}
                         onCopySuccess={onCopySuccess}
@@ -2756,7 +3091,6 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         onUndoLocalPatch={onUndoLocalPatch}
                         onOpenInEditor={onOpenInEditor}
                         editorLabel={editorLabel}
-                        onOpenCrossExam={onOpenCrossExam}
                         onOpenPrHealer={onOpenPrHealer}
                         showFileLocationBadge={cardsScope !== 'file'}
                         codeExpanded={codeExpanded}
@@ -2787,6 +3121,47 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
             );
           })() : (
             <>
+          {/* Resolved-File Banner when Pending-Only Filter hides all resolved findings in this file */}
+          {onlyPendingFindings && filePendingCount === 0 && fileResolvedHiddenCount > 0 && (
+            <div
+              style={stickyStyle}
+              data-testid="diff-all-resolved-banner"
+              className="sticky left-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/15 bg-emerald-500/[0.07] px-3 py-2 font-sans text-xs dark:border-emerald-400/15 dark:bg-emerald-500/[0.09]"
+            >
+              <div className="flex min-w-0 items-center gap-2 text-emerald-800 dark:text-emerald-200">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span className="font-medium">
+                  File này đã xử lý xong {fileResolvedHiddenCount} lỗi
+                </span>
+                <span className="hidden text-[11px] text-emerald-700/80 sm:inline dark:text-emerald-300/80">
+                  (đang ẩn theo bộ lọc Chưa xử lý)
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {totalPendingInScope > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onStepFinding(1)}
+                    className="inline-flex h-6 items-center gap-1 rounded-md bg-emerald-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-700 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
+                  >
+                    <span>Lỗi chưa xử lý tiếp theo</span>
+                    <ArrowRight className="h-3 w-3 shrink-0" />
+                  </button>
+                )}
+                {onToggleOnlyPendingFindings && (
+                  <button
+                    type="button"
+                    onClick={onToggleOnlyPendingFindings}
+                    className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] ring-1 ring-inset ring-slate-900/10 transition-colors hover:text-[var(--text-primary)] dark:ring-white/10"
+                  >
+                    <Eye className="h-3 w-3 shrink-0" />
+                    <span>Hiện {fileResolvedHiddenCount} lỗi đã xử lý</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* File-level / Unanchored Findings */}
           {topFindings.length > 0 && (
             <div
@@ -2855,6 +3230,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         onUpdate={onUpdateFinding}
                         onDeleteManual={onDeleteManualFinding}
                         onBatchUpdateRule={onBatchUpdateRule}
+                        onDisableRuleForProject={onDisableRuleForProject}
                         onPeekFile={onPeekFile}
                         onCreateRule={onCreateRuleFromFinding}
                         onCopySuccess={onCopySuccess}
@@ -2867,7 +3243,6 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                         onUndoLocalPatch={onUndoLocalPatch}
                         onOpenInEditor={onOpenInEditor}
                         editorLabel={editorLabel}
-                        onOpenCrossExam={onOpenCrossExam}
                         onOpenPrHealer={onOpenPrHealer}
                       />
                     );
@@ -3097,6 +3472,124 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   hasTruncatedLines = true;
                   return null;
                 }
+
+                // Compute expandable hidden context gap BEFORE this hunk (GitHub-style context expansion)
+                const canExpandContext =
+                  Boolean(repoPath.trim()) &&
+                  !activeFile.isBinary &&
+                  activeFile.status !== 'deleted' &&
+                  hunk.newStart > 1;
+                let gapStartNew = 0;
+                let gapEndNew = 0;
+                if (canExpandContext) {
+                  if (hIdx === 0) {
+                    gapStartNew = 1;
+                    gapEndNew = hunk.newStart - 1;
+                  } else {
+                    const prevHunk = activeFile.hunks[hIdx - 1];
+                    const prevEndNew = prevHunk.newStart + Math.max(0, prevHunk.newCount) - 1;
+                    gapStartNew = prevEndNew + 1;
+                    gapEndNew = hunk.newStart - 1;
+                  }
+                }
+                const gapCount = gapEndNew >= gapStartNew ? gapEndNew - gapStartNew + 1 : 0;
+                const gapKey = `${activeFile.path}:gap:${hIdx}:${gapStartNew}-${gapEndNew}`;
+                const expandedGapRows = gapCount > 0 ? expandedContextMap[gapKey] : undefined;
+                const oldNewDelta = hunk.oldStart - hunk.newStart;
+                const renderGapExpander = () => {
+                  if (gapCount <= 0) return null;
+                  if (expandedGapRows && expandedGapRows.length > 0) {
+                    return (
+                      <div key={`exp-gap-${gapKey}`}>
+                        {expandedGapRows.map((entry, gIdx) => {
+                          const expKey = `gap-${hIdx}-${gIdx}`;
+                          if (effectiveDiffViewMode === 'split') {
+                            const splitGapRow: SplitRow = {
+                              left: entry,
+                              right: entry,
+                              anchorKeys: [],
+                              lineNumbers: [entry.line.newLineNumber ?? 0]
+                            };
+                            return (
+                              <SplitDiffLineRow
+                                key={expKey}
+                                row={splitGapRow}
+                                rowKey={expKey}
+                                highlighted={false}
+                                primaryLine={entry.line.newLineNumber ?? 0}
+                                wrapLines={wrapLines}
+                                onStartComment={handleStartComment}
+                                onSyncSplitScroll={handleSyncSplitScroll}
+                              />
+                            );
+                          }
+                          return (
+                            <UnifiedDiffLineRow
+                              key={expKey}
+                              line={entry.line}
+                              rowKey={expKey}
+                              tokens={entry.tokens}
+                              highlighted={false}
+                              wrapLines={wrapLines}
+                              onStartComment={handleStartComment}
+                            />
+                          );
+                        })}
+                      </div>
+                    );
+                  }
+                  const expandEnd = gapEndNew;
+                  const expandStart =
+                    gapCount <= 40 ? gapStartNew : Math.max(gapStartNew, gapEndNew - 19);
+                  const isLoadingGap = loadingContextGapKey === gapKey;
+                  return (
+                    <div
+                      key={`gap-bar-${gapKey}`}
+                      style={stickyStyle}
+                      className="sticky left-0 z-10 flex items-center justify-center gap-2 bg-[var(--bg-elevated)]/45 px-4 py-0.5 font-sans text-[10.5px] text-[var(--text-muted)]"
+                    >
+                      <button
+                        type="button"
+                        disabled={isLoadingGap}
+                        onClick={() =>
+                          void handleExpandHunkGap(
+                            gapKey,
+                            activeFile.path,
+                            expandStart,
+                            expandEnd,
+                            oldNewDelta
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium text-sky-600 transition-colors hover:bg-sky-500/12 disabled:opacity-50 dark:text-sky-300"
+                      >
+                        <ChevronUp className="h-3 w-3" />
+                        {isLoadingGap
+                          ? 'Đang mở dòng ngữ cảnh...'
+                          : gapCount <= 40
+                            ? `Mở ${gapCount} dòng ẩn (dòng ${gapStartNew}–${gapEndNew})`
+                            : `Mở thêm 20 dòng trên (trong ${gapCount} dòng ẩn)`}
+                      </button>
+                      {gapCount > 40 && gapCount <= 250 && (
+                        <button
+                          type="button"
+                          disabled={isLoadingGap}
+                          onClick={() =>
+                            void handleExpandHunkGap(
+                              gapKey,
+                              activeFile.path,
+                              gapStartNew,
+                              gapEndNew,
+                              oldNewDelta
+                            )
+                          }
+                          className="rounded px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          Mở tất cả {gapCount} dòng
+                        </button>
+                      )}
+                    </div>
+                  );
+                };
 
                 // Semantic Diff: Format-only hunk check (only collapse when 0 findings & 0 unresolved threads!)
                 const hunkHasFindingsOrThreads = hunk.lines.some((line) => {
@@ -3401,6 +3894,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                           primaryLine={anchorLine}
                           wrapLines={wrapLines}
                           onStartComment={handleStartComment}
+                          onSyncSplitScroll={handleSyncSplitScroll}
                         />
                         {commentComposer && commentComposer.rowKey === rowKey && (
                           <InlineCommentComposer
@@ -3443,6 +3937,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                       key={`${hunk.header}-${hIdx}`}
                       className={isLargeFile ? 'diff-hunk-chunk' : ''}
                     >
+                      {renderGapExpander()}
                       <div
                         style={stickyStyle}
                         className="diff-hunk-row sticky left-0 z-10 flex items-center justify-between gap-2 px-4 py-1 text-[11px] font-medium"
@@ -3639,7 +4134,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   rawLinesConsumed += hunk.lines.length;
                 }
 
-                const lineTokensList = tokenizedHunks[hIdx] ?? [];
+                const lineTokensList =
+                  unifiedWordDiffTokens[hIdx] ?? tokenizedHunks[hIdx] ?? [];
                 const findingLineIndices: number[] = [];
                 const lineFindingsPerIdx: Finding[][] = linesToRender.map((line, lIdx) => {
                   const keyRight = line.newLineNumber !== null ? `R:${line.newLineNumber}` : '';
@@ -3648,12 +4144,12 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                   if (keyRight && lineFindingsMap.has(keyRight)) {
                     anchored.push(...(lineFindingsMap.get(keyRight) ?? []));
                   }
-                  if (
-                    keyLeft &&
-                    (line.type === 'del' || line.type === 'context') &&
-                    lineFindingsMap.has(keyLeft)
-                  ) {
+                  if (keyLeft && line.type === 'del' && lineFindingsMap.has(keyLeft)) {
                     anchored.push(...(lineFindingsMap.get(keyLeft) ?? []));
+                  } else if (keyLeft && line.type === 'context' && lineFindingsMap.has(keyLeft)) {
+                    for (const lf of lineFindingsMap.get(keyLeft) ?? []) {
+                      if (lf.side === 'LEFT') anchored.push(lf);
+                    }
                   }
                   if (anchored.length > 0) findingLineIndices.push(lIdx);
                   return anchored;
@@ -3859,6 +4355,7 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                     key={`${hunk.header}-${hIdx}`}
                     className={isLargeFile ? 'diff-hunk-chunk' : ''}
                   >
+                    {renderGapExpander()}
                     <div
                       style={stickyStyle}
                       className="diff-hunk-row sticky left-0 z-10 flex items-center justify-between gap-2 px-4 py-1 text-[11px] font-medium"
@@ -4013,8 +4510,8 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 );
               })}
 
-              {/* Large File Progressive Expansion Bar */}
-              {isLargeFile && !focusMode && hasTruncatedLines && totalFileLines > rawLinesConsumed && (
+              {/* Large File Progressive Expansion Bar (always shown when truncated, including Focus Mode) */}
+              {isLargeFile && hasTruncatedLines && totalFileLines > rawLinesConsumed && (
                 <div
                   style={stickyStyle}
                   className="sticky left-0 z-10 flex flex-wrap items-center justify-center gap-3 bg-[var(--bg-surface)] px-4 py-3 font-sans text-xs"
@@ -4283,7 +4780,8 @@ const SplitDiffLineRow = React.memo<{
   primaryLine: number;
   wrapLines: boolean;
   onStartComment: (lineNum: number, side: 'RIGHT' | 'LEFT', rowKey: string) => void;
-}>(({ row, rowKey, highlighted, leftSeverity, rightSeverity, primaryLine, wrapLines, onStartComment }) => {
+  onSyncSplitScroll?: (side: 'left' | 'right', scrollLeft: number) => void;
+}>(({ row, rowKey, highlighted, leftSeverity, rightSeverity, wrapLines, onStartComment, onSyncSplitScroll }) => {
   const renderCell = (
     cell: { line: DiffLine; tokens: SyntaxToken[] } | null,
     side: 'left' | 'right'
@@ -4355,7 +4853,15 @@ const SplitDiffLineRow = React.memo<{
           >
             {sign}
           </span>
-          <div className={`min-w-0 flex-1 ${wrapLines ? '' : 'overflow-x-auto'}`}>
+          <div
+            data-split-scroll-side={wrapLines ? undefined : side}
+            onScroll={
+              wrapLines || !onSyncSplitScroll
+                ? undefined
+                : (e) => onSyncSplitScroll(side, e.currentTarget.scrollLeft)
+            }
+            className={`min-w-0 flex-1 ${wrapLines ? '' : 'split-code-scroll'}`}
+          >
             <code
               className={`block pr-3 text-[var(--text-primary)] ${
                 wrapLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
@@ -4427,14 +4933,16 @@ const FindingDiffSnippet = React.memo<{
 
       const from = Math.max(0, startIdx - 5);
       const to = Math.min(hunk.lines.length, endIdx + 6);
-      const rows = hunk.lines.slice(from, to).map((dl, relIdx) => {
+      const sliceLines = hunk.lines.slice(from, to);
+      const sliceTokens = tokenizeDiffHunkLines(sliceLines, lang);
+      const rows = sliceLines.map((dl, relIdx) => {
         const lineNum = isLeft ? dl.oldLineNumber : dl.newLineNumber;
         const isTarget =
           lineNum !== null && lineNum >= finding.line && lineNum <= targetEnd;
         return {
           key: `${from + relIdx}:${dl.oldLineNumber ?? 'n'}:${dl.newLineNumber ?? 'n'}`,
           line: dl,
-          tokens: tokenizeLine(dl.content, lang),
+          tokens: sliceTokens[relIdx] ?? [],
           isTarget
         };
       });
@@ -4579,6 +5087,7 @@ interface InlineFindingCardProps {
   ) => Promise<void>;
   onDeleteManual: (findingId: string) => Promise<void>;
   onBatchUpdateRule: (ruleId: string, decision: FindingDecision) => void;
+  onDisableRuleForProject?: (finding: Finding) => void;
   onPeekFile: (filePath: string, line: number, title?: string, subtitle?: string) => void;
   onCreateRule: (finding: Finding) => void;
   onCopySuccess: (label: string) => void;
@@ -4590,7 +5099,6 @@ interface InlineFindingCardProps {
   onOpenInEditor?: (filePath: string, line?: number) => void;
   editorLabel?: string;
   onOpenAiBudget?: () => void;
-  onOpenCrossExam?: () => void;
   onOpenPrHealer?: () => void;
   showFileLocationBadge?: boolean;
   codeExpanded?: boolean;
@@ -4616,6 +5124,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     onUpdate,
     onDeleteManual,
     onBatchUpdateRule,
+    onDisableRuleForProject,
     onPeekFile,
     onCreateRule,
     onCopySuccess,
@@ -4627,7 +5136,6 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
     onOpenInEditor,
     editorLabel,
     onOpenAiBudget,
-    onOpenCrossExam,
     onOpenPrHealer,
     showFileLocationBadge = false,
     codeExpanded = false,
@@ -4716,10 +5224,11 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
           splitMenu === 'accept' ? acceptGroupRef.current : dismissGroupRef.current;
         if (!anchor) return;
         const rect = anchor.getBoundingClientRect();
-        const estimatedWidth = 264;
+        const estimatedWidth = 296;
         const left = Math.max(8, Math.min(rect.left, window.innerWidth - estimatedWidth - 8));
         const spaceBelow = window.innerHeight - rect.bottom;
-        const openUpward = spaceBelow < 88 && rect.top > 96;
+        const estimatedHeight = splitMenu === 'dismiss' ? 148 : 88;
+        const openUpward = spaceBelow < estimatedHeight && rect.top > estimatedHeight + 12;
         if (openUpward) {
           setSplitMenuPos({ bottom: window.innerHeight - rect.top + 4, left });
         } else {
@@ -5164,54 +5673,6 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               </span>
             )}
 
-            {/* Feature #1: Cross-Examination Council Verdict Pill */}
-            {finding.crossExam && finding.crossExam.status !== 'single-model' && (() => {
-              const isDeterministic = finding.crossExam.defenseProvider === 'deterministic';
-              const label =
-                finding.crossExam.status === 'verified-consensus'
-                  ? isDeterministic
-                    ? 'Kiểm chứng tĩnh'
-                    : 'Xác thực kép 2/2'
-                  : finding.crossExam.status === 'disputed'
-                    ? isDeterministic
-                      ? 'Cần kiểm tra (tĩnh)'
-                      : 'Tranh luận (Claude ↔ Codex)'
-                    : isDeterministic
-                      ? 'Bác bỏ (Kiểm chứng tĩnh)'
-                      : 'Bị bác bỏ (Refuted)';
-              const realBugPct = Math.round(
-                Math.max(0, Math.min(1, finding.crossExam.confidenceAfter)) * 100
-              );
-              return (
-                <span
-                  data-ui-guide="studio-cross-exam-verdict"
-                  title={`${finding.crossExam.judgeVerdict}\nKhả năng là lỗi thật sau phản biện: ${realBugPct}%`}
-                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
-                    finding.crossExam.status === 'verified-consensus'
-                      ? isDeterministic
-                        ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                      : finding.crossExam.status === 'disputed'
-                        ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                  }`}
-                >
-                  <Scale className="h-2.5 w-2.5 shrink-0" />
-                  <span>{label}</span>
-                </span>
-              );
-            })()}
-
-            {/* Feature #5: Team Review Memory Citation Pill */}
-            {finding.teamMemoryCitation && (
-              <span
-                title={`Trích dẫn từ Bộ nhớ Review của Team: ${finding.teamMemoryCitation}`}
-                className="inline-flex items-center gap-1 rounded-md bg-violet-500/12 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300"
-              >
-                <Brain className="h-2.5 w-2.5 shrink-0" />
-                <span>Team Memory: {finding.teamMemoryCitation}</span>
-              </span>
-            )}
           </div>
 
           <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
@@ -5514,7 +5975,22 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                 </div>
               ) : (
                 <pre className="whitespace-pre-wrap break-words px-2.5 pb-2.5 pt-1 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
-                  {cleanedSuggestion}
+                  {tokenizeLines(cleanedSuggestion.split('\n'), detectLanguage(finding.filePath)).map(
+                    (lineToks, lineIdx, arr) => (
+                      <React.Fragment key={lineIdx}>
+                        {lineToks.map((tok, tIdx) =>
+                          tok.className ? (
+                            <span key={tIdx} className={tok.className}>
+                              {tok.text}
+                            </span>
+                          ) : (
+                            <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
+                          )
+                        )}
+                        {lineIdx < arr.length - 1 ? '\n' : null}
+                      </React.Fragment>
+                    )
+                  )}
                 </pre>
               )}
             </div>
@@ -5637,8 +6113,16 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-1.5">
             {(() => {
-              const showSameRuleSplit =
+              const showAcceptSplit =
                 finding.decision === 'pending' && sameRulePendingCount >= 2;
+              const showDismissSameRule =
+                finding.decision === 'pending' && sameRulePendingCount >= 2;
+              const showDisableRuleForProject =
+                Boolean(onDisableRuleForProject) && canDisableRuleForProject(finding);
+              const showDismissSplit = showDismissSameRule || showDisableRuleForProject;
+              const showSplitPopover =
+                (splitMenu === 'accept' && showAcceptSplit) ||
+                (splitMenu === 'dismiss' && showDismissSplit);
               return (
                 <>
                   {/* Split Button: Chấp nhận (+ caret batch same-rule) */}
@@ -5661,7 +6145,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                         void runPatch({ decision: isAccepted ? 'pending' : 'accepted' });
                       }}
                       className={`inline-flex items-center gap-1.5 py-1 pl-2.5 ${
-                        showSameRuleSplit ? 'pr-2' : 'pr-2.5'
+                        showAcceptSplit ? 'pr-2' : 'pr-2.5'
                       } text-[11px] font-semibold transition-colors hover:bg-emerald-500/15 active:bg-emerald-500/22 disabled:opacity-50 dark:hover:bg-emerald-400/15`}
                     >
                       <motion.span
@@ -5680,7 +6164,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                         </kbd>
                       )}
                     </motion.button>
-                    {showSameRuleSplit && (
+                    {showAcceptSplit && (
                       <>
                         <span
                           aria-hidden="true"
@@ -5715,7 +6199,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                     )}
                   </div>
 
-                  {/* Split Button: Bỏ qua (+ caret batch same-rule) */}
+                  {/* Split Button: Bỏ qua (+ caret batch same-rule / tắt rule cho dự án) */}
                   <div
                     ref={dismissGroupRef}
                     data-ui-guide="finding-dismiss-btn"
@@ -5737,7 +6221,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                         });
                       }}
                       className={`inline-flex items-center gap-1.5 py-1 pl-2.5 ${
-                        showSameRuleSplit ? 'pr-2' : 'pr-2.5'
+                        showDismissSplit ? 'pr-2' : 'pr-2.5'
                       } text-[11px] font-medium transition-colors hover:bg-slate-200/80 hover:text-slate-900 active:bg-slate-200 disabled:opacity-50 dark:hover:bg-white/[0.07] dark:hover:text-[var(--text-primary)]`}
                     >
                       <XCircle className="h-3.5 w-3.5" />
@@ -5748,7 +6232,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                         </kbd>
                       )}
                     </motion.button>
-                    {showSameRuleSplit && (
+                    {showDismissSplit && (
                       <>
                         <span
                           aria-hidden="true"
@@ -5758,10 +6242,18 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                           type="button"
                           data-ui-guide="finding-same-rule-dismiss"
                           disabled={batchBusy || busy}
-                          aria-label={`Tùy chọn bỏ qua ${sameRulePendingCount} chỗ cùng rule`}
+                          aria-label={
+                            showDismissSameRule
+                              ? `Tùy chọn bỏ qua ${sameRulePendingCount} chỗ cùng rule hoặc tắt rule cho dự án`
+                              : `Tắt rule ${finding.ruleId} cho dự án`
+                          }
                           aria-haspopup="menu"
                           aria-expanded={splitMenu === 'dismiss'}
-                          title={`Bỏ qua cả ${sameRulePendingCount} chỗ cùng rule (${finding.ruleId})`}
+                          title={
+                            showDismissSameRule
+                              ? `Bỏ qua cả ${sameRulePendingCount} chỗ cùng rule hoặc tắt rule cho dự án (${finding.ruleId})`
+                              : `Tắt rule "${finding.ruleId}" cho dự án từ các lần quét sau`
+                          }
                           onClick={(e) => {
                             e.stopPropagation();
                             setMoreOpen(false);
@@ -5784,8 +6276,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                   </div>
 
                   {/* Portaled Dropdown for Split Buttons */}
-                  {showSameRuleSplit &&
-                    splitMenu &&
+                  {showSplitPopover &&
                     splitMenuPos &&
                     typeof document !== 'undefined' &&
                     createPortal(
@@ -5801,7 +6292,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                             : { bottom: `${splitMenuPos.bottom}px` })
                         }}
                         onClick={(e) => e.stopPropagation()}
-                        className="prism-modal animate-fade-slide-up z-[85] min-w-[232px] max-w-[310px] rounded-xl border border-slate-200/90 p-1 dark:border-white/10"
+                        className="prism-modal animate-fade-slide-up z-[85] min-w-[248px] max-w-[320px] rounded-xl border border-slate-200/90 p-1 dark:border-white/10"
                       >
                         {splitMenu === 'accept' ? (
                           <button
@@ -5825,26 +6316,63 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
                             </div>
                           </button>
                         ) : (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            disabled={batchBusy}
-                            onClick={() => {
-                              setSplitMenu(null);
-                              onBatchUpdateRule(finding.ruleId, 'dismissed');
-                            }}
-                            className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-rose-500/10 disabled:opacity-50 dark:hover:bg-rose-500/14"
-                          >
-                            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
-                            <div className="min-w-0 flex-1">
-                              <div className="text-[11.5px] font-semibold text-[var(--text-primary)]">
-                                Bỏ qua cả {sameRulePendingCount} chỗ cùng rule
-                              </div>
-                              <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                                {finding.ruleId}
-                              </div>
-                            </div>
-                          </button>
+                          <>
+                            {showDismissSameRule && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                disabled={batchBusy}
+                                onClick={() => {
+                                  setSplitMenu(null);
+                                  onBatchUpdateRule(finding.ruleId, 'dismissed');
+                                }}
+                                className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-rose-500/10 disabled:opacity-50 dark:hover:bg-rose-500/14"
+                              >
+                                <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                                    Bỏ qua cả {sameRulePendingCount} chỗ cùng rule
+                                  </div>
+                                  <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                    {finding.ruleId} · Chỉ PR này
+                                  </div>
+                                </div>
+                              </button>
+                            )}
+                            {showDismissSameRule && showDisableRuleForProject && (
+                              <div
+                                role="separator"
+                                className="my-1 border-t border-slate-200/80 dark:border-white/[0.08]"
+                              />
+                            )}
+                            {showDisableRuleForProject && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                disabled={batchBusy || busy}
+                                onClick={() => {
+                                  setSplitMenu(null);
+                                  onDisableRuleForProject?.(finding);
+                                }}
+                                className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-amber-500/12 disabled:opacity-50 dark:hover:bg-amber-500/16"
+                              >
+                                <Ban className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-[11.5px] font-semibold text-amber-800 dark:text-amber-300">
+                                    Tắt rule này cho dự án
+                                  </div>
+                                  <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                    {finding.ruleId}
+                                  </div>
+                                  <div className="mt-0.5 text-[10px] leading-snug text-[var(--text-muted)]">
+                                    {sameRulePendingCount >= 2
+                                      ? `Bỏ qua ${sameRulePendingCount} chỗ & các lần quét sau`
+                                      : 'Bỏ qua từ các lần quét sau (bật lại trong Rule Studio)'}
+                                  </div>
+                                </div>
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>,
                       document.body
@@ -5929,24 +6457,8 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             )}
 
             {/* Contextual AI Studio Discovery for Critical Findings */}
-            {finding.severity === 'critical' && finding.decision === 'pending' && (
+            {finding.severity === 'critical' && finding.decision === 'pending' && onOpenPrHealer && (
               <>
-                {onOpenCrossExam && (
-                  <button
-                    type="button"
-                    data-ui-guide="finding-cross-exam-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenCrossExam();
-                    }}
-                    title="Mở Thẩm phán AI (Claude × Codex) để thẩm định sâu lỗi Nghiêm trọng này"
-                    className="inline-flex items-center gap-1 rounded-lg bg-violet-500/12 px-2 py-1 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/22 dark:text-violet-300"
-                  >
-                    <Scale className="h-3 w-3" />
-                    <span>Thẩm phán</span>
-                    <AiBadge size="xs" hideIcon />
-                  </button>
-                )}
                 {onOpenPrHealer && (
                   <button
                     type="button"

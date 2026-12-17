@@ -569,6 +569,17 @@ export class WorkspaceRunnerManager {
       totalLogLines: 1,
     };
 
+    // Prevent duplicate concurrent execution of the exact same preset in the same workspace
+    if (req.presetId) {
+      const existingIds = this.workspaceProcessIds.get(workspaceId) ?? [];
+      for (const existingId of existingIds) {
+        const existing = this.processes.get(existingId);
+        if (existing && existing.info.status === 'running' && existing.info.presetId === req.presetId) {
+          return this.cloneInfo(existing.info);
+        }
+      }
+    }
+
     const child = spawn(command, {
       cwd: targetReal,
       shell: true,
@@ -603,36 +614,49 @@ export class WorkspaceRunnerManager {
     }
     this.workspaceProcessIds.set(workspaceId, wsIds);
 
-    const appendLines = (chunk: Buffer, prefix = '') => {
+    let stdoutRemainder = '';
+    let stderrRemainder = '';
+    const emitSingleLine = (rawLine: string, prefix = '') => {
+      const line = rawLine.replace(/\r$/, '').slice(0, MAX_LINE_CHARS);
+      if (line.length === 0) return;
+      const formatted = prefix ? `${prefix}${line}` : line;
+      info.logs.push(formatted);
+      info.totalLogLines += 1;
+      if (info.logs.length > MAX_LOG_LINES) {
+        info.logs.splice(0, info.logs.length - MAX_LOG_LINES);
+      }
+      const urls = extractLocalUrlsFromLogLine(line);
+      for (const u of urls) {
+        if (!info.detectedUrls.includes(u)) {
+          info.detectedUrls.push(u);
+        }
+      }
+      this.emit(workspaceId, {
+        type: 'process-log',
+        workspaceId,
+        processId: id,
+        line: formatted,
+        detectedUrls: [...info.detectedUrls],
+      });
+    };
+
+    const appendChunk = (chunk: Buffer, isStderr: boolean) => {
       const cleaned = stripAnsi(chunk.toString('utf8'));
-      const rawLines = cleaned.split('\n');
-      for (const rawLine of rawLines) {
-        const line = rawLine.slice(0, MAX_LINE_CHARS);
-        if (line.length === 0) continue;
-        const formatted = prefix ? `${prefix}${line}` : line;
-        info.logs.push(formatted);
-        info.totalLogLines += 1;
-        if (info.logs.length > MAX_LOG_LINES) {
-          info.logs.splice(0, info.logs.length - MAX_LOG_LINES);
-        }
-        const urls = extractLocalUrlsFromLogLine(line);
-        for (const u of urls) {
-          if (!info.detectedUrls.includes(u)) {
-            info.detectedUrls.push(u);
-          }
-        }
-        this.emit(workspaceId, {
-          type: 'process-log',
-          workspaceId,
-          processId: id,
-          line: formatted,
-          detectedUrls: [...info.detectedUrls],
-        });
+      const combined = (isStderr ? stderrRemainder : stdoutRemainder) + cleaned;
+      const parts = combined.split('\n');
+      const trailing = parts.pop() ?? '';
+      if (isStderr) {
+        stderrRemainder = trailing.slice(0, MAX_LINE_CHARS * 2);
+      } else {
+        stdoutRemainder = trailing.slice(0, MAX_LINE_CHARS * 2);
+      }
+      for (const rawLine of parts) {
+        emitSingleLine(rawLine);
       }
     };
 
-    child.stdout?.on('data', (buf: Buffer) => appendLines(buf));
-    child.stderr?.on('data', (buf: Buffer) => appendLines(buf));
+    child.stdout?.on('data', (buf: Buffer) => appendChunk(buf, false));
+    child.stderr?.on('data', (buf: Buffer) => appendChunk(buf, true));
 
     child.on('error', (err) => {
       info.status = 'error';
@@ -644,6 +668,14 @@ export class WorkspaceRunnerManager {
     });
 
     child.on('close', (code) => {
+      if (stdoutRemainder) {
+        emitSingleLine(stdoutRemainder);
+        stdoutRemainder = '';
+      }
+      if (stderrRemainder) {
+        emitSingleLine(stderrRemainder);
+        stderrRemainder = '';
+      }
       info.exitCode = code;
       info.completedAt = new Date().toISOString();
       if (record.killRequested) {

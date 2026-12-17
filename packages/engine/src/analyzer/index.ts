@@ -21,8 +21,4 @@ export {
   type AstGrepMatch
 } from './ast-grep-runner.js';
 export { buildArchitectureGraph } from './architecture-graph.js';
-export {
-  buildArchifyBundle,
-  exportArchifyStandaloneHtml,
-  validateDiagramLayout
-} from './archify-engine.js';
+export { buildArchifyBundle } from './archify-engine.js';

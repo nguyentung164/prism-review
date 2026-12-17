@@ -43,15 +43,6 @@ export interface PrBriefingModalProps {
   editorLabel?: string;
 }
 
-function slugifySummaryFilename(title: string): string {
-  const slug = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
-  return slug || 'pr-summary';
-}
-
 function normalizeJumpFilePath(rawPath: string): string {
   return rawPath.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
 }
@@ -94,8 +85,6 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<PrBriefingTab>(initialTab);
   const [showAllDuplicates, setShowAllDuplicates] = useState(false);
-  const [exportingHtml, setExportingHtml] = useState(false);
-  const [exportedHtml, setExportedHtml] = useState(false);
   const [fetchedGraph, setFetchedGraph] = useState<{
     runId: string;
     revision: string;
@@ -136,31 +125,6 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     }
   }, [open, initialTab]);
 
-  const handleExportHtmlSummary = useCallback(async () => {
-    if (!run || exportingHtml) return;
-    setExportingHtml(true);
-    try {
-      const res = await apiClient.getPrWalkthrough(run.id);
-      const html = res.walkthrough?.standaloneHtml;
-      if (!html) return;
-      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `prism-summary-${slugifySummaryFilename(run.pr.title)}.html`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setExportedHtml(true);
-      window.setTimeout(() => setExportedHtml(false), 2200);
-    } catch {
-      // ignore if engine offline or download unsupported
-    } finally {
-      setExportingHtml(false);
-    }
-  }, [run, exportingHtml]);
-
   // Reset local modal state cleanly when run.id changes or run revision mutates (e.g. AI completion / finding triage)
   useEffect(() => {
     const nextRunId = run?.id ?? null;
@@ -173,7 +137,6 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
       setFetchedArchifyBundle(null);
       setFetchedGraph(null);
       setGraphLoading(false);
-      setExportedHtml(false);
       return;
     }
 
@@ -529,26 +492,6 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                 {run.deltaSummary.added} mới
               </span>
             )}
-            {activeTab === 'overview' && (
-              <button
-                type="button"
-                disabled={exportingHtml}
-                onClick={() => void handleExportHtmlSummary()}
-                title="Tải báo cáo tóm tắt PR dạng HTML độc lập để chia sẻ với Tech Lead / QA"
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
-              >
-                {exportingHtml ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : exportedHtml ? (
-                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                ) : (
-                  <Download className="h-3 w-3" />
-                )}
-                <span className="whitespace-nowrap">
-                  {exportedHtml ? 'Đã tải HTML' : 'Xuất HTML'}
-                </span>
-              </button>
-            )}
           </div>
         </div>
       ) : (
@@ -644,25 +587,6 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
                 )}
               </button>
             </div>
-
-            {activeTab === 'overview' && (
-              <button
-                type="button"
-                disabled={exportingHtml}
-                onClick={() => void handleExportHtmlSummary()}
-                title="Tải báo cáo tóm tắt PR dạng HTML độc lập để chia sẻ với Tech Lead / QA"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] disabled:opacity-50"
-              >
-                {exportingHtml ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : exportedHtml ? (
-                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                ) : (
-                  <Download className="h-3 w-3" />
-                )}
-                <span>{exportedHtml ? 'Đã tải HTML' : 'Xuất tóm tắt HTML'}</span>
-              </button>
-            )}
           </div>
         </div>
       )}

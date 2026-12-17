@@ -14,14 +14,11 @@ import {
 } from '@prism/shared';
 import { generateFixPrompt } from './ai/fix-prompt.js';
 import { buildArchifyBundle, scanRepoDNA } from './analyzer/index.js';
-import { installMcpForClient } from './mcp/mcp-installer.js';
 import { startPrismMcpStdioServer } from './mcp/mcp-server.js';
 import { ReviewPipelineManager } from './pipeline.js';
 import { startServer } from './server.js';
 import { closeDb, getDb } from './storage/db.js';
-import { runLocalVerificationBenchmark } from './testing/benchmark-runner.js';
 import { runPrRuntimeVerification } from './testing/playwright-runner.js';
-import { generateIntentDrivenTestPlan } from './testing/prd-intent-planner.js';
 import { generatePrTestPlan } from './testing/pr-test-planner.js';
 import { analyzePrSelfHealing } from './testing/self-healer.js';
 
@@ -73,7 +70,7 @@ function readCliVersion(): string {
   } catch {
     // ignore and use fallback version
   }
-  return '0.1.10';
+  return '0.1.11';
 }
 
 function printHelp(): void {
@@ -397,12 +394,42 @@ async function waitForEngine(engineUrl: string, timeoutMs = 5000): Promise<boole
   return false;
 }
 
+function readLocalEngineSessionToken(port: number): string | undefined {
+  const fromEnv = process.env.PRISM_ENGINE_TOKEN?.trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const sessionPath = path.join(os.homedir(), '.prism-review', 'engine-session.json');
+    if (!fs.existsSync(sessionPath)) return undefined;
+    const parsed = JSON.parse(fs.readFileSync(sessionPath, 'utf8')) as {
+      port?: unknown;
+      token?: unknown;
+    };
+    if (
+      typeof parsed.token === 'string' &&
+      parsed.token.trim().length > 0 &&
+      (typeof parsed.port !== 'number' || parsed.port === port)
+    ) {
+      return parsed.token.trim();
+    }
+  } catch {
+    // ignore unreadable session file
+  }
+  return undefined;
+}
+
 async function postLaunchTarget(
   engineUrl: string,
   target: LaunchTarget
 ): Promise<{ ok: boolean; status?: number; error?: string }> {
   try {
-    const authToken = process.env.PRISM_ENGINE_TOKEN?.trim();
+    let parsedPort = DEFAULT_ENGINE_PORT;
+    try {
+      const u = new URL(engineUrl);
+      if (u.port) parsedPort = Number(u.port);
+    } catch {
+      // use default
+    }
+    const authToken = readLocalEngineSessionToken(parsedPort);
     const res = await fetch(`${engineUrl}${API_ROUTES.LAUNCH_TARGET}`, {
       method: 'POST',
       headers: {
@@ -750,53 +777,44 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === 'install-mcp') {
-    const client = positionals[0] as 'cursor' | 'claude-code' | 'codex' | 'windsurf' | 'vscode' | undefined;
-    const valid = new Set(['cursor', 'claude-code', 'codex', 'windsurf', 'vscode']);
-    if (!client || !valid.has(client)) {
-      console.error('Usage: prism install-mcp <cursor|claude-code|codex|windsurf|vscode>');
-      process.exitCode = 1;
-      return;
-    }
-    const res = installMcpForClient(client);
-    console.log(`[PrismReview MCP] ${res.action.toUpperCase()} (${res.client}): ${res.configPath}`);
-    if (res.backupPath) console.log(`  Backup: ${res.backupPath}`);
-    console.log(`  ${res.message}`);
-    return;
-  }
-
-  if (command === 'benchmark') {
-    const repoPath = path.resolve(expandHome(positionals[0] || process.cwd()));
-    const report = await runLocalVerificationBenchmark(repoPath);
-    if (flags.get('json') === true) {
-      console.log(JSON.stringify(report, null, 2));
-      return;
-    }
-    console.log(`\nPrismReview Local Verification Benchmark (${report.repoPath})`);
-    console.log(
-      `  Baseline: ${report.avgBaselinePassRate}% -> Final: ${report.avgFinalPassRate}% (+${report.deltaPct}%) · Avg ${report.avgDurationMs}ms\n`
-    );
-    for (const c of report.cases) {
-      console.log(
-        `  ${c.passed ? '✓' : '✗'} ${c.name}: ${c.baselinePassRate}% -> ${c.finalPassRate}% (healed=${c.healedCount}, ${c.durationMs}ms)`
-      );
-    }
-    return;
-  }
-
   if (command === 'ci') {
     const repoPath = path.resolve(expandHome(positionals[0] || process.cwd()));
     const prRaw = flags.get('pr');
     const prNumber = typeof prRaw === 'string' && Number.isFinite(Number(prRaw)) ? Number(prRaw) : undefined;
     const baseRef = typeof flags.get('base') === 'string' ? (flags.get('base') as string) : undefined;
     const headRef = typeof flags.get('head') === 'string' ? (flags.get('head') as string) : undefined;
-    const provider =
-      typeof flags.get('provider') === 'string'
-        ? (flags.get('provider') as ReviewProvider)
-        : 'ast-only';
+    const rawProvider = flags.get('provider');
+    const ALLOWED_CI_PROVIDERS = new Set<ReviewProvider>([
+      'ast-only',
+      'claude-cli',
+      'codex-cli',
+      'both'
+    ]);
+    if (
+      typeof rawProvider === 'string' &&
+      !ALLOWED_CI_PROVIDERS.has(rawProvider as ReviewProvider)
+    ) {
+      console.error(
+        `[PrismReview CI] Invalid --provider "${rawProvider}". Allowed: ast-only, claude-cli, codex-cli, both.`
+      );
+      process.exitCode = 1;
+      return;
+    }
+    const provider: ReviewProvider =
+      typeof rawProvider === 'string' ? (rawProvider as ReviewProvider) : 'ast-only';
+
+    const rawFailOn = flags.get('fail-on');
+    const ALLOWED_FAIL_ON = new Set(['critical', 'high', 'medium']);
+    if (typeof rawFailOn === 'string' && !ALLOWED_FAIL_ON.has(rawFailOn)) {
+      console.error(
+        `[PrismReview CI] Invalid --fail-on "${rawFailOn}". Allowed: critical, high, medium.`
+      );
+      process.exitCode = 1;
+      return;
+    }
     const failOn =
-      typeof flags.get('fail-on') === 'string'
-        ? (flags.get('fail-on') as 'critical' | 'high' | 'medium')
+      typeof rawFailOn === 'string'
+        ? (rawFailOn as 'critical' | 'high' | 'medium')
         : 'critical';
     const verifyUrl =
       typeof flags.get('verify-url') === 'string' ? (flags.get('verify-url') as string) : undefined;
@@ -808,10 +826,39 @@ async function main(): Promise<void> {
         : typeof flags.get('prd-file') === 'string'
           ? (flags.get('prd-file') as string)
           : undefined;
-    const prdMarkdown =
-      prdFile && fs.existsSync(path.resolve(expandHome(prdFile)))
-        ? fs.readFileSync(path.resolve(expandHome(prdFile)), 'utf8')
-        : undefined;
+    let prdMarkdown: string | undefined;
+    if (prdFile) {
+      const resolvedPrd = path.resolve(expandHome(prdFile));
+      if (!fs.existsSync(resolvedPrd)) {
+        console.error(`[PrismReview CI] Error: --prd file not found: ${resolvedPrd}`);
+        process.exitCode = 1;
+        return;
+      }
+      prdMarkdown = fs.readFileSync(resolvedPrd, 'utf8');
+    }
+
+    const detectDefaultBaseRef = (): string => {
+      try {
+        const sym = spawnSync('git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], {
+          cwd: repoPath,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore']
+        });
+        if (sym.status === 0 && sym.stdout.trim()) {
+          return sym.stdout.trim().replace(/^origin\//, '');
+        }
+        for (const candidate of ['main', 'master']) {
+          const check = spawnSync('git', ['rev-parse', '--verify', candidate], {
+            cwd: repoPath,
+            stdio: 'ignore'
+          });
+          if (check.status === 0) return candidate;
+        }
+      } catch {
+        // fallback below
+      }
+      return 'main';
+    };
 
     const db = getDb();
     try {
@@ -819,7 +866,7 @@ async function main(): Promise<void> {
       const { runId } = await pipeline.startReview({
         repoPath,
         prNumber,
-        baseRef: prNumber ? undefined : baseRef ?? 'main',
+        baseRef: prNumber ? undefined : baseRef ?? detectDefaultBaseRef(),
         headRef: prNumber ? undefined : headRef ?? 'HEAD',
         provider
       });
@@ -849,19 +896,36 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         return;
       }
+      if (run.status !== 'completed') {
+        const reason = run.error || `Run ended with status "${run.status}"`;
+        if (flags.get('json') === true) {
+          console.log(
+            JSON.stringify(
+              {
+                passed: false,
+                runId: run.id,
+                status: run.status,
+                error: reason
+              },
+              null,
+              2
+            )
+          );
+        } else {
+          console.error(`[PrismReview CI] FAIL · Review run did not complete (${run.status}): ${reason}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
 
       let verification: Awaited<ReturnType<typeof runPrRuntimeVerification>> | undefined;
-      if (verifyUrl || apiUrl) {
-        const plan = await generateIntentDrivenTestPlan(run, {
-          baseUrl: verifyUrl,
-          prdMarkdown,
-          includeRegressionMemory: true
+      if (verifyUrl) {
+        const plan = generatePrTestPlan(run, {
+          baseUrl: verifyUrl
         });
         verification = await runPrRuntimeVerification(run, plan, {
           baseUrl: verifyUrl,
-          prdMarkdown,
-          includeBackendApi: Boolean(apiUrl || verifyUrl),
-          apiBaseUrl: apiUrl ?? verifyUrl
+          prdMarkdown
         });
       }
 

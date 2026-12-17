@@ -16,6 +16,7 @@ import {
 } from '../analyzer/angular-ast-rules.js';
 import {
   inferAstGrepLanguageKey,
+  isSupportedAstGrepFile,
   matchAstGrepInContent,
   validateAstGrepPattern,
 } from '../analyzer/ast-grep-runner.js';
@@ -731,6 +732,7 @@ function inferRuleAstGrepLanguage(rule: ReviewRule): NonNullable<ReviewRule['ast
     if (positives.every((g) => /\.(html|htm)$/i.test(g))) return 'html';
     if (positives.every((g) => /\.(scss|sass|css|less)$/i.test(g))) return 'css';
     if (positives.every((g) => /\.(tsx|jsx)$/i.test(g))) return 'tsx';
+    if (positives.every((g) => /\.(js|mjs|cjs)$/i.test(g))) return 'javascript';
   }
   return 'typescript';
 }
@@ -1233,6 +1235,7 @@ export function dryRunRule(req: DryRunRuleRequest, run?: ReviewRun | null): DryR
         }
 
         if (rule.engine === 'ast-grep' && rule.pattern) {
+          if (!isSupportedAstGrepFile(normPath)) continue;
           const fileLang = inferAstGrepLanguageKey(rule.astGrepLanguage, normPath);
           const fullContent = getFileContentForDryRun(file, req.repoPath, run);
           const addedLineSet = new Set(addedEntries.map((e) => e.line));

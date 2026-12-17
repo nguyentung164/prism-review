@@ -33,14 +33,23 @@ import type {
   SelfHealingProposal,
   SelfHealingStrategy,
 } from '@prism/shared';
-import {
-  isAllowedApiHostname,
-  runBackendApiVerification,
-  validateApiBaseUrl,
-} from './api-runner.js';
 import { loadAuthStorageState } from './auth-profiles.js';
-import { recordVerificationRegressions } from './regression-memory.js';
 import { findSpecFileMatchForSelector, hasSemanticActionConflict } from './self-healer.js';
+
+function isAllowedApiHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.local')) {
+    return true;
+  }
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
 
 // ============================================================================
 // Constants & Internal Types
@@ -48,7 +57,7 @@ import { findSpecFileMatchForSelector, hasSemanticActionConflict } from './self-
 
 const MAX_TEST_CASES = 10;
 const LIVE_PROBE_TIMEOUT_MS = 1500;
-const LIVE_STEP_TIMEOUT_MS = 4000;
+const LIVE_STEP_TIMEOUT_MS = 15000;
 const SANDBOX_STEP_TIMEOUT_MS = 220;
 const SANDBOX_CONCURRENCY = 4;
 const LIVE_CONCURRENCY = 2;
@@ -2788,6 +2797,14 @@ async function executeTestCaseInContext(params: {
       if (errText === 'net::ERR_ABORTED' && !isApiRequestUrl(url, resourceType)) {
         return;
       }
+      // Do not falsely fail live apps when the CDP SSRF guard blocks external third-party assets (fonts/CDN/analytics).
+      if (
+        errText === 'net::ERR_BLOCKED_BY_CLIENT' &&
+        resourceType !== 'document' &&
+        !isApiRequestUrl(url, resourceType)
+      ) {
+        return;
+      }
       diagnostics.push({
         kind: 'network-error',
         message: `Network request failed (${errText}) on ${req.method()} ${url}`,
@@ -3131,7 +3148,10 @@ async function executeTestCaseInContext(params: {
     const hasPageError = diagnostics.some((d) => d.kind === 'page-error');
     const hasConsoleError = diagnostics.some((d) => d.kind === 'console-error');
     const has5xxNetworkError = diagnostics.some(
-      (d) => d.kind === 'network-error' && ((d.statusCode ?? 0) >= 500 || d.statusCode === undefined),
+      (d) =>
+        d.kind === 'network-error' &&
+        ((d.statusCode ?? 0) >= 500 ||
+          (d.statusCode === undefined && !d.message.includes('ERR_BLOCKED_BY_CLIENT'))),
     );
     const expectsConsoleClean =
       tc.category === 'console-health' ||
@@ -3471,19 +3491,6 @@ export async function runPrRuntimeVerification(
   // 3. Extract PR diff data-testid rename hints for Autify-style self-healing
   const renameHints = extractRenamedTestIds(run);
 
-  // 3b. Validate explicit apiBaseUrl (SSRF guard) and authProfileId BEFORE launching browser — never swallow errors
-  if (req?.includeBackendApi && req.apiBaseUrl?.trim()) {
-    try {
-      validateApiBaseUrl(req.apiBaseUrl.trim());
-    } catch (ssrfErr) {
-      const err = new Error(
-        ssrfErr instanceof Error ? ssrfErr.message : String(ssrfErr),
-      ) as Error & { statusCode?: number };
-      err.statusCode = 400;
-      throw err;
-    }
-  }
-
   let loadedAuth: Awaited<ReturnType<typeof loadAuthStorageState>> = null;
   if (req?.authProfileId && req.authProfileId.trim().length > 0) {
     try {
@@ -3672,27 +3679,15 @@ export async function runPrRuntimeVerification(
       ),
     };
 
-    // Optional Backend API Functional & Security verification alongside FE E2E
-    let apiReport: PrRuntimeVerificationRun['apiReport'];
-    const targetApiUrl = req?.apiBaseUrl?.trim() || (liveReachable ? effectiveBaseUrl : '');
-    if (req?.includeBackendApi && targetApiUrl) {
-      // RFC 6265 per-endpoint cookie filtering inside runBackendApiVerification (preserves path: '/api' cookies!)
-      apiReport = await runBackendApiVerification(run, {
-        apiBaseUrl: targetApiUrl,
-        storageStateCookies: loadedAuth?.storageState.cookies,
-        bearerToken: req.bearerToken,
-      });
-    }
-
     const overallStatus: PrRuntimeVerificationRun['status'] =
-      totals.failed > 0 || apiReport?.status === 'failed'
+      totals.failed > 0
         ? 'failed'
         : totals.healed > 0
           ? 'healed'
           : 'passed';
 
     const completedAt = new Date().toISOString();
-    const feFeedbackPrompt = buildAgentFeedbackPrompt(run, plan, {
+    const agentFeedbackPrompt = buildAgentFeedbackPrompt(run, plan, {
       mode,
       browserName: detectedBrowser.name,
       baseUrl: effectiveBaseUrl,
@@ -3701,10 +3696,6 @@ export async function runPrRuntimeVerification(
       results,
       fallbackReason,
     });
-    const agentFeedbackPrompt =
-      apiReport && apiReport.status === 'failed' && apiReport.agentFeedbackPrompt
-        ? `${feFeedbackPrompt}\n\n---\n\n${apiReport.agentFeedbackPrompt}`
-        : feFeedbackPrompt;
 
     const finalVerification: PrRuntimeVerificationRun & {
       fallbackReason?: string;
@@ -3727,7 +3718,6 @@ export async function runPrRuntimeVerification(
       totals,
       results,
       agentFeedbackPrompt,
-      ...(apiReport ? { apiReport } : {}),
       ...(loadedAuth
         ? {
             authProfileUsed: {
@@ -3739,15 +3729,6 @@ export async function runPrRuntimeVerification(
         : {}),
       ...(fallbackReason ? { fallbackReason } : {}),
     };
-
-    // Persist any newly caught runtime bugs into Regression Memory for future PR runs
-    if (mode === 'chromium-live' && (totals.failed > 0 || totals.healed > 0)) {
-      try {
-        recordVerificationRegressions(run, plan, finalVerification);
-      } catch {
-        // Non-fatal regression memory write failure
-      }
-    }
 
     return finalVerification;
   } finally {

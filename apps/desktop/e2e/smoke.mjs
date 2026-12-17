@@ -169,7 +169,8 @@ async function main() {
         PRISM_PORT: String(enginePort),
         PRISM_DB_PATH: dbPath,
         PRISM_DEMO_REPO_DIR: demoRepoDir,
-        PRISM_ENGINE_TOKEN: ''
+        PRISM_ENGINE_TOKEN: '',
+        PRISM_ALLOWED_ORIGINS: webUrl
       },
       stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -371,28 +372,14 @@ async function main() {
       'Live E2E should be runnable once a valid URL is entered');
     await shoot('verification-live');
 
-    const optionsToggle = runSection.getByRole('button', { name: /Tùy chọn lượt chạy/ });
-    await optionsToggle.click();
-    await runSection.getByText('Tự chữa selector').waitFor();
-    const apiCheck = runSection.getByRole('checkbox', { name: /Kiểm tra API cùng E2E/ });
-    await apiCheck.check();
-    await runSection.getByRole('button', { name: /Phiên đăng nhập/ }).click();
-    await shoot('verification-options');
-
-    const toolsToggle = runSection.getByRole('button', { name: 'Công cụ' });
-    await toolsToggle.click();
-    assert(await optionsToggle.getAttribute('aria-expanded') === 'false', 'Only one settings panel should be open');
-    assert(await runSection.getByText('API', { exact: true }).isVisible(), 'Active option summary should appear when options panel collapses');
-    await runSection.getByRole('button', { name: 'Chạy kiểm tra API', exact: true }).waitFor();
-    await runSection.getByRole('button', { name: /Xuất file Playwright vào repo/ }).waitFor();
-    await runSection.getByRole('button', { name: /Chạy benchmark mẫu/ }).waitFor();
-    await shoot('verification-tools');
-    await optionsToggle.click();
-    await apiCheck.uncheck();
-    await optionsToggle.click();
     await runSection.getByRole('textbox', { name: 'URL app thật' }).fill('');
     await sandboxMode.click();
-    log('Kiểm thử AI run controls verified.');
+    // Verify lean 3-tab Verification Studio (E2E, Self-Healing, MCP with 8 tools)
+    await page.getByRole('button', { name: /Autify/ }).first().click();
+    await page.getByRole('button', { name: /MCP/ }).first().click();
+    await page.getByText('8 tools').first().waitFor({ timeout: 10000 });
+    await page.getByRole('button', { name: /TestSprite/ }).first().click();
+    log('Kiểm thử AI run controls & lean 3-tab studio verified.');
 
     // Return to Code Diff
     await diffTab.click();
@@ -412,22 +399,124 @@ async function main() {
     }
     log('Autopilot modal verified.');
 
-    log('Step 7: Verifying the local review completion flow...');
+    log('Step 6b: Verifying pending-only filter & smart Next skipping resolved findings...');
     const runId = await page.evaluate(() => localStorage.getItem('prism-active-run-id'));
     assert(runId, 'Expected the demo run ID to be persisted');
-    const runResponse = await fetch(`${engineUrl}/api/runs/${encodeURIComponent(runId)}`);
+    const runUrl = `${engineUrl}/api/runs/${encodeURIComponent(runId)}`;
+    const runResponse = await fetch(runUrl);
     assert(runResponse.ok, 'Expected the demo run to be available');
     const demoRun = await runResponse.json();
     assert(demoRun.pr.source !== 'github-pr', 'Expected a local demo review');
-    const runUrl = `${engineUrl}/api/runs/${encodeURIComponent(runId)}`;
     const reviewableUnits = demoRun.units.filter((unit) =>
       unit.riskTier !== 'noise' && unit.files.some((file) => !file.isNoise)
     );
+    const unitIds = new Set(reviewableUnits.map((unit) => unit.id));
+    const pending = demoRun.findings.filter((finding) => !finding.shadow && finding.decision === 'pending');
+
+    const findingsByUnitFile = new Map();
+    for (const f of pending) {
+      if (!unitIds.has(f.unitId)) continue;
+      const key = `${f.unitId}::${f.filePath}`;
+      const list = findingsByUnitFile.get(key) || [];
+      list.push(f);
+      findingsByUnitFile.set(key, list);
+    }
+    const multiEntry = [...findingsByUnitFile.entries()].find(([, list]) => list.length >= 2);
+    if (multiEntry) {
+      const [multiKey, fileList] = multiEntry;
+      const multiUnitId = multiKey.split('::')[0];
+      const otherUnitPending = pending.find((f) => unitIds.has(f.unitId) && f.unitId !== multiUnitId);
+      assert(otherUnitPending, 'Expected pending findings in at least 2 units in the demo PR');
+
+      // Sort by line so we know which finding is first vs later in the file
+      const sortedFileList = [...fileList].sort((a, b) => a.line - b.line || a.id.localeCompare(b.id));
+      const fFirst = sortedFileList[0];
+      const fSecond = sortedFileList[1];
+      const restInUnit = pending.filter((f) => f.unitId === multiUnitId && f.id !== fFirst.id);
+
+      // Simulate same-rule batch having already dismissed all other findings in multiUnitId
+      const patchDecisions = async (items, decision) => {
+        if (items.length === 0) return;
+        const res = await fetch(`${runUrl}/findings/batch`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            updates: items.map((f) => ({ findingId: f.id, decision }))
+          })
+        });
+        assert(res.ok, `Batch decision update to ${decision} failed`);
+      };
+
+      await patchDecisions(restInUnit, 'dismissed');
+      await page.reload();
+      await diffTab.waitFor({ timeout: 15000 });
+
+      const sidebarUnitBtn = (id) => page.locator(`[data-unit-id=${JSON.stringify(id)}]`);
+      await sidebarUnitBtn(multiUnitId).click();
+      await page.locator(`[data-finding-id=${JSON.stringify(fFirst.id)}]`).waitFor({ timeout: 10000 });
+      assert(
+        (await page.locator(`[data-finding-id=${JSON.stringify(fSecond.id)}]`).count()) === 1,
+        'Resolved sibling finding should be visible when onlyPendingFindings is OFF'
+      );
+
+      // A. Press Next while on fFirst (the sole pending finding in multiUnitId):
+      //    must SKIP fSecond (already dismissed) and jump directly to another unit with pending bugs!
+      await page.getByRole('button', { name: 'Lỗi tiếp theo', exact: true }).click();
+      await page.waitForFunction(
+        (id) => !document.querySelector(`[data-finding-id=${JSON.stringify(id)}]`),
+        fFirst.id,
+        { timeout: 10000 }
+      );
+      assert(
+        (await page.locator(`[data-finding-id=${JSON.stringify(fSecond.id)}]`).count()) === 0,
+        'Smart Next must skip already-resolved finding in current file and jump to another file/unit'
+      );
+
+      // B. Go back to multiUnitId and toggle "Chưa xử lý" filter ON
+      await sidebarUnitBtn(multiUnitId).click();
+      await page.locator(`[data-finding-id=${JSON.stringify(fFirst.id)}]`).waitFor({ timeout: 10000 });
+      const onlyPendingBtn = page.getByTestId('diff-only-pending-toggle');
+      await onlyPendingBtn.click();
+      assert(
+        (await onlyPendingBtn.getAttribute('aria-pressed')) === 'true',
+        'Pending-only toggle should activate'
+      );
+      assert(
+        (await page.locator(`[data-finding-id=${JSON.stringify(fFirst.id)}]`).count()) === 1,
+        'Pending finding should remain visible when onlyPendingFindings is ON'
+      );
+      assert(
+        (await page.locator(`[data-finding-id=${JSON.stringify(fSecond.id)}]`).count()) === 0,
+        'Dismissed finding must be hidden when onlyPendingFindings is ON'
+      );
+      await page.getByTestId('sidebar-active-chips').getByRole('button', { name: 'Chưa xử lý' }).waitFor();
+
+      // C. Triage fFirst (the last pending finding in multiUnitId) via UI ("Bỏ qua"):
+      //    stability guard must keep multiUnitId open and display the resolved-file banner!
+      await page.locator(`[data-finding-id=${JSON.stringify(fFirst.id)}] button:has-text("Bỏ qua")`).first().click();
+      const resolvedBanner = page.getByTestId('diff-all-resolved-banner');
+      await resolvedBanner.waitFor({ timeout: 10000 });
+      await resolvedBanner.getByRole('button', { name: 'Lỗi chưa xử lý tiếp theo' }).click();
+      await page.waitForFunction(
+        (id) => !document.querySelector(`[data-unit-id=${JSON.stringify(id)}]`),
+        multiUnitId,
+        { timeout: 10000 }
+      );
+
+      // Turn filter OFF and restore all temporarily dismissed findings back to pending for Step 7
+      await onlyPendingBtn.click();
+      assert(
+        (await onlyPendingBtn.getAttribute('aria-pressed')) === 'false',
+        'Pending-only toggle should deactivate cleanly'
+      );
+      await patchDecisions([fFirst, ...restInUnit], 'pending');
+      log('Pending-only filter & smart Next verified.');
+    }
+
+    log('Step 7: Verifying the local review completion flow...');
     const highRiskUnits = reviewableUnits.filter((unit) => ['high', 'critical'].includes(unit.riskTier));
     assert(highRiskUnits.length > 0 && highRiskUnits.length < reviewableUnits.length,
       'Expected both high-risk and optional groups in the demo');
-    const unitIds = new Set(reviewableUnits.map((unit) => unit.id));
-    const pending = demoRun.findings.filter((finding) => !finding.shadow && finding.decision === 'pending');
     const remainingFinding = pending.find((finding) => unitIds.has(finding.unitId));
     assert(remainingFinding, 'Expected a pending finding in a reviewable group');
     const unreadHighRisk = highRiskUnits.find((unit) => unit.id !== remainingFinding.unitId);

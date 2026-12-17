@@ -1757,7 +1757,9 @@ fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
                     let pid = child.id();
                     terminate_pid(pid);
                     let mut exited = false;
-                    for _ in 0..30 {
+                    // Allow >= 4s so Node engine's workspaceRunner.stopAll() (2.5s grace) finishes cleanly
+                    // before SIGKILL, avoiding orphan dev servers holding ports.
+                    for _ in 0..80 {
                         match child.try_wait() {
                             Ok(Some(_)) => {
                                 exited = true;

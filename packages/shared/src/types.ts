@@ -29,6 +29,9 @@ export interface EnvironmentStatus {
 // ----------------------------------------------------------------------------
 
 export interface PrSummary {
+  baseCommitSha?: string;
+  /** What the author says the change does: the PR text, or the commit messages of a local range. */
+  description?: string;
   id: string; // e.g., "pr-412", "local-HEAD~1..HEAD", or "working-tree-all"
   source: 'github-pr' | 'local-branch' | 'local-commit-range' | 'working-tree';
   number?: number;
@@ -157,8 +160,27 @@ export type ReadingChapterId =
   | 'ui-components'
   | 'config-tests';
 
+/** One language, framework or library a project is built with. */
+export interface StackEntry {
+  /** Stable key rules refer to, e.g. `angular`, `spring`, `java`. */
+  id: string;
+  name: string;
+  /** Installed version from the lockfile, else the lowest the manifest allows; missing when neither says. */
+  version?: string;
+  /** The file that says so. */
+  source: string;
+}
+
+export interface ProjectProfile {
+  /** Folder of the project, `.` for the repository root, empty when no manifest covers the file. */
+  root: string;
+  stack: StackEntry[];
+}
+
 export interface AngularUnit {
   id: string;
+  /** The project this unit belongs to and what it is built with. */
+  project?: ProjectProfile;
   name: string; // e.g., "OrderCheckoutComponent" or "order-status.const.ts"
   basePath: string; // e.g., "src/app/features/orders/components/order-checkout/order-checkout"
   featureCluster: string; // e.g., "orders", "auth", "shared/constants"
@@ -287,7 +309,7 @@ export interface DuplicateMatch {
   newKind: AssetKind;
   newFilePath: string;
   newLine: number;
-  matchType: 'exact-name' | 'value-overlap' | 'structural' | 'semantic';
+  matchType: 'exact-name' | 'value-overlap' | 'structural' | 'semantic' | 'same-body';
   similarity: number; // 0..1
   overlappingValues: string[];
   existingAsset: RepoAsset;
@@ -336,6 +358,21 @@ export type FindingSource =
 
 export type FindingDecision = 'pending' | 'accepted' | 'dismissed' | 'false-positive';
 
+export interface StaticCoverage {
+  languages: Array<{
+    language: string;
+    files: number;
+    /** `compiler`: type-checked; `syntax`: rules on the syntax tree; `pattern`: text patterns; `none`: not checked. */
+    level: 'compiler' | 'syntax' | 'pattern' | 'none';
+    /** Files that could only be read in part, or not at all. */
+    incomplete?: number;
+  }>;
+  /** Projects the change touches and what each is built with. */
+  projects?: ProjectProfile[];
+  /** Files left out and why. */
+  notes: string[];
+}
+
 export interface Finding {
   id: string;
   runId: string;
@@ -363,8 +400,17 @@ export interface Finding {
   confidence: number; // 0..1 (AST rules = 1.0)
   /** True if emitted by a rule in shadow mode (excluded from health score & default GitHub export) */
   shadow?: boolean;
+  /** Hidden only because the diff alone could not back it; shown once the proof pass confirms it. */
+  needsProof?: boolean;
+  /** A convention, performance or style remark: true as stated, but not evidence of a defect. */
+  advisory?: boolean;
   /** Exact verbatim code snippet verified against the diff hunk */
   evidenceQuote?: string;
+  issueKind?: 'boundary' | 'guard' | 'nullability' | 'other';
+  contractQuote?: string;
+  /** The deleted line that caused the problem, checked against the diff. */
+  removedQuote?: string;
+  evidenceOrigin?: 'added' | 'relocated' | 'context' | 'removed';
   /** Native GitHub ```suggestion replacement block for 1-click commit */
   githubSuggestion?: {
     startLine?: number;
@@ -374,6 +420,10 @@ export interface Finding {
   /** Status for carried-over manual human comments across Incremental Re-Review rounds */
   carriedOverStatus?: 'line-changed' | 'unchanged';
   /** Feature #1: Claude <-> Codex Cross-Examination verdict attached to this finding */
+  /** Span of the single changed token covered by grounded evidence. */
+  changedEvidence?: string;
+  conditionTest?: string;
+  calibration?: {raw:number; accepted:number; falsePositives:number; dismissed:number};
   crossExam?: CrossExamVerdict;
   /** Feature #5: Historical PR citation from Team Review Memory (e.g. "PR #284") */
   teamMemoryCitation?: string;
@@ -397,6 +447,10 @@ export interface ReviewRule {
   category: FindingCategory;
   severity: FindingSeverity;
   globs: string[];
+  /** Group shown in Rule Studio, usually the language or framework. */
+  pack?: string;
+  /** The rule only applies to projects using one of these; versions are major versions. */
+  requires?: Array<{ stack: string; min?: number; max?: number }>;
   /** Optional exclude glob patterns (e.g. legacy folders or spec files) */
   excludeGlobs?: string[];
   /** 'enforce' (default) or 'shadow' (observe precision without impacting score/export) */
@@ -419,6 +473,7 @@ export interface ReviewRule {
   /** Unit-test samples validated before saving */
   mustMatch?: string[];
   mustNotMatch?: string[];
+  requiresSampleValidation?: boolean;
   source: 'builtin' | 'project' | 'learned';
   createdAt?: string;
 }
@@ -441,11 +496,11 @@ export interface RulePrecisionStats {
   dismissed: number;
   falsePositives: number;
   total: number;
-  /** accepted / (accepted + dismissed + falsePositives), null if total === 0 */
+  /** accepted / (accepted + falsePositives), null without labels */
   precision: number | null;
-  /** True when total >= 5 and precision < 0.60 */
+  /** True when labelled count >= 5 and precision < 0.60 */
   noisy: boolean;
-  /** True when total >= 10 and precision < 0.35 */
+  /** True when labelled count >= 10 and precision < 0.35 */
   suggestDisable: boolean;
 }
 
@@ -465,6 +520,8 @@ export interface DryRunRuleTestResult {
 }
 
 export interface DryRunRuleMatch {
+  fixVerified?: boolean;
+  verifiedReplacement?: string;
   filePath: string;
   line: number;
   snippet: string;
@@ -499,6 +556,11 @@ export interface GitHubReviewComment {
 }
 
 export interface CompilerCheckSummary {
+  unconfiguredJsFiles?: number;
+  /** TypeScript files outside every tsconfig, so no compiler ever builds them. */
+  unconfiguredTsFiles?: number;
+  /** Installed packages whose major version differs from this commit; files importing them are not judged. */
+  dependencyDrift?: string[];
   ran: boolean;
   tool: 'tsc' | 'ngc' | 'none';
   durationMs: number;
@@ -593,6 +655,9 @@ export interface ReviewRun {
   githubCommentsSynced?: boolean;
   /** Error message when GitHub PR thread sync failed */
   githubCommentsError?: string;
+  astWarnings?: string[];
+  /** What static analysis really looked at, so an unchecked language is never read as a clean one. */
+  staticCoverage?: StaticCoverage;
   /** Real tsc / ngc compiler ground-truth verification summary */
   compilerCheck?: CompilerCheckSummary;
   /** Interactive Blast Radius & Dependency Architecture Graph */

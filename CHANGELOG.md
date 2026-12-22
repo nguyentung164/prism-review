@@ -3,6 +3,36 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.12] - 2026-12-23
+
+Fewer false alarms, checks for more languages, and detection of copied or misplaced code in large Angular/TypeScript pull requests.
+
+### Code Consistency
+- **Copied functions (`dna-copied-code`)**: Compares the body of every new function and class method with the whole repository. Renamed variables and different formatting are still recognised. Code that was only moved is not reported.
+- **Changed one copy, not the other (`dna-copy-drift`)**: Low-priority remark when two functions were identical and the pull request changed only one.
+- **Duplicate constants and models**: Reported as a defect only when identical to something already in a shared location. Everything else is advice.
+- **Unusual location (`struct-unusual-folder`, `struct-unusual-import`)**: Learns where each kind of file lives from the repository itself.
+- **Style drift**: Ignores files that already used the other style and folds repeated remarks into one. No longer suggests removing `OnPush`.
+
+### Defects Separated from Advice
+- **Finding gate**: Every static finding passes one gate. Remarks about style or cost are labelled "Góp ý" and barely affect the score. Remarks on a pattern the repository already uses widely are folded into one.
+- **Static coverage strip**: The report states how deeply each language was checked and names the languages that were not.
+- **AST rules**: Reworked Angular/TypeScript/SCSS rules and compiler checks, with labelled controls (`pnpm bench:ast`).
+
+### Languages and Project Stacks
+- **Syntax rules** for Java, Python, Go, C#, PHP, Ruby, Rust, C/C++ and SQL (including Doma and MyBatis). There is no type checking for these languages.
+- **Stack detection**: Each file is matched to its own project's languages and frameworks, and only the matching rules run. Rule Studio shows the detected stack and hides rules that do not apply.
+
+### AI Review
+- **Proof pass**: AI findings are checked against the code before they are shown as defects. Unproven ones become advice.
+- **More of the diff reaches the AI**: Long diffs are split instead of cut, and deleted lines are reviewed too.
+- **Merged duplicates**: Findings from Claude and Codex about the same problem are combined.
+- **Generated rules**: A rule written by AI must pass its own good and bad samples before it can be enabled.
+
+### Known Limits
+- Functions that do the same thing but are written differently are only found by the AI review.
+- Dart, Kotlin and Swift have no static rules.
+
 ## [0.1.11] - 2026-12-17
 
 Major Core Diff Workspace Upgrade, P0 Security & Reliability Hardening, Pending-Only Review Filter & Smart Next, Analyzer Precision Upgrades, and ~80,000 LOC Streamlining Release.

@@ -113,7 +113,7 @@ import {
   type ReviewToolbarAction,
   type WorkspacePage
 } from './components/TitleBar';
-import { WelcomeSetup } from './components/WelcomeSetup';
+
 import { ScanProgressOverlay, type PendingScanMeta } from './components/ScanProgressOverlay';
 import { ReviewSummaryBar } from './components/ReviewSummaryBar';
 import {
@@ -124,8 +124,8 @@ import {
   type SidebarGroupMode,
   type SidebarStatusKey
 } from './components/UnitSidebar';
-import { DiffWorkspace } from './components/DiffWorkspace';
-import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
+
+import type { InspectorTab } from './components/InspectorDrawer';
 import { ToastHost, type ToastAction, type ToastItem } from './components/ToastHost';
 import { ActionConfirmModal, type ActionConfirmModalProps } from './components/ActionConfirmModal';
 import type { CommandPaletteMode } from './components/CommandPalette';
@@ -159,6 +159,15 @@ function createPrefetchableLazy<T extends React.ComponentType<any>>(
   return { Component, preload };
 }
 
+const WelcomeSetup = React.lazy(() =>
+  import('./components/WelcomeSetup').then(m => ({ default: m.WelcomeSetup }))
+);
+const DiffWorkspace = React.lazy(() =>
+  import('./components/DiffWorkspace').then(m => ({ default: m.DiffWorkspace }))
+);
+const InspectorDrawer = React.lazy(() =>
+  import('./components/InspectorDrawer').then(m => ({ default: m.InspectorDrawer }))
+);
 const ruleStudioLazy = createPrefetchableLazy(() =>
   import('./components/RuleStudioModal').then((m) => ({ default: m.RuleStudioModal }))
 );
@@ -6807,6 +6816,7 @@ export const App: React.FC = () => {
           transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
+        <Suspense fallback={<div role="status" className="m-auto text-sm">Đang mở dự án…</div>}>
         <WelcomeSetup
           initialRightTab={launchpadInbox ? 'inbox' : 'recent'}
           envStatus={envStatus}
@@ -6861,6 +6871,7 @@ export const App: React.FC = () => {
           aiBudgetStatus={aiBudgetStatus}
           onOpenAiBudget={handleOpenAiBudget}
         />
+        </Suspense>
         </motion.div>
       ) : (
         <motion.div
@@ -6871,6 +6882,7 @@ export const App: React.FC = () => {
           transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
+          <Suspense fallback={<div role="status" className="m-auto text-sm">Đang mở bản so sánh…</div>}>
           {/* Workspace Page 1: Code Diff 3-Pane Cockpit (kept mounted to preserve diff scroll & filter state) */}
           <div
             className={
@@ -7179,6 +7191,7 @@ export const App: React.FC = () => {
           </AnimatePresence>
           </div>
 
+          </Suspense>
           {/* Workspace Page 2: Sơ đồ Kiến trúc & Bản đồ PR (Full-Bleed Workspace Page) */}
           {briefingOpen && (
             <Suspense

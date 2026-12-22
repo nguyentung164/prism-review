@@ -1,0 +1,22 @@
+[
+  {
+    "base": "6886f19",
+    "head": "13b08df",
+    "golden": {
+      "name": "Platform condition added around POSIX stubs",
+      "mustBeClean": [
+        {"id": "platform check introduces no nullable receiver", "filePath": "packages/engine/src/__tests__/desktop-audit-regressions.test.ts", "line": 312, "ruleId": "ts-nullable-flow"}
+      ]
+    }
+  },
+  {
+    "base": "c8b14c3",
+    "head": "6886f19",
+    "golden": {
+      "name": "Longer polling timeout",
+      "mustBeClean": [
+        {"id": "numeric bound change is not a boolean operator swap", "filePath": "packages/engine/src/__tests__/isolated-workspace.test.ts", "line": 253, "ruleId": "ts-guard-change", "shadow": true}
+      ]
+    }
+  }
+]

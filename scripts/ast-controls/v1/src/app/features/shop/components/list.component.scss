@@ -1,0 +1,8 @@
+$brand: #ff0000;
+:host { --surface: #ffffff; }
+/* old color: #123456 */
+#facade { color: var(--surface, #ffffff); }
+.icon { background: url('sprite.svg#abc123'); }
+.card { color: #ff00aa; } /*! scss-hardcoded-hex */
+.label::after { content: '#fff'; }
+.link { border: 1px solid #ccc; } /*! scss-hardcoded-hex */

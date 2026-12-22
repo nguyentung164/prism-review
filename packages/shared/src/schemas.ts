@@ -52,7 +52,7 @@ export const AI_REVIEW_BATCH_SCHEMA = {
           },
           ruleId: {
             type: 'string',
-            description: 'Rule ID from the provided ruleset or "ai-logic" / "project-standard".'
+            description: 'Rule ID from the provided ruleset or "ai-logic" / "security".'
           },
           title: {
             type: 'string',
@@ -65,6 +65,18 @@ export const AI_REVIEW_BATCH_SCHEMA = {
           suggestion: {
             type: 'string',
             description: 'Concrete fix or replacement code snippet / shared file to import.'
+          },
+          issueKind: {
+            type: 'string', enum: ['boundary', 'guard', 'nullability', 'other'],
+            description: 'Use boundary for an incorrect threshold, guard for branch eligibility, nullability for a missing null check.'
+          },
+          removedQuote: {
+            type: 'string',
+            description: 'When the defect exists because a line was deleted, the exact text of that deleted (-) line. Empty otherwise.'
+          },
+          contractQuote: {
+            type: 'string',
+            description: 'For business-policy guard or boundary findings, quote a separate line from this diff showing the expected behavior. Empty if not available.'
           },
           evidenceQuote: {
             type: 'string',
@@ -137,6 +149,8 @@ export const COMPILE_RULE_SCHEMA = {
           items: { type: 'string' }
         },
         promptInstruction: { type: 'string' },
+        mustMatch: { type: 'array', items: { type: 'string' } },
+        mustNotMatch: { type: 'array', items: { type: 'string' } },
         goodExample: { type: 'string' },
         badExample: { type: 'string' }
       }

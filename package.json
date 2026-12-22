@@ -1,7 +1,7 @@
 {
   "name": "prism-review-monorepo",
   "private": true,
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "PrismReview — Native macOS Zero-Miss AI Code Review Workbench for 100-300 file Angular/TS PRs",
   "packageManager": "pnpm@12.23.0",
   "scripts": {
@@ -17,6 +17,11 @@
     "test": "pnpm -r test",
     "test:e2e": "node apps/desktop/e2e/smoke.mjs",
     "bench": "pnpm bench:engine && pnpm bench:ui",
+    "bench:holdout": "node scripts/holdout/run.mjs",
+    "bench:ast": "node scripts/ast-controls/run.mjs v1 && node scripts/ast-controls/run.mjs v2",
+    "bench:history": "node scripts/eval-history.mjs",
+    "bench:mutations": "node scripts/eval-mutations.mjs",
+    "bench:rules": "pnpm --filter @prism/engine exec tsx bench-rules.ts",
     "bench:engine": "node scripts/bench-engine.mjs",
     "bench:ui": "node apps/desktop/e2e/perf.mjs",
     "eval:real": "node scripts/eval-real-repo.mjs",

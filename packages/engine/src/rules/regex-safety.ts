@@ -1,0 +1,655 @@
+const OVERLY_BROAD_PATTERNS = new Set([
+  '.*',
+  '.+',
+  '^.*$',
+  '^.+$',
+  '^.$',
+  '.',
+  '\\w+',
+  '\\w*',
+  '^\\w+$',
+  '\\S+',
+  '\\s*',
+  '[\\s\\S]+',
+  '[\\s\\S]*',
+]);
+
+interface BranchAtom {
+  raw: string;
+  charSet: Set<number>;
+  isRepeating: boolean;
+  isOptional: boolean;
+}
+
+interface GroupFrame {
+  hasQuantifier: boolean;
+  hasOptional: boolean;
+  hasAlternation: boolean;
+  isLookaround: boolean;
+  branches: string[];
+  currentBranch: string;
+  branchAtomLists: BranchAtom[][];
+  currentAtoms: BranchAtom[];
+}
+
+function readQuantifierAt(
+  pattern: string,
+  idx: number
+): { isRepeating: boolean; isOptional: boolean; nextIdx: number } | null {
+  const ch = pattern[idx];
+  if (ch === '*') {
+    const lazy = pattern[idx + 1] === '?' ? 1 : 0;
+    return { isRepeating: true, isOptional: true, nextIdx: idx + 1 + lazy };
+  }
+  if (ch === '+') {
+    const lazy = pattern[idx + 1] === '?' ? 1 : 0;
+    return { isRepeating: true, isOptional: false, nextIdx: idx + 1 + lazy };
+  }
+  if (ch === '?') {
+    const lazy = pattern[idx + 1] === '?' ? 1 : 0;
+    return { isRepeating: false, isOptional: true, nextIdx: idx + 1 + lazy };
+  }
+  if (ch === '{') {
+    const m = pattern.slice(idx).match(/^\{(\d+)(?:,(\d*))?\}(\??)/);
+    if (m) {
+      const min = Number(m[1]);
+      const maxStr = m[2];
+      const isRepeating = maxStr === '' || (maxStr !== undefined ? Number(maxStr) > 1 : min > 1);
+      const isOptional = min === 0;
+      return { isRepeating, isOptional, nextIdx: idx + m[0].length };
+    }
+  }
+  return null;
+}
+
+function addShorthandClassToSet(escChar: string, target: Set<number>): void {
+  const addRange = (from: number, to: number) => {
+    for (let c = from; c <= to; c++) target.add(c);
+  };
+  switch (escChar) {
+    case 'd':
+      addRange(48, 57); // 0-9
+      break;
+    case 'D':
+      for (let c = 0; c < 128; c++) {
+        if (c < 48 || c > 57) target.add(c);
+      }
+      break;
+    case 'w':
+      addRange(48, 57);
+      addRange(65, 90);
+      addRange(97, 122);
+      target.add(95); // _
+      break;
+    case 'W':
+      for (let c = 0; c < 128; c++) {
+        const isWord =
+          (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+        if (!isWord) target.add(c);
+      }
+      break;
+    case 's':
+      for (const c of [9, 10, 11, 12, 13, 32]) target.add(c);
+      break;
+    case 'S':
+      for (let c = 0; c < 128; c++) {
+        if (![9, 10, 11, 12, 13, 32].includes(c)) target.add(c);
+      }
+      break;
+    case 'n':
+      target.add(10);
+      break;
+    case 'r':
+      target.add(13);
+      break;
+    case 't':
+      target.add(9);
+      break;
+    case 'f':
+      target.add(12);
+      break;
+    case 'v':
+      target.add(11);
+      break;
+    default:
+      target.add(escChar.charCodeAt(0));
+      break;
+  }
+}
+
+function parseAtomCharSet(atom: string): Set<number> {
+  const result = new Set<number>();
+  if (!atom) return result;
+
+  if (atom === '.') {
+    for (let c = 0; c < 128; c++) {
+      if (c !== 10 && c !== 13) result.add(c);
+    }
+    return result;
+  }
+
+  if (atom.startsWith('\\') && atom.length >= 2) {
+    addShorthandClassToSet(atom[1], result);
+    return result;
+  }
+
+  if (atom.startsWith('[') && atom.endsWith(']') && atom.length >= 2) {
+    const inner = atom.slice(1, -1);
+    let idx = 0;
+    const negated = inner[0] === '^';
+    if (negated) idx = 1;
+
+    const positive = new Set<number>();
+    const readCharCode = (pos: number): { code: number | null; nextPos: number; isClass?: boolean } => {
+      if (pos >= inner.length) return { code: null, nextPos: pos };
+      if (inner[pos] === '\\' && pos + 1 < inner.length) {
+        const esc = inner[pos + 1];
+        if ('dDwWsS'.includes(esc)) {
+          addShorthandClassToSet(esc, positive);
+          return { code: null, nextPos: pos + 2, isClass: true };
+        }
+        const temp = new Set<number>();
+        addShorthandClassToSet(esc, temp);
+        const first = temp.values().next().value;
+        return { code: typeof first === 'number' ? first : esc.charCodeAt(0), nextPos: pos + 2 };
+      }
+      return { code: inner.charCodeAt(pos), nextPos: pos + 1 };
+    };
+
+    while (idx < inner.length) {
+      const startTok = readCharCode(idx);
+      idx = startTok.nextPos;
+      if (startTok.isClass) continue;
+      if (startTok.code === null) break;
+
+      if (inner[idx] === '-' && idx + 1 < inner.length) {
+        const endTok = readCharCode(idx + 1);
+        if (!endTok.isClass && endTok.code !== null && endTok.code >= startTok.code) {
+          const lo = Math.max(0, startTok.code);
+          const hi = Math.min(127, endTok.code);
+          for (let c = lo; c <= hi; c++) positive.add(c);
+          idx = endTok.nextPos;
+          continue;
+        }
+      }
+      positive.add(startTok.code);
+    }
+
+    if (negated) {
+      for (let c = 0; c < 128; c++) {
+        if (!positive.has(c)) result.add(c);
+      }
+    } else {
+      for (const c of positive) result.add(c);
+    }
+    return result;
+  }
+
+  result.add(atom.charCodeAt(0));
+  return result;
+}
+
+function tokenizeBranch(branch: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < branch.length) {
+    const ch = branch[i];
+    if (ch === '\\' && i + 1 < branch.length) {
+      const esc = branch.slice(i, i + 2);
+      // Ignore zero-width boundary anchors (\b, \B)
+      if (esc !== '\\b' && esc !== '\\B') {
+        tokens.push(esc);
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (branch[j] === '^') j++;
+      if (branch[j] === ']') j++;
+      while (j < branch.length) {
+        if (branch[j] === '\\' && j + 1 < branch.length) {
+          j += 2;
+          continue;
+        }
+        if (branch[j] === ']') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      tokens.push(branch.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (ch === '^' || ch === '$') {
+      i++;
+      continue;
+    }
+    tokens.push(ch);
+    i++;
+  }
+  return tokens;
+}
+
+function charSetsIntersect(a: Set<number>, b: Set<number>): boolean {
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const code of small) {
+    if (large.has(code)) return true;
+  }
+  return false;
+}
+
+function branchesOverlap(branches: string[]): boolean {
+  const cleaned = branches.map((b) => b.trim()).filter((b) => b.length > 0);
+  if (cleaned.length < 2) return false;
+
+  const tokenized = cleaned.map((b) => tokenizeBranch(b));
+  const charSets = tokenized.map((toks) => toks.map((t) => parseAtomCharSet(t)));
+
+  for (let i = 0; i < cleaned.length; i++) {
+    for (let j = i + 1; j < cleaned.length; j++) {
+      if (cleaned[i] === cleaned[j]) return true;
+      const toksA = charSets[i];
+      const toksB = charSets[j];
+      const minLen = Math.min(toksA.length, toksB.length);
+      if (minLen === 0) continue;
+
+      let allPositionsOverlap = true;
+      for (let k = 0; k < minLen; k++) {
+        if (!charSetsIntersect(toksA[k], toksB[k])) {
+          allPositionsOverlap = false;
+          break;
+        }
+      }
+      if (allPositionsOverlap) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function expandOptionalAtomVariants(atoms: BranchAtom[], maxVariants = 16): Array<Set<number>[]> {
+  let variants: Array<Set<number>[]> = [[]];
+  for (const atom of atoms) {
+    if (atom.charSet.size === 0) continue;
+    if (atom.isOptional) {
+      const next: Array<Set<number>[]> = [];
+      for (const v of variants) {
+        next.push(v);
+        if (next.length < maxVariants) {
+          next.push([...v, atom.charSet]);
+        }
+        if (next.length >= maxVariants) break;
+      }
+      variants = next;
+    } else {
+      variants = variants.map((v) => [...v, atom.charSet]);
+    }
+  }
+  return variants;
+}
+
+function branchHasOptionalOverlap(atoms: BranchAtom[]): boolean {
+  const meaningful = atoms.filter((a) => a.charSet.size > 0);
+  if (meaningful.length === 0) return false;
+  // If every atom in the repeated branch is optional (can match empty), repetition is ambiguous
+  if (meaningful.every((a) => a.isOptional)) {
+    return true;
+  }
+  // Check whether any optional atom overlaps with another atom in the same repeated branch
+  // (catches (a?a)+, (a?a?a)+, (.?.)+, (a{0,1}a)+, etc.)
+  for (let i = 0; i < meaningful.length; i++) {
+    if (!meaningful[i].isOptional) continue;
+    for (let j = 0; j < meaningful.length; j++) {
+      if (i === j) continue;
+      if (charSetsIntersect(meaningful[i].charSet, meaningful[j].charSet)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function atomBranchesOverlap(branchAtomLists: BranchAtom[][]): boolean {
+  const nonEmpty = branchAtomLists.filter((list) => list.length > 0);
+  if (nonEmpty.length < 2) return false;
+
+  const variantLists = nonEmpty.map((atoms) => expandOptionalAtomVariants(atoms));
+  for (let i = 0; i < variantLists.length; i++) {
+    for (let j = i + 1; j < variantLists.length; j++) {
+      for (const vA of variantLists[i]) {
+        for (const vB of variantLists[j]) {
+          const minLen = Math.min(vA.length, vB.length);
+          if (minLen === 0) return true;
+          let allOverlap = true;
+          for (let k = 0; k < minLen; k++) {
+            if (!charSetsIntersect(vA[k], vB[k])) {
+              allOverlap = false;
+              break;
+            }
+          }
+          if (allOverlap) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function hasAdjacentOverlappingRepeatingAtoms(atoms: BranchAtom[]): boolean {
+  for (let i = 0; i < atoms.length - 1; i++) {
+    const cur = atoms[i];
+    if (!cur.isRepeating || cur.charSet.size === 0) continue;
+    // Check immediate next atom OR next atom after optional whitespace separator
+    const next = atoms[i + 1];
+    if (next.isRepeating && next.charSet.size > 0 && charSetsIntersect(cur.charSet, next.charSet)) {
+      return true;
+    }
+    if (
+      i + 2 < atoms.length &&
+      (next.raw === '\\s' || next.raw === ' ') &&
+      next.isOptional &&
+      atoms[i + 2].isRepeating &&
+      charSetsIntersect(cur.charSet, atoms[i + 2].charSet)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectCatastrophicBacktracking(pattern: string): string | null {
+  const stack: GroupFrame[] = [
+    {
+      hasQuantifier: false,
+      hasOptional: false,
+      hasAlternation: false,
+      isLookaround: false,
+      branches: [],
+      currentBranch: '',
+      branchAtomLists: [],
+      currentAtoms: [],
+    },
+  ];
+
+  let inCharClass = false;
+  let charClassBuf = '';
+  let i = 0;
+  let justClosedGroup: GroupFrame | null = null;
+
+  const pushAtom = (raw: string): void => {
+    const top = stack[stack.length - 1];
+    const isAnchor = raw === '^' || raw === '$' || raw === '\\b' || raw === '\\B';
+    top.currentAtoms.push({
+      raw,
+      charSet: isAnchor ? new Set<number>() : parseAtomCharSet(raw),
+      isRepeating: false,
+      isOptional: false,
+    });
+  };
+
+  while (i < pattern.length) {
+    const ch = pattern[i];
+
+    // Escaped sequence
+    if (ch === '\\') {
+      const esc = pattern.slice(i, i + 2);
+      if (inCharClass) {
+        charClassBuf += esc;
+      } else {
+        // Handle named backreference \k<name> as a single token
+        if (esc === '\\k' && pattern[i + 2] === '<') {
+          const closeAngle = pattern.indexOf('>', i + 3);
+          if (closeAngle !== -1) {
+            const fullBackref = pattern.slice(i, closeAngle + 1);
+            stack[stack.length - 1].currentBranch += fullBackref;
+            pushAtom('.');
+            justClosedGroup = null;
+            i = closeAngle + 1;
+            continue;
+          }
+        }
+        stack[stack.length - 1].currentBranch += esc;
+        pushAtom(esc);
+      }
+      justClosedGroup = null;
+      i += 2;
+      continue;
+    }
+
+    if (inCharClass) {
+      charClassBuf += ch;
+      if (ch === ']') {
+        inCharClass = false;
+        stack[stack.length - 1].currentBranch += charClassBuf;
+        pushAtom(charClassBuf);
+        charClassBuf = '';
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '[') {
+      inCharClass = true;
+      charClassBuf = '[';
+      justClosedGroup = null;
+      i++;
+      // Handle leading ^ and literal ] at start of character class e.g. [^]a] or []a]
+      if (pattern[i] === '^') {
+        charClassBuf += '^';
+        i++;
+      }
+      if (pattern[i] === ']') {
+        charClassBuf += ']';
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '(') {
+      let advance = 1;
+      let isLookaround = false;
+      // Skip non-capturing / lookahead / named capture group prefixes: (?:, (?=, (?!, (?<=, (?<!, (?<name>
+      if (pattern[i + 1] === '?') {
+        const prefix = pattern.slice(i, i + 4);
+        if (prefix.startsWith('(?<=') || prefix.startsWith('(?<!')) {
+          advance = 4;
+          isLookaround = true;
+        } else if (pattern[i + 2] === '<') {
+          const closeAngle = pattern.indexOf('>', i + 3);
+          if (closeAngle !== -1) {
+            advance = closeAngle - i + 1;
+          }
+        } else if (prefix.startsWith('(?=') || prefix.startsWith('(?!')) {
+          advance = 3;
+          isLookaround = true;
+        } else if (prefix.startsWith('(?:')) {
+          advance = 3;
+        }
+      }
+      stack.push({
+        hasQuantifier: false,
+        hasOptional: false,
+        hasAlternation: false,
+        isLookaround,
+        branches: [],
+        currentBranch: '',
+        branchAtomLists: [],
+        currentAtoms: [],
+      });
+      justClosedGroup = null;
+      i += advance;
+      continue;
+    }
+
+    if (ch === '|') {
+      const top = stack[stack.length - 1];
+      top.hasAlternation = true;
+      top.branches.push(top.currentBranch);
+      top.currentBranch = '';
+      top.branchAtomLists.push(top.currentAtoms);
+      top.currentAtoms = [];
+      justClosedGroup = null;
+      i++;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length > 1) {
+        const closed = stack.pop()!;
+        closed.branches.push(closed.currentBranch);
+        closed.branchAtomLists.push(closed.currentAtoms);
+        for (const atomList of closed.branchAtomLists) {
+          if (hasAdjacentOverlappingRepeatingAtoms(atomList)) {
+            return 'Adjacent overlapping unbounded quantifiers detected (polynomial ReDoS risk).';
+          }
+        }
+        const parent = stack[stack.length - 1];
+        // Propagate inner quantifier & optional presence upward (including lookarounds to match isCustomRegexSafe!)
+        if (closed.hasQuantifier) {
+          parent.hasQuantifier = true;
+        }
+        if (closed.hasOptional && !closed.isLookaround) {
+          parent.hasOptional = true;
+        }
+        // Propagate nested group content into parent branch so e.g. (([a-z])|a)+ or ((a|b)|a)+ is detected
+        if (!closed.isLookaround) {
+          if (closed.branches.length === 1) {
+            parent.currentBranch += closed.branches[0];
+            parent.currentAtoms.push(...closed.branchAtomLists[0]);
+          } else if (closed.hasAlternation) {
+            parent.hasAlternation = true;
+            const prefix = parent.currentBranch;
+            for (let bi = 0; bi < closed.branches.length - 1; bi++) {
+              parent.branches.push(prefix + closed.branches[bi]);
+            }
+            parent.currentBranch = prefix + closed.branches[closed.branches.length - 1];
+
+            // Also push a union atom summary into parent.currentAtoms for adjacent quantifier analysis
+            const unionSet = new Set<number>();
+            for (const list of closed.branchAtomLists) {
+              for (const a of list) {
+                for (const code of a.charSet) unionSet.add(code);
+              }
+            }
+            parent.currentAtoms.push({
+              raw: `(${closed.branches.join('|')})`,
+              charSet: unionSet,
+              isRepeating: false,
+              isOptional: false,
+            });
+          }
+        }
+        justClosedGroup = closed;
+      }
+      i++;
+      continue;
+    }
+
+    const quant = readQuantifierAt(pattern, i);
+    if (quant) {
+      const top = stack[stack.length - 1];
+      const lastAtom = top.currentAtoms[top.currentAtoms.length - 1];
+      if (lastAtom) {
+        if (quant.isRepeating) lastAtom.isRepeating = true;
+        if (quant.isOptional) lastAtom.isOptional = true;
+      }
+
+      if (quant.isOptional) {
+        top.hasOptional = true;
+      }
+
+      if (quant.isRepeating) {
+        if (justClosedGroup) {
+          if (justClosedGroup.hasQuantifier) {
+            return 'Nested quantifiers detected (catastrophic backtracking / ReDoS risk), e.g. (\\w+)+ or (.*)+.';
+          }
+          if (
+            justClosedGroup.hasAlternation &&
+            (branchesOverlap(justClosedGroup.branches) ||
+              atomBranchesOverlap(justClosedGroup.branchAtomLists))
+          ) {
+            return 'Overlapping alternation inside a repeated group detected (ReDoS risk), e.g. (a|aa)+ or (x?a|a)+.';
+          }
+          if (
+            justClosedGroup.hasOptional &&
+            justClosedGroup.branchAtomLists.some((atoms) => branchHasOptionalOverlap(atoms))
+          ) {
+            return 'Optional overlapping quantifier inside a repeated group detected (exponential ReDoS risk), e.g. (a?a)+ or (a{0,1}a)+.';
+          }
+        }
+        top.hasQuantifier = true;
+      }
+      justClosedGroup = null;
+      i = quant.nextIdx;
+      continue;
+    }
+
+    stack[stack.length - 1].currentBranch += ch;
+    pushAtom(ch);
+    justClosedGroup = null;
+    i++;
+  }
+
+  // Finalize root frame and check adjacent overlapping repeating atoms (e.g. [a-z]+[a-z]+[a-z]+!$)
+  const rootFrame = stack[0];
+  rootFrame.branchAtomLists.push(rootFrame.currentAtoms);
+  for (const atomList of rootFrame.branchAtomLists) {
+    if (hasAdjacentOverlappingRepeatingAtoms(atomList)) {
+      return 'Adjacent overlapping unbounded quantifiers detected (polynomial ReDoS risk), e.g. [a-z]+[a-z]+ or .*.*.';
+    }
+  }
+
+  // Detect quantified numeric AND named backreferences e.g. (\w+)\1+ or (?<a>a+)\k<a>+
+  if (/\\(?:[1-9]|k<[^>]+>)(?:[+*]|\{\s*\d+\s*,\s*\d*\s*\})/.test(pattern)) {
+    return 'Quantified backreference detected (catastrophic backtracking / ReDoS risk).';
+  }
+  // Exact parity with isCustomRegexSafe: reject adjacent or whitespace-separated unbounded wildcards
+  if (/(?:\.\*|\.\+|\\w\+|\\S\+)\s*(?:\.\*|\.\+|\\w\+|\\S\+)/.test(pattern)) {
+    return 'Adjacent overlapping unbounded wildcards detected (polynomial ReDoS risk), e.g. .*.* or \\S+ .*.';
+  }
+  if (/(?:^|[^\\])(?:\.[+*]\??\.[+*]|\\w[+*]\??\\w[+*]|\\d[+*]\??\\d[+*]|\\s[+*]\??\\s[+*]|\\S[+*]\??\\S[+*])/.test(pattern)) {
+    return 'Adjacent overlapping unbounded quantifiers detected (polynomial ReDoS risk), e.g. .*.* or \\w+\\w+.';
+  }
+
+  return null;
+}
+
+export function checkRegexSafety(pattern: string): { safe: boolean; warning?: string } {
+  const trimmed = (pattern ?? '').trim();
+  if (!trimmed) {
+    return { safe: false, warning: 'Regex pattern is empty.' };
+  }
+
+  if (trimmed.length > 2048) return { safe: false, warning: 'Regex exceeds 2048 characters.' };
+  let compiled: RegExp;
+  try {
+    compiled = new RegExp(trimmed);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { safe: false, warning: `Invalid RegExp syntax: ${msg}` };
+  }
+
+  if (OVERLY_BROAD_PATTERNS.has(trimmed)) {
+    return {
+      safe: false,
+      warning: `Pattern \`${trimmed}\` is overly broad and would match almost every line.`,
+    };
+  }
+
+  if (compiled.test('')) {
+    return {
+      safe: false,
+      warning: 'Pattern matches empty strings and would cause excessive false positives.',
+    };
+  }
+
+  const redosWarning = detectCatastrophicBacktracking(trimmed);
+  if (redosWarning) {
+    return { safe: false, warning: redosWarning };
+  }
+
+  return { safe: true };
+}

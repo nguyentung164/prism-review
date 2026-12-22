@@ -1587,9 +1587,13 @@ export function parseUnifiedDiff(
           needsGitBatch = true;
         }
       } else {
+        // Matching hunks do not prove the rest of the file: the checked-out branch may have moved on.
+        // Read the reviewed commit when there is one; disk is only the fallback in loadNewContent.
+        const hasReviewedCommit =
+          hasGitDir && !options?.isWorkingTree && Boolean(isSafeGitRefForShow(options?.headRef));
         const abs = path.join(repoPath, finalPath);
         try {
-          if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          if (!hasReviewedCommit && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
             const rawDisk = fs.readFileSync(abs, 'utf8');
             if (contentMatchesHunks(rawDisk, hunks)) {
               diskContent = rawDisk;

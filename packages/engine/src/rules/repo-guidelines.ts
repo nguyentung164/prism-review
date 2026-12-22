@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   DiscoverRepoInstructionsResponse,
@@ -14,6 +15,7 @@ import {
   compileRuleHeuristically
 } from '../ai/rule-compiler.js';
 import { validateAstGrepPattern } from '../analyzer/ast-grep-runner.js';
+import { createRepoReader } from '../git/repo-reader.js';
 import type { PrismDatabase } from '../storage/db.js';
 import { checkRegexSafety } from './dry-run.js';
 import { loadEffectiveRules, matchesGlobs, saveRule } from './loader.js';
@@ -585,7 +587,7 @@ export function extractDirectiveStatements(
         : mode === 'bullet'
           ? isActionableDirective(bounded, heading)
           : isNormativeProseSentence(bounded);
-    if (!actionable) return;
+    if (!actionable && !/^\[AC [A-Z][A-Z0-9_]*-\d+\] .{12,300}$/.test(bounded)) return;
 
     const dedupeKey = normalizeForDedupe(bounded);
     if (!dedupeKey || seen.has(dedupeKey)) return;
@@ -1299,6 +1301,43 @@ export async function loadRepoGuidelinesBundle(
   };
 }
 
+const INSTRUCTION_FILE_RE = /\.(?:md|mdc)$|(?:^|\/)\.cursorrules$/i;
+
+/**
+ * The guidelines in force when the change was made. The open branch may hold newer ones, and judging old
+ * code by them reports violations of rules that did not exist. The base also keeps a pull request from
+ * rewriting the rules it is reviewed by.
+ */
+export async function loadGuidelinesForChange(
+  repoPath: string,
+  change: { source?: string; baseCommitSha?: string; baseRef?: string; headCommitSha?: string }
+): Promise<RepoGuidelinesBundle> {
+  if (change.source === 'working-tree') return loadRepoGuidelinesBundle(repoPath);
+  for (const ref of [change.baseCommitSha, change.baseRef, change.headCommitSha]) {
+    if (!ref) continue;
+    const reader = createRepoReader(repoPath, ref);
+    const wanted = reader.files().filter((f) => INSTRUCTION_FILE_RE.test(f) &&
+      !f.toLowerCase().split('/').slice(0, -1).some((dir) => IGNORED_WALK_DIRS.has(dir)));
+    if (reader.files().length === 0) continue; // The commit is not available locally.
+    const snapshot = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-guidelines-'));
+    try {
+      for (const [file, text] of reader.readMany(wanted)) {
+        const target = path.join(snapshot, file);
+        if (!target.startsWith(snapshot + path.sep)) continue;
+        // Git stores a symlink such as CLAUDE.md -> AGENTS.md as its target path.
+        const linked = /^[^\s]{1,200}$/.test(text) ? reader.read(path.posix.join(path.posix.dirname(file), text)) : undefined;
+        await fs.mkdir(path.dirname(target), { recursive: true });
+        await fs.writeFile(target, linked ?? text);
+      }
+      const bundle = await loadRepoGuidelinesBundle(snapshot);
+      return { ...bundle, repoPath };
+    } finally {
+      await fs.rm(snapshot, { recursive: true, force: true });
+    }
+  }
+  return loadRepoGuidelinesBundle(repoPath);
+}
+
 export async function readCombinedRepoGuidelines(
   repoPath: string,
   maxChars = 4000,
@@ -1647,7 +1686,7 @@ export async function importRepoRules(
     const isHeuristicGuessedStatic =
       !aiRefined && (safeEngine === 'ast-regex' || safeEngine === 'structure');
     const initialMode: ReviewRule['mode'] =
-      isHeuristicGuessedStatic || isPatternBroad({ ...rawRule, engine: safeEngine })
+      rawRule.mode === 'shadow' || isHeuristicGuessedStatic || isPatternBroad({ ...rawRule, engine: safeEngine })
         ? 'shadow'
         : 'enforce';
 

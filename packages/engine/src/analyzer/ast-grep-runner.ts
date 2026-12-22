@@ -1,7 +1,8 @@
+import { createRuleProject, type RuleProject, type RuleContext } from './rule-project.js';
 import { createRequire } from 'node:module';
 import type { Lang as SgLang, SgNode, parse as sgParse } from '@ast-grep/napi';
 import type { Finding, ParsedFileDiff, RepoDNA, ReviewRule } from '@prism/shared';
-import { matchesRuleGlobs, stripInlineIgnoredFindings } from '../rules/loader.js';
+import { matchesRuleGlobs, isLineIgnoredInRawLines } from '../rules/loader.js';
 
 interface AstGrepModule {
   parse: typeof sgParse;
@@ -15,9 +16,12 @@ export interface AstGrepMatch {
   endLine: number;
   text: string;
   replacement?: string;
+  focusLine?: number;
 }
 
 interface DetailedAstGrepMatch extends AstGrepMatch {
+  startIndex: number;
+  endIndex: number;
   startColumn: number;
   endColumn: number;
   /** For effect-signal-write matches, exact line of the inner .set()/.update() call */
@@ -50,18 +54,15 @@ function getAstGrepModule(): AstGrepModule | null {
   }
 }
 
-const UNSUPPORTED_AST_GREP_EXT_RE =
-  /\.(?:java|kt|kts|py|pyi|go|rs|dart|rb|php|cs|cpp|cc|cxx|c|h|hpp|swift|scala|sql|sh|bash|zsh|yaml|yml|json|toml|xml|md|mdx|gradle|groovy|tf|tfvars|proto|vue|svelte)$/i;
-
 export function isSupportedAstGrepFile(filePath?: string): boolean {
-  if (!filePath) return true;
-  return !UNSUPPORTED_AST_GREP_EXT_RE.test(filePath.trim());
+  return !filePath || /\.(?:[cm]?[jt]sx?|html?|s?css|sass|less)$/i.test(filePath.trim());
 }
 
 export function inferAstGrepLanguageKey(
   explicit?: ReviewRule['astGrepLanguage'],
   filePath?: string,
 ): AstGrepLanguageKey {
+  if (explicit === 'typescript' && /\.[jt]sx$/i.test(filePath ?? '')) return 'tsx';
   if (
     explicit === 'typescript' ||
     explicit === 'javascript' ||
@@ -450,9 +451,12 @@ const EFFECT_SIDE_EFFECT_GUARD_RE =
 function isValidSyncEffectSignalWrite(
   writeNode: SgNode,
   nonSignalIds?: Set<string>,
+  angular?: ReturnType<RuleProject['angular']>,
 ): boolean {
+  const receiver = angular?.receiver(writeNode.range().start.index);
+  if (receiver === 'other') return false;
   const sigMatch = writeNode.getMatch('SIG');
-  if (sigMatch && isNonSignalReceiver(sigMatch.text(), nonSignalIds)) {
+  if (!receiver && sigMatch && isNonSignalReceiver(sigMatch.text(), nonSignalIds)) {
     return false;
   }
 
@@ -487,7 +491,7 @@ function isValidSyncEffectSignalWrite(
       fnBoundaries++;
     } else if (kind === 'call_expression') {
       const fnNode = cur.field('function');
-      const fnName = fnNode?.text().trim() ?? '';
+      const fnName = angular?.binding(cur.range().start.index) ?? fnNode?.text().trim() ?? '';
       if (fnName === 'untracked' || fnName.endsWith('.untracked')) {
         return false;
       }
@@ -504,17 +508,24 @@ function isValidSyncEffectSignalWrite(
   return false;
 }
 
-function matchAstGrepDetailed(
+export function matchAstGrepDetailed(
   content: string,
   pattern: string,
   lang: ReviewRule['astGrepLanguage'] = 'typescript',
   fixPattern?: string,
+  warn?: (message: string) => void,
+  roots?: Map<AstGrepLanguageKey, SgNode>,
+  project?: RuleProject,
+  filePath?: string,
 ): DetailedAstGrepMatch[] {
   const trimmed = (pattern ?? '').trim();
   if (!trimmed || !content) return [];
 
   const sg = getAstGrepModule();
-  if (!sg) return [];
+  if (!sg) {
+    warn?.('Thiếu @ast-grep/napi');
+    return [];
+  }
 
   const langKey = inferAstGrepLanguageKey(lang);
   const sgLang = resolveAstGrepLang(langKey);
@@ -559,11 +570,17 @@ function matchAstGrepDetailed(
 
   let root: SgNode;
   try {
-    root = sg.parse(sgLang, content).root();
+    root = roots?.get(langKey) ?? sg.parse(sgLang, content).root();
+    roots?.set(langKey, root);
   } catch {
+    warn?.('Không đọc được AST');
     return [];
   }
 
+  const checkEffects = isEffectRule && /\b(?:set|update)\b/.test(content);
+  const virtualPath = filePath ?? ('sample.' + (langKey === 'tsx' ? 'tsx' : 'ts'));
+  const local = checkEffects && !project ? createRuleProject([{ path: virtualPath, newContent: content }]) : undefined;
+  const angular = checkEffects ? (project ?? local)?.angular(virtualPath) : undefined;
   const nonSignalIds = isEffectRule ? collectNonSignalIdentifiers(content) : undefined;
   const effectWriteAnyPatterns = [
     { pattern: '$SIG.set($VAL)' },
@@ -592,6 +609,8 @@ function matchAstGrepDetailed(
     results.push({
       startLine,
       endLine,
+      startIndex: range.start.index,
+      endIndex: range.end.index,
       startColumn: range.start.column,
       endColumn: range.end.column,
       text: node.text(),
@@ -605,8 +624,13 @@ function matchAstGrepDetailed(
     try {
       nodes = root.findAll(cand);
     } catch {
+      warn?.('Không chạy được pattern');
       continue;
     }
+    // An unbound variadic capture looks identical to a valid empty argument list.
+    const captures = new Set(cand.match(/[$]{3}[A-Z_][A-Z0-9_]*/g));
+    const allowFix = (fixPattern?.match(/[$]{3}[A-Z_][A-Z0-9_]*/g) ?? [])
+      .every(name => captures.has(name));
     for (const node of nodes) {
       if (isEffectRule) {
         // Find ALL valid `.set()`/`.update()`/`?.set()`/`?.update()` writes inside this `effect(...)`
@@ -617,7 +641,7 @@ function matchAstGrepDetailed(
           },
         });
         const validWrites = innerWrites.filter((w) =>
-          isValidSyncEffectSignalWrite(w, nonSignalIds),
+          isValidSyncEffectSignalWrite(w, nonSignalIds, angular),
         );
         if (validWrites.length === 0) continue;
 
@@ -626,29 +650,25 @@ function matchAstGrepDetailed(
           const writeKey = `${wr.start.index}-${wr.end.index}`;
           if (matchedWriteSpans.has(writeKey)) continue;
           matchedWriteSpans.add(writeKey);
-          recordNode(node, true, wr.start.line + 1);
+          recordNode(node, allowFix, wr.start.line + 1);
         }
         continue;
       }
-      recordNode(node, true);
+      recordNode(node, allowFix);
     }
   }
 
   // Fallback for `ng-effect-signal-write` (nested blocks like `if (...) { sig.set(...) }`,
   // optional chaining `this.maybeSig?.set(...)`, or 2-arg `effect(..., opts)`)
-  if (isEffectRule) {
+  if (checkEffects) {
     try {
       const nestedWrites = root.findAll({
         rule: {
           any: effectWriteAnyPatterns,
-          inside: {
-            pattern: 'effect($$$ARGS)',
-            stopBy: 'end',
-          },
         },
       });
       for (const writeNode of nestedWrites) {
-        if (!isValidSyncEffectSignalWrite(writeNode, nonSignalIds)) continue;
+        if (!isValidSyncEffectSignalWrite(writeNode, nonSignalIds, angular)) continue;
         const wr = writeNode.range();
         const writeKey = `${wr.start.index}-${wr.end.index}`;
         if (!matchedWriteSpans.has(writeKey)) {
@@ -657,10 +677,11 @@ function matchAstGrepDetailed(
         }
       }
     } catch {
-      // ignore relational fallback error
+      warn?.('Không kiểm tra được Angular effect');
     }
   }
 
+  local?.dispose();
   results.sort(
     (a, b) =>
       (a.focusLine ?? a.startLine) - (b.focusLine ?? b.startLine) ||
@@ -680,6 +701,7 @@ export function matchAstGrepInContent(
     startLine: m.startLine,
     endLine: m.endLine,
     text: m.text,
+    ...(m.focusLine !== undefined ? { focusLine: m.focusLine } : {}),
     ...(m.replacement !== undefined ? { replacement: m.replacement } : {}),
   }));
 }
@@ -694,6 +716,13 @@ function getAddedLineSet(file: ParsedFileDiff): Set<number> {
     }
   }
   return lines;
+}
+
+export function astAnchor(match: AstGrepMatch, added: Set<number>, newFile: boolean): number | null {
+  const focus = match.focusLine ?? match.startLine;
+  if (newFile || added.has(focus)) return focus;
+  if (match.focusLine !== undefined) return added.has(match.startLine) ? match.startLine : null;
+  return firstAddedLineInRange(match.startLine, match.endLine, added);
 }
 
 function firstAddedLineInRange(
@@ -748,25 +777,40 @@ export async function runAstGrepRules(
   runId: string,
   unitByFile: Map<string, string>,
   dna?: RepoDNA,
+  warn: (message: string) => void = console.warn,
+  context?: RuleContext,
 ): Promise<Finding[]> {
   const astGrepRules = rules.filter(
-    (r) => r.enabled && r.engine === 'ast-grep' && Boolean(r.pattern?.trim()),
+    (r) => r.enabled && r.engine === 'ast-grep',
   );
   if (astGrepRules.length === 0) return [];
 
-  if (!getAstGrepModule()) return [];
+  if (!getAstGrepModule()) {
+    warn('Thiếu @ast-grep/napi, đã bỏ qua toàn bộ rule ast-grep.');
+    return [];
+  }
+  const validRules = astGrepRules.filter(rule => {
+    const result = validateAstGrepPattern(rule.pattern ?? '', rule.astGrepLanguage);
+    if (!result.valid) warn(rule.id + ': ' + result.error);
+    return result.valid;
+  });
 
+  const project = createRuleProject(files.filter(file => !file.isNoise && !file.isBinary && file.status !== 'deleted'), context, warn);
   const findings: Finding[] = [];
-  const filesByPath = new Map<string, ParsedFileDiff>();
   const angularMajorVersion = dna?.goldenPatterns.angularMajorVersion;
 
   for (const file of files) {
     const normPath = file.path.replace(/\\/g, '/').replace(/^\.\//, '');
-    filesByPath.set(normPath, file);
-    filesByPath.set(file.path, file);
 
     if (file.isNoise || file.isBinary || file.status === 'deleted') continue;
-    if (typeof file.newContent !== 'string' || file.newContent.length === 0) continue;
+    if (typeof file.newContent !== 'string') {
+      if (file.additions && isSupportedAstGrepFile(normPath) &&
+          validRules.some(r => matchesRuleGlobs(normPath, r.globs, r.excludeGlobs))) {
+        warn(normPath + ' · Thiếu nội dung file để phân tích AST');
+      }
+      continue;
+    }
+    if (!file.newContent.length) continue;
     // Skip non-JS/TS/HTML/CSS files so Java/Python/Go/Dart/etc. are never mis-parsed as TypeScript
     if (!isSupportedAstGrepFile(normPath)) continue;
 
@@ -774,7 +818,8 @@ export async function runAstGrepRules(
     const addedLines = getAddedLineSet(file);
     const contentLines = file.newContent.split('\n').map((l) => l.replace(/\r$/, ''));
 
-    for (const rule of astGrepRules) {
+    const roots = new Map<AstGrepLanguageKey, SgNode>();
+    for (const rule of validRules) {
       if (!matchesRuleGlobs(normPath, rule.globs ?? [], rule.excludeGlobs)) continue;
 
       const langKey = inferAstGrepLanguageKey(rule.astGrepLanguage, normPath);
@@ -783,6 +828,10 @@ export async function runAstGrepRules(
         rule.pattern!,
         langKey,
         rule.fixPattern,
+        message => warn(`${normPath} · ${rule.id} · ${message}`),
+        roots,
+        project,
+        normPath,
       );
 
       let emittedForRule = 0;
@@ -791,48 +840,26 @@ export async function runAstGrepRules(
 
         // Anchor multiline matches consistently on `focusLine` (both added & modified files)
         // so `// prism-ignore-next-line` directly above `.set()`/`.update()` works identically everywhere!
-        let anchorLine = match.focusLine ?? match.startLine;
-        let anchorEndLine = match.focusLine ?? match.endLine;
+        const anchorLine = astAnchor(match, addedLines, file.status === 'added');
+        if (anchorLine === null) continue;
+        const anchorEndLine = match.focusLine !== undefined ||
+          !isRangeInsideSingleHunk(file, match.startLine, match.endLine) ? anchorLine : match.endLine;
 
-        if (file.status !== 'added') {
-          if (match.focusLine !== undefined) {
-            if (!addedLines.has(match.focusLine) && !addedLines.has(match.startLine)) {
-              continue;
+        const getLine = (line: number) => contentLines[line - 1];
+        if (isLineIgnoredInRawLines(getLine, anchorLine, rule.id)) continue;
+        if (match.focusLine && isLineIgnoredInRawLines(getLine, match.startLine, rule.id)) continue;
+
+        // Check only findings on changed lines, after the per-file cap.
+        if (match.replacement !== undefined) {
+          try {
+            if (!project.verify(normPath, match.startIndex, match.endIndex, match.replacement)) {
+              match.replacement = undefined;
             }
-            anchorLine = addedLines.has(match.focusLine) ? match.focusLine : match.startLine;
-            anchorEndLine = anchorLine;
-          } else {
-            const firstAdded = firstAddedLineInRange(match.startLine, match.endLine, addedLines);
-            if (firstAdded === null) continue;
-            if (!addedLines.has(match.startLine)) {
-              anchorLine = firstAdded;
-              if (!isRangeInsideSingleHunk(file, match.startLine, match.endLine)) {
-                anchorEndLine = firstAdded;
-              }
-            }
+          } catch {
+            warn(normPath + ' · Không kiểm chứng được bản sửa tự động');
+            match.replacement = undefined;
           }
         }
-
-        // Also respect `prism-ignore-next-line` placed above the enclosing `effect(` startLine
-        // when `anchorLine` is shifted to inner `focusLine` (while `stripInlineIgnoredFindings` checks `anchorLine` / `anchorLine - 1`).
-        if (match.focusLine !== undefined && match.startLine !== anchorLine) {
-          const checkStartIgnore = (ln: number): boolean => {
-            const lineText = contentLines[ln - 1];
-            if (!lineText || !/prism-ignore-(?:line|next-line)/i.test(lineText)) return false;
-            const after = lineText.replace(/^.*prism-ignore-(?:line|next-line)\s*/i, '');
-            const beforeReason = after.split('--')[0]?.trim() ?? '';
-            if (!beforeReason || /^all\b/i.test(beforeReason)) return true;
-            const tokens = beforeReason.split(/[\s,]+/).filter(Boolean);
-            return tokens.includes(rule.id);
-          };
-          if (
-            (match.startLine > 1 && checkStartIgnore(match.startLine - 1)) ||
-            checkStartIgnore(match.startLine)
-          ) {
-            continue;
-          }
-        }
-
         const fullLinesReplacement = isRangeInsideSingleHunk(file, match.startLine, match.endLine)
           ? buildFullLinesReplacement(contentLines, match)
           : undefined;
@@ -907,5 +934,6 @@ export async function runAstGrepRules(
     }
   }
 
-  return stripInlineIgnoredFindings(findings, filesByPath);
+  project.dispose();
+  return findings;
 }

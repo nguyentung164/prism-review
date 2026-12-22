@@ -11,6 +11,7 @@ import type {
   ReviewRule,
 } from '@prism/shared';
 import { matchesRuleGlobs, stripInlineIgnoredFindings } from '../rules/loader.js';
+import { isTestOrGenerated } from './code-copies.js';
 import {
   extractAssetsFromSource,
   getOrParseSourceFile,
@@ -226,6 +227,7 @@ function hasHttpOrStatusContext(asset: RepoAsset): boolean {
 
 function calibrateDuplicateConfidence(match: DuplicateMatch): number {
   switch (match.matchType) {
+    case 'same-body':
     case 'exact-name':
       return 0.95;
     case 'value-overlap':
@@ -483,6 +485,8 @@ function computeImportPath(
   return rel;
 }
 
+const escapeRegex = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 function getAddedLineSet(file: ParsedFileDiff): Set<number> {
   const set = new Set<number>();
   for (const h of file.hunks) {
@@ -530,6 +534,8 @@ function isAssetTouchedInDiff(
 
 function matchPriority(matchType: DuplicateMatch['matchType']): number {
   switch (matchType) {
+    case 'same-body':
+      return 5;
     case 'exact-name':
       return 4;
     case 'value-overlap':
@@ -539,6 +545,41 @@ function matchPriority(matchType: DuplicateMatch['matchType']): number {
     case 'semantic':
       return 1;
   }
+}
+
+const MIN_IDENTICAL_FIELDS = 5;
+
+/** All field names of a model as one key; undefined when there are too few to mean anything. */
+function fieldSetKey(asset: RepoAsset): string | undefined {
+  if ((asset.kind !== 'interface' && asset.kind !== 'type') || !asset.signature) return undefined;
+  const fields = [...new Set(asset.tokens.map((t) => t.toLowerCase()))].sort();
+  return fields.length >= MIN_IDENTICAL_FIELDS ? fields.join(',') : undefined;
+}
+
+/** Share of all listed names that both lists have, ignoring case. */
+function overlapOf(a: string[], b: string[]): number {
+  return jaccard(new Set(a.map((v) => v.trim().toLowerCase())), new Set(b.map((v) => v.trim().toLowerCase())));
+}
+
+/** The two declarations hold the same thing, not merely something alike. */
+function sayTheSame(match: DuplicateMatch, newAsset: RepoAsset): boolean {
+  const { existingAsset: old, matchType } = match;
+  if (matchType === 'semantic') return false;
+  if (newAsset.kind === 'pipe') return true;
+  if (newAsset.literalValues.length > 0 || old.literalValues.length > 0) {
+    // One value under another name may be a list that names it, or a coincidence.
+    if (matchType === 'value-overlap' && newAsset.literalValues.length === 1) return false;
+    return overlapOf(newAsset.literalValues, old.literalValues) === 1;
+  }
+  if (newAsset.kind === 'interface' || newAsset.kind === 'type') {
+    return overlapOf(newAsset.tokens, old.tokens) === 1 && new Set(newAsset.tokens).size >= (matchType === 'exact-name' ? 1 : MIN_IDENTICAL_FIELDS);
+  }
+  return matchType === 'exact-name';
+}
+
+function sameFieldSet(a: RepoAsset, b: RepoAsset): boolean {
+  const key = fieldSetKey(a);
+  return key !== undefined && key === fieldSetKey(b);
 }
 
 function evaluateCandidate(
@@ -667,6 +708,12 @@ function evaluateCandidate(
       valueCompatible = false;
     }
 
+    // Two models that only share a name (`Template`, `Status`) describe different things.
+    const areModels = (newAsset.kind === 'interface' || newAsset.kind === 'type') && existing.tokens.length > 0;
+    if (areModels && newAsset.literalValues.length === 0 && overlapOf(newAsset.tokens, existing.tokens) < 0.5) {
+      valueCompatible = false;
+    }
+
     // Avoid trivial component/service collisions unless actually shared or identical
     if (
       valueCompatible &&
@@ -767,7 +814,12 @@ function evaluateCandidate(
           hasHttpOrStatusContext(existing) &&
           overlap.every((v) => /^[1-5]\d{2}$/.test(v.trim()));
 
+        // A handful of equal words is chance; equal lists are not.
+        const isWholeList = jaccardRatio === 1;
+        const isLargePart = overlap.length >= 4 && jaccardRatio >= 0.6;
+
         const hasStrongThreePlus =
+          (isWholeList || isLargePart) &&
           overlap.length >= 3 &&
           numericContextOk &&
           coverageOfNew >= 0.5 &&
@@ -775,6 +827,7 @@ function evaluateCandidate(
           sizeRatio <= 3.0 &&
           (hasNonUltraShortLiteral || isHttpCodeOverlap);
         const hasDomainSpecificTwo =
+          (isWholeList || isLargePart || (existing.isSharedLocation && (coverageOfNew === 1 || jaccardRatio >= 0.6))) &&
           overlap.length >= 2 &&
           numericContextOk &&
           coverageOfNew >= 0.65 &&
@@ -786,10 +839,13 @@ function evaluateCandidate(
 
         const isPerFeaturePair =
           !existing.isSharedLocation &&
-          isPerFeatureConventionName(newAsset.name) &&
-          isPerFeatureConventionName(existing.name);
+          // `routes` listing the same keys as a `reports` table uses that data, it does not repeat it.
+          (isPerFeatureConventionName(newAsset.name) || isPerFeatureConventionName(existing.name));
 
-        if ((hasStrongThreePlus || hasDomainSpecificTwo) && (!isPerFeaturePair || jaccardRatio >= 0.75)) {
+        // A long list that is the same from end to end needs no other sign, e.g. country codes.
+        const isLongTwin = isWholeList && overlap.length >= 8 && !allNumericOverlap;
+
+        if ((isLongTwin || hasStrongThreePlus || hasDomainSpecificTwo) && (!isPerFeaturePair || jaccardRatio >= 0.75)) {
           const symmetricSim = Math.max(
             jaccardRatio,
             (coverageOfNew + coverageOfExisting) / 2,
@@ -812,7 +868,7 @@ function evaluateCandidate(
 
   // 3. Structural field overlap for interfaces / object types (>= 70% field overlap against shared models)
   if (
-    existing.isSharedLocation &&
+    (existing.isSharedLocation || sameFieldSet(newAsset, existing)) &&
     (newAsset.kind === 'interface' || newAsset.kind === 'type') &&
     (existing.kind === 'interface' || existing.kind === 'type') &&
     newAsset.tokens.length >= 3 &&
@@ -823,7 +879,7 @@ function evaluateCandidate(
     const sharedFields = Array.from(newFields).filter((f) => existingFields.has(f));
     const ratio = sharedFields.length / Math.max(newFields.size, existingFields.size);
     const newCoverage = sharedFields.length / newFields.size;
-    if (sharedFields.length >= 3 && (ratio >= 0.7 || (newCoverage >= 0.7 && ratio >= 0.6))) {
+    if (ratio === 1 || (sharedFields.length >= 5 && ratio >= 0.7)) {
       return {
         newSymbol: newAsset.name,
         newKind: newAsset.kind,
@@ -837,14 +893,12 @@ function evaluateCandidate(
     }
   }
 
-  // 4. Semantic token / trigram similarity (>= 0.65) against shared helpers, pipes, constants, enums
+  // 4. Semantic token / trigram similarity (>= 0.65) against shared helpers and pipes
   if (
     existing.isSharedLocation &&
     !newAsset.isSharedLocation &&
-    (newAsset.kind === 'helper' ||
-      newAsset.kind === 'pipe' ||
-      newAsset.kind === 'constant' ||
-      newAsset.kind === 'enum')
+    // Constants are compared by value above; a similar name adds nothing to that.
+    (newAsset.kind === 'helper' || newAsset.kind === 'pipe')
   ) {
     const newNameTokens = new Set(splitIdentifierTokens(newAsset.name));
     const existingNameTokens = new Set(splitIdentifierTokens(existing.name));
@@ -869,48 +923,10 @@ function evaluateCandidate(
     const fullTokenSim = jaccard(allNewTokens, allExistingTokens);
 
     const trigramSim = jaccard(trigrams(newAsset.name), trigrams(existing.name));
-    const helperTokenBoost =
-      (newAsset.kind === 'helper' || newAsset.kind === 'pipe') &&
-      sharedNameTokens.length >= 2 &&
-      hasSpecificHelperToken
-        ? nameDiceSim
-        : 0;
+    const helperTokenBoost = sharedNameTokens.length >= 2 && hasSpecificHelperToken ? nameDiceSim : 0;
     const bestSim = Math.max(nameTokenSim, fullTokenSim, trigramSim, helperTokenBoost);
 
-    // Never emit a fuzzy `semantic` duplicate for per-feature convention constants (`FORM_CONTROL_KEY`, `COLUMNS`, ...)
-    if (
-      (newAsset.kind === 'constant' || newAsset.kind === 'enum') &&
-      isPerFeatureConventionName(newAsset.name)
-    ) {
-      return null;
-    }
-
     const sharedTokens = Array.from(allNewTokens).filter((t) => allExistingTokens.has(t));
-    // For constants/enums that carry literal sets, don't emit a `semantic` duplicate when their
-    // meaningful literals are empty (only trivial ubiquitous tokens like 'id'/'name'/'status'/'active') or disjoint!
-    if (
-      (newAsset.kind === 'constant' || newAsset.kind === 'enum') &&
-      newAsset.literalValues.length > 0
-    ) {
-      const allNewTrivial = newAsset.literalValues.every((v) =>
-        TRIVIAL_LITERALS.has(v.trim().toLowerCase()),
-      );
-      if (allNewTrivial && (!newAsset.exported || newAsset.literalValues.length === 1)) {
-        return null;
-      }
-      if (existing.literalValues.length > 0) {
-        const newMeaningful = meaningfulLiterals(newAsset.literalValues, true);
-        const existingMeaningful = meaningfulLiterals(existing.literalValues, true);
-        let meaningfulOverlap = 0;
-        for (const k of newMeaningful.keys()) {
-          if (existingMeaningful.has(k)) meaningfulOverlap++;
-        }
-        if (meaningfulOverlap === 0) {
-          return null;
-        }
-      }
-    }
-
     if (bestSim >= 0.65 && (sharedTokens.length >= 2 || trigramSim >= 0.7)) {
       return {
         newSymbol: newAsset.name,
@@ -936,6 +952,7 @@ function buildDuplicateFinding(
   tsconfigMappings: TsconfigPathMapping[],
   rule?: ReviewRule,
   recommendedSharedDir?: string,
+  isSame = true,
 ): Finding {
   const isConstOrEnum = match.newKind === 'constant' || match.newKind === 'enum';
   const ruleId = isConstOrEnum ? 'dna-duplicate-constant' : 'dna-duplicate-helper';
@@ -954,6 +971,9 @@ function buildDuplicateFinding(
 
   let reasonVi: string;
   switch (match.matchType) {
+    case 'same-body':
+      reasonVi = `Nội dung giống hệt \`${match.existingAsset.name}\` tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`;
+      break;
     case 'exact-name':
       reasonVi =
         match.newKind === 'pipe' && match.overlappingValues.length > 0
@@ -967,7 +987,7 @@ function buildDuplicateFinding(
       reasonVi = `Trùng ${pct}% cấu trúc trường (${match.overlappingValues.slice(0, 6).join(', ')}) với \`${match.existingAsset.name}\` tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`;
       break;
     case 'semantic':
-      reasonVi = `Có độ tương đồng ngữ nghĩa ${pct}% (tokens: ${match.overlappingValues.slice(0, 5).join(', ')}) với \`${match.existingAsset.name}\` tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`;
+      reasonVi = `Tên gần giống (${match.overlappingValues.slice(0, 5).join(', ')}) với \`${match.existingAsset.name}\` tại \`${match.existingAsset.filePath}:${match.existingAsset.line}\`.`;
       break;
   }
 
@@ -985,6 +1005,11 @@ function buildDuplicateFinding(
       ? 'medium'
       : baseSeverity;
 
+  // Names that sound alike are a reason to look, not proof that two functions do the same.
+  const isGuess = match.matchType === 'semantic';
+  // Two features can own equal code on purpose; only a shared one is there to be reused.
+  const isChoice = !match.existingAsset.isSharedLocation || !isSame;
+
   return {
     id: `dup-${runId}-${match.newFilePath}-${match.newLine}-${match.newSymbol}`,
     runId,
@@ -993,13 +1018,14 @@ function buildDuplicateFinding(
     line: match.newLine,
     side: 'RIGHT',
     category: 'duplicate',
-    severity: effectiveSeverity,
+    severity: isGuess && effectiveSeverity !== 'low' ? 'medium' : effectiveSeverity,
+    ...(isGuess || isChoice ? { advisory: true } : {}),
     source: 'repo-dna',
     ruleId,
     ruleName,
-    title: `Trùng lặp ${match.newKind} \`${match.newSymbol}\` với \`${match.existingAsset.name}\``,
+    title: `${isGuess ? 'Có thể trùng' : 'Trùng lặp'} ${match.newKind} \`${match.newSymbol}\` với \`${match.existingAsset.name}\``,
     message: match.existingAsset.isSharedLocation
-      ? `${reasonVi} Hãy tái sử dụng code có sẵn thay vì khai báo trùng lặp.`
+      ? `${reasonVi} ${isGuess ? 'Hãy xem hai hàm có làm cùng một việc không trước khi gộp.' : 'Hãy tái sử dụng code có sẵn thay vì khai báo trùng lặp.'}`
       : `${reasonVi} Lưu ý: bản hiện có nằm trong feature riêng — cân nhắc đưa lên thư mục dùng chung thay vì import chéo giữa các feature.`,
     suggestion,
     codeSnippet: snippet,
@@ -1018,6 +1044,8 @@ interface DnaAssetIndexes {
   byPipeSelector: Map<string, number[]>;
   byToken: Map<string, number[]>;
   byTrigram: Map<string, number[]>;
+  /** Models with exactly these fields, wherever they live. */
+  byFieldSet: Map<string, number[]>;
 }
 
 function addToIndex(map: Map<string, number[]>, key: string, idx: number): void {
@@ -1039,6 +1067,7 @@ function buildDnaAssetIndexes(dnaAssets: RepoAsset[]): DnaAssetIndexes {
   const byPipeSelector = new Map<string, number[]>();
   const byToken = new Map<string, number[]>();
   const byTrigram = new Map<string, number[]>();
+  const byFieldSet = new Map<string, number[]>();
 
   for (let i = 0; i < dnaAssets.length; i++) {
     const asset = dnaAssets[i];
@@ -1053,6 +1082,9 @@ function buildDnaAssetIndexes(dnaAssets: RepoAsset[]): DnaAssetIndexes {
         addToIndex(byStrippedName, stripped, i);
       }
     }
+
+    const fieldSet = fieldSetKey(asset);
+    if (fieldSet) addToIndex(byFieldSet, fieldSet, i);
 
     if (asset.kind === 'pipe' && asset.angularSelector) {
       const selLower = asset.angularSelector.trim().toLowerCase();
@@ -1098,7 +1130,7 @@ function buildDnaAssetIndexes(dnaAssets: RepoAsset[]): DnaAssetIndexes {
     }
   }
 
-  return { byNormName, byStrippedName, byLiteralValue, byPipeSelector, byToken, byTrigram };
+  return { byNormName, byStrippedName, byLiteralValue, byPipeSelector, byToken, byTrigram, byFieldSet };
 }
 
 function collectCandidateIndices(
@@ -1110,6 +1142,9 @@ function collectCandidateIndices(
     if (!list) return;
     for (const idx of list) candidates.add(idx);
   };
+
+  const fieldSet = fieldSetKey(newAsset);
+  if (fieldSet) addList(indexes.byFieldSet.get(fieldSet));
 
   const normNew = normalizeSymbolName(newAsset.name);
   if (normNew.length >= 3) {
@@ -1185,6 +1220,17 @@ export function detectDuplicateAssets(
   const matches: DuplicateMatch[] = [];
   const findings: Finding[] = [];
   const ruleById = new Map<string, ReviewRule>((rules ?? []).map((r) => [r.id, r]));
+  // A name that several features each declare for themselves is a convention, e.g. one
+  // `FORM_CONTROL_KEY` per screen. Reusing another feature's copy would be the mistake.
+  const privateHomes = new Map<string, Set<string>>();
+  for (const a of dna.assets) {
+    if (!a.isSharedLocation) privateHomes.set(a.name, (privateHomes.get(a.name) ?? new Set()).add(a.filePath));
+  }
+  const isRepoConvention = (name: string, match: DuplicateMatch): boolean =>
+    !match.existingAsset.isSharedLocation &&
+    match.existingAsset.name === name &&
+    (privateHomes.get(name)?.size ?? 0) >= 3;
+
   const filesByPath = new Map<string, ParsedFileDiff>();
   for (const f of files) {
     filesByPath.set(f.path.replace(/\\/g, '/').replace(/^\.\//, ''), f);
@@ -1196,6 +1242,7 @@ export function detectDuplicateAssets(
   // same new constant never cross-contaminate each other as "already in repo" (K3-P2-19).
   const excludedDnaPaths = new Set<string>();
   const newlyAddedModifiedSymbols = new Set<string>();
+  const declaredNow = new Map<string, Set<string>>();
   for (const f of files) {
     const normP = normalizePath(f.path);
     if (f.status === 'added' || f.status === 'deleted' || f.status === 'renamed') {
@@ -1221,7 +1268,10 @@ export function detectDuplicateAssets(
       const fileAssets = extractAssetsFromSource(normP, f.newContent, sf, {
         includeTopLevelLocals: true,
       });
+      const declared = new Set<string>();
+      declaredNow.set(normP, declared);
       for (const a of fileAssets) {
+        declared.add(a.name);
         if (addedLines.has(a.line) && !new RegExp(`\\b${a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(deletedText)) {
           newlyAddedModifiedSymbols.add(`${normP}::${a.name}`);
         }
@@ -1232,7 +1282,9 @@ export function detectDuplicateAssets(
     const normA = normalizePath(a.filePath);
     if (excludedDnaPaths.has(normA)) return false;
     if (newlyAddedModifiedSymbols.has(`${normA}::${a.name}`)) return false;
-    return true;
+    // Moved out of its file by this very change.
+    const left = declaredNow.get(normA);
+    return !left || left.has(a.name);
   });
   if (dnaAssets.length === 0) {
     return { matches, findings };
@@ -1246,8 +1298,7 @@ export function detectDuplicateAssets(
     const normFilePath = normalizePath(file.path);
     if (
       !normFilePath.endsWith('.ts') ||
-      normFilePath.endsWith('.spec.ts') ||
-      normFilePath.endsWith('.test.ts')
+      isTestOrGenerated(normFilePath)
     ) {
       continue;
     }
@@ -1263,6 +1314,10 @@ export function detectDuplicateAssets(
 
     const contentLines = file.newContent.split('\n');
     const unitId = unitByFile.get(file.path) ?? unitByFile.get(normFilePath) ?? normFilePath;
+    const removedText =
+      file.status === 'added'
+        ? ''
+        : file.hunks.flatMap((h) => h.lines.filter((l) => l.type === 'del').map((l) => l.content)).join('\n');
 
     for (const newAsset of prAssets) {
       // Skip Angular components/services/directives unless exact duplicate in shared location
@@ -1304,6 +1359,16 @@ export function detectDuplicateAssets(
         }
       }
 
+      if (bestMatch && isRepoConvention(newAsset.name, bestMatch)) continue;
+      // Editing inside a declaration that was already there does not introduce its name again.
+      if (
+        bestMatch?.matchType === 'exact-name' &&
+        file.status !== 'added' &&
+        (!addedLines.has(newAsset.line) || new RegExp(`\\b${escapeRegex(newAsset.name)}\\b`).test(removedText))
+      ) {
+        continue;
+      }
+
       if (bestMatch) {
         const isConstOrEnum = bestMatch.newKind === 'constant' || bestMatch.newKind === 'enum';
         const dupRuleId = isConstOrEnum ? 'dna-duplicate-constant' : 'dna-duplicate-helper';
@@ -1327,6 +1392,7 @@ export function detectDuplicateAssets(
             tsconfigMappings,
             dupRule,
             recommendedSharedDir,
+            sayTheSame(bestMatch, newAsset),
           ),
         );
       }

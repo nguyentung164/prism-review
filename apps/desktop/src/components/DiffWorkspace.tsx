@@ -107,6 +107,18 @@ import { canDisableRuleForProject } from '@prism/shared';
 // Constants & Helpers
 // ============================================================================
 
+/** Marks a remark about style or cost, as opposed to something that is wrong. */
+function AdvisoryBadge() {
+  return (
+    <span
+      title="Góp ý về phong cách hoặc hiệu năng, chưa có bằng chứng là lỗi"
+      className="shrink-0 rounded-md bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300"
+    >
+      Góp ý
+    </span>
+  );
+}
+
 const EDITOR_PREF_KEY = 'prism-preferred-editor';
 const FOCUS_EXPAND_PREF_KEY = 'prism-focus-expand-cards';
 const LARGE_FILE_THRESHOLD = 300;
@@ -5443,6 +5455,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
             >
               {severityMeta.label}
             </span>
+            {finding.advisory && <AdvisoryBadge />}
             {(finding.source === 'claude-cli' || finding.source === 'codex-cli') && (
               <AiBadge
                 size="xs"
@@ -5612,6 +5625,7 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               <span className={`h-1.5 w-1.5 rounded-full ${severityMeta.dotClass}`} />
               {severityMeta.label}
             </span>
+            {finding.advisory && <AdvisoryBadge />}
 
             {/* Category */}
             {!hideCategoryPill && (
@@ -5767,6 +5781,41 @@ const InlineFindingCard: React.FC<InlineFindingCardProps> = React.memo(
               <h4 className="mt-2 text-[13px] font-semibold leading-snug text-[var(--text-primary)]">
                 {renderInlineMarkdown(displayTitle)}
               </h4>
+              {finding.conditionTest && (
+                <details className="mt-2 text-xs">
+                  <summary>{finding.ruleId === 'ts-example-regression' ? 'Test theo ví dụ có sẵn' : 'Test mô phỏng thay đổi điều kiện'}</summary>
+                  <p>{finding.ruleId === 'ts-example-regression' ? 'Import hàm cần kiểm tra trước khi chạy test. Xác nhận ví dụ còn hiệu lực.' : 'Giả định giữ hành vi cũ. Kiểm tra lại yêu cầu trước khi kết luận có lỗi.'}</p>
+                  <pre className="overflow-auto">{finding.conditionTest}</pre>
+                </details>
+              )}
+              {finding.crossExam && (
+                <div className="mt-2 text-xs">
+                  <strong>{finding.crossExam.judgeVerdict} · {finding.crossExam.defenseProvider}</strong>
+                  <div>{finding.crossExam.defenseArgument}</div>
+                </div>
+              )}
+              {finding.calibration && (
+                <div className="mt-1 text-xs text-[var(--text-muted)]">
+                  Độ tin cậy {Math.round(finding.calibration.raw*100)}% → {Math.round(finding.confidence*100)}%
+                  {' · '}{finding.calibration.accepted} xác nhận, {finding.calibration.falsePositives} báo sai,
+                  {' '}{finding.calibration.dismissed} bỏ qua
+                </div>
+              )}
+              {finding.removedQuote && (
+                <div className="mt-2 border-l-2 border-[var(--border)] pl-2 text-xs text-[var(--text-secondary)]">
+                  <div>Dòng đã bị xoá gây ra vấn đề</div>
+                  <code className="break-words">{finding.removedQuote}</code>
+                </div>
+              )}
+              {finding.contractQuote && (
+                <div className="mt-2 border-l-2 border-[var(--border)] pl-2 text-xs text-[var(--text-secondary)]">
+                  <div>Đối chiếu với yêu cầu hoặc bằng chứng trong diff</div>
+                  <code className="break-words">{finding.contractQuote}</code>
+                </div>
+              )}
+              {finding.evidenceOrigin === 'relocated' && (
+                <div className="mt-1 text-xs text-[var(--text-muted)]">Đã định vị lại theo trích dẫn duy nhất trong diff.</div>
+              )}
 
               {editing ? (
                 <div className="mt-2 flex flex-col gap-2" onClick={(e) => e.stopPropagation()}>

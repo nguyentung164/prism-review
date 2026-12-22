@@ -1,0 +1,420 @@
+{
+  "digest": "301d522034be96059d89d24ca423b2111dde50f6cccd468c21eb7b48c0e1a43d",
+  "provider": "ast-only",
+  "timestamp": "2026-12-22T03:00:07.350Z",
+  "aiUsage": null,
+  "labels": [
+    {
+      "id": "reserve",
+      "filePath": "module1.ts",
+      "line": 3,
+      "kind": "boundary",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            7,
+            7
+          ],
+          true
+        ]
+      ]
+    },
+    {
+      "id": "pages",
+      "filePath": "module1.ts",
+      "line": 8,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "net",
+      "filePath": "module1.ts",
+      "line": 13,
+      "kind": "other",
+      "critical": true,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            900,
+            150
+          ],
+          750
+        ]
+      ]
+    },
+    {
+      "id": "display",
+      "filePath": "module1.ts",
+      "line": 18,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            ""
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "id": "retry",
+      "filePath": "module1.ts",
+      "line": 23,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "balance",
+      "filePath": "module1.ts",
+      "line": 28,
+      "kind": "nullability",
+      "critical": true,
+      "bug": true,
+      "failingInputs": [
+        [
+          [],
+          0
+        ]
+      ]
+    },
+    {
+      "id": "duration",
+      "filePath": "module2.ts",
+      "line": 3,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "refund",
+      "filePath": "module2.ts",
+      "line": 8,
+      "kind": "guard",
+      "critical": true,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            false,
+            true
+          ],
+          false
+        ]
+      ]
+    },
+    {
+      "id": "fee",
+      "filePath": "module2.ts",
+      "line": 13,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            101
+          ],
+          5
+        ]
+      ]
+    },
+    {
+      "id": "owner",
+      "filePath": "module2.ts",
+      "line": 18,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "batch",
+      "filePath": "module2.ts",
+      "line": 23,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            51
+          ],
+          2
+        ]
+      ]
+    },
+    {
+      "id": "region",
+      "filePath": "module2.ts",
+      "line": 28,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "cutoff",
+      "filePath": "module3.ts",
+      "line": 3,
+      "kind": "boundary",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            30
+          ],
+          false
+        ]
+      ]
+    },
+    {
+      "id": "capacity",
+      "filePath": "module3.ts",
+      "line": 8,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "alias",
+      "filePath": "module3.ts",
+      "line": 13,
+      "kind": "nullability",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            null
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "id": "available",
+      "filePath": "module3.ts",
+      "line": 18,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "limit",
+      "filePath": "module3.ts",
+      "line": 23,
+      "kind": "other",
+      "critical": true,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            600
+          ],
+          500
+        ],
+        [
+          [
+            10
+          ],
+          10
+        ]
+      ]
+    },
+    {
+      "id": "dedupe",
+      "filePath": "module3.ts",
+      "line": 28,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "tail",
+      "filePath": "module4.ts",
+      "line": 3,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            [
+              1,
+              2,
+              7
+            ]
+          ],
+          7
+        ],
+        [
+          [
+            [
+              4
+            ]
+          ],
+          4
+        ]
+      ]
+    },
+    {
+      "id": "cancel",
+      "filePath": "module4.ts",
+      "line": 8,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "first",
+      "filePath": "module4.ts",
+      "line": 13,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "credit",
+      "filePath": "module4.ts",
+      "line": 18,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "cost",
+      "filePath": "module4.ts",
+      "line": 23,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "offset",
+      "filePath": "module4.ts",
+      "line": 28,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            1
+          ],
+          0
+        ],
+        [
+          [
+            3
+          ],
+          40
+        ]
+      ]
+    }
+  ],
+  "precision": {
+    "hits": 2,
+    "n": 2,
+    "rate": 1,
+    "low": 0.3423719528896193,
+    "high": 1
+  },
+  "recall": {
+    "hits": 2,
+    "n": 12,
+    "rate": 0.16666666666666666,
+    "low": 0.046964147614822246,
+    "high": 0.44803635738467273
+  },
+  "criticalRecall": {
+    "hits": 1,
+    "n": 4,
+    "rate": 0.25,
+    "low": 0.045586062644636216,
+    "high": 0.6993639475573634
+  },
+  "cleanCaseAlarmRate": {
+    "hits": 0,
+    "n": 12,
+    "rate": 0,
+    "low": 0,
+    "high": 0.2425007574992425
+  },
+  "aiConfidence": {
+    "n": 0,
+    "rawBrier": null,
+    "adjustedBrier": null
+  },
+  "missed": [
+    "reserve",
+    "net",
+    "display",
+    "refund",
+    "fee",
+    "batch",
+    "cutoff",
+    "limit",
+    "tail",
+    "offset"
+  ],
+  "criticalMissed": [
+    "net",
+    "refund",
+    "limit"
+  ],
+  "shadow": [],
+  "predictions": [
+    {
+      "title": "Truy cập giá trị có thể là null hoặc undefined",
+      "message": "TS18048 · 'record' is possibly 'undefined'.",
+      "category": "ast",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module1.ts",
+      "line": 28,
+      "ruleId": "ts-nullable-flow",
+      "source": "ast-100",
+      "shadow": false,
+      "evidenceOrigin": "added",
+      "hasConditionTest": false,
+      "hasContractQuote": false,
+      "id": "balance",
+      "hit": true
+    },
+    {
+      "title": "Truy cập giá trị có thể là null hoặc undefined",
+      "message": "TS18047 · 'profile' is possibly 'null'.",
+      "category": "ast",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module3.ts",
+      "line": 13,
+      "ruleId": "ts-nullable-flow",
+      "source": "ast-100",
+      "shadow": false,
+      "evidenceOrigin": "added",
+      "hasConditionTest": false,
+      "hasContractQuote": false,
+      "id": "alias",
+      "hit": true
+    }
+  ]
+}

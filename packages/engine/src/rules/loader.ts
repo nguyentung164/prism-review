@@ -804,6 +804,20 @@ function directiveMatchesRule(
   return parsed.all || parsed.ruleIds.has(ruleId);
 }
 
+export function isLineIgnoredInRawLines(
+  getLine: (line: number) => string | undefined,
+  line: number,
+  ruleId: string,
+): boolean {
+  const matches = (n: number, directive: Parameters<typeof parseIgnoreDirectiveRules>[1]) => {
+    const text = getLine(n);
+    return !!text && /prism-ignore-/i.test(text) &&
+      directiveMatchesRule(parseIgnoreDirectiveRules(text, directive), ruleId);
+  };
+  for (let i = 1; i <= 5; i++) if (matches(i, 'prism-ignore-file')) return true;
+  return matches(line, 'prism-ignore-line') || (line > 1 && matches(line - 1, 'prism-ignore-next-line'));
+}
+
 function getFileLineLookup(file: ParsedFileDiff): (lineNumber: number) => string | undefined {
   if (typeof file.newContent === 'string') {
     const lines = file.newContent.split('\n');

@@ -133,7 +133,10 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
     expect(dupSymbols.has('CRM_ASSIGNABLE_ROLES')).toBe(true);
     expect(dupSymbols.has('PIPELINE_API_ERRORS')).toBe(true);
     expect(dupSymbols.has('formatVndCurrency')).toBe(true);
-    expect(completedRun.duplicates.every((d) => d.existingAsset.isSharedLocation)).toBe(true);
+    // Equal code between two features is advice; only what repeats a shared asset is called wrong.
+    const wrongDuplicates = completedRun.findings.filter((f) => f.duplicateMatch && !f.advisory);
+    expect(wrongDuplicates.length).toBeGreaterThanOrEqual(5);
+    expect(wrongDuplicates.every((f) => f.duplicateMatch!.existingAsset.isSharedLocation)).toBe(true);
 
     // 3. Intra-PR Consistency Drift detects mixed AI coding sessions across all 5 axes
     const metricIds = new Set(completedRun.consistencyMetrics.map((m) => m.id));
@@ -225,16 +228,18 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
 
   it('persists finding decisions in SQLite and generates a structured Vietnamese Fix Prompt', () => {
     const firstDuplicate = completedRun.findings.find((f) => f.category === 'duplicate')!;
-    const firstCritical = completedRun.findings.find((f) => f.severity === 'critical')!;
+    const firstLeak = completedRun.findings.find((f) => f.ruleId === 'ng-rxjs-subscribe-leak')!;
     expect(firstDuplicate).toBeDefined();
-    expect(firstCritical).toBeDefined();
+    expect(firstLeak).toBeDefined();
+    // The demo subscribes to a BehaviorSubject the component owns, which is not a memory leak.
+    expect(firstLeak.severity).toBe('medium');
 
     const updated = db.updateFindingDecision(completedRun.id, firstDuplicate.id, {
       decision: 'accepted'
     });
     expect(updated?.decision).toBe('accepted');
 
-    db.updateFindingDecision(completedRun.id, firstCritical.id, {
+    db.updateFindingDecision(completedRun.id, firstLeak.id, {
       decision: 'accepted'
     });
 
@@ -247,7 +252,7 @@ describe('PrismReview Engine — End-to-End Integration on 128-File Angular PR',
 
     expect(fixPrompt.findingCount).toBe(2);
     expect(fixPrompt.markdown).toContain('shared/constants');
-    expect(fixPrompt.markdown).toContain(firstCritical.filePath);
+    expect(fixPrompt.markdown).toContain(firstLeak.filePath);
   });
 
   it('compiles a natural language Vietnamese rule heuristically into a valid ReviewRule', async () => {

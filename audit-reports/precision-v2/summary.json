@@ -1,0 +1,601 @@
+{
+  "ast-only": {
+    "sets": [
+      {
+        "suite": "v1",
+        "precision": {
+          "hits": 2,
+          "n": 2,
+          "rate": 1,
+          "low": 0.3423719528896193,
+          "high": 1
+        },
+        "recall": {
+          "hits": 2,
+          "n": 12,
+          "rate": 0.16666666666666666,
+          "low": 0.046964147614822246,
+          "high": 0.44803635738467273
+        },
+        "critical": {
+          "hits": 1,
+          "n": 4,
+          "rate": 0.25,
+          "low": 0.045586062644636216,
+          "high": 0.6993639475573634
+        },
+        "clean": {
+          "hits": 0,
+          "n": 12,
+          "rate": 0,
+          "low": 0,
+          "high": 0.2425007574992425
+        },
+        "missed": [
+          "reserve",
+          "net",
+          "display",
+          "refund",
+          "fee",
+          "batch",
+          "cutoff",
+          "limit",
+          "tail",
+          "offset"
+        ],
+        "extra": [],
+        "runtime": [
+          {
+            "id": "balance",
+            "diagnostic": "TS18048 · 'record' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [],
+                "want": 0,
+                "error": "Cannot read properties of undefined (reading 'amount')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "alias",
+            "diagnostic": "TS18047 · 'profile' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  null
+                ],
+                "want": "",
+                "error": "Cannot read properties of null (reading 'label')",
+                "ok": false
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "suite": "v2",
+        "precision": {
+          "hits": 6,
+          "n": 6,
+          "rate": 1,
+          "low": 0.6096569663469354,
+          "high": 1
+        },
+        "recall": {
+          "hits": 6,
+          "n": 12,
+          "rate": 0.5,
+          "low": 0.2537781703934222,
+          "high": 0.7462218296065778
+        },
+        "critical": {
+          "hits": 2,
+          "n": 4,
+          "rate": 0.5,
+          "low": 0.15003570882017145,
+          "high": 0.8499642911798285
+        },
+        "clean": {
+          "hits": 0,
+          "n": 12,
+          "rate": 0,
+          "low": 0,
+          "high": 0.2425007574992425
+        },
+        "missed": [
+          "convert",
+          "penalty",
+          "distance",
+          "threshold",
+          "total",
+          "contains"
+        ],
+        "extra": [],
+        "runtime": [
+          {
+            "id": "stamp",
+            "diagnostic": "TS18047 · 'row' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  null
+                ],
+                "want": "",
+                "error": "Cannot read properties of null (reading 'date')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "price",
+            "diagnostic": "TS2722 · Cannot invoke an object which is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [],
+                "want": 0,
+                "error": "read is not a function",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "country",
+            "diagnostic": "TS18047 · 'address.country' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  {
+                    "country": null
+                  }
+                ],
+                "want": "",
+                "error": "Cannot read properties of null (reading 'toUpperCase')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "receipt",
+            "diagnostic": "TS18048 · 'profile.account' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [
+                  {}
+                ],
+                "want": "",
+                "error": "Cannot read properties of undefined (reading 'id')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "codes",
+            "diagnostic": "TS18048 · 'values' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [],
+                "want": 0,
+                "error": "Cannot read properties of undefined (reading 'length')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "last",
+            "diagnostic": "TS18047 · 'items' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  null
+                ],
+                "want": "",
+                "error": "Cannot read properties of null (reading 'at')",
+                "ok": false
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "suite": "v3",
+        "precision": {
+          "hits": 3,
+          "n": 3,
+          "rate": 1,
+          "low": 0.4384939195509822,
+          "high": 1
+        },
+        "recall": {
+          "hits": 3,
+          "n": 11,
+          "rate": 0.2727272727272727,
+          "low": 0.09745880573921469,
+          "high": 0.5656502930102462
+        },
+        "critical": {
+          "hits": 1,
+          "n": 4,
+          "rate": 0.25,
+          "low": 0.045586062644636216,
+          "high": 0.6993639475573634
+        },
+        "clean": {
+          "hits": 0,
+          "n": 7,
+          "rate": 0,
+          "low": 0,
+          "high": 0.35433884297520657
+        },
+        "missed": [
+          "discount",
+          "rate",
+          "credit",
+          "active",
+          "codes",
+          "minimum",
+          "minutes",
+          "quantity"
+        ],
+        "extra": [],
+        "runtime": [
+          {
+            "id": "notify",
+            "diagnostic": "TS18048 · 'person.email' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [
+                  {}
+                ],
+                "want": "",
+                "error": "Cannot read properties of undefined (reading 'trim')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "price",
+            "diagnostic": "TS18047 · 'entry' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  null
+                ],
+                "want": 0,
+                "error": "Cannot read properties of null (reading 'cents')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "age",
+            "diagnostic": "TS18048 · 'person' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [],
+                "want": 0,
+                "error": "Cannot read properties of undefined (reading 'years')",
+                "ok": false
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "precision": {
+      "hits": 11,
+      "n": 11,
+      "rate": 1,
+      "low": 0.7411599827511859,
+      "high": 1
+    },
+    "recall": {
+      "hits": 11,
+      "n": 35,
+      "rate": 0.3142857142857143,
+      "low": 0.18550658059782457,
+      "high": 0.47980071879251973
+    },
+    "critical": {
+      "hits": 4,
+      "n": 12,
+      "rate": 0.3333333333333333,
+      "low": 0.13811783989736134,
+      "high": 0.609382412602386
+    },
+    "clean": {
+      "hits": 0,
+      "n": 31,
+      "rate": 0,
+      "low": 0,
+      "high": 0.11025900073475385
+    }
+  },
+  "both": {
+    "sets": [
+      {
+        "suite": "v1",
+        "precision": {
+          "hits": 12,
+          "n": 12,
+          "rate": 1,
+          "low": 0.7574992425007574,
+          "high": 0.9999999999999998
+        },
+        "recall": {
+          "hits": 12,
+          "n": 12,
+          "rate": 1,
+          "low": 0.7574992425007574,
+          "high": 0.9999999999999998
+        },
+        "critical": {
+          "hits": 4,
+          "n": 4,
+          "rate": 1,
+          "low": 0.5100999795960008,
+          "high": 1
+        },
+        "clean": {
+          "hits": 0,
+          "n": 12,
+          "rate": 0,
+          "low": 0,
+          "high": 0.2425007574992425
+        },
+        "missed": [],
+        "extra": [],
+        "runtime": [
+          {
+            "id": "balance",
+            "diagnostic": "TS18048 · 'record' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [],
+                "want": 0,
+                "error": "Cannot read properties of undefined (reading 'amount')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "alias",
+            "diagnostic": "TS18047 · 'profile' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  null
+                ],
+                "want": "",
+                "error": "Cannot read properties of null (reading 'label')",
+                "ok": false
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "suite": "v2",
+        "precision": {
+          "hits": 12,
+          "n": 12,
+          "rate": 1,
+          "low": 0.7574992425007574,
+          "high": 0.9999999999999998
+        },
+        "recall": {
+          "hits": 12,
+          "n": 12,
+          "rate": 1,
+          "low": 0.7574992425007574,
+          "high": 0.9999999999999998
+        },
+        "critical": {
+          "hits": 4,
+          "n": 4,
+          "rate": 1,
+          "low": 0.5100999795960008,
+          "high": 1
+        },
+        "clean": {
+          "hits": 0,
+          "n": 12,
+          "rate": 0,
+          "low": 0,
+          "high": 0.2425007574992425
+        },
+        "missed": [],
+        "extra": [],
+        "runtime": [
+          {
+            "id": "stamp",
+            "diagnostic": "TS18047 · 'row' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  null
+                ],
+                "want": "",
+                "error": "Cannot read properties of null (reading 'date')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "price",
+            "diagnostic": "TS2722 · Cannot invoke an object which is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [],
+                "want": 0,
+                "error": "read is not a function",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "country",
+            "diagnostic": "TS18047 · 'address.country' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  {
+                    "country": null
+                  }
+                ],
+                "want": "",
+                "error": "Cannot read properties of null (reading 'toUpperCase')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "receipt",
+            "diagnostic": "TS18048 · 'profile.account' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [
+                  {}
+                ],
+                "want": "",
+                "error": "Cannot read properties of undefined (reading 'id')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "codes",
+            "diagnostic": "TS18048 · 'values' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [],
+                "want": 0,
+                "error": "Cannot read properties of undefined (reading 'length')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "last",
+            "diagnostic": "TS18047 · 'items' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  null
+                ],
+                "want": "",
+                "error": "Cannot read properties of null (reading 'at')",
+                "ok": false
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "suite": "v3",
+        "precision": {
+          "hits": 11,
+          "n": 12,
+          "rate": 0.9166666666666666,
+          "low": 0.6461140782014047,
+          "high": 0.9851352905492264
+        },
+        "recall": {
+          "hits": 11,
+          "n": 11,
+          "rate": 1,
+          "low": 0.7411599827511859,
+          "high": 1
+        },
+        "critical": {
+          "hits": 4,
+          "n": 4,
+          "rate": 1,
+          "low": 0.5100999795960008,
+          "high": 1
+        },
+        "clean": {
+          "hits": 0,
+          "n": 7,
+          "rate": 0,
+          "low": 0,
+          "high": 0.35433884297520657
+        },
+        "missed": [],
+        "extra": [
+          "codes"
+        ],
+        "runtime": [
+          {
+            "id": "notify",
+            "diagnostic": "TS18048 · 'person.email' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [
+                  {}
+                ],
+                "want": "",
+                "error": "Cannot read properties of undefined (reading 'trim')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "price",
+            "diagnostic": "TS18047 · 'entry' is possibly 'null'.",
+            "errors": [
+              {
+                "args": [
+                  null
+                ],
+                "want": 0,
+                "error": "Cannot read properties of null (reading 'cents')",
+                "ok": false
+              }
+            ]
+          },
+          {
+            "id": "age",
+            "diagnostic": "TS18048 · 'person' is possibly 'undefined'.",
+            "errors": [
+              {
+                "args": [],
+                "want": 0,
+                "error": "Cannot read properties of undefined (reading 'years')",
+                "ok": false
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "precision": {
+      "hits": 35,
+      "n": 36,
+      "rate": 0.9722222222222222,
+      "low": 0.8582996626496918,
+      "high": 0.9950797197044302
+    },
+    "recall": {
+      "hits": 35,
+      "n": 35,
+      "rate": 1,
+      "low": 0.9010957324106112,
+      "high": 1
+    },
+    "critical": {
+      "hits": 12,
+      "n": 12,
+      "rate": 1,
+      "low": 0.7574992425007574,
+      "high": 0.9999999999999998
+    },
+    "clean": {
+      "hits": 0,
+      "n": 31,
+      "rate": 0,
+      "low": 0,
+      "high": 0.11025900073475385
+    }
+  }
+}

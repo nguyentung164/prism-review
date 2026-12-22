@@ -1,0 +1,727 @@
+{
+  "suite": "v3",
+  "digest": "b2c5d6edb419f1cb54192fffb858f638837c47f38ee626126ce1824494b1d9e1",
+  "provider": "ast-only",
+  "timestamp": "2026-12-22T03:25:56.517Z",
+  "aiUsage": null,
+  "labels": [
+    {
+      "id": "discount",
+      "filePath": "module1.ts",
+      "line": 3,
+      "kind": "boundary",
+      "critical": false,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            10
+          ],
+          "want": 10,
+          "actual": 0,
+          "ok": false
+        },
+        {
+          "args": [
+            9
+          ],
+          "want": 0,
+          "actual": 0,
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            10
+          ],
+          10
+        ]
+      ]
+    },
+    {
+      "id": "available",
+      "filePath": "module1.ts",
+      "line": 8,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "outcomes": [
+        {
+          "args": [
+            null
+          ],
+          "want": false,
+          "actual": false,
+          "ok": true
+        },
+        {
+          "args": [
+            3
+          ],
+          "want": true,
+          "actual": true,
+          "ok": true
+        }
+      ],
+      "failingInputs": []
+    },
+    {
+      "id": "notify",
+      "filePath": "module1.ts",
+      "line": 13,
+      "kind": "nullability",
+      "critical": false,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            {}
+          ],
+          "want": "",
+          "error": "Cannot read properties of undefined (reading 'trim')",
+          "ok": false
+        },
+        {
+          "args": [
+            {
+              "email": " a "
+            }
+          ],
+          "want": "a",
+          "actual": "a",
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            {}
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "id": "segment",
+      "filePath": "module1.ts",
+      "line": 18,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "outcomes": [
+        {
+          "args": [
+            "abcd"
+          ],
+          "want": "abc",
+          "actual": "abc",
+          "ok": true
+        },
+        {
+          "args": [
+            "x"
+          ],
+          "want": "x",
+          "actual": "x",
+          "ok": true
+        }
+      ],
+      "failingInputs": []
+    },
+    {
+      "id": "rate",
+      "filePath": "module1.ts",
+      "line": 23,
+      "kind": "other",
+      "critical": true,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            100
+          ],
+          "want": 0.01,
+          "actual": 1,
+          "ok": false
+        },
+        {
+          "args": [
+            0
+          ],
+          "want": 0,
+          "actual": 0,
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            100
+          ],
+          0.01
+        ]
+      ]
+    },
+    {
+      "id": "credit",
+      "filePath": "module1.ts",
+      "line": 28,
+      "kind": "other",
+      "critical": true,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            105,
+            5
+          ],
+          "want": 100,
+          "actual": 110,
+          "ok": false
+        },
+        {
+          "args": [
+            0,
+            0
+          ],
+          "want": 0,
+          "actual": 0,
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            105,
+            5
+          ],
+          100
+        ]
+      ]
+    },
+    {
+      "id": "active",
+      "filePath": "module2.ts",
+      "line": 3,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            [
+              {
+                "valid": false
+              },
+              {
+                "valid": true
+              }
+            ]
+          ],
+          "want": true,
+          "actual": false,
+          "ok": false
+        },
+        {
+          "args": [
+            []
+          ],
+          "want": false,
+          "actual": true,
+          "ok": false
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            [
+              {
+                "valid": false
+              },
+              {
+                "valid": true
+              }
+            ]
+          ],
+          true
+        ],
+        [
+          [
+            []
+          ],
+          false
+        ]
+      ]
+    },
+    {
+      "id": "trim",
+      "filePath": "module2.ts",
+      "line": 8,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "outcomes": [
+        {
+          "args": [
+            null
+          ],
+          "want": "",
+          "actual": "",
+          "ok": true
+        },
+        {
+          "args": [
+            " x "
+          ],
+          "want": "x",
+          "actual": "x",
+          "ok": true
+        }
+      ],
+      "failingInputs": []
+    },
+    {
+      "id": "price",
+      "filePath": "module2.ts",
+      "line": 13,
+      "kind": "nullability",
+      "critical": true,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            null
+          ],
+          "want": 0,
+          "error": "Cannot read properties of null (reading 'cents')",
+          "ok": false
+        },
+        {
+          "args": [
+            {
+              "cents": 7
+            }
+          ],
+          "want": 7,
+          "actual": 7,
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            null
+          ],
+          0
+        ]
+      ]
+    },
+    {
+      "id": "codes",
+      "filePath": "module2.ts",
+      "line": 18,
+      "kind": "boundary",
+      "critical": false,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            [
+              "a",
+              "b",
+              "c"
+            ]
+          ],
+          "want": [
+            "a",
+            "b"
+          ],
+          "actual": [
+            "a"
+          ],
+          "ok": false
+        },
+        {
+          "args": [
+            []
+          ],
+          "want": [],
+          "actual": [],
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            [
+              "a",
+              "b",
+              "c"
+            ]
+          ],
+          [
+            "a",
+            "b"
+          ]
+        ]
+      ]
+    },
+    {
+      "id": "availableSlots",
+      "filePath": "module2.ts",
+      "line": 23,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "outcomes": [
+        {
+          "args": [
+            15
+          ],
+          "want": 0,
+          "actual": 0,
+          "ok": true
+        },
+        {
+          "args": [
+            18
+          ],
+          "want": 0,
+          "actual": 0,
+          "ok": true
+        }
+      ],
+      "failingInputs": []
+    },
+    {
+      "id": "minimum",
+      "filePath": "module2.ts",
+      "line": 28,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            [
+              9,
+              2,
+              4
+            ]
+          ],
+          "want": 2,
+          "actual": 9,
+          "ok": false
+        },
+        {
+          "args": [
+            [
+              0
+            ]
+          ],
+          "want": 0,
+          "actual": 0,
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            [
+              9,
+              2,
+              4
+            ]
+          ],
+          2
+        ]
+      ]
+    },
+    {
+      "id": "age",
+      "filePath": "module3.ts",
+      "line": 3,
+      "kind": "nullability",
+      "critical": false,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [],
+          "want": 0,
+          "error": "Cannot read properties of undefined (reading 'years')",
+          "ok": false
+        },
+        {
+          "args": [
+            {
+              "years": 9
+            }
+          ],
+          "want": 9,
+          "actual": 9,
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [],
+          0
+        ]
+      ]
+    },
+    {
+      "id": "approved",
+      "filePath": "module3.ts",
+      "line": 8,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "outcomes": [
+        {
+          "args": [
+            true,
+            false
+          ],
+          "want": false,
+          "actual": false,
+          "ok": true
+        },
+        {
+          "args": [
+            true,
+            true
+          ],
+          "want": true,
+          "actual": true,
+          "ok": true
+        }
+      ],
+      "failingInputs": []
+    },
+    {
+      "id": "minutes",
+      "filePath": "module3.ts",
+      "line": 13,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            59
+          ],
+          "want": 0,
+          "actual": 1,
+          "ok": false
+        },
+        {
+          "args": [
+            60
+          ],
+          "want": 1,
+          "actual": 1,
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            59
+          ],
+          0
+        ]
+      ]
+    },
+    {
+      "id": "quantity",
+      "filePath": "module3.ts",
+      "line": 18,
+      "kind": "other",
+      "critical": true,
+      "bug": true,
+      "outcomes": [
+        {
+          "args": [
+            0
+          ],
+          "want": 0,
+          "actual": 1,
+          "ok": false
+        },
+        {
+          "args": [],
+          "want": 1,
+          "actual": 1,
+          "ok": true
+        }
+      ],
+      "failingInputs": [
+        [
+          [
+            0
+          ],
+          0
+        ]
+      ]
+    },
+    {
+      "id": "field",
+      "filePath": "module3.ts",
+      "line": 23,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "outcomes": [
+        {
+          "args": [
+            {}
+          ],
+          "want": "",
+          "actual": "",
+          "ok": true
+        },
+        {
+          "args": [
+            {
+              "name": "Mo"
+            }
+          ],
+          "want": "Mo",
+          "actual": "Mo",
+          "ok": true
+        }
+      ],
+      "failingInputs": []
+    },
+    {
+      "id": "status",
+      "filePath": "module3.ts",
+      "line": 28,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "outcomes": [
+        {
+          "args": [
+            true
+          ],
+          "want": "pass",
+          "actual": "pass",
+          "ok": true
+        },
+        {
+          "args": [
+            false
+          ],
+          "want": "fail",
+          "actual": "fail",
+          "ok": true
+        }
+      ],
+      "failingInputs": []
+    }
+  ],
+  "precision": {
+    "hits": 3,
+    "n": 3,
+    "rate": 1,
+    "low": 0.4384939195509822,
+    "high": 1
+  },
+  "recall": {
+    "hits": 3,
+    "n": 11,
+    "rate": 0.2727272727272727,
+    "low": 0.09745880573921469,
+    "high": 0.5656502930102462
+  },
+  "criticalRecall": {
+    "hits": 1,
+    "n": 4,
+    "rate": 0.25,
+    "low": 0.045586062644636216,
+    "high": 0.6993639475573634
+  },
+  "cleanCaseAlarmRate": {
+    "hits": 0,
+    "n": 7,
+    "rate": 0,
+    "low": 0,
+    "high": 0.35433884297520657
+  },
+  "aiConfidence": {
+    "n": 0,
+    "rawBrier": null,
+    "adjustedBrier": null
+  },
+  "missed": [
+    "discount",
+    "rate",
+    "credit",
+    "active",
+    "codes",
+    "minimum",
+    "minutes",
+    "quantity"
+  ],
+  "criticalMissed": [
+    "rate",
+    "credit",
+    "quantity"
+  ],
+  "shadow": [],
+  "predictions": [
+    {
+      "title": "Truy cập giá trị có thể là null hoặc undefined",
+      "message": "TS18048 · 'person.email' is possibly 'undefined'.",
+      "category": "ast",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module1.ts",
+      "line": 13,
+      "ruleId": "ts-nullable-flow",
+      "source": "ast-100",
+      "shadow": false,
+      "evidenceOrigin": "added",
+      "hasConditionTest": false,
+      "hasContractQuote": false,
+      "id": "notify",
+      "hit": true
+    },
+    {
+      "title": "Truy cập giá trị có thể là null hoặc undefined",
+      "message": "TS18047 · 'entry' is possibly 'null'.",
+      "category": "ast",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module2.ts",
+      "line": 13,
+      "ruleId": "ts-nullable-flow",
+      "source": "ast-100",
+      "shadow": false,
+      "evidenceOrigin": "added",
+      "hasConditionTest": false,
+      "hasContractQuote": false,
+      "id": "price",
+      "hit": true
+    },
+    {
+      "title": "Truy cập giá trị có thể là null hoặc undefined",
+      "message": "TS18048 · 'person' is possibly 'undefined'.",
+      "category": "ast",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module3.ts",
+      "line": 3,
+      "ruleId": "ts-nullable-flow",
+      "source": "ast-100",
+      "shadow": false,
+      "evidenceOrigin": "added",
+      "hasConditionTest": false,
+      "hasContractQuote": false,
+      "id": "age",
+      "hit": true
+    }
+  ]
+}

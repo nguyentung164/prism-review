@@ -1,0 +1,12 @@
+<p>{{ count() }} {{ query() }} {{ rows().length }}</p>
+<button type="button" (click)="save()">Save()</button>
+@for (row of rows(); track row.id) {
+  <span>{{ row.name }}</span>
+}
+<!-- <i *ngFor="let x of items">{{ expensive(x) }}</i> -->
+<ul><li *ngFor="let row of items; trackBy: trackId">{{ row.name | uppercase }}</li></ul>
+<ol><li *ngFor="let row of items">{{ row.name }}</li></ol> <!--! ng-for-missing-track -->
+<p [title]="query()">{{ expensive(items[0]) }}</p> <!--! ng-template-method-call -->
+<div [innerHTML]="items[0].name"></div> <!--! ng-xss-innerhtml -->
+<div [innerText]="items[0].name"></div>
+<pre>innerHTML and *ngFor are plain words here</pre>

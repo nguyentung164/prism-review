@@ -27,8 +27,10 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_REVIEW_RULES,
+  describeStack,
   type DryRunRuleResponse,
   type FalsePositiveSuppression,
+  type ProjectProfile,
   type RepoInstructionFile,
   type ReviewRule,
   type RuleEngineKind,
@@ -69,6 +71,8 @@ const EXAMPLE_PROMPTS: Array<{ label: string; prompt: string }> = [
   }
 ];
 
+const RULES_FOR_REPO = 'repo';
+
 function getScopeBadgeClass(label: string): string {
   const lower = label.trim().toLowerCase();
   if (lower === 'fe' || lower === 'frontend' || lower === 'web') {
@@ -104,6 +108,7 @@ function inferScopeLabelFromSegment(segment: string): string {
 }
 
 function inferRuleScopeLabel(rule: ReviewRule): string {
+  if (rule.pack) return rule.pack;
   const importedMatch = rule.description.match(/\(Imported from ([^)]+)\)/i);
   if (importedMatch?.[1]) {
     const rel = importedMatch[1].trim().replace(/\\/g, '/');
@@ -207,6 +212,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const [rules, setRules] = useState<ReviewRule[]>(DEFAULT_REVIEW_RULES);
   const [suppressions, setSuppressions] = useState<FalsePositiveSuppression[]>([]);
   const [stats, setStats] = useState<Record<string, RulePrecisionStats>>({});
+  const [projects, setProjects] = useState<ProjectProfile[]>([]);
+  const [inactiveRuleIds, setInactiveRuleIds] = useState<ReadonlySet<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [reloadSeq, setReloadSeq] = useState(0);
@@ -263,13 +270,14 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
   const [importResultMsg, setImportResultMsg] = useState<string | null>(null);
 
   // Dry-Run state
+  const previewSeq = useRef(0);
   const [dryRunning, setDryRunning] = useState(false);
   const [dryRunResult, setDryRunResult] = useState<DryRunRuleResponse | null>(null);
   const [prMatchesExpanded, setPrMatchesExpanded] = useState(false);
 
   // Rules search & scope filter
   const [ruleSearch, setRuleSearch] = useState('');
-  const [ruleScopeFilter, setRuleScopeFilter] = useState<string>('all');
+  const [ruleScopeFilter, setRuleScopeFilter] = useState<string>(RULES_FOR_REPO);
 
   const buildRuleFromEditor = useCallback(
     (base: ReviewRule): ReviewRule => {
@@ -307,8 +315,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
             ? disallowedPaths
             : undefined
           : undefined,
-        badExample: mustMatch[0] ?? base.badExample,
-        goodExample: mustNotMatch[0] ?? base.goodExample,
+        badExample: mustMatch[0],
+        goodExample: mustNotMatch[0],
         mustMatch: mustMatch.length > 0 ? mustMatch : undefined,
         mustNotMatch: mustNotMatch.length > 0 ? mustNotMatch : undefined
       };
@@ -328,6 +336,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
 
   const executeDryRun = useCallback(
     async (targetRule: ReviewRule, mustMatch: string[], mustNotMatch: string[]) => {
+      const seq = ++previewSeq.current;
       setDryRunning(true);
       setPrMatchesExpanded(false);
       try {
@@ -338,19 +347,26 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
           mustMatch: mustMatch.length > 0 ? mustMatch : undefined,
           mustNotMatch: mustNotMatch.length > 0 ? mustNotMatch : undefined
         });
-        setDryRunResult(res);
+        if (seq === previewSeq.current) setDryRunResult(res);
       } catch (err) {
+        if (seq !== previewSeq.current) return;
         onNotify(
           'error',
           'Chạy thử Dry-Run thất bại',
           err instanceof Error ? err.message : 'Vui lòng kiểm tra Engine server'
         );
       } finally {
-        setDryRunning(false);
+        if (seq === previewSeq.current) setDryRunning(false);
       }
     },
     [hasRepo, normalizedRepoPath, activeRunId, onNotify]
   );
+
+  const invalidatePreview = useCallback(() => {
+    previewSeq.current++;
+    setDryRunning(false);
+    setDryRunResult(null);
+  }, []);
 
   const loadRuleIntoEditor = useCallback(
     (rule: ReviewRule, explanation: string, existing: boolean, autoDryRun = true) => {
@@ -376,15 +392,19 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       setDisallowedPathsInput((rule.disallowedPaths ?? []).join(', '));
       setBadSampleInput(badInit);
       setGoodSampleInput(goodInit);
-      setDryRunResult(null);
+      invalidatePreview();
       setPrMatchesExpanded(false);
 
       if (autoDryRun) {
         void executeDryRun(rule, parseTestSamples(badInit), parseTestSamples(goodInit));
       }
     },
-    [executeDryRun]
+    [executeDryRun, invalidatePreview]
   );
+
+  useEffect(() => {
+    invalidatePreview();
+  }, [activeRunId, normalizedRepoPath, invalidatePreview]);
 
   useEffect(() => {
     if (!open) return;
@@ -396,9 +416,9 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       setDraftRule(null);
       setDraftExplanation('');
       setIsEditingExisting(false);
-      setDryRunResult(null);
+      invalidatePreview();
     }
-  }, [open, initialPrompt, initialSampleCode]);
+  }, [open, initialPrompt, initialSampleCode, invalidatePreview]);
 
   useEffect(() => {
     if (!open) return;
@@ -406,6 +426,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       setRules(DEFAULT_REVIEW_RULES);
       setSuppressions([]);
       setStats({});
+      setProjects([]);
+      setInactiveRuleIds(new Set());
       setListError(null);
       setLoading(false);
       return;
@@ -420,6 +442,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
           setRules(res.rules.length > 0 ? res.rules : DEFAULT_REVIEW_RULES);
           setSuppressions(res.suppressions ?? []);
           setStats(res.stats ?? {});
+          setProjects(res.projects ?? []);
+          setInactiveRuleIds(new Set(res.inactiveRuleIds ?? []));
         }
       } catch (err) {
         if (!cancelled) {
@@ -482,6 +506,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
     const counts = new Map<string, number>();
     for (const r of rules) {
       const label = inferRuleScopeLabel(r);
+      // Packs for other stacks stay out of the way until the whole list is asked for.
+      if (inactiveRuleIds.has(r.id) && ruleScopeFilter !== 'all' && ruleScopeFilter !== label) continue;
       counts.set(label, (counts.get(label) ?? 0) + 1);
     }
     return Array.from(counts.entries()).sort((a, b) => {
@@ -489,12 +515,14 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       if (b[0] === 'Chung') return 1;
       return a[0].localeCompare(b[0]);
     });
-  }, [rules]);
+  }, [rules, inactiveRuleIds, ruleScopeFilter]);
 
   const filteredRules = useMemo(() => {
     const q = ruleSearch.trim().toLowerCase();
     return rules.filter((r) => {
-      if (ruleScopeFilter !== 'all' && inferRuleScopeLabel(r) !== ruleScopeFilter) {
+      if (ruleScopeFilter === RULES_FOR_REPO) {
+        if (inactiveRuleIds.has(r.id)) return false;
+      } else if (ruleScopeFilter !== 'all' && inferRuleScopeLabel(r) !== ruleScopeFilter) {
         return false;
       }
       if (!q) return true;
@@ -505,7 +533,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
         r.globs.some((g) => g.toLowerCase().includes(q))
       );
     });
-  }, [rules, ruleSearch, ruleScopeFilter]);
+  }, [rules, ruleSearch, ruleScopeFilter, inactiveRuleIds]);
 
   const previewScopes = useMemo(() => {
     const counts = new Map<string, number>();
@@ -660,7 +688,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       allowedPaths: nextEngine === 'structure' ? draftRule.allowedPaths : undefined,
       disallowedPaths: nextEngine === 'structure' ? draftRule.disallowedPaths : undefined
     });
-    setDryRunResult(null);
+    invalidatePreview();
   };
 
   const handleStartManualAstGrep = () => {
@@ -851,6 +879,8 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
           setRules(listRes.rules.length > 0 ? listRes.rules : DEFAULT_REVIEW_RULES);
           setSuppressions(listRes.suppressions ?? []);
           setStats(listRes.stats ?? {});
+          setProjects(listRes.projects ?? []);
+          setInactiveRuleIds(new Set(listRes.inactiveRuleIds ?? []));
           setListError(null);
         }
       } catch {
@@ -910,7 +940,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
       setDraftRule(null);
       setDraftExplanation('');
       setIsEditingExisting(false);
-      setDryRunResult(null);
+      invalidatePreview();
       setNaturalText('');
       setSampleCode('');
       setTab('rules');
@@ -1116,7 +1146,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
             onClick={() => setTab('rules')}
             icon={<Code2 className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300" />}
             label="Bộ Rule đang chạy"
-            count={rules.filter((r) => r.enabled).length}
+            count={rules.filter((r) => r.enabled && !inactiveRuleIds.has(r.id)).length}
           />
           <TabBtn
             active={tab === 'suppressions'}
@@ -1199,7 +1229,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                     onClick={() => {
                       setDraftRule(null);
                       setIsEditingExisting(false);
-                      setDryRunResult(null);
+                      invalidatePreview();
                     }}
                     className="rounded-md bg-violet-500/12 px-2 py-0.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
                   >
@@ -1543,7 +1573,10 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       <textarea
                         rows={2}
                         value={badSampleInput}
-                        onChange={(e) => setBadSampleInput(e.target.value)}
+                        onChange={(e) => {
+                          setBadSampleInput(e.target.value);
+                          invalidatePreview();
+                        }}
                         placeholder="Dán đoạn code vi phạm…"
                         className="mt-1.5 w-full rounded-md bg-[var(--bg-code)] p-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
@@ -1555,12 +1588,21 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       <textarea
                         rows={2}
                         value={goodSampleInput}
-                        onChange={(e) => setGoodSampleInput(e.target.value)}
+                        onChange={(e) => {
+                          setGoodSampleInput(e.target.value);
+                          invalidatePreview();
+                        }}
                         placeholder="Dán đoạn code hợp lệ…"
                         className="mt-1.5 w-full rounded-md bg-[var(--bg-code)] p-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
                       />
                     </div>
                   </div>
+
+                  {draftRule.requiresSampleValidation && requiresNonEmptyPattern && (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Để bật rule, mỗi ô cần ít nhất một mẫu và tất cả mẫu phải đạt. Ngăn cách các mẫu bằng dòng <code>---</code>.
+                    </p>
+                  )}
 
                   {/* Dry-Run Results Strip */}
                   {(dryRunning || dryRunResult) && (
@@ -1705,6 +1747,17 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                     <pre className="mt-0.5 overflow-x-auto font-mono text-[10.5px] text-[var(--text-secondary)]">
                                       {m.snippet}
                                     </pre>
+                                    {m.fixVerified === true && (
+                                      <div className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+                                        Bản sửa đã qua kiểm tra TypeScript trên các file hiện có
+                                        <pre className="overflow-x-auto">{m.verifiedReplacement}</pre>
+                                      </div>
+                                    )}
+                                    {m.fixVerified === false && (
+                                      <div className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                                        Chưa xác minh được bản sửa. Chỉ báo vi phạm.
+                                      </div>
+                                    )}
                                   </div>
                                 ))}
                               </div>
@@ -1788,7 +1841,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                               value={globsInput}
                               onChange={(e) => {
                                 setGlobsInput(e.target.value);
-                                setDryRunResult(null);
+                                invalidatePreview();
                               }}
                               placeholder="**/*.ts, **/*.html"
                               className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
@@ -1803,7 +1856,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                               value={excludeGlobsInput}
                               onChange={(e) => {
                                 setExcludeGlobsInput(e.target.value);
-                                setDryRunResult(null);
+                                invalidatePreview();
                               }}
                               placeholder="**/*.spec.ts, src/legacy/**"
                               className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
@@ -1835,7 +1888,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                         type="button"
                                         onClick={() => {
                                           setAstGrepLanguageInput(lang);
-                                          setDryRunResult(null);
+                                          invalidatePreview();
                                           setDraftRule((prev) =>
                                             prev ? { ...prev, astGrepLanguage: lang } : prev
                                           );
@@ -1864,7 +1917,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 value={patternInput}
                                 onChange={(e) => {
                                   setPatternInput(e.target.value);
-                                  setDryRunResult(null);
+                                  invalidatePreview();
                                 }}
                                 placeholder="VD: effect(() => { $$$A $SIG.set($$$V) $$$B })"
                                 className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
@@ -1884,7 +1937,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 value={fixPatternInput}
                                 onChange={(e) => {
                                   setFixPatternInput(e.target.value);
-                                  setDryRunResult(null);
+                                  invalidatePreview();
                                 }}
                                 placeholder="VD: this.tokenStorage.set($KEY, $VAL)"
                                 className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
@@ -1906,7 +1959,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 value={patternInput}
                                 onChange={(e) => {
                                   setPatternInput(e.target.value);
-                                  setDryRunResult(null);
+                                  invalidatePreview();
                                 }}
                                 placeholder="Ví dụ: new\s+HttpClient\b"
                                 className="mt-1 w-full rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
@@ -1926,7 +1979,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 value={allowedPathsInput}
                                 onChange={(e) => {
                                   setAllowedPathsInput(e.target.value);
-                                  setDryRunResult(null);
+                                  invalidatePreview();
                                 }}
                                 placeholder="src/app/shared/constants/**"
                                 className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
@@ -1941,7 +1994,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                 value={disallowedPathsInput}
                                 onChange={(e) => {
                                   setDisallowedPathsInput(e.target.value);
-                                  setDryRunResult(null);
+                                  invalidatePreview();
                                 }}
                                 placeholder="**/components/**"
                                 className="mt-1 w-full rounded-lg bg-[var(--bg-surface-2)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:brightness-105 focus:outline-none"
@@ -2386,13 +2439,38 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                   />
                 </div>
 
+                {projects.length > 0 && (
+                  <div className="max-h-28 overflow-auto rounded-xl bg-[var(--bg-surface-2)]/60 px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                    {projects.map((project) => (
+                      <div key={`${project.root}-${project.stack[0]?.source ?? ''}`}>
+                        <span className="font-mono">{project.root === '.' ? 'Gốc repo' : project.root}</span>
+                        {': '}
+                        {describeStack(project.stack)}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {availableRuleScopes.length > 1 && (
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {inactiveRuleIds.size > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setRuleScopeFilter(RULES_FOR_REPO)}
+                        className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                          ruleScopeFilter === RULES_FOR_REPO
+                            ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
+                            : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        Áp dụng cho repo này ({rules.filter((r) => !inactiveRuleIds.has(r.id)).length})
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setRuleScopeFilter('all')}
                       className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
-                        ruleScopeFilter === 'all'
+                        ruleScopeFilter === 'all' || (ruleScopeFilter === RULES_FOR_REPO && inactiveRuleIds.size === 0)
                           ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
                           : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                       }`}
@@ -2437,7 +2515,7 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                       <div
                         key={rule.id}
                         className={`prism-card flex items-start justify-between gap-3 rounded-xl p-3.5 transition-opacity ${
-                          rule.enabled ? '' : 'opacity-55'
+                          rule.enabled && !inactiveRuleIds.has(rule.id) ? '' : 'opacity-55'
                         }`}
                       >
                         <div className="min-w-0 flex-1">
@@ -2498,6 +2576,12 @@ export const RuleStudioModal: React.FC<RuleStudioModalProps> = ({
                                     : precisionPct >= 80
                                       ? `${precisionPct}% chính xác (${ruleStats.accepted}/${ruleStats.total})`
                                       : `${precisionPct}% (${ruleStats.accepted}/${ruleStats.total})`}
+                              </span>
+                            )}
+
+                            {inactiveRuleIds.has(rule.id) && (
+                              <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0 text-[10px] text-[var(--text-muted)]">
+                                Repo này không dùng {rule.pack ?? 'loại file này'}
                               </span>
                             )}
 

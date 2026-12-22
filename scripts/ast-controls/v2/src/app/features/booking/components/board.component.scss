@@ -1,0 +1,14 @@
+// legacy palette was #aabbcc
+:host {
+  --board-bg: #fafafa;
+  --board-shadow: 0 1px 2px
+    #00000022;
+}
+@use '../../styles' as s;
+$palette: (primary: #112233, muted: #445566);
+#add { color: var(--text); }
+a:hover { color: s.$link; }
+.badge { fill: url(#fade); }
+.row { background: linear-gradient(#fff, var(--board-bg)); } /*! scss-hardcoded-hex */
+.cell { --cell-bg: #eee; color: #333; } /*! scss-hardcoded-hex */
+.head { box-shadow: 0 0 2px #0008; } /*! scss-hardcoded-hex */

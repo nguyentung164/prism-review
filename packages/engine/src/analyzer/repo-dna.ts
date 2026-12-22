@@ -100,7 +100,9 @@ export function isSharedPath(relPath: string): boolean {
   if (/(^|\/)(features|pages|modules)\/[^/]+\//.test(norm)) {
     return false;
   }
-  return /(^|\/)(shared|core|common|constants|utils|helpers|models|types|pipes|directives)(\/|$)/.test(
+  if (/(^|\/)(shared|core|common)(\/|$)/.test(norm)) return true;
+  // `src/app/models` serves everyone; `src/app/loans/models` belongs to loans.
+  return /^(?:.*\/)?(?:src|app|lib|libs|packages)\/(constants|utils|helpers|models|types|pipes|directives)(\/|$)|^(constants|utils|helpers|models|types|pipes|directives)(\/|$)/.test(
     norm,
   );
 }

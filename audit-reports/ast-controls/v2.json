@@ -1,0 +1,12 @@
+{
+  "suite": "v2",
+  "digest": "9a69a25ebfd0d95c7602b0c79fbd4b1878ed362eb8f8f5a00bf83306c21968aa",
+  "labels": 26,
+  "cleanLines": 171,
+  "reports": 26,
+  "precision": 1,
+  "recall": 1,
+  "falseAlarms": [],
+  "missed": [],
+  "wrongSeverity": []
+}

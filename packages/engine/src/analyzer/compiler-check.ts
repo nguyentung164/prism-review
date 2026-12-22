@@ -9,6 +9,8 @@ import type { AngularUnit, BlastRadiusCaller, CompilerCheckSummary, ParsedFileDi
 import { sortBlastRadiusCallers } from './blast-radius.js';
 
 export interface RunCompilerCheckOptions {
+  onComparedDiagnostics?: (diagnostics: ParsedDiagnostic[], program?: ts.Program) => void;
+  onHeadProgram?: (program: ts.Program) => void;
   headRef?: string;
   baseRef?: string;
   isWorkingTree?: boolean;
@@ -900,6 +902,62 @@ function findTsConfig(resolvedRoot: string): { fileName: string; fullPath: strin
   }
 
   return null;
+}
+
+/** Do not apply one package's aliases and compiler flags to another package. */
+function reviewConfigs(root: string, units: AngularUnit[], headRef?: string) {
+  const primary = findTsConfig(root);
+  if (primary) return {configs: [primary], skipped: 0};
+  let skipped = 0;
+  let unmanagedJs = 0;
+  let tree: Set<string> | undefined;
+  const safe = isSafeGitRef(headRef);
+  const configs = new Set<string>();
+  const cache = new Map<string, ReturnType<typeof findTsConfig>>();
+  for (const unit of units) for (const file of unit.files) {
+    if (file.isBinary || !/\.[cm]?[jt]sx?$/i.test(file.path)) continue;
+    let dir = path.dirname(path.resolve(root, file.path));
+    let selected: string | undefined;
+    while (dir !== root && dir.startsWith(root + path.sep)) {
+      if (!cache.has(dir)) cache.set(dir, findTsConfig(dir));
+      const config = cache.get(dir);
+      if (config) {
+        selected = config.fullPath;
+        break;
+      }
+      dir = path.dirname(dir);
+    }
+    // A package present in a historical head may have been removed on disk.
+    if (!selected && safe && file.status !== 'deleted') {
+      tree ??= new Set(listGitTreeFilesSync(root, safe).files);
+      let parent = path.posix.dirname(file.path);
+      while (parent !== '.' && parent !== '/' && !parent.startsWith('..')) {
+        const candidate = ['tsconfig.json','tsconfig.app.json'].find(name => tree!.has(parent + '/' + name));
+        if (candidate) {
+          selected = path.resolve(root, parent, candidate);
+          break;
+        }
+        parent = path.posix.dirname(parent);
+      }
+    }
+    if (!selected || !selected.startsWith(root + path.sep)) {
+      if (file.status === 'deleted') continue;
+      if (/\.[cm]?jsx?$/i.test(file.path)) {
+        unmanagedJs++;
+        continue;
+      }
+      skipped++;
+      continue;
+    }
+    configs.add(selected);
+
+  }
+  return { configs: [...configs].map(fullPath => ({fullPath, fileName: path.relative(root, fullPath)})), skipped, unmanagedJs };
+}
+
+function reviewConfig(root: string, units: AngularUnit[]) {
+  const {configs} = reviewConfigs(root, units);
+  return configs.length === 1 ? configs[0] : undefined;
 }
 
 function findLocalCompilerBin(resolvedRoot: string): { bin: string; tool: 'ngc' | 'tsc' } | null {
@@ -1818,6 +1876,44 @@ function gitShowFileCachedSync(
   }
 }
 
+/**
+ * Reads many files of one commit through a single git process.
+ * One `git show` per file is slow, and a timeout there used to fall back to whatever branch is on disk.
+ */
+function preloadGitFiles(
+  resolvedRoot: string,
+  ref: string,
+  relPaths: string[],
+  cache: Map<string, string | null>,
+): void {
+  const wanted = relPaths.filter((rel) => !cache.has(`${ref}:${rel}`) && !/[\r\n]/.test(rel));
+  if (wanted.length === 0) return;
+  let out: Buffer;
+  try {
+    out = execFileSync('git', ['cat-file', '--batch'], {
+      cwd: resolvedRoot,
+      input: wanted.map((rel) => `${ref}:${rel}`).join('\n') + '\n',
+      stdio: ['pipe', 'pipe', 'ignore'],
+      maxBuffer: 512 * 1024 * 1024,
+      timeout: 60_000,
+      windowsHide: true,
+    });
+  } catch {
+    return;
+  }
+  let offset = 0;
+  for (const rel of wanted) {
+    const eol = out.indexOf(10, offset);
+    if (eol < 0) return;
+    const size = /^[0-9a-f]+ blob (\d+)$/.exec(out.toString('utf8', offset, eol));
+    offset = eol + 1;
+    if (!size) continue;
+    const end = offset + Number(size[1]);
+    cache.set(`${ref}:${rel}`, out.toString('utf8', offset, end));
+    offset = end + 1;
+  }
+}
+
 function reversePatchHunksToBase(
   newContent: string | undefined,
   hunks: ParsedFileDiff['hunks'],
@@ -2286,6 +2382,62 @@ function buildBaseVirtualOverlay(
   return { overrides, deleted, extraRootFiles, gitRef };
 }
 
+/**
+ * Packages whose installed major version differs from the one this commit asks for.
+ * Errors in files importing them describe the local install, not the pull request.
+ */
+function driftedPackages(program: ts.Program, resolvedRoot: string, configPath: string): Map<string, string> {
+  const drifted = new Map<string, string>();
+  const host = program as ts.Program & { prismReadFile?: (file: string) => string | undefined };
+  const major = (version: string): string | undefined => {
+    const m = /^[~^=v\s]*(\d+)\.(\d+)/.exec(version);
+    return m ? (m[1] === '0' ? `0.${m[2]}` : m[1]) : undefined;
+  };
+  for (let dir = path.dirname(configPath); ; dir = path.dirname(dir)) {
+    try {
+      const manifest = JSON.parse(host.prismReadFile?.(path.join(dir, 'package.json')) ?? '{}');
+      for (const [name, range] of Object.entries({ ...manifest.devDependencies, ...manifest.dependencies })) {
+        const installedAt = path.join(dir, 'node_modules', name, 'package.json');
+        if (typeof range !== 'string' || !fs.existsSync(installedAt)) continue;
+        const wanted = major(range);
+        const actual = major(String(JSON.parse(fs.readFileSync(installedAt, 'utf8')).version));
+        if (wanted && actual && wanted !== actual) drifted.set(name, `${name} (cần ${range})`);
+      }
+    } catch {
+      // An unreadable manifest gives no evidence of drift.
+    }
+    if (dir === resolvedRoot || !dir.startsWith(resolvedRoot + path.sep)) return drifted;
+  }
+}
+
+function importsAny(file: ts.SourceFile, packages: Map<string, string>): boolean {
+  return packages.size > 0 && file.statements.some((statement) => {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) return false;
+    const spec = statement.moduleSpecifier.text;
+    return [...packages.keys()].some((name) => spec === name || spec.startsWith(name + '/'));
+  });
+}
+
+/** TypeScript prints union members in creation order, which differs between two programs. */
+function diagnosticKey(filePath: string, code: string, message: string): string {
+  const stable = message.replace(/'[^']*\|[^']*'/g, (type) => (type.match(/[\w$.]+/g) ?? []).sort().join(' '));
+  return `${filePath}||${code}||${stable}`;
+}
+
+const TEST_FILE_RE = /(?:\.(?:spec|test|cy|e2e)\.[cm]?[jt]sx?|(?:^|\/)__tests__\/.*)$/i;
+const TEST_GLOBAL_RE =
+  /Cannot find (?:name|namespace) '(?:describe|x?it|test|expect|suite|beforeEach|afterEach|beforeAll|afterAll|jasmine|spyOn(?:Property|AllFunctions)?|expectAsync|jest|vi|cy|Cypress|fail|pending|fdescribe|fit|xdescribe)'/;
+
+/** An application tsconfig without `types` cannot know the test runner's globals. */
+function isTestRunnerGlobal(d: ts.Diagnostic): boolean {
+  return Boolean(
+    d.file &&
+      [2304, 2503, 2552, 2582, 2593].includes(d.code) &&
+      TEST_FILE_RE.test(d.file.fileName.replace(/\\/g, '/')) &&
+      TEST_GLOBAL_RE.test(ts.flattenDiagnosticMessageText(d.messageText, ' ')),
+  );
+}
+
 function shouldIgnoreMissingLibDiagnostic(
   d: ts.Diagnostic,
   hasNodeModules: boolean,
@@ -2293,6 +2445,7 @@ function shouldIgnoreMissingLibDiagnostic(
   hasRxjs: boolean,
   pathConfig: CompilerPathConfig,
 ): boolean {
+  if (isTestRunnerGlobal(d)) return true;
   // When running with synthetic virtual shims (no local @angular/core or rxjs),
   // ignore TS2305 on shimmed '@angular/*' or 'rxjs*' modules so rare unshimmed exports don't fail PRs.
   if (d.code === 2305 && (!hasAngularCore || !hasRxjs)) {
@@ -2367,13 +2520,26 @@ function createVirtualTsProgram(
     gitTreeRelByKey.set(fsKey(abs), rel);
   }
 
+  if (gitTreeLoaded && overlay.gitRef) {
+    const projectDir = normalizeRelativePath(resolvedRoot, path.dirname(configPath));
+    const prefix = projectDir && projectDir !== '.' ? `${projectDir}/` : '';
+    preloadGitFiles(
+      resolvedRoot,
+      overlay.gitRef,
+      gitTreeResult.files.filter((rel) => rel.startsWith(prefix) && /\.(?:[cm]?tsx?|json)$/i.test(rel)),
+      gitShowCache,
+    );
+  }
+
   const readFromGitFallback = (absFile: string): string | undefined => {
     if (!overlay.gitRef) return undefined;
     if (gitTreeLoaded) {
       const exactRel = gitTreeRelByKey.get(fsKey(absFile));
       if (!exactRel) return undefined;
       const content = gitShowFileCachedSync(resolvedRoot, overlay.gitRef, exactRel, gitShowCache);
-      return content ?? undefined;
+      // The commit does contain this file: silently using another branch's copy would invent errors.
+      if (content === null) throw new Error(`Không đọc được ${exactRel} tại ${overlay.gitRef}`);
+      return content;
     }
     const rel = normalizeRelativePath(resolvedRoot, absFile);
     if (
@@ -2508,9 +2674,16 @@ function createVirtualTsProgram(
   };
   const pathConfig = buildPathConfigFromCompilerOptions(resolvedRoot, compilerOptions);
 
-  const hasNodeModules = fs.existsSync(path.join(resolvedRoot, 'node_modules'));
-  const hasAngularCore = fs.existsSync(path.join(resolvedRoot, 'node_modules', '@angular', 'core'));
-  const hasRxjs = fs.existsSync(path.join(resolvedRoot, 'node_modules', 'rxjs'));
+  // Packages may be installed beside a nested project rather than at the repository root.
+  const installed = (...segments: string[]): boolean => {
+    for (let dir = path.dirname(configPath); ; dir = path.dirname(dir)) {
+      if (fs.existsSync(path.join(dir, 'node_modules', ...segments))) return true;
+      if (dir === resolvedRoot || !dir.startsWith(resolvedRoot + path.sep)) return false;
+    }
+  };
+  const hasNodeModules = installed();
+  const hasAngularCore = installed('@angular', 'core');
+  const hasRxjs = installed('rxjs');
 
   const virtualShimContent =
     (!hasAngularCore ? VIRTUAL_ANGULAR_ONLY_SHIM_CONTENT : '') +
@@ -2528,6 +2701,8 @@ function createVirtualTsProgram(
   }
   for (const extra of overlay.extraRootFiles) {
     const abs = path.resolve(extra);
+    // Retain all virtual files for imports, but never add sibling packages as entry points.
+    if (path.dirname(configPath) !== resolvedRoot && !abs.startsWith(path.dirname(configPath) + path.sep)) continue;
     if (!deletedSet.has(fsKey(abs))) {
       rootSet.add(abs);
     }
@@ -2643,7 +2818,22 @@ function createVirtualTsProgram(
     oldProgram,
   });
 
+  Object.assign(program, { prismReadFile: (file: string) => baseHost.readFile(file) });
   return { ok: true, program, hasNodeModules, hasAngularCore, hasRxjs, pathConfig };
+}
+
+/** Same repository overlay as the compiler check, also for CLI-checked runs and saved previews. */
+export function ruleProgram(repoPath: string, units: AngularUnit[], headRef?: string): ts.Program | undefined {
+  const root = path.resolve(repoPath);
+  const config = reviewConfig(root, units);
+  if (!config) return;
+  const cache = new Map<string, string | null>();
+  const overlay = buildHeadVirtualOverlay(root, units, cache, headRef, !headRef);
+  if (headRef && isSafeGitRef(headRef) && resolveGitCommitShaSync(root, headRef)) {
+    // Even when HEAD matches, disk may have unrelated unstaged edits.
+    overlay.gitRef = headRef;
+  }
+  return createVirtualTsProgram(root, config.fullPath, overlay, cache).program;
 }
 
 function runStrategyBInProcess(
@@ -2657,6 +2847,7 @@ function runStrategyBInProcess(
   diagnostics: ParsedDiagnostic[];
   program?: ts.Program;
   pathConfig?: CompilerPathConfig;
+  dependencyDrift?: string[];
   error?: string;
 } {
   const created = createVirtualTsProgram(resolvedRoot, configPath, headOverlay, gitShowCache);
@@ -2671,6 +2862,7 @@ function runStrategyBInProcess(
   const { program, hasNodeModules, hasAngularCore, hasRxjs, pathConfig } = created;
   const checker = program.getTypeChecker();
   const rawDiagnostics = ts.getPreEmitDiagnostics(program);
+  const drifted = driftedPackages(program, resolvedRoot, configPath);
   const diagnostics: ParsedDiagnostic[] = [];
 
   for (const d of rawDiagnostics) {
@@ -2679,6 +2871,7 @@ function runStrategyBInProcess(
     if (shouldIgnoreMissingLibDiagnostic(d, hasNodeModules, hasAngularCore, hasRxjs, pathConfig)) {
       continue;
     }
+    if (importsAny(d.file, drifted)) continue;
 
     const filePath = normalizeRelativePath(resolvedRoot, d.file.fileName);
     const pos = d.file.getLineAndCharacterOfPosition(d.start ?? 0);
@@ -2708,7 +2901,7 @@ function runStrategyBInProcess(
     });
   }
 
-  return { ok: true, diagnostics, program, pathConfig };
+  return { ok: true, diagnostics, program, pathConfig, dependencyDrift: [...drifted.values()] };
 }
 
 function filterPreExistingBaseDiagnostics(
@@ -2721,6 +2914,7 @@ function filterPreExistingBaseDiagnostics(
   headRef?: string,
   diskMatchesPr = false,
   oldProgram?: ts.Program,
+  report?: (diagnostics: ParsedDiagnostic[]) => void,
 ): ParsedDiagnostic[] {
   if (headDiagnostics.length === 0) return headDiagnostics;
 
@@ -2768,16 +2962,30 @@ function filterPreExistingBaseDiagnostics(
       }
 
       const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
-      const fp = `${relPath}||TS${d.code}||${msg}`;
+      const fp = diagnosticKey(relPath, `TS${d.code}`, msg);
       baseFingerprints.set(fp, (baseFingerprints.get(fp) ?? 0) + 1);
     }
   }
 
-  if (baseFingerprints.size === 0) return headDiagnostics;
+  if (baseFingerprints.size === 0) {
+    report?.(headDiagnostics);
+    return headDiagnostics;
+  }
+
+  // Consume existing errors on untouched lines before identical errors introduced above them.
+  const added = new Map<string, Set<number>>();
+  for (const unit of units) for (const file of unit.files) {
+    const lines = new Set<number>();
+    for (const hunk of file.hunks) for (const line of hunk.lines) {
+      if (line.type === 'add' && line.newLineNumber) lines.add(line.newLineNumber);
+    }
+    added.set(file.path, lines);
+  }
+  const onAdded = (d: ParsedDiagnostic) => Number(added.get(d.filePath)?.has(d.line) ?? false);
 
   const filtered: ParsedDiagnostic[] = [];
-  for (const diag of headDiagnostics) {
-    const fp = `${diag.filePath}||${diag.code}||${diag.message}`;
+  for (const diag of [...headDiagnostics].sort((a, b) => onAdded(a) - onAdded(b))) {
+    const fp = diagnosticKey(diag.filePath, diag.code, diag.message);
     const remaining = baseFingerprints.get(fp) ?? 0;
     if (remaining > 0) {
       baseFingerprints.set(fp, remaining - 1);
@@ -2786,6 +2994,7 @@ function filterPreExistingBaseDiagnostics(
     filtered.push(diag);
   }
 
+  report?.(filtered);
   return filtered;
 }
 
@@ -3326,22 +3535,46 @@ export async function runCompilerCheck(
   units: AngularUnit[],
   options?: RunCompilerCheckOptions,
 ): Promise<CompilerCheckSummary> {
+  const started = performance.now();
+  const {configs, skipped, unmanagedJs} = reviewConfigs(path.resolve(repoPath), units, options?.headRef);
+  // Files that belong to no TypeScript project (archived evidence, scripts) are not part of any build.
+  const coverage = {
+    ...(unmanagedJs ? {unconfiguredJsFiles:unmanagedJs} : {}),
+    ...(skipped ? {unconfiguredTsFiles:skipped} : {}),
+  };
+  if (!configs.length) return {...coverage,ran:false, tool:'none', durationMs:0, totalErrors:0, brokenExternalCallers:0};
+  if (configs.length === 1) return {...coverage, ...await checkProject(repoPath, units, configs[0], options)};
+  // Sequential programs keep memory bounded. Never expose one package's checker
+  // as the shared checker for auto-fixes across the entire repository.
+  const errors = new Set<string>();
+  const problems: string[] = [];
+  let ran = false;
+  const drift = new Set<string>();
+  for (const config of configs) {
+    const result = await checkProject(repoPath, units, config, {...options, onHeadProgram: undefined},
+      list => {
+        for (const d of list) errors.add(JSON.stringify([d.filePath,d.line,d.column,d.code,d.message]));
+      });
+    ran ||= result.ran;
+    for (const name of result.dependencyDrift ?? []) drift.add(name);
+    if (!result.ran) problems.push(config.fileName + ' ' + (result.error || 'không thể phân tích'));
+  }
+  const broken = new Set(units.flatMap(u => (u.blastRadius ?? []).filter(c => c.compilerBroken && !c.inPr).map(c => c.filePath)));
+  return {...coverage, ran, tool: ran ? 'tsc' : 'none', durationMs: Math.round(performance.now()-started),
+    totalErrors: errors.size, brokenExternalCallers:broken.size,
+    ...(drift.size ? {dependencyDrift:[...drift]} : {}),
+    ...(problems.length ? {error:problems.join(', ')} : {})};
+}
+
+async function checkProject(
+  repoPath: string, units: AngularUnit[], tsconfig: {fullPath:string; fileName:string},
+  options?: RunCompilerCheckOptions, collect?: (diagnostics: ParsedDiagnostic[]) => void
+): Promise<CompilerCheckSummary> {
   const startMs = performance.now();
   const elapsed = () => Math.max(0, Math.round(performance.now() - startMs));
 
   try {
     const resolvedRoot = path.resolve(repoPath);
-    const tsconfig = findTsConfig(resolvedRoot);
-    if (!tsconfig) {
-      return {
-        ran: false,
-        tool: 'none',
-        durationMs: 0,
-        totalErrors: 0,
-        brokenExternalCallers: 0,
-      };
-    }
-
     const gitShowCache = new Map<string, string | null>();
     const prIndex = buildPrUnitSymbolIndex(units, resolvedRoot, gitShowCache, options?.baseRef);
     const diskMatchesPr = checkDiskMatchesPrState(
@@ -3350,13 +3583,15 @@ export async function runCompilerCheck(
       options?.headRef,
       options?.isWorkingTree,
     );
-    const localBin = diskMatchesPr ? findLocalCompilerBin(resolvedRoot) : null;
+    const localBin = diskMatchesPr && path.dirname(tsconfig.fullPath) === resolvedRoot
+      ? findLocalCompilerBin(resolvedRoot) : null;
 
     let tool: 'ngc' | 'tsc' = 'tsc';
     let diagnostics: ParsedDiagnostic[] = [];
     let headProgram: ts.Program | undefined;
     let pathConfig: CompilerPathConfig | undefined;
     let headGitRef: string | undefined;
+    let dependencyDrift: string[] | undefined;
 
     if (localBin) {
       tool = localBin.tool;
@@ -3413,7 +3648,9 @@ export async function runCompilerCheck(
       }
       diagnostics = res.diagnostics;
       headProgram = res.program;
+      if (headProgram) options?.onHeadProgram?.(headProgram);
       pathConfig = res.pathConfig;
+      dependencyDrift = res.dependencyDrift;
     }
 
     // Filter out pre-existing diagnostics that already existed in `base` before this PR's changes
@@ -3429,9 +3666,11 @@ export async function runCompilerCheck(
         options?.headRef,
         diskMatchesPr,
         headProgram,
+        list => options?.onComparedDiagnostics?.(list, headProgram),
       );
     }
 
+    collect?.(diagnostics);
     // Group diagnostics by normalized relative POSIX path and sort by priority then line
     const diagnosticsByFile = new Map<string, ParsedDiagnostic[]>();
     for (const diag of diagnostics) {
@@ -3631,6 +3870,7 @@ export async function runCompilerCheck(
       durationMs: elapsed(),
       totalErrors: diagnostics.length,
       brokenExternalCallers: brokenExternalFiles.size,
+      ...(dependencyDrift?.length ? { dependencyDrift } : {}),
     };
   } catch (err: unknown) {
     return {

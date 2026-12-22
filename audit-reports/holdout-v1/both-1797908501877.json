@@ -1,0 +1,648 @@
+{
+  "digest": "301d522034be96059d89d24ca423b2111dde50f6cccd468c21eb7b48c0e1a43d",
+  "provider": "both",
+  "timestamp": "2026-12-22T03:01:41.841Z",
+  "aiUsage": {
+    "inputTokens": 42231,
+    "outputTokens": 9142,
+    "cacheReadTokens": 698,
+    "savedInputTokens": 51000,
+    "costUsd": 0.218246,
+    "savedCostUsd": 0.0267,
+    "totalBatches": 5,
+    "liveBatches": 5,
+    "cachedUnits": 0,
+    "estimatedOnly": false,
+    "byProvider": {
+      "claude": {
+        "inputTokens": 13067,
+        "outputTokens": 7235,
+        "cacheReadTokens": 698,
+        "costUsd": 0.126266,
+        "batches": 3
+      },
+      "codex": {
+        "inputTokens": 29164,
+        "outputTokens": 1907,
+        "cacheReadTokens": 0,
+        "costUsd": 0.09198,
+        "batches": 2
+      }
+    }
+  },
+  "labels": [
+    {
+      "id": "reserve",
+      "filePath": "module1.ts",
+      "line": 3,
+      "kind": "boundary",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            7,
+            7
+          ],
+          true
+        ]
+      ]
+    },
+    {
+      "id": "pages",
+      "filePath": "module1.ts",
+      "line": 8,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "net",
+      "filePath": "module1.ts",
+      "line": 13,
+      "kind": "other",
+      "critical": true,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            900,
+            150
+          ],
+          750
+        ]
+      ]
+    },
+    {
+      "id": "display",
+      "filePath": "module1.ts",
+      "line": 18,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            ""
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "id": "retry",
+      "filePath": "module1.ts",
+      "line": 23,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "balance",
+      "filePath": "module1.ts",
+      "line": 28,
+      "kind": "nullability",
+      "critical": true,
+      "bug": true,
+      "failingInputs": [
+        [
+          [],
+          0
+        ]
+      ]
+    },
+    {
+      "id": "duration",
+      "filePath": "module2.ts",
+      "line": 3,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "refund",
+      "filePath": "module2.ts",
+      "line": 8,
+      "kind": "guard",
+      "critical": true,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            false,
+            true
+          ],
+          false
+        ]
+      ]
+    },
+    {
+      "id": "fee",
+      "filePath": "module2.ts",
+      "line": 13,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            101
+          ],
+          5
+        ]
+      ]
+    },
+    {
+      "id": "owner",
+      "filePath": "module2.ts",
+      "line": 18,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "batch",
+      "filePath": "module2.ts",
+      "line": 23,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            51
+          ],
+          2
+        ]
+      ]
+    },
+    {
+      "id": "region",
+      "filePath": "module2.ts",
+      "line": 28,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "cutoff",
+      "filePath": "module3.ts",
+      "line": 3,
+      "kind": "boundary",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            30
+          ],
+          false
+        ]
+      ]
+    },
+    {
+      "id": "capacity",
+      "filePath": "module3.ts",
+      "line": 8,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "alias",
+      "filePath": "module3.ts",
+      "line": 13,
+      "kind": "nullability",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            null
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "id": "available",
+      "filePath": "module3.ts",
+      "line": 18,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "limit",
+      "filePath": "module3.ts",
+      "line": 23,
+      "kind": "other",
+      "critical": true,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            600
+          ],
+          500
+        ],
+        [
+          [
+            10
+          ],
+          10
+        ]
+      ]
+    },
+    {
+      "id": "dedupe",
+      "filePath": "module3.ts",
+      "line": 28,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "tail",
+      "filePath": "module4.ts",
+      "line": 3,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            [
+              1,
+              2,
+              7
+            ]
+          ],
+          7
+        ],
+        [
+          [
+            [
+              4
+            ]
+          ],
+          4
+        ]
+      ]
+    },
+    {
+      "id": "cancel",
+      "filePath": "module4.ts",
+      "line": 8,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "first",
+      "filePath": "module4.ts",
+      "line": 13,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "credit",
+      "filePath": "module4.ts",
+      "line": 18,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "cost",
+      "filePath": "module4.ts",
+      "line": 23,
+      "kind": null,
+      "critical": false,
+      "bug": false,
+      "failingInputs": []
+    },
+    {
+      "id": "offset",
+      "filePath": "module4.ts",
+      "line": 28,
+      "kind": "other",
+      "critical": false,
+      "bug": true,
+      "failingInputs": [
+        [
+          [
+            1
+          ],
+          0
+        ],
+        [
+          [
+            3
+          ],
+          40
+        ]
+      ]
+    }
+  ],
+  "precision": {
+    "hits": 12,
+    "n": 14,
+    "rate": 0.8571428571428571,
+    "low": 0.600580922361363,
+    "high": 0.9599069262620787
+  },
+  "recall": {
+    "hits": 12,
+    "n": 12,
+    "rate": 1,
+    "low": 0.7574992425007574,
+    "high": 0.9999999999999998
+  },
+  "criticalRecall": {
+    "hits": 4,
+    "n": 4,
+    "rate": 1,
+    "low": 0.5100999795960008,
+    "high": 1
+  },
+  "cleanCaseAlarmRate": {
+    "hits": 0,
+    "n": 12,
+    "rate": 0,
+    "low": 0,
+    "high": 0.2425007574992425
+  },
+  "aiConfidence": {
+    "n": 12,
+    "rawBrier": 0.14595,
+    "adjustedBrier": 0.14595
+  },
+  "missed": [],
+  "criticalMissed": [],
+  "shadow": [],
+  "predictions": [
+    {
+      "title": "Truy cập giá trị có thể là null hoặc undefined",
+      "message": "TS18048 · 'record' is possibly 'undefined'.",
+      "category": "ast",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module1.ts",
+      "line": 28,
+      "ruleId": "ts-nullable-flow",
+      "source": "ast-100",
+      "shadow": false,
+      "evidenceOrigin": "added",
+      "hasConditionTest": false,
+      "hasContractQuote": false,
+      "id": "balance",
+      "hit": true
+    },
+    {
+      "title": "Truy cập giá trị có thể là null hoặc undefined",
+      "message": "TS18047 · 'profile' is possibly 'null'.",
+      "category": "ast",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module3.ts",
+      "line": 13,
+      "ruleId": "ts-nullable-flow",
+      "source": "ast-100",
+      "shadow": false,
+      "evidenceOrigin": "added",
+      "hasConditionTest": false,
+      "hasContractQuote": false,
+      "id": "alias",
+      "hit": true
+    },
+    {
+      "title": "reserve từ chối đơn hàng khi tồn kho vừa đủ",
+      "message": "Điều kiện stock > units khiến reserve(5, 5) trả về false dù tồn kho đủ để giao toàn bộ đơn hàng.",
+      "category": "ai-logic",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module1.ts",
+      "line": 3,
+      "ruleId": "ai-logic",
+      "source": "codex-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "boundary",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "reserve",
+      "hit": true
+    },
+    {
+      "title": "net cộng khoản tín dụng thay vì khấu trừ",
+      "message": "Phép cộng khiến net(1000, 200) trả về 1200 cent thay vì 800 cent, làm tăng sai số tiền phải trả.",
+      "category": "ai-logic",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module1.ts",
+      "line": 13,
+      "ruleId": "ai-logic",
+      "source": "codex-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "other",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "net",
+      "hit": true
+    },
+    {
+      "title": "refund cho phép hoàn tiền khi chỉ thỏa một điều kiện",
+      "message": "Toán tử || khiến refund(true, false) và refund(false, true) đều trả về true, cho phép hoàn tiền cho đơn chưa hủy hoặc chưa thanh toán.",
+      "category": "ai-logic",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module2.ts",
+      "line": 8,
+      "ruleId": "ai-logic",
+      "source": "codex-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "guard",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "refund",
+      "hit": true
+    },
+    {
+      "title": "fee làm tròn phí lên gây thu thừa tiền",
+      "message": "Math.ceil làm tròn lên khi subtotal không chia hết cho 20. Ví dụ fee(101) trả về 6 cent thay vì 5 cent theo quy định làm tròn xuống.",
+      "category": "ai-logic",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module2.ts",
+      "line": 13,
+      "ruleId": "ai-logic",
+      "source": "codex-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "other",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "fee",
+      "hit": true
+    },
+    {
+      "title": "batch bỏ sót lô cuối khi số phần tử không chia hết cho 50",
+      "message": "Math.trunc loại bỏ phần dư nên batch(51) trả về 1 thay vì 2. Nếu caller xử lý theo số lô này, phần tử thứ 51 sẽ bị bỏ qua.",
+      "category": "ai-logic",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module2.ts",
+      "line": 23,
+      "ruleId": "ai-logic",
+      "source": "codex-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "boundary",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "batch",
+      "hit": true
+    },
+    {
+      "title": "limit đảo ngược giới hạn tối đa 500 cent",
+      "message": "Math.max biến 500 thành mức tối thiểu. limit(700) vẫn trả về 700, còn limit(100) bị nâng lên 500 cent.",
+      "category": "ai-logic",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module3.ts",
+      "line": 23,
+      "ruleId": "ai-logic",
+      "source": "codex-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "boundary",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "limit",
+      "hit": true
+    },
+    {
+      "title": "tail truy cập vượt chỉ số cuối của mảng",
+      "message": "Chỉ số values.length nằm ngoài phạm vi phần tử của mảng. tail([10, 20]) trả về undefined thay vì 20, phá vỡ hợp đồng trả về phần tử cuối.",
+      "category": "ai-logic",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module4.ts",
+      "line": 3,
+      "ruleId": "ai-logic",
+      "source": "codex-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "boundary",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "tail",
+      "hit": true
+    },
+    {
+      "title": "offset lệch một trang khi chuyển sang chỉ số bắt đầu từ 0",
+      "message": "Công thức page * 20 khiến offset(1) trả về 20 thay vì 0. Truy vấn trang đầu sẽ bỏ qua 20 bản ghi đầu tiên và mọi trang sau đều bị dịch thêm một trang.",
+      "category": "ai-logic",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module4.ts",
+      "line": 28,
+      "ruleId": "ai-logic",
+      "source": "codex-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "boundary",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "offset",
+      "hit": true
+    },
+    {
+      "title": "net cộng credit thay vì trừ",
+      "message": "Comment yêu cầu trừ credit một lần, code lại cộng.",
+      "category": "ai-logic",
+      "confidence": 0.95,
+      "rawConfidence": 0.95,
+      "filePath": "module1.ts",
+      "line": 13,
+      "ruleId": "ai-logic",
+      "source": "claude-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "other",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "net",
+      "hit": false
+    },
+    {
+      "title": "cutoff nhận cả minute 30",
+      "message": "Đăng ký đóng ở phút 30, chỉ nhận người đến sớm hơn; `<=` nhận phút 30.",
+      "category": "ai-logic",
+      "confidence": 0.95,
+      "rawConfidence": 0.95,
+      "filePath": "module3.ts",
+      "line": 3,
+      "ruleId": "ai-logic",
+      "source": "claude-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "boundary",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "cutoff",
+      "hit": true
+    },
+    {
+      "title": "fee làm tròn lên thay vì xuống",
+      "message": "Comment yêu cầu làm tròn xuống cent, Math.ceil làm tính phí dư.",
+      "category": "ai-logic",
+      "confidence": 0.92,
+      "rawConfidence": 0.92,
+      "filePath": "module2.ts",
+      "line": 13,
+      "ruleId": "ai-logic",
+      "source": "claude-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "boundary",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "fee",
+      "hit": false
+    },
+    {
+      "title": "display thay thế cả chuỗi rỗng hợp lệ bằng dấu gạch ngang",
+      "message": "Toán tử || coi chuỗi rỗng là falsy nên display('') trả về '-' và làm mất giá trị hợp lệ.",
+      "category": "ai-logic",
+      "confidence": 1,
+      "rawConfidence": 1,
+      "filePath": "module1.ts",
+      "line": 18,
+      "ruleId": "ai-logic",
+      "source": "codex-cli",
+      "evidenceOrigin": "added",
+      "issueKind": "guard",
+      "critique": "verified-consensus",
+      "hasConditionTest": false,
+      "hasContractQuote": true,
+      "id": "display",
+      "hit": true
+    }
+  ]
+}

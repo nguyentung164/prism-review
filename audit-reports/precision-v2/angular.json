@@ -1,0 +1,86 @@
+{
+  "timestamp": "2026-12-22T03:28:13.541Z",
+  "findingsBySource": {
+    "ast-100": 225,
+    "repo-dna": 14
+  },
+  "findingsTotal": 239,
+  "golden": {
+    "specName": "PrismReview 128-file Angular Demo Golden Set",
+    "missingProviders": [],
+    "missingControls": [],
+    "totalMustCatch": 14,
+    "totalCleanChecks": 2,
+    "unscoredFindings": 225,
+    "matchedCount": 14,
+    "missed": [],
+    "falsePositiveCount": 0,
+    "falsePositives": [],
+    "recall": 1,
+    "precisionOnChecked": 1,
+    "f1": 1,
+    "passed": true
+  },
+  "topRules": [
+    {
+      "ruleId": "ts-explicit-any-or-ignore",
+      "count": 67
+    },
+    {
+      "ruleId": "scss-hardcoded-hex",
+      "count": 51
+    },
+    {
+      "ruleId": "ts-console-log",
+      "count": 13
+    },
+    {
+      "ruleId": "drift-di-style",
+      "count": 10
+    },
+    {
+      "ruleId": "ng-template-method-call",
+      "count": 9
+    },
+    {
+      "ruleId": "ng-for-missing-track",
+      "count": 9
+    },
+    {
+      "ruleId": "ng-missing-onpush",
+      "count": 9
+    },
+    {
+      "ruleId": "drift-template-control-flow",
+      "count": 9
+    },
+    {
+      "ruleId": "ng-rxjs-subscribe-leak",
+      "count": 8
+    },
+    {
+      "ruleId": "ng-component-direct-http",
+      "count": 8
+    },
+    {
+      "ruleId": "drift-state-style",
+      "count": 8
+    },
+    {
+      "ruleId": "hygiene-copy-paste-block",
+      "count": 6
+    },
+    {
+      "ruleId": "hygiene-unused-export",
+      "count": 5
+    },
+    {
+      "ruleId": "struct-cross-feature-import",
+      "count": 4
+    },
+    {
+      "ruleId": "dna-duplicate-constant",
+      "count": 4
+    }
+  ]
+}

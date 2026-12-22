@@ -1,0 +1,351 @@
+{
+  "beforeDedup": {
+    "timestamp": "2026-12-21T16:34:09.324Z",
+    "provider": "both",
+    "scopeLabel": "main..mutation",
+    "findingsTotal": 5,
+    "findingsBySource": {
+      "ast-100": 2,
+      "claude-cli": 3
+    },
+    "astWarnings": [],
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 568,
+      "totalErrors": 1,
+      "brokenExternalCallers": 0
+    },
+    "golden": {
+      "specName": "TypeScript control flow mutations",
+      "totalMustCatch": 4,
+      "totalCleanChecks": 3,
+      "unscoredFindings": 0,
+      "matchedCount": 4,
+      "missed": [],
+      "falsePositiveCount": 1,
+      "falsePositives": [
+        {
+          "checkId": "unexpected",
+          "ruleId": "ai-logic",
+          "filePath": "src/checkout.ts",
+          "line": 5,
+          "title": "Bỏ null-safety khi truy cập item.price"
+        }
+      ],
+      "recall": 1,
+      "precisionOnChecked": 0.8,
+      "f1": 0.8889,
+      "passed": false
+    },
+    "files": 1,
+    "locations": [
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ts-guard-change",
+        "source": "ast-100",
+        "shadow": true,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ai-logic",
+        "source": "claude-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "guard",
+        "hasContractQuote": true
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 19,
+        "ruleId": "ai-logic",
+        "source": "claude-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "boundary",
+        "hasContractQuote": true
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ai-logic",
+        "source": "claude-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "nullability",
+        "hasContractQuote": false
+      }
+    ],
+    "liveBatches": 2,
+    "providerBatches": {
+      "claude": 1,
+      "codex": 1
+    }
+  },
+  "afterDedup": {
+    "timestamp": "2026-12-21T16:35:50.183Z",
+    "provider": "both",
+    "scopeLabel": "main..mutation",
+    "findingsTotal": 4,
+    "findingsBySource": {
+      "ast-100": 2,
+      "claude-cli": 2
+    },
+    "astWarnings": [],
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 599,
+      "totalErrors": 1,
+      "brokenExternalCallers": 0
+    },
+    "golden": {
+      "specName": "TypeScript control flow mutations",
+      "totalMustCatch": 4,
+      "totalCleanChecks": 3,
+      "unscoredFindings": 0,
+      "matchedCount": 4,
+      "missed": [],
+      "falsePositiveCount": 0,
+      "falsePositives": [],
+      "recall": 1,
+      "precisionOnChecked": 1,
+      "f1": 1,
+      "passed": true
+    },
+    "files": 1,
+    "locations": [
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ts-guard-change",
+        "source": "ast-100",
+        "shadow": true,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ai-logic",
+        "source": "claude-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "guard",
+        "hasContractQuote": true
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 19,
+        "ruleId": "ai-logic",
+        "source": "claude-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "boundary",
+        "hasContractQuote": true
+      }
+    ],
+    "liveBatches": 2,
+    "providerBatches": {
+      "claude": 1,
+      "codex": 1
+    }
+  },
+  "strictLive": {
+    "timestamp": "2026-12-21T16:36:22.223Z",
+    "provider": "both",
+    "scopeLabel": "main..mutation",
+    "findingsTotal": 4,
+    "findingsBySource": {
+      "ast-100": 2,
+      "codex-cli": 2
+    },
+    "astWarnings": [],
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 318,
+      "totalErrors": 1,
+      "brokenExternalCallers": 0
+    },
+    "golden": {
+      "specName": "TypeScript control flow mutations",
+      "missingProviders": [],
+      "totalMustCatch": 4,
+      "totalCleanChecks": 3,
+      "unscoredFindings": 0,
+      "matchedCount": 4,
+      "missed": [],
+      "falsePositiveCount": 0,
+      "falsePositives": [],
+      "recall": 1,
+      "precisionOnChecked": 1,
+      "f1": 1,
+      "passed": true
+    },
+    "files": 1,
+    "locations": [
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ts-guard-change",
+        "source": "ast-100",
+        "shadow": true,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ai-logic",
+        "source": "codex-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "guard",
+        "hasContractQuote": true
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 19,
+        "ruleId": "ai-logic",
+        "source": "codex-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "boundary",
+        "hasContractQuote": true
+      }
+    ],
+    "liveBatches": 2,
+    "providerBatches": {
+      "claude": 1,
+      "codex": 1
+    }
+  },
+  "offline": {
+    "timestamp": "2026-12-21T16:36:03.700Z",
+    "provider": "ast-only",
+    "scopeLabel": "main..mutation",
+    "findingsTotal": 2,
+    "findingsBySource": {
+      "ast-100": 2
+    },
+    "astWarnings": [],
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 332,
+      "totalErrors": 1,
+      "brokenExternalCallers": 0
+    },
+    "golden": {
+      "specName": "TypeScript control flow mutations",
+      "missingProviders": [],
+      "totalMustCatch": 2,
+      "totalCleanChecks": 3,
+      "unscoredFindings": 0,
+      "matchedCount": 2,
+      "missed": [],
+      "falsePositiveCount": 0,
+      "falsePositives": [],
+      "recall": 1,
+      "precisionOnChecked": 1,
+      "f1": 1,
+      "passed": true
+    },
+    "files": 1,
+    "locations": [
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ts-guard-change",
+        "source": "ast-100",
+        "shadow": true,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      }
+    ]
+  },
+  "angularDemo": {
+    "timestamp": "2026-12-21T16:35:49.516Z",
+    "provider": "ast-only",
+    "scopeLabel": "main..feature/mega-checkout-and-crm",
+    "findingsTotal": 239,
+    "findingsBySource": {
+      "ast-100": 225,
+      "repo-dna": 14
+    },
+    "astWarnings": [],
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 807,
+      "totalErrors": 5,
+      "brokenExternalCallers": 4
+    },
+    "golden": {
+      "specName": "PrismReview 128-file Angular Demo Golden Set",
+      "totalMustCatch": 14,
+      "totalCleanChecks": 2,
+      "unscoredFindings": 225,
+      "matchedCount": 14,
+      "missed": [],
+      "falsePositiveCount": 0,
+      "falsePositives": [],
+      "recall": 1,
+      "precisionOnChecked": 1,
+      "f1": 1,
+      "passed": true
+    },
+    "files": 129
+  },
+  "historicalUnlabelled": {
+    "timestamp": "2026-12-21T16:34:23.455Z",
+    "provider": "ast-only",
+    "scopeLabel": "1996a500c5bbc720de255d25e0b48ae7cbe57724..32156ca329f0ea51d727dd3517d5602960d84cb2",
+    "findingsTotal": 0,
+    "findingsBySource": {},
+    "astWarnings": [],
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 4518,
+      "totalErrors": 0,
+      "brokenExternalCallers": 0
+    },
+    "golden": null,
+    "files": 4
+  }
+}

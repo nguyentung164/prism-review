@@ -1,0 +1,16 @@
+<section [class.open]="open()" (keyup.enter)="toggle()">
+  @if (visible().length > 0) {
+    <p>{{ visible().length }} done (see help)</p>
+  } @else {
+    <p>none()</p>
+  }
+  @for (row of visible(); track row.id; let i = $index) {
+    <span>{{ i + 1 }}. {{ row.label | slice: 0 : 10 }}</span>
+  }
+  <ng-container *ngFor="let task of tasks; let i = index; trackBy: byId">{{ task.label }}</ng-container>
+  <ng-template ngFor let-task [ngForOf]="tasks" [ngForTrackBy]="byId">{{ task.label }}</ng-template>
+  <i *ngFor="let task of tasks; let last = last">{{ task.label }}</i> <!--! ng-for-missing-track -->
+  <u [style.color]="colour(tasks[0].id)">x</u>
+  <div [outerHTML]="bio"></div> <!--! ng-xss-innerhtml -->
+  <div title="[innerHTML] is explained here"></div>
+</section>

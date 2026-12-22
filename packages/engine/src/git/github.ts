@@ -251,10 +251,12 @@ export async function detectEnvironment(): Promise<EnvironmentStatus> {
 interface GhPrRaw {
   number: number;
   title: string;
+  body?: string;
   author?: { login?: string; name?: string };
   baseRefName: string;
   headRefName: string;
   headRefOid?: string;
+  baseRefOid?: string;
   url?: string;
   state?: 'OPEN' | 'CLOSED' | 'MERGED';
   additions?: number;
@@ -473,6 +475,14 @@ async function getCommitMeta(
     author: author || 'local',
     updatedAt: updatedAt || new Date().toISOString(),
   };
+}
+
+/** The commit messages of a range, which is all a change without a pull request says about itself. */
+export async function getChangeDescription(repoPath: string, baseRef: string, headRef: string): Promise<string | undefined> {
+  const range = `${assertSafeGitRef(baseRef, 'baseRef')}..${assertSafeGitRef(headRef, 'headRef')}`;
+  const res = await safeExec('git', ['log', '--no-merges', '-n', '20', '--format=%B', range, '--'], { cwd: repoPath });
+  const text = res.ok ? res.stdout.replace(/^(?:Co-authored-by|Signed-off-by):.*$/gim, '').replace(/\n{3,}/g, '\n\n').trim() : '';
+  return text ? text.slice(0, 4_000) : undefined;
 }
 
 export async function getRepoName(repoPath: string): Promise<string> {
@@ -1358,7 +1368,7 @@ export async function fetchPrDiff(
           'view',
           String(opts.prNumber),
           '--json',
-          'number,title,author,baseRefName,headRefName,headRefOid,url,state,additions,deletions,changedFiles,updatedAt,labels',
+          'number,title,body,author,baseRefName,headRefName,headRefOid,baseRefOid,url,state,additions,deletions,changedFiles,updatedAt,labels',
         ],
         { cwd: repoPath, timeoutMs: 15_000 },
       ),
@@ -1448,6 +1458,8 @@ export async function fetchPrDiff(
       try {
         const parsed = JSON.parse(viewRes.stdout) as GhPrRaw;
         pr = mapGhPrToSummary(parsed);
+        pr.description = `${parsed.title}\n\n${parsed.body ?? ''}`.trim().slice(0, 4_000);
+        if (parsed.baseRefOid && /^[0-9a-f]{40}$/i.test(parsed.baseRefOid)) pr.baseCommitSha = parsed.baseRefOid;
         if (
           typeof parsed.headRefOid === 'string' &&
           /^[0-9a-f]{7,40}$/i.test(parsed.headRefOid.trim())

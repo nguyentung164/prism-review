@@ -18,7 +18,7 @@ import {
   X,
   XCircle
 } from 'lucide-react';
-import type { FindingSeverity, ReviewRun } from '@prism/shared';
+import { describeStack, type FindingSeverity, type ReviewRun, type StaticCoverage } from '@prism/shared';
 import {
   formatCategorySelectionLabel,
   formatCompactDiffStat,
@@ -32,6 +32,40 @@ import {
 } from '../utils/format';
 import type { VerificationStudioTab } from './VerificationStudioModal';
 import { AnimatedNumber, MotionAccordion } from './motion/PrismMotion';
+
+const COVERAGE_LEVEL: Record<StaticCoverage['languages'][number]['level'], string> = {
+  compiler: 'kiểm tra kiểu và cú pháp',
+  syntax: 'kiểm tra cú pháp',
+  pattern: 'kiểm tra theo mẫu',
+  none: 'chưa kiểm tra tĩnh'
+};
+
+/** Says how deeply each language was checked, so silence on a file is not mistaken for approval. */
+function StaticCoverageStrip({ coverage }: { coverage: StaticCoverage }) {
+  const unchecked = coverage.languages.filter((l) => l.level === 'none');
+  return (
+    <details className="max-h-40 overflow-auto bg-[var(--bg-surface-2)] px-3 py-1 text-xs text-[var(--text-secondary)]">
+      <summary className="cursor-pointer">
+        Phạm vi kiểm tra tĩnh · {coverage.languages.map((l) => `${l.language} ${l.files}`).join(' · ')}
+        {unchecked.length > 0 && ` · Chưa kiểm tra: ${unchecked.map((l) => l.language).join(', ')}`}
+      </summary>
+      {coverage.languages.map((l) => (
+        <div key={`${l.language}-${l.level}`}>
+          {l.language}: {l.files} file, {COVERAGE_LEVEL[l.level]}
+          {l.incomplete ? `, ${l.incomplete} file chỉ đọc được một phần` : ''}
+        </div>
+      ))}
+      {coverage.projects?.map((project) => (
+        <div key={`${project.root}-${project.stack[0]?.source ?? ''}`}>
+          {project.root === '.' ? 'Gốc repo' : project.root}: {describeStack(project.stack)}
+        </div>
+      ))}
+      {coverage.notes.map((note) => (
+        <div key={note}>{note}</div>
+      ))}
+    </details>
+  );
+}
 
 const PRIORITY_STRIP_COLLAPSED_KEY = 'prism-priority-strip-collapsed';
 
@@ -332,6 +366,15 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
 
     return (
       <div className="flex shrink-0 flex-col">
+        {!!run.astWarnings?.length && (
+          <details className="max-h-32 overflow-auto bg-amber-500/10 px-3 py-1 text-xs text-amber-600">
+            <summary className="cursor-pointer">Kiểm tra AST chưa đầy đủ · Xem cảnh báo</summary>
+            {run.astWarnings.map(message => <div key={message}>{message}</div>)}
+          </details>
+        )}
+        {!!run.staticCoverage?.languages.length && !zenMode && (
+          <StaticCoverageStrip coverage={run.staticCoverage} />
+        )}
         {/* Main 40px Responsive Executive Triage Summary Bar (zero horizontal clipping down to 720px) */}
         <div
           ref={barRef}

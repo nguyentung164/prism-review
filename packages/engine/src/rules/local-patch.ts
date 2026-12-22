@@ -1,3 +1,7 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import ts from 'typescript';
+import { createRuleProject } from '../analyzer/rule-project.js';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
@@ -1339,6 +1343,38 @@ function tryTargetedHunkRevert(
   return finalContent;
 }
 
+// Only trust commands selected by the local operator, never a PR, repository file or HTTP body.
+function trustedTestCommand(root: string): string[] | undefined {
+  const raw = process.env.PRISM_FIX_TEST_COMMANDS;
+  if (!raw) return;
+  const cmd = JSON.parse(raw)[root];
+  if (cmd === undefined) return;
+  if (!Array.isArray(cmd) || !cmd.length || !cmd.every(arg => typeof arg === 'string' && arg.length)) {
+    throw Error('Invalid PRISM_FIX_TEST_COMMANDS entry for this repository');
+  }
+  return cmd;
+}
+
+function validatePatch(root: string, file: string, before: string, after: string) {
+  if (!/\.[cm]?[jt]sx?$/i.test(file)) return;
+  const absolute = path.resolve(root,file);
+  const config = ts.findConfigFile(path.dirname(absolute),ts.sys.fileExists);
+  let base: ts.Program | undefined;
+  if (config && config.startsWith(root + path.sep)) {
+    const raw = ts.readConfigFile(config,ts.sys.readFile);
+    if (raw.error) throw Error('Cannot read tsconfig for patch verification');
+    const parsed = ts.parseJsonConfigFileContent(raw.config,ts.sys,path.dirname(config));
+    if (parsed.errors.length) throw Error('Invalid tsconfig for patch verification');
+    base = ts.createProgram([...new Set([...parsed.fileNames, absolute])], {...parsed.options,noEmit:true,skipLibCheck:true});
+  }
+  const project = createRuleProject([{path:file,newContent:before}], {root,load:()=>base});
+  try {
+    if (!project.checkEdit(file,0,before.length,after)) {
+      throw Error('Patch rejected before writing. New TypeScript or syntax errors in the file or its consumers.');
+    }
+  } finally { project.dispose(); }
+}
+
 export async function applyFindingFixToLocalFile(
   params: ApplyFindingFixParams,
 ): Promise<AppliedLocalPatchSummary> {
@@ -1402,8 +1438,25 @@ export async function applyFindingFixToLocalFile(
       secondaryImportEdit = importFixed.secondaryImportEdit;
     }
 
+    const command = trustedTestCommand(repoReal);
+    validatePatch(repoReal,relativePosixPath,beforeContent,finalNextContent);
+    if (!(await fs.readFile(targetReal)).equals(beforeBuffer)) throw Error('File changed during validation. Patch cancelled.');
     const finalBuffer = encodeUtf8WithBom(finalNextContent, hasBom);
     const bytesWritten = await writeBufferAtomically(targetReal, finalBuffer, fileMode);
+    if (command) {
+      try {
+        await promisify(execFile)(command[0],command.slice(1),{
+          cwd:repoReal,timeout:120000,maxBuffer:4*1024*1024,killSignal:'SIGKILL'
+        });
+      } catch {
+        if (!(await fs.readFile(targetReal)).equals(finalBuffer)) {
+          throw Error('Tests failed. File changed during tests. Manual recovery required.');
+        }
+        await writeBufferAtomically(targetReal,beforeBuffer,fileMode);
+        throw Error('Tests failed or timed out. Original file restored.');
+      }
+      if (!(await fs.readFile(targetReal)).equals(finalBuffer)) throw Error('Tests modified the patched file. Verify it manually.');
+    }
     const afterSha256 = sha256BufferHex(finalBuffer);
 
     const beforeLines =

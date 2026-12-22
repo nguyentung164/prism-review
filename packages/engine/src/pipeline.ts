@@ -1,3 +1,7 @@
+import { conditionTest } from './analyzer/condition-test.js';
+import { calibrate, critiqueFocus } from './ai/critique.js';
+import { reviewChanges, withNullableOrigins, type FlowDiagnostic } from './analyzer/change-evidence.js';
+import { ruleProgram } from './analyzer/compiler-check.js';
 import { execFile as execFileCb } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -25,6 +29,7 @@ import type {
   ReviewRun,
   ReviewRunSummary,
   ScanProgressEvent,
+  StackEntry,
   StartReviewRequest,
   TeamMemoryProfile,
   UnitAiReviewRequest,
@@ -44,7 +49,15 @@ import {
   runHygieneAnalysis,
   scanRepoDNA
 } from './analyzer/index.js';
+import { gateFindings, type GateResult } from './analyzer/finding-gate.js';
 import { runFullStackAstRules } from './analyzer/fullstack-rules.js';
+import { runLanguageRules, type LanguageRulesResult } from './analyzer/language-rules.js';
+import { attachProjects, detectProjects, scopeRules } from './analyzer/project-profile.js';
+import { buildStaticCoverage } from './analyzer/static-coverage.js';
+import { createRepoReader, type RepoReader } from './git/repo-reader.js';
+import { reviewPlacement } from './analyzer/placement.js';
+import { listRepeats, settleConsistency } from './analyzer/consistency-gate.js';
+import { findCodeCopies, judgeHelperNamesByBody, withoutRepeatedCopies } from './analyzer/code-copies.js';
 import {
   buildReviewBatches,
   deduplicateFindings,
@@ -53,11 +66,13 @@ import {
   type AiReviewBatch
 } from './ai/batch-reviewer.js';
 import { createEmptyAiUsage, mergeAiUsage, resolveReviewModels } from './ai/pricing.js';
+import { buildProofCalls, readProof, type ProofOutcome } from './ai/proof.js';
 import * as gitModule from './git/index.js';
 import {
   fetchGitHubPrComments,
   fetchPrDiff,
   fetchWorkingTreeDiff,
+  getChangeDescription,
   getChangedFilesBetween,
   getHeadCommitSha,
   getRepoName,
@@ -69,7 +84,7 @@ import {
   loadSuppressions,
   stripInlineIgnoredFindings
 } from './rules/loader.js';
-import { loadRepoGuidelinesBundle } from './rules/repo-guidelines.js';
+import { loadGuidelinesForChange } from './rules/repo-guidelines.js';
 import { computeHealthScore, type PrismDatabase } from './storage/db.js';
 
 const execFileAsync = promisify(execFileCb);
@@ -548,7 +563,7 @@ export class ReviewPipelineManager extends EventEmitter {
   private readonly deletedRunIds = new Set<string>();
   private readonly inFlightUnitAiRuns = new Set<string>();
 
-  constructor(db: PrismDatabase) {
+  constructor(db: PrismDatabase, private readonly evaluationWithoutFeedback = false) {
     super();
     this.db = db;
   }
@@ -651,6 +666,99 @@ export class ReviewPipelineManager extends EventEmitter {
       this.activeControllers.delete(runId);
       this.clearProgressCleanupTimer(runId);
     }
+  }
+
+  /**
+   * Tries every open AI finding against the files around it. Returns what changes per finding id; one that
+   * could not be checked (budget, CLI failure) is left out and stays as the first review reported it.
+   */
+  private async proveAiFindings(args: {
+    findings: Finding[];
+    run: ReviewRun;
+    rules: ReviewRule[];
+    dna: RepoDNA;
+    head: RepoReader;
+    files: Map<string, ParsedFileDiff>;
+    stackOf: (file: string) => StackEntry[];
+    resolveGuidelinesForFiles?: (files: string[]) => string;
+    models: { claudeModel?: string; codexModel?: string };
+    concurrency: number;
+    signal?: AbortSignal;
+    spentUsd: () => number;
+    onUsage: (usage: AiTokenUsage) => void;
+    /** No call may be made any more: quota or budget is used up. */
+    closed?: boolean;
+  }): Promise<Map<string, ProofOutcome>> {
+    const { run } = args;
+    const outcomes = new Map<string, ProofOutcome>();
+    const rank: Record<FindingSeverity, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+    const open = args.findings
+      .filter((f) => (f.source === 'claude-cli' || f.source === 'codex-cli') && (!f.shadow || f.needsProof) && f.decision === 'pending')
+      .sort((a, b) => rank[a.severity] - rank[b.severity]);
+    const queue = (['claude-cli', 'codex-cli'] as const).flatMap((provider) =>
+      buildProofCalls({
+        findings: open.filter((f) => f.source === provider),
+        files: args.files, head: args.head, stackOf: args.stackOf, intent: run.pr.description, guidelinesFor: args.resolveGuidelinesForFiles
+      }).map((call) => ({ call, provider })));
+    let next = 0;
+    let stopped = args.closed === true;
+    const worker = async (): Promise<void> => {
+      while (!stopped && next < queue.length && !args.signal?.aborted) {
+        const nth = next++;
+        const { call, provider } = queue[nth];
+        const model = provider === 'claude-cli' ? args.models.claudeModel : args.models.codexModel;
+        const cacheKey = crypto.createHash('sha256').update(`proof-v3|${provider}|${model ?? ''}|${call.userPrompt}`).digest('hex');
+        const cached = this.db.getAiUnitCache(cacheKey)?.findings;
+        if (cached?.length === call.findings.length) {
+          call.findings.forEach((f, i) => {
+            const { crossExam, shadow, advisory, severity } = cached[i];
+            if (crossExam) outcomes.set(f.id, { crossExam, severity, shadow: Boolean(shadow), ...(advisory ? { advisory } : {}) });
+          });
+          continue;
+        }
+        const units = run.units.filter((u) => u.id === call.findings[0].unitId);
+        let found = new Map<string, ProofOutcome>();
+        // A call can fail or come back without a verdict for every claim; one more try is worth its cost.
+        for (let attempt = 0; attempt < 2 && found.size < call.findings.length && !stopped && !args.signal?.aborted; attempt++) {
+          let answer: unknown;
+          const result = await runAiBatches({
+            runId: run.id, repoPath: run.repoPath, repoName: run.repoName, units, rules: args.rules, dna: args.dna, existingFindings: [], provider,
+            batches: [{ batchId: `proof-${nth}`, provider, auditorName: 'Kiểm chứng', auditorFocus: '', stack: [], units, estimatedBytes: call.userPrompt.length }],
+            claudeModel: args.models.claudeModel, codexModel: args.models.codexModel, smartScope: false, customFocus: 'proof',
+            proof: { userPrompt: call.userPrompt, onVerdicts: (verdicts) => { answer = verdicts; } },
+            initialRunCostUsd: args.spentUsd(), db: this.db, signal: args.signal
+          });
+          args.onUsage(result.usage);
+          const read = readProof(call, provider, answer);
+          if (read.size >= found.size) found = read;
+          // A notice alone is only a warning; without a call it means the budget is closed.
+          if (result.pausedRateLimit || (result.usage.budgetNotice && result.usage.liveBatches === 0)) stopped = true;
+          if (read.size < call.findings.length) {
+            console.warn(`[PrismReview Pipeline] proof of ${call.findings[0].filePath}: ${read.size}/${call.findings.length} verdicts`,
+              result.checkpoints.map((c) => c.error).filter(Boolean).join('; ') || result.usage.budgetNotice || JSON.stringify(answer)?.slice(0, 400) || 'no answer');
+          }
+        }
+        for (const [id, outcome] of found) outcomes.set(id, outcome);
+        if (found.size === call.findings.length) {
+          this.db.saveAiUnitCache({
+            cacheKey, repoPath: run.repoPath, unitName: 'proof', provider, model: model ?? 'default',
+            findings: call.findings.map((f) => ({ ...f, ...found.get(f.id) })),
+            inputTokens: 0, outputTokens: 0, costUsd: 0, createdAt: new Date().toISOString()
+          });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(args.concurrency, queue.length)) }, worker));
+    // Say so when a finding was never tried, so it is not mistaken for a confirmed one.
+    for (const f of open) {
+      if (outcomes.has(f.id) || f.crossExam || f.shadow) continue;
+      outcomes.set(f.id, { severity: f.severity, shadow: false, crossExam: {
+        findingId: f.id, prosecutorProvider: f.source as 'claude-cli' | 'codex-cli', defenseProvider: f.source as 'claude-cli' | 'codex-cli',
+        prosecutorSummary: f.title, defenseArgument: 'AI mới chỉ đọc phần thay đổi. Lượt đối chiếu với toàn bộ file không chạy được.',
+        judgeVerdict: 'Chưa kiểm chứng', status: 'single-model', confidenceAfter: f.confidence, recommendedAction: 'review-human', examinedAt: new Date().toISOString()
+      } });
+    }
+    return outcomes;
   }
 
   private hydrateDecisionsFromDb(
@@ -823,7 +931,7 @@ export class ReviewPipelineManager extends EventEmitter {
     try {
       const [dna, guidelinesBundle] = await Promise.all([
         this.getOrScanRepoDNA(run.repoPath, run.pr?.baseRef),
-        loadRepoGuidelinesBundle(run.repoPath).catch(() => null)
+        loadGuidelinesForChange(run.repoPath, { ...run.pr, headCommitSha: run.headCommitSha }).catch(() => null)
       ]);
       const unitFilePaths = unit.files.map((f) => f.path);
       const repoGuidelines = guidelinesBundle
@@ -860,6 +968,7 @@ export class ReviewPipelineManager extends EventEmitter {
         existingCheckpoints: [],
         suppressions,
         customFocus: req.customFocus,
+        changeIntent: run.pr?.description,
         repoGuidelines: repoGuidelines || undefined,
         resolveGuidelinesForFiles,
         initialRunCostUsd: run.aiUsage?.costUsd ?? 0,
@@ -921,8 +1030,20 @@ export class ReviewPipelineManager extends EventEmitter {
         latestUnit ? latestUnit.files : allFiles
       );
       const filesByPath = new Map(allFiles.map((f) => [f.path, unitFilesHydrated.get(f.path) ?? f]));
+      const head = createRepoReader(run.repoPath, run.pr.source === 'working-tree' ? undefined : (run.headCommitSha || run.pr.headRef));
+      const profile = detectProjects(head);
+      const proofs = await this.proveAiFindings({
+        findings: aiResult.findings, run, rules, dna, head, files: filesByPath, stackOf: (file) => profile.stackOf(file).stack,
+        resolveGuidelinesForFiles, concurrency: 2,
+        models: resolveReviewModels({
+          claudeModel: req.claudeModel ?? run.claudeModel,
+          codexModel: req.codexModel ?? run.codexModel
+        }, this.db.getAiBudgetSettings()),
+        spentUsd: () => (run.aiUsage?.costUsd ?? 0) + aiResult.usage.costUsd,
+        onUsage: (usage) => { aiResult.usage = mergeAiUsage(aiResult.usage, usage); }
+      });
       const filteredNew = applySuppressions(
-        stripInlineIgnoredFindings(aiResult.findings, filesByPath),
+        stripInlineIgnoredFindings(aiResult.findings.map((f) => ({ ...f, ...proofs.get(f.id) })), filesByPath),
         suppressions
       );
 
@@ -1281,6 +1402,12 @@ export class ReviewPipelineManager extends EventEmitter {
       const { pr, rawDiff, headCommitSha: prHeadCommitSha } = diffPayload;
       checkCancelled();
 
+      if (pr.source !== 'github-pr' && pr.source !== 'working-tree' && pr.baseRef) {
+        pr.baseCommitSha = await getHeadCommitSha(repoPath,pr.baseRef);
+      }
+      if (!pr.description && pr.source !== 'working-tree' && pr.baseRef) {
+        pr.description = await getChangeDescription(repoPath, pr.baseCommitSha || pr.baseRef, prHeadCommitSha || pr.headRef).catch(() => undefined);
+      }
       run.pr = pr;
       if (run.isolatedWorkspace?.repoName) {
         run.repoName = run.isolatedWorkspace.repoName;
@@ -1356,6 +1483,9 @@ export class ReviewPipelineManager extends EventEmitter {
       const { units, clusters } = groupIntoAngularUnits(parsedFiles);
       const effectiveHeadRef =
         pr.source === 'working-tree' ? undefined : (headCommitSha || pr.headRef);
+      const headReader = createRepoReader(repoPath, effectiveHeadRef);
+      const profile = detectProjects(headReader);
+      attachProjects(units, profile);
       const blastMap = await computeBlastRadius(repoPath, units, sourceFileCache, effectiveHeadRef);
       checkCancelled();
 
@@ -1367,8 +1497,23 @@ export class ReviewPipelineManager extends EventEmitter {
         }
       }
 
+      let headProgram: ts.Program | undefined;
+      const comparedDiagnostics: FlowDiagnostic[] = [];
+      let traceIncomplete = false;
       const [compilerCheck, ghCommentsResult] = await Promise.all([
         runCompilerCheck(repoPath, units, {
+          onComparedDiagnostics: (list, program) => {
+            try {
+              if (!program && list.some(d => /^TS(1804[789]|253[123]|272[123])$/.test(d.code))) {
+                headProgram = ruleProgram(repoPath, units, effectiveHeadRef);
+              }
+              comparedDiagnostics.push(...withNullableOrigins(repoPath, parsedFiles, program ?? headProgram, list));
+            } catch {
+              traceIncomplete = true;
+              comparedDiagnostics.push(...list);
+            }
+          },
+          onHeadProgram: program => { headProgram = program; },
           headRef: effectiveHeadRef,
           baseRef: pr.baseRef,
           isWorkingTree: pr.source === 'working-tree'
@@ -1437,8 +1582,8 @@ export class ReviewPipelineManager extends EventEmitter {
       run.units = units;
       run.clusters = clusters;
 
-      const rules = loadEffectiveRules(repoPath);
-      const suppressions = loadSuppressions(repoPath);
+      const rules = scopeRules(loadEffectiveRules(repoPath), parsedFiles, profile);
+      const suppressions = this.evaluationWithoutFeedback ? [] : loadSuppressions(repoPath);
       const reviewableUnitCount = units.filter((u) => u.riskTier !== 'noise').length;
 
       // ── Stage 4: Deterministic Angular AST, ast-grep & Hygiene Rules ─────
@@ -1450,7 +1595,23 @@ export class ReviewPipelineManager extends EventEmitter {
         timestamp: new Date().toISOString()
       });
 
+      const baseReader = createRepoReader(
+        repoPath,
+        pr.source === 'working-tree' ? 'HEAD' : pr.baseCommitSha || pr.baseRef
+      );
+      const astWarnings = new Set<string>();
+      const warnAst = (message: string) => {
+        if (astWarnings.size < 20) astWarnings.add(message);
+      };
       let astFindings: Finding[] = [];
+      let changeFindings: Finding[] = [];
+      try {
+        if (traceIncomplete) warnAst('Không hoàn tất truy vết giá trị rỗng qua các hàm.');
+        changeFindings = reviewChanges(parsedFiles, rules, comparedDiagnostics, runId, unitByFile, sourceFileCache);
+      } catch (err) {
+        warnAst('Không hoàn tất đối chiếu các điều kiện và luồng dữ liệu.');
+        console.warn('[PrismReview] reviewChanges failed:', err);
+      }
       try {
         astFindings = runAngularAstRules(
           parsedFiles,
@@ -1459,13 +1620,20 @@ export class ReviewPipelineManager extends EventEmitter {
           runId,
           unitByFile,
           sourceFileCache,
-          repoPath
+          repoPath,
+          warnAst,
+          headReader
         );
       } catch (err) {
+        warnAst('Không hoàn tất kiểm tra Angular AST.');
         console.warn('[PrismReview Pipeline] runAngularAstRules failed (isolated):', err);
       }
       const [astGrepFindings, hygieneFindings] = await Promise.all([
-        runAstGrepRules(parsedFiles, rules, runId, unitByFile, dna).catch((err) => {
+        runAstGrepRules(parsedFiles, rules, runId, unitByFile, dna, warnAst, {
+          root: repoPath,
+          load: () => headProgram ?? ruleProgram(repoPath, units, effectiveHeadRef)
+        }).catch((err) => {
+          warnAst('Không hoàn tất kiểm tra ast-grep.');
           console.warn('[PrismReview Pipeline] runAstGrepRules failed (isolated):', err);
           return [] as Finding[];
         }),
@@ -1483,6 +1651,8 @@ export class ReviewPipelineManager extends EventEmitter {
           return [] as Finding[];
         })
       ]);
+      headProgram = undefined;
+      run.astWarnings = astWarnings.size ? [...astWarnings] : undefined;
       checkCancelled();
 
       // ── Stage 5: Duplicate Asset Detection against Repo DNA ──────────────
@@ -1512,7 +1682,19 @@ export class ReviewPipelineManager extends EventEmitter {
       } catch (err) {
         console.warn('[PrismReview Pipeline] detectDuplicateAssets failed (isolated):', err);
       }
-      const duplicateFindings = dupResult.findings.filter((f) => isRuleEnabled(f.ruleId, rules));
+      let duplicateFindings = dupResult.findings.filter((f) => isRuleEnabled(f.ruleId, rules));
+      try {
+        const copies = findCodeCopies({
+          files: parsedFiles, rules, runId, unitByFile, head: headReader, base: baseReader, profile, sourceFileCache
+        });
+        duplicateFindings = listRepeats([
+          ...copies,
+          ...judgeHelperNamesByBody(duplicateFindings, copies, parsedFiles, headReader)
+        ]);
+      } catch (err) {
+        warnAst('Không hoàn tất so nội dung hàm với phần còn lại của repo.');
+        console.warn('[PrismReview Pipeline] findCodeCopies failed (isolated):', err);
+      }
       checkCancelled();
 
       // ── Stage 6: Intra-PR & Repo Consistency Drift ───────────────────────
@@ -1547,9 +1729,14 @@ export class ReviewPipelineManager extends EventEmitter {
         console.warn('[PrismReview Pipeline] analyzeConsistencyDrift failed (isolated):', err);
       }
       const consistencyMetrics = consistencyResult.metrics;
-      const consistencyFindings = consistencyResult.findings.filter((f) =>
+      let consistencyFindings = consistencyResult.findings.filter((f) =>
         isRuleEnabled(f.ruleId, rules)
       );
+      try {
+        consistencyFindings = listRepeats(settleConsistency(consistencyFindings, parsedFiles, baseReader));
+      } catch (err) {
+        console.warn('[PrismReview Pipeline] settleConsistency failed (isolated):', err);
+      }
       checkCancelled();
 
       // Multi-stack AST rules (React / Next.js / NestJS / Express / SQL / N+1)
@@ -1569,16 +1756,65 @@ export class ReviewPipelineManager extends EventEmitter {
         console.warn('[PrismReview Pipeline] runFullStackAstRules failed (isolated):', err);
       }
 
+      let languageResult: LanguageRulesResult = { findings: [], states: new Map() };
+      try {
+        languageResult = await runLanguageRules(parsedFiles, rules, runId, unitByFile, baseReader, headReader);
+      } catch (err) {
+        warnAst('Không hoàn tất kiểm tra Java/Python/Go/C#/PHP/Ruby/Rust/C++/SQL.');
+        console.warn('[PrismReview Pipeline] runLanguageRules failed (isolated):', err);
+      }
+
+      let placementFindings: Finding[] = [];
+      try {
+        placementFindings = listRepeats(reviewPlacement({
+          files: parsedFiles, rules, runId, unitByFile, base: baseReader, profile,
+          covered: new Set(astFindings.filter((f) => f.category === 'structure').map((f) => f.filePath))
+        }));
+      } catch (err) {
+        console.warn('[PrismReview Pipeline] reviewPlacement failed (isolated):', err);
+      }
+
+      // Every deterministic match passes the same proof gate before anyone sees it.
+      let gated: GateResult = {
+        findings: deduplicateFindings([
+          ...astFindings,
+          ...changeFindings,
+          ...astGrepFindings,
+          ...withoutRepeatedCopies(hygieneFindings, duplicateFindings),
+          ...fullStackFindings,
+          ...languageResult.findings,
+          ...duplicateFindings,
+          ...placementFindings,
+          ...consistencyFindings
+        ]),
+        notes: []
+      };
+      try {
+        gated = await gateFindings({
+          findings: gated.findings,
+          files: parsedFiles,
+          rules,
+          head: headReader,
+          base: baseReader,
+          profile,
+          runRules: async (sample, only) => [
+            ...runAngularAstRules(sample, only, dna, runId, new Map(), undefined, repoPath, () => {}, baseReader),
+            ...runFullStackAstRules(sample, runId, new Map(), only, repoPath),
+            ...(await runLanguageRules(sample, only, runId, new Map())).findings
+          ]
+        });
+      } catch (err) {
+        warnAst('Không hoàn tất đối chiếu cảnh báo với thói quen của repo.');
+        console.warn('[PrismReview Pipeline] gateFindings failed (isolated):', err);
+      }
+      run.astWarnings = astWarnings.size ? [...astWarnings] : undefined;
+      run.staticCoverage = buildStaticCoverage(parsedFiles, compilerCheck, languageResult.states, gated.notes);
+      const touchedRoots = new Set(units.filter((u) => u.riskTier !== 'noise').map((u) => u.project?.root));
+      run.staticCoverage.projects = profile.projects.filter((p) => touchedRoots.has(p.root));
+
       const deterministicRawFindings = applySuppressions(
         stripInlineIgnoredFindings(
-          deduplicateFindings([
-            ...astFindings,
-            ...astGrepFindings,
-            ...hygieneFindings,
-            ...fullStackFindings,
-            ...duplicateFindings,
-            ...consistencyFindings
-          ]),
+          gated.findings,
           filesByPath
         ),
         suppressions
@@ -1689,6 +1925,7 @@ export class ReviewPipelineManager extends EventEmitter {
 
       // ── Stage 7: Scoped AI Batches (Claude Code / Codex CLI) ─────────────
       let finalFindings = run.findings;
+      const mergedAiIds = new Set<string>();
 
       if (req.provider !== 'ast-only') {
         this.emitProgress({
@@ -1700,14 +1937,15 @@ export class ReviewPipelineManager extends EventEmitter {
           timestamp: new Date().toISOString()
         });
 
-        const guidelinesBundle = await loadRepoGuidelinesBundle(repoPath).catch(() => null);
+        const guidelinesBundle = await loadGuidelinesForChange(repoPath, { ...pr, headCommitSha }).catch(() => null);
         const repoGuidelines = guidelinesBundle ? guidelinesBundle.resolveForFiles([], 3800) : '';
         const resolveGuidelinesForFiles = guidelinesBundle
           ? (fps: string[]) => guidelinesBundle.resolveForFiles(fps, 3800)
           : undefined;
         checkCancelled();
 
-        const configuredAiRules = rules.filter((r) => r.engine === 'ai-scoped');
+        // Framework packs refine the review; switching off the general AI rules still means no AI.
+        const configuredAiRules = rules.filter((r) => r.engine === 'ai-scoped' && !r.requires);
         const allAiScopedDisabled =
           configuredAiRules.length > 0 && configuredAiRules.every((r) => !r.enabled);
 
@@ -1866,7 +2104,8 @@ export class ReviewPipelineManager extends EventEmitter {
                   smartScope: false,
                   suppressions,
                   repoPath,
-                  existingFindings: [...deterministicRawFindings, ...priorAiFindings, ...stage7Findings]
+                  existingFindings: deterministicRawFindings,
+                  changeIntent: pr.description
                 });
                 if (cacheProbe.cachedUnits === 0 || cacheProbe.estimatedBatches > 0) {
                   continue;
@@ -1881,7 +2120,8 @@ export class ReviewPipelineManager extends EventEmitter {
                 batches: [batch],
                 rules,
                 dna,
-                existingFindings: [...deterministicRawFindings, ...priorAiFindings, ...stage7Findings],
+                existingFindings: deterministicRawFindings,
+                changeIntent: pr.description,
                 provider: batch.provider,
                 claudeModel: req.claudeModel,
                 codexModel: req.codexModel,
@@ -2001,6 +2241,53 @@ export class ReviewPipelineManager extends EventEmitter {
           }
         }
 
+        const challenged = new Map<string, Finding>();
+        if (req.provider === 'both' && !pausedRateLimit && !budgetBlockedProviders.size && stage7Usage.liveBatches) {
+          // Reuse the same budget, cancellation and accounting paths as the primary review.
+          const candidates = deduplicateFindings([...deterministicRawFindings, ...stage7Findings])
+            .filter(f => !f.shadow && f.decision === 'pending' && (f.source === 'claude-cli' || f.source === 'codex-cli'));
+          critiqueLoop: for (const original of allBatches) {
+            const selected = candidates.filter(f => f.source === original.provider &&
+              original.units.some(u => u.id === f.unitId) && !challenged.has(f.id));
+            for (let i = 0; i < selected.length; i += 8) {
+              checkCancelled();
+              const targets = selected.slice(i, i + 8);
+              const provider = original.provider === 'codex-cli' ? 'claude-cli' : 'codex-cli';
+              const batch: AiReviewBatch = {...original, provider, batchId:'critique-' + original.batchId + '-' + i,
+                auditorName:'Phản biện độc lập', units:original.units.filter(u => targets.some(f=>f.unitId===u.id))};
+              const result = await runAiBatches({
+                runId, repoPath, repoName:run.repoName, units:batch.units, batches:[batch], rules, dna,
+                existingFindings:deterministicRawFindings, provider, claudeModel:req.claudeModel, codexModel:req.codexModel,
+                smartScope:false, customFocus:critiqueFocus(targets), critiqueTargets:targets,
+                resolveGuidelinesForFiles, initialRunCostUsd:baseRunCostUsd+stage7Usage.costUsd, db:this.db, signal
+              });
+              checkCancelled();
+              for (const f of targets) challenged.set(f.id,f);
+              stage7Usage = mergeAiUsage(stage7Usage,result.usage);
+              persistStage7BatchIncremental(result.usage,batch.auditorName,result.usage.budgetNotice);
+              if (result.pausedRateLimit || result.usage.budgetNotice) break critiqueLoop;
+            }
+          }
+        }
+
+        const candidatesForProof = deduplicateFindings([...deterministicRawFindings, ...stage7Findings]);
+        const distinct = new Set(candidatesForProof.map((f) => f.id));
+        // A copy of a finding from another auditor must not outlive the verdict on the one that was tried.
+        const copies = new Set(stage7Findings.filter((f) => !distinct.has(f.id)).map((f) => f.id));
+        const proofs = await this.proveAiFindings({
+          closed: pausedRateLimit || budgetBlockedProviders.size > 0,
+          findings: candidatesForProof,
+          run, rules, dna, head: headReader, files: filesByPath, stackOf: (file) => profile.stackOf(file).stack,
+          resolveGuidelinesForFiles, models: req, signal, concurrency: maxConcurrency,
+          spentUsd: () => baseRunCostUsd + stage7Usage.costUsd,
+          onUsage: (usage) => {
+            stage7Usage = mergeAiUsage(stage7Usage, usage);
+            persistStage7BatchIncremental(usage, 'Kiểm chứng', usage.budgetNotice);
+          }
+        });
+        checkCancelled();
+        const settle = (f: Finding): Finding => ({ ...f, ...proofs.get(f.id) });
+
         // Reload latest SQLite state so concurrent Unit AI Review (`deepdive-*`) findings,
         // checkpoints, manual comments & user triage decisions are 100% preserved!
         const latestDbAtStage8 = this.db.getRun(runId);
@@ -2010,6 +2297,7 @@ export class ReviewPipelineManager extends EventEmitter {
         const deepDiveCheckpointsAtStage8 = (latestDbAtStage8?.checkpoints ?? []).filter((cp) =>
           cp.batchId.startsWith('deepdive-')
         );
+        for (const f of [...concurrentAiAtStage8, ...stage7Findings]) mergedAiIds.add(f.id);
         run.checkpoints = buildOrderedStage7Checkpoints(deepDiveCheckpointsAtStage8);
         if (latestDbAtStage8?.aiUsage) {
           run.aiUsage = latestDbAtStage8.aiUsage;
@@ -2018,7 +2306,7 @@ export class ReviewPipelineManager extends EventEmitter {
         // ── Stage 8: Verifying & Merging ───────────────────────────────────
         const mergedAi = applySuppressions(
           stripInlineIgnoredFindings(
-            deduplicateFindings([...priorAiFindings, ...concurrentAiAtStage8, ...stage7Findings]),
+            deduplicateFindings([...priorAiFindings, ...concurrentAiAtStage8, ...stage7Findings].filter((f) => !copies.has(f.id)).map(settle)),
             filesByPath
           ),
           suppressions
@@ -2035,6 +2323,10 @@ export class ReviewPipelineManager extends EventEmitter {
           timestamp: new Date().toISOString()
         });
 
+        for (const f of mergedAllRaw) {
+          const exam = challenged.get(f.id)?.crossExam;
+          if (exam && !proofs.has(f.id)) f.crossExam = exam;
+        }
         const finalDelta = applyIncrementalDelta(mergedAllRaw, previousRun);
         // Reload latest manual comments AND latest user triage decisions from SQLite
         // so triage performed during Streaming Live Review is never wiped!
@@ -2094,7 +2386,8 @@ export class ReviewPipelineManager extends EventEmitter {
       const latestDbAtComplete = this.db.getRun(runId);
       const latestManualAtComplete = this.db.getManualFindings(runId);
       const concurrentAiAtComplete = (latestDbAtComplete?.findings ?? []).filter(
-        (f) => f.source === 'claude-cli' || f.source === 'codex-cli'
+        // The database still holds the version saved before proof and suppressions; only newer findings count here.
+        (f) => (f.source === 'claude-cli' || f.source === 'codex-cli') && !mergedAiIds.has(f.id)
       );
       if (latestDbAtComplete?.checkpoints) {
         const existingCpIds = new Set(run.checkpoints.map((cp) => cp.batchId));
@@ -2114,6 +2407,17 @@ export class ReviewPipelineManager extends EventEmitter {
         priorDecisionsByFingerprint
       );
 
+      const stats = new Map<string, ReturnType<PrismDatabase['getRulePrecisionStats']>>();
+      for (const f of finalFindings) {
+        if (!f.shadow && (f.source === 'claude-cli' || f.source === 'codex-cli')) {
+          if (!stats.has(f.source)) stats.set(f.source,this.db.getRulePrecisionStats(repoPath,f.source,runId));
+          calibrate(f,stats.get(f.source)?.[f.ruleId]);
+        }
+        const file = filesByPath.get(f.filePath);
+        if (file && (f.ruleId === 'ts-guard-change' || f.issueKind === 'guard' || f.issueKind === 'boundary')) {
+          f.conditionTest = conditionTest(file,f.line);
+        }
+      }
       run.findings = finalFindings;
       run.summary = attachFindingCountsAndSummary(
         parsedFiles,

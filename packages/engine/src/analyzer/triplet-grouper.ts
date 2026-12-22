@@ -430,6 +430,72 @@ function mapFileToUnitKind(file: ParsedFileDiff): AngularUnit['kind'] {
   }
 }
 
+const SERVER_CODE_RE = /\.(?:java|kts?|groovy|scala|py|go|cs|php|rb|rs|dart|swift|c|cc|cpp|cxx|h|hpp|vue|svelte|tsx|jsx|mjs|cjs)$/i;
+const NON_TS_TEST_RE =
+  /(?:^|\/)(?:src\/test|src\/androidTest|tests?|__tests__|spec|integration_test)\/|(?:Tests?|TestCase|Spec|IT)\.(?:java|kt|groovy|scala|cs|php|swift)$|_test\.(?:go|py|dart|exs?)$|_spec\.rb$|(?:^|\/)(?:test_[^/]*|conftest)\.py$/;
+/** Notes, logs, saved output and whatever supports them: long, but none of it ships. A documentation site does ship. */
+export const RECORD_FILE_RE = /\.(?:md|txt|log|jsonl|ndjson|csv|tsv|patch|diff)$|^docs?\/(?!(?:[^/]+\/)*(?:src|app|lib|components|pages|\.vitepress|\.vuepress)\/)|(?:^|\/)docs?\/(?:[^/]+\/)*evidence\/|(?:^|\/)(?:docs?|reports?|audit)\/.*\.(?:json|html|xml)$/i;
+
+/** Source whose every changed line is worth reading, however long the diff. Tests, data and records are sampled. */
+export function deservesFullReview(file: ParsedFileDiff): boolean {
+  if (file.role === 'spec' || NON_TS_TEST_RE.test(file.path) || RECORD_FILE_RE.test(file.path)) return false;
+  return SERVER_CODE_RE.test(file.path) || /\.(?:[cm]?[jt]sx?|vue|svelte|html|sql|swift|dart|cs|php|rb|rs|go|cpp|cc|c|h|hpp)$/i.test(file.path)
+    || (/\.xml$/i.test(file.path) && /mapper|mybatis|sqlmap/i.test(file.path));
+}
+const ENTRY_LAYER_RE = /(?:controller|resource|endpoint|handler|router|middleware|filter|interceptor|webhook|listener|consumer|resolver|views?\.py|routes?|page|layout|route)s?\.\w+$|\/(?:controllers?|handlers?|endpoints?|routers?|middlewares?|api)\//i;
+const LOGIC_LAYER_RE = /(?:service|serviceimpl|usecase|interactor|manager|repository|repositoryimpl|dao|mapper|provider|bloc|cubit|notifier|viewmodel|store|job|batch|tasklet|processor|reader|writer|scheduler|worker|validator|calculator|policy|config|configuration)s?\.\w+$|\/(?:services?|usecases?|domain|repositor(?:y|ies)|daos?|hooks|jobs?|logic|stores?)\//i;
+/** A statement that decides or changes something, as opposed to a declaration. */
+const LOGIC_LINE_RE = /\b(?:if|else|elif|for|foreach|while|switch|when|case|match|catch|except|rescue|throw|raise|return|await|yield|defer|go|unless)\b|&&|\|\||[\w)\]]\s*\(.*\)\s*[;{:]?\s*$/;
+const DECLARATION_LINE_RE = /^\s*(?:import|package|using|namespace|from|@|#|\/\/|\/?\*|"""|--)/;
+
+const SERVER_SIGNALS: Array<[RegExp, string]> = [
+  [/@Transactional|\bbeginTransaction\b|\btransaction\.atomic\b|\bBeginTx\b|\brunTransaction\b/, 'Transaction'],
+  [/\bpermitAll\b|csrf\(\)?.{0,20}disable|@PreAuthorize|\bcsrf_exempt\b|\[AllowAnonymous\]|\bSecurityFilterChain\b/, 'Phân quyền'],
+  [/\bRuntime\.getRuntime\(\)|\bProcessBuilder\b|\bsubprocess\.|\bos\.system\(|\beval\(|\bexec\(|\bpickle\.loads?\(|\bunserialize\(/, 'Thực thi lệnh / deserialize'],
+  [/\bsynchronized\b|\bCompletableFuture\b|@Async\b|\bgo\s+func\b|\bsync\.Mutex\b|\basyncio\.(?:gather|create_task)\b/, 'Xử lý đồng thời'],
+  [/\bcreateNativeQuery\b|\bJdbcTemplate\b|\bprepareStatement\b|\bcursor\.execute\(|\bDB::raw\b|\bFromSqlRaw\b/, 'SQL thô'],
+  [/\bdangerouslySetInnerHTML\b|\bv-html\b/, 'HTML thô'],
+];
+
+/** How much a file outside the Angular naming scheme matters, from its layer and what the change does. */
+function scoreOtherStack(files: ParsedFileDiff[]): { score: number; reason?: string; lowOnly?: boolean; signals: string[] } {
+  let best: { score: number; reason?: string } = { score: 0 };
+  const signals = new Set<string>();
+  const live = files.filter((f) => !f.isNoise);
+  const isInert = (f: ParsedFileDiff) => NON_TS_TEST_RE.test(f.path) || RECORD_FILE_RE.test(f.path);
+  const raise = (score: number, reason: string) => {
+    if (score > best.score) best = { score, reason };
+  };
+  for (const file of live) {
+    if (isInert(file)) continue;
+    const lines = file.hunks.flatMap((h) => h.lines).filter((l) => l.type === 'add' || l.type === 'del');
+    if (/\.sql$/i.test(file.path)) {
+      const sql = lines.map((l) => l.content.replace(/--.*$/, '')).join('\n');
+      if (/\b(?:DROP|TRUNCATE)\b|\bALTER\s+TABLE\b/i.test(sql)) raise(35, 'Thay đổi cấu trúc hoặc xoá dữ liệu trong database');
+      else if (/\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE|TRIGGER|VIEW)|SELECT|UPDATE|DELETE|MERGE|WHERE|JOIN)\b/i.test(sql)) raise(20, 'Thay đổi câu truy vấn SQL');
+      else if (/\bINSERT\b/i.test(sql) && /\/\*|[:@#$]\{?\w/.test(sql)) raise(20, 'Thay đổi câu ghi dữ liệu SQL');
+      else if (/\bCREATE\b/i.test(sql)) raise(15, 'Thêm cấu trúc database');
+      else if (!/\bINSERT\b/i.test(sql) && lines.some((l) => l.content.trim())) raise(15, 'Thay đổi một phần câu SQL');
+      continue;
+    }
+    if (/\.xml$/i.test(file.path)) {
+      if (lines.some((l) => /<(?:select|update|delete|insert|if|where|foreach)\b|\$\{|#\{/.test(l.content)) && /mapper|mybatis|sqlmap/i.test(file.path))
+        raise(20, 'Thay đổi mapper SQL');
+      continue;
+    }
+    if (!SERVER_CODE_RE.test(file.path)) continue;
+    const code = lines.filter((l) => !DECLARATION_LINE_RE.test(l.content));
+    const logic = code.filter((l) => LOGIC_LINE_RE.test(l.content)).length;
+    const text = lines.filter((l) => l.type === 'add').map((l) => l.content).join('\n');
+    for (const [re, label] of SERVER_SIGNALS) if (re.test(text)) signals.add(label);
+    if (logic === 0) continue;
+    if (ENTRY_LAYER_RE.test(file.path)) raise(28, 'Thay đổi logic ở điểm nhận request / sự kiện');
+    else if (LOGIC_LAYER_RE.test(file.path)) raise(28, 'Thay đổi logic nghiệp vụ hoặc truy cập dữ liệu');
+    else if (logic >= 3) raise(18, 'Thay đổi logic trong mã nguồn');
+  }
+  return { ...best, signals: [...signals], lowOnly: live.length > 0 && live.every(isInert) };
+}
+
 function computeRisk(
   kind: AngularUnit['kind'],
   files: ParsedFileDiff[],
@@ -503,6 +569,15 @@ function computeRisk(
     reasons.push('Thay đổi Model / Interface / DTO có thể ảnh hưởng contract nhiều nơi');
   }
 
+  const other = scoreOtherStack(files);
+  // Files already ranked by their Angular role keep that rank.
+  if (kind === 'standalone' || kind === 'config') {
+    if (other.reason) {
+      score += other.score;
+      reasons.push(other.reason);
+    }
+  }
+
   if (/(^|\/)(shared|core)\//i.test(lowerPath)) {
     score += 15;
     reasons.push('Nằm trong thư mục dùng chung (shared / core), phạm vi ảnh hưởng rộng');
@@ -516,7 +591,7 @@ function computeRisk(
     .map((l) => l.content)
     .join('\n');
 
-  const riskySignals: string[] = [];
+  const riskySignals: string[] = other.lowOnly ? [] : [...other.signals];
   if (/\.subscribe\s*\(/.test(addedCode)) riskySignals.push('RxJS .subscribe()');
   if (/\[innerHTML\]|bypassSecurityTrust/i.test(addedCode)) riskySignals.push('innerHTML / DOM');
   if (/\bHttpClient\b/.test(addedCode)) riskySignals.push('HttpClient');
@@ -541,18 +616,21 @@ function computeRisk(
   const SENSITIVE_CONFIG_RE =
     /(?:^|\/)(?:\.github\/workflows\/|dockerfile(?:\.|$)|package\.json$|proxy\.conf\.)/i;
   const hasSensitiveConfig = files.some((f) => SENSITIVE_CONFIG_RE.test(f.path.replace(/\\/g, '/')));
-  const onlyLowRiskFiles =
+  // A report about authentication is still a report: words in its path or text do not make it risky.
+  const onlyRecords = files.every((f) => f.isNoise || RECORD_FILE_RE.test(f.path));
+  const onlyLowRiskFiles = onlyRecords ||
     !hasSensitiveConfig &&
     riskySignals.length === 0 &&
-    files.every(
+    (other.lowOnly || files.every(
       (f) =>
         f.role === 'spec' ||
         f.role === 'i18n' ||
         f.role === 'component-scss' ||
         f.role === 'config',
-    );
+    )) &&
+    !other.reason;
   if (onlyLowRiskFiles) {
-    score = Math.min(score, totalChurn >= 150 ? 35 : 22);
+    score = Math.min(score, totalChurn >= 150 && !onlyRecords ? 35 : 22);
     if (reasons.length === 0) {
       reasons.push('Chỉ thay đổi test / style / i18n / cấu hình');
     }

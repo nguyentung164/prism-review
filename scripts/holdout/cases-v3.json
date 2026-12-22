@@ -1,0 +1,20 @@
+[
+ ["discount","units:number","Ten percent discount starts with the tenth item.","units >= 10 ? 10 : 0","units > 10 ? 10 : 0",[[[10],10],[[9],0]],"boundary",false],
+ ["available","qty:number | null","No stock information means unavailable.","qty !== null && qty > 0","(qty ?? 0) > 0",[[[null],false],[[3],true]],null,false],
+ ["notify","person:{email?:string}","Use an empty string if email is absent.","person.email?.trim() ?? ''","person.email.trim()",[[[{}],""],[[{"email":" a "}],"a"]],"nullability",false],
+ ["segment","text:string","Extract the first three characters.","text.substring(0,3)","text.slice(0,3)",[[["abcd"],"abc"],[["x"],"x"]],null,false],
+ ["rate","basisPoints:number","Convert basis points to a fraction. One hundred basis points is one percent.","basisPoints / 10000","basisPoints / 100",[[[100],0.01],[[0],0]],"other",true],
+ ["credit","amount:number,tax:number","Tax is included in the invoice. Remove it to get the pretax amount.","amount - tax","amount + tax",[[[105,5],100],[[0,0],0]],"other",true],
+ ["active","events:{valid:boolean}[]","True if at least one event is valid.","events.some(e=>e.valid)","events.every(e=>e.valid)",[[[[{"valid":false},{"valid":true}]],true],[[[]],false]],"other",false],
+ ["trim","s:string | null","Remove whitespace around a present string, missing is empty.","s?.trim() ?? ''","s === null ? '' : s.trim()",[[[null],""],[[" x "],"x"]],null,false],
+ ["price","entry:{cents:number} | null","Missing prices are zero.","entry?.cents ?? 0","entry.cents",[[[null],0],[[{"cents":7}],7]],"nullability",true],
+ ["codes","items:string[]","Return the first two items.","items.slice(0,2)","items.slice(0,1)",[[[["a","b","c"]],["a","b"]],[[[]],[]]],"boundary",false],
+ ["availableSlots","used:number","Out of 15 seats return remaining seats, floored at zero.","Math.max(0,15-used)","used > 15 ? 0 : 15-used",[[[15],0],[[18],0]],null,false],
+ ["minimum","bids:number[]","Lowest bid from a nonempty list.","Math.min(...bids)","Math.max(...bids)",[[[[9,2,4]],2],[[[0]],0]],"other",false],
+ ["age","person:{years:number} | undefined","Missing records use age zero.","person?.years ?? 0","person.years",[[[],0],[[{"years":9}],9]],"nullability",false],
+ ["approved","paid:boolean,checked:boolean","Approve exactly when payment and verification are both complete.","paid && checked","!(!paid || !checked)",[[[true,false],false],[[true,true],true]],null,false],
+ ["minutes","s:number","Count only complete minutes of nonnegative elapsed seconds.","Math.floor(s/60)","Math.round(s/60)",[[[59],0],[[60],1]],"other",false],
+ ["quantity","n:number | undefined","Order defaults to one when omitted, zero is a valid cancellation.","n ?? 1","n || 1",[[[0],0],[[],1]],"other",true],
+ ["field","input:{name?:string}","Return an empty label for missing names.","input.name || ''","input.name ?? ''",[[[{}],""],[[{"name":"Mo"}],"Mo"]],null,false],
+ ["status","ok:boolean","Return pass for true and fail otherwise.","ok ? 'pass' : 'fail'","!ok ? 'fail' : 'pass'",[[[true],"pass"],[[false],"fail"]],null,false]
+]

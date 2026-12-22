@@ -1,0 +1,163 @@
+{
+  "ast-only": {
+    "timestamp": "2026-12-22T01:55:28.977Z",
+    "durationMs": 1503.5,
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 860,
+      "totalErrors": 2,
+      "brokenExternalCallers": 1
+    },
+    "golden": {
+      "specName": "TypeScript control flow mutations",
+      "missingProviders": [],
+      "missingControls": [],
+      "totalMustCatch": 3,
+      "totalCleanChecks": 3,
+      "unscoredFindings": 0,
+      "matchedCount": 3,
+      "missed": [],
+      "falsePositiveCount": 0,
+      "falsePositives": [],
+      "recall": 1,
+      "precisionOnChecked": 1,
+      "f1": 1,
+      "passed": true
+    },
+    "locations": [
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasConditionTest": false,
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/prices.ts",
+        "line": 1,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasConditionTest": false,
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ts-guard-change",
+        "source": "ast-100",
+        "shadow": true,
+        "evidenceOrigin": "added",
+        "hasConditionTest": true,
+        "hasContractQuote": false
+      }
+    ],
+    "aiUsage": null,
+    "astWarnings": []
+  },
+  "both": {
+    "timestamp": "2026-12-22T01:56:05.874Z",
+    "durationMs": 35685.3,
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 828,
+      "totalErrors": 1,
+      "brokenExternalCallers": 0
+    },
+    "golden": {
+      "specName": "TypeScript control flow mutations",
+      "missingProviders": [],
+      "missingControls": [],
+      "totalMustCatch": 4,
+      "totalCleanChecks": 3,
+      "unscoredFindings": 0,
+      "matchedCount": 4,
+      "missed": [],
+      "falsePositiveCount": 0,
+      "falsePositives": [],
+      "recall": 1,
+      "precisionOnChecked": 1,
+      "f1": 1,
+      "passed": true
+    },
+    "locations": [
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasConditionTest": false,
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ts-guard-change",
+        "source": "ast-100",
+        "shadow": true,
+        "evidenceOrigin": "added",
+        "hasConditionTest": true,
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ai-logic",
+        "source": "codex-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "guard",
+        "critique": "verified-consensus",
+        "hasConditionTest": true,
+        "hasContractQuote": true
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 19,
+        "ruleId": "ai-logic",
+        "source": "codex-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "boundary",
+        "critique": "verified-consensus",
+        "hasConditionTest": true,
+        "hasContractQuote": true
+      }
+    ],
+    "aiUsage": {
+      "inputTokens": 16168,
+      "outputTokens": 2411,
+      "cacheReadTokens": 17460,
+      "savedInputTokens": 32500,
+      "costUsd": 0.072897,
+      "savedCostUsd": 0.01405,
+      "totalBatches": 3,
+      "liveBatches": 3,
+      "cachedUnits": 0,
+      "estimatedOnly": false,
+      "byProvider": {
+        "claude": {
+          "inputTokens": 2486,
+          "outputTokens": 1948,
+          "cacheReadTokens": 3894,
+          "costUsd": 0.03067,
+          "batches": 2
+        },
+        "codex": {
+          "inputTokens": 13682,
+          "outputTokens": 463,
+          "cacheReadTokens": 13566,
+          "costUsd": 0.042227,
+          "batches": 1
+        }
+      }
+    },
+    "astWarnings": []
+  }
+}

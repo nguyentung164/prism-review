@@ -68,6 +68,8 @@ import { generateFixPrompt } from './ai/fix-prompt.js';
 import { createEmptyAiUsage, estimateQuickAiCost, mergeAiUsage, resolveReviewModels } from './ai/pricing.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
 import { validateAstGrepPattern } from './analyzer/ast-grep-runner.js';
+import { describeRuleScope } from './analyzer/project-profile.js';
+import { createRepoReader } from './git/repo-reader.js';
 import {
   buildArchifyBundle,
   buildArchitectureGraph,
@@ -117,7 +119,7 @@ import {
   undoVerificationHealBackup
 } from './testing/verify-heal-loop.js';
 import { ReviewPipelineManager } from './pipeline.js';
-import { checkRegexSafety, dryRunRule } from './rules/dry-run.js';
+import { checkRegexSafety, dryRunRule, sampleValidationError } from './rules/dry-run.js';
 import {
   deleteRule,
   deleteSuppression,
@@ -136,7 +138,7 @@ import {
 import {
   discoverRepoInstructions,
   importRepoRules,
-  loadRepoGuidelinesBundle
+  loadGuidelinesForChange
 } from './rules/repo-guidelines.js';
 import { getDb, type PrismDatabase } from './storage/db.js';
 import { runPrRuntimeVerification } from './testing/playwright-runner.js';
@@ -2055,7 +2057,8 @@ export function createPrismServer(
         const rules = loadEffectiveRules(repoPath);
         const suppressions = loadSuppressions(repoPath);
         const stats = db.getRulePrecisionStats(repoPath);
-        await replyJson(200, { rules, suppressions, stats });
+        const scope = describeRuleScope(createRepoReader(repoPath), rules);
+        await replyJson(200, { rules, suppressions, stats, ...scope });
         return;
       }
 
@@ -2157,6 +2160,13 @@ export function createPrismServer(
           }
         }
 
+        if (rule.enabled && rule.mode !== 'shadow' && rule.requiresSampleValidation) {
+          const issue = sampleValidationError(rule);
+          if (issue) {
+            await replyError(400, issue);
+            return;
+          }
+        }
         const rules = saveRule(validatedRepo.realRepoPath, rule);
         await replyJson(200, { rules });
         return;
@@ -2490,7 +2500,7 @@ export function createPrismServer(
           const rules = loadEffectiveRules(run.repoPath);
           const suppressions = loadSuppressions(run.repoPath);
           const dna = db.getRepoDNA(run.repoPath);
-          const guidelinesBundle = await loadRepoGuidelinesBundle(run.repoPath).catch(() => null);
+          const guidelinesBundle = await loadGuidelinesForChange(run.repoPath, { ...run.pr, headCommitSha: run.headCommitSha }).catch(() => null);
           const repoGuidelines = guidelinesBundle
             ? guidelinesBundle.resolveForFiles(
                 unit.files.map((f) => f.path),
@@ -2510,6 +2520,7 @@ export function createPrismServer(
             repoPath: run.repoPath,
             existingFindings: run.findings,
             repoGuidelines: repoGuidelines || undefined,
+            changeIntent: run.pr.description,
             resolveGuidelinesForFiles,
             ...resolveReviewModels({
               claudeModel: body.claudeModel ?? run.claudeModel,
@@ -2531,7 +2542,7 @@ export function createPrismServer(
             const rules = loadEffectiveRules(run.repoPath);
             const suppressions = loadSuppressions(run.repoPath);
             const dna = db.getRepoDNA(run.repoPath);
-            const guidelinesBundle = await loadRepoGuidelinesBundle(run.repoPath).catch(() => null);
+            const guidelinesBundle = await loadGuidelinesForChange(run.repoPath, { ...run.pr, headCommitSha: run.headCommitSha }).catch(() => null);
             const repoGuidelines = guidelinesBundle
               ? guidelinesBundle.resolveForFiles([], 3800)
               : '';
@@ -2548,6 +2559,7 @@ export function createPrismServer(
               repoPath: run.repoPath,
               existingFindings: run.findings,
               repoGuidelines: repoGuidelines || undefined,
+              changeIntent: run.pr.description,
               resolveGuidelinesForFiles,
               ...resolveReviewModels({
                 claudeModel: body.claudeModel ?? run.claudeModel,
@@ -2582,7 +2594,7 @@ export function createPrismServer(
               const rules = loadEffectiveRules(demoRun.repoPath);
               const suppressions = loadSuppressions(demoRun.repoPath);
               const dna = db.getRepoDNA(demoRun.repoPath);
-              const guidelinesBundle = await loadRepoGuidelinesBundle(demoRun.repoPath).catch(
+              const guidelinesBundle = await loadGuidelinesForChange(demoRun.repoPath, { ...demoRun.pr, headCommitSha: demoRun.headCommitSha }).catch(
                 () => null
               );
               const repoGuidelines = guidelinesBundle
@@ -2601,6 +2613,7 @@ export function createPrismServer(
                 repoPath: demoRun.repoPath,
                 existingFindings: demoRun.findings,
                 repoGuidelines: repoGuidelines || undefined,
+                changeIntent: demoRun.pr.description,
                 resolveGuidelinesForFiles,
                 ...resolveReviewModels(body, modelSettings),
                 smartScope: body.smartScope ?? true,

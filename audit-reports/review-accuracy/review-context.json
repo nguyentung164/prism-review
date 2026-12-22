@@ -1,0 +1,203 @@
+{
+  "crossPackage": {
+    "timestamp": "2026-12-21T20:47:18.931Z",
+    "provider": "ast-only",
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 947,
+      "totalErrors": 2,
+      "brokenExternalCallers": 1
+    },
+    "findingsTotal": 3,
+    "locations": [
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/prices.ts",
+        "line": 1,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ts-guard-change",
+        "source": "ast-100",
+        "shadow": true,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      }
+    ],
+    "golden": {
+      "specName": "TypeScript control flow mutations",
+      "missingProviders": [],
+      "missingControls": [],
+      "totalMustCatch": 3,
+      "totalCleanChecks": 3,
+      "unscoredFindings": 0,
+      "matchedCount": 3,
+      "missed": [],
+      "falsePositiveCount": 0,
+      "falsePositives": [],
+      "recall": 1,
+      "precisionOnChecked": 1,
+      "f1": 1,
+      "passed": true
+    },
+    "astWarnings": []
+  },
+  "live1": {
+    "timestamp": "2026-12-21T16:39:25.225Z",
+    "provider": "both",
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 306,
+      "totalErrors": 1,
+      "brokenExternalCallers": 0
+    },
+    "findingsTotal": 4,
+    "locations": [
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ts-guard-change",
+        "source": "ast-100",
+        "shadow": true,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ai-logic",
+        "source": "codex-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "guard",
+        "hasContractQuote": true
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 19,
+        "ruleId": "ai-logic",
+        "source": "codex-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "boundary",
+        "hasContractQuote": true
+      }
+    ],
+    "golden": {
+      "specName": "TypeScript control flow mutations",
+      "missingProviders": [],
+      "totalMustCatch": 4,
+      "totalCleanChecks": 3,
+      "unscoredFindings": 0,
+      "matchedCount": 4,
+      "missed": [],
+      "falsePositiveCount": 0,
+      "falsePositives": [],
+      "recall": 1,
+      "precisionOnChecked": 1,
+      "f1": 1,
+      "passed": true
+    },
+    "astWarnings": [],
+    "batches": {
+      "claude": 1,
+      "codex": 1
+    },
+    "liveBatches": 2
+  },
+  "live2": {
+    "timestamp": "2026-12-21T20:47:39.518Z",
+    "provider": "both",
+    "compilerCheck": {
+      "ran": true,
+      "tool": "tsc",
+      "durationMs": 910,
+      "totalErrors": 1,
+      "brokenExternalCallers": 0
+    },
+    "findingsTotal": 4,
+    "locations": [
+      {
+        "filePath": "src/checkout.ts",
+        "line": 5,
+        "ruleId": "ts-nullable-flow",
+        "source": "ast-100",
+        "shadow": false,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ts-guard-change",
+        "source": "ast-100",
+        "shadow": true,
+        "evidenceOrigin": "added",
+        "hasContractQuote": false
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 4,
+        "ruleId": "ai-logic",
+        "source": "codex-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "guard",
+        "hasContractQuote": true
+      },
+      {
+        "filePath": "src/checkout.ts",
+        "line": 19,
+        "ruleId": "ai-logic",
+        "source": "codex-cli",
+        "evidenceOrigin": "added",
+        "issueKind": "boundary",
+        "hasContractQuote": true
+      }
+    ],
+    "golden": {
+      "specName": "TypeScript control flow mutations",
+      "missingProviders": [],
+      "missingControls": [],
+      "totalMustCatch": 4,
+      "totalCleanChecks": 3,
+      "unscoredFindings": 0,
+      "matchedCount": 4,
+      "missed": [],
+      "falsePositiveCount": 0,
+      "falsePositives": [],
+      "recall": 1,
+      "precisionOnChecked": 1,
+      "f1": 1,
+      "passed": true
+    },
+    "astWarnings": [],
+    "batches": {
+      "claude": 1,
+      "codex": 1
+    },
+    "liveBatches": 2
+  }
+}

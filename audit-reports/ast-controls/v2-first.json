@@ -1,0 +1,14 @@
+{
+  "suite": "v2",
+  "digest": "6c28764393cf2880f61d7892c943bcf94050e68b3ab621265995f266fd9cdb91",
+  "labels": 26,
+  "cleanLines": 170,
+  "reports": 25,
+  "precision": 1,
+  "recall": 0.9615384615384616,
+  "falseAlarms": [],
+  "missed": [
+    "src/app/features/booking/components/board.component.html:14 ng-xss-innerhtml  <div [outerHTML]=\"bio\"></div>"
+  ],
+  "wrongSeverity": []
+}

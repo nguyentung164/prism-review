@@ -259,7 +259,9 @@ export function computeHealthScore(
     const decision = decisionOverrides?.get(f.id)?.decision ?? f.decision;
     if (decision === 'dismissed' || decision === 'false-positive') continue;
 
-    if (f.severity === 'critical') weightedPenalty += 9;
+    // A remark is not a defect, whatever severity the team gave its rule.
+    if (f.advisory) weightedPenalty += 0.25;
+    else if (f.severity === 'critical') weightedPenalty += 9;
     else if (f.severity === 'high') weightedPenalty += 4.5;
     else if (f.severity === 'medium') weightedPenalty += 1.0;
     else if (f.severity === 'low') weightedPenalty += 0.25;
@@ -684,6 +686,8 @@ export class PrismDatabase {
         FROM finding_decisions
         WHERE repo_path = ?
           AND rule_id IS NOT NULL
+          AND (? IS NULL OR (source = ? AND COALESCE(is_shadow,0) = 0))
+          AND (? IS NULL OR run_id <> ?)
           AND decision IN ('accepted', 'dismissed', 'false-positive')
         GROUP BY rule_id
       `),
@@ -1471,7 +1475,7 @@ export class PrismDatabase {
     return baseFinding ? baseFinding.decision : null;
   }
 
-  public getRulePrecisionStats(repoPath: string): Record<string, RulePrecisionStats> {
+  public getRulePrecisionStats(repoPath: string, provider?: 'claude-cli' | 'codex-cli', excludeRun?: string): Record<string, RulePrecisionStats> {
     const normalized = normalizeRepoPath(repoPath);
 
     // Lazily backfill any legacy finding_decisions rows missing rule_id or repo_path
@@ -1513,7 +1517,7 @@ export class PrismDatabase {
       }
     }
 
-    const rows = this.stmts.getRulePrecisionStatsByRepo.all(normalized) as Array<{
+    const rows = this.stmts.getRulePrecisionStatsByRepo.all(normalized, provider ?? null, provider ?? null, excludeRun ?? null, excludeRun ?? null) as Array<{
       rule_id: string;
       accepted: number | null;
       dismissed: number | null;
@@ -1527,9 +1531,10 @@ export class PrismDatabase {
       const dismissed = Number(row.dismissed ?? 0);
       const falsePositives = Number(row.false_positives ?? 0);
       const total = accepted + dismissed + falsePositives;
-      const precision = total > 0 ? accepted / total : null;
-      const noisy = total >= 5 && precision !== null && precision < 0.6;
-      const suggestDisable = total >= 10 && precision !== null && precision < 0.35;
+      const labelled = accepted + falsePositives;
+      const precision = labelled > 0 ? accepted / labelled : null;
+      const noisy = labelled >= 5 && precision !== null && precision < 0.6;
+      const suggestDisable = labelled >= 10 && precision !== null && precision < 0.35;
 
       stats[row.rule_id] = {
         ruleId: row.rule_id,

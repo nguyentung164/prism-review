@@ -7,6 +7,7 @@ export {
   getWorkingTreeStatus,
   fetchPrDiff,
   fetchWorkingTreeDiff,
+  getChangeDescription,
   getHeadCommitSha,
   getChangedFilesBetween,
   fetchGitHubPrComments,

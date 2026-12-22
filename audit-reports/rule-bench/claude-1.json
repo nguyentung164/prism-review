@@ -1,0 +1,96 @@
+{
+  "provider": "claude-cli",
+  "usage": {
+    "inputTokens": 4,
+    "outputTokens": 4694,
+    "cacheReadTokens": 3136,
+    "cacheWriteTokens": 4328,
+    "costUsd": 0.0648914,
+    "model": "claude-haiku-5-5",
+    "estimatedOnly": false
+  },
+  "elapsedMs": 25003,
+  "details": [
+    {
+      "index": 0,
+      "engine": "ast-grep",
+      "pattern": "localStorage.setItem($$$ARGS)",
+      "errors": []
+    },
+    {
+      "index": 1,
+      "engine": "ast-grep",
+      "pattern": "console.log($$$ARGS)",
+      "errors": []
+    },
+    {
+      "index": 2,
+      "engine": "ast-grep",
+      "pattern": "setInterval($$$ARGS)",
+      "errors": []
+    },
+    {
+      "index": 3,
+      "engine": "ast-grep",
+      "pattern": "effect(() => { $$$BEFORE $SIG.set($$$VAL) $$$AFTER })",
+      "errors": []
+    },
+    {
+      "index": 4,
+      "engine": "ast-grep",
+      "pattern": "sessionStorage.removeItem($$$ARGS)",
+      "errors": []
+    },
+    {
+      "index": 5,
+      "engine": "ast-grep",
+      "pattern": "setTimeout($$$ARGS)",
+      "errors": []
+    },
+    {
+      "index": 6,
+      "engine": "ast-grep",
+      "pattern": "console.warn($$$ARGS)",
+      "errors": []
+    },
+    {
+      "index": 7,
+      "engine": "ast-grep",
+      "pattern": "eval($$$ARGS)",
+      "errors": []
+    },
+    {
+      "index": 8,
+      "engine": "ast-grep",
+      "pattern": "new Date()",
+      "errors": []
+    },
+    {
+      "index": 9,
+      "engine": "ast-grep",
+      "pattern": "Math.random()",
+      "errors": []
+    },
+    {
+      "index": 10,
+      "engine": "ast-grep",
+      "pattern": "document.write($$$ARGS)",
+      "errors": []
+    },
+    {
+      "index": 11,
+      "engine": "ast-grep",
+      "pattern": "JSON.parse($$$ARGS)",
+      "errors": []
+    }
+  ],
+  "totalCases": 84,
+  "rules": 12,
+  "skipped": 0,
+  "tp": 36,
+  "fp": 0,
+  "fn": 0,
+  "tn": 48,
+  "precision": 1,
+  "recall": 1
+}

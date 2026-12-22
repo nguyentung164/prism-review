@@ -262,6 +262,13 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
     });
   }
 
+  if (run.astWarnings?.length) {
+    checks.push({
+      id: 'ast-incomplete', label: 'Phân tích tĩnh chưa đầy đủ', passed: false, blocking: false,
+      count: run.astWarnings.length, detail: run.astWarnings[0], status: 'warn'
+    });
+  }
+
   const blockingFailed = checks.filter((c) => c.blocking && !c.passed).length;
   const warningCount = checks.filter((c) => c.status === 'warn').length;
   const recommendation: 'ready' | 'review-carefully' | 'block' =

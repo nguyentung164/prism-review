@@ -1,3 +1,5 @@
+import { checkRegexSafety } from '../rules/regex-safety.js';
+import { createRepoReader, type RepoReader } from '../git/repo-reader.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -228,177 +230,6 @@ export function stripTsCommentsAndStrings(content: string): string {
   return chars.join('');
 }
 
-const CUSTOM_REGEX_OVERLY_BROAD = new Set([
-  '.*',
-  '.+',
-  '^.*$',
-  '^.+$',
-  '^.$',
-  '.',
-  '\\w+',
-  '\\w*',
-  '^\\w+$',
-  '\\S+',
-  '\\s*',
-  '[\\s\\S]+',
-  '[\\s\\S]*',
-]);
-
-function isCustomRegexSafe(pattern: string): boolean {
-  const trimmed = (pattern ?? '').trim();
-  if (!trimmed || CUSTOM_REGEX_OVERLY_BROAD.has(trimmed)) return false;
-  let compiled: RegExp;
-  try {
-    compiled = new RegExp(trimmed);
-  } catch {
-    return false;
-  }
-  if (compiled.test('')) return false;
-
-  // Reject quantified backreferences (e.g. `(\w+)\1+`) and adjacent unbounded wildcards
-  if (/\\[1-9][+*]/.test(trimmed)) return false;
-  if (/(?:\.\*|\.\+|\\w\+|\\S\+)\s*(?:\.\*|\.\+|\\w\+|\\S\+)/.test(trimmed)) return false;
-
-  // Detect nested quantifiers and overlapping alternations in repeated groups (incl. named groups)
-  interface Frame {
-    hasQuantifier: boolean;
-    hasAlternation: boolean;
-    branches: string[];
-    currentBranch: string;
-  }
-  const stack: Frame[] = [{ hasQuantifier: false, hasAlternation: false, branches: [], currentBranch: '' }];
-  let inCharClass = false;
-  let escaped = false;
-  let justClosed: Frame | null = null;
-
-  for (let i = 0; i < trimmed.length; ) {
-    const ch = trimmed[i];
-    if (escaped) {
-      stack[stack.length - 1].currentBranch += `\\${ch}`;
-      escaped = false;
-      justClosed = null;
-      i++;
-      continue;
-    }
-    if (ch === '\\') {
-      escaped = true;
-      i++;
-      continue;
-    }
-    if (inCharClass) {
-      if (ch === ']') inCharClass = false;
-      stack[stack.length - 1].currentBranch += ch;
-      justClosed = null;
-      i++;
-      continue;
-    }
-    if (ch === '[') {
-      inCharClass = true;
-      stack[stack.length - 1].currentBranch += ch;
-      justClosed = null;
-      i++;
-      continue;
-    }
-    if (ch === '(') {
-      stack.push({ hasQuantifier: false, hasAlternation: false, branches: [], currentBranch: '' });
-      justClosed = null;
-      if (trimmed[i + 1] === '?') {
-        if (trimmed.slice(i + 2, i + 4) === '<=' || trimmed.slice(i + 2, i + 4) === '<!') {
-          i += 4;
-          continue;
-        }
-        if (trimmed[i + 2] === '<') {
-          const closeAngle = trimmed.indexOf('>', i + 3);
-          if (closeAngle > i + 3) {
-            i = closeAngle + 1;
-            continue;
-          }
-        }
-        if (trimmed[i + 2] === ':' || trimmed[i + 2] === '=' || trimmed[i + 2] === '!') {
-          i += 3;
-          continue;
-        }
-      }
-      i++;
-      continue;
-    }
-    if (ch === '|') {
-      const top = stack[stack.length - 1];
-      top.hasAlternation = true;
-      top.branches.push(top.currentBranch);
-      top.currentBranch = '';
-      justClosed = null;
-      i++;
-      continue;
-    }
-    if (ch === ')') {
-      if (stack.length > 1) {
-        const closed = stack.pop()!;
-        closed.branches.push(closed.currentBranch);
-        if (closed.hasQuantifier) {
-          stack[stack.length - 1].hasQuantifier = true;
-        }
-        justClosed = closed;
-      } else {
-        justClosed = null;
-      }
-      i++;
-      continue;
-    }
-
-    let isRepeating = false;
-    let nextIdx = -1;
-    if (ch === '*' || ch === '+') {
-      isRepeating = true;
-      nextIdx = i + 1 + (trimmed[i + 1] === '?' ? 1 : 0);
-    } else if (ch === '?') {
-      nextIdx = i + 1 + (trimmed[i + 1] === '?' ? 1 : 0);
-    } else if (ch === '{') {
-      const m = trimmed.slice(i).match(/^\{(\d+)(?:,(\d*))?\}(\??)/);
-      if (m) {
-        const min = Number(m[1]);
-        const maxStr = m[2];
-        isRepeating = maxStr === '' || (maxStr !== undefined ? Number(maxStr) > 1 : min > 1);
-        nextIdx = i + m[0].length;
-      }
-    }
-
-    if (nextIdx !== -1) {
-      if (isRepeating) {
-        if (justClosed) {
-          if (justClosed.hasQuantifier) return false;
-          if (justClosed.hasAlternation) {
-            const branches = justClosed.branches.map((b) => b.trim()).filter(Boolean);
-            for (let a = 0; a < branches.length; a++) {
-              for (let b = a + 1; b < branches.length; b++) {
-                if (
-                  branches[a] === branches[b] ||
-                  branches[a].startsWith(branches[b]) ||
-                  branches[b].startsWith(branches[a]) ||
-                  branches[a] === '.' ||
-                  branches[b] === '.'
-                ) {
-                  return false;
-                }
-              }
-            }
-          }
-        }
-        stack[stack.length - 1].hasQuantifier = true;
-      }
-      justClosed = null;
-      i = nextIdx;
-      continue;
-    }
-
-    stack[stack.length - 1].currentBranch += ch;
-    justClosed = null;
-    i++;
-  }
-
-  return true;
-}
-
 function stripScssCommentsPreservingStringsAndUrls(content: string): string {
   const chars = content.split('');
   const len = chars.length;
@@ -494,7 +325,8 @@ function stripScssCommentsPreservingStringsAndUrls(content: string): string {
   return chars.join('');
 }
 
-function stripNonTsComments(filePath: string, content: string): string {
+export function stripRuleContent(filePath: string, content: string): string {
+  if (/\.[cm]?[jt]sx?$/i.test(filePath)) return stripTsCommentsAndStrings(content);
   const lower = filePath.toLowerCase();
   if (lower.endsWith('.html')) {
     return content.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
@@ -576,7 +408,10 @@ const SAFE_UNSUBSCRIBE_PIPE_OPERATORS = new Set([
   'untilDestroyed',
 ]);
 
+const COMBINATORS = new Set(['forkJoin', 'combineLatest', 'concat', 'merge', 'zip', 'race']);
 const HIGHER_ORDER_OR_REPEATING_OPERATORS = new Set([
+  'flatMap', 'switchMapTo', 'mergeMapTo', 'concatMapTo', 'mergeScan', 'switchScan',
+  'mergeAll', 'switchAll', 'concatAll', 'exhaustAll', 'mergeWith', 'concatWith', 'combineLatestWith',
   'switchMap',
   'mergeMap',
   'concatMap',
@@ -1167,29 +1002,20 @@ function hasSafeUnsubscribePipeForExpr(
   return false;
 }
 
-function hasUnsafeTrailingOpAfterSafePipe(
+/** Operators that open a new inner stream after the one that ends the subscription. */
+function trailingOpsAfterSafePipe(
   subscribeCall: ts.CallExpression,
   enclosingCls: ts.ClassDeclaration | undefined,
-): boolean {
-  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return false;
-  const receiver = subscribeCall.expression.expression;
-  const scopeNode = findEnclosingFunctionLike(subscribeCall);
-  const orderedOps = collectOrderedPipeOperators(receiver, scopeNode, enclosingCls);
-  for (let i = 0; i < orderedOps.length; i++) {
-    const opName = getDirectCalleeName(orderedOps[i].expression);
-    if (
-      opName &&
-      (SAFE_UNSUBSCRIBE_PIPE_OPERATORS.has(opName) || opName === 'take')
-    ) {
-      for (let j = i + 1; j < orderedOps.length; j++) {
-        const laterName = getDirectCalleeName(orderedOps[j].expression);
-        if (laterName && HIGHER_ORDER_OR_REPEATING_OPERATORS.has(laterName)) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+): ts.CallExpression[] {
+  if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return [];
+  const orderedOps = collectOrderedPipeOperators(
+    subscribeCall.expression.expression, findEnclosingFunctionLike(subscribeCall), enclosingCls);
+  const safeAt = orderedOps.findIndex((op) => {
+    const name = getDirectCalleeName(op.expression);
+    return Boolean(name && (SAFE_UNSUBSCRIBE_PIPE_OPERATORS.has(name) || name === 'take'));
+  });
+  if (safeAt < 0) return [];
+  return orderedOps.slice(safeAt + 1).filter((op) => HIGHER_ORDER_OR_REPEATING_OPERATORS.has(getDirectCalleeName(op.expression) ?? ''));
 }
 
 function hasSafeUnsubscribePipe(
@@ -1379,6 +1205,35 @@ function isKnownFiniteObservableExpr(
     return false;
   }
 
+  // A combined stream completes when every input completes.
+  if (
+    ts.isCallExpression(cur) &&
+    ts.isIdentifier(cur.expression) &&
+    COMBINATORS.has(cur.expression.text)
+  ) {
+    const inputs: ts.Expression[] = [];
+    for (const [i, raw] of cur.arguments.entries()) {
+      const arg = unwrapTsExpression(raw);
+      if (ts.isArrayLiteralExpression(arg)) inputs.push(...arg.elements);
+      else if (ts.isObjectLiteralExpression(arg)) {
+        for (const prop of arg.properties) {
+          if (!ts.isPropertyAssignment(prop)) return false;
+          inputs.push(prop.initializer);
+        }
+      } else if (
+        i > 0 &&
+        i === cur.arguments.length - 1 &&
+        (ts.isNumericLiteral(arg) || ts.isArrowFunction(arg))
+      ) {
+        continue; // merge concurrency or legacy result selector
+      } else inputs.push(arg);
+    }
+    return (
+      inputs.length > 0 &&
+      inputs.every((input) => isKnownFiniteObservableExpr(input, sf, scopeNode, enclosingCls, depth))
+    );
+  }
+
   // Single-emission timer(delay) (exclude periodic timer(delay, interval))
   if (
     ts.isCallExpression(cur) &&
@@ -1405,7 +1260,132 @@ function isKnownFiniteObservable(
   );
 }
 
-type ObservableStreamKind = 'infinite' | 'likely-oneshot' | 'unknown';
+type ObservableStreamKind = 'infinite' | 'likely-oneshot' | 'component-owned' | 'route' | 'unknown';
+
+const ROUTE_STREAM_RE = /^(?:params|queryParams|paramMap|queryParamMap|data|fragment|url|title)$/;
+const OWNED_FORM_CREATOR_RE =
+  /^(?:new\s+(?:Untyped)?Form(?:Group|Control|Array|Record)\b|(?:this\.)?\w*(?:fb|formBuilder|formConfig)\w*\s*\.\s*\w+\s*(?:<[\s\S]*?>)?\()/i;
+
+function memberTypeName(cls: ts.ClassDeclaration, name: string): string | undefined {
+  for (const member of cls.members) {
+    if (ts.isPropertyDeclaration(member) && member.name.getText() === name) {
+      const init = member.initializer && unwrapTsExpression(member.initializer);
+      return (
+        member.type?.getText() ??
+        (init && ts.isCallExpression(init) && getDirectCalleeName(init.expression) === 'inject'
+          ? init.arguments[0]?.getText()
+          : undefined)
+      );
+    }
+    if (ts.isConstructorDeclaration(member)) {
+      const param = member.parameters.find((p) => p.name.getText() === name);
+      if (param) return param.type?.getText();
+    }
+  }
+  return undefined;
+}
+
+/** A form built by this component is collected together with it, like a Subject it owns. */
+function isComponentOwnedForm(name: string, cls: ts.ClassDeclaration): boolean {
+  let created = false;
+  let foreign = false;
+  const visit = (node: ts.Node): void => {
+    let value: ts.Expression | undefined;
+    if (ts.isPropertyDeclaration(node) && node.name.getText() === name) {
+      if (node.modifiers?.some((m) => ts.isDecorator(m))) foreign = true;
+      value = node.initializer;
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      node.left.getText() === `this.${name}`
+    ) {
+      value = node.right;
+    }
+    if (value) {
+      if (OWNED_FORM_CREATOR_RE.test(unwrapTsExpression(value).getText())) created = true;
+      else foreign = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(cls);
+  return created && !foreign;
+}
+
+const OWNED_SUBJECT_MEMBERS = new Set([
+  'next', 'error', 'complete', 'value', 'getValue', 'subscribe', 'pipe', 'asObservable', 'closed', 'observed', 'unsubscribe',
+]);
+const LOCAL_ONLY_OPERATORS = new Set([
+  'map', 'filter', 'tap', 'distinctUntilChanged', 'startWith', 'skip', 'scan', 'pairwise', 'debounceTime', 'auditTime', 'throttleTime',
+]);
+
+/**
+ * A Subject created by the component and never handed to anyone else is collected together with it.
+ * Its subscription is not a leak, although callbacks can still run after destroy.
+ */
+function isComponentOwnedSubject(expr: ts.Expression, cls: ts.ClassDeclaration | undefined): boolean {
+  let cur = unwrapTsExpression(expr);
+  while (
+    ts.isCallExpression(cur) &&
+    ts.isPropertyAccessExpression(cur.expression) &&
+    cur.expression.name.text === 'pipe'
+  ) {
+    for (const arg of cur.arguments) {
+      const op = unwrapTsExpression(arg);
+      if (!ts.isCallExpression(op) || !LOCAL_ONLY_OPERATORS.has(getDirectCalleeName(op.expression) ?? '')) return false;
+    }
+    cur = unwrapTsExpression(cur.expression.expression);
+  }
+  if (!cls || !ts.isPropertyAccessExpression(cur) || cur.expression.kind !== ts.SyntaxKind.ThisKeyword) return false;
+  const name = cur.name.text;
+  const member = cls.members.find(
+    (m): m is ts.PropertyDeclaration =>
+      ts.isPropertyDeclaration(m) &&
+      (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name)) &&
+      m.name.text === name,
+  );
+  const init = member?.initializer && unwrapTsExpression(member.initializer);
+  if (
+    !init ||
+    !ts.isNewExpression(init) ||
+    !/^(?:Subject|BehaviorSubject|ReplaySubject)$/.test(getDirectCalleeName(init.expression) ?? '')
+  ) {
+    return false;
+  }
+  let owned = true;
+  const visit = (node: ts.Node): void => {
+    if (!owned) return;
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ThisKeyword &&
+      node.name.text === name
+    ) {
+      const use = node.parent;
+      // Combining it with other streams subscribes to it; the combined stream is judged on its own.
+      if (
+        ts.isCallExpression(use) &&
+        ts.isIdentifier(use.expression) &&
+        COMBINATORS.has(use.expression.text)
+      ) {
+        return;
+      }
+      if (!ts.isPropertyAccessExpression(use) || use.expression !== node || !OWNED_SUBJECT_MEMBERS.has(use.name.text)) {
+        owned = false;
+      }
+      return;
+    }
+    // `{ records$ } = this`, `this['records$']` and passing `this` along can all expose the Subject.
+    if (
+      node.kind === ts.SyntaxKind.ThisKeyword &&
+      !(ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node)
+    ) {
+      owned = false;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(cls);
+  return owned;
+}
 
 const INFINITE_CREATOR_RE = /^(?:interval|fromEvent|fromEventPattern|webSocket)\s*(?:<[\s\S]*?>)?\s*\(/;
 const INFINITE_PROP_RE =
@@ -1417,6 +1397,79 @@ const SERVICE_RECEIVER_RE =
 const ONESHOT_METHOD_RE =
   /^(?:get|post|put|patch|delete|remove|fetch|load|find|search|list|query|read|show|create|add|insert|save|store|update|edit|upsert|submit|send|apply|approve|reject|cancel|close|start|stop|advance|execute|run|trigger|refresh|reload|sync|export|import|upload|download|print|issue|scan|resolve|check|verify|validate|invalidate|calculate|compute|preview|open|confirm)/i;
 
+/** A source that keeps emitting until someone unsubscribes. */
+function isEndlessSource(cur: ts.Expression, sf: ts.SourceFile): boolean {
+  const exprText = cur.getText(sf).trim();
+
+  // Proven infinite creators & streams
+  if (
+    exprText === 'NEVER' ||
+    INFINITE_CREATOR_RE.test(exprText) ||
+    INFINITE_PROP_RE.test(exprText)
+  ) {
+    return true;
+  }
+
+  // Periodic timer(delay, period)
+  if (
+    ts.isCallExpression(cur) &&
+    getDirectCalleeName(cur.expression) === 'timer' &&
+    cur.arguments.length >= 2
+  ) {
+    return true;
+  }
+
+  // Constructed Subject/BehaviorSubject/ReplaySubject or `$`-suffixed stream property/identifier
+  if (
+    ts.isNewExpression(cur) &&
+    /^(?:Subject|BehaviorSubject|ReplaySubject)$/.test(getDirectCalleeName(cur.expression) ?? '')
+  ) {
+    return true;
+  }
+  if (
+    (ts.isIdentifier(cur) && cur.text.endsWith('$')) ||
+    (ts.isPropertyAccessExpression(cur) && cur.name.text.endsWith('$'))
+  ) {
+    return true;
+  }
+
+  if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+    const methodName = cur.expression.name.text;
+    // `store.select(...)` is a live query; `itemService.selectPrice(...)` is a repository-style read.
+    const isRepositorySelect =
+      /^select[A-Z]/.test(methodName) && !/(?:store|facade|query|state)$/i.test(cur.expression.expression.getText(sf).trim());
+    return !isRepositorySelect && (INFINITE_METHOD_RE.test(methodName) || methodName.endsWith('$'));
+  }
+  return false;
+}
+
+/** Does the stream this operator switches to run forever, with nothing inside the callback to end it? */
+function opensEndlessStream(op: ts.CallExpression, sf: ts.SourceFile): boolean {
+  if (/^(?:repeat|repeatWhen|expand)$/.test(getDirectCalleeName(op.expression) ?? '')) return true;
+  const results: ts.Expression[] = [];
+  const callback = op.arguments[0];
+  if (callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) {
+    if (!ts.isBlock(callback.body)) results.push(callback.body);
+    else {
+      const visit = (node: ts.Node): void => {
+        if (ts.isReturnStatement(node) && node.expression) results.push(node.expression);
+        else if (!ts.isFunctionLike(node)) ts.forEachChild(node, visit);
+      };
+      visit(callback.body);
+    }
+  }
+  return results.some(function isEndless(result): boolean {
+    let cur = unwrapTsExpression(result);
+    if (ts.isConditionalExpression(cur)) return isEndless(cur.whenTrue) || isEndless(cur.whenFalse);
+    while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression) && cur.expression.name.text === 'pipe') {
+      const names = cur.arguments.map((arg) => (ts.isCallExpression(arg) ? getDirectCalleeName(arg.expression) : undefined));
+      if (names.some((n) => n && (SAFE_UNSUBSCRIBE_PIPE_OPERATORS.has(n) || n === 'take'))) return false;
+      cur = unwrapTsExpression(cur.expression.expression);
+    }
+    return isEndlessSource(cur, sf);
+  });
+}
+
 function classifyObservableStream(
   subscribeCall: ts.CallExpression,
   sf: ts.SourceFile,
@@ -1425,10 +1478,12 @@ function classifyObservableStream(
 ): ObservableStreamKind {
   if (!ts.isPropertyAccessExpression(subscribeCall.expression)) return 'unknown';
 
-  // Misordered safe pipe (e.g. `takeUntilDestroyed` BEFORE `switchMap`) is always high-risk leak
-  if (hasUnsafeTrailingOpAfterSafePipe(subscribeCall, enclosingCls)) {
-    return 'infinite';
+  // `takeUntilDestroyed` BEFORE `switchMap` ends the source but not the inner stream, which only leaks if it never ends.
+  const trailing = trailingOpsAfterSafePipe(subscribeCall, enclosingCls);
+  if (trailing.length > 0) {
+    return trailing.some((op) => opensEndlessStream(op, sf)) ? 'infinite' : 'unknown';
   }
+  if (isComponentOwnedSubject(subscribeCall.expression.expression, enclosingCls)) return 'component-owned';
 
   const scopeNode = findEnclosingFunctionLike(subscribeCall);
   let cur: ts.Expression = unwrapTsExpression(subscribeCall.expression.expression);
@@ -1467,45 +1522,35 @@ function classifyObservableStream(
 
   const exprText = cur.getText(sf).trim();
 
-  // Proven infinite creators & streams
-  if (
-    exprText === 'NEVER' ||
-    INFINITE_CREATOR_RE.test(exprText) ||
-    INFINITE_PROP_RE.test(exprText)
-  ) {
-    return 'infinite';
+  if (enclosingCls && ts.isPropertyAccessExpression(cur)) {
+    const owner = /^this\.(\w+)/.exec(cur.expression.getText(sf))?.[1];
+    // Angular ends a routed component together with its ActivatedRoute.
+    if (
+      owner &&
+      ROUTE_STREAM_RE.test(cur.name.text) &&
+      cur.expression.getText(sf) === `this.${owner}` &&
+      memberTypeName(enclosingCls, owner) === 'ActivatedRoute'
+    ) {
+      return 'route';
+    }
+    if (
+      owner &&
+      /^(?:valueChanges|statusChanges)$/.test(cur.name.text) &&
+      isComponentOwnedForm(owner, enclosingCls)
+    ) {
+      return 'component-owned';
+    }
   }
 
-  // Periodic timer(delay, period)
-  if (
-    ts.isCallExpression(cur) &&
-    getDirectCalleeName(cur.expression) === 'timer' &&
-    cur.arguments.length >= 2
-  ) {
-    return 'infinite';
-  }
-
-  // Constructed Subject/BehaviorSubject/ReplaySubject or `$`-suffixed stream property/identifier
-  if (
-    ts.isNewExpression(cur) &&
-    /^(?:Subject|BehaviorSubject|ReplaySubject)$/.test(getDirectCalleeName(cur.expression) ?? '')
-  ) {
-    return 'infinite';
-  }
-  if (
-    (ts.isIdentifier(cur) && cur.text.endsWith('$')) ||
-    (ts.isPropertyAccessExpression(cur) && cur.name.text.endsWith('$'))
-  ) {
-    return 'infinite';
-  }
+  if (isEndlessSource(cur, sf)) return 'infinite';
 
   // Method call on receiver (`this.fooService.getItems()`, `api.get()`, etc.)
   if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
     const methodName = cur.expression.name.text;
     const recvText = cur.expression.expression.getText(sf).trim();
-    if (INFINITE_METHOD_RE.test(methodName) || methodName.endsWith('$')) {
-      return 'infinite';
-    }
+    // `store.select(...)` is a live query; `itemService.selectPrice(...)` is a repository-style read.
+    const isRepositorySelect =
+      /^select[A-Z]/.test(methodName) && !/(?:store|facade|query|state)$/i.test(recvText);
     const baseApi = dna?.goldenPatterns.baseApiServiceName;
     const matchesBaseApi = Boolean(
       baseApi && new RegExp(`(?:^|\\.)${escapeRegExp(baseApi)}$`, 'i').test(recvText),
@@ -1513,7 +1558,8 @@ function classifyObservableStream(
     if (
       matchesBaseApi ||
       SERVICE_RECEIVER_RE.test(recvText) ||
-      ONESHOT_METHOD_RE.test(methodName)
+      ONESHOT_METHOD_RE.test(methodName) ||
+      isRepositorySelect
     ) {
       return 'likely-oneshot';
     }
@@ -3111,6 +3157,9 @@ interface ComponentTsMeta {
   sanitizedMemberNames: Set<string>;
   primitiveArrayNames: Set<string>;
   staticArrayNames: Set<string>;
+  /** Members proven to do constant-time work, and every member whose body was found. */
+  cheapMethodNames?: Set<string>;
+  resolvedMethodNames?: Set<string>;
   standaloneFlag?: 'standalone' | 'ngmodule';
 }
 
@@ -3145,7 +3194,8 @@ function isTsStaticLiteralValue(expr: ts.Expression, depth = 0): boolean {
   return false;
 }
 
-function isTsSmallStaticArrayExpr(expr: ts.Expression, hasReadonlyModifier: boolean): boolean {
+/** A readonly array literal keeps one reference for the component's lifetime, so its rows are never recreated. */
+function isTsConstantArrayExpr(expr: ts.Expression, hasReadonlyModifier: boolean): boolean {
   const isAsConst =
     ts.isAsExpression(expr) &&
     ts.isTypeReferenceNode(expr.type) &&
@@ -3153,10 +3203,56 @@ function isTsSmallStaticArrayExpr(expr: ts.Expression, hasReadonlyModifier: bool
     expr.type.typeName.text === 'const';
   if (!hasReadonlyModifier && !isAsConst) return false;
   const u = unwrapTsExpression(expr);
-  if (ts.isArrayLiteralExpression(u) && u.elements.length > 0 && u.elements.length <= 12) {
-    return u.elements.every((el) => !ts.isSpreadElement(el) && isTsStaticLiteralValue(el));
-  }
-  return false;
+  return ts.isArrayLiteralExpression(u) && u.elements.length > 0;
+}
+
+const CONSTANT_TIME_CALLS = new Set([
+  'get', 'has', 'hasError', 'getError', 'includes', 'startsWith', 'endsWith', 'trim', 'toString',
+  'toLowerCase', 'toUpperCase', 'charAt', 'hasOwnProperty', 'isArray', 'Boolean', 'Number', 'String', 'isNaN',
+]);
+
+/** True only when every statement is a constant-time read; anything unrecognised counts as real work. */
+function isConstantTimeMethod(
+  name: string,
+  methods: Map<string, ts.Block>,
+  signalNames: Set<string>,
+  visiting = new Set<string>(),
+): boolean {
+  const body = methods.get(name);
+  if (!body || visiting.has(name)) return false;
+  visiting.add(name);
+  const cheap = (node: ts.Node): boolean => {
+    if (
+      ts.isIterationStatement(node, false) ||
+      ts.isNewExpression(node) ||
+      ts.isFunctionLike(node) ||
+      ts.isSpreadElement(node) ||
+      ts.isAwaitExpression(node) ||
+      ts.isRegularExpressionLiteral(node)
+    ) {
+      return false;
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapTsExpression(node.expression);
+      const calleeName = getDirectCalleeName(node.expression);
+      if (!calleeName) return false;
+      const onThis =
+        ts.isPropertyAccessExpression(callee) && callee.expression.kind === ts.SyntaxKind.ThisKeyword;
+      // `control.getRawValue()` on one control looked up by key is a plain read; on a whole form it is not.
+      const readsOneControl =
+        calleeName === 'getRawValue' &&
+        ts.isPropertyAccessExpression(callee) &&
+        /\.get\([^()]*\)[!?]?$/.test(callee.expression.getText());
+      const allowed = onThis
+        ? signalNames.has(calleeName) || isConstantTimeMethod(calleeName, methods, signalNames, visiting)
+        : CONSTANT_TIME_CALLS.has(calleeName) || readsOneControl;
+      if (!allowed) return false;
+    }
+    return ts.forEachChild(node, (child) => (cheap(child) ? undefined : true)) !== true;
+  };
+  const result = cheap(body);
+  visiting.delete(name);
+  return result;
 }
 
 function isTsPrimitiveArrayExpr(expr: ts.Expression, sf: ts.SourceFile): boolean {
@@ -3238,6 +3334,7 @@ function collectComponentTsMeta(
   const SAFE_HTML_TYPE_RE = /\b(SafeHtml|SafeUrl|SafeResourceUrl|SafeStyle|SafeValue)\b/;
 
   const visitedFiles = new Set<string>();
+  const methodBodies = new Map<string, ts.Block>();
 
   const collectFromFile = (
     filePath: string,
@@ -3410,7 +3507,7 @@ function collectComponentTsMeta(
             }
             if (isTsPrimitiveArrayExpr(init, sf)) {
               primitiveArrayNames.add(propName);
-            } else if (isTsSmallStaticArrayExpr(node.initializer, hasReadonlyMod)) {
+            } else if (isTsConstantArrayExpr(node.initializer, hasReadonlyMod)) {
               staticArrayNames.add(propName);
             }
             if (!hasInputDec && isSanitizedTsValue(init, node, sf, 0, 'html', ownerCls)) {
@@ -3519,6 +3616,9 @@ function collectComponentTsMeta(
           }
         } else if ((ts.isMethodDeclaration(node) || ts.isSetAccessorDeclaration(node)) && node.body) {
           const ownerCls = ts.isClassDeclaration(node.parent) ? node.parent : targetCls;
+          // Subclasses are read first, so an override wins over the inherited body.
+          const memberName = node.name.getText(sf);
+          if (ts.isMethodDeclaration(node) && !methodBodies.has(memberName)) methodBodies.set(memberName, node.body);
           scanMutationsInNode(node.body, node, ownerCls);
         }
         ts.forEachChild(node, visit);
@@ -3625,7 +3725,14 @@ function collectComponentTsMeta(
     }
   }
   collectFromFile(tsInfo.path, sf, undefined, 0);
-  return { signalNames, sanitizedMemberNames, primitiveArrayNames, staticArrayNames, standaloneFlag };
+  const resolvedMethodNames = new Set(methodBodies.keys());
+  const cheapMethodNames = new Set(
+    [...resolvedMethodNames].filter((name) => isConstantTimeMethod(name, methodBodies, signalNames)),
+  );
+  return {
+    signalNames, sanitizedMemberNames, primitiveArrayNames, staticArrayNames,
+    cheapMethodNames, resolvedMethodNames, standaloneFlag,
+  };
 }
 
 function buildLineStarts(text: string): number[] {
@@ -3693,7 +3800,13 @@ function getTemplateReceiverRootName(ast: AST): string | null {
 }
 
 class TemplateCallFinder extends RecursiveAstVisitor {
-  calls: Array<{ name: string; isZeroArg: boolean; exprText: string; absStart: number }> = [];
+  calls: Array<{
+    name: string;
+    isZeroArg: boolean;
+    exprText: string;
+    absStart: number;
+    onComponent?: boolean;
+  }> = [];
 
   override visitCall(ast: Call, context: unknown): void {
     this.recordCall(ast);
@@ -3717,6 +3830,7 @@ class TemplateCallFinder extends RecursiveAstVisitor {
           isZeroArg: ast.args.length === 0,
           exprText: `${rec.name}(${ast.args.length > 0 ? '...' : ''})`,
           absStart,
+          onComponent: true,
         });
       } else {
         // Exempt standard Angular Reactive Forms & O(1) Set/Map lookups:
@@ -3828,6 +3942,17 @@ function isStaticPrimitiveExpression(ast: AST): boolean {
     return isStaticPrimitiveExpression(inner.left) && isStaticPrimitiveExpression(inner.right);
   }
   return false;
+}
+
+/** `'I0045' | translate` renders a text shipped with the app and Angular still sanitizes it. */
+function isTranslatedConstantKey(ast: AST): boolean {
+  const inner = unwrapAst(ast);
+  return (
+    inner instanceof BindingPipe &&
+    /^(?:translate|transloco|i18n)$/i.test(inner.name) &&
+    inner.args.length === 0 &&
+    isStaticPrimitiveExpression(inner.exp)
+  );
 }
 
 function isSingleElementRemountArray(ast: AST): boolean {
@@ -4296,8 +4421,11 @@ export function runAngularAstRules(
   unitByFile: Map<string, string>,
   sourceFileCache?: Map<string, ts.SourceFile>,
   repoPath?: string,
+  warn: (message: string) => void = console.warn,
+  reader?: RepoReader,
 ): Finding[] {
   const effectiveRepoPath = repoPath ?? dna.repoPath;
+  const snapshot = reader ?? (effectiveRepoPath ? createRepoReader(effectiveRepoPath) : undefined);
   const enabledRules = new Map<string, ReviewRule>();
   const customRegexRules: Array<{ rule: ReviewRule; regex: RegExp }> = [];
   const customStructureRules: Array<{ rule: ReviewRule; regex?: RegExp }> = [];
@@ -4306,8 +4434,12 @@ export function runAngularAstRules(
   for (const r of rules) {
     if (!r.enabled) continue;
     enabledRules.set(r.id, r);
-    if (r.engine === 'ast-regex' && r.pattern) {
-      if (!isCustomRegexSafe(r.pattern)) continue;
+    if (r.engine === 'ast-regex') {
+      const safety = checkRegexSafety(r.pattern ?? '');
+      if (!r.pattern || !safety.safe) {
+        warn(r.id + ': ' + safety.warning);
+        continue;
+      }
       try {
         customRegexRules.push({ rule: r, regex: new RegExp(r.pattern) });
       } catch {
@@ -4321,7 +4453,11 @@ export function runAngularAstRules(
     ) {
       let compiledPattern: RegExp | undefined;
       if (r.pattern) {
-        if (!isCustomRegexSafe(r.pattern)) continue;
+        const safety = checkRegexSafety(r.pattern ?? '');
+        if (!r.pattern || !safety.safe) {
+          warn(r.id + ': ' + safety.warning);
+          continue;
+        }
         try {
           compiledPattern = new RegExp(r.pattern);
         } catch {
@@ -4461,18 +4597,9 @@ export function runAngularAstRules(
         const hit = tryFindClassInContent(cand, fromPr.newContent);
         if (hit) return hit;
       }
-      if (effectiveRepoPath) {
-        const abs = path.join(effectiveRepoPath, cand);
-        try {
-          if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-            const diskContent = fs.readFileSync(abs, 'utf8');
-            const hit = tryFindClassInContent(cand, diskContent);
-            if (hit) return hit;
-          }
-        } catch {
-          // ignore unreadable base file
-        }
-      }
+      const content = snapshot?.read(cand);
+      const hit = content !== undefined ? tryFindClassInContent(cand, content) : null;
+      if (hit) return hit;
     }
 
     // 3. Fallback: check other PR `.ts` files declaring `class <baseName>`
@@ -4485,6 +4612,22 @@ export function runAngularAstRules(
     }
 
     return null;
+  };
+
+  const listNeighbours = (dirRel: string): string[] => {
+    const tracked = snapshot?.files() ?? [];
+    const inDir = (file: string) =>
+      path.posix.dirname(file) === dirRel && file.endsWith('.ts') && !/\.(spec|test)\.ts$/i.test(file);
+    if (tracked.length > 0) return tracked.filter(inDir);
+    // Not a git repository: list the folder itself.
+    try {
+      return fs
+        .readdirSync(path.join(effectiveRepoPath, dirRel))
+        .map((name) => (dirRel === '.' ? name : `${dirRel}/${name}`))
+        .filter(inDir);
+    } catch {
+      return [];
+    }
   };
 
   // Precompute concrete subclasses by base class name across PR `.ts` files
@@ -4550,6 +4693,8 @@ export function runAngularAstRules(
     sanitizedMemberNames?: Set<string>;
     primitiveArrayNames?: Set<string>;
     staticArrayNames?: Set<string>;
+    cheapMethodNames?: Set<string>;
+    resolvedMethodNames?: Set<string>;
     standaloneFlag?: 'standalone' | 'ngmodule';
     tplMethodRule?: ReviewRule;
     forTrackRule?: ReviewRule;
@@ -4566,6 +4711,8 @@ export function runAngularAstRules(
       sanitizedMemberNames,
       primitiveArrayNames,
       staticArrayNames,
+      cheapMethodNames,
+      resolvedMethodNames,
       standaloneFlag,
       tplMethodRule,
       forTrackRule,
@@ -4650,6 +4797,13 @@ export function runAngularAstRules(
             if (call.name === '$any') continue;
             // Exclude declared Angular Signals (e.g. `items()`, `totalPrice()`, and `@let sig = count`)
             if (call.isZeroArg && effectiveSignalNames.has(call.name)) continue;
+            // Re-running a few property reads costs nothing measurable.
+            if (call.onComponent && cheapMethodNames?.has(call.name)) continue;
+            // `list.includes(x)` or `text.startsWith(y)` reads a value; caching it gains nothing.
+            if (!call.onComponent && CONSTANT_TIME_CALLS.has(call.name)) continue;
+            const costKnown = call.onComponent
+              ? Boolean(resolvedMethodNames?.has(call.name))
+              : EXPENSIVE_RECEIVER_METHODS.has(call.name);
 
             // Compute EXACT line from AST absolute sourceSpan offset (fixes S2-C4-NEW-02!)
             const exactLine =
@@ -4667,12 +4821,17 @@ export function runAngularAstRules(
                 line: exactLine,
                 side: 'RIGHT',
                 category: tplMethodRule.category,
-                severity: tplMethodRule.severity,
+                severity:
+                  !costKnown && ['critical', 'high', 'medium'].includes(tplMethodRule.severity)
+                    ? 'low'
+                    : tplMethodRule.severity,
                 source: 'ast-100',
                 ruleId: tplMethodRule.id,
                 ruleName: tplMethodRule.name,
                 title: `Gọi method \`${call.exprText}\` trực tiếp trong template HTML`,
-                message: `Biểu thức gọi hàm \`${call.exprText}\` trong template sẽ bị thực thi lại ở mọi chu kỳ Change Detection, gây suy giảm hiệu năng.`,
+                message: costKnown
+                  ? `\`${call.exprText}\` chạy lại ở mỗi chu kỳ Change Detection và ${call.onComponent ? 'thân hàm không chỉ đọc giá trị có sẵn' : 'duyệt lại cả danh sách'}. Đáng tối ưu nếu nằm trong danh sách dài hoặc màn hình cập nhật liên tục.`
+                  : `\`${call.exprText}\` chạy lại ở mỗi chu kỳ Change Detection. Chưa xác định được chi phí vì không đọc được thân hàm ở đây.`,
                 suggestion:
                   'Thay bằng `computed()` Signal trong Component hoặc một Pure `@Pipe` để cache kết quả tính toán.',
                 codeSnippet: snippetAt(contentLines, exactLine),
@@ -4707,6 +4866,7 @@ export function runAngularAstRules(
 
               if (
                 !isStaticPrimitiveExpression(attribute.value) &&
+                !isTranslatedConstantKey(attribute.value) &&
                 !expressionHasSanitizerPipe(attribute.value) &&
                 !isSanitizedTsMember
               ) {
@@ -4740,6 +4900,7 @@ export function runAngularAstRules(
                     source: 'ast-100',
                     ruleId: xssRule.id,
                     ruleName: effectiveRuleName,
+                    ...(isPlainInnerHtml ? { advisory: true } : {}),
                     title: isPlainInnerHtml
                       ? `Kiểm tra nguồn dữ liệu cho binding \`[${attribute.name}]\``
                       : `Binding \`[${attribute.name}]\` có nguy cơ XSS`,
@@ -4945,7 +5106,7 @@ export function runAngularAstRules(
                           ruleId: forTrackRule.id,
                           ruleName: forTrackRule.name,
                           title: 'Directive `*ngFor` thiếu hàm `trackBy`',
-                          message: `Sử dụng \`*ngFor\` không có \`trackBy\` khiến Angular hủy và tạo lại DOM node mỗi khi mảng dữ liệu thay đổi tham chiếu.${baselineNote}`,
+                          message: `Sử dụng \`*ngFor\` không có \`trackBy\` nên Angular so sánh theo tham chiếu object: nếu dữ liệu được tải lại thành object mới, DOM của các dòng sẽ bị tạo lại.${baselineNote}`,
                           suggestion: ngForSuggestion,
                           codeSnippet: snippetAt(contentLines, touchedLine),
                           decision: 'pending',
@@ -5176,7 +5337,8 @@ export function runAngularAstRules(
             /(^|\/)(shared|core|common)\/constants?(\/|$)/i.test(dir) ||
             /(^|\/)constants?(\/|$)/i.test(dir) ||
             allowedConstDirs.some((d) => dir === d || dir.startsWith(`${d}/`)));
-        violated = !inSharedConst;
+        // Without such a folder in the repository there is no place it should have gone.
+        violated = !inSharedConst && allowedConstDirs.length > 0;
       }
 
       if (violated) {
@@ -5552,7 +5714,7 @@ export function runAngularAstRules(
                       ruleName: missingOnPushRule.name,
                       title: `Component \`${node.name?.text ?? ''}\` thiếu ChangeDetectionStrategy.OnPush`,
                       message:
-                        'Component không khai báo `changeDetection: ChangeDetectionStrategy.OnPush`, khiến Angular kiểm tra lại toàn bộ cây component ở mỗi sự kiện.',
+                        'Component không khai báo `changeDetection: ChangeDetectionStrategy.OnPush`, nên Angular kiểm tra template này ở mọi chu kỳ Change Detection.',
                       suggestion: needsImportNote
                         ? 'Import `ChangeDetectionStrategy` (không dùng `import type`) từ `@angular/core` và cấu hình `changeDetection: ChangeDetectionStrategy.OnPush` trong `@Component({ ... })`.'
                         : cdProp
@@ -5906,11 +6068,23 @@ export function runAngularAstRules(
               const outerSub = subscribeStack[subscribeStack.length - 1];
               const outerCls = findEnclosingClass(outerSub);
               const outerKind = classifyObservableStream(outerSub, sf, outerCls, dna);
+              const repeating =
+                outerKind === 'infinite' || outerKind === 'component-owned' || outerKind === 'route';
+              const nestedTarget = extractSubscriptionTarget(node);
+              const nestedIsManaged =
+                hasSafeUnsubscribePipe(node, sf, outerCls, normPath, resolveBaseClass, subclassesByBaseName) ||
+                (nestedTarget !== null &&
+                  outerCls !== undefined &&
+                  classHasUnsubscribeForTargetInNgOnDestroy(
+                    outerCls, nestedTarget, sf, normPath, resolveBaseClass, false, 0, subclassesByBaseName,
+                  ));
+              // An outer stream that answers once cannot race or pile up a cancelled inner stream.
+              const isHarmless = !repeating && nestedIsManaged;
               const nestedSeverity: Finding['severity'] =
-                outerKind === 'infinite' && nestedSubRule.severity === 'medium'
+                repeating && nestedSubRule.severity === 'medium'
                   ? 'high'
                   : nestedSubRule.severity;
-              pushFinding(
+              if (!isHarmless) pushFinding(
                 {
                   id: `ast-nested-sub-${runId}-${normPath}-${subLine}`,
                   runId,
@@ -5925,9 +6099,10 @@ export function runAngularAstRules(
                   ruleName: nestedSubRule.name,
                   title: 'Nested .subscribe() bên trong callback của .subscribe()',
                   message:
-                    outerKind === 'infinite'
+                    repeating
                       ? 'Lồng `.subscribe()` bên trong stream liên tục gây race condition và tích lũy subscription rò rỉ sau mỗi lần outer stream phát giá trị.'
-                      : 'Lồng `.subscribe()` bên trong `.subscribe()` làm code phân mảnh, khó kiểm soát lỗi và hủy stream thống nhất.',
+                      : 'Hai `.subscribe()` lồng nhau vẫn chạy đúng khi stream ngoài chỉ phát một lần, nhưng tách rời xử lý lỗi và hủy stream.',
+                  ...(repeating ? {} : { advisory: true }),
                   suggestion:
                     'Làm phẳng bằng RxJS higher-order operator như `switchMap`, `concatMap`, `exhaustMap` hoặc `mergeMap` trong `.pipe(...)` (kết hợp `filter(Boolean)` nếu cần chặn kết quả hủy confirm).',
                   codeSnippet: snippetAt(contentLines, subLine),
@@ -6043,8 +6218,11 @@ export function runAngularAstRules(
                       dna,
                     );
                     const isLikelyOneShot = streamKind === 'likely-oneshot';
+                    const isOwned = streamKind === 'component-owned';
+                    // Only a stream known to keep emitting can be called a leak.
+                    const isProvenLeak = streamKind === 'infinite';
                     const effectiveSeverity: Finding['severity'] =
-                      isLikelyOneShot &&
+                      !isProvenLeak &&
                       (subscribeLeakRule.severity === 'critical' ||
                         subscribeLeakRule.severity === 'high')
                         ? 'medium'
@@ -6067,13 +6245,24 @@ export function runAngularAstRules(
                         source: 'ast-100',
                         ruleId: subscribeLeakRule.id,
                         ruleName: subscribeLeakRule.name,
-                        title: isLikelyOneShot
+                        title: isOwned
+                          ? 'RxJS .subscribe() vào Subject nội bộ nên gắn hủy theo vòng đời component'
+                          : isLikelyOneShot
                           ? 'RxJS .subscribe() gọi service nên gắn hủy theo vòng đời component'
+                          : !isProvenLeak
+                          ? 'RxJS .subscribe() chưa rõ có tự kết thúc hay không'
                           : 'RxJS .subscribe() không có cơ chế hủy subscription (Memory Leak)',
-                        message: isLikelyOneShot
+                        message: isOwned
+                          ? 'Nguồn phát này do chính component tạo và không được truyền ra ngoài, nên subscription được thu hồi cùng component và không gây memory leak. Callback vẫn có thể chạy sau khi component destroy nếu một tác vụ bất đồng bộ còn cập nhật nguồn này.'
+                          : isLikelyOneShot
                           ? 'Lời gọi `.subscribe()` trên observable từ service (thường là one-shot HTTP) không gắn cơ chế hủy theo vòng đời component. Tuy ít gây memory leak vô hạn, callback vẫn có thể chạy sau khi component destroy (lỗi state hoặc rò rỉ tài nguyên như Blob URL). Lưu ý: nếu đây là mutation cần hoàn tất phía server dù user rời trang, cân nhắc tách sang service.'
+                          : streamKind === 'route'
+                          ? 'Angular thu hồi `ActivatedRoute` cùng component được route tới, nên đây không phải memory leak. Chỉ cần chú ý nếu đoạn này có thể chạy nhiều lần, vì mỗi lần sẽ thêm một subscription.'
+                          : !isProvenLeak
+                          ? 'Không xác định được observable này có tự `complete` hay không. Nếu nó phát liên tục thì cần hủy khi component bị destroy; nếu chỉ phát một lần thì có thể bỏ qua.'
                           : 'Lời gọi `.subscribe()` trong Component/Directive không đi kèm `takeUntilDestroyed()`, `takeUntil()`, `first()`, `take(1)` hoặc hủy subscription trong `ngOnDestroy()`.',
                         suggestion: leakSuggestion,
+                        ...(isProvenLeak ? {} : { advisory: true }),
                         codeSnippet: snippetAt(contentLines, leakAnchorLine),
                         decision: 'pending',
                         verified: true,
@@ -6308,6 +6497,8 @@ export function runAngularAstRules(
               sanitizedMemberNames: inlineMeta.sanitizedMemberNames,
               primitiveArrayNames: inlineMeta.primitiveArrayNames,
               staticArrayNames: inlineMeta.staticArrayNames,
+              cheapMethodNames: inlineMeta.cheapMethodNames,
+              resolvedMethodNames: inlineMeta.resolvedMethodNames,
               standaloneFlag: inlineMeta.standaloneFlag,
               tplMethodRule: inlineMethodRule,
               forTrackRule: inlineForRule,
@@ -6475,48 +6666,28 @@ export function runAngularAstRules(
               ? [normPath.replace(/\.component\.html$/i, '.component.ts')]
               : [normPath.replace(/\.html$/i, '.ts')];
             for (const siblingRel of candidateRels) {
-              const siblingAbs = path.join(effectiveRepoPath, siblingRel);
-              try {
-                if (fs.existsSync(siblingAbs)) {
-                  const diskContent = fs.readFileSync(siblingAbs, 'utf8');
-                  tsInfo = { path: siblingRel, content: diskContent };
-                  tsByCompBase.set(compBase, tsInfo);
-                  break;
-                }
-              } catch {
-                // ignore unreadable sibling file
+              const siblingContent = snapshot?.read(siblingRel);
+              if (siblingContent !== undefined) {
+                tsInfo = { path: siblingRel, content: siblingContent };
+                tsByCompBase.set(compBase, tsInfo);
+                break;
               }
             }
-            // Scan same directory on disk for any `.ts` file declaring `templateUrl` pointing to this HTML file
+            // Otherwise look for a neighbouring `.ts` file whose `templateUrl` points at this template.
             if (!tsInfo) {
               const htmlDirRel = path.posix.dirname(normPath);
-              const htmlDirAbs = path.join(effectiveRepoPath, htmlDirRel);
-              try {
-                if (fs.existsSync(htmlDirAbs) && fs.statSync(htmlDirAbs).isDirectory()) {
-                  const entries = fs.readdirSync(htmlDirAbs);
-                  for (const entry of entries) {
-                    if (!entry.endsWith('.ts') || /\.(spec|test)\.ts$/i.test(entry)) continue;
-                    const entryRel = htmlDirRel === '.' ? entry : `${htmlDirRel}/${entry}`;
-                    const entryAbs = path.join(htmlDirAbs, entry);
-                    try {
-                      const diskContent = fs.readFileSync(entryAbs, 'utf8');
-                      const tplUrls = extractTemplateUrlsFromTs(diskContent);
-                      if (
-                        tplUrls.some(
-                          (u) => path.posix.normalize(path.posix.join(htmlDirRel, u)) === normPath,
-                        )
-                      ) {
-                        tsInfo = { path: entryRel, content: diskContent };
-                        tsByTemplatePath.set(normPath, tsInfo);
-                        break;
-                      }
-                    } catch {
-                      // ignore unreadable entry
-                    }
-                  }
+              for (const entryRel of listNeighbours(htmlDirRel)) {
+                const entryContent = snapshot?.read(entryRel);
+                if (entryContent === undefined) continue;
+                if (
+                  extractTemplateUrlsFromTs(entryContent).some(
+                    (u) => path.posix.normalize(path.posix.join(htmlDirRel, u)) === normPath,
+                  )
+                ) {
+                  tsInfo = { path: entryRel, content: entryContent };
+                  tsByTemplatePath.set(normPath, tsInfo);
+                  break;
                 }
-              } catch {
-                // ignore unreadable dir
               }
             }
           }
@@ -6536,6 +6707,8 @@ export function runAngularAstRules(
           sanitizedMemberNames: tsMeta.sanitizedMemberNames,
           primitiveArrayNames: tsMeta.primitiveArrayNames,
           staticArrayNames: tsMeta.staticArrayNames,
+          cheapMethodNames: tsMeta.cheapMethodNames,
+          resolvedMethodNames: tsMeta.resolvedMethodNames,
           standaloneFlag: tsMeta.standaloneFlag,
           tplMethodRule,
           forTrackRule,
@@ -6559,7 +6732,7 @@ export function runAngularAstRules(
       if (!isTokenFile) {
         const rawLines = contentLines ?? [];
         // Strip /* ... */ and // comments while preserving quoted strings & `url('https://...')`
-        const strippedLines = stripNonTsComments(normPath, content).split('\n');
+        const strippedLines = stripRuleContent(normPath, content).split('\n');
         const tokenDefLines = collectScssTokenDefinitionLines(strippedLines);
         const scssHexFindingsByLine = new Map<number, Finding>();
         for (const ln of addedLines) {
@@ -6581,6 +6754,9 @@ export function runAngularAstRules(
             if (isScssSelectorHexContext(sanitizedForHex, hm.index)) {
               continue;
             }
+            // One-line token definition: `:host { --surface: #fff; }`
+            const declaration = sanitizedForHex.slice(0, hm.index).split(/[{;]/).pop() ?? '';
+            if (/^\s*(?:--|\$)[\w-]+\s*:/.test(declaration)) continue;
             matchedHex = hm[0];
             break;
           }
@@ -6633,9 +6809,7 @@ export function runAngularAstRules(
         strippedContentLines = [];
         return strippedContentLines;
       }
-      const stripped = normPath.endsWith('.ts') || normPath.endsWith('.js')
-        ? stripTsCommentsAndStrings(content)
-        : stripNonTsComments(normPath, content);
+      const stripped = stripRuleContent(normPath, content);
       strippedContentLines = stripped.split('\n');
       return strippedContentLines;
     };

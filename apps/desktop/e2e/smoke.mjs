@@ -399,6 +399,17 @@ async function main() {
     }
     log('Autopilot modal verified.');
 
+    log('Step 6a: Verifying Rule Studio lists the detected stack and only the rules that apply...');
+    await settingsBtn.click();
+    await page.locator('button:has-text("Rule Studio"):visible').first().click();
+    await page.getByRole('button', { name: /Bộ Rule/ }).first().click();
+    await page.getByRole('button', { name: /Áp dụng cho repo này/ }).waitFor({ timeout: 10000 });
+    await page.locator('div:visible', { hasText: /^Gốc repo: Angular \d+/ }).first().waitFor({ timeout: 10000 });
+    assert((await page.getByText('ai-django', { exact: true }).count()) === 0, 'Django rules must be hidden in an Angular repository');
+    await shoot('rule-studio-repo-rules');
+    await page.keyboard.press('Escape');
+    log('Rule Studio stack scope verified.');
+
     log('Step 6b: Verifying pending-only filter & smart Next skipping resolved findings...');
     const runId = await page.evaluate(() => localStorage.getItem('prism-active-run-id'));
     assert(runId, 'Expected the demo run ID to be persisted');

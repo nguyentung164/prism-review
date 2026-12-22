@@ -46,6 +46,7 @@ import {
   type ExportPlaywrightSpecRequest,
   type ExportPlaywrightSpecResponse,
   type FalsePositiveSuppression,
+  type ProjectProfile,
   type FileSliceResponse,
   type Finding,
   type FindingDecision,
@@ -289,6 +290,10 @@ export interface RulesListResponse {
   rules: ReviewRule[];
   suppressions: FalsePositiveSuppression[];
   stats?: Record<string, RulePrecisionStats>;
+  /** What each project in the repository is built with. */
+  projects?: ProjectProfile[];
+  /** Rules that match no file in the repository, or were written for another stack. */
+  inactiveRuleIds?: string[];
 }
 
 export class ApiError extends Error {

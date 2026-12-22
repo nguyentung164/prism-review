@@ -36,7 +36,7 @@ import { exportPlaywrightSpecToRepo } from '../testing/spec-exporter.js';
 
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 const MCP_SERVER_NAME = 'prism-review';
-const MCP_SERVER_VERSION = '0.1.11';
+const MCP_SERVER_VERSION = '0.1.12';
 
 const JSON_RPC_PARSE_ERROR = -32700;
 const JSON_RPC_INVALID_REQUEST = -32600;

@@ -1,0 +1,67 @@
+{
+  "summary": {
+    "ranges": 5,
+    "labelled": 0,
+    "failed": 0,
+    "matched": 0,
+    "expected": 0,
+    "unexpected": 0
+  },
+  "rows": [
+    {
+      "base": "9d6cf24516a1356b0a2c232b3bfce7fcdac7a01f",
+      "head": "8525fe800b334ee3b08c6f86645d14da0c58f307",
+      "files": 202,
+      "findings": 11,
+      "compiler": true,
+      "compilerError": null,
+      "unconfiguredJsFiles": 1,
+      "warnings": 0,
+      "golden": null
+    },
+    {
+      "base": "13b08df2a13b058ece6cda425598bfa488faed37",
+      "head": "ab66d78619e4297f2dc31bb16087a31d8cbea2ce",
+      "files": 25,
+      "findings": 5,
+      "compiler": true,
+      "compilerError": null,
+      "unconfiguredJsFiles": 2,
+      "warnings": 0,
+      "golden": null
+    },
+    {
+      "base": "6886f19761a73747f36fb467e5e4caf90abd1410",
+      "head": "13b08df2a13b058ece6cda425598bfa488faed37",
+      "files": 1,
+      "findings": 0,
+      "compiler": true,
+      "compilerError": null,
+      "unconfiguredJsFiles": 0,
+      "warnings": 0,
+      "golden": null
+    },
+    {
+      "base": "c8b14c39db2804bf5293c61ec452ad581a6ee981",
+      "head": "6886f19761a73747f36fb467e5e4caf90abd1410",
+      "files": 3,
+      "findings": 0,
+      "compiler": true,
+      "compilerError": null,
+      "unconfiguredJsFiles": 0,
+      "warnings": 0,
+      "golden": null
+    },
+    {
+      "base": "099e6dd94386a8d828a3585fdeb14c9838ab3e99",
+      "head": "c8b14c39db2804bf5293c61ec452ad581a6ee981",
+      "files": 93,
+      "findings": 12,
+      "compiler": true,
+      "compilerError": null,
+      "unconfiguredJsFiles": 0,
+      "warnings": 0,
+      "golden": null
+    }
+  ]
+}

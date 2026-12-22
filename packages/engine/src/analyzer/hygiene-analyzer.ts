@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isTestOrGenerated } from './code-copies.js';
 import { execFile as execFileCb } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -252,7 +253,8 @@ function isExemptUnusedExportFile(normPath: string): boolean {
     return true;
   }
   if (
-    TEST_CODE_FILE_RE.test(lower) ||
+    // Storybook and test runners read exports without importing them by name.
+    isTestOrGenerated(normPath) ||
     lower.endsWith('.routes.ts') ||
     lower.endsWith('.routing.ts') ||
     lower.endsWith('.config.ts') ||

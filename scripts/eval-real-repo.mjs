@@ -41,7 +41,9 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => argv[++i];
-    if (arg === '--repo') opts.repo = next();
+    if (arg === '--benchmark-details') opts.details = true;
+    else if (arg === '--smart-scope') opts.smartScope = true;
+    else if (arg === '--repo') opts.repo = next();
     else if (arg.startsWith('--repo=')) opts.repo = arg.slice('--repo='.length);
     else if (arg === '--base') opts.baseRef = next();
     else if (arg.startsWith('--base=')) opts.baseRef = arg.slice('--base='.length);
@@ -112,62 +114,81 @@ const DEMO_GOLDEN_SPEC = {
 function evaluateGolden(run, spec) {
   const mustCatch = spec.mustCatch ?? [];
   const mustBeClean = spec.mustBeClean ?? [];
-  const matched = [];
-  const missed = [];
+  const matches = (item, f) =>
+    (item.shadow ?? false) === Boolean(f.shadow) &&
+    (!item.ruleId || item.ruleId === f.ruleId) &&
+    (!item.source || item.source === f.source) &&
+    (!item.requireCritique || !!f.crossExam) &&
+    (!item.requireTest || !!f.conditionTest) &&
+    (!item.issueKind || item.issueKind === f.issueKind) &&
+    (!item.contractIncludes || f.contractQuote?.includes(item.contractIncludes)) &&
+    (!item.aiOnly || ['claude-cli', 'codex-cli'].includes(f.source)) &&
+    (!item.filePath || item.filePath === f.filePath) &&
+    (!item.fileIncludes || f.filePath.includes(item.fileIncludes)) &&
+    (!item.messageIncludes || f.message.includes(item.messageIncludes)) &&
+    (!item.titleIncludes || f.title.includes(item.titleIncludes)) &&
+    (item.line == null || f.line === item.line);
 
-  for (const item of mustCatch) {
-    const hit = run.findings.some((f) => {
-      if (item.ruleId && f.ruleId !== item.ruleId) return false;
-      if (item.fileIncludes && !f.filePath.includes(item.fileIncludes)) return false;
-      if (item.titleIncludes && !f.title.includes(item.titleIncludes)) return false;
-      return true;
-    });
-    if (hit) matched.push(item.id);
-    else missed.push(item);
-  }
-
-  const falsePositives = [];
-  for (const clean of mustBeClean) {
-    const hits = run.findings.filter((f) => {
-      if (clean.ruleId && f.ruleId !== clean.ruleId) return false;
-      if (clean.fileIncludes && !f.filePath.includes(clean.fileIncludes)) return false;
-      return true;
-    });
-    for (const h of hits) {
-      falsePositives.push({
-        checkId: clean.id,
-        ruleId: h.ruleId,
-        filePath: h.filePath,
-        line: h.line,
-        title: h.title,
-      });
+  // Each finding can support at most one expected defect, even for overlapping labels.
+  const owners = new Map();
+  function assign(item, visited) {
+    for (const f of run.findings) {
+      if (visited.has(f) || !matches(item, f)) continue;
+      visited.add(f);
+      if (!owners.has(f) || assign(owners.get(f), visited)) {
+        owners.set(f, item);
+        return true;
+      }
     }
+    return false;
+  }
+  const missed = mustCatch.filter(item => !assign(item, new Set()));
+  const matched = [...owners.values()];
+  const falsePositives = [];
+  for (const f of run.findings) {
+    const clean = mustBeClean.find(item => matches(item, f));
+    if (clean || (spec.exhaustive && !owners.has(f))) falsePositives.push({ checkId: clean?.id ?? 'unexpected', ruleId: f.ruleId, filePath: f.filePath,
+      line: f.line, title: f.title });
   }
 
   const tp = matched.length;
   const fn = missed.length;
   const fp = falsePositives.length;
   const recall = tp + fn > 0 ? round(tp / (tp + fn), 4) : 1;
-  const precisionOnChecked = tp + fp > 0 ? round(tp / (tp + fp), 4) : 1;
+  const precisionOnChecked = tp + fp > 0 ? round(tp / (tp + fp), 4) : (fn ? 0 : 1);
   const f1 =
     precisionOnChecked + recall > 0
       ? round((2 * precisionOnChecked * recall) / (precisionOnChecked + recall), 4)
       : 0;
 
+  const missingProviders = (spec.requireProviders ?? []).filter(provider =>
+    !(run.aiUsage?.byProvider?.[provider]?.batches > 0));
+  const missingControls = mustBeClean.filter(item => item.filePath && item.line != null &&
+    !run.units.some(unit => unit.files.some(file => file.path === item.filePath && !file.isNoise &&
+      file.hunks.some(h => h.lines.some(line => line.type === 'add' && line.newLineNumber === item.line)))));
   const passed =
+    !missingControls.length &&
+    !run.compilerCheck?.error &&
+    !missingProviders.length &&
+    (run.aiUsage?.liveBatches ?? 0) >= (spec.requireProviders?.length ?? 0) &&
+    !run.astWarnings?.length &&
     recall >= (spec.minRecall ?? 0.9) &&
     fp <= (spec.maxFalsePositivesOnClean ?? 0);
 
   return {
     specName: spec.name ?? 'Custom Golden Spec',
+    missingProviders,
+    missingControls,
     totalMustCatch: mustCatch.length,
+    totalCleanChecks: mustBeClean.length,
+    unscoredFindings: run.findings.length - tp - fp,
     matchedCount: tp,
     missed,
     falsePositiveCount: fp,
     falsePositives,
-    recall,
-    precisionOnChecked,
-    f1,
+    recall: tp + fn ? recall : null,
+    precisionOnChecked: tp + fp ? precisionOnChecked : null,
+    f1: tp + fn && tp + fp ? f1 : null,
     passed,
   };
 }
@@ -185,21 +206,24 @@ function renderMarkdownSummary(report) {
     `- **Findings by source**: ${Object.entries(report.findingsBySource).map(([k, v]) => `${k}=${v}`).join(', ') || 'none'}`,
   ];
 
-  if (report.aiUsage && report.aiUsage.totalCalls > 0) {
+  if (report.aiUsage?.liveBatches > 0) {
     lines.push(
-      `- **AI Usage**: ${report.aiUsage.totalCalls} calls | ${report.aiUsage.inputTokens} in / ${report.aiUsage.outputTokens} out / ${report.aiUsage.cacheReadTokens} cache-read | Est. cost: $${report.aiUsage.estimatedCostUsd}`,
+      `- **AI Usage**: ${report.aiUsage.liveBatches} calls | ${report.aiUsage.inputTokens} in / ${report.aiUsage.outputTokens} out / ${report.aiUsage.cacheReadTokens} cache-read | Est. cost: $${report.aiUsage.costUsd}`,
     );
   }
 
+  if (report.astWarnings?.length) lines.push('Incomplete static analysis', ...report.astWarnings);
   if (report.golden) {
+    const percent = value => value == null ? "N/A" : (value * 100).toFixed(1) + "%";
     lines.push(
       ``,
       `## Golden Ground-Truth Score (${report.golden.passed ? 'PASS' : 'FAIL'})`,
-      `- **Recall**: ${(report.golden.recall * 100).toFixed(1)}% (${report.golden.matchedCount}/${report.golden.totalMustCatch})`,
-      `- **Precision (on checked targets)**: ${(report.golden.precisionOnChecked * 100).toFixed(1)}%`,
-      `- **F1**: ${(report.golden.f1 * 100).toFixed(1)}%`,
-      `- **False positives on clean files**: ${report.golden.falsePositiveCount}`,
+      `- **Recall**: ${percent(report.golden.recall)} (${report.golden.matchedCount}/${report.golden.totalMustCatch})`,
+      `- **Precision (on checked targets)**: ${percent(report.golden.precisionOnChecked)}`,
+      `- **F1**: ${percent(report.golden.f1)}`,
+      `- **Unexpected findings on checked targets**: ${report.golden.falsePositiveCount}`,
     );
+    if (report.golden.unscoredFindings > 0) lines.push(`- **Outside labeled checks**: ${report.golden.unscoredFindings} findings`);
     if (report.golden.missed.length > 0) {
       lines.push(`- **Missed**: ${report.golden.missed.map((m) => m.id).join(', ')}`);
     }
@@ -246,7 +270,7 @@ async function main() {
 
     const dbPath = path.join(tmpDir, 'eval.db');
     const db = new PrismDatabase(dbPath);
-    const pipeline = new ReviewPipelineManager(db);
+    const pipeline = new ReviewPipelineManager(db, Boolean(opts.goldenPath));
 
     const stageTimingsMs = {};
     let lastStage = 'init';
@@ -270,7 +294,7 @@ async function main() {
     const req = {
       repoPath,
       provider: opts.provider,
-      smartScope: true,
+      smartScope: opts.smartScope ?? !opts.details,
       ...(opts.workingTree
         ? { workingTreeMode: 'all' }
         : typeof opts.prNumber === 'number' && Number.isFinite(opts.prNumber)
@@ -339,6 +363,15 @@ async function main() {
         .map(([ruleId, count]) => ({ ruleId, count })),
       aiUsage: completedRun.aiUsage ?? null,
       compilerCheck: completedRun.compilerCheck ?? null,
+      astWarnings: completedRun.astWarnings ?? [],
+      staticCoverage: completedRun.staticCoverage ?? null,
+      ...(opts.details ? {
+        reviewedLines: completedRun.units.flatMap(u=>u.files.filter(f=>!f.isNoise).flatMap(f=>f.hunks.flatMap(h=>
+          h.lines.filter(l=>l.type==='add').map(l=>f.path+':'+l.newLineNumber)))),
+        failedBatches:completedRun.checkpoints.filter(c=>c.status!=='completed').map(c=>c.batchId)
+      } : {}),
+      locations: completedRun.findings.map(({ title, message, severity, confidence, calibration, category, filePath, line, ruleId, source, shadow, advisory, evidenceOrigin, issueKind, contractQuote, crossExam, conditionTest }) =>
+        ({ ...(opts.details ? { title,message,category,confidence,rawConfidence:calibration?.raw ?? confidence } : {}), filePath, line, ruleId, severity, source, shadow, advisory, evidenceOrigin, issueKind, critique:crossExam?.status, hasConditionTest:Boolean(conditionTest), hasContractQuote: Boolean(contractQuote) })),
       stageTimingsMs,
       golden,
     };

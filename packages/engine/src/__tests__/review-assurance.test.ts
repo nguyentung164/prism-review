@@ -47,7 +47,7 @@ describe('review assurance',()=>{
     expect(spawnSync(process.execPath,['-e',script]).stderr.toString()).toContain('ERR_ASSERTION');
   });
   it('blocks consumer regressions, rolls back failed tests and preserves intervening edits',async()=>{
-    const root = realpathSync(mkdtempSync(path.join(tmpdir(),'prism-fix-')));
+    const root = realpathSync.native(mkdtempSync(path.join(tmpdir(),'prism-fix-')));
     const file = path.join(root,'a.ts');
     const original = 'export const n = 1;\n';
     const previous=process.env.PRISM_FIX_TEST_COMMANDS;

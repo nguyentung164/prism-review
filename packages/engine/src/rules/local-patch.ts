@@ -1358,7 +1358,9 @@ function trustedTestCommand(root: string): string[] | undefined {
 function validatePatch(root: string, file: string, before: string, after: string) {
   if (!/\.[cm]?[jt]sx?$/i.test(file)) return;
   const absolute = path.resolve(root,file);
-  const config = ts.findConfigFile(path.dirname(absolute),ts.sys.fileExists);
+  // TypeScript answers with forward slashes on Windows, so bring the path back to the native form before comparing.
+  const found = ts.findConfigFile(path.dirname(absolute),ts.sys.fileExists);
+  const config = found && path.resolve(found);
   let base: ts.Program | undefined;
   if (config && config.startsWith(root + path.sep)) {
     const raw = ts.readConfigFile(config,ts.sys.readFile);

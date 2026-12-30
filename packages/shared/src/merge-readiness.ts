@@ -72,7 +72,11 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
     : brokenExternalFileSet.size;
   const compilerToolLabel =
     compilerCheck?.tool && compilerCheck.tool !== 'none' ? compilerCheck.tool : 'tsc';
-  const compilerTotalErrors = compilerCheck?.totalErrors ?? 0;
+  const total = compilerCheck?.totalErrors ?? 0;
+  const tests = compilerCheck?.testErrors ?? 0;
+  const testErrors = compilerRan && Number.isInteger(tests) && tests > 0 && tests <= total ? tests : 0;
+  const compilerTotalErrors = total - testErrors;
+  const strictTests = compilerCheck?.blockTestErrors === true;
 
   let compilerPassed: boolean;
   let compilerBlocking: boolean;
@@ -95,32 +99,37 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
       compilerCount = brokenCallers;
       compilerDetail =
         compilerTotalErrors > 0
-          ? `${compilerToolLabel}: ${brokenCallers} file vỡ build (${compilerTotalErrors} lỗi TS)`
-          : `${compilerToolLabel}: ${brokenCallers} file vỡ build`;
+          ? `${compilerToolLabel}: ${brokenCallers} file ngoài PR có lỗi (${compilerTotalErrors} lỗi TS)`
+          : `${compilerToolLabel}: ${brokenCallers} file ngoài PR có lỗi`;
     } else if (compilerTotalErrors > 0) {
       compilerPassed = false;
       compilerBlocking = true;
       compilerStatus = 'fail';
       compilerCount = compilerTotalErrors;
-      compilerDetail = `${compilerToolLabel}: ${compilerTotalErrors} lỗi biên dịch trong PR`;
+      compilerDetail = `${compilerToolLabel}: ${compilerTotalErrors} lỗi biên dịch`;
     } else {
       compilerPassed = true;
       compilerBlocking = true;
       compilerStatus = 'pass';
       compilerCount = 0;
-      compilerDetail = `${compilerToolLabel}: 0 lỗi biên dịch`;
+      compilerDetail = compilerCheck?.missingTslib ? 'Kiểm tra chưa đầy đủ' : `${compilerToolLabel}: 0 lỗi ngoài test`;
+      if (compilerCheck?.missingTslib) compilerStatus = 'neutral';
     }
   } else if (brokenCallers > 0) {
     compilerPassed = false;
     compilerBlocking = true;
     compilerStatus = 'fail';
     compilerCount = brokenCallers;
-    compilerDetail = `${brokenCallers} file vỡ build`;
+    compilerDetail = `${brokenCallers} file ngoài PR có lỗi`;
   } else {
     compilerPassed = true;
     compilerBlocking = false;
     compilerStatus = 'neutral';
     compilerDetail = `Chưa chạy ${compilerToolLabel}`;
+  }
+
+  if (compilerRan && !compilerErrorText && total > 0 && compilerCheck?.testErrors == null) {
+    compilerDetail = `${compilerToolLabel}: ${total} lỗi · Review lại để phân loại test`;
   }
 
   // 3. Critical FE<->BE contract drift (blocking if present in fullstackReport & not dismissed)
@@ -208,13 +217,31 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
     },
     {
       id: 'compiler-broken',
-      label: 'Ảnh hưởng vỡ Compile',
+      label: 'Kiểm tra biên dịch',
       passed: compilerPassed,
       blocking: compilerBlocking,
       count: compilerCount,
       detail: compilerDetail,
       status: compilerStatus,
     },
+    ...(compilerCheck?.missingTslib ? [{
+      id: 'compiler-environment',
+      label: 'Môi trường kiểm tra',
+      passed: false,
+      blocking: false,
+      count: 1,
+      detail: 'Thiếu tslib trong workspace · Chưa xác minh build',
+      status: 'warn' as const,
+    }] : []),
+    ...(testErrors > 0 ? [{
+      id: 'compiler-tests',
+      label: 'Biên dịch test',
+      passed: false,
+      blocking: strictTests,
+      count: testErrors,
+      detail: `${compilerToolLabel}: ${testErrors} lỗi trong file test`,
+      status: strictTests ? 'fail' as const : 'warn' as const,
+    }] : []),
     ...(criticalContractDrifts > 0
       ? [
           {

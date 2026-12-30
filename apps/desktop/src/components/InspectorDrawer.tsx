@@ -1061,11 +1061,11 @@ const BlastRadiusPanel: React.FC<{
                     : 'prism-card hover:bg-[var(--bg-surface-2)]/70'
                 }`}
               >
-                {c.compilerBroken && (
+                {(c.compilerBroken || c.compilerTestError) && (
                   <div className="mb-1.5 flex flex-col gap-1">
                     <span className="inline-flex w-fit items-center gap-1 rounded-md bg-rose-500/18 px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wide text-rose-700 dark:text-rose-300">
                       <AlertTriangle className="h-2.5 w-2.5" />
-                      LỖI COMPILE{c.compilerCode ? ` · ${c.compilerCode}` : ''}
+                      {c.compilerTestError ? 'LỖI TEST' : 'LỖI COMPILE'}{c.compilerCode ? ` · ${c.compilerCode}` : ''}
                     </span>
                     {c.compilerMessage && (
                       <p className="font-mono text-[10px] leading-snug text-rose-700 dark:text-rose-300">

@@ -246,3 +246,7 @@ Mọi cảnh báo tĩnh, ở mọi ngôn ngữ, đi qua cùng một cổng trư�
 - Phần "Phạm vi kiểm tra tĩnh" cho biết mỗi ngôn ngữ được kiểm tra tới mức nào, kể cả ngôn ngữ chưa được kiểm tra.
 
 Ngoài TypeScript và Angular, engine kiểm tra cú pháp Java, Python, Go, C#, PHP, Ruby, Rust, C/C++ (tree-sitter) và SQL, gồm Doma và MyBatis. Rule được chia theo ngôn ngữ và framework (`java-*`, `spring-*`, `doma-*`, `sql-*`…), bật tắt được trong Rule Studio. Không có kiểm tra kiểu cho các ngôn ngữ này.
+
+### Lỗi biên dịch trong test
+
+PrismReview mặc định cảnh báo riêng cho lỗi trong file `.spec.*` và `.test.*` của TypeScript/JavaScript. Đặt biến môi trường `PRISM_BLOCK_TEST_ERRORS=1` khi khởi động engine để các lỗi này chặn merge. Chạy lại review để áp dụng cấu hình hoặc phân loại kết quả cũ. Kiểm tra TypeScript không xác nhận lệnh build ứng dụng đã chạy thành công.

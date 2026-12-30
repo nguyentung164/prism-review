@@ -44,25 +44,39 @@ const COVERAGE_LEVEL: Record<StaticCoverage['languages'][number]['level'], strin
 function StaticCoverageStrip({ coverage }: { coverage: StaticCoverage }) {
   const unchecked = coverage.languages.filter((l) => l.level === 'none');
   return (
-    <details className="max-h-40 overflow-auto bg-[var(--bg-surface-2)] px-3 py-1 text-xs text-[var(--text-secondary)]">
-      <summary className="cursor-pointer">
-        Phạm vi kiểm tra tĩnh · {coverage.languages.map((l) => `${l.language} ${l.files}`).join(' · ')}
-        {unchecked.length > 0 && ` · Chưa kiểm tra: ${unchecked.map((l) => l.language).join(', ')}`}
+    <details className="group/coverage shrink-0 border-b border-current/10 bg-[var(--bg-surface)] text-xs text-[var(--text-secondary)]">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 hover:bg-[var(--bg-hover)] [&::-webkit-details-marker]:hidden">
+        <ChevronRight size={14} className="shrink-0 group-open/coverage:rotate-90" />
+        <span className="shrink-0 font-medium text-[var(--text-primary)]">Phạm vi kiểm tra tĩnh</span>
+        <span className="truncate">
+          {coverage.languages.map((l) => `${l.language} · ${l.files} file`).join('  /  ')}
+        </span>
+        {unchecked.length > 0 && (
+          <span className="flex min-w-0 items-center gap-1 text-amber-500">
+            <AlertTriangle size={13} />
+            <span className="truncate">Chưa kiểm tra: {unchecked.map((l) => l.language).join(', ')}</span>
+          </span>
+        )}
       </summary>
-      {coverage.languages.map((l) => (
-        <div key={`${l.language}-${l.level}`}>
-          {l.language}: {l.files} file, {COVERAGE_LEVEL[l.level]}
-          {l.incomplete ? `, ${l.incomplete} file chỉ đọc được một phần` : ''}
-        </div>
-      ))}
-      {coverage.projects?.map((project) => (
-        <div key={`${project.root}-${project.stack[0]?.source ?? ''}`}>
-          {project.root === '.' ? 'Gốc repo' : project.root}: {describeStack(project.stack)}
-        </div>
-      ))}
-      {coverage.notes.map((note) => (
-        <div key={note}>{note}</div>
-      ))}
+      <div className="max-h-40 space-y-1.5 overflow-auto pb-2 pl-[34px] pr-3 [overflow-wrap:anywhere]">
+        {coverage.languages.map((l) => (
+          <div key={`${l.language}-${l.level}`} className="flex flex-wrap items-center gap-x-2">
+            <span className="font-medium text-[var(--text-primary)]">{l.language}</span>
+            <span>{l.files} file</span>
+            <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5">{COVERAGE_LEVEL[l.level]}</span>
+            {!!l.incomplete && <span className="text-amber-500">{l.incomplete} file chỉ đọc được một phần</span>}
+          </div>
+        ))}
+        {coverage.projects?.map((project) => (
+          <div key={`${project.root}-${project.stack[0]?.source ?? ''}`} className="flex flex-wrap items-baseline gap-x-3">
+            <code className="text-[11px]">{project.root === '.' ? 'Gốc repo' : project.root}</code>
+            <span>{describeStack(project.stack)}</span>
+          </div>
+        ))}
+        {coverage.notes.map((note) => (
+          <div key={note}>{note}</div>
+        ))}
+      </div>
     </details>
   );
 }

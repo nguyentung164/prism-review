@@ -149,6 +149,7 @@ export interface BlastRadiusCaller {
   inPr: boolean;
   /** True when real tsc / ngc compiler check confirmed a build error at/near this caller */
   compilerBroken?: boolean;
+  compilerTestError?: boolean;
   compilerCode?: string;
   compilerMessage?: string;
 }
@@ -565,6 +566,9 @@ export interface CompilerCheckSummary {
   tool: 'tsc' | 'ngc' | 'none';
   durationMs: number;
   totalErrors: number;
+  missingTslib?: boolean;
+  testErrors?: number;
+  blockTestErrors?: boolean;
   brokenExternalCallers: number;
   error?: string;
 }

@@ -3530,6 +3530,14 @@ async function readLineFromFile(
   return trimmed ? trimmed.slice(0, 160) : undefined;
 }
 
+export function isCompilerTestFile(file: string): boolean {
+  return /\.(spec|test)\.[cm]?[jt]sx?$/i.test(file);
+}
+
+function testSummary(testErrors: number) {
+  return { testErrors, blockTestErrors: process.env.PRISM_BLOCK_TEST_ERRORS === '1' };
+}
+
 export async function runCompilerCheck(
   repoPath: string,
   units: AngularUnit[],
@@ -3547,21 +3555,28 @@ export async function runCompilerCheck(
   // Sequential programs keep memory bounded. Never expose one package's checker
   // as the shared checker for auto-fixes across the entire repository.
   const errors = new Set<string>();
+  let testErrors = 0;
+  let missingTslib = false;
   const problems: string[] = [];
   let ran = false;
   const drift = new Set<string>();
   for (const config of configs) {
     const result = await checkProject(repoPath, units, config, {...options, onHeadProgram: undefined},
       list => {
-        for (const d of list) errors.add(JSON.stringify([d.filePath,d.line,d.column,d.code,d.message]));
+        for (const d of list) {
+          const key = JSON.stringify([d.filePath, d.line, d.column, d.code, d.message]);
+          if (!errors.has(key) && isCompilerTestFile(d.filePath)) testErrors++;
+          errors.add(key);
+        }
       });
+    missingTslib ||= !!result.missingTslib;
     ran ||= result.ran;
     for (const name of result.dependencyDrift ?? []) drift.add(name);
     if (!result.ran) problems.push(config.fileName + ' ' + (result.error || 'không thể phân tích'));
   }
   const broken = new Set(units.flatMap(u => (u.blastRadius ?? []).filter(c => c.compilerBroken && !c.inPr).map(c => c.filePath)));
   return {...coverage, ran, tool: ran ? 'tsc' : 'none', durationMs: Math.round(performance.now()-started),
-    totalErrors: errors.size, brokenExternalCallers:broken.size,
+    missingTslib, ...testSummary(testErrors), totalErrors: errors.size, brokenExternalCallers:broken.size,
     ...(drift.size ? {dependencyDrift:[...drift]} : {}),
     ...(problems.length ? {error:problems.join(', ')} : {})};
 }
@@ -3651,6 +3666,30 @@ async function checkProject(
       if (headProgram) options?.onHeadProgram?.(headProgram);
       pathConfig = res.pathConfig;
       dependencyDrift = res.dependencyDrift;
+    }
+
+    // A dependency-free review checkout cannot resolve helpers even when declared.
+    let missingTslib = false;
+    if (headProgram && diagnostics.some(d => d.code === 'TS2354')) {
+      const host = headProgram as ts.Program & { prismReadFile?: (file: string) => string | undefined };
+      const dir = path.dirname(tsconfig.fullPath);
+      try {
+        const manifest = JSON.parse(host.prismReadFile?.(path.join(dir, 'package.json')) ?? '{}');
+        let installed = false;
+        for (let current = dir; ; current = path.dirname(current)) {
+          installed ||= fs.existsSync(path.join(current, 'node_modules'));
+          if (current === resolvedRoot || !current.startsWith(resolvedRoot + path.sep)) break;
+        }
+        if (!installed && (manifest.dependencies?.tslib || manifest.devDependencies?.tslib)) {
+          diagnostics = diagnostics.filter(d => {
+            if (d.code !== 'TS2354' || !d.message.includes("'tslib'")) return true;
+            missingTslib = true;
+            return false;
+          });
+        }
+      } catch {
+        // Keep the diagnostic if the project's dependency declaration cannot be verified.
+      }
     }
 
     // Filter out pre-existing diagnostics that already existed in `base` before this PR's changes
@@ -3826,8 +3865,10 @@ async function checkProject(
             headGitRef,
           )) ?? '';
 
+        const testError = isCompilerTestFile(normPath);
         if (existingCaller) {
-          existingCaller.compilerBroken = true;
+          existingCaller.compilerTestError = testError;
+          existingCaller.compilerBroken = !testError;
           existingCaller.compilerCode = best.code;
           existingCaller.compilerMessage = best.message;
           existingCaller.line = best.line;
@@ -3847,7 +3888,8 @@ async function checkProject(
             symbol: matchedSym,
             snippet: refreshedSnippet,
             inPr: false,
-            compilerBroken: true,
+            compilerBroken: !testError,
+            compilerTestError: testError,
             compilerCode: best.code,
             compilerMessage: best.message,
           };
@@ -3855,7 +3897,7 @@ async function checkProject(
           existingCallerByFile.set(normPath, newCaller);
         }
 
-        brokenExternalFiles.add(normPath);
+        if (!testError) brokenExternalFiles.add(normPath);
         unitMutated = true;
       }
 
@@ -3868,6 +3910,8 @@ async function checkProject(
       ran: true,
       tool,
       durationMs: elapsed(),
+      missingTslib,
+      ...testSummary(diagnostics.filter(d => isCompilerTestFile(d.filePath)).length),
       totalErrors: diagnostics.length,
       brokenExternalCallers: brokenExternalFiles.size,
       ...(dependencyDrift?.length ? { dependencyDrift } : {}),

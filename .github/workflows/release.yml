@@ -19,6 +19,8 @@ jobs:
     name: Build ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    outputs:
+      include_updater: ${{ steps.release_cfg.outputs.include_updater }}
     strategy:
       fail-fast: false
       matrix:
@@ -200,7 +202,8 @@ jobs:
             Xem chi tiết thay đổi tại `CHANGELOG.md`.
           releaseDraft: true
           prerelease: false
-          includeUpdaterJson: ${{ steps.release_cfg.outputs.include_updater == 'true' }}
+          # The final job writes the manifest from all signed release assets.
+          includeUpdaterJson: false
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config ${{ steps.release_cfg.outputs.overlay_path }}
 
       - name: Run Clean-Room Standalone Bundle Verification
@@ -240,3 +243,30 @@ jobs:
         if: always() && matrix.platform == 'darwin'
         shell: bash
         run: rm -rf "${RUNNER_TEMP}/private_keys"
+
+  updater:
+    name: Assemble and upload updater manifest
+    needs: release
+    if: needs.release.outputs.include_updater == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build latest.json from signed release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG_OVERRIDE: ${{ inputs.tag }}
+        run: |
+          VERSION="$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')"
+          TAG="${RELEASE_TAG_OVERRIDE:-v${VERSION}}"
+          MANIFEST_DIR="$(mktemp -d)"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,body,assets > "$MANIFEST_DIR/release.json"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.sig' --dir "$MANIFEST_DIR"
+          node scripts/build-updater-manifest.mjs "$VERSION" "$TAG" "$MANIFEST_DIR"
+          gh release upload "$TAG" "$MANIFEST_DIR/latest.json" --repo "$GITHUB_REPOSITORY" --clobber

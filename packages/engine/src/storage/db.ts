@@ -191,6 +191,8 @@ function stripNewContentDefensively(run: ReviewRun): ReviewRun {
 }
 
 function buildRunSummaryProjection(run: ReviewRun): ReviewRun {
+  const compilerSummary = run.compilerCheck && { ...run.compilerCheck };
+  if (compilerSummary) delete compilerSummary.diagnostics;
   return {
     id: run.id,
     repoPath: run.repoPath,
@@ -213,7 +215,7 @@ function buildRunSummaryProjection(run: ReviewRun): ReviewRun {
     ...(run.headCommitSha !== undefined ? { headCommitSha: run.headCommitSha } : {}),
     ...(run.reviewCompletion ? { reviewCompletion: run.reviewCompletion } : {}),
     ...(run.deltaSummary !== undefined ? { deltaSummary: run.deltaSummary } : {}),
-    ...(run.compilerCheck !== undefined ? { compilerCheck: run.compilerCheck } : {}),
+    ...(compilerSummary ? { compilerCheck: compilerSummary } : {}),
     ...(run.aiUsage !== undefined ? { aiUsage: run.aiUsage } : {}),
     ...(run.isolatedWorkspace !== undefined ? { isolatedWorkspace: run.isolatedWorkspace } : {}),
     ...(run.error !== undefined ? { error: run.error } : {})

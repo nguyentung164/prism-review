@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  ChevronRight,
   Dna,
   Download,
   FolderGit2,
@@ -25,6 +26,8 @@ import { apiClient } from '../api/client';
 import { computeMergeReadiness, fileBasename, healthScoreColor, RISK_META } from '../utils/format';
 import { ArchitectureGraphView } from './ArchitectureGraphView';
 import { MergeReadinessStrip } from './MergeReadinessStrip';
+import { PrIssueCommentAction } from './PrIssueCommentAction';
+import { PrMergeDiagnostics } from './PrMergeDiagnostics';
 import { SlidingTabIndicator } from './motion/PrismMotion';
 
 export type PrBriefingTab = 'overview' | 'graph';
@@ -471,12 +474,14 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
-            <span
-              data-ui-guide="summary-health-gauge"
-              className={`rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${scoreMeta.text}`}
-            >
-              Điểm {score}/100 · {scoreMeta.label}
-            </span>
+            {(activeTab !== 'overview' || mergeGate?.recommendation === 'ready') && (
+              <span
+                data-ui-guide="summary-health-gauge"
+                className={`rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${scoreMeta.text}`}
+              >
+                Điểm review {score}/100
+              </span>
+            )}
             <span className="hidden font-mono tabular-nums md:inline">
               {run.summary.totalFiles} file → {reviewableUnitCount} nhóm
               {run.summary.noiseFilesCollapsed > 0
@@ -619,212 +624,246 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
             />
           ) : (
             <div className="space-y-5">
-              {/* 0. Merge Readiness Gate */}
-              {mergeGate && <MergeReadinessStrip gate={mergeGate} />}
-
-          {/* 1. Feature Clusters Grid */}
-          <section>
-            <div className="mb-2.5 flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                <FolderGit2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
-                <span>Cụm tính năng (Bấm để lọc Sidebar)</span>
-              </div>
-              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                {clusterStats.length} cluster
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-              {clusterStats.map((c) => {
-                const risk = RISK_META[c.maxRiskTier];
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => {
-                      onSelectCluster(c.name);
-                      onClose();
-                    }}
-                    className="prism-card group flex flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:bg-[var(--bg-surface-2)]/75"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
-                        <span className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
-                          {c.name}
-                        </span>
-                      </div>
-                      {c.pendingCount > 0 && (
-                        <span className="shrink-0 rounded-full bg-amber-500/18 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                          {c.pendingCount} chờ
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center justify-between font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
-                      <span>
-                        {c.unitCount} nhóm · {c.fileCount} file
-                      </span>
-                      <span>
-                        <span className="text-emerald-700 dark:text-emerald-400">+{c.additions}</span>{' '}
-                        <span className="text-rose-700 dark:text-rose-400">-{c.deletions}</span>
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* 2. Bottom 2-Column Split: Top 5 Hotspots & Repo DNA/Drift Summary */}
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {/* Top 5 Risk & Blast Radius Hotspots */}
-            <section className="prism-card rounded-xl p-3.5">
-              <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                <Radio className="h-3.5 w-3.5 text-rose-700 dark:text-rose-300" />
-                <span>Top 5 Rủi ro &amp; Ảnh hưởng ngoài PR</span>
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                {topHotspots.map(({ unit: u, liveFindingCount }) => {
-                  const risk = RISK_META[u.riskTier];
-                  const extCallers = u.blastRadius.filter((c) => !c.inPr).length;
-                  return (
-                    <button
-                      key={u.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectUnit(u.id);
-                        onClose();
-                      }}
-                      className="group flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/55 px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
-                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                            {u.name}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
-                          <span className="font-mono">{u.featureCluster}</span>
-                          <span>·</span>
-                          <span className="font-mono tabular-nums">{liveFindingCount} lỗi</span>
-                          {extCallers > 0 && (
-                            <>
-                              <span>·</span>
-                              <span className="inline-flex items-center gap-0.5 font-semibold text-rose-700 dark:text-rose-300">
-                                <AlertTriangle className="h-2.5 w-2.5" />
-                                {extCallers} ngoài PR
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                      <span
-                        className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums ${risk.pillClass}`}
-                      >
-                        {u.riskScore}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-
-            {/* Repo DNA Duplicates & Consistency Drift Summary */}
-            <section className="prism-card flex flex-col gap-3 rounded-xl p-3.5">
-              <div>
-                <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Dna className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
-                    Trùng lặp Repo DNA
-                  </span>
-                  <span className="font-mono text-[10.5px] text-amber-700 tabular-nums dark:text-amber-300">
-                    {run.duplicates.length} mục
-                  </span>
-                </div>
-                {run.duplicates.length === 0 ? (
-                  <p className="text-[11px] text-[var(--text-muted)]">
-                    Không phát hiện constant, enum hoặc helper bị trùng lặp trong PR này.
-                  </p>
-                ) : (
-                  <div className="flex flex-col gap-1">
-                    {(showAllDuplicates ? run.duplicates : run.duplicates.slice(0, 4)).map((dup, idx) => (
-                      <button
-                        key={`${dup.newFilePath}-${dup.newSymbol}-${idx}`}
-                        type="button"
-                        onClick={() => {
-                          handleNormalizedJumpToFile(dup.newFilePath);
+              {mergeGate && (
+                <MergeReadinessStrip
+                  gate={mergeGate}
+                  focusIssues
+                  action={<PrIssueCommentAction key={run.id} run={run} gate={mergeGate} />}
+                  renderDetails={(check) => (
+                    <PrMergeDiagnostics
+                      key={`${run.id}-${check.id}`}
+                      run={run}
+                      checkId={check.id}
+                      onOpenLocation={({ filePath, line, code, message }) => {
+                        const path = normalizeJumpFilePath(filePath);
+                        const changed = run.units.some((unit) =>
+                          unit.files.some((file) => normalizeJumpFilePath(file.path) === path)
+                        );
+                        if (changed) {
+                          handleNormalizedJumpToFile(path, line);
                           onClose();
-                        }}
-                        className="group flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/55 px-2.5 py-1.5 text-left text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
-                      >
-                        <div className="flex min-w-0 items-center gap-1.5 font-mono">
-                          <span className="truncate font-semibold text-amber-700 dark:text-amber-300">
-                            {dup.newSymbol}
-                          </span>
-                          <ArrowRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                          <span className="truncate text-emerald-700 dark:text-emerald-300">
-                            {fileBasename(dup.existingAsset.filePath)}
-                          </span>
-                        </div>
-                        <span className="shrink-0 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
-                          {Math.round(dup.similarity * 100)}%
-                        </span>
-                      </button>
-                    ))}
-                    {run.duplicates.length > 4 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowAllDuplicates((v) => !v)}
-                        className="mt-0.5 self-start rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/12 dark:text-amber-300"
-                      >
-                        {showAllDuplicates
-                          ? 'Thu gọn danh sách trùng lặp'
-                          : `+${run.duplicates.length - 4} mục khác (xem tất cả ${run.duplicates.length})`}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
+                        } else if (onPeekExternalFile) {
+                          onPeekExternalFile(path, line, code ?? fileBasename(path), message);
+                        } else {
+                          onOpenInEditor?.(path, line);
+                        }
+                      }}
+                    />
+                  )}
+                />
+              )}
 
-              <div className="pt-2">
-                <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
-                  <span className="inline-flex items-center gap-1.5">
-                    <GitFork className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
-                    Trục lệch chuẩn (Consistency Drift)
-                  </span>
-                  <span className="font-mono text-[10.5px] text-violet-700 tabular-nums dark:text-violet-300">
-                    {allDriftAxes.length} trục
-                  </span>
-                </div>
-                {allDriftAxes.length === 0 ? (
-                  <p className="text-[11px] text-[var(--text-muted)]">
-                    Code trong PR đồng nhất 100% với chuẩn Repo DNA.
-                  </p>
-                ) : (
-                  <div className="flex flex-col gap-1.5">
-                    {allDriftAxes.map((m) => (
-                      <div
-                        key={m.id}
-                        className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/55 px-2.5 py-1.5 text-[11px]"
-                      >
-                        <div className="min-w-0">
-                          <span className="font-medium text-[var(--text-primary)]">{m.name}</span>
-                          <span className="ml-1.5 text-[10px] text-[var(--text-muted)]">
-                            Chuẩn: <code className="font-mono">{m.canonicalLabel}</code>
+              <details className="group/context">
+                <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] [&::-webkit-details-marker]:hidden">
+                  <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 transition-transform group-open/context:rotate-90" />
+                  Bối cảnh PR
+                </summary>
+                <div className="mt-3 space-y-4">
+                  {/* 1. Feature Clusters Grid */}
+                  <section>
+                    <div className="mb-2.5 flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                        <FolderGit2 className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+                        <span>Cụm tính năng</span>
+                      </div>
+                      <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                        {clusterStats.length} cluster
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                      {clusterStats.map((c) => {
+                        const risk = RISK_META[c.maxRiskTier];
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => {
+                              onSelectCluster(c.name);
+                              onClose();
+                            }}
+                            className="prism-card group flex flex-col gap-1.5 rounded-xl p-3 text-left transition-all hover:bg-[var(--bg-surface-2)]/75"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
+                                <span className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
+                                  {c.name}
+                                </span>
+                              </div>
+                              {c.pendingCount > 0 && (
+                                <span className="shrink-0 rounded-full bg-amber-500/18 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                                  {c.pendingCount} chờ
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center justify-between font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                              <span>
+                                {c.unitCount} nhóm · {c.fileCount} file
+                              </span>
+                              <span>
+                                <span className="text-emerald-700 dark:text-emerald-400">+{c.additions}</span>{' '}
+                                <span className="text-rose-700 dark:text-rose-400">-{c.deletions}</span>
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  {/* 2. Bottom 2-Column Split: Top 5 Hotspots & Repo DNA/Drift Summary */}
+                  <div className={`grid grid-cols-1 gap-4 ${run.duplicates.length || allDriftAxes.length ? 'lg:grid-cols-2' : ''}`}>
+                    {/* Top 5 Risk & Blast Radius Hotspots */}
+                    <section className="prism-card rounded-xl p-3.5">
+                      <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                        <Radio className="h-3.5 w-3.5 text-rose-700 dark:text-rose-300" />
+                        <span>Top 5 Rủi ro &amp; Ảnh hưởng ngoài PR</span>
+                      </div>
+
+                      <div className="flex flex-col gap-1.5">
+                        {topHotspots.map(({ unit: u, liveFindingCount }) => {
+                          const risk = RISK_META[u.riskTier];
+                          const extCallers = u.blastRadius.filter((c) => !c.inPr).length;
+                          return (
+                            <button
+                              key={u.id}
+                              type="button"
+                              onClick={() => {
+                                onSelectUnit(u.id);
+                                onClose();
+                              }}
+                              className="group flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/55 px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className={`h-2 w-2 shrink-0 rounded-full ${risk.dotClass}`} />
+                                  <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                    {u.name}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
+                                  <span className="font-mono">{u.featureCluster}</span>
+                                  <span>·</span>
+                                  <span className="font-mono tabular-nums">{liveFindingCount} lỗi</span>
+                                  {extCallers > 0 && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="inline-flex items-center gap-0.5 font-semibold text-rose-700 dark:text-rose-300">
+                                        <AlertTriangle className="h-2.5 w-2.5" />
+                                        {extCallers} ngoài PR
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                              <span
+                                className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums ${risk.pillClass}`}
+                              >
+                                {u.riskScore}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+
+                    {/* Repo DNA Duplicates & Consistency Drift Summary */}
+                    {(run.duplicates.length > 0 || allDriftAxes.length > 0) && <section className="prism-card flex flex-col gap-3 rounded-xl p-3.5">
+                      <div>
+                        <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Dna className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
+                            Trùng lặp Repo DNA
+                          </span>
+                          <span className="font-mono text-[10.5px] text-amber-700 tabular-nums dark:text-amber-300">
+                            {run.duplicates.length} mục
                           </span>
                         </div>
-                        <span className="shrink-0 rounded-full bg-violet-500/18 px-2 py-0 font-mono text-[10px] font-bold text-violet-700 tabular-nums dark:text-violet-300">
-                          Lệch {m.driftScore}%
-                        </span>
+                        {run.duplicates.length === 0 ? (
+                          <p className="text-[11px] text-[var(--text-muted)]">
+                            Không phát hiện constant, enum hoặc helper bị trùng lặp trong PR này.
+                          </p>
+                        ) : (
+                          <div className="flex flex-col gap-1">
+                            {(showAllDuplicates ? run.duplicates : run.duplicates.slice(0, 4)).map((dup, idx) => (
+                              <button
+                                key={`${dup.newFilePath}-${dup.newSymbol}-${idx}`}
+                                type="button"
+                                onClick={() => {
+                                  handleNormalizedJumpToFile(dup.newFilePath);
+                                  onClose();
+                                }}
+                                className="group flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/55 px-2.5 py-1.5 text-left text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
+                              >
+                                <div className="flex min-w-0 items-center gap-1.5 font-mono">
+                                  <span className="truncate font-semibold text-amber-700 dark:text-amber-300">
+                                    {dup.newSymbol}
+                                  </span>
+                                  <ArrowRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                                  <span className="truncate text-emerald-700 dark:text-emerald-300">
+                                    {fileBasename(dup.existingAsset.filePath)}
+                                  </span>
+                                </div>
+                                <span className="shrink-0 font-mono text-[10px] font-bold text-amber-700 tabular-nums dark:text-amber-300">
+                                  {Math.round(dup.similarity * 100)}%
+                                </span>
+                              </button>
+                            ))}
+                            {run.duplicates.length > 4 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowAllDuplicates((v) => !v)}
+                                className="mt-0.5 self-start rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/12 dark:text-amber-300"
+                              >
+                                {showAllDuplicates
+                                  ? 'Thu gọn danh sách trùng lặp'
+                                  : `+${run.duplicates.length - 4} mục khác (xem tất cả ${run.duplicates.length})`}
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    ))}
+
+                      <div className="pt-2">
+                        <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <GitFork className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300" />
+                            Trục lệch chuẩn (Consistency Drift)
+                          </span>
+                          <span className="font-mono text-[10.5px] text-violet-700 tabular-nums dark:text-violet-300">
+                            {allDriftAxes.length} trục
+                          </span>
+                        </div>
+                        {allDriftAxes.length === 0 ? (
+                          <p className="text-[11px] text-[var(--text-muted)]">
+                            Code trong PR đồng nhất 100% với chuẩn Repo DNA.
+                          </p>
+                        ) : (
+                          <div className="flex flex-col gap-1.5">
+                            {allDriftAxes.map((m) => (
+                              <div
+                                key={m.id}
+                                className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/55 px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div className="min-w-0">
+                                  <span className="font-medium text-[var(--text-primary)]">{m.name}</span>
+                                  <span className="ml-1.5 text-[10px] text-[var(--text-muted)]">
+                                    Chuẩn: <code className="font-mono">{m.canonicalLabel}</code>
+                                  </span>
+                                </div>
+                                <span className="shrink-0 rounded-full bg-violet-500/18 px-2 py-0 font-mono text-[10px] font-bold text-violet-700 tabular-nums dark:text-violet-300">
+                                  Lệch {m.driftScore}%
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </section>}
                   </div>
-                )}
-              </div>
-            </section>
-          </div>
+                </div>
+              </details>
             </div>
           )}
       </div>

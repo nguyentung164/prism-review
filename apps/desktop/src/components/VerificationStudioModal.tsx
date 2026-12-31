@@ -154,7 +154,7 @@ const CATEGORY_META: Record<PrTestCaseCategory, { label: string; badgeClass: str
     badgeClass: 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
   },
   'api-contract': {
-    label: 'API Contract',
+    label: 'API',
     badgeClass: 'bg-indigo-500/14 text-indigo-700 dark:text-indigo-300'
   },
   'console-health': {
@@ -743,7 +743,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               ? 'failed'
               : mergedTotals.healed > 0
                 ? 'healed'
-                : 'passed'
+                : mergedTotals.passed > 0 ? 'passed' : 'skipped'
         };
       }
 
@@ -753,7 +753,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
       if (!isSingleRun && finalVerification.results.length > 0) {
         const firstFailed = finalVerification.results.find((r) => r.status === 'failed');
         const firstHealed = finalVerification.results.find((r) => r.status === 'healed');
-        const target = firstFailed ?? firstHealed ?? finalVerification.results[0];
+        const firstUncovered = finalVerification.results.find((r) => r.apiObservation?.unobservedPaths.length);
+        const target = firstFailed ?? firstHealed ?? firstUncovered ?? finalVerification.results[0];
         if (target) setSelectedTestCaseId(target.testCaseId);
       }
 
@@ -763,8 +764,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         result.status === 'failed' ||
         result.totals.failed > 0 ||
         Boolean(result.fallbackReason);
+      const skipped = result.results.filter((item) => item.status === 'skipped').length;
       onNotify?.({
-        kind: isFailedOrUnreachable ? 'error' : 'success',
+        kind: isFailedOrUnreachable ? 'error' : skipped > 0 ? 'info' : 'success',
         title:
           result.status === 'failed' && result.totals.failed === 0
             ? 'Không thể kết nối Live URL để chạy E2E'
@@ -772,6 +774,8 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
               ? 'Live URL không truy cập được (đã fallback Sandbox)'
               : result.totals.failed > 0
                 ? `Chromium E2E: ${result.totals.failed}/${result.totals.total} kịch bản lỗi`
+                : skipped > 0
+                  ? `Chromium E2E · ${result.totals.passed + result.totals.healed} đạt, ${skipped} chưa xác minh`
                 : result.totals.healed > 0
                   ? `Chromium E2E Xanh · Autify tự chữa ${result.totals.healed} kịch bản`
                   : `Chromium E2E Pass ${result.totals.passed}/${result.totals.total}`,
@@ -820,7 +824,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         description:
           report.brokenSelectorsFound > 0
             ? `Phát hiện ${report.brokenSelectorsFound} selector cần tự chữa`
-            : 'Tất cả selector đều tương thích với thay đổi PR'
+            : 'Không phát hiện selector cần sửa trong các file đã quét.'
       });
     } catch (err) {
       if (activeRunIdRef.current !== originRunId || healingReqSeqRef.current !== reqSeq) {
@@ -1080,7 +1084,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
           ? 'bg-rose-500/16 text-rose-700 dark:text-rose-300'
           : verification.totals.healed > 0
             ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
-            : 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300';
+            : ok < verification.totals.total
+              ? 'bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
+              : 'bg-emerald-500/16 text-emerald-700 dark:text-emerald-300';
       return { text: `${ok}/${verification.totals.total}`, tone };
     }
     if (testPlan) {
@@ -1192,6 +1198,9 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
         /live url|econnrefused|timeout|không kết nối|unreachable/i.test(e2eError ?? ''))
   );
   const isLiveE2eScreenshot = verification?.browserInfo.mode === 'chromium-live';
+  const unobservedApiCount = new Set(verification?.results.flatMap((result) =>
+    result.apiObservation?.unobservedPaths ?? [],
+  )).size;
 
   const studioSurface = (
     <>
@@ -1771,6 +1780,13 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]'
                           }
                         />
+                        {unobservedApiCount > 0 && (
+                          <KpiPill
+                            label="API chưa xác minh"
+                            value={unobservedApiCount}
+                            toneClass="bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                          />
+                        )}
                         <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]">
                           <Clock className="h-3 w-3 opacity-70" />
                           {formatDuration(verification.durationMs)}
@@ -1865,7 +1881,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                         Chưa phát hiện kịch bản E2E tự động cho PR này
                       </p>
                       <p className="text-[11px] text-[var(--text-muted)]">
-                        PR có thể chỉ thay đổi file cấu hình hoặc tài liệu không ảnh hưởng giao diện.
+                        Chưa xác định được route ứng dụng gắn với các thay đổi của PR.
                       </p>
                     </div>
                   ) : (
@@ -2334,6 +2350,35 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                               </div>
                             )}
 
+                            {selectedResult?.apiObservation && (
+                              <div className="flex flex-col gap-2 rounded-xl bg-[var(--bg-surface-2)]/55 px-3.5 py-2.5 text-xs">
+                                <span className="font-semibold text-[var(--text-primary)]">Phản hồi API ghi nhận</span>
+                                {selectedResult.apiObservation.responses.length ? (
+                                  <ul className="max-h-32 space-y-1 overflow-auto break-all font-mono text-[var(--text-secondary)]">
+                                    {selectedResult.apiObservation.responses.map(({ method, path, statusCode }) => (
+                                      <li key={`${method} ${path} ${statusCode}`}>{statusCode} {method} {path}</li>
+                                    ))}
+                                  </ul>
+                                ) : (
+                                  <p className="text-[var(--text-muted)]">
+                                    {selectedResult.apiObservation.skipReason === 'sandbox'
+                                      ? 'Chạy Live App để ghi nhận phản hồi API.'
+                                      : 'Kịch bản chưa ghi nhận phản hồi API nào.'}
+                                  </p>
+                                )}
+                                {selectedResult.apiObservation.unobservedPaths.length > 0 && (
+                                  <details className="text-[var(--text-secondary)]">
+                                    <summary className="cursor-pointer">
+                                      Chưa xác minh {selectedResult.apiObservation.unobservedPaths.length} endpoint
+                                    </summary>
+                                    <ul className="mt-1 max-h-32 space-y-1 overflow-auto break-all font-mono">
+                                      {selectedResult.apiObservation.unobservedPaths.map((endpoint) => <li key={endpoint}>{endpoint}</li>)}
+                                    </ul>
+                                  </details>
+                                )}
+                              </div>
+                            )}
+
                             {/* AFTER RUN: Diagnostics List */}
                             {selectedResult && selectedResult.diagnostics.length > 0 && (
                               <div className="flex flex-col gap-2">
@@ -2523,6 +2568,13 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                     </div>
                   )}
 
+                  {selfHealingReport?.truncated && (
+                    <p className="flex items-center gap-2 rounded-xl bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200" role="status">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      Đã đạt giới hạn quét. Kết quả chỉ áp dụng cho các file đã kiểm tra.
+                    </p>
+                  )}
+
                   {loadingSelfHealing && !selfHealingReport && mergedSelfHealingProposals.length === 0 ? (
                     <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-2xl bg-[var(--bg-surface)]/65 py-16 text-center">
                       <Loader2 className="h-7 w-7 animate-spin text-violet-600 dark:text-violet-300" />
@@ -2537,13 +2589,10 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
                           <ShieldCheck className="h-6 w-6" />
                         </div>
                         <h3 className="text-sm font-semibold text-emerald-800 dark:text-emerald-200">
-                          Không phát hiện selector .spec nào bị vỡ bởi thay đổi template trong PR này
+                          Không phát hiện selector cần sửa trong các file đã quét
                         </h3>
                         <p className="max-w-lg text-xs leading-relaxed text-[var(--text-secondary)]">
-                          Đã quét {selfHealingReport?.scannedSpecFiles ?? 0} file kiểm thử (.spec) và đối
-                          chiếu toàn bộ thuộc tính <code className="font-mono">data-testid</code>,{' '}
-                          <code className="font-mono">aria-label</code>, class CSS &amp; role trong
-                          PR. Toàn bộ bộ locator hiện tại đều an toàn.
+                          Đã đối chiếu {selfHealingReport?.scannedSpecFiles ?? 0} file kiểm thử với thay đổi template trong PR.
                         </p>
                       </div>
 
@@ -3152,7 +3201,7 @@ const TestStatusPill: React.FC<{ status: PrTestCaseResult['status'] }> = ({ stat
   }
   return (
     <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
-      Bỏ qua
+      Chưa xác minh
     </span>
   );
 };

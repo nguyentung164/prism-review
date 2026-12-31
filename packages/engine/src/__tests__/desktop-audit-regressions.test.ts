@@ -22,7 +22,9 @@ import {
   analyzeSemanticDiff,
   applyFindingFixToLocalFile,
   compileNaturalLanguageRule,
+  detectLocalChromiumExecutable,
   extractDirectiveStatements,
+  generatePrTestPlan,
   groupIntoAngularUnits,
   importRepoRules,
   isFindingSuppressed,
@@ -345,6 +347,35 @@ esac
         expect(JSON.parse(await fs.readFile(publishPayload, 'utf8'))).toMatchObject({
           commit_id: head, event: 'REQUEST_CHANGES'
         });
+
+        const publish = async (mode: 'approve' | 'comment') => {
+          const response = await fetch(`http://127.0.0.1:${port}/api/runs/${remote.id}/publish-github`, {
+            method: 'POST',
+            headers: { 'X-Prism-Token': token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode, findingIds: [], summaryBody: 'Review #42' })
+          });
+          expect(response.status).toBe(200);
+          return response.json();
+        };
+        await fs.unlink(publishPayload);
+        db.saveRun({
+          ...remote,
+          compilerCheck: {
+            ran: true, tool: 'tsc', totalErrors: 1, brokenExternalCallers: 0, durationMs: 40
+          }
+        });
+        expect(await publish('approve')).toMatchObject({
+          success: false, postedComments: 0, skippedComments: 0,
+          error: expect.stringContaining('tsc: 1 lỗi biên dịch')
+        });
+        await expect(fs.stat(publishPayload)).rejects.toMatchObject({ code: 'ENOENT' });
+
+        expect(await publish('comment')).toMatchObject({ success: true });
+        expect(JSON.parse(await fs.readFile(publishPayload, 'utf8'))).toMatchObject({ event: 'COMMENT' });
+
+        db.saveRun(remote);
+        expect(await publish('approve')).toMatchObject({ success: true });
+        expect(JSON.parse(await fs.readFile(publishPayload, 'utf8'))).toMatchObject({ event: 'APPROVE' });
       }
     } finally {
       if (previousPath === undefined) delete process.env.PATH;
@@ -785,6 +816,128 @@ esac
     await expect(
       undoVerificationHealBackup('vheal-bak-nonexistent123', { backupBaseDir: repoDir }),
     ).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it('fails live verification on a redirect, document error, or unobserved API response', async ({ skip }) => {
+    if (!(await detectLocalChromiumExecutable()).executablePath) skip();
+    const server = http.createServer((req, res) => {
+      if (req.url === '/inventory') {
+        res.writeHead(302, { Location: '/login?redirect=/inventory' }).end();
+      } else if (req.url === '/missing') {
+        res.writeHead(404).end('Missing');
+      } else if (req.url === '/api/items') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end('[]');
+      } else {
+        const script = req.url === '/with-api' ? '<script>fetch("/api/items")</script>' : '';
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+          .end(`<!doctype html><link rel="icon" href="data:,"><main>Inventory</main>${script}`);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    try {
+      const run = makeMinimalRun();
+      const common = {
+        title: 'Inventory test',
+        description: 'Inspect the inventory route',
+        category: 'api-contract',
+        priority: 'high',
+        sourceFilePath: 'src/inventory.ts',
+        relatedFindingIds: [],
+        playwrightCode: '',
+      } as const;
+      const testCases: PrTestPlan['testCases'] = ['/inventory', '/missing', '/without-api', '/with-api']
+        .map((routePath) => ({
+          ...common,
+          relatedFindingIds: [],
+          id: routePath,
+          routePath,
+          steps: [{ action: 'goto', value: routePath, label: 'Open inventory' }],
+          assertions: [{ kind: 'no-5xx', target: '/api/items', description: 'Observe inventory API' }],
+        }));
+      const plan: PrTestPlan = {
+        id: 'live-route-and-api',
+        runId: run.id,
+        repoPath: run.repoPath,
+        generatedAt: new Date().toISOString(),
+        baseUrl,
+        detectedFramework: 'angular',
+        detectedRoutes: [],
+        testCases,
+        fullPlaywrightSpec: '',
+      };
+      const result = await runPrRuntimeVerification(run, plan, { baseUrl });
+      expect(result.browserInfo.mode).toBe('chromium-live');
+      expect(result.results.map((item) => item.status)).toEqual(['failed', 'failed', 'failed', 'passed']);
+      expect(result.results[0]!.diagnostics[0]!.message).toContain('opened /login');
+      expect(result.results[1]!.diagnostics).toContainEqual(expect.objectContaining({ statusCode: 404 }));
+      expect(result.results[2]!.diagnostics[0]!.message).toContain('No API response observed');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('reports actual API traffic separately from endpoints without a trigger in the generated plan', async ({ skip }) => {
+    if (!(await detectLocalChromiumExecutable()).executablePath) skip();
+    const server = http.createServer((req, res) => {
+      if (req.url === '/api/items' || req.url === '/api/locations' || req.url === '/assets/labels.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end('[]');
+        return;
+      }
+      if (req.url === '/api/unavailable') {
+        res.writeHead(503).end('Unavailable');
+        return;
+      }
+      const startup = req.url === '/observed'
+        ? 'fetch("/api/items")'
+        : req.url === '/with-error' ? 'fetch("/api/unavailable")' : '';
+      res.writeHead(200, { 'Content-Type': 'text/html' }).end(
+        `<!doctype html><link rel="icon" href="data:,"><button id="change">Change</button>
+        <script>fetch('/assets/labels.json'); ${startup}; document.querySelector('#change').onclick = () => fetch('/api/locations');</script>`,
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    try {
+      const route = makeAddedDiffFile('src/app/app.routes.ts', "export const routes = [{ path: 'observed', component: ItemsView }];");
+      const service = makeAddedDiffFile('src/app/services/items.service.ts', "export const items = '/api/items';\nexport const locations = '/api/locations';");
+      const run = makeMinimalRun({
+        units: [
+          makeUnit({ id: 'route', files: [route] }),
+          makeUnit({ id: 'svc', name: 'ItemsService', kind: 'service', files: [service] }),
+        ],
+      });
+      const plan = generatePrTestPlan(run, { baseUrl });
+      const probe = plan.testCases.find((test) => test.apiObservation)!;
+      expect(probe.apiObservation?.candidatePaths).toEqual(['/api/items', '/api/locations']);
+      expect(probe.assertions).not.toContainEqual(expect.objectContaining({ target: '/api/items' }));
+      expect(probe.playwrightCode).toContain('test.skip(observedPaths.size === 0');
+
+      const routeCase = (routePath: string) => ({
+        ...probe, id: routePath, routePath,
+        steps: [{ ...probe.steps[0]!, value: routePath }, ...probe.steps.slice(1)],
+      });
+      const triggered = routeCase('/triggered');
+      triggered.steps.splice(1, 0, { action: 'click', selector: '#change', label: 'Change selection' });
+      plan.testCases = [probe, routeCase('/no-api'), routeCase('/with-error'), triggered];
+      const result = await runPrRuntimeVerification(run, plan, { baseUrl, enableSelfHealing: false });
+      expect(result.results.map((item) => item.status)).toEqual(['passed', 'skipped', 'failed', 'passed']);
+      expect(result.results[0]?.apiObservation).toEqual({
+        responses: [{ method: 'GET', path: '/api/items', statusCode: 200 }],
+        unobservedPaths: ['/api/locations'],
+      });
+      expect(result.results[1]?.apiObservation?.skipReason).toBe('no-api-responses');
+      expect(result.results[2]?.apiObservation?.responses).toContainEqual({
+        method: 'GET', path: '/api/unavailable', statusCode: 503,
+      });
+      expect(result.results[3]?.apiObservation?.unobservedPaths).toEqual(['/api/items']);
+
+      const sandbox = await runPrRuntimeVerification(run, { ...plan, testCases: [probe] });
+      expect(sandbox.status).toBe('skipped');
+      expect(sandbox.results[0]?.apiObservation?.skipReason).toBe('sandbox');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
   });
 
   it('DESK-C10 & Q-04: Repo DNA enforces >= 5 valid samples AND >= 75% dominance and reads baseRef cleanly', async () => {

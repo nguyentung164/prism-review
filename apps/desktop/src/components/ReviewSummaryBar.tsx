@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCheck,
@@ -12,13 +12,14 @@ import {
   PanelRight,
   Radar,
   RotateCw,
+  ScanLine,
   Sparkles,
   Unplug,
   Wand2,
   X,
   XCircle
 } from 'lucide-react';
-import { describeStack, type FindingSeverity, type ReviewRun, type StaticCoverage } from '@prism/shared';
+import type { FindingSeverity, ReviewRun } from '@prism/shared';
 import {
   formatCategorySelectionLabel,
   formatCompactDiffStat,
@@ -31,55 +32,8 @@ import {
   type ReviewCategoryFilter
 } from '../utils/format';
 import type { VerificationStudioTab } from './VerificationStudioModal';
-import { AnimatedNumber, MotionAccordion } from './motion/PrismMotion';
-
-const COVERAGE_LEVEL: Record<StaticCoverage['languages'][number]['level'], string> = {
-  compiler: 'kiểm tra kiểu và cú pháp',
-  syntax: 'kiểm tra cú pháp',
-  pattern: 'kiểm tra theo mẫu',
-  none: 'chưa kiểm tra tĩnh'
-};
-
-/** Says how deeply each language was checked, so silence on a file is not mistaken for approval. */
-function StaticCoverageStrip({ coverage }: { coverage: StaticCoverage }) {
-  const unchecked = coverage.languages.filter((l) => l.level === 'none');
-  return (
-    <details className="group/coverage shrink-0 border-b border-current/10 bg-[var(--bg-surface)] text-xs text-[var(--text-secondary)]">
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 hover:bg-[var(--bg-hover)] [&::-webkit-details-marker]:hidden">
-        <ChevronRight size={14} className="shrink-0 group-open/coverage:rotate-90" />
-        <span className="shrink-0 font-medium text-[var(--text-primary)]">Phạm vi kiểm tra tĩnh</span>
-        <span className="truncate">
-          {coverage.languages.map((l) => `${l.language} · ${l.files} file`).join('  /  ')}
-        </span>
-        {unchecked.length > 0 && (
-          <span className="flex min-w-0 items-center gap-1 text-amber-500">
-            <AlertTriangle size={13} />
-            <span className="truncate">Chưa kiểm tra: {unchecked.map((l) => l.language).join(', ')}</span>
-          </span>
-        )}
-      </summary>
-      <div className="max-h-40 space-y-1.5 overflow-auto pb-2 pl-[34px] pr-3 [overflow-wrap:anywhere]">
-        {coverage.languages.map((l) => (
-          <div key={`${l.language}-${l.level}`} className="flex flex-wrap items-center gap-x-2">
-            <span className="font-medium text-[var(--text-primary)]">{l.language}</span>
-            <span>{l.files} file</span>
-            <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5">{COVERAGE_LEVEL[l.level]}</span>
-            {!!l.incomplete && <span className="text-amber-500">{l.incomplete} file chỉ đọc được một phần</span>}
-          </div>
-        ))}
-        {coverage.projects?.map((project) => (
-          <div key={`${project.root}-${project.stack[0]?.source ?? ''}`} className="flex flex-wrap items-baseline gap-x-3">
-            <code className="text-[11px]">{project.root === '.' ? 'Gốc repo' : project.root}</code>
-            <span>{describeStack(project.stack)}</span>
-          </div>
-        ))}
-        {coverage.notes.map((note) => (
-          <div key={note}>{note}</div>
-        ))}
-      </div>
-    </details>
-  );
-}
+import { AnimatedNumber, MotionAccordion, MotionPopover } from './motion/PrismMotion';
+import { StaticCoveragePanel } from './StaticCoveragePanel';
 
 const PRIORITY_STRIP_COLLAPSED_KEY = 'prism-priority-strip-collapsed';
 
@@ -183,6 +137,46 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     const [barWidth, setBarWidth] = useState<number>(() =>
       quantizeSummaryBarWidth(typeof window !== 'undefined' ? window.innerWidth : 1440)
     );
+
+    const [coverageOpen, setCoverageOpen] = useState(false);
+    const coverageId = useId();
+    const coverageButtonRef = useRef<HTMLButtonElement>(null);
+    const coveragePanelRef = useRef<HTMLDivElement>(null);
+    const coverage = !zenMode && run.staticCoverage?.languages.length ? run.staticCoverage : undefined;
+    const hasCoverageGaps = coverage?.languages.some(({ level, incomplete }) => level === 'none' || incomplete);
+    const coverageLabel = hasCoverageGaps ? 'Phạm vi kiểm tra tĩnh · Có file chưa kiểm tra đầy đủ' : 'Phạm vi kiểm tra tĩnh';
+    const showCoverageLabel = barWidth >= 1380;
+
+    useEffect(() => {
+      if (!coverage || !coverageOpen) return;
+
+      const dismissOutside = (event: Event) => {
+        const target = event.target;
+        if (!(target instanceof Node)) return;
+        if (!coverageButtonRef.current?.contains(target) && !coveragePanelRef.current?.contains(target)) {
+          setCoverageOpen(false);
+        }
+      };
+      const onEscape = (event: KeyboardEvent) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        setCoverageOpen(false);
+        coverageButtonRef.current?.focus();
+      };
+
+      document.addEventListener('pointerdown', dismissOutside);
+      document.addEventListener('focusin', dismissOutside);
+      document.addEventListener('keydown', onEscape, true);
+      return () => {
+        document.removeEventListener('pointerdown', dismissOutside);
+        document.removeEventListener('focusin', dismissOutside);
+        document.removeEventListener('keydown', onEscape, true);
+      };
+    }, [coverage, coverageOpen]);
+
+    useEffect(() => {
+      setCoverageOpen(false);
+    }, [run.id, zenMode]);
 
     useEffect(() => {
       const el = barRef.current;
@@ -379,15 +373,12 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
     const showPriorityStrip = !zenMode && !priorityCollapsed && priorityItemCount >= 2;
 
     return (
-      <div className="flex shrink-0 flex-col">
+      <div className="relative z-40 flex shrink-0 flex-col">
         {!!run.astWarnings?.length && (
           <details className="max-h-32 overflow-auto bg-amber-500/10 px-3 py-1 text-xs text-amber-600">
             <summary className="cursor-pointer">Kiểm tra AST chưa đầy đủ · Xem cảnh báo</summary>
             {run.astWarnings.map(message => <div key={message}>{message}</div>)}
           </details>
-        )}
-        {!!run.staticCoverage?.languages.length && !zenMode && (
-          <StaticCoverageStrip coverage={run.staticCoverage} />
         )}
         {/* Main 40px Responsive Executive Triage Summary Bar (zero horizontal clipping down to 720px) */}
         <div
@@ -766,8 +757,56 @@ export const ReviewSummaryBar: React.FC<ReviewSummaryBarProps> = React.memo(
                 )}
               </button>
             )}
+            {coverage && (
+              <button
+                ref={coverageButtonRef}
+                type="button"
+                aria-label={coverageLabel}
+                aria-expanded={coverageOpen}
+                aria-controls={coverageOpen ? coverageId : undefined}
+                title={coverageLabel}
+                onClick={() => setCoverageOpen((open) => !open)}
+                className={`relative inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-500 ${
+                  showCoverageLabel ? 'px-2' : 'w-7'
+                } ${
+                  coverageOpen
+                    ? 'bg-violet-500/16 text-violet-700 dark:text-violet-300'
+                    : hasCoverageGaps
+                      ? 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <ScanLine aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                {showCoverageLabel && (
+                  <>
+                    <span className="whitespace-nowrap">Phạm vi kiểm tra</span>
+                    <ChevronDown aria-hidden="true" className={`h-3 w-3 shrink-0 transition-transform ${coverageOpen ? 'rotate-180' : ''}`} />
+                  </>
+                )}
+                {hasCoverageGaps && (
+                  <span aria-hidden="true" className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-amber-500 ring-1 ring-[var(--bg-elevated)]" />
+                )}
+              </button>
+            )}
           </div>
         </div>
+
+        {coverage && (
+          <MotionPopover
+            open={coverageOpen}
+            role="region"
+            ariaLabel="Phạm vi kiểm tra tĩnh"
+            className="prism-modal absolute right-2.5 top-full z-10 mt-1.5 w-[min(440px,calc(100vw-20px))] rounded-xl border border-black/8 dark:border-white/10"
+          >
+            <div
+              ref={coveragePanelRef}
+              id={coverageId}
+              className="flex max-h-[min(26rem,calc(100vh-16rem))] flex-col overflow-hidden rounded-xl"
+            >
+              <StaticCoveragePanel coverage={coverage} />
+            </div>
+          </MotionPopover>
+        )}
 
         {/* Smart 1-Line Guided Priority Strip (Only expanded when there are >= 2 priority alerts) */}
         <MotionAccordion isOpen={showPriorityStrip}>

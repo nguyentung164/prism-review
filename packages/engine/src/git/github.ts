@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { buildGhAuthEnv, runWithGhRepoAuth } from './gh-auth.js';
+import { buildGhAuthEnv, resolveGhRepoAuth, runWithGhRepoAuth } from './gh-auth.js';
 import type {
   CliToolStatus,
   DeleteLocalBranchResponse,
@@ -3065,6 +3065,79 @@ export async function deletePendingGitHubReview(
       reviewId,
       error: err instanceof Error ? err.message : String(err),
     };
+  }
+}
+
+const MAX_PR_COMMENT_IMAGE_BYTES = 5 * 1024 * 1024;
+
+function decodePrCommentImage(encoded: unknown): { bytes: Buffer; extension: string } | null {
+  if (typeof encoded !== 'string' || !encoded ||
+      encoded.length > Math.ceil(MAX_PR_COMMENT_IMAGE_BYTES / 3) * 4 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return null;
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length > MAX_PR_COMMENT_IMAGE_BYTES || bytes.toString('base64') !== encoded) return null;
+
+  if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return { bytes, extension: 'png' };
+  if (bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) return { bytes, extension: 'jpg' };
+  const signature = bytes.toString('ascii', 0, 6);
+  if (signature === 'GIF87a' || signature === 'GIF89a') return { bytes, extension: 'gif' };
+  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') {
+    return { bytes, extension: 'webp' };
+  }
+  return null;
+}
+
+/** The supported gh attachment flow posts a conversation comment on the PR. */
+export async function publishGitHubImageComment(
+  run: ReviewRun,
+  summaryBody: string,
+  encodedImage: unknown
+): Promise<GitHubPublishResult> {
+  const fail = (error: string): GitHubPublishResult => ({
+    success: false, postedComments: 0, skippedComments: 0, error,
+  });
+  if (run.pr.source !== 'github-pr' || !Number.isSafeInteger(run.pr.number) || !run.pr.number || run.pr.number < 1) {
+    return fail('Lượt review này chưa liên kết với một PR GitHub.');
+  }
+
+  const prUrl = run.pr.url?.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\/?$/i);
+  const slug = prUrl && extractStrictOwnerRepo('/' + prUrl[1]);
+  if (!slug || Number(prUrl?.[2]) !== run.pr.number) {
+    return fail('Chưa xác định được URL GitHub của PR. Hãy mở lại PR trước khi gửi ảnh.');
+  }
+
+  const image = decodePrCommentImage(encodedImage);
+  if (!image) return fail('Chọn ảnh PNG, JPG, GIF hoặc WebP tối đa 5 MB.');
+  const help = await safeExec('gh', ['pr', 'comment', '--help'], { cwd: run.repoPath });
+  if (!help.ok || !help.stdout.includes('--attach')) {
+    return fail('GitHub CLI chưa hỗ trợ đính kèm ảnh. Hãy cập nhật gh, hoặc bỏ ảnh để gửi comment.');
+  }
+
+  let dir: string | undefined;
+  try {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-comment-'));
+    const bodyPath = path.join(dir, 'comment.md');
+    const imagePath = path.join(dir, `prism-evidence.${image.extension}`);
+    await Promise.all([
+      fs.writeFile(bodyPath, convertSuggestionFencesToCodeBlocks(summaryBody, ''), { mode: 0o600 }),
+      fs.writeFile(imagePath, image.bytes, { mode: 0o600 }),
+    ]);
+    const auth = await resolveGhRepoAuth(slug);
+    const result = await safeExec('gh', [
+      'pr', 'comment', `https://github.com/${slug}/pull/${run.pr.number}`,
+      '--body-file', bodyPath, '--attach', imagePath,
+    ], { cwd: run.repoPath, timeoutMs: 75_000, env: auth.env });
+    if (!result.ok) {
+      return fail(result.killed
+        ? 'GitHub chưa trả kết quả. Hãy kiểm tra PR trước khi gửi lại để tránh trùng comment.'
+        : 'Không gửi được ảnh. Kiểm tra quyền push của tài khoản GitHub hoặc bỏ ảnh để gửi comment.');
+    }
+    const url = result.stdout.trim().match(/^https:\/\/github\.com\/[^\s]+#issuecomment-\d+$/m)?.[0];
+    return { success: true, postedComments: 0, skippedComments: 0, reviewUrl: url ?? run.pr.url };
+  } catch {
+    return fail('Không thể chuẩn bị ảnh để gửi lên GitHub.');
+  } finally {
+    if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
 

@@ -67,6 +67,7 @@ import { estimateUnitsAiCost } from './ai/batch-reviewer.js';
 import { generateFixPrompt } from './ai/fix-prompt.js';
 import { createEmptyAiUsage, estimateQuickAiCost, mergeAiUsage, resolveReviewModels } from './ai/pricing.js';
 import { compileNaturalLanguageRule } from './ai/rule-compiler.js';
+import { ARCHITECTURE_GRAPH_SCHEMA_VERSION } from './analyzer/architecture-graph.js';
 import { validateAstGrepPattern } from './analyzer/ast-grep-runner.js';
 import { describeRuleScope } from './analyzer/project-profile.js';
 import { createRepoReader } from './git/repo-reader.js';
@@ -103,7 +104,7 @@ import {
   WorkspaceRunnerManager,
   type WorkingTreeWatcherHandle
 } from './git/index.js';
-import { getReviewCompletionTarget } from './git/github.js';
+import { getReviewCompletionTarget, publishGitHubImageComment } from './git/github.js';
 import { getMcpConfigSnippet } from './mcp/mcp-server.js';
 import {
   captureAuthProfileInteractive,
@@ -3822,6 +3823,36 @@ export function createPrismServer(
           return;
         }
 
+        const effectivePublishMode = body.mode ?? 'pending-draft';
+        const replyIfApprovalBlocked = async (current: ReviewRun): Promise<boolean> => {
+          if (effectivePublishMode !== 'approve') return false;
+          const gate = evaluateMergeReadiness(current);
+          if (gate.ready) return false;
+          const blockers = gate.checks
+            .filter((check) => check.blocking && !check.passed)
+            .map((check) => `${check.label} (${check.detail})`)
+            .join(', ');
+          await replyJson(200, {
+            success: false,
+            postedComments: 0,
+            skippedComments: 0,
+            error: `PR còn chốt chặn, chưa thể Approve. ${blockers}`
+          });
+          return true;
+        };
+        if (await replyIfApprovalBlocked(run)) return;
+
+        if (body.imageBase64 !== undefined) {
+          const comment = typeof body.summaryBody === 'string' ? body.summaryBody.trim() : '';
+          if (body.mode !== 'comment' || !comment || comment.length > 50_000 ||
+              !Array.isArray(body.findingIds) || body.findingIds.length > 0) {
+            await replyError(400, 'Ảnh chỉ được đính kèm vào comment tổng quan có nội dung.');
+            return;
+          }
+          await replyJson(200, await publishGitHubImageComment(run, comment, body.imageBase64));
+          return;
+        }
+
         // Respect explicit empty `findingIds: []` (summary-only review) and ALWAYS exclude shadow findings
         const targetFindings = Array.isArray(body.findingIds)
           ? run.findings.filter((f) => body.findingIds!.includes(f.id) && !f.shadow)
@@ -3844,7 +3875,14 @@ export function createPrismServer(
         const existingComments = liveComments ?? run.githubComments ?? [];
         const allPrFiles = run.units.flatMap((u) => u.files);
 
-        const effectivePublishMode = body.mode ?? 'pending-draft';
+        if (effectivePublishMode === 'approve') {
+          const latest = db.getRun(runId);
+          if (!latest) {
+            await replyError(404, `Run ${runId} not found`);
+            return;
+          }
+          if (await replyIfApprovalBlocked(latest)) return;
+        }
 
         const publishResult = await publishGitHubReview(
           run.repoPath,
@@ -3912,7 +3950,7 @@ export function createPrismServer(
         }
         const forceRefresh =
           url.searchParams.get('refresh') === '1' || staleArchGraphRuns.has(runId);
-        if (run.architectureGraph && !forceRefresh) {
+        if (run.architectureGraph?.schemaVersion === ARCHITECTURE_GRAPH_SCHEMA_VERSION && !forceRefresh) {
           await replyJson(200, run.architectureGraph);
           return;
         }
@@ -3948,7 +3986,11 @@ export function createPrismServer(
         const hydrated = await hydrateRunFileContentsWithStatus(run);
         const canRebuildGraph =
           hydrated.repoAvailable && (hydrated.hydratableCount === 0 || hydrated.hydratedCount > 0);
-        if (url.searchParams.get('refresh') === '1' || staleArchGraphRuns.has(runId)) {
+        if (
+          url.searchParams.get('refresh') === '1' ||
+          staleArchGraphRuns.has(runId) ||
+          run.architectureGraph?.schemaVersion !== ARCHITECTURE_GRAPH_SCHEMA_VERSION
+        ) {
           if (canRebuildGraph || !run.architectureGraph) {
             const freshGraph = buildArchitectureGraph(hydrated.run);
             hydrated.run.architectureGraph = freshGraph;

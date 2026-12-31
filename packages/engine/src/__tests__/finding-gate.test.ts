@@ -193,6 +193,27 @@ describe('compiler check on a nested project', () => {
     expect(await check(bad)).toMatchObject({ ran: true, totalErrors: 1 });
   });
 
+  it('preserves the exact location, message and scope of each compiler error', async () => {
+    const r = start();
+    commit(r, {
+      'web/src/b.ts': 'export const value: string = 123;\n',
+      'web/src/b.spec.ts': 'export const expected: number = "wrong";\n',
+    });
+    const report = await check(r);
+    expect(report).toMatchObject({ totalErrors: 2, testErrors: 1 });
+    expect(report.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        filePath: 'web/src/b.ts', line: 1, code: 'TS2322', scope: 'application',
+        message: "Type 'number' is not assignable to type 'string'.",
+      }),
+      expect.objectContaining({
+        filePath: 'web/src/b.spec.ts', line: 1, code: 'TS2322', scope: 'test',
+        message: "Type 'string' is not assignable to type 'number'.",
+      }),
+    ]));
+    expect(report.diagnostics).toHaveLength(report.totalErrors);
+  });
+
   it('judges the commit even when another branch is checked out', async () => {
     const r = start();
     commit(r, { 'web/src/a.ts': "import { size } from 'tiny';\nexport const a: string = size('x');\n" });

@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { ReviewRun } from '@prism/shared';
 import {
   deletePendingGitHubReview,
   extractGhApiErrorDetails,
   formatGitHubReviewPublishError,
   getExistingPendingGitHubReview,
   publishGitHubReview,
+  publishGitHubImageComment,
 } from '../git/github.js';
 
 function createTempRepoWithOrigin(): string {
@@ -36,6 +38,41 @@ describe('GitHub PR review HTTP 422 error parsing', () => {
       const dir = tmpDirs.pop()!;
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it.skipIf(process.platform === 'win32')('posts the selected image against the stored PR and removes the temporary files', async () => {
+    const dir = createTempRepoWithOrigin();
+    tmpDirs.push(dir);
+    const ghPath = path.join(dir, 'gh');
+    const argsPath = path.join(dir, 'attachment-args.json');
+    const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X51sAAAAASUVORK5CYII=';
+    fs.writeFileSync(ghPath, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('--help')) {
+  console.log('--attach');
+} else if (args[0] === 'api') {
+  console.log('main');
+} else if (args[0] === 'pr' && args[1] === 'comment') {
+  const body = args[args.indexOf('--body-file') + 1];
+  const image = args[args.indexOf('--attach') + 1];
+  fs.writeFileSync(${JSON.stringify(argsPath)}, JSON.stringify({
+    url: args[2], body, image, comment: fs.readFileSync(body, 'utf8'),
+    attached: fs.readFileSync(image).toString('base64')
+  }));
+  console.log('https://github.com/acme-org/dx-system/pull/42#issuecomment-321');
+} else process.exitCode = 1;
+`, { mode: 0o755 });
+    process.env.PATH = dir + path.delimiter + originalPath;
+    const run = { repoPath: dir, pr: { source: 'github-pr', number: 42, url: 'https://github.com/acme-org/dx-system/pull/42' } } as ReviewRun;
+    expect(await publishGitHubImageComment(run, 'Compiler failure', 'dGV4dA==')).toMatchObject({ success: false });
+    expect(fs.existsSync(argsPath)).toBe(false);
+    const result = await publishGitHubImageComment(run, 'Compiler failure', image);
+    expect(result).toMatchObject({ success: true, reviewUrl: run.pr.url + '#issuecomment-321', postedComments: 0 });
+    const sent = JSON.parse(fs.readFileSync(argsPath, 'utf8'));
+    expect(sent).toMatchObject({ url: run.pr.url, comment: 'Compiler failure', attached: image });
+    expect(fs.existsSync(sent.image)).toBe(false);
+    expect(fs.existsSync(sent.body)).toBe(false);
   });
 
   it('extracts JSON errors from stdout even when gh writes HTTP 422 status to stderr', () => {

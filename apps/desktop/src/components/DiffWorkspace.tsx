@@ -3006,7 +3006,10 @@ export const DiffWorkspace: React.FC<DiffWorkspaceProps> = React.memo(
                 </div>
 
                 {visibleCards.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-surface)]/70 px-6 py-10 text-center">
+                  <div
+                    data-testid={cardsScope === 'file' && hiddenResolvedInCardsScope > 0 ? 'diff-all-resolved-banner' : undefined}
+                    className="flex flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--bg-surface)]/70 px-6 py-10 text-center"
+                  >
                     <CheckCircle2 className="h-6 w-6 text-emerald-600 dark:text-emerald-400" />
                     <div className="text-xs font-semibold text-[var(--text-primary)]">
                       {hiddenResolvedInCardsScope > 0

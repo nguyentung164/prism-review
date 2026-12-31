@@ -46,7 +46,6 @@ import type {
   ReviewProvider,
   ReviewRun
 } from '@prism/shared';
-import { isTauri } from '../api/client';
 import { formatUsd, PROVIDER_META } from '../utils/format';
 import { CURRENT_APP_VERSION, type AppUpdateBannerState } from '../utils/updater';
 import { AiBadge } from './AiBadge';
@@ -138,6 +137,9 @@ interface TitleBarProps {
   onOpenIsolatedWorkspace?: () => void;
   isolatedWorkspaceLiveUrl?: string | null;
   isolatingActiveRun?: boolean;
+  nativeCaptionLeft?: number;
+  nativeCaptionRight?: number;
+  showFramelessControls?: boolean;
   windowMaximized?: boolean;
   onBeforeWindowResize?: () => void;
 }
@@ -145,7 +147,7 @@ interface TitleBarProps {
 const PROVIDERS: ReviewProvider[] = ['ast-only', 'claude-cli', 'codex-cli', 'both'];
 
 /**
- * Quantize effective TitleBar width (after subtracting macOS traffic-light space)
+ * Quantize effective TitleBar width (after reserving space for native window controls)
  * into discrete responsive breakpoint buckets down to 720px so dragging window width
  * or double-clicking to maximize/restore only triggers a React re-render when an
  * actual toolbar threshold is crossed.
@@ -270,26 +272,18 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onOpenIsolatedWorkspace,
     isolatedWorkspaceLiveUrl = null,
     isolatingActiveRun = false,
-    windowMaximized: controlledWindowMaximized,
+    nativeCaptionLeft = 0,
+    nativeCaptionRight = 0,
+    showFramelessControls = false,
+    windowMaximized = false,
     onBeforeWindowResize
   }) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [aiStudioOpen, setAiStudioOpen] = useState(false);
     const [reviewExtrasOpen, setReviewExtrasOpen] = useState(false);
     const reviewExtrasRef = useRef<HTMLDivElement>(null);
-    const [windowFocused, setWindowFocused] = useState(true);
-    const [localWindowMaximized, setLocalWindowMaximized] = useState(false);
-    const windowMaximized = controlledWindowMaximized ?? localWindowMaximized;
-    const inTauri = isTauri();
-    const isMacDesktop =
-      inTauri &&
-      typeof navigator !== 'undefined' &&
-      /mac/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`);
-    const macTrafficLightOffset = isMacDesktop ? 76 : 0;
     const [headerWidth, setHeaderWidth] = useState<number>(() =>
-      quantizeTitleBarWidth(
-        (typeof window !== 'undefined' ? window.innerWidth : 1440) - macTrafficLightOffset
-      )
+      quantizeTitleBarWidth(window.innerWidth - nativeCaptionLeft - nativeCaptionRight - 28)
     );
     const headerRef = useRef<HTMLElement | null>(null);
     const settingsRef = useRef<HTMLDivElement | null>(null);
@@ -298,71 +292,17 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     useEffect(() => {
       const el = headerRef.current;
       if (!el || typeof ResizeObserver === 'undefined') return;
-      const syncTier = (rawWidth: number) => {
-        const tier = quantizeTitleBarWidth(Math.max(320, rawWidth - macTrafficLightOffset));
+      const syncTier = (width: number) => {
+        const tier = quantizeTitleBarWidth(width);
         setHeaderWidth((prev) => (prev === tier ? prev : tier));
       };
-      syncTier(el.clientWidth || window.innerWidth);
-      const ro = new ResizeObserver((entries) => {
-        const w = entries[0]?.contentRect?.width;
-        if (typeof w === 'number' && w > 0) {
-          syncTier(w);
-        }
-      });
-      ro.observe(el);
-      return () => ro.disconnect();
-    }, [macTrafficLightOffset]);
-
-    useEffect(() => {
-      if (!inTauri) return;
-      const onFocus = () => setWindowFocused(true);
-      const onBlur = () => setWindowFocused(false);
-      window.addEventListener('focus', onFocus);
-      window.addEventListener('blur', onBlur);
-
-      // If App.tsx already manages windowMaximized via a single debounced Tauri listener,
-      // skip attaching a duplicate win.onResized IPC listener here.
-      if (controlledWindowMaximized !== undefined) {
-        return () => {
-          window.removeEventListener('focus', onFocus);
-          window.removeEventListener('blur', onBlur);
-        };
-      }
-
-      let unlisten: (() => void) | undefined;
-      let syncTimer: number | null = null;
-      void import('@tauri-apps/api/window')
-        .then(async ({ getCurrentWindow }) => {
-          const win = getCurrentWindow();
-          const syncMax = async () => {
-            try {
-              const [max, full] = await Promise.all([win.isMaximized(), win.isFullscreen()]);
-              setLocalWindowMaximized(max || full);
-            } catch {
-              // ignore
-            }
-          };
-          await syncMax();
-          unlisten = await win.onResized(() => {
-            if (syncTimer !== null) window.clearTimeout(syncTimer);
-            syncTimer = window.setTimeout(() => {
-              syncTimer = null;
-              void syncMax();
-            }, 140);
-          });
-        })
-        .catch(() => {});
-
-      return () => {
-        window.removeEventListener('focus', onFocus);
-        window.removeEventListener('blur', onBlur);
-        if (syncTimer !== null) window.clearTimeout(syncTimer);
-        if (unlisten) unlisten();
-      };
-    }, [inTauri, controlledWindowMaximized]);
+      const observer = new ResizeObserver(([entry]) => syncTier(entry.contentRect.width));
+      observer.observe(el);
+      return () => observer.disconnect();
+    }, []);
 
     const handleWindowAction = async (action: 'close' | 'minimize' | 'toggle-maximize') => {
-      if (!inTauri) return;
+      if (!showFramelessControls) return;
       try {
         const { getCurrentWindow } = await import('@tauri-apps/api/window');
         const win = getCurrentWindow();
@@ -485,7 +425,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
         updateState?.phase === 'error');
     const isCheckingAppUpdate = checkingUpdate || updateState?.phase === 'checking';
 
-    // Progressive width-aware icon collapsing (measured after macOS traffic lights)
+    // Progressive width-aware icon collapsing (measured inside the native controls)
     // so Launchpad and PR breadcrumbs stay clean and never clip from 720px to 2560px.
     const showBrandWordmark = !activeRun ? headerWidth >= 760 : headerWidth >= 1560;
     const showVersionPill = !activeRun ? headerWidth >= 880 : headerWidth >= 1620;
@@ -527,61 +467,15 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             onBeforeWindowResize?.();
           }
         }}
+        style={{
+          paddingLeft: nativeCaptionLeft ? `calc(0.875rem + ${nativeCaptionLeft}px)` : undefined,
+          paddingRight: nativeCaptionRight ? `calc(0.875rem + ${nativeCaptionRight}px)` : undefined,
+        }}
         className="relative z-50 flex h-10 shrink-0 items-center justify-between gap-2 bg-[var(--bg-elevated)] px-3.5 shadow-[var(--shadow-glass)] select-none"
       >
-        {/* Left & Center-Left: Borderless macOS Traffic Lights, Brand, Clean PR Breadcrumb & Active Studio Pills */}
         <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
-          {isMacDesktop && (
-            <>
-              <div
-                className="group/lights mr-1 flex shrink-0 items-center gap-2"
-                aria-label="Điều khiển cửa sổ"
-              >
-                <button
-                  type="button"
-                  onClick={() => void handleWindowAction('close')}
-                  aria-label="Đóng cửa sổ"
-                  title="Đóng"
-                  className={`flex h-3 w-3 items-center justify-center rounded-full transition-colors ${
-                    windowFocused
-                      ? 'bg-[#ff5f57]'
-                      : 'bg-[var(--text-muted)]/35 group-hover/lights:bg-[#ff5f57]'
-                  }`}
-                >
-                  <X className="h-2 w-2 stroke-[3] text-[#4d0000] opacity-0 transition-opacity group-hover/lights:opacity-100" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleWindowAction('minimize')}
-                  aria-label="Thu nhỏ cửa sổ"
-                  title="Thu nhỏ"
-                  className={`flex h-3 w-3 items-center justify-center rounded-full transition-colors ${
-                    windowFocused
-                      ? 'bg-[#febc2e]'
-                      : 'bg-[var(--text-muted)]/35 group-hover/lights:bg-[#febc2e]'
-                  }`}
-                >
-                  <Minus className="h-2 w-2 stroke-[3] text-[#5c3c00] opacity-0 transition-opacity group-hover/lights:opacity-100" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleWindowAction('toggle-maximize')}
-                  aria-label={windowMaximized ? 'Khôi phục cửa sổ' : 'Phóng to cửa sổ'}
-                  title={windowMaximized ? 'Khôi phục' : 'Phóng to'}
-                  className={`flex h-3 w-3 items-center justify-center rounded-full transition-colors ${
-                    windowFocused
-                      ? 'bg-[#28c840]'
-                      : 'bg-[var(--text-muted)]/35 group-hover/lights:bg-[#28c840]'
-                  }`}
-                >
-                  <Maximize2 className="h-[7px] w-[7px] stroke-[3] text-[#004d0d] opacity-0 transition-opacity group-hover/lights:opacity-100" />
-                </button>
-              </div>
-              <span
-                aria-hidden="true"
-                className="mr-0.5 h-3.5 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20"
-              />
-            </>
+          {nativeCaptionLeft > 0 && (
+            <span aria-hidden="true" className="h-3.5 w-px shrink-0 rounded-full bg-[var(--text-muted)]/20" />
           )}
           <div className="flex shrink-0 items-center gap-1">
             <PrismTooltip
@@ -1872,8 +1766,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </div>
           )}
 
-          {/* 4. Borderless Windows & Linux Window Controls */}
-          {inTauri && !isMacDesktop && (
+          {showFramelessControls && (
             <div className="ml-1 flex shrink-0 items-center gap-0.5">
               <span
                 aria-hidden="true"

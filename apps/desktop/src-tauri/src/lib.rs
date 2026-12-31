@@ -1797,72 +1797,16 @@ fn shutdown_engine_child(app_handle: &tauri::AppHandle) {
     }
 }
 
-/// Enforce true frameless zero-border window styling across Windows 10/11 and Linux.
-/// macOS achieves zero platform border via `decorations: false` + `transparent: true` + `shadow: false`.
 #[cfg(target_os = "windows")]
-fn apply_borderless_window_style(app: &tauri::App) {
-    use std::ffi::c_void;
+mod windows_caption;
 
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: isize,
-            dw_attribute: u32,
-            pv_attribute: *const c_void,
-            cb_attribute: u32,
-        ) -> i32;
-    }
-
-    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWCP_ROUND: u32 = 2;
-    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-
-    if let Some(window) = app.get_webview_window("main") {
-        // Keep decorations & OS shadow disabled on transparent WebView2 so neither Windows 10
-        // nor Windows 11 renders a native titlebar or 1px DWM white top-frame line.
-        let _ = window.set_decorations(false);
-        let _ = window.set_shadow(false);
-        if let Ok(hwnd) = window.hwnd() {
-            let raw_hwnd = hwnd.0 as isize;
-            unsafe {
-                let dark_mode: u32 = 1;
-                let _ = DwmSetWindowAttribute(
-                    raw_hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    &dark_mode as *const u32 as *const c_void,
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let corner = DWMWCP_ROUND;
-                let _ = DwmSetWindowAttribute(
-                    raw_hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    &corner as *const u32 as *const c_void,
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let no_border = DWMWA_COLOR_NONE;
-                let _ = DwmSetWindowAttribute(
-                    raw_hwnd,
-                    DWMWA_BORDER_COLOR,
-                    &no_border as *const u32 as *const c_void,
-                    std::mem::size_of::<u32>() as u32,
-                );
-            }
-        }
-    }
+#[tauri::command]
+fn inline_caption_width() -> u32 {
+    #[cfg(target_os = "windows")]
+    return windows_caption::INLINE_CAPTION_WIDTH.load(Ordering::Relaxed);
+    #[cfg(not(target_os = "windows"))]
+    0
 }
-
-#[cfg(target_os = "linux")]
-fn apply_borderless_window_style(app: &tauri::App) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_decorations(false);
-        let _ = window.set_shadow(false);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn apply_borderless_window_style(_app: &tauri::App) {}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -1892,6 +1836,7 @@ pub fn run() {
             poll_in_flight: Arc::new(AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![
+            inline_caption_width,
             get_engine_url,
             get_engine_auth_token,
             get_engine_status,
@@ -1902,7 +1847,8 @@ pub fn run() {
             resume_engine_after_update_cancel
         ])
         .setup(|app| {
-            apply_borderless_window_style(app);
+            #[cfg(target_os = "windows")]
+            windows_caption::install(app);
             let auth_state = app.state::<EngineAuthState>();
             let existing = probe_existing_engine();
             if matches!(

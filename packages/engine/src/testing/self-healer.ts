@@ -1978,7 +1978,7 @@ function pathProximityBonus(specFilePath: string, templateFilePath: string): num
 export async function analyzePrSelfHealing(
   run: ReviewRun,
   options?: { specGlob?: string },
-): Promise<SelfHealingReport & { truncated?: boolean }> {
+): Promise<SelfHealingReport> {
   const anchorRenames = extractAnchorRenamesFromPr(run);
   const { files: specFiles, truncated } = await collectSpecFilesToScan(run, options?.specGlob);
 

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { Minimatch } from 'minimatch';
 import ts from 'typescript';
-import type { AngularUnit, BlastRadiusCaller, CompilerCheckSummary, ParsedFileDiff } from '@prism/shared';
+import type { AngularUnit, BlastRadiusCaller, CompilerCheckSummary, CompilerDiagnostic, ParsedFileDiff } from '@prism/shared';
 import { sortBlastRadiusCallers } from './blast-radius.js';
 
 export interface RunCompilerCheckOptions {
@@ -3538,6 +3538,10 @@ function testSummary(testErrors: number) {
   return { testErrors, blockTestErrors: process.env.PRISM_BLOCK_TEST_ERRORS === '1' };
 }
 
+function toCompilerDiagnostic({ filePath, line, column, code, message }: ParsedDiagnostic): CompilerDiagnostic {
+  return { filePath, line, column, code, message, scope: isCompilerTestFile(filePath) ? 'test' : 'application' };
+}
+
 export async function runCompilerCheck(
   repoPath: string,
   units: AngularUnit[],
@@ -3554,7 +3558,7 @@ export async function runCompilerCheck(
   if (configs.length === 1) return {...coverage, ...await checkProject(repoPath, units, configs[0], options)};
   // Sequential programs keep memory bounded. Never expose one package's checker
   // as the shared checker for auto-fixes across the entire repository.
-  const errors = new Set<string>();
+  const errors = new Map<string, CompilerDiagnostic>();
   let testErrors = 0;
   let missingTslib = false;
   const problems: string[] = [];
@@ -3565,8 +3569,10 @@ export async function runCompilerCheck(
       list => {
         for (const d of list) {
           const key = JSON.stringify([d.filePath, d.line, d.column, d.code, d.message]);
-          if (!errors.has(key) && isCompilerTestFile(d.filePath)) testErrors++;
-          errors.add(key);
+          if (errors.has(key)) continue;
+          const diagnostic = toCompilerDiagnostic(d);
+          if (diagnostic.scope === 'test') testErrors++;
+          errors.set(key, diagnostic);
         }
       });
     missingTslib ||= !!result.missingTslib;
@@ -3577,6 +3583,7 @@ export async function runCompilerCheck(
   const broken = new Set(units.flatMap(u => (u.blastRadius ?? []).filter(c => c.compilerBroken && !c.inPr).map(c => c.filePath)));
   return {...coverage, ran, tool: ran ? 'tsc' : 'none', durationMs: Math.round(performance.now()-started),
     missingTslib, ...testSummary(testErrors), totalErrors: errors.size, brokenExternalCallers:broken.size,
+    diagnostics: [...errors.values()],
     ...(drift.size ? {dependencyDrift:[...drift]} : {}),
     ...(problems.length ? {error:problems.join(', ')} : {})};
 }
@@ -3913,6 +3920,7 @@ async function checkProject(
       missingTslib,
       ...testSummary(diagnostics.filter(d => isCompilerTestFile(d.filePath)).length),
       totalErrors: diagnostics.length,
+      diagnostics: diagnostics.map(toCompilerDiagnostic),
       brokenExternalCallers: brokenExternalFiles.size,
       ...(dependencyDrift?.length ? { dependencyDrift } : {}),
     };

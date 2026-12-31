@@ -551,6 +551,14 @@ describe('PrismReview Audit v2 Regression Suite (BUG-C01..C12, HIGH, Q-01..Q-05)
     // Must detect TS2554 on external caller src/caller.ts even while disk is on main, AND exclude pre-existing main error!
     expect(report.totalErrors).toBe(1);
     expect(report.brokenExternalCallers).toBe(1);
+    expect(report.diagnostics).toEqual([
+      expect.objectContaining({
+        filePath: 'src/caller.ts',
+        code: 'TS2554',
+        scope: 'application',
+        message: 'Expected 2 arguments, but got 1.',
+      }),
+    ]);
     const brokenCaller = unit.blastRadius.find((b) => b.filePath === 'src/caller.ts');
     expect(brokenCaller?.compilerBroken).toBe(true);
     expect(brokenCaller?.compilerCode).toBe('TS2554');

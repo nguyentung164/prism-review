@@ -127,6 +127,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   );
 
   const mergeGate = useMemo(() => (run ? computeMergeReadiness(run) : null), [run]);
+  const approvalBlocked = mergeGate?.ready === false;
 
   const acceptedCountBySeverity = useMemo(() => {
     const counts: Record<FindingSeverity, number> = {
@@ -398,6 +399,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
   };
 
   const handlePublish = async () => {
+    if (publishMode === 'approve' && approvalBlocked) return;
     setPublishing(true);
     setPublishResult(null);
     try {
@@ -994,11 +996,12 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                     <button
                       key={id}
                       type="button"
+                      disabled={id === 'approve' && approvalBlocked}
                       onClick={() => {
                         setPublishMode(id);
                         setPublishResult((prev) => (prev?.success ? prev : null));
                       }}
-                      className={`rounded-xl p-3 text-left transition-all ${
+                      className={`rounded-xl p-3 text-left transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
                         publishMode === id
                           ? id === 'approve'
                             ? 'bg-emerald-500/16 shadow-[0_4px_16px_-6px_rgba(16,185,129,0.3)]'
@@ -1018,11 +1021,11 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                     </button>
                   ))}
                 </div>
-                {publishMode === 'approve' && mergeGate && !mergeGate.ready && (
+                {approvalBlocked && (
                   <p className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-300">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                     <span>
-                      Merge Gate hiện đang có chốt chặn chưa xử lý — hãy chắc chắn trước khi Approve PR này.
+                      Approve chỉ khả dụng sau khi xử lý hết chốt chặn. Bạn vẫn có thể gửi Comment Review hoặc Request Changes.
                     </span>
                   </p>
                 )}
@@ -1327,6 +1330,7 @@ export const ExportActionModal: React.FC<ExportActionModalProps> = ({
                   disabled={
                     publishing ||
                     !run.pr.number ||
+                    (publishMode === 'approve' && approvalBlocked) ||
                     (githubFindings.length === 0 &&
                       summaryBody.trim().length === 0 &&
                       publishMode !== 'approve')

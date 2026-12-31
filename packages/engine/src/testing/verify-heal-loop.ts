@@ -747,7 +747,7 @@ function computePassRate(verification: PrRuntimeVerificationRun): number {
     );
   }
 
-  return verification.status === 'error' ? 0 : 100;
+  return verification.status === 'error' || verification.status === 'skipped' ? 0 : 100;
 }
 
 function cloneUnits(units: AngularUnit[]): AngularUnit[] {
@@ -1737,12 +1737,15 @@ export async function runVerificationHealLoop(
 
     if (
       liveUrlUnavailable ||
+      baselineVerification.status === 'skipped' ||
       (baselineVerification.status === 'error' && baselineVerification.totals.total === 0)
     ) {
       const reason =
         baselineVerification.error ??
         baselineFallbackReason ??
-        'Baseline verification failed because target baseUrl is unreachable.';
+        (baselineVerification.status === 'skipped'
+          ? 'Baseline verification has no executed checks to heal.'
+          : 'Baseline verification failed because target baseUrl is unreachable.');
       return {
         id: loopId,
         runId: run.id,
@@ -1761,6 +1764,11 @@ export async function runVerificationHealLoop(
     }
 
     const baselineFailedIds = getFailedTestIds(baselineVerification);
+    const executedBaselineIds = new Set(baselineVerification.results.filter((item) => item.status !== 'skipped')
+      .map((item) => item.testCaseId));
+    const newlySkipped = (verification: PrRuntimeVerificationRun) =>
+      verification.results.filter((item) => item.status === 'skipped' && executedBaselineIds.has(item.testCaseId))
+        .map((item) => item.testCaseId);
     const baselineHealedIds = getHealedTestIds(baselineVerification);
     const baselineNeedsSelectorHealing =
       baselineHealedIds.length > 0 || baselineVerification.status === 'healed';
@@ -1780,7 +1788,7 @@ export async function runVerificationHealLoop(
         iterations: [],
         filePatches: [],
         finalVerification: baselineVerification,
-        summary: 'Baseline verification already passed 100% (0 failed cases). No healing required.',
+        summary: 'All executed baseline checks passed. No healing required.',
       };
     }
 
@@ -1957,7 +1965,8 @@ export async function runVerificationHealLoop(
       const nextVerification = await runVerifyFn(worktreeRun, plan, verifyRequest);
       const failedAfterIds = getFailedTestIds(nextVerification);
       const healedAfterIds = getHealedTestIds(nextVerification);
-      const attentionAfterIds = Array.from(new Set([...failedAfterIds, ...healedAfterIds]));
+      const skippedAfterIds = newlySkipped(nextVerification);
+      const attentionAfterIds = Array.from(new Set([...failedAfterIds, ...healedAfterIds, ...skippedAfterIds]));
       const attentionAfterSet = new Set(attentionAfterIds);
       const fixedTestIds = attentionBeforeIds.filter((id) => !attentionAfterSet.has(id));
       const changedFilesList = Array.from(iterChangedFiles).sort();
@@ -1992,7 +2001,8 @@ export async function runVerificationHealLoop(
       if (
         failedAfterIds.length === 0 &&
         healedAfterIds.length === 0 &&
-        nextVerification.status !== 'healed' &&
+        skippedAfterIds.length === 0 &&
+        nextVerification.status === 'passed' &&
         tscCheck.tscPassed
       ) {
         break;
@@ -2023,17 +2033,17 @@ export async function runVerificationHealLoop(
     const finalPassRate = computePassRate(currentVerification);
     const finalFailedIds = getFailedTestIds(currentVerification);
     const finalHealedIds = getHealedTestIds(currentVerification);
+    const finalSkippedIds = newlySkipped(currentVerification);
     const compilerHealthy = iterations.length === 0 ? true : lastTscPassed;
 
     let status: VerificationHealLoopResult['status'];
-    if (!compilerHealthy) {
+    if (!compilerHealthy || finalSkippedIds.length > 0) {
       // NEVER report 'converged' when TypeScript compiler sanity check failed!
       status = 'failed';
     } else if (
       finalFailedIds.length === 0 &&
       finalHealedIds.length === 0 &&
-      currentVerification.status !== 'error' &&
-      currentVerification.status !== 'healed'
+      currentVerification.status === 'passed'
     ) {
       status = 'converged';
     } else if (
@@ -2049,6 +2059,8 @@ export async function runVerificationHealLoop(
     const summary =
       !compilerHealthy
         ? `TypeScript compiler check failed (${lastTscDetail || 'tsc errors detected'}) — patches did not converge (${finalPassRate}% test pass rate across ${filePatches.length} patched file(s)).`
+        : finalSkippedIds.length > 0
+          ? `Verification coverage decreased: ${finalSkippedIds.length} previously executed check(s) were skipped after patching.`
         : status === 'converged'
           ? `Converged to 100% pass rate (baseline ${baselinePassRate}% -> 100%) in ${iterations.length} iteration(s) across ${filePatches.length} patched file(s).`
           : status === 'improved'

@@ -7,7 +7,6 @@ import {
   ArrowRight,
   ArrowUpRight,
   Check,
-  CheckCircle2,
   ChevronDown,
   Code2,
   Copy,
@@ -27,7 +26,6 @@ import {
   RefreshCw,
   Route,
   Search,
-  ShieldCheck,
   X
 } from 'lucide-react';
 import type {
@@ -59,7 +57,7 @@ export interface ArchitectureGraphViewProps {
   onCopyMermaid?: (mermaid: string) => void;
 }
 
-type GraphFilterMode = 'all' | 'risk-focus' | 'circular' | 'blast-radius' | 'cross-feature';
+type GraphFilterMode = 'all' | 'risk-focus' | 'circular' | 'blast-radius' | 'cross-feature' | 'java';
 type ZoomMode = '70' | '100' | '125' | 'fit';
 
 interface LaneMeta {
@@ -791,9 +789,11 @@ export function buildFallbackArchifyBundle(
     const s = nodeById.get(e.source);
     const t = nodeById.get(e.target);
     if (!s || !t) continue;
-    outDegree.set(e.source, (outDegree.get(e.source) ?? 0) + 1);
-    if (e.bidirectional) {
-      outDegree.set(e.target, (outDegree.get(e.target) ?? 0) + 1);
+    if (e.kind !== 'blast-radius') {
+      outDegree.set(e.source, (outDegree.get(e.source) ?? 0) + 1);
+      if (e.bidirectional) {
+        outDegree.set(e.target, (outDegree.get(e.target) ?? 0) + 1);
+      }
     }
     const span = Math.abs((laneIndexMap.get(t.lane) ?? 0) - (laneIndexMap.get(s.lane) ?? 0));
     if (span > 1) {
@@ -853,7 +853,7 @@ export function buildFallbackArchifyBundle(
     issues.push({
       code: 'OMITTED_LOW_RISK_UNITS',
       severity: 'info',
-      message: `Đã tự động ẩn ${archGraph.stats.omittedPrUnits} đơn vị rủi ro thấp để giữ mật độ sơ đồ rõ nét.`,
+      message: `Đã tự động ẩn ${archGraph.stats.omittedPrUnits} nhóm thay đổi do giới hạn số nút của sơ đồ.`,
       resolvedByLayout: true
     });
   }
@@ -968,6 +968,14 @@ function getStackLayerChipMeta(
         pillClass: 'bg-violet-500/14 text-violet-700 dark:text-violet-300',
         width: 66
       };
+    case 'java':
+      return {
+        label: 'Java',
+        bg: isLight ? 'rgba(180, 83, 9, 0.12)' : 'rgba(245, 158, 11, 0.18)',
+        fg: palette.amber,
+        pillClass: 'bg-amber-500/14 text-amber-800 dark:text-amber-300',
+        width: 36
+      };
     case 'shared-contract':
       return {
         label: 'Contract',
@@ -988,7 +996,7 @@ function buildNodeBadges(
 ): NodeBadge[] {
   const palette = getSvgSemanticPalette(isLight);
   const badges: NodeBadge[] = [];
-  if (isMonorepo && node.stackLayer) {
+  if (node.stackLayer && (isMonorepo || node.stackLayer === 'java')) {
     const stackMeta = getStackLayerChipMeta(node.stackLayer, isLight);
     if (stackMeta) {
       badges.push({
@@ -1436,6 +1444,15 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     const { nodes, edges } = effectiveGraph;
     if (filterMode === 'all') {
       return { visibleNodes: nodes, visibleEdges: edges };
+    }
+
+    if (filterMode === 'java') {
+      const visibleNodes = nodes.filter(({ stackLayer }) => stackLayer === 'java');
+      const ids = new Set(visibleNodes.map(({ id }) => id));
+      return {
+        visibleNodes,
+        visibleEdges: edges.filter(({ source, target }) => ids.has(source) && ids.has(target))
+      };
     }
 
     if (filterMode === 'circular') {
@@ -1933,10 +1950,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
   }, [selectedNodeId, effectiveGraph]);
 
   const isMonorepo = Boolean(run.fullstackReport?.isMonorepo);
-  const hasApiContractBridges = useMemo(
-    () => Boolean(effectiveGraph?.edges.some((e) => e.isApiContractBridge)),
-    [effectiveGraph]
-  );
+  const visibleExternalCount = visibleNodes.filter((node) => node.isExternal).length;
+  const visiblePrCount = visibleNodes.length - visibleExternalCount;
+  const visibleImportCount = visibleEdges.filter((edge) => edge.kind === 'import').length;
+  const visibleEdgeKinds = new Set(visibleEdges.map((edge) => edge.kind));
+  const hasVisibleApiContractBridges = visibleEdges.some((edge) => edge.isApiContractBridge);
 
   const nodeBadgesById = useMemo(() => {
     const map = new Map<string, ReturnType<typeof buildNodeBadges>>();
@@ -2351,12 +2369,6 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
             pad,
             totalH - 14
           );
-          ctx.textAlign = 'right';
-          ctx.fillText(
-            `Archify Score ${effectiveBundle.validation.score}/100`,
-            totalW - pad,
-            totalH - 14
-          );
 
           const filename = `archify-architecture-${(run.repoName || 'prism').replace(/[^a-zA-Z0-9-_]/g, '_')}-${run.pr.number ? `pr-${run.pr.number}` : run.id.slice(0, 8)}.png`;
 
@@ -2407,6 +2419,8 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     stats?.omittedExternalNodes ?? Math.max(0, blastCount - renderedExternalNodeCount);
   const crossCount = stats?.crossFeatureEdgeCount ?? 0;
   const hasExternalImpacts = blastCount > 0;
+  const hasJavaNodes = effectiveGraph?.nodes.some(({ stackLayer }) => stackLayer === 'java') ?? false;
+  const hasJavaChanges = run.units.some((unit) => unit.files.some((file) => /\.java$/i.test(file.path)));
   const validation = effectiveBundle?.validation ?? null;
 
   // Loading state (only if no fallback graph available yet)
@@ -2445,7 +2459,10 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
     count?: number;
     accentPill?: string;
   }> = [
-    { id: 'all', label: 'Tất cả', count: stats?.totalNodes ?? 0 },
+    { id: 'all', label: 'Toàn sơ đồ', count: stats?.totalNodes ?? 0 },
+    ...(hasJavaNodes
+      ? [{ id: 'java' as const, label: 'Java', title: 'Các nhóm Java và quan hệ giữa chúng' }]
+      : []),
     { id: 'risk-focus', label: 'Chỉ lỗi', title: 'Chỉ lỗi & Ảnh hưởng' },
     {
       id: 'circular',
@@ -2501,171 +2518,45 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
         {/* Right Side: Archify Layout Quality Badge + 1-Click Export Toolbar */}
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* Archify Layout Clarity Pill & Popover */}
-          {validation && (() => {
-            const layoutIssues = validation.issues.filter(
-              (issue) => !ARCH_RISK_ISSUE_CODES.has(issue.code)
-            );
-            const archRiskIssues = validation.issues.filter((issue) =>
-              ARCH_RISK_ISSUE_CODES.has(issue.code)
-            );
-            return (
-              <div ref={validationPopoverRef} className="relative">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    setValidationOpen((v) => !v);
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 font-mono text-[11px] font-bold transition-all tabular-nums ${
-                    validation.score >= 80
-                      ? 'bg-emerald-500/14 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300'
-                      : 'bg-amber-500/16 text-amber-700 hover:bg-amber-500/24 dark:text-amber-300'
-                  }`}
-                  title="Xem báo cáo Độ sạch bố cục Archify (Layout Clarity)"
-                >
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  <span>✓ Archify {validation.score}/100</span>
-                </button>
+          {stats && (
+            <div ref={validationPopoverRef} className="relative">
+              <button
+                type="button"
+                aria-expanded={validationOpen}
+                onClick={() => {
+                  setExportMenuOpen(false);
+                  setValidationOpen((v) => !v);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Info aria-hidden="true" className="h-3.5 w-3.5" />
+                Phạm vi sơ đồ
+              </button>
 
-                {validationOpen && (
-                  <div className="prism-modal animate-fade-slide-up absolute right-0 top-full z-30 mt-2 w-[min(340px,calc(100vw-2rem))] rounded-2xl p-3.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                          <ShieldCheck
-                            className={`h-4 w-4 shrink-0 ${
-                              validation.score >= 80
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-amber-600 dark:text-amber-400'
-                            }`}
-                          />
-                          <span>Độ sạch bố cục Archify</span>
-                        </div>
-                        <div className="mt-0.5 pl-5.5 text-[10.5px] text-[var(--text-muted)]">
-                          Layout Clarity ·{' '}
-                          <span
-                            className={`font-mono font-bold tabular-nums ${
-                              validation.score >= 80
-                                ? 'text-emerald-700 dark:text-emerald-300'
-                                : 'text-amber-700 dark:text-amber-300'
-                            }`}
-                          >
-                            {validation.score}/100
-                          </span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setValidationOpen(false)}
-                        className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-
-                    {/* Deterministic Layout Metrics */}
-                    <div className="mt-2.5 grid grid-cols-2 gap-2">
-                      <div className="rounded-xl bg-[var(--bg-surface)]/85 px-2.5 py-2">
-                        <div className="text-[10px] text-[var(--text-muted)]">Giao cắt ước tính</div>
-                        <div className="mt-0.5 font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">
-                          {validation.edgeCrossingsEstimate}
-                        </div>
-                      </div>
-                      <div className="rounded-xl bg-[var(--bg-surface)]/85 px-2.5 py-2">
-                        <div className="text-[10px] text-[var(--text-muted)]">Chồng nhãn (Overlap)</div>
-                        <div
-                          className={`mt-0.5 font-mono text-sm font-bold tabular-nums ${
-                            validation.labelOverlapCount === 0
-                              ? 'text-emerald-700 dark:text-emerald-300'
-                              : 'text-amber-700 dark:text-amber-300'
-                          }`}
-                        >
-                          {validation.labelOverlapCount}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Layout Clarity Status & Issues */}
-                    <div className="mt-3 max-h-72 space-y-2.5 overflow-y-auto pr-0.5">
-                      <div className="space-y-1.5">
-                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                          Kiểm định bố cục sơ đồ
-                        </div>
-                        {layoutIssues.length === 0 ? (
-                          <div className="flex items-start gap-2 rounded-xl bg-emerald-500/12 p-2.5 text-[11px] text-emerald-700 dark:text-emerald-300">
-                            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                            <span>
-                              Bố cục sạch rõ — tất cả swimlane và nhãn cạnh đều tách bạch, không chồng chéo.
-                            </span>
-                          </div>
-                        ) : (
-                          layoutIssues.map((issue, idx) => (
-                            <div
-                              key={`layout-${issue.code}-${idx}`}
-                              className="rounded-xl bg-[var(--bg-surface)]/85 p-2.5 text-[11px]"
-                            >
-                              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold text-[var(--text-secondary)]">
-                                  {issue.severity === 'warning' ? (
-                                    <AlertTriangle className="h-3 w-3 text-amber-600 dark:text-amber-400" />
-                                  ) : (
-                                    <Info className="h-3 w-3 text-sky-600 dark:text-sky-400" />
-                                  )}
-                                  {issue.code}
-                                </span>
-                                {issue.resolvedByLayout && (
-                                  <span className="rounded-full bg-emerald-500/16 px-2 py-0.5 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
-                                    Đã tự căn chỉnh
-                                  </span>
-                                )}
-                              </div>
-                              <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">
-                                {issue.message}
-                              </p>
-                            </div>
-                          ))
-                        )}
-                      </div>
-
-                      {/* PR Architectural Risk Notes (distinct from Layout Clarity score) */}
-                      {archRiskIssues.length > 0 && (
-                        <div className="space-y-1.5 pt-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-300">
-                              Lưu ý kiến trúc PR ({archRiskIssues.length})
-                            </span>
-                            <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[9.5px] font-medium text-[var(--text-muted)]">
-                              Không trừ điểm bố cục
-                            </span>
-                          </div>
-                          {archRiskIssues.map((issue, idx) => (
-                            <div
-                              key={`arch-${issue.code}-${idx}`}
-                              className="rounded-xl bg-amber-500/10 p-2.5 text-[11px]"
-                            >
-                              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold text-amber-700 dark:text-amber-300">
-                                  <AlertTriangle className="h-3 w-3" />
-                                  {issue.code}
-                                </span>
-                                <span className="rounded-full bg-amber-500/16 px-2 py-0.5 text-[9.5px] font-semibold text-amber-700 dark:text-amber-300">
-                                  Rủi ro PR
-                                </span>
-                              </div>
-                              <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">
-                                {issue.message}
-                              </p>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
+              {validationOpen && (
+                <div className="prism-modal animate-fade-slide-up absolute right-0 top-full z-30 mt-2 w-[min(350px,calc(100vw-2rem))] rounded-2xl p-3.5 text-[11px] text-[var(--text-secondary)]">
+                  <h3 className="mb-2 font-semibold text-[var(--text-primary)]">Cách đọc sơ đồ</h3>
+                  <ul className="space-y-1.5 leading-relaxed">
+                    <li><strong>Import</strong> đi từ file sử dụng tới file được import.</li>
+                    <li><strong>Blast Radius</strong> đi từ thay đổi trong PR tới file ngoài PR có thể bị ảnh hưởng.</li>
+                    <li>Sơ đồ lấy từ phân tích tĩnh của PR.</li>
+                    {hasJavaNodes && <li>Với Java, sơ đồ nối các import chỉ rõ lớp giữa các file thay đổi.</li>}
+                    {hasJavaChanges && !effectiveGraph?.schemaVersion && (
+                      <li className="text-amber-800 dark:text-amber-300">Sơ đồ cũ hoặc dự phòng chưa phân tích import Java.</li>
+                    )}
+                    {(stats.omittedPrUnits > 0 || omittedExternalNodes > 0) && (
+                      <li>Chưa hiển thị {stats.omittedPrUnits} nhóm trong PR và {omittedExternalNodes} file ngoài PR do giới hạn số nút.</li>
+                    )}
+                  </ul>
+                  {validation?.issues.filter(({ code }) => ARCH_RISK_ISSUE_CODES.has(code)).map(({ code, message }) => (
+                    <p key={`${code}-${message}`} className="mt-2 rounded-lg bg-amber-500/10 p-2 text-amber-800 dark:text-amber-300">
+                      {message}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Unified Export Popover Menu (HTML · PNG · Mermaid) */}
           <div ref={exportPopoverRef} className="relative">
@@ -2832,6 +2723,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     key={btn.id}
                     type="button"
                     title={btn.title}
+                    aria-pressed={active}
                     onClick={() => {
                       setAutoFocusedLargePr(false);
                       setFilterMode(btn.id);
@@ -3808,20 +3700,20 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--text-primary)] tabular-nums">
                   <Network className="h-3 w-3 text-violet-600 dark:text-violet-300" />
-                  {stats?.prNodeCount ?? 0} PR node
+                  {visiblePrCount} nhóm PR đang xem
                 </span>
-                {blastCount > 0 && (
+                {visibleExternalCount > 0 && (
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/14 px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
                     <Radio className="h-3 w-3 animate-pulse" />
-                    {blastCount} ngoài PR
+                    {visibleExternalCount} file ngoài PR
                   </span>
                 )}
-                {omittedExternalNodes > 0 && (
+                {filterMode === 'all' && omittedExternalNodes > 0 && (
                   <span className="rounded-full bg-amber-500/12 px-2 py-0.5 font-mono text-[10px] font-medium text-amber-800 tabular-nums dark:text-amber-300">
                     +{omittedExternalNodes} ngoài PR thu gọn
                   </span>
                 )}
-                {circularCount > 0 && (
+                {filterMode === 'all' && circularCount > 0 && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/14 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-rose-700 tabular-nums dark:text-rose-300">
                     <RefreshCw className="h-2.5 w-2.5" />
                     {circularCount} vòng lặp
@@ -3833,9 +3725,9 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     Chuỗi BFS: {tracedUpstreamCount} đầu vào · {tracedDownstreamCount} đầu ra
                   </span>
                 )}
-                {(stats?.omittedPrUnits ?? 0) > 0 && (
+                {filterMode === 'all' && (stats?.omittedPrUnits ?? 0) > 0 && (
                   <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-                    +{stats?.omittedPrUnits} unit nhỏ được thu gọn
+                    +{stats?.omittedPrUnits} nhóm PR chưa hiển thị
                   </span>
                 )}
                 {loading && (
@@ -3848,55 +3740,63 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
 
               {/* Compact SVG edge color legend */}
               <div className="flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--text-secondary)]">
-                <span className="inline-flex items-center gap-1.5">
-                  <svg width="18" height="8" aria-hidden="true">
-                    <line
-                      x1="1"
-                      y1="4"
-                      x2="17"
-                      y2="4"
-                      stroke={isLight ? '#64748b' : 'currentColor'}
-                      strokeOpacity={isLight ? '0.42' : '0.45'}
-                      strokeWidth="1.6"
-                    />
-                  </svg>
-                  <span>Import ({stats?.importEdgeCount ?? 0})</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <svg width="18" height="8" aria-hidden="true">
-                    <line x1="1" y1="4" x2="17" y2="4" stroke="#fb7185" strokeWidth="2.2" />
-                  </svg>
-                  <span className="text-rose-700 dark:text-rose-300">Circular</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <svg width="18" height="8" aria-hidden="true">
-                    <line
-                      x1="1"
-                      y1="4"
-                      x2="17"
-                      y2="4"
-                      stroke="#f59e0b"
-                      strokeWidth="2"
-                      strokeDasharray="4 3"
-                    />
-                  </svg>
-                  <span className="text-amber-700 dark:text-amber-300">Blast Radius</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <svg width="18" height="8" aria-hidden="true">
-                    <line
-                      x1="1"
-                      y1="4"
-                      x2="17"
-                      y2="4"
-                      stroke="#c084fc"
-                      strokeWidth="1.8"
-                      strokeDasharray="3 3"
-                    />
-                  </svg>
-                  <span className="text-violet-700 dark:text-violet-300">Import chéo</span>
-                </span>
-                {hasApiContractBridges && (
+                {visibleEdgeKinds.has('import') && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <svg width="18" height="8" aria-hidden="true">
+                      <line
+                        x1="1"
+                        y1="4"
+                        x2="17"
+                        y2="4"
+                        stroke={isLight ? '#64748b' : 'currentColor'}
+                        strokeOpacity={isLight ? '0.42' : '0.45'}
+                        strokeWidth="1.6"
+                      />
+                    </svg>
+                    <span>Import ({visibleImportCount})</span>
+                  </span>
+                )}
+                {visibleEdgeKinds.has('circular') && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <svg width="18" height="8" aria-hidden="true">
+                      <line x1="1" y1="4" x2="17" y2="4" stroke="#fb7185" strokeWidth="2.2" />
+                    </svg>
+                    <span className="text-rose-700 dark:text-rose-300">Circular</span>
+                  </span>
+                )}
+                {visibleEdgeKinds.has('blast-radius') && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <svg width="18" height="8" aria-hidden="true">
+                      <line
+                        x1="1"
+                        y1="4"
+                        x2="17"
+                        y2="4"
+                        stroke="#f59e0b"
+                        strokeWidth="2"
+                        strokeDasharray="4 3"
+                      />
+                    </svg>
+                    <span className="text-amber-700 dark:text-amber-300">Blast Radius</span>
+                  </span>
+                )}
+                {visibleEdgeKinds.has('cross-feature') && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <svg width="18" height="8" aria-hidden="true">
+                      <line
+                        x1="1"
+                        y1="4"
+                        x2="17"
+                        y2="4"
+                        stroke="#c084fc"
+                        strokeWidth="1.8"
+                        strokeDasharray="3 3"
+                      />
+                    </svg>
+                    <span className="text-violet-700 dark:text-violet-300">Import chéo</span>
+                  </span>
+                )}
+                {hasVisibleApiContractBridges && (
                   <span className="inline-flex items-center gap-1.5">
                     <svg width="18" height="8" aria-hidden="true">
                       <line
@@ -3953,7 +3853,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                     >
                       {LANE_META[selectedNodeDetails.node.lane].shortTitle}
                     </span>
-                    {isMonorepo &&
+                    {(isMonorepo || selectedNodeDetails.node.stackLayer === 'java') &&
                       selectedNodeDetails.node.stackLayer &&
                       (() => {
                         const stackMeta = getStackLayerChipMeta(
@@ -4101,7 +4001,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   <div className="rounded-xl bg-[var(--bg-elevated)]/75 p-2.5">
                     <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
                       <ArrowDownLeft className="h-3 w-3 text-sky-600 dark:text-sky-400" />
-                      <span>Đầu vào / Phụ thuộc từ ({selectedNodeDetails.incoming.length})</span>
+                      <span>Mũi tên đến ({selectedNodeDetails.incoming.length})</span>
                     </div>
                     {selectedNodeDetails.incoming.length === 0 ? (
                       <div className="text-[10.5px] text-[var(--text-muted)]">
@@ -4125,6 +4025,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                               className={`h-1.5 w-1.5 rounded-full ${RISK_META[peer.riskTier].dotClass}`}
                             />
                             <span className="max-w-[140px] truncate">{peer.label}</span>
+                            {!edge.isApiContractBridge && (
+                              <span className="text-[9px] text-[var(--text-secondary)]">
+                                {edge.kind === 'blast-radius' ? 'Ảnh hưởng' : edge.kind === 'circular' ? 'Vòng lặp' : 'Import'}
+                              </span>
+                            )}
                             {edge.isApiContractBridge && (
                               <span
                                 className={`rounded px-1 py-0 text-[9px] font-semibold ${
@@ -4155,7 +4060,7 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                   <div className="rounded-xl bg-[var(--bg-elevated)]/75 p-2.5">
                     <div className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
                       <ArrowUpRight className="h-3 w-3 text-amber-600 dark:text-amber-400" />
-                      <span>Đầu ra / Ảnh hưởng tới ({selectedNodeDetails.outgoing.length})</span>
+                      <span>Mũi tên đi ({selectedNodeDetails.outgoing.length})</span>
                     </div>
                     {selectedNodeDetails.outgoing.length === 0 ? (
                       <div className="text-[10.5px] text-[var(--text-muted)]">
@@ -4179,6 +4084,11 @@ export const ArchitectureGraphView: React.FC<ArchitectureGraphViewProps> = ({
                               className={`h-1.5 w-1.5 rounded-full ${RISK_META[peer.riskTier].dotClass}`}
                             />
                             <span className="max-w-[140px] truncate">{peer.label}</span>
+                            {!edge.isApiContractBridge && (
+                              <span className="text-[9px] text-[var(--text-secondary)]">
+                                {edge.kind === 'blast-radius' ? 'Ảnh hưởng' : edge.kind === 'circular' ? 'Vòng lặp' : 'Import'}
+                              </span>
+                            )}
                             {edge.isApiContractBridge && (
                               <span
                                 className={`rounded px-1 py-0 text-[9px] font-semibold ${

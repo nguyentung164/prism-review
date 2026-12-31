@@ -12,6 +12,8 @@ import type {
   PrTestPlan,
   ReviewRun,
 } from '@prism/shared';
+import { readAngularTestRoutes } from './angular-test-routes.js';
+import { API_ROUTE_PATTERN, STATIC_ASSET_PATTERN } from './api-observation.js';
 
 export interface GeneratePrTestPlanOptions {
   baseUrl?: string;
@@ -33,6 +35,8 @@ interface EnrichedRoute extends DetectedPrRoute {
   isSensitivePath: boolean;
   score: number;
   findingIds: string[];
+  componentUnitIds?: Set<string>;
+  dependencyUnitIds?: Set<string>;
 }
 
 interface ExtractedElement {
@@ -141,7 +145,7 @@ const FRAMEWORK_ROOT_SELECTOR: Record<DetectedFramework, string> = {
 
 /**
  * Deterministically builds a PR-aware Playwright test plan from a PrismReview run.
- * Fast (< 30ms), zero network/LLM calls, strictly typed.
+ * Uses local source and requires no network or LLM calls.
  */
 export function generatePrTestPlan(
   run: ReviewRun,
@@ -163,12 +167,12 @@ export function generatePrTestPlan(
   const detectedRoutes: DetectedPrRoute[] = enrichedRoutes.map((r) => ({
     path: r.path,
     ...(r.componentName ? { componentName: r.componentName } : {}),
+    ...(r.componentSelector ? { componentSelector: r.componentSelector } : {}),
     filePath: r.filePath,
     changedInPr: r.changedInPr,
   }));
 
-  const primaryRoute = enrichedRoutes[0] ?? createFallbackRoute(fileEntries);
-  const primaryRouteUrl = materializeRoutePath(primaryRoute.path);
+  const primaryRoute = enrichedRoutes[0];
 
   const componentCandidates = extractComponentCandidates(
     run,
@@ -185,9 +189,6 @@ export function generatePrTestPlan(
 
   // 1. Route Smoke Tests (critical) — up to 3 top changed routes (diversified across features)
   const smokeRoutes = selectDiverseTopRoutes(enrichedRoutes, MAX_ROUTE_SMOKE_CASES);
-  if (smokeRoutes.length === 0) {
-    smokeRoutes.push(primaryRoute);
-  }
   smokeRoutes.forEach((route, idx) => {
     const matchedComp = findComponentForRoute(route, componentCandidates);
     testCases.push(
@@ -214,17 +215,16 @@ export function generatePrTestPlan(
     );
   });
 
-  // 3. API Contract Tests (high) — up to 2 changed API services / endpoints
-  const apiTestCases = buildApiContractTestCases({
-    apiCalls,
+  // 3. Observe browser API traffic on up to two PR routes.
+  const apiTestCases = primaryRoute ? buildApiObservationTestCases({
     serviceUnits,
     routes: enrichedRoutes,
-    primaryRouteUrl,
+    primaryRouteUrl: materializeRoutePath(primaryRoute.path),
     findingsByUnit,
     findingsByFile,
     allFindings: run.findings,
     baseUrl,
-  });
+  }) : [];
   for (const tc of apiTestCases) {
     if (testCases.length < MAX_TEST_CASES - 2) {
       testCases.push(tc);
@@ -232,7 +232,7 @@ export function generatePrTestPlan(
   }
 
   // 4. Console & Runtime Health Audit (medium) — 1 dedicated audit across primary PR routes
-  if (testCases.length < MAX_TEST_CASES) {
+  if (smokeRoutes.length > 0 && testCases.length < MAX_TEST_CASES) {
     const auditRoutes = smokeRoutes.slice(0, 3);
     testCases.push(
       buildConsoleHealthTestCase({
@@ -541,12 +541,16 @@ function extractPrRoutes(
   const registerRoute = (candidate: {
     path: string;
     componentName?: string;
+    componentSelector?: string;
     filePath: string;
     unitId?: string;
     featureCluster?: string;
     changedInPr: boolean;
     hasGuardHint?: boolean;
     explicit?: boolean;
+    componentUnitIds?: Set<string>;
+    dependencyUnitIds?: Set<string>;
+    relevance?: number;
   }): void => {
     const normalized = normalizeRoutePath(candidate.path);
     if (!normalized) return;
@@ -568,6 +572,7 @@ function extractPrRoutes(
       (hasSecurityFinding ? 45 : 0) +
       (isSensitivePath ? 20 : 0) +
       (!candidate.hasGuardHint && isSensitivePath ? 15 : 0) +
+      (candidate.relevance ?? 0) +
       Math.min(60, riskBoost) +
       (normalized.includes(':') ? -5 : 5);
 
@@ -576,6 +581,7 @@ function extractPrRoutes(
       routeMap.set(normalized, {
         path: normalized,
         ...(candidate.componentName ? { componentName: candidate.componentName } : {}),
+        ...(candidate.componentSelector ? { componentSelector: candidate.componentSelector } : {}),
         filePath: candidate.filePath,
         changedInPr: candidate.changedInPr,
         unitId: candidate.unitId,
@@ -584,6 +590,8 @@ function extractPrRoutes(
         isSensitivePath,
         score,
         findingIds,
+        componentUnitIds: candidate.componentUnitIds,
+        dependencyUnitIds: candidate.dependencyUnitIds,
       });
     } else {
       if (!existing.componentName && candidate.componentName) {
@@ -596,8 +604,36 @@ function extractPrRoutes(
       }
       const combinedIds = new Set([...existing.findingIds, ...findingIds]);
       existing.findingIds = Array.from(combinedIds).slice(0, 6);
+      for (const id of candidate.componentUnitIds ?? []) existing.componentUnitIds?.add(id);
+      for (const id of candidate.dependencyUnitIds ?? []) existing.dependencyUnitIds?.add(id);
     }
   };
+
+  const angularRoutes = framework === 'angular' ? readAngularTestRoutes(run, entries.map((entry) => entry.file.path)) : undefined;
+  if (angularRoutes) {
+    const matched = angularRoutes.map((route) => ({
+      route,
+      components: entries.filter(({ file }) => route.componentFiles.has(file.path)),
+      dependencies: entries.filter(({ file }) => route.dependencyFiles.has(file.path)),
+      config: entries.find(({ file }) => route.configFiles.includes(file.path)),
+    }));
+    const directlyAffected = matched.filter(({ components, config }) => components.length || config);
+    const covered = new Set(directlyAffected.flatMap(({ dependencies }) => dependencies.map(({ unit }) => unit.id)));
+    for (const { route, components, dependencies, config } of matched) {
+      if (!components.length && !config && !dependencies.some(({ unit }) => !covered.has(unit.id))) continue;
+      const owner = components[0] ?? config ?? dependencies[0];
+      registerRoute({
+        path: route.path, componentName: route.componentName, filePath: route.configFiles.at(-1)!,
+        componentSelector: route.selector,
+        unitId: owner?.unit.id, featureCluster: owner?.unit.featureCluster,
+        changedInPr: Boolean(config), hasGuardHint: route.guarded, explicit: true,
+        componentUnitIds: new Set(components.map(({ unit }) => unit.id)),
+        dependencyUnitIds: new Set(dependencies.map(({ unit }) => unit.id)),
+        relevance: components.length ? 30 : config ? 15 : 0,
+      });
+    }
+    return [...routeMap.values()].sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+  }
 
   for (const { unit, file, content } of entries) {
     const p = file.path;
@@ -1264,8 +1300,11 @@ function extractComponentCandidates(
 
     const dedupedElements = deduplicateElements(elements);
     const dedupedHeadings = Array.from(new Set(headings)).slice(0, 3);
+    if (routes.some((route) => route.componentSelector && route.componentUnitIds?.has(unit.id)) &&
+        !dedupedElements.length && !dedupedHeadings.length) continue;
 
-    const routePath = resolveRouteForUnit(unit, routes);
+    const routePath = resolveRouteForUnit(unit, routes, 'component');
+    if (!routePath) continue;
     const unitFindings = [
       ...(findingsByUnit.get(unit.id) ?? []),
       ...(findingsByFile.get(primarySourcePath) ?? []),
@@ -1806,7 +1845,14 @@ function selectDiverseTopRoutes(routes: EnrichedRoute[], limit: number): Enriche
   return chosen;
 }
 
-function resolveRouteForUnit(unit: AngularUnit, routes: EnrichedRoute[]): string {
+function resolveRouteForUnit(unit: AngularUnit, routes: EnrichedRoute[], kind: 'component' | 'dependency'): string | undefined {
+  if (!routes.length) return undefined;
+  if (routes.some((route) => route.componentUnitIds)) {
+    const verified = routes.find((route) =>
+      (kind === 'component' ? route.componentUnitIds : route.dependencyUnitIds)?.has(unit.id),
+    );
+    return verified && materializeRoutePath(verified.path);
+  }
   // 1. Exact component match
   const exact = routes.find(
     (r) => r.componentName && r.componentName.toLowerCase() === unit.name.toLowerCase(),
@@ -2009,7 +2055,7 @@ function buildRouteSmokeTestCase(params: {
 }): PrTestCase {
   const { index, route, headingHint, framework, baseUrl } = params;
   const routeUrl = materializeRoutePath(route.path);
-  const rootSelector = FRAMEWORK_ROOT_SELECTOR[framework];
+  const rootSelector = route.componentSelector ?? FRAMEWORK_ROOT_SELECTOR[framework];
   const compSuffix = route.componentName ? ` (${route.componentName})` : '';
   const title = `Route smoke: ${route.path}${compSuffix} mounts cleanly`;
   const description = [
@@ -2331,13 +2377,11 @@ function selectInteractionElements(elements: ExtractedElement[]): ExtractedEleme
   return chosen.slice(0, 2);
 }
 
-function buildApiContractTestCases(params: {
-  apiCalls: ExtractedApiCall[];
+function buildApiObservationTestCases(params: {
   serviceUnits: Array<{
     unit: AngularUnit;
     filePath: string;
     calls: ExtractedApiCall[];
-    score: number;
   }>;
   routes: EnrichedRoute[];
   primaryRouteUrl: string;
@@ -2346,177 +2390,100 @@ function buildApiContractTestCases(params: {
   allFindings: Finding[];
   baseUrl: string;
 }): PrTestCase[] {
-  const {
-    serviceUnits,
-    routes,
-    primaryRouteUrl,
-    findingsByUnit,
-    findingsByFile,
-    allFindings,
-    baseUrl,
-  } = params;
-
-  const cases: PrTestCase[] = [];
-  const selectedServices = serviceUnits.slice(0, MAX_API_CASES);
-
-  if (selectedServices.length > 0) {
-    selectedServices.forEach((svc, idx) => {
-      const routeUrl = resolveRouteForUnit(svc.unit, routes);
-      const endpoints = svc.calls.map((c) => `${c.method} ${c.endpoint}`).slice(0, 3);
-      const endpointPaths = Array.from(new Set(svc.calls.map((c) => c.endpoint))).slice(0, 3);
-      const primaryEndpoint = endpointPaths[0] ?? '/api/';
-
-      const svcFindings = [
-        ...(findingsByUnit.get(svc.unit.id) ?? []),
-        ...(findingsByFile.get(svc.filePath) ?? []),
-      ];
-      const relatedFindingIds = collectFindingIds(svcFindings, 6);
-
-      const title = `API contract: ${svc.unit.name} calls avoid HTTP 5xx & unhandled rejections`;
-      const description =
-        endpoints.length > 0
-          ? `Monitor network responses triggered by ${svc.unit.name} (${svc.filePath}) on route "${routeUrl}" covering ${endpoints.join(', ')}. Assert zero HTTP 5xx server failures and zero unhandled promise rejections.`
-          : `Monitor network responses for changed service ${svc.unit.name} (${svc.filePath}) on route "${routeUrl}". Assert zero HTTP 5xx responses and zero unhandled runtime errors.`;
-
-      const steps: PrTestCaseStep[] = [
-        {
-          action: 'goto',
-          value: routeUrl,
-          label: `Navigate to ${routeUrl} with HTTP response monitor attached`,
-        },
-        {
-          action: 'wait',
-          value: 'networkidle',
-          label: `Wait for API requests (${primaryEndpoint}) to complete`,
-        },
-        {
-          action: 'assert',
-          label: 'Assert zero HTTP 5xx responses and zero unhandled promise rejections',
-        },
-      ];
-
-      const assertions: PrTestCaseAssertion[] = [
-        {
-          kind: 'no-5xx',
-          target: primaryEndpoint,
-          expected: '< 500',
-          description: `All API responses for ${svc.unit.name} return status < 500`,
-        },
-        {
-          kind: 'no-page-error',
-          description: 'Zero unhandled promise rejections or runtime errors during API load',
-        },
-      ];
-
-      const playwrightCode = buildApiContractPlaywrightCode({
-        title,
-        baseUrl,
-        routeUrl,
-        endpointHints: endpointPaths,
-      });
-
-      cases.push({
-        id: `tc-api-contract-${idx + 1}-${shortHash(svc.unit.id)}`,
-        title,
-        description,
-        category: 'api-contract',
-        priority: 'high',
-        routePath: routeUrl,
-        sourceUnitId: svc.unit.id,
-        sourceFilePath: svc.filePath,
-        relatedFindingIds,
-        steps,
-        assertions,
-        playwrightCode,
-      });
-    });
-    return cases;
+  const { serviceUnits, routes, primaryRouteUrl, findingsByUnit, findingsByFile, allFindings, baseUrl } = params;
+  const servicesByRoute = new Map<string, typeof serviceUnits>();
+  for (const svc of serviceUnits) {
+    const routeUrl = resolveRouteForUnit(svc.unit, routes, 'dependency');
+    if (!routeUrl) continue;
+    const grouped = servicesByRoute.get(routeUrl) ?? [];
+    grouped.push(svc);
+    servicesByRoute.set(routeUrl, grouped);
   }
+  if (!servicesByRoute.size) servicesByRoute.set(primaryRouteUrl, []);
 
-  // Fallback: single general API contract check on primary route if any findings/routes exist
-  const highRiskIds = collectFindingIds(allFindings.filter(isHighRiskFinding), 6);
-  const title = `API contract: ${primaryRouteUrl} completes initial network requests with zero 5xx`;
-  const sourceFile = routes[0]?.filePath ?? 'src/app/app.routes.ts';
-
-  cases.push({
-    id: `tc-api-contract-1-${shortHash(primaryRouteUrl)}`,
-    title,
-    description: `Verify initial data fetching and API requests triggered on "${primaryRouteUrl}" return no HTTP 5xx responses and produce no unhandled rejections.`,
-    category: 'api-contract',
-    priority: 'high',
-    routePath: primaryRouteUrl,
-    ...(routes[0]?.unitId ? { sourceUnitId: routes[0].unitId } : {}),
-    sourceFilePath: sourceFile,
-    relatedFindingIds: highRiskIds,
-    steps: [
-      {
-        action: 'goto',
-        value: primaryRouteUrl,
-        label: `Navigate to ${primaryRouteUrl} while capturing API responses`,
-      },
-      {
-        action: 'wait',
-        value: 'networkidle',
-        label: 'Wait for background API requests to settle',
-      },
-      {
-        action: 'assert',
-        label: 'Assert zero HTTP 5xx responses and zero unhandled rejections',
-      },
-    ],
-    assertions: [
-      {
-        kind: 'no-5xx',
-        target: '/api/',
-        expected: '< 500',
-        description: 'Zero HTTP 5xx server failures during route load',
-      },
-      {
-        kind: 'no-page-error',
-        description: 'Zero uncaught exceptions or unhandled promise rejections',
-      },
-    ],
-    playwrightCode: buildApiContractPlaywrightCode({
+  return Array.from(servicesByRoute).slice(0, MAX_API_CASES).map(([routeUrl, services]) => {
+    const discoveryBase = 'http://prism.local';
+    const candidatePaths = Array.from(new Set(services.flatMap((svc) =>
+      svc.calls.flatMap(({ endpoint }) => {
+        const url = URL.canParse(endpoint, discoveryBase) ? new URL(endpoint, discoveryBase) : undefined;
+        return url?.pathname && url.pathname !== '/' ? [url.pathname] : [];
+      })
+    )));
+    const unitId = services[0]?.unit.id ?? routes[0]?.unitId;
+    const sourceFilePath = services[0]?.filePath ?? routes[0]?.filePath ?? 'src/app/app.routes.ts';
+    const findings = services.length > 0
+      ? services.flatMap(({ unit, filePath }) => [
+          ...(findingsByUnit.get(unit.id) ?? []),
+          ...(findingsByFile.get(filePath) ?? []),
+        ])
+      : allFindings.filter(isHighRiskFinding);
+    const title = `Route API traffic: ${routeUrl}`;
+    return {
+      id: `tc-api-traffic-${shortHash(routeUrl)}`,
       title,
-      baseUrl,
-      routeUrl: primaryRouteUrl,
-      endpointHints: [],
-    }),
+      description: `Check for HTTP 5xx and runtime errors while opening "${routeUrl}". Report API responses seen by the browser and endpoints from source that still need a test action.`,
+      category: 'api-contract',
+      priority: 'high',
+      routePath: routeUrl,
+      ...(unitId ? { sourceUnitId: unitId } : {}),
+      sourceFilePath,
+      relatedFindingIds: collectFindingIds(findings, 6),
+      apiObservation: { candidatePaths },
+      steps: [
+        { action: 'goto', value: routeUrl, label: `Open ${routeUrl} and monitor browser traffic` },
+        { action: 'wait', value: 'networkidle', label: 'Allow requests triggered by page load to settle' },
+        { action: 'assert', label: 'Check for HTTP 5xx and uncaught runtime errors' },
+      ],
+      assertions: [
+        { kind: 'no-5xx', description: 'No HTTP 5xx from the observed requests' },
+        { kind: 'no-page-error', description: 'No uncaught runtime errors during page load' },
+      ],
+      playwrightCode: buildApiObservationPlaywrightCode(title, baseUrl, routeUrl, candidatePaths),
+    };
   });
-
-  return cases;
 }
 
-function buildApiContractPlaywrightCode(params: {
-  title: string;
-  baseUrl: string;
-  routeUrl: string;
-  endpointHints: string[];
-}): string {
-  const { title, baseUrl, routeUrl, endpointHints } = params;
-  const endpointComment =
-    endpointHints.length > 0
-      ? `  // PR-changed API endpoints monitored: ${endpointHints.join(', ')}\n`
-      : '';
-
+function buildApiObservationPlaywrightCode(
+  title: string,
+  baseUrl: string,
+  routeUrl: string,
+  candidatePaths: string[],
+): string {
   return [
     `test('${escapeSingleQuoted(title)}', async ({ page }) => {`,
     `  const baseUrl = process.env.PRISM_BASE_URL ?? '${escapeSingleQuoted(baseUrl)}';`,
-    `${endpointComment}  const serverErrors: string[] = [];`,
+    `  const candidatePaths: string[] = ${JSON.stringify(candidatePaths)};`,
+    `  const observedPaths = new Set<string>();`,
+    `  const serverErrors: string[] = [];`,
     `  const pageErrors: string[] = [];`,
-    ``,
     `  page.on('response', (res) => {`,
-    `    if (res.status() >= 500) {`,
-    `      serverErrors.push(\`\${res.status()} \${res.request().method()} \${res.url()}\`);`,
+    `    const resource = res.request().resourceType();`,
+    `    const path = new URL(res.url()).pathname;`,
+    `    if (res.status() >= 500) serverErrors.push(res.status() + ' ' + path);`,
+    `    const explicitApi = ${API_ROUTE_PATTERN}.test(path) || candidatePaths.some((endpoint) => path.endsWith(endpoint));`,
+    `    const dynamicFetch = (resource === 'fetch' || resource === 'xhr') && !${STATIC_ASSET_PATTERN}.test(path);`,
+    `    if (resource !== 'document' && res.request().method() !== 'OPTIONS' && (explicitApi || dynamicFetch)) {`,
+    `      observedPaths.add(path);`,
     `    }`,
     `  });`,
     `  page.on('pageerror', (err) => pageErrors.push(err.message));`,
-    ``,
-    `  await page.goto(\`\${baseUrl}${escapeTemplateLiteral(routeUrl)}\`, { waitUntil: 'domcontentloaded' });`,
-    `  await page.waitForLoadState('networkidle').catch(() => {});`,
-    ``,
-    `  expect(serverErrors, 'Expected zero HTTP 5xx API responses').toEqual([]);`,
-    `  expect(pageErrors, 'Expected zero unhandled promise rejections / page errors').toEqual([]);`,
+    `  const target = new URL('${escapeSingleQuoted(routeUrl)}', baseUrl);`,
+    `  const document = await page.goto(target.href, { waitUntil: 'domcontentloaded' });`,
+    `  expect(document?.ok(), 'Expected the target page to load').toBe(true);`,
+    `  await page.waitForLoadState('networkidle', { timeout: 1000 }).catch(() => {});`,
+    `  const actual = new URL(page.url());`,
+    `  const expectedPath = target.pathname.replace(/\\/+$/, '') || '/';`,
+    `  const actualPath = actual.pathname.replace(/\\/+$/, '') || '/';`,
+    `  expect(actual.origin).toBe(target.origin);`,
+    `  expect(actualPath === expectedPath || (expectedPath !== '/' && actualPath.startsWith(expectedPath + '/')), 'Expected to remain on the target route').toBe(true);`,
+    `  expect(serverErrors, 'Expected zero HTTP 5xx responses').toEqual([]);`,
+    `  expect(pageErrors, 'Expected zero uncaught page errors').toEqual([]);`,
+    `  for (const path of candidatePaths) {`,
+    `    if (![...observedPaths].some((actualPath) => actualPath.endsWith(path))) {`,
+    `      test.info().annotations.push({ type: 'API not observed', description: path });`,
+    `    }`,
+    `  }`,
+    `  test.skip(observedPaths.size === 0, 'No API responses observed during page load');`,
     `});`,
   ].join('\n');
 }
@@ -2631,7 +2598,7 @@ function buildVisualCheckTestCase(params: {
 }): PrTestCase {
   const { index, route, framework, baseUrl } = params;
   const routeUrl = materializeRoutePath(route.path);
-  const rootSelector = FRAMEWORK_ROOT_SELECTOR[framework];
+  const rootSelector = route.componentSelector ?? FRAMEWORK_ROOT_SELECTOR[framework];
   const slug = routeUrl === '/' ? 'home' : routeUrl.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '');
   const screenshotPath = `test-results/prism-visual-${slug || 'route'}.png`;
 

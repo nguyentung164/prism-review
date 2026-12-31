@@ -3,6 +3,14 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.13] - 2026-12-31
+
+- **Desktop** — Use native macOS and Windows window controls on the same row as the review toolbar. Open the diff workspace in Findings view by default.
+- **PR review** — Show blocking diagnostics with file, line, and compiler message in the overview. Block approval while required checks fail and let reviewers send the issue as a GitHub comment, with an image when supported by GitHub CLI.
+- **Compiler checks** — Report test compilation and dependency issues separately from application build failures. Show static analysis coverage by language and project.
+- **Verification Studio** — Resolve Angular routes from router configuration, including files outside the PR diff. Live checks fail on unexpected navigation and report observed API traffic separately from endpoints that still need a test action. Selector scans report when they reach their file limit.
+- **Archify Studio** — Improve Java dependency resolution and make the architecture graph easier to navigate.
+
 ## [0.1.12] - 2026-12-23
 
 Fewer false alarms, checks for more languages, and detection of copied or misplaced code in large Angular/TypeScript pull requests.

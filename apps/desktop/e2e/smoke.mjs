@@ -282,6 +282,10 @@ async function main() {
     await page.click('button[data-tour="launchpad-demo"]');
     const diffTab = page.getByRole('tab', { name: 'Code Diff', exact: true });
     await diffTab.waitFor({ timeout: 45000 });
+    const findingsMode = page.getByRole('button', { name: 'Chế độ Chỉ lỗi (bấm để xem code)', exact: true });
+    await findingsMode.waitFor({ timeout: 15000 });
+    assert(await findingsMode.getAttribute('aria-pressed') === 'true',
+      'A new review should start in the findings-only view');
     await page.waitForSelector('button[data-tour="btn-export"]', { timeout: 15000 });
     assert(await page.locator('button[data-tour="btn-export"]').getAttribute('aria-label') === 'Tiếp tục review',
       'A fresh demo run should guide the reviewer to the next item');
@@ -346,6 +350,8 @@ async function main() {
 
     // 5. Kiểm thử AI page
     log('Step 5: Verifying "Kiểm thử AI" workspace...');
+    const runId = await page.evaluate(() => localStorage.getItem('prism-active-run-id'));
+    assert(runId, 'Expected the demo run ID to be persisted');
     await page.getByRole('tab', { name: 'Kiểm thử AI', exact: true }).click();
     const runSection = page.getByRole('region', { name: 'Chạy kiểm thử', exact: true });
     await runSection.waitFor({ timeout: 15000 });
@@ -375,7 +381,15 @@ async function main() {
     await runSection.getByRole('textbox', { name: 'URL app thật' }).fill('');
     await sandboxMode.click();
     // Verify lean 3-tab Verification Studio (E2E, Self-Healing, MCP with 8 tools)
+    const selfHealingRoute = `**/api/runs/${encodeURIComponent(runId)}/self-healing`;
+    await page.route(selfHealingRoute, (route) => route.fulfill({ json: {
+      runId, generatedAt: new Date().toISOString(), scannedSpecFiles: 200,
+      brokenSelectorsFound: 0, proposals: [], truncated: true
+    }}));
     await page.getByRole('button', { name: /Autify/ }).first().click();
+    await page.getByRole('button', { name: 'Quét lại', exact: true }).click();
+    await page.getByText('Đã đạt giới hạn quét. Kết quả chỉ áp dụng cho các file đã kiểm tra.', { exact: true }).waitFor();
+    await page.unroute(selfHealingRoute);
     await page.getByRole('button', { name: /MCP/ }).first().click();
     await page.getByText('8 tools').first().waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /TestSprite/ }).first().click();
@@ -411,8 +425,6 @@ async function main() {
     log('Rule Studio stack scope verified.');
 
     log('Step 6b: Verifying pending-only filter & smart Next skipping resolved findings...');
-    const runId = await page.evaluate(() => localStorage.getItem('prism-active-run-id'));
-    assert(runId, 'Expected the demo run ID to be persisted');
     const runUrl = `${engineUrl}/api/runs/${encodeURIComponent(runId)}`;
     const runResponse = await fetch(runUrl);
     assert(runResponse.ok, 'Expected the demo run to be available');
@@ -507,7 +519,7 @@ async function main() {
       await page.locator(`[data-finding-id=${JSON.stringify(fFirst.id)}] button:has-text("Bỏ qua")`).first().click();
       const resolvedBanner = page.getByTestId('diff-all-resolved-banner');
       await resolvedBanner.waitFor({ timeout: 10000 });
-      await resolvedBanner.getByRole('button', { name: 'Lỗi chưa xử lý tiếp theo' }).click();
+      await resolvedBanner.getByRole('button', { name: /lỗi chưa xử lý tiếp theo/i }).click();
       await page.waitForFunction(
         (id) => !document.querySelector(`[data-unit-id=${JSON.stringify(id)}]`),
         multiUnitId,
@@ -641,15 +653,25 @@ async function main() {
 
     log('Step 8: Verifying GitHub approval confirmation and the Inbox fallback...');
     const githubUrl = 'https://github.com/prism-example/demo/pull/42';
+    let hasCompileBlocker = false;
     await page.route(runUrl, async (route) => {
       const response = await route.fetch();
       const run = await response.json();
       await route.fulfill({ response, json: {
         ...run,
         reviewCompletion: undefined,
-        compilerCheck: undefined,
+        compilerCheck: hasCompileBlocker
+          ? { ran: true, tool: 'tsc', durationMs: 50, totalErrors: 25, brokenExternalCallers: 1 }
+          : undefined,
         fullstackReport: undefined,
-        units: run.units.map((unit) => ({ ...unit, blastRadius: [] })),
+        astWarnings: hasCompileBlocker ? ['Some source files were not fully parsed.'] : undefined,
+        units: run.units.map((unit, index) => ({
+          ...unit,
+          blastRadius: hasCompileBlocker && index === 0 ? [{
+            filePath: 'src/inventory.service.spec.ts', line: 60, inPr: false,
+            compilerBroken: true, compilerCode: 'TS2554', compilerMessage: 'Expected 2 arguments, but got 5.'
+          }] : []
+        })),
         pr: { ...run.pr, source: 'github-pr', number: 42, id: 'pr-42', url: githubUrl }
       } });
     });
@@ -679,6 +701,65 @@ async function main() {
     await page.locator('button[data-tour="btn-export"][aria-label="Review PR tiếp theo"]').click();
     assert(sentMode === 'approve', 'GitHub approval should be submitted after confirmation');
     await page.getByRole('button', { name: /^Inbox 0$/ }).waitFor({ timeout: 10000 });
+
+    log('Step 9: Verifying comment-only publishing from the PR merge blocker...');
+    hasCompileBlocker = true;
+    const publishRequests = [];
+    await page.route(`${runUrl}/publish-github`, async (route) => {
+      assert(route.request().method() === 'POST', 'Publishing a GitHub comment should use POST');
+      publishRequests.push(route.request().postDataJSON());
+      await route.fulfill({ headers, json: {
+        success: true, postedComments: 0, skippedComments: 0, reviewUrl: githubUrl
+      } });
+    });
+    await page.evaluate((id) => localStorage.setItem('prism-active-run-id', id), runId);
+    await page.reload();
+    await page.getByRole('button', { name: 'Tùy chọn review', exact: true }).click();
+    await page.getByRole('button', { name: 'Xuất Review', exact: true }).click();
+    const blockedApprove = page.getByRole('button', { name: /^Approve PR Phê duyệt/ });
+    await blockedApprove.waitFor();
+    assert(await blockedApprove.isDisabled(), 'A compiler blocker must disable Approve in Export Review');
+    assert(await page.getByRole('button', { name: /^Comment Review Gửi trực tiếp/ }).isEnabled(),
+      'Comment Review must remain available with a compiler blocker');
+    assert(await page.getByRole('button', { name: /^Request Changes Yêu cầu/ }).isEnabled(),
+      'Request Changes must remain available with a compiler blocker');
+    await page.getByRole('button', { name: 'Đóng', exact: true }).click();
+    await page.getByRole('tab', { name: 'Tổng quan PR & Sơ đồ Kiến trúc' }).click();
+    await page.getByRole('tab', { name: 'Tổng quan PR', exact: true }).click();
+    const commentButton = page.getByRole('button', { name: 'Gửi lỗi lên GitHub', exact: true });
+    await commentButton.click();
+    const issueDialog = page.getByRole('dialog', { name: 'Comment lỗi cho PR #42', exact: true });
+    const commentBody = issueDialog.getByRole('textbox', { name: 'Nội dung comment' });
+    await commentBody.waitFor();
+    await issueDialog.getByRole('combobox', { name: 'Vấn đề cần gửi' }).selectOption('compiler-broken');
+    const draft = await commentBody.inputValue();
+    assert(draft.includes('TS2554  src/inventory.service.spec.ts:60') &&
+      draft.includes('Expected 2 arguments, but got 5.') &&
+      draft.includes('chỉ lưu chi tiết 1/25 lỗi'), 'The preview should include the saved out-of-diff compiler error and the legacy coverage limit');
+    assert(publishRequests.length === 0, 'Preview alone must not publish anything');
+    await issueDialog.getByRole('button', { name: 'Hủy', exact: true }).click();
+    await issueDialog.waitFor({ state: 'hidden' });
+    assert(publishRequests.length === 0, 'Cancel must not publish anything');
+    await commentButton.click();
+    await commentBody.fill(`${draft}\n\nVui lòng kiểm tra chữ ký hàm trong test.`);
+    await issueDialog.getByRole('button', { name: 'Gửi comment', exact: true }).click();
+    await issueDialog.getByText('Đã gửi comment lên GitHub.', { exact: true }).waitFor();
+    assert(publishRequests.length === 1 && publishRequests[0].mode === 'comment' &&
+      publishRequests[0].findingIds.length === 0 &&
+      publishRequests[0].summaryBody.endsWith('Vui lòng kiểm tra chữ ký hàm trong test.'),
+      'Explicit confirmation should send one edited, summary-only COMMENT review');
+    await issueDialog.getByRole('button', { name: 'Đóng', exact: true }).click();
+    await commentButton.click();
+    const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X51sAAAAASUVORK5CYII=';
+    await issueDialog.getByLabel('Ảnh đính kèm').setInputFiles({
+      name: 'compiler.png', mimeType: 'image/png', buffer: Buffer.from(image, 'base64')
+    });
+    await issueDialog.getByText('compiler.png', { exact: true }).waitFor();
+    assert(publishRequests.length === 1, 'Selecting an image must not upload it');
+    await issueDialog.getByRole('button', { name: 'Gửi comment', exact: true }).click();
+    await issueDialog.getByText('Đã gửi comment lên GitHub.', { exact: true }).waitFor();
+    assert(publishRequests.length === 2 && publishRequests[1].mode === 'comment' &&
+      publishRequests[1].imageBase64 === image, 'An explicitly confirmed comment should carry the selected image');
 
     assert(pageErrors.length === 0, `Uncaught page errors: ${pageErrors.join(' | ')}`);
     assert(consoleErrors.length === 0, `Console errors: ${consoleErrors.join(' | ')}`);

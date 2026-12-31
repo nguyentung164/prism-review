@@ -556,6 +556,15 @@ export interface GitHubReviewComment {
   }>;
 }
 
+export interface CompilerDiagnostic {
+  filePath: string;
+  line: number;
+  column?: number;
+  code: string;
+  message: string;
+  scope: 'application' | 'test';
+}
+
 export interface CompilerCheckSummary {
   unconfiguredJsFiles?: number;
   /** TypeScript files outside every tsconfig, so no compiler ever builds them. */
@@ -566,6 +575,7 @@ export interface CompilerCheckSummary {
   tool: 'tsc' | 'ngc' | 'none';
   durationMs: number;
   totalErrors: number;
+  diagnostics?: CompilerDiagnostic[];
   missingTslib?: boolean;
   testErrors?: number;
   blockTestErrors?: boolean;
@@ -798,6 +808,8 @@ export interface GitHubPublishRequest {
   mode: GitHubPublishMode;
   summaryBody?: string;
   findingIds?: string[]; // if omitted, publishes all 'accepted' findings
+  /** Optional base64-encoded image for a top-level PR comment. */
+  imageBase64?: string;
 }
 
 export interface GitHubPendingReviewInfo {
@@ -1073,7 +1085,7 @@ export interface ArchitectureGraphNode {
   compilerErrorCount: number;
   sampleSymbol?: string;
   /** Feature #6: Full-stack technology layer badge for monorepo Archify view */
-  stackLayer?: 'angular' | 'react-nextjs' | 'nestjs-api' | 'shared-contract' | 'external';
+  stackLayer?: 'angular' | 'react-nextjs' | 'nestjs-api' | 'java' | 'shared-contract' | 'external';
 }
 
 export type ArchitectureGraphEdgeKind =
@@ -1097,6 +1109,7 @@ export interface ArchitectureGraphEdge {
 }
 
 export interface ArchitectureGraph {
+  schemaVersion?: number;
   generatedAt: string;
   nodes: ArchitectureGraphNode[];
   edges: ArchitectureGraphEdge[];
@@ -1297,11 +1310,14 @@ export interface PrTestCase {
   steps: PrTestCaseStep[];
   assertions: PrTestCaseAssertion[];
   playwrightCode: string;
+  /** Source-discovered endpoints to report against actual browser traffic. */
+  apiObservation?: { candidatePaths: string[] };
 }
 
 export interface DetectedPrRoute {
   path: string;
   componentName?: string;
+  componentSelector?: string;
   filePath: string;
   changedInPr: boolean;
 }
@@ -1363,6 +1379,11 @@ export interface PrTestCaseResult {
   };
   finalScreenshotDataUrl?: string;
   healedSelectors: SelfHealingProposal[];
+  apiObservation?: {
+    responses: Array<{ method: string; path: string; statusCode: number }>;
+    unobservedPaths: string[];
+    skipReason?: 'sandbox' | 'no-api-responses';
+  };
 }
 
 export interface RunPrVerificationRequest {
@@ -1399,7 +1420,7 @@ export interface PrRuntimeVerificationRun {
     executablePath?: string;
     mode: 'chromium-live' | 'chromium-sandbox';
   };
-  status: 'passed' | 'failed' | 'healed' | 'error';
+  status: 'passed' | 'failed' | 'healed' | 'skipped' | 'error';
   totals: {
     total: number;
     passed: number;
@@ -1472,6 +1493,7 @@ export interface SelfHealingReport {
   scannedSpecFiles: number;
   brokenSelectorsFound: number;
   proposals: SelfHealingProposal[];
+  truncated?: boolean;
 }
 
 export interface ApplySelfHealingRequest {

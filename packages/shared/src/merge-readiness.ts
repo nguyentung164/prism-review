@@ -129,7 +129,7 @@ export function evaluateMergeReadiness(run: ReviewRun): RichMergeReadinessGate {
   }
 
   if (compilerRan && !compilerErrorText && total > 0 && compilerCheck?.testErrors == null) {
-    compilerDetail = `${compilerToolLabel}: ${total} lỗi · Review lại để phân loại test`;
+    compilerDetail = `${compilerToolLabel}: ${total} lỗi biên dịch`;
   }
 
   // 3. Critical FE<->BE contract drift (blocking if present in fullstackReport & not dismissed)

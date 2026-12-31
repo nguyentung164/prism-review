@@ -33,6 +33,8 @@ import type {
   SelfHealingProposal,
   SelfHealingStrategy,
 } from '@prism/shared';
+import { isCompilerTestFile } from '../analyzer/compiler-check.js';
+import { API_ROUTE_PATTERN, STATIC_ASSET_PATTERN } from './api-observation.js';
 import { loadAuthStorageState } from './auth-profiles.js';
 import { findSpecFileMatchForSelector, hasSemanticActionConflict } from './self-healer.js';
 
@@ -1546,8 +1548,9 @@ function collectRuntimeHazardsForTestCase(
     return false;
   });
 
-  // 1. Real compiler-broken blast radius callers (e.g., TS2554 / TS2339 / TS2345)
-  const brokenCallers: BlastRadiusCaller[] = (unit?.blastRadius ?? []).filter((c) => c.compilerBroken);
+  // Test specs are compiled separately and do not execute when the application mounts.
+  const brokenCallers: BlastRadiusCaller[] = (unit?.blastRadius ?? [])
+    .filter((caller) => caller.compilerBroken && !isCompilerTestFile(caller.filePath));
   for (const caller of brokenCallers.slice(0, 2)) {
     hazards.push({
       kind: 'console-error',
@@ -1683,6 +1686,10 @@ function buildSandboxHtmlForTestCase(
     return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
   };
   const initialSandboxRoute = normalizeSandboxRoute(tc.routePath || '/');
+  const componentTag = plan.detectedRoutes.find(({ componentSelector }) =>
+    componentSelector && tc.steps.some(({ selector }) => selector === componentSelector),
+  )?.componentSelector;
+  const validComponentTag = componentTag && /^[a-z][\w-]*$/i.test(componentTag) ? componentTag : undefined;
 
   // Preserve EVERY route in multi-route test cases (e.g. /checkout -> /confirmation -> /receipt)
   // alongside plan.detectedRoutes so trailing routes are never dropped from the sandbox virtual router.
@@ -2153,6 +2160,7 @@ function buildSandboxHtmlForTestCase(
     </aside>
 
     <main class="main-card">
+      ${validComponentTag ? `<${validComponentTag} style="display:block">` : ''}
       <div class="main-header">
         <div>
           <h1>${escapeHtml(componentTitle)}</h1>
@@ -2203,6 +2211,7 @@ function buildSandboxHtmlForTestCase(
         <span id="prism-status-text">Ready on route ${escapeHtml(tc.routePath)}</span>
         <span id="prism-status-pill">VERIFIED DOM</span>
       </div>
+      ${validComponentTag ? `</${validComponentTag}>` : ''}
     </main>
 
     <aside class="telemetry">
@@ -2486,9 +2495,18 @@ function buildAgentFeedbackPrompt(
   }
 
   const attentionCases = verification.results.filter((r) => r.status === 'failed' || r.status === 'healed');
+  const skippedCases = verification.results.filter((r) => r.status === 'skipped');
+  const unobservedPaths = new Set(verification.results.flatMap((r) => r.apiObservation?.unobservedPaths ?? []));
+  if (skippedCases.length > 0 || unobservedPaths.size > 0) {
+    lines.push('## Coverage not exercised', '');
+    for (const skipped of skippedCases) lines.push(`- Skipped: ${skipped.title}`);
+    for (const path of unobservedPaths) lines.push(`- API without an observed response: \`${path}\``);
+    lines.push('');
+  }
 
   if (attentionCases.length === 0) {
-    lines.push('## Result: All Runtime Checks Passed');
+    if (verification.totals.passed === 0) return lines.join('\n');
+    lines.push('## Result: Executed Runtime Checks Passed');
     lines.push('');
     lines.push(
       `All ${verification.totals.passed} executed test case(s) passed in headless Chromium with 0 runtime errors, 0 broken selectors, and 0 5xx API failures.`,
@@ -2634,6 +2652,14 @@ function isApiRequestUrl(url: string, resourceType: string): boolean {
   return /\/api(?:\/|\?|$)|\/graphql(?:\?|$)/i.test(url);
 }
 
+function matchesLiveRoute(actual: URL, expected: URL): boolean {
+  const expectedPath = expected.pathname.replace(/\/+$/, '') || '/';
+  const actualPath = actual.pathname.replace(/\/+$/, '') || '/';
+  return actual.origin === expected.origin &&
+    (actualPath === expectedPath || (expectedPath !== '/' && actualPath.startsWith(`${expectedPath}/`))) &&
+    (!expected.hash.startsWith('#/') || actual.hash.split('?')[0] === expected.hash.split('?')[0]);
+}
+
 async function capturePngDataUrl(page: Page): Promise<string | undefined> {
   try {
     const buffer = await page.screenshot({
@@ -2676,6 +2702,8 @@ async function executeTestCaseInContext(params: {
 
   const steps: RuntimeStepTrace[] = [];
   const diagnostics: RuntimeDiagnosticEvent[] = [];
+  const apiResponsePaths = new Set<string>();
+  const apiResponses = new Map<string, NonNullable<PrTestCaseResult['apiObservation']>['responses'][number]>();
   const healedSelectors: SelfHealingProposal[] = [];
   const unit = findUnitForTestCase(run, tc);
 
@@ -2690,11 +2718,23 @@ async function executeTestCaseInContext(params: {
     if (!page) return;
     if (mode === 'chromium-live') {
       const targetUrl = resolveTargetUrl(baseUrl, routeOrUrl || tc.routePath || '/');
-      await page.goto(targetUrl, {
+      const response = await page.goto(targetUrl, {
         waitUntil: 'domcontentloaded',
         timeout: LIVE_STEP_TIMEOUT_MS,
       });
+      if (response && response.status() >= 400) {
+        const message = `Route ${new URL(targetUrl).pathname} returned HTTP ${response.status()}.`;
+        diagnostics.push({ kind: 'network-error', message, statusCode: response.status() });
+        throw new Error(message);
+      }
       await page.waitForLoadState('networkidle', { timeout: 1000 }).catch(() => {});
+      const expected = new URL(targetUrl);
+      const actual = new URL(page.url());
+      if (!matchesLiveRoute(actual, expected)) {
+        const message = `Expected route ${expected.pathname}, but the application opened ${actual.pathname}.`;
+        diagnostics.push({ kind: 'assertion-failed', message });
+        throw new Error(message);
+      }
       pageLoaded = true;
       navigationFailed = false;
       navigationErrorMsg = undefined;
@@ -2779,7 +2819,19 @@ async function executeTestCaseInContext(params: {
       const status = res.status();
       const url = res.url();
       const resourceType = res.request().resourceType();
-      if (status >= 500 || (status >= 400 && isApiRequestUrl(url, resourceType))) {
+      const isApi = isApiRequestUrl(url, resourceType);
+      const path = new URL(url).pathname;
+      if (isApi) apiResponsePaths.add(path);
+      const method = res.request().method();
+      if (tc.apiObservation && resourceType !== 'document' && method !== 'OPTIONS') {
+        const explicitApi = API_ROUTE_PATTERN.test(path) ||
+          tc.apiObservation.candidatePaths.some((endpoint) => path.endsWith(endpoint));
+        const dynamicFetch = (resourceType === 'fetch' || resourceType === 'xhr') && !STATIC_ASSET_PATTERN.test(path);
+        if (explicitApi || dynamicFetch) {
+          apiResponses.set(`${method} ${path} ${status}`, { method, path, statusCode: status });
+        }
+      }
+      if (status >= 500 || (status >= 400 && isApi)) {
         diagnostics.push({
           kind: 'network-error',
           message: `HTTP ${status} ${res.statusText() || 'Error'} on ${res.request().method()} ${url}`,
@@ -3122,8 +3174,19 @@ async function executeTestCaseInContext(params: {
     }
 
     // Evaluate PrTestCaseAssertions
-    let assertionFailed = false;
-    for (const assertion of tc.assertions) {
+    let assertionFailed = navigationFailed;
+    for (const assertion of navigationFailed ? [] : tc.assertions) {
+      const endpoint = assertion.target;
+      if (mode === 'chromium-live' && assertion.kind === 'no-5xx' &&
+          endpoint && endpoint !== '/api/' &&
+          ![...apiResponsePaths].some((pathname) => pathname.endsWith(endpoint))) {
+        diagnostics.push({
+          kind: 'assertion-failed',
+          message: `No API response observed for ${endpoint}. Exercise the feature that calls this endpoint and run the check again.`,
+        });
+        assertionFailed = true;
+        continue;
+      }
       const ok = await evaluateAssertion({
         page,
         assertion,
@@ -3168,6 +3231,8 @@ async function executeTestCaseInContext(params: {
       (hasConsoleError && expectsConsoleClean)
     ) {
       status = 'failed';
+    } else if (tc.apiObservation && apiResponses.size === 0) {
+      status = 'skipped';
     } else if (healedSelectors.length > 0 || steps.some((s) => s.status === 'healed')) {
       status = 'healed';
     } else {
@@ -3175,12 +3240,21 @@ async function executeTestCaseInContext(params: {
     }
 
     const rootCause = classifyRootCause(tc, status, diagnostics, healedSelectors, steps, unit);
+    const responses = [...apiResponses.values()];
+    const apiObservation = tc.apiObservation && {
+      responses: responses.slice(0, 50),
+      unobservedPaths: tc.apiObservation.candidatePaths.filter((endpoint) =>
+        !responses.some(({ path }) => path.endsWith(endpoint)),
+      ),
+      ...(status === 'skipped' ? { skipReason: 'no-api-responses' as const } : {}),
+    };
 
     return {
       testCaseId: tc.id,
       title: tc.title,
       routePath: tc.routePath,
       status,
+      ...(apiObservation ? { apiObservation } : {}),
       durationMs: Date.now() - startedAt,
       steps,
       diagnostics,
@@ -3254,7 +3328,10 @@ async function evaluateAssertion(params: {
           mode === 'chromium-sandbox'
             ? await page.evaluate(() => document.documentElement.getAttribute('data-prism-route') ?? window.location.href)
             : page.url();
-        if (!currentUrl.includes(expected)) {
+        const matches = mode === 'chromium-sandbox'
+          ? currentUrl === expected
+          : matchesLiveRoute(new URL(currentUrl), new URL(expected, currentUrl));
+        if (!matches) {
           diagnostics.push({
             kind: 'assertion-failed',
             message: `${assertion.description} — expected route/URL to match "${expected}", got "${currentUrl}"`,
@@ -3390,6 +3467,9 @@ export async function runPrRuntimeVerification(
   const enableSelfHealing = req?.enableSelfHealing !== false;
   const viewport = clampViewport(req?.viewport);
   const selectedCases = selectTestCases(plan, req);
+  if (selectedCases.length === 0) {
+    throw Object.assign(new Error('Không có kịch bản E2E phù hợp để chạy. Kiểm tra route đã phát hiện hoặc chọn lại kịch bản.'), { statusCode: 400 });
+  }
   const sandboxTheme: 'dark' | 'light' = req?.theme === 'light' ? 'light' : 'dark';
   const allowSandboxFallback = req?.allowSandboxFallback === true;
 
@@ -3604,6 +3684,14 @@ export async function runPrRuntimeVerification(
         nextCaseIndex += 1;
         if (idx >= selectedCases.length) return;
         const tc = selectedCases[idx];
+        if (mode === 'chromium-sandbox' && tc.apiObservation) {
+          results[idx] = {
+            testCaseId: tc.id, title: tc.title, routePath: tc.routePath,
+            status: 'skipped', durationMs: 0, steps: [], diagnostics: [], healedSelectors: [],
+            apiObservation: { responses: [], unobservedPaths: tc.apiObservation.candidatePaths, skipReason: 'sandbox' },
+          };
+          continue;
+        }
         let context: BrowserContext | null = null;
         try {
           context = await browser!.newContext({
@@ -3684,7 +3772,7 @@ export async function runPrRuntimeVerification(
         ? 'failed'
         : totals.healed > 0
           ? 'healed'
-          : 'passed';
+          : totals.passed > 0 ? 'passed' : 'skipped';
 
     const completedAt = new Date().toISOString();
     const agentFeedbackPrompt = buildAgentFeedbackPrompt(run, plan, {

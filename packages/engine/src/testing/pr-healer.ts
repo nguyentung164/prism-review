@@ -2019,12 +2019,14 @@ export async function runAutonomousPrHealer(params: {
           enableSelfHealing: true,
         });
 
-        if (verification.status === 'error') {
+        if (verification.status === 'error' || verification.status === 'skipped') {
           session.playwrightAfter = { ran: false, passed: 0, failed: 0, healed: 0 };
           updateStep('playwright-verify', {
             status: 'skipped',
             durationMs: Math.max(1, Date.now() - step4Start),
-            detail: verification.error || 'Trình duyệt Chromium cục bộ chưa sẵn sàng cho Playwright.',
+            detail: verification.error || (verification.status === 'skipped'
+              ? 'Không có kịch bản nào có đủ dữ liệu để xác minh.'
+              : 'Trình duyệt Chromium cục bộ chưa sẵn sàng cho Playwright.'),
           });
         } else {
           session.playwrightAfter = {

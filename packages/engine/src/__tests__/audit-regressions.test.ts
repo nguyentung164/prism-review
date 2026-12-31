@@ -338,6 +338,62 @@ describe('PrismReview Audit Regression Suite (P0/P1)', () => {
     expect(bundle.architecture.nodes.length).toBeGreaterThan(0);
   });
 
+  it('maps qualified Java imports without turning type relationships into runtime cycles', () => {
+    const javaUnit = (name: string, path: string, source: string): AngularUnit => ({
+      id: path,
+      name,
+      kind: 'standalone',
+      basePath: path,
+      readingChapter: 'config-tests',
+      featureCluster: 'backend',
+      files: [{
+        ...parseUnifiedDiff([
+          `diff --git a/${path} b/${path}`,
+          `--- a/${path}`,
+          `+++ b/${path}`,
+          '@@ -1 +1 @@',
+          '-// previous',
+          '+// changed',
+        ].join('\n'))[0],
+        newContent: source,
+      }],
+      riskScore: 30,
+      riskTier: 'medium',
+      riskReasons: [],
+      blastRadius: [],
+      findingCounts: { duplicate: 0, structure: 0, consistency: 0, ast: 0, ai: 0, total: 0 },
+      totalAdditions: 1,
+      totalDeletions: 1,
+    });
+    const units = [
+      javaUnit('OrdersController.java', 'src/main/java/app/web/OrdersController.java',
+        'package app.web;\n/* import app.util.Helper; */\nimport app.logic.OrdersService;\nclass OrdersController {}'),
+      javaUnit('OrdersService.java', 'src/main/java/app/logic/OrdersService.java',
+        'package app.logic;\nimport app.web.OrdersController;\nimport static app.dao.OrdersDao.query;\nclass OrdersService {}'),
+      javaUnit('OrdersDao.java', 'src/main/java/app/dao/OrdersDao.java',
+        'package app.dao;\ninterface OrdersDao {}'),
+      javaUnit('Helper.java', 'src/main/java/app/util/Helper.java',
+        'package app.util;\nclass Helper {}'),
+      javaUnit('OrdersService.java', 'src/main/java/different/OrdersService.java',
+        'package different;\nclass OrdersService {}'),
+      javaUnit('OrdersControllerTest.java', 'src/test/java/app/web/OrdersControllerTest.java',
+        'package app.web;\nimport app.logic.OrdersService;\nclass OrdersControllerTest {}'),
+    ];
+    const graph = buildArchitectureGraph(makeMinimalRun({ units }));
+    const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+    expect(graph.nodes.find(node => node.filePath === units[0].basePath)).toMatchObject({ lane: 'routing-auth', stackLayer: 'java' });
+    expect(graph.nodes.find(node => node.filePath === units[2].basePath)).toMatchObject({ lane: 'core-services', stackLayer: 'java' });
+    expect(graph.edges.map(edge => [edge.kind, nodes.get(edge.source)?.filePath, nodes.get(edge.target)?.filePath]))
+      .toEqual(expect.arrayContaining([
+        ['import', units[0].basePath, units[1].basePath],
+        ['import', units[1].basePath, units[0].basePath],
+        ['import', units[1].basePath, units[2].basePath],
+      ]));
+    expect(graph.edges).toHaveLength(3);
+    expect(graph.stats.circularEdgeCount).toBe(0);
+  });
+
+
   it('S1-C4-02: ng-xss-innerhtml catches non-sanitizing pipes while allowing safeHtml pipe', () => {
     const rawDiff = [
       'diff --git a/src/app/features/xss/xss.component.html b/src/app/features/xss/xss.component.html',
@@ -544,6 +600,94 @@ describe('PrismReview Audit Regression Suite (P0/P1)', () => {
     expect(await fs.readFile(logPath, 'utf8')).toBe('export function f() {\n  return 1;\n}\n');
     await undoLocalPatch(delPatch.patchId);
     expect(await fs.readFile(logPath, 'utf8')).toBe(origLog);
+  });
+
+  it('finds the registered Angular page for changed files without turning dialogs or backend folders into routes', async () => {
+    const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-angular-routes-'));
+    tempDirs.push(repoPath);
+    const app = 'program-code/frontend/src/app';
+    const inventory = `${app}/modules/inventory`;
+    const files = {
+      [`${app}/app-routing.module.ts`]: `
+        import { RouterModule } from '@angular/router';
+        import { URL } from 'src/app/url.constants';
+        RouterModule.forRoot([
+          { path: URL.INVENTORY.MAIN, loadChildren: () => import('./modules/inventory/inventory.module').then(m => m.InventoryModule) },
+          { path: '', redirectTo: 'login', pathMatch: 'full' }
+        ]);
+      `,
+      [`${app}/url.constants.ts`]: `
+        export const URL = { INVENTORY: { MAIN: 'inventory', STOCK: 'inventory/stock' } } as const;
+        export function getPath(url: string) {
+          const segments = url.split('/');
+          return segments.length > 1 ? segments[1] : segments[0];
+        }
+      `,
+      [`${inventory}/inventory.module.ts`]: `
+        import { NgModule } from '@angular/core';
+        import { InventoryRoutingModule } from './inventory-routing.module';
+        @NgModule({ imports: [InventoryRoutingModule] })
+        export class InventoryModule {}
+      `,
+      [`${inventory}/inventory-routing.module.ts`]: `
+        import { RouterModule } from '@angular/router';
+        import { URL, getPath as childPath } from '../../url.constants';
+        import { StockPage } from './stock/stock.component';
+        RouterModule.forChild([
+          { path: '', children: [{ path: childPath(URL.INVENTORY.STOCK), component: StockPage }] },
+          { path: '**', redirectTo: 'notfound' }
+        ]);
+        export class InventoryRoutingModule {}
+      `,
+      [`${inventory}/stock/stock.component.ts`]: `
+        import { Component } from '@angular/core';
+        import { ChangeBranchDialog } from '../../modal/change-branch.component';
+        @Component({ selector: 'app-stock', templateUrl: './stock.component.html' })
+        export class StockPage { dialog = ChangeBranchDialog; }
+      `,
+      [`${inventory}/stock/stock.component.html`]: '<h2>Stock</h2>',
+      [`${app}/modules/modal/change-branch.component.ts`]: `
+        import { Component } from '@angular/core';
+        @Component({ selector: 'app-branch-dialog', template: '<input id="branch-number">' })
+        export class ChangeBranchDialog {}
+      `,
+      'program-code/backend/StockService.java': 'class StockService {}',
+    };
+    for (const [file, text] of Object.entries(files)) {
+      const target = path.join(repoPath, file);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, text);
+    }
+    const changed = [
+      `${inventory}/stock/stock.component.html`,
+      `${app}/modules/modal/change-branch.component.ts`,
+      'program-code/backend/StockService.java',
+    ] as const;
+    const units: AngularUnit[] = changed.map((file, index) => ({
+      id: `u-${index}`, name: ['Stock', 'ChangeBranchDialog', 'StockService'][index],
+      kind: 'component-triplet', basePath: file, featureCluster: ['inventory', 'modal', 'program-code'][index],
+      files: parseUnifiedDiff([
+        `diff --git a/${file} b/${file}`, 'new file mode 100644', '--- /dev/null', `+++ b/${file}`,
+        `@@ -0,0 +1,${files[file].split('\n').length} @@`, ...files[file].split('\n').map((line) => `+${line}`),
+      ].join('\n')),
+      riskScore: 50, riskTier: 'high', riskReasons: [], blastRadius: [],
+      findingCounts: { duplicate: 0, structure: 0, consistency: 0, ast: 0, ai: 0, total: 0 },
+      totalAdditions: 1, totalDeletions: 0,
+    }));
+    const run = makeMinimalRun({ repoPath, units });
+    const plan = generatePrTestPlan(run);
+    expect(plan.detectedRoutes).toEqual([{
+      path: '/inventory/stock', componentName: 'StockPage', componentSelector: 'app-stock',
+      filePath: `${inventory}/inventory-routing.module.ts`, changedInPr: false,
+    }]);
+    expect(plan.testCases.length).toBeGreaterThan(0);
+    expect(plan.testCases.every((test) => test.routePath === '/inventory/stock')).toBe(true);
+    expect(plan.testCases[0]!.steps).toContainEqual(expect.objectContaining({ selector: 'app-stock' }));
+    expect(plan.testCases.some((test) => test.sourceFilePath === changed[1])).toBe(false);
+
+    const dialogOnly = generatePrTestPlan({ ...run, units: [units[1]!] });
+    expect(dialogOnly.detectedRoutes).toEqual([]);
+    expect(dialogOnly.testCases).toEqual([]);
   });
 
   it('S2-C6-NEW-01 / S2-C6-NEW-02 / S1-C6-07: Verification Studio TMPDIR recovery, clean assertions, and exact class self-healing', async () => {

@@ -17,7 +17,10 @@ import type {
   RiskTier,
 } from '@prism/shared';
 import { classifyFileTechStack } from './fullstack-rules.js';
+import { collectJavaGraphImports, isJavaTestPath } from './java-graph-imports.js';
 import { classifyReadingChapter } from './triplet-grouper.js';
+
+export const ARCHITECTURE_GRAPH_SCHEMA_VERSION = 2;
 
 const MAX_PR_NODES = 28;
 const MIN_NODES_PER_LANE = 2;
@@ -1502,10 +1505,22 @@ function findElementaryCyclesInScc(
   return cycles;
 }
 
+function inferGraphLane(unit: AngularUnit, filePath: string): ReadingChapterId {
+  const normalLane = unit.readingChapter ?? classifyReadingChapter(unit);
+  if (!/\.java$/i.test(filePath) || isNoiseUnit(unit)) return normalLane;
+  if (isJavaTestPath(filePath)) return 'config-tests';
+  if (/(?:Dto|Entity|Model|Enum|Constants?)\.java$/i.test(filePath)) return 'contracts';
+  if (/(?:Controller|Resource)\.java$/i.test(filePath)) return 'routing-auth';
+  if (/\/(?:config|configuration)\//i.test(filePath) || /Config(?:uration)?\.java$/i.test(filePath)) return 'config-tests';
+  return 'core-services';
+}
+
 function inferNodeStackLayer(
   unit: AngularUnit,
   primaryFilePath: string,
 ): ArchitectureGraphNode['stackLayer'] {
+  if (/\.java$/i.test(primaryFilePath)) return 'java';
+
   let hasNest = false;
   let hasReactNext = false;
   let hasAngular = false;
@@ -1649,10 +1664,16 @@ export function buildArchitectureGraph(
     }
   }
 
+  const javaImports = collectJavaGraphImports(reviewableUnits);
+  const javaImportEndpoints = new Set(javaImports.keys());
+  for (const targets of javaImports.values()) {
+    for (const target of targets) javaImportEndpoints.add(target);
+  }
+
   // 2. Compute per-unit signals & visual importance scores
   const allUnitSignals: UnitSignals[] = reviewableUnits.map((unit) => {
-    const lane: ReadingChapterId = unit.readingChapter ?? classifyReadingChapter(unit);
     const primaryFilePath = getPrimaryFilePath(unit);
+    const lane = inferGraphLane(unit, primaryFilePath);
     const unitFindings = findingsByUnitId.get(unit.id) ?? [];
 
     let criticalCount = 0;
@@ -1734,6 +1755,7 @@ export function buildArchitectureGraph(
       (bridgeUnitIds.has(unit.id) ? 95 : 0) +
       (hasCrossFeature ? 80 : 0) +
       (compilerErrorCount > 0 ? 90 : 0) +
+      (javaImportEndpoints.has(unit.id) ? 35 : 0) +
       criticalCount * 20 +
       findingCount * 5 +
       unit.riskScore;
@@ -2542,6 +2564,11 @@ export function buildArchitectureGraph(
       }
     }
 
+    // Java imports describe source-level dependencies, independent of runtime initialization cycles.
+    for (const targetUnitId of javaImports.get(sig.unit.id) ?? []) {
+      const targetNodeId = nodeIdByUnitId.get(targetUnitId);
+      if (targetNodeId) allTargets.add(targetNodeId);
+    }
     if (runtimeTargets.size > 0) runtimeImportAdj.set(sourceNodeId, runtimeTargets);
     if (allTargets.size > 0) allStaticImportAdj.set(sourceNodeId, allTargets);
   }
@@ -3027,6 +3054,7 @@ export function buildArchitectureGraph(
   };
 
   return {
+    schemaVersion: ARCHITECTURE_GRAPH_SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
     nodes,
     edges,

@@ -125,6 +125,7 @@ import {
   type SidebarStatusKey
 } from './components/UnitSidebar';
 
+import type { DiffViewMode } from './components/DiffWorkspace';
 import type { InspectorTab } from './components/InspectorDrawer';
 import { ToastHost, type ToastAction, type ToastItem } from './components/ToastHost';
 import { ActionConfirmModal, type ActionConfirmModalProps } from './components/ActionConfirmModal';
@@ -232,6 +233,7 @@ const IsolatedWorkspaceModal = isolatedWorkspaceModalLazy.Component;
 
 const RECENT_REPOS_KEY = 'prism-recent-repos';
 const ACTIVE_RUN_ID_KEY = 'prism-active-run-id';
+const DEFAULT_DIFF_VIEW_MODE: DiffViewMode = 'cards';
 const SIDEBAR_WIDTH_KEY = 'prism-sidebar-width';
 const INSPECTOR_WIDTH_KEY = 'prism-inspector-width';
 const EDITOR_PREF_KEY = 'prism.editor';
@@ -273,7 +275,7 @@ interface PersistedRunState {
   selectedCategories?: ReviewCategoryFilter[];
   activeTab?: ReviewFilterTab;
   reviewedUnitIds: string[];
-  diffViewMode: 'unified' | 'split' | 'cards';
+  diffViewMode: DiffViewMode;
   focusMode: boolean;
   onlyPendingFindings?: boolean;
   groupMode?: SidebarGroupMode;
@@ -718,7 +720,7 @@ export const App: React.FC = () => {
   const [reviewedUnitIds, setReviewedUnitIds] = useState<Set<string>>(() => new Set());
   const [showReviewQueue, setShowReviewQueue] = useState(false);
   const bulkViewedUndoRef = useRef<Set<string> | null>(null);
-  const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split' | 'cards'>('unified');
+  const [diffViewMode, setDiffViewMode] = useState<DiffViewMode>(DEFAULT_DIFF_VIEW_MODE);
   const [focusMode, setFocusMode] = useState(false);
   const [cardsCollapsed, setCardsCollapsed] = useState(false);
   const [highlightLineRequest, setHighlightLineRequest] = useState<{
@@ -1336,7 +1338,7 @@ export const App: React.FC = () => {
     const restoredCategories: ReviewCategoryFilter[] = saved?.selectedCategories ?? [];
     setSelectedCategories(restoredCategories);
     setReviewedUnitIds(new Set(saved?.reviewedUnitIds ?? run.reviewCompletion?.reviewProgress?.reviewedUnitIds ?? []));
-    setDiffViewMode(saved?.diffViewMode ?? 'unified');
+    setDiffViewMode(saved?.diffViewMode ?? DEFAULT_DIFF_VIEW_MODE);
     setFocusMode(saved?.focusMode ?? false);
     setOnlyPendingFindings(saved?.onlyPendingFindings ?? loadOnlyPendingPref());
     setPinnedUnitId(null);
@@ -4847,6 +4849,7 @@ export const App: React.FC = () => {
       }
 
       if (line && line > 0) {
+        if (!findingId) setDiffViewMode((mode) => (mode === 'cards' ? 'unified' : mode));
         setHighlightLineRequest({ filePath: exactFile, line, seq: Date.now() });
       }
     },
@@ -6639,17 +6642,21 @@ export const App: React.FC = () => {
           ? 'windows'
           : 'linux'
       : 'web';
-  const framelessRadiusClass =
-    desktopPlatform === 'windows'
-      ? 'rounded-[8px]'
-      : desktopPlatform === 'linux'
-        ? 'rounded-[12px]'
-        : 'rounded-[14px]';
-  const [desktopWindowMaximized, setDesktopWindowMaximized] = useState(false);
+  const [desktopWindow, setDesktopWindow] = useState({ maximized: false, fullscreen: false });
+  const [windowsCaptionWidth, setWindowsCaptionWidth] = useState(0);
+  const framelessDesktop = desktopPlatform === 'linux';
+
+  useEffect(() => {
+    if (desktopPlatform !== 'windows') return;
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke<number>('inline_caption_width'))
+      .then(setWindowsCaptionWidth)
+      .catch(() => {});
+  }, [desktopPlatform]);
 
   useEffect(() => {
     if (!inDesktopShell) return;
-    document.documentElement.classList.add('tauri-frameless');
+    document.documentElement.classList.toggle('tauri-frameless', framelessDesktop);
     let unlisten: (() => void) | undefined;
     let syncTimer: number | null = null;
     void import('@tauri-apps/api/window')
@@ -6658,7 +6665,11 @@ export const App: React.FC = () => {
         const sync = async () => {
           try {
             const [max, full] = await Promise.all([win.isMaximized(), win.isFullscreen()]);
-            setDesktopWindowMaximized((prev) => (prev === (max || full) ? prev : max || full));
+            setDesktopWindow((prev) =>
+              prev.maximized === max && prev.fullscreen === full
+                ? prev
+                : { maximized: max, fullscreen: full }
+            );
           } catch {
             // ignore
           }
@@ -6678,7 +6689,7 @@ export const App: React.FC = () => {
       if (syncTimer !== null) window.clearTimeout(syncTimer);
       if (unlisten) unlisten();
     };
-  }, [inDesktopShell, markWindowResizing]);
+  }, [framelessDesktop, inDesktopShell, markWindowResizing]);
 
   const inlineSidebarVisible = showSidebar && cockpitTier !== 'narrow';
   const inlineInspectorVisible = showInspector && cockpitTier === 'wide';
@@ -6698,10 +6709,9 @@ export const App: React.FC = () => {
   return (
     <div
       className={`flex h-full w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] ${
-        inDesktopShell && !desktopWindowMaximized ? framelessRadiusClass : ''
+        framelessDesktop && !desktopWindow.maximized && !desktopWindow.fullscreen ? 'rounded-[12px]' : ''
       }`}
     >
-      {/* macOS Native Traffic-Light Safe TitleBar */}
       <TitleBar
         theme={theme}
         onToggleTheme={handleToggleTheme}
@@ -6774,7 +6784,10 @@ export const App: React.FC = () => {
         }}
         isolatedWorkspaceLiveUrl={activeWorkspaceLiveUrl}
         isolatingActiveRun={isolatingActiveRun}
-        windowMaximized={desktopWindowMaximized}
+        nativeCaptionLeft={desktopPlatform === 'macos' && !desktopWindow.fullscreen ? 76 : 0}
+        nativeCaptionRight={desktopWindow.fullscreen ? 0 : windowsCaptionWidth}
+        showFramelessControls={framelessDesktop}
+        windowMaximized={desktopWindow.maximized || desktopWindow.fullscreen}
         onBeforeWindowResize={markWindowResizing}
       />
 

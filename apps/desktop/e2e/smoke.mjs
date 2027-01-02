@@ -272,6 +272,11 @@ async function main() {
       const scene = page.locator('#prism-splash img');
       await scene.waitFor({ state: 'visible' });
       await scene.evaluate((img) => img.decode());
+      // The SVG can become visible before Vite finishes serving the splash stylesheet.
+      await page.waitForFunction(() => {
+        const splash = document.getElementById('prism-splash');
+        return splash && getComputedStyle(splash).position === 'fixed';
+      });
       const track = page.locator('.splash-track');
       const animation = () => track.evaluate((el) => getComputedStyle(el, '::after').animationName);
       assert(await animation() !== 'none', 'Missing splash motion');

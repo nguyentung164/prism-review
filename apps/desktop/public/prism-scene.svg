@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 380" fill="none">
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2=".83" y2="1">
+      <stop stop-color="#fff"/><stop offset=".27" stop-color="#e5ccff"/><stop offset=".48" stop-color="#9585ff"/>
+      <stop offset=".63" stop-color="#f1eaff"/><stop offset=".85" stop-color="#777aff"/><stop offset="1" stop-color="#9bffff"/>
+    </linearGradient>
+    <linearGradient id="face" x1=".2" y1="0" x2=".6" y2="1">
+      <stop stop-color="#faf4ff"/><stop offset=".21" stop-color="#ae89ff"/><stop offset=".53" stop-color="#6345de" stop-opacity=".68"/>
+      <stop offset=".79" stop-color="#302399" stop-opacity=".83"/><stop offset="1" stop-color="#9c87ff"/>
+    </linearGradient>
+    <linearGradient id="side" x2=".45" y2="1">
+      <stop stop-color="#fbcdff"/><stop offset=".34" stop-color="#de83ff"/><stop offset=".62" stop-color="#786dfa"/>
+      <stop offset=".9" stop-color="#2fd6ff"/><stop offset="1" stop-color="#c7ffff"/>
+    </linearGradient>
+    <linearGradient id="pane" x2=".8" y2="1">
+      <stop stop-color="#373364"/><stop offset=".64" stop-color="#181930"/><stop offset="1" stop-color="#1b2344"/>
+    </linearGradient>
+    <linearGradient id="ray"><stop stop-color="#bdcbff" stop-opacity="0"/><stop offset="1" stop-color="white"/></linearGradient>
+    <linearGradient id="refraction">
+      <stop stop-color="white"/><stop offset=".32" stop-color="#ffa4fd" stop-opacity=".65"/>
+      <stop offset=".7" stop-color="#667bff" stop-opacity=".25"/><stop offset="1" stop-color="#60edff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="shine">
+      <stop stop-color="white" stop-opacity="0"/><stop offset=".78" stop-color="white" stop-opacity=".58"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="halo"><stop stop-color="#8160ff" stop-opacity=".68"/><stop offset="1" stop-color="#7045ff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="flare"><stop stop-color="white"/><stop offset=".17" stop-color="#d7faff" stop-opacity=".9"/><stop offset="1" stop-color="#47baff" stop-opacity="0"/></radialGradient>
+    <clipPath id="cut"><path d="M335 46L468 267L396 305H213Z"/></clipPath>
+    <g id="star">
+      <circle r="15" fill="url(#flare)"/>
+      <path d="M0-15Q1-1 17 0Q1 1 0 15Q-1 1-17 0Q-1-1 0-15" fill="white"/>
+    </g>
+    <g id="pathway">
+      <ellipse rx="245" ry="100" stroke="#9e90fc" stroke-opacity=".35"/>
+      <ellipse rx="245" ry="100" pathLength="100" stroke="#a3eaff" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 98" class="comet"/>
+      <circle cx="-245" r="3" fill="#b3a2ff"/>
+    </g>
+  </defs>
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      .orbit { transform-origin:340px 190px; animation:turn 6s ease-in-out infinite alternate }
+      .comet { animation:travel 4s linear infinite }
+      .code { animation:draw .38s .06s ease-out backwards }
+      .input { animation:draw .32s .18s backwards }
+      .glass { transform-origin:335px 273px; animation:form .52s .12s cubic-bezier(.18,.82,.28,1) backwards }
+      .glint { animation:glint 3.2s .32s ease-in-out infinite backwards }
+      .fan { transform-origin:392px 190px; animation:open .44s .48s ease-out backwards }
+      .output { animation:draw .32s .5s ease-out backwards }
+      .pass { transform-origin:566px 105px; animation:form .26s .59s ease-out backwards }
+      .check { animation:draw .19s .7s ease-out backwards }
+      .drift { animation:float 2.3s ease-in-out infinite alternate }
+      .branch { animation:float 1.9s -.9s ease-in-out infinite alternate-reverse }
+      .spark { animation:pulse 1.4s ease-in-out infinite alternate }
+      .pulse { transform-origin:340px 288px; animation:ripple 2.3s .48s ease-out infinite backwards }
+    }
+    @keyframes draw { from {stroke-dasharray:0 1} to {stroke-dasharray:1 0} }
+    @keyframes travel { to {stroke-dashoffset:-100} }
+    @keyframes turn { from {transform:rotate(-9deg)} to {transform:rotate(11deg)} }
+    @keyframes form { from {opacity:0;transform:translateY(18px) scale(.74)} }
+    @keyframes open { from {opacity:0;transform:scaleX(.12)} }
+    @keyframes glint { from {transform:translateX(-230px)} 35%,to {transform:translateX(245px)} }
+    @keyframes float { to {transform:translateY(-12px)} }
+    @keyframes pulse { to {opacity:.34} }
+    @keyframes ripple { from {transform:scale(.48);opacity:0} 25% {opacity:.8} to {transform:scale(1.25);opacity:0} }
+  </style>
+  <ellipse cx="342" cy="206" rx="267" ry="174" fill="url(#halo)"/>
+  <ellipse cx="340" cy="295" rx="190" ry="49" fill="url(#halo)"/>
+  <g class="orbit">
+    <use href="#pathway" transform="translate(340 190) rotate(-21)"/>
+    <use href="#pathway" transform="translate(340 190) rotate(27)"/>
+  </g>
+  <g stroke="url(#rim)" stroke-width="1">
+    <ellipse cx="340" cy="288" rx="162" ry="42" opacity=".44"/>
+    <ellipse cx="340" cy="288" rx="153" ry="38" stroke-dasharray="1 5"/>
+    <ellipse class="pulse" cx="340" cy="288" rx="183" ry="48"/>
+  </g>
+  <path class="input" pathLength="1" d="M8 190L337 190.1" stroke="url(#ray)" stroke-width="2"/>
+  <g class="fan">
+    <path d="M374 190L646 47V332Z" fill="url(#refraction)" opacity=".53"/>
+    <path d="M374 190L625 78L508 159Z" fill="#ff7bdc" opacity=".2"/>
+    <path d="M374 190L614 277L508 201Z" fill="#60dfff" opacity=".24"/>
+    <g stroke-linecap="round" class="output" stroke-width="1.6">
+      <path pathLength="1" d="M374 190L557 105" stroke="#ff9de8"/>
+      <path pathLength="1" d="M374 190L610 151" stroke="#c3a5ff"/>
+      <path pathLength="1" d="M374 190H650" stroke="#90bdff"/>
+      <path pathLength="1" d="M374 190L626 239" stroke="#61dfff"/>
+      <path pathLength="1" d="M374 190L550 276" stroke="#51f5dc"/>
+    </g>
+    <g fill="#9deaff"><circle cx="610" cy="151" r="3"/><circle cx="650" cy="190" r="4"/><circle cx="626" cy="239" r="3"/></g>
+    <use href="#star" x="650" y="190" class="spark"/>
+  </g>
+  <g class="glass" stroke-linejoin="round">
+    <path d="M335 46L468 267L396 305H213Z" fill="url(#face)" stroke="url(#rim)" stroke-width="3"/>
+    <path d="M335 46L468 267L396 305Z" fill="url(#side)" stroke="url(#rim)" stroke-width="2"/>
+    <path d="M335 46L296 252L213 305Z" fill="#c7b2ff" opacity=".32"/>
+    <path d="M335 46L363 234L296 252Z" fill="#4333c4" opacity=".34"/>
+    <path d="M213 305L296 252L396 305Z" fill="#514aee"/>
+    <path d="M213 305L363 234L396 305Z" fill="#7bcdff" opacity=".37"/>
+    <path d="M335 46L457 262L383 204Z" fill="#f3baff" opacity=".48"/>
+    <path d="M396 305L408 234L468 267Z" fill="#9ffcff" opacity=".5"/>
+    <path d="M335 46L296 252L396 305M213 305L363 234L468 267M335 46L408 234L396 305" stroke="white" opacity=".52"/>
+    <path d="M225 298L334 66L390 298Z" stroke="url(#rim)" stroke-width="2" opacity=".82"/>
+    <path d="M258 209L335 46L280 170Z" fill="white" opacity=".7"/>
+    <g clip-path="url(#cut)"><path class="glint" d="M349 30H451L311 320H209Z" fill="url(#shine)"/></g>
+    <path d="M307 174L288 190L307 206M344 174L363 190L344 206M333 163L318 217" stroke="white" stroke-width="5" stroke-linecap="round"/>
+    <use href="#star" x="335" y="46"/><use href="#star" x="396" y="305" class="spark"/>
+  </g>
+  <g class="drift">
+    <g transform="translate(77 107) rotate(-8 71 48)">
+      <rect width="142" height="96" rx="14" fill="url(#pane)" stroke="#ada1ff"/>
+      <circle cx="17" cy="15" r="3" fill="#ff9cce"/><circle cx="28" cy="15" r="3" fill="#fdd49c"/><circle cx="39" cy="15" r="3" fill="#56ecd8"/>
+      <path d="M1 28H141" stroke="#746ab2" opacity=".58"/>
+      <g class="code" stroke-width="4" stroke-linecap="round">
+        <path pathLength="1" d="M16 44H25M38 44H94" stroke="#ff93be"/>
+        <path pathLength="1" d="M16 61H25M20.5 56V66M38 61H119" stroke="#5eead4"/>
+        <path pathLength="1" d="M38 78H76M86 78H102" stroke="#9f91ff"/>
+      </g>
+    </g>
+  </g>
+  <g class="branch">
+    <g transform="translate(484 257) rotate(7 60 30)">
+      <rect width="120" height="60" rx="13" fill="url(#pane)" stroke="#7d9dec"/>
+      <path class="output" pathLength="1" d="M17 20H100M36 20C58 20 47 42 70 42H84" stroke="#a399ff" stroke-width="2.5"/>
+      <circle cx="17" cy="20" r="5" fill="#c2adff"/><circle cx="100" cy="20" r="5" fill="#5eead4"/>
+      <circle cx="84" cy="42" r="5" fill="#f9a9e8"/>
+    </g>
+  </g>
+  <g class="pass">
+    <circle cx="566" cy="105" r="42" fill="url(#pane)" stroke="#7bdfea"/>
+    <circle cx="566" cy="105" r="28" fill="#164451" stroke="#5eead4"/>
+    <path class="check" pathLength="1" d="M552 105L562 115L581 95" stroke="#77ffe3" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

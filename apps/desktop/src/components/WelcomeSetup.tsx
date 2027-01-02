@@ -25,7 +25,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Sparkles,
   Terminal,
   Trash2,
   Wallet,
@@ -1463,7 +1462,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
         {/* Primary 2-Column Fluid Workspace (fills full viewport height at >=lg, stacks cleanly without overlap below lg) */}
         <div className="flex flex-col lg:min-h-0 lg:flex-1">
-        <div className="grid w-full grid-cols-1 items-start gap-3 sm:gap-4 lg:h-full lg:min-h-0 lg:max-h-full lg:flex-1 lg:grid-cols-[minmax(0,1fr)_clamp(320px,31%,450px)] lg:grid-rows-[minmax(0,1fr)] lg:items-stretch">
+        <div className="launch-columns grid w-full grid-cols-1 items-start gap-3 sm:gap-4 lg:h-full lg:min-h-0 lg:max-h-full lg:flex-1 lg:grid-cols-[minmax(0,1fr)_clamp(320px,31%,450px)] lg:grid-rows-[minmax(0,1fr)] lg:items-stretch">
           {/* Left Column: Mở Git Repository */}
           <section
             data-tour="launchpad-repo"
@@ -3054,6 +3053,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
               )}
             </div>
 
+            <div key={rightTab} className="launch-panel flex min-h-0 flex-1 flex-col">
             {rightTab === 'recent' ? (
               <>
                 {recentRuns.length > 0 && (
@@ -3080,7 +3080,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
 
                 {recentRuns.length === 0 ? (
                   <div className="mt-4 flex flex-1 flex-col items-center justify-center rounded-xl bg-[var(--bg-surface-2)]/45 p-6 text-center">
-                    <Sparkles className="h-6 w-6 text-[var(--text-muted)]/60" />
+                    <img data-launch-scene src="/prism-scene.svg" alt="" className="w-full max-w-[260px] max-h-36 object-contain" />
                     <p className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
                       Chưa có lịch sử review
                     </p>
@@ -3726,6 +3726,7 @@ export const WelcomeSetup: React.FC<WelcomeSetupProps> = ({
                 )}
               </div>
             )}
+            </div>
           </section>
         </div>
         </div>

@@ -225,6 +225,7 @@ async function main() {
       viewport: { width: 1440, height: 900 }
     });
     const page = await context.newPage();
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
 
     const pageErrors = [];
     const consoleErrors = [];
@@ -259,7 +260,31 @@ async function main() {
 
     // 1. Launchpad load + offline font verification
     log('Step 1: Navigating to Launchpad...');
-    await page.goto(webUrl, { waitUntil: 'networkidle' });
+    // Check the static splash before React starts, even on fast machines.
+    let releaseEntry;
+    const entryGate = new Promise((resolve) => { releaseEntry = resolve; });
+    await page.route('**/src/main.tsx', async (route) => {
+      await entryGate;
+      await route.continue();
+    }, { times: 1 });
+    await page.goto(webUrl, { waitUntil: 'commit' });
+    try {
+      const scene = page.locator('#prism-splash img');
+      await scene.waitFor({ state: 'visible' });
+      await scene.evaluate((img) => img.decode());
+      const track = page.locator('.splash-track');
+      const animation = () => track.evaluate((el) => getComputedStyle(el, '::after').animationName);
+      assert(await animation() !== 'none', 'Missing splash motion');
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      assert(await animation() === 'none', 'Splash must respect reduced motion');
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      assert(await page.locator('#root').evaluate((el) => el.inert), 'Splash must block input');
+    } finally {
+      releaseEntry();
+    }
+    await page.waitForSelector('#prism-splash', { state: 'detached' });
+    assert(await page.locator('#root').evaluate((el) => !el.inert), 'Launchpad still inert');
+    await page.waitForLoadState('networkidle');
     await page.waitForSelector('button[data-tour="launchpad-demo"]', { timeout: 15000 });
 
     const loadedFonts = await page.evaluate(async () => {
@@ -624,6 +649,16 @@ async function main() {
     const viewedLabel = `${reviewedUnitIds.length}/${reviewableUnits.length} nhóm`;
     const recentCard = page.getByRole('article').filter({ hasText: viewedLabel });
     await recentCard.getByText(viewedLabel, { exact: true }).waitFor();
+    // Sequential bounding boxes must sample the same settled coordinate system.
+    await recentCard.evaluate(async (card) => {
+      const pending = [];
+      for (let node = card; node; node = node.parentElement) {
+        for (const animation of node.getAnimations()) {
+          if (animation.effect?.getTiming().iterations !== Infinity) pending.push(animation.finished);
+        }
+      }
+      await Promise.allSettled(pending);
+    });
     const recentTitle = recentCard.getByRole('button').first();
     for (const width of [1440, 1024]) {
       await page.setViewportSize({ width, height: 900 });

@@ -5,10 +5,29 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>PrismReview — AI Code Review Cockpit</title>
     <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="preload" as="image" href="/prism-scene.svg" />
     <script src="/theme-init.js"></script>
+    <link rel="stylesheet" href="/src/styles/splash.css" />
   </head>
   <body class="antialiased selection:bg-violet-500/30 selection:text-inherit overflow-hidden">
-    <div id="root"></div>
+    <div id="prism-splash" role="status" data-tauri-drag-region>
+      <div class="splash-stage">
+        <div class="splash-brand">
+          <div class="splash-kicker">AI CODE REVIEW</div>
+          <strong>Prism<span>Review</span></strong>
+          <p>Code Diff · Kiến trúc · Kiểm thử AI</p>
+        </div>
+        <img src="/prism-scene.svg" width="680" height="380" alt="" />
+        <div class="splash-footer">
+          <div class="splash-status">
+            <small>Đang mở không gian làm việc…</small>
+            <code></code>
+          </div>
+          <div class="splash-track"></div>
+        </div>
+      </div>
+    </div>
+    <div id="root" inert></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import { CheckCircle2, Layers, Minimize2, Radio, RefreshCw, Sparkles } from 'lucide-react';
 import { evaluateMergeReadiness, isReviewableUnit, requiresManualReview } from '@prism/shared';
+import { revealWorkspace } from './components/motion/revealWorkspace';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   EASE_OUT_EXPO,
@@ -1754,6 +1755,25 @@ export const App: React.FC = () => {
   useEffect(() => {
     void bootEngine();
   }, [bootEngine]);
+
+  useEffect(() => {
+    const splash = document.getElementById('prism-splash');
+    if (!splash || splash.classList.contains('leaving')) return;
+
+    splash.querySelector('code')!.textContent = 'v' + appVersion.replace(/^v/i, '');
+    splash.dataset.state = engineConnected ? 'ready' : engineOffline ? 'offline' : 'connecting';
+    splash.querySelector('small')!.textContent = engineConnected
+      ? 'Đang mở không gian làm việc…'
+      : engineOffline ? 'Chưa kết nối được với engine' : 'Đang kết nối với engine cục bộ…';
+
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // Count from navigation so loading the JS bundle overlaps the intro.
+    const deadline = engineConnected || engineOffline ? 1450 : 3200;
+    const reveal = window.setTimeout(() => {
+      revealWorkspace(splash, reduced);
+    }, reduced ? 0 : Math.max(0, deadline - performance.now()));
+    return () => window.clearTimeout(reveal);
+  }, [appVersion, engineConnected, engineOffline]);
 
   // Auto-retry ping while offline
   useEffect(() => {
@@ -6900,7 +6920,7 @@ export const App: React.FC = () => {
           <div
             className={
               workspacePage === 'review'
-                ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
+                ? 'prism-page-enter flex min-h-0 flex-1 flex-col overflow-hidden'
                 : 'hidden'
             }
           >

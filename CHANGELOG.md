@@ -3,6 +3,13 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.14] - 2027-01-02
+
+- **Desktop startup** — Add an animated vector splash with a faceted prism, refracted light, and a sequence that moves from code to a review checkmark. Show engine connection status during startup.
+- **Launchpad** — Carry the prism illustration into the history panel on a fresh workspace. Add motion to panel entrances and tab changes.
+- **Review workspace** — Animate transitions between the diff, architecture, verification, and inspector views. Highlight the selected review group.
+- **Accessibility** — Respect the operating system's reduced-motion preference in both light and dark themes.
+
 ## [0.1.13] - 2026-12-31
 
 - **Desktop** — Use native macOS and Windows window controls on the same row as the review toolbar. Open the diff workspace in Findings view by default.

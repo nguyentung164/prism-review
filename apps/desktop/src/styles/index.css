@@ -600,3 +600,36 @@ pre,
 [data-no-drag] {
   -webkit-app-region: no-drag;
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  #root:not([inert]) .launch-columns > section {
+    animation: launch-enter .46s .06s cubic-bezier(.2,.8,.25,1) backwards;
+  }
+  #root:not([inert]) .launch-columns > section + section { animation-delay: .15s; }
+  .prism-page-enter,
+  .launch-panel {
+    animation: launch-enter .26s cubic-bezier(.2,.8,.25,1) backwards;
+  }
+  .launch-columns button:enabled {
+    transition: background-color .16s, color .16s, scale .15s, box-shadow .16s;
+  }
+  .launch-columns button:enabled:active { scale: .975; }
+}
+@keyframes launch-enter {
+  from { opacity: 0; transform: translateY(10px); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-unit-id][aria-current="true"]::before {
+    content: "";
+    position: absolute;
+    inset: 18% auto 18% 0;
+    width: 3px;
+    border-radius: 4px;
+    background: linear-gradient(var(--accent-prism), var(--accent-cyan));
+    animation: unit-select .3s cubic-bezier(.2,.8,.25,1);
+  }
+}
+@keyframes unit-select {
+  from { transform: scaleY(0); opacity: 0; }
+}

@@ -402,7 +402,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(
         )}
 
         {/* Tab Content */}
-        <div className="flex-1 overflow-y-auto p-3.5">
+        <div key={activeTab} className="prism-page-enter flex-1 overflow-y-auto p-3.5">
           {activeTab === 'drift' && (
             <DriftPanel
               runId={run.id}

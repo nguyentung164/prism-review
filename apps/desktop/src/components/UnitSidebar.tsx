@@ -862,6 +862,7 @@ export const UnitSidebar: React.FC<UnitSidebarProps> = React.memo(
         <button
           key={unit.id}
           data-unit-id={unit.id}
+          aria-current={isSelected ? 'true' : undefined}
           type="button"
           onClick={() => onSelectUnit(unit.id)}
           title={unit.basePath || unit.files[0]?.path || unit.name}

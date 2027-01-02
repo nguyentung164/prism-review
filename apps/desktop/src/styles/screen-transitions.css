@@ -1,0 +1,53 @@
+.app-screen-stack {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.app-screen,
+.workspace-panel {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.app-screen[data-screen-state="leaving"],
+.workspace-panel[data-panel-state="leaving"] {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.workspace-panel[data-panel-state="hidden"] { display: none; }
+
+.app-screen[data-screen-state="active"],
+.workspace-panel[data-panel-state="active"] {
+  position: relative;
+  z-index: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-panel[data-panel-state="active"] {
+    animation: workspace-enter .38s cubic-bezier(.19, 1, .22, 1) backwards;
+  }
+  .workspace-panel[data-panel-state="leaving"] {
+    animation: workspace-exit .24s ease-in both;
+  }
+}
+
+@keyframes workspace-enter {
+  from { transform: translateX(36px); box-shadow: -14px 0 24px rgb(0 0 0 / 19%); }
+  to { transform: translateX(0); box-shadow: none; }
+}
+
+@keyframes workspace-exit {
+  to { opacity: 0; transform: translateX(-17px); }
+}

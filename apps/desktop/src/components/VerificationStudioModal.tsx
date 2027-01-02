@@ -3090,7 +3090,7 @@ export const VerificationStudioModal: React.FC<VerificationStudioModalProps> = (
     return (
       <main
         aria-label="Trung tâm Xác minh Runtime & Tự chữa AI"
-        className="prism-page-enter flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]"
       >
         {studioSurface}
         {lightboxOverlay}

@@ -729,6 +729,7 @@ export interface ScanProgressEvent {
   completedBatches?: number;
   totalBatches?: number;
   findingsSoFar?: number;
+  diffStats?: { totalFiles: number; noiseFilesCollapsed: number };
   aiUsage?: AiTokenUsage;
   timestamp: string;
 }

@@ -10,9 +10,10 @@ import React, {
 import { CheckCircle2, Layers, Minimize2, Radio, RefreshCw, Sparkles } from 'lucide-react';
 import { evaluateMergeReadiness, isReviewableUnit, requiresManualReview } from '@prism/shared';
 import { revealWorkspace } from './components/motion/revealWorkspace';
+import { ScreenTransition, WorkspacePanel } from './components/motion/ScreenTransition';
+import './styles/screen-transitions.css';
 import { AnimatePresence, motion } from 'motion/react';
 import {
-  EASE_OUT_EXPO,
   SPRING_POPOVER,
   useStickyMount
 } from './components/motion/PrismMotion';
@@ -649,6 +650,8 @@ export const App: React.FC = () => {
   const [activeRun, setActiveRun] = useState<ReviewRun | null>(null);
   const [launchpadInbox, setLaunchpadInbox] = useState(false);
   const [scanProgress, setScanProgress] = useState<ScanProgressEvent | null>(null);
+  const [scanCompletionRunId, setScanCompletionRunId] = useState<string | null>(null);
+  const lastCompletedScanRef = useRef<string | null>(null);
   const [pendingScanMeta, setPendingScanMeta] = useState<PendingScanMeta | null>(null);
   const [startingRun, setStartingRun] = useState(false);
   const [openingRunId, setOpeningRunId] = useState<string | null>(null);
@@ -1414,6 +1417,11 @@ export const App: React.FC = () => {
       }
 
       if (updatedRun.status === 'completed') {
+        if (fromStream && !wasLiveReviewingSameRun && lastCompletedScanRef.current !== updatedRun.id &&
+            !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          lastCompletedScanRef.current = updatedRun.id;
+          setScanCompletionRunId(updatedRun.id);
+        }
         setScanProgress(null);
         setPendingScanMeta(null);
         setDismissedRunningOverlay(false);
@@ -2301,7 +2309,7 @@ export const App: React.FC = () => {
       setScanProgress({
         runId: 'pending',
         stage: 'fetching-pr',
-        percent: 5,
+        percent: 0,
         message: 'Đang khởi tạo Demo PR Angular 120+ file...',
         timestamp: new Date().toISOString()
       });
@@ -2393,7 +2401,7 @@ export const App: React.FC = () => {
       setScanProgress({
         runId: 'pending',
         stage: 'fetching-pr',
-        percent: 6,
+        percent: 0,
         message:
           opts.progressMessage ??
           (isIsolatedRequest
@@ -2759,7 +2767,7 @@ export const App: React.FC = () => {
     setScanProgress({
       runId: 'pending',
       stage: 'fetching-pr',
-      percent: 6,
+      percent: 0,
       message: workingTreeMode
         ? 'Đang quét lại Working Tree & đối chiếu Delta với phiên trước...'
         : 'Đang quét lại PR & đối chiếu Delta với phiên trước...',
@@ -6363,7 +6371,17 @@ export const App: React.FC = () => {
     }
   }, [activeRun?.id, activeRun?.headCommitSha, watchRepoPath]);
 
+  const showScanCompletion =
+    activeRun?.status === 'completed' && activeRun.id === scanCompletionRunId;
+
+  useEffect(() => {
+    if (!showScanCompletion) return;
+    const timer = window.setTimeout(() => setScanCompletionRunId(null), 740);
+    return () => window.clearTimeout(timer);
+  }, [scanCompletionRunId, showScanCompletion]);
+
   const showScanOverlay =
+    showScanCompletion ||
     (!dismissedRunningOverlay && (Boolean(scanProgress) || activeRun?.status === 'running')) ||
     (activeRun?.status === 'paused-rate-limit' && !viewPartialPaused) ||
     activeRun?.status === 'failed';
@@ -6812,16 +6830,10 @@ export const App: React.FC = () => {
       />
 
       {/* Main Content Stage: Launchpad | Scan Progress | 3-Pane Cockpit */}
-      <AnimatePresence mode="wait" initial={false}>
+      <div className="app-screen-stack">
+      <AnimatePresence initial={false}>
       {showScanOverlay ? (
-        <motion.div
-          key="stage-scan"
-          initial={{ opacity: 0, y: 6 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -4 }}
-          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-          className="flex min-h-0 flex-1 flex-col overflow-hidden"
-        >
+        <ScreenTransition key="stage-scan" name="scan">
         <ScanProgressOverlay
           run={activeRun}
           progress={scanProgress}
@@ -6837,18 +6849,12 @@ export const App: React.FC = () => {
             if (activeRun) initializeRunCockpit(activeRun);
           }}
           onEnterLiveReview={() => void handleEnterLiveReview()}
+          onOpenResults={() => setScanCompletionRunId(null)}
           resuming={startingRun}
         />
-        </motion.div>
+        </ScreenTransition>
       ) : !activeRun ? (
-        <motion.div
-          key="stage-launchpad"
-          initial={{ opacity: 0, y: 6 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -4 }}
-          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-          className="flex min-h-0 flex-1 flex-col overflow-hidden"
-        >
+        <ScreenTransition key="stage-launchpad" name="launchpad">
         <Suspense fallback={<div role="status" className="m-auto text-sm">Đang mở dự án…</div>}>
         <WelcomeSetup
           initialRightTab={launchpadInbox ? 'inbox' : 'recent'}
@@ -6905,25 +6911,14 @@ export const App: React.FC = () => {
           onOpenAiBudget={handleOpenAiBudget}
         />
         </Suspense>
-        </motion.div>
+        </ScreenTransition>
       ) : (
-        <motion.div
-          key={`stage-cockpit-${activeRun.id}`}
-          initial={{ opacity: 0, y: 5 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -4 }}
-          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-          className="flex min-h-0 flex-1 flex-col overflow-hidden"
-        >
-          <Suspense fallback={<div role="status" className="m-auto text-sm">Đang mở bản so sánh…</div>}>
-          {/* Workspace Page 1: Code Diff 3-Pane Cockpit (kept mounted to preserve diff scroll & filter state) */}
-          <div
-            className={
-              workspacePage === 'review'
-                ? 'prism-page-enter flex min-h-0 flex-1 flex-col overflow-hidden'
-                : 'hidden'
-            }
-          >
+        <ScreenTransition key={`stage-cockpit-${activeRun.id}`} name="cockpit">
+          <div className="app-screen-stack">
+          {/* Keep the diff mounted while switching tabs to preserve its scroll position. */}
+          <WorkspacePanel name="review" active={workspacePage === 'review'}>
+            {() => (
+            <Suspense fallback={<div role="status" className="m-auto text-sm">Đang mở bản so sánh…</div>}>
             {/* Single-Row Executive Triage Summary Bar */}
             <ReviewSummaryBar
             run={activeRun}
@@ -7222,11 +7217,11 @@ export const App: React.FC = () => {
               </motion.button>
             )}
           </AnimatePresence>
-          </div>
-
-          </Suspense>
-          {/* Workspace Page 2: Sơ đồ Kiến trúc & Bản đồ PR (Full-Bleed Workspace Page) */}
-          {briefingOpen && (
+            </Suspense>
+            )}
+          </WorkspacePanel>
+          <WorkspacePanel name="briefing" active={briefingOpen}>
+            {(visible) => visible && (
             <Suspense
               fallback={
                 <div className="flex min-h-0 flex-1 items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--text-muted)]">
@@ -7235,7 +7230,7 @@ export const App: React.FC = () => {
               }
             >
               <PrBriefingModal
-                open={briefingOpen}
+                open={visible}
                 embedded
                 run={activeRun}
                 initialTab={briefingInitialTab}
@@ -7248,13 +7243,14 @@ export const App: React.FC = () => {
                 editorLabel={editorLabel}
               />
             </Suspense>
-          )}
+            )}
+          </WorkspacePanel>
 
-          {/* Workspace Page 3: Kiểm thử AI / Verification Studio (Full-Bleed Page, kept mounted once visited) */}
-          {verificationMounted && (
+          <WorkspacePanel name="verification" active={verificationOpen}>
+            {(visible) => verificationMounted && (
             <Suspense
               fallback={
-                verificationOpen ? (
+                visible ? (
                   <div className="flex min-h-0 flex-1 items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--text-muted)]">
                     Đang mở trang Kiểm thử AI...
                   </div>
@@ -7262,7 +7258,7 @@ export const App: React.FC = () => {
               }
             >
               <VerificationStudioModal
-                open={verificationOpen}
+                open={visible}
                 embedded
                 run={activeRun}
                 theme={theme}
@@ -7280,10 +7276,13 @@ export const App: React.FC = () => {
                 onNotify={handleVerificationNotify}
               />
             </Suspense>
-          )}
-        </motion.div>
+            )}
+          </WorkspacePanel>
+          </div>
+        </ScreenTransition>
       )}
       </AnimatePresence>
+      </div>
 
       {/* Lazy-Loaded Modals */}
       <Suspense fallback={null}>

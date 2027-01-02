@@ -848,11 +848,15 @@ export class ReviewPipelineManager extends EventEmitter {
 
   private emitProgress(ev: ScanProgressEvent): void {
     const list = this.progressHistory.get(ev.runId) ?? [];
-    list.push(ev);
+    const diffStats = ev.diffStats ?? (
+      ev.stage === 'fetching-pr' ? undefined : list.at(-1)?.diffStats
+    );
+    const event = diffStats ? { ...ev, diffStats } : ev;
+    list.push(event);
     if (list.length > 100) list.shift();
     this.progressHistory.set(ev.runId, list);
-    this.emit(`progress:${ev.runId}`, ev);
-    this.emit('progress', ev);
+    this.emit(`progress:${ev.runId}`, event);
+    this.emit('progress', event);
   }
 
   private emitRunUpdated(run: ReviewRun): void {
@@ -1449,6 +1453,10 @@ export class ReviewPipelineManager extends EventEmitter {
         runId,
         stage: 'scanning-dna',
         percent: 25,
+        diffStats: {
+          totalFiles: parsedFiles.length,
+          noiseFilesCollapsed: parsedFiles.filter((file) => file.isNoise).length
+        },
         message: 'Đang nạp Repo DNA (code dùng chung, cấu trúc thư mục & Golden Patterns)...',
         timestamp: new Date().toISOString()
       });
@@ -2382,6 +2390,16 @@ export class ReviewPipelineManager extends EventEmitter {
 
       // ── Stage 9: Completed ───────────────────────────────────────────────
       checkCancelled();
+      if (req.provider === 'ast-only') {
+        this.emitProgress({
+          runId,
+          stage: 'verifying',
+          percent: 93,
+          message: 'Đang tổng hợp kết quả phân tích tĩnh và lưu phiên review…',
+          findingsSoFar: countVisibleFindings(finalFindings),
+          timestamp: new Date().toISOString()
+        });
+      }
       // Final reload of latest decisions, manual findings & any concurrent Unit AI Review findings
       const latestDbAtComplete = this.db.getRun(runId);
       const latestManualAtComplete = this.db.getManualFindings(runId);

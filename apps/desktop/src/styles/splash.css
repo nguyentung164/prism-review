@@ -88,29 +88,39 @@ html.light #prism-splash {
 .splash-status small { font-size: clamp(12px, 1.1vw, 15px); }
 .splash-status code { color: var(--accent); font: 600 12px ui-monospace, monospace; }
 .splash-track {
+  position: relative;
   height: 4px;
   background: #9981ec38;
   margin-top: 13px;
   border-radius: 4px;
   overflow: hidden;
 }
+.splash-track::before,
 .splash-track::after {
   content: "";
-  display: block;
-  height: 100%;
-  width: 42%;
+  position: absolute;
+  inset: 0;
   border-radius: inherit;
   background: linear-gradient(90deg, #8954fe, #ad92ff, var(--signal));
 }
-#prism-splash[data-state="ready"] .splash-track::after { width: 100%; animation: none; }
+.splash-track::before { opacity: 0; transform: scaleX(.22); transform-origin: left; }
+.splash-track::after { width: 28%; }
+#prism-splash[data-state="ready"] .splash-track::before { opacity: 1; transform: scaleX(1); }
+#prism-splash[data-state="ready"] .splash-track::after,
+#prism-splash[data-state="offline"] .splash-track::after { opacity: 0; animation: none; }
 #prism-splash.leaving { pointer-events: none; opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
-  #prism-splash.leaving { transition: opacity .28s ease; }
-  #prism-splash img { animation: scene-in .7s cubic-bezier(.2,.8,.25,1) both; }
+  #prism-splash.leaving { transition: opacity .44s cubic-bezier(.35, 0, .65, 1); }
+  #prism-splash img { animation: scene-in .7s cubic-bezier(.2, .8, .25, 1) both; }
   .splash-brand { animation: scene-in .5s both; }
-  .splash-track::after { animation: sweep 1s ease-in-out infinite alternate; transition: width .65s ease; }
+  .splash-track::before { transition: transform .4s cubic-bezier(.19, 1, .22, 1), opacity .14s; }
+  .splash-track::after { animation: splash-sweep 1.2s ease-in-out infinite alternate; }
+  #root.splash-reveal { animation: splash-reveal .48s cubic-bezier(.19, 1, .22, 1) both; }
 }
-@keyframes sweep { to { width: 80%; } }
+@keyframes splash-sweep { to { transform: translateX(257%); } }
+@keyframes splash-reveal {
+  from { opacity: .58; transform: translateY(24px) scale(.988); }
+}
 @keyframes scene-in { from { opacity: 0; transform: translateY(-43%) scale(.93); } }
 
 /* Independent lighting behind the glass and a foreground pass over the wordmark. */
@@ -136,8 +146,8 @@ html.light #prism-splash {
   .splash-brand p { animation-delay: .23s; }
   .splash-footer { animation-delay: .31s; }
   #prism-splash.leaving .splash-stage {
-    transform: scale(1.035);
-    transition: transform .28s ease-out;
+    transform: translateY(-24px) scale(1.035);
+    transition: transform .44s cubic-bezier(.4, 0, .6, 1);
   }
 }
 @keyframes detail-in { from { transform: translateY(9px); opacity: 0; } }
@@ -159,6 +169,6 @@ html.light #prism-splash {
 @media (prefers-reduced-motion: no-preference) {
   .splash-stage::after { animation: dust 6s linear infinite alternate; }
   #prism-splash.leaving .splash-brand { opacity: 0; transition: opacity .18s; }
-  #root:not([inert]) .prism-aura > div > header { animation: detail-in .38s ease-out backwards; }
+
 }
 @keyframes dust { to { transform: translate(-36px,-56px); } }

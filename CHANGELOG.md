@@ -3,6 +3,12 @@
 All notable changes to **PrismReview** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.15] - 2027-01-02
+
+- **PR scan** — Animate the prism and highlight the current step as the engine reads the diff, analyzes code, and saves the results. Show file counts as soon as the diff is available and mark AI as skipped in AST Only mode.
+- **Progress meter** — Keep the displayed percentage tied to engine milestones. Show a bounded, labeled estimate between milestones and the elapsed time since the last update. Show 100% after the results are saved.
+- **Screen transitions** — Animate the splash handoff and transitions between Launchpad, scanning, and review. Keep the diff scroll position when switching to the PR overview or verification. Respect reduced-motion preferences.
+
 ## [0.1.14] - 2027-01-02
 
 - **Desktop startup** — Add an animated vector splash with a faceted prism, refracted light, and a sequence that moves from code to a review checkmark. Show engine connection status during startup.

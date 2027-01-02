@@ -309,7 +309,21 @@ async function main() {
     await page.locator('[data-prism-popover="true"] button:has-text("AST Only")').click();
     await page.keyboard.press('Escape');
 
-    await page.click('button[data-tour="launchpad-demo"]');
+    const [completionCard] = await Promise.all([
+      page.waitForFunction(() => {
+        const card = document.querySelector('section[aria-label="Tiến độ quét PR"][data-state="complete"]');
+        if (!card) return null;
+        return {
+          percent: card.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow'),
+          aiState: card.querySelector('[data-step="ai"]')?.getAttribute('data-state'),
+          verifyState: card.querySelector('[data-step="verify"]')?.getAttribute('data-state')
+        };
+      }, undefined, { timeout: 45000 }),
+      page.click('button[data-tour="launchpad-demo"]')
+    ]);
+    const completedScan = await completionCard.jsonValue();
+    assert(completedScan.percent === '100' && completedScan.aiState === 'skipped' &&
+      completedScan.verifyState === 'done', 'Completed AST scan must show 100% and skip AI');
     const diffTab = page.getByRole('tab', { name: 'Code Diff', exact: true });
     await diffTab.waitFor({ timeout: 45000 });
     const findingsMode = page.getByRole('button', { name: 'Chế độ Chỉ lỗi (bấm để xem code)', exact: true });

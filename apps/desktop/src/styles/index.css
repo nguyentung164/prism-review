@@ -602,10 +602,6 @@ pre,
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  #root:not([inert]) .launch-columns > section {
-    animation: launch-enter .46s .06s cubic-bezier(.2,.8,.25,1) backwards;
-  }
-  #root:not([inert]) .launch-columns > section + section { animation-delay: .15s; }
   .prism-page-enter,
   .launch-panel {
     animation: launch-enter .26s cubic-bezier(.2,.8,.25,1) backwards;

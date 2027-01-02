@@ -874,7 +874,7 @@ export const PrBriefingModal: React.FC<PrBriefingModalProps> = ({
     return (
       <main
         aria-label={`Bản đồ PR: ${run.pr.title}`}
-        className="prism-page-enter flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]"
       >
         {contentNode}
       </main>

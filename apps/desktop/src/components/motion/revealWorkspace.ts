@@ -4,12 +4,14 @@ export function revealWorkspace(splash: HTMLElement, reduced: boolean) {
   // Removing inert starts the panel entrance, so measure its resting position first.
   const target = document.querySelector<HTMLElement>('[data-launch-scene]');
   const end = !reduced && target ? target.getBoundingClientRect() : null;
-  document.getElementById('root')!.inert = false;
+  const root = document.getElementById('root')!;
+  root.inert = false;
   if (reduced) {
     splash.remove();
     return;
   }
 
+  root.classList.add('splash-reveal');
   const image = splash.querySelector('img');
   if (image?.naturalHeight && target && end?.width && end.height) {
     const start = image.getBoundingClientRect();
@@ -33,5 +35,8 @@ export function revealWorkspace(splash: HTMLElement, reduced: boolean) {
     }
   }
   splash.classList.add('leaving');
-  window.setTimeout(() => splash.remove(), 300);
+  window.setTimeout(() => {
+    splash.remove();
+    root.classList.remove('splash-reveal');
+  }, 480);
 }
